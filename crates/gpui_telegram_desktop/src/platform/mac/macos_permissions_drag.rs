@@ -184,6 +184,48 @@ pub fn should_defer_local_capture_for_permissions(
     is_local_device && is_macos && !screen_state.is_active()
 }
 
+/// Bounded setup window (in seconds) after clicking "Open in Settings" or dragging the HUD
+/// during which automatic background permission probing is permitted before expiring cleanly.
+pub const ACTIVE_SETUP_WINDOW_SECS: u64 = 45;
+
+/// Minimum spacing (in milliseconds) between automatic non-forced background permission probes.
+pub const AUTO_PROBE_MIN_INTERVAL_MS: u64 = 1_500;
+
+/// Returns `true` while an "Open in Settings" or drag timestamp is still within the bounded
+/// setup window (`ACTIVE_SETUP_WINDOW_SECS`).
+pub fn is_setup_window_active(opened_elapsed_secs: Option<u64>) -> bool {
+    opened_elapsed_secs.is_some_and(|secs| secs < ACTIVE_SETUP_WINDOW_SECS)
+}
+
+/// Pure decision helper governing when a background probe may spawn the out-of-process
+/// `--probe-macos-permissions` child executable.
+///
+/// Never continuously spawns child probes merely because a user has not granted permissions;
+/// child probes run ONLY on explicit `force` (user Refresh click, panel open, HUD drag,
+/// or window reactivation) or during an active bounded setup window.
+pub fn should_spawn_fresh_child_probe(
+    force: bool,
+    active_setup: bool,
+    sck_live_verified: bool,
+    preflight_now: bool,
+) -> bool {
+    if force {
+        return true;
+    }
+    if sck_live_verified && preflight_now {
+        return false;
+    }
+    active_setup
+}
+
+/// Process-wide notifier woken whenever permission snapshot state or active setup state changes,
+/// allowing UI pollers to park at 0.00 Hz when idle instead of busy-polling on timers.
+pub fn permissions_event_notify() -> std::sync::Arc<tokio::sync::Notify> {
+    static NOTIFY: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(NOTIFY.get_or_init(|| std::sync::Arc::new(tokio::sync::Notify::new())))
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
@@ -244,6 +286,8 @@ mod imp {
         auto_reset_ax_done: bool,
         screen_settings_opened: bool,
         ax_settings_opened: bool,
+        screen_settings_opened_at: Option<Instant>,
+        ax_settings_opened_at: Option<Instant>,
         screen_drag_completed: bool,
         ax_drag_completed: bool,
         screen_drag_at: Option<Instant>,
@@ -262,6 +306,11 @@ mod imp {
     static PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
     static PROBE_PENDING_FORCE: AtomicBool = AtomicBool::new(false);
     static SNAPSHOT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+    fn bump_snapshot_generation_and_notify() {
+        SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        super::permissions_event_notify().notify_waiters();
+    }
 
     fn is_test_or_offline() -> bool {
         cfg!(test)
@@ -347,6 +396,8 @@ mod imp {
                 auto_reset_ax_done: false,
                 screen_settings_opened: false,
                 ax_settings_opened: false,
+                screen_settings_opened_at: None,
+                ax_settings_opened_at: None,
                 screen_drag_completed: false,
                 ax_drag_completed: false,
                 screen_drag_at: None,
@@ -368,6 +419,95 @@ mod imp {
             0 => Some(PermissionKind::ScreenRecording),
             1 => Some(PermissionKind::Accessibility),
             _ => None,
+        }
+    }
+
+    /// Expires `screen_settings_opened`, `ax_settings_opened`, and drag setup flags once
+    /// their target permission is granted or the bounded `ACTIVE_SETUP_WINDOW_SECS` (45s) window
+    /// elapses so automatic child-process probing can never remain stuck on forever.
+    fn expire_stale_setup_windows(st: &mut RuntimePermState) {
+        let screen_resolved = matches!(
+            compute_screen_state(st),
+            ScreenPermissionState::GrantedActive | ScreenPermissionState::GrantedNeedsRestart
+        );
+        if st.screen_settings_opened
+            && (screen_resolved
+                || !super::is_setup_window_active(
+                    st.screen_settings_opened_at.map(|t| t.elapsed().as_secs()),
+                ))
+        {
+            st.screen_settings_opened = false;
+            st.screen_settings_opened_at = None;
+        }
+        if st.ax_settings_opened
+            && (st.cached_ax_granted
+                || !super::is_setup_window_active(
+                    st.ax_settings_opened_at.map(|t| t.elapsed().as_secs()),
+                ))
+        {
+            st.ax_settings_opened = false;
+            st.ax_settings_opened_at = None;
+        }
+        if st.screen_drag_completed
+            && (screen_resolved
+                || !super::is_setup_window_active(
+                    st.screen_drag_at.map(|t| t.elapsed().as_secs()),
+                ))
+        {
+            st.screen_drag_completed = false;
+        }
+        if st.ax_drag_completed
+            && (st.cached_ax_granted
+                || !super::is_setup_window_active(st.ax_drag_at.map(|t| t.elapsed().as_secs())))
+        {
+            st.ax_drag_completed = false;
+        }
+    }
+
+    fn is_active_setup_locked(st: &RuntimePermState) -> bool {
+        let hud_active =
+            !is_test_or_offline() && unsafe { fabushi_permission_hud_active_kind() >= 0 };
+        st.screen_settings_opened
+            || st.ax_settings_opened
+            || st.screen_drag_completed
+            || st.ax_drag_completed
+            || hud_active
+    }
+
+    /// Returns `true` ONLY while inside a bounded post-"Open in Settings" / HUD setup window.
+    pub fn has_active_permission_setup() -> bool {
+        if is_test_or_offline() {
+            return false;
+        }
+        let mut st = state_lock().lock();
+        expire_stale_setup_windows(&mut st);
+        is_active_setup_locked(&st)
+    }
+
+    /// Clears transient post-"Open in Settings" setup flags when the permissions UI hides
+    /// (unless the floating drag HUD is still visibly anchored over System Settings).
+    pub fn clear_active_permission_setup() {
+        if is_test_or_offline() {
+            return;
+        }
+        let hud_visible = unsafe { fabushi_permission_hud_is_visible() };
+        if hud_visible {
+            return;
+        }
+        let mut st = state_lock().lock();
+        let had_any = st.screen_settings_opened
+            || st.ax_settings_opened
+            || st.screen_drag_completed
+            || st.ax_drag_completed;
+        st.screen_settings_opened = false;
+        st.screen_settings_opened_at = None;
+        st.ax_settings_opened = false;
+        st.ax_settings_opened_at = None;
+        st.screen_drag_completed = false;
+        st.ax_drag_completed = false;
+        drop(st);
+        if had_any {
+            super::permissions_event_notify().notify_waiters();
         }
     }
 
@@ -490,7 +630,8 @@ mod imp {
             for delay_ms in [250u64, 750u64, 1500u64] {
                 std::thread::sleep(Duration::from_millis(delay_ms));
                 let done = {
-                    let st = state_lock().lock();
+                    let mut st = state_lock().lock();
+                    expire_stale_setup_windows(&mut st);
                     let screen_resolved = matches!(
                         compute_screen_state(&st),
                         ScreenPermissionState::GrantedActive
@@ -556,11 +697,12 @@ mod imp {
                 }
                 trigger_drag_refresh = true;
             }
+            expire_stale_setup_windows(&mut st);
             snapshot_from_state(&st)
         };
 
         if trigger_drag_refresh {
-            SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
+            bump_snapshot_generation_and_notify();
             request_permissions_refresh(true);
             schedule_post_drag_followup_probes();
         }
@@ -573,9 +715,14 @@ mod imp {
     }
 
     fn execute_single_background_probe(force: bool) {
-        let (need_signing, screen_granted_at_launch) = {
-            let st = state_lock().lock();
-            (!st.signing_loaded, st.screen_granted_at_launch)
+        let (need_signing, screen_granted_at_launch, active_setup) = {
+            let mut st = state_lock().lock();
+            expire_stale_setup_windows(&mut st);
+            (
+                !st.signing_loaded,
+                st.screen_granted_at_launch,
+                is_active_setup_locked(&st),
+            )
         };
 
         // Load full SecCode signing identity off the main thread once (avoids main-thread
@@ -589,12 +736,21 @@ mod imp {
         let preflight_now = preflight_screen_capture_access();
         let ax_now = is_accessibility_trusted();
 
-        // Only run the out-of-process fresh TCC probe when screen isn't already verified active
-        // or when explicitly forced.
-        let fresh = if is_sck_live_verified() && preflight_now && !force {
+        // Only run the out-of-process fresh TCC probe when explicitly forced (Refresh click,
+        // panel open, HUD drag, window reactivation) or during an active bounded setup window —
+        // NEVER continuously fork child probes merely because permissions are ungranted!
+        let sck_verified = is_sck_live_verified();
+        let fresh = if sck_verified && preflight_now && !force {
             Some((true, ax_now))
-        } else {
+        } else if super::should_spawn_fresh_child_probe(
+            force,
+            active_setup,
+            sck_verified,
+            preflight_now,
+        ) {
             run_fresh_child_probe()
+        } else {
+            None
         };
 
         let fresh_screen = fresh.map(|(s, _)| s);
@@ -661,6 +817,9 @@ mod imp {
             let screen_tcc_granted = fresh_screen.unwrap_or(preflight_now);
             if screen_tcc_granted {
                 st.screen_drag_probe_failed = false;
+                st.screen_settings_opened = false;
+                st.screen_settings_opened_at = None;
+                st.screen_drag_completed = false;
             } else if st.screen_drag_completed
                 && fresh_screen == Some(false)
                 && st
@@ -672,6 +831,9 @@ mod imp {
 
             if ax_now {
                 st.ax_drag_probe_failed = false;
+                st.ax_settings_opened = false;
+                st.ax_settings_opened_at = None;
+                st.ax_drag_completed = false;
             } else if st.ax_drag_completed
                 && !ax_now
                 && st
@@ -680,6 +842,8 @@ mod imp {
             {
                 st.ax_drag_probe_failed = true;
             }
+
+            expire_stale_setup_windows(&mut st);
 
             // Persist signing metadata whenever a permission is genuinely verified!
             let mut persisted_dirty = false;
@@ -749,29 +913,28 @@ mod imp {
             hide_drag_hud();
         }
         if changed {
-            SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
+            bump_snapshot_generation_and_notify();
         }
     }
 
     /// Schedules an asynchronous non-blocking macOS permission probe (fresh child TCC check
     /// + safe ScreenCaptureKit verification) and updates the cached snapshot.
+    ///
+    /// Non-forced calls (`force == false`) only run while inside an active bounded setup window
+    /// (<= 45s after "Open in Settings" or HUD visible/drag) with `>= 1.5s` spacing, completely
+    /// eliminating idle background subprocess forks.
     pub fn request_permissions_refresh(force: bool) {
         if is_test_or_offline() {
             return;
         }
 
         if !force {
-            let st = state_lock().lock();
-            let active_setup = st.screen_settings_opened
-                || st.ax_settings_opened
-                || st.screen_drag_completed
-                || st.ax_drag_completed
-                || unsafe { fabushi_permission_hud_active_kind() >= 0 };
-            let min_interval = if active_setup {
-                Duration::from_millis(400)
-            } else {
-                Duration::from_millis(1200)
-            };
+            let mut st = state_lock().lock();
+            expire_stale_setup_windows(&mut st);
+            if !is_active_setup_locked(&st) {
+                return;
+            }
+            let min_interval = Duration::from_millis(super::AUTO_PROBE_MIN_INTERVAL_MS);
             if let Some(last) = st.last_probe_at {
                 if last.elapsed() < min_interval {
                     return;
@@ -910,9 +1073,16 @@ mod imp {
 
         let signing = {
             let mut st = state_lock().lock();
+            let now = Instant::now();
             match kind {
-                PermissionKind::ScreenRecording => st.screen_settings_opened = true,
-                PermissionKind::Accessibility => st.ax_settings_opened = true,
+                PermissionKind::ScreenRecording => {
+                    st.screen_settings_opened = true;
+                    st.screen_settings_opened_at = Some(now);
+                }
+                PermissionKind::Accessibility => {
+                    st.ax_settings_opened = true;
+                    st.ax_settings_opened_at = Some(now);
+                }
             }
             st.signing.clone()
         };
@@ -964,10 +1134,20 @@ mod imp {
                     if let Some(fa) = fresh_ax {
                         st.fresh_probe_ax = Some(fa);
                     }
+                    match kind {
+                        PermissionKind::ScreenRecording => {
+                            st.screen_settings_opened = false;
+                            st.screen_settings_opened_at = None;
+                        }
+                        PermissionKind::Accessibility => {
+                            st.ax_settings_opened = false;
+                            st.ax_settings_opened_at = None;
+                        }
+                    }
                     st.last_probe_at = Some(Instant::now());
                 }
                 hide_drag_hud();
-                SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
+                bump_snapshot_generation_and_notify();
                 return;
             }
 
@@ -1024,7 +1204,7 @@ mod imp {
             let _ = Command::new("/usr/bin/open").arg(url).spawn();
         });
 
-        SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        bump_snapshot_generation_and_notify();
     }
 
     /// Explicitly resets a stale/broken TCC entry for our own bundle ID, re-opens System
@@ -1035,9 +1215,11 @@ mod imp {
         }
         let signing = {
             let mut st = state_lock().lock();
+            let now = Instant::now();
             match kind {
                 PermissionKind::ScreenRecording => {
                     st.screen_settings_opened = true;
+                    st.screen_settings_opened_at = Some(now);
                     st.screen_drag_completed = false;
                     st.screen_drag_at = None;
                     st.screen_drag_probe_failed = false;
@@ -1047,6 +1229,7 @@ mod imp {
                 }
                 PermissionKind::Accessibility => {
                     st.ax_settings_opened = true;
+                    st.ax_settings_opened_at = Some(now);
                     st.ax_drag_completed = false;
                     st.ax_drag_at = None;
                     st.ax_drag_probe_failed = false;
@@ -1072,7 +1255,7 @@ mod imp {
             let _ = Command::new("/usr/bin/open").arg(url).spawn();
         });
 
-        SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        bump_snapshot_generation_and_notify();
     }
 
     pub fn hide_drag_hud() {
@@ -1082,7 +1265,7 @@ mod imp {
         unsafe {
             fabushi_permission_hud_hide();
         }
-        SNAPSHOT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        bump_snapshot_generation_and_notify();
     }
 
     pub fn open_screen_recording_settings() {
@@ -1156,6 +1339,11 @@ mod imp {
         0
     }
 
+    pub fn has_active_permission_setup() -> bool {
+        false
+    }
+
+    pub fn clear_active_permission_setup() {}
     pub fn request_permissions_refresh(_force: bool) {}
     pub fn has_screen_recording_permission() -> bool {
         true
@@ -1174,8 +1362,37 @@ mod imp {
 }
 
 pub use imp::{
-    cached_permissions_snapshot, has_accessibility_permission, has_screen_recording_permission,
-    hide_drag_hud, open_accessibility_settings, open_permission_with_drag_hud,
-    open_screen_recording_settings, permissions_snapshot_generation, relaunch_current_app,
-    request_permissions_refresh, reset_stale_permission_and_reopen,
+    cached_permissions_snapshot, clear_active_permission_setup, has_accessibility_permission,
+    has_active_permission_setup, has_screen_recording_permission, hide_drag_hud,
+    open_accessibility_settings, open_permission_with_drag_hud, open_screen_recording_settings,
+    permissions_snapshot_generation, relaunch_current_app, request_permissions_refresh,
+    reset_stale_permission_and_reopen,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_window_expires_after_bounded_duration_and_child_probe_never_runs_when_idle() {
+        assert!(!is_setup_window_active(None));
+        assert!(is_setup_window_active(Some(0)));
+        assert!(is_setup_window_active(Some(ACTIVE_SETUP_WINDOW_SECS - 1)));
+        assert!(!is_setup_window_active(Some(ACTIVE_SETUP_WINDOW_SECS)));
+        assert!(!is_setup_window_active(Some(ACTIVE_SETUP_WINDOW_SECS + 30)));
+
+        // Ungranted permissions outside an active setup window MUST NOT spawn child probes!
+        assert!(!should_spawn_fresh_child_probe(false, false, false, false));
+        // Inside an active bounded setup window, child probe is allowed.
+        assert!(should_spawn_fresh_child_probe(false, true, false, false));
+        // Once live SCK + preflight already verified, non-forced probe skips child spawn.
+        assert!(!should_spawn_fresh_child_probe(false, true, true, true));
+        // Explicit user Refresh / panel enter / window reactivation (`force == true`) always probes once.
+        assert!(should_spawn_fresh_child_probe(true, false, false, false));
+        assert!(AUTO_PROBE_MIN_INTERVAL_MS >= 1_500);
+        assert!(std::sync::Arc::ptr_eq(
+            &permissions_event_notify(),
+            &permissions_event_notify()
+        ));
+    }
+}

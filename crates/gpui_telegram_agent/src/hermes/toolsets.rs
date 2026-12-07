@@ -26,12 +26,14 @@ use mahayana_host_runtime::agents::agent_messaging::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use super::security::{
@@ -802,14 +804,77 @@ impl ToolsetRegistry {
     }
 
     pub fn active_specs(&self) -> Vec<HermesToolSpec> {
-        all_builtin_tool_specs()
-            .into_iter()
+        all_builtin_tool_specs_ref()
+            .iter()
             .filter(|spec| self.is_tool_enabled(spec))
+            .cloned()
             .collect()
     }
 
+    /// Computes a fast, order-independent fingerprint of the effective tool enablement state
+    /// for caching [`FabushiToolCatalog`] across agent loop iterations and turns.
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.enabled_toolsets.len().hash(&mut h);
+        for ts in &self.enabled_toolsets {
+            ts.hash(&mut h);
+        }
+        let mut disabled_xor = 0u64;
+        for name in &self.disabled_tools {
+            let mut sh = DefaultHasher::new();
+            name.hash(&mut sh);
+            disabled_xor ^= sh.finish().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.disabled_tools.len().hash(&mut h);
+        disabled_xor.hash(&mut h);
+
+        let mut extra_xor = 0u64;
+        for name in &self.extra_enabled_tools {
+            let mut sh = DefaultHasher::new();
+            name.hash(&mut sh);
+            extra_xor ^= sh.finish().wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        self.extra_enabled_tools.len().hash(&mut h);
+        extra_xor.hash(&mut h);
+
+        if let Some(ref pol) = self.locked_policy {
+            true.hash(&mut h);
+            pol.forbid_toolset_mutation.hash(&mut h);
+            pol.max_delegation_depth.hash(&mut h);
+            pol.allowed_toolsets.len().hash(&mut h);
+            for ts in &pol.allowed_toolsets {
+                ts.hash(&mut h);
+            }
+            if let Some(ref allow) = pol.allowed_tools {
+                true.hash(&mut h);
+                allow.len().hash(&mut h);
+                let mut allow_xor = 0u64;
+                for name in allow {
+                    let mut sh = DefaultHasher::new();
+                    name.hash(&mut sh);
+                    allow_xor ^= sh.finish();
+                }
+                allow_xor.hash(&mut h);
+            } else {
+                false.hash(&mut h);
+            }
+            pol.denied_tools.len().hash(&mut h);
+            let mut denied_xor = 0u64;
+            for name in &pol.denied_tools {
+                let mut sh = DefaultHasher::new();
+                name.hash(&mut sh);
+                denied_xor ^= sh.finish();
+            }
+            denied_xor.hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+        h.finish()
+    }
+
     pub fn summary_json(&self) -> Value {
-        let all_specs = all_builtin_tool_specs();
+        let all_specs = all_builtin_tool_specs_ref();
+        let active_tool_count = all_specs.iter().filter(|s| self.is_tool_enabled(s)).count();
         let toolsets: Vec<Value> = ToolsetId::ALL
             .iter()
             .map(|id| {
@@ -831,7 +896,7 @@ impl ToolsetRegistry {
             "active_custom_toolset": self.active_custom_toolset,
             "enabled_count": self.enabled_toolsets.len(),
             "total_toolsets": ToolsetId::ALL.len(),
-            "active_tool_count": self.active_specs().len(),
+            "active_tool_count": active_tool_count,
             "toolsets": toolsets,
         })
     }
@@ -1505,6 +1570,7 @@ impl HermesToolContext {
 
     pub fn cancel(&self) {
         self.cancellation.store(true, Ordering::SeqCst);
+        super::broadcast_cancel_signal();
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -1571,8 +1637,58 @@ impl HermesToolContext {
     }
 }
 
-/// Complete catalog of all 58 Hermes tools across all 28 toolsets.
+static BUILTIN_TOOL_SPECS: OnceLock<Vec<HermesToolSpec>> = OnceLock::new();
+static BUILTIN_TOOL_INDEX: OnceLock<HashMap<String, usize>> = OnceLock::new();
+static BUILTIN_TOOL_TOKEN_ESTIMATES: OnceLock<HashMap<String, usize>> = OnceLock::new();
+
+/// Borrowed slice of all built-in Fabushi/Hermes tool specs, memoized once per process.
+pub fn all_builtin_tool_specs_ref() -> &'static [HermesToolSpec] {
+    BUILTIN_TOOL_SPECS
+        .get_or_init(build_all_builtin_tool_specs)
+        .as_slice()
+}
+
+fn builtin_tool_index() -> &'static HashMap<String, usize> {
+    BUILTIN_TOOL_INDEX.get_or_init(|| {
+        let specs = all_builtin_tool_specs_ref();
+        let mut index = HashMap::with_capacity(specs.len());
+        for (idx, spec) in specs.iter().enumerate() {
+            index.entry(spec.name.clone()).or_insert(idx);
+        }
+        index
+    })
+}
+
+/// Returns `true` if `name` is a built-in tool spec in O(1) without cloning any JSON schema.
+pub fn is_builtin_tool_name(name: &str) -> bool {
+    builtin_tool_index().contains_key(name)
+}
+
+/// Precomputed token estimates for every built-in tool spec (name + description + JSON schema + 12).
+pub fn builtin_tool_token_estimates() -> &'static HashMap<String, usize> {
+    BUILTIN_TOOL_TOKEN_ESTIMATES.get_or_init(|| {
+        let specs = all_builtin_tool_specs_ref();
+        let mut map = HashMap::with_capacity(specs.len());
+        for spec in specs {
+            let schema_tokens = serde_json::to_string(&spec.parameters_schema)
+                .map(|s| super::context::estimate_tokens(&s))
+                .unwrap_or(16);
+            let total = super::context::estimate_tokens(&spec.name)
+                .saturating_add(super::context::estimate_tokens(&spec.description))
+                .saturating_add(schema_tokens)
+                .saturating_add(12);
+            map.entry(spec.name.clone()).or_insert(total);
+        }
+        map
+    })
+}
+
+/// Complete catalog of all built-in Hermes/Fabushi tools across all 29 toolsets.
 pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
+    all_builtin_tool_specs_ref().to_vec()
+}
+
+fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
     let mut specs = vec![
         // 1. Core (3)
         HermesToolSpec::new(
@@ -2677,10 +2793,14 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
     specs
 }
 
+/// Returns a borrowed reference to a built-in tool spec in O(1) via `BUILTIN_TOOL_INDEX`.
+pub fn find_tool_spec_ref(name: &str) -> Option<&'static HermesToolSpec> {
+    let idx = *builtin_tool_index().get(name)?;
+    all_builtin_tool_specs_ref().get(idx)
+}
+
 pub fn find_tool_spec(name: &str) -> Option<HermesToolSpec> {
-    all_builtin_tool_specs()
-        .into_iter()
-        .find(|s| s.name == name)
+    find_tool_spec_ref(name).cloned()
 }
 
 /// Central tool dispatch engine enforcing enablement, cancellation, agent-mode Plan/Explore guards,
@@ -3829,7 +3949,7 @@ pub fn build_progressive_tool_catalog(
                 .map(ToString::to_string),
             );
         }
-        if spec.toolset == ToolsetId::Mcp && find_tool_spec(&spec.name).is_none() {
+        if spec.toolset == ToolsetId::Mcp && !is_builtin_tool_name(&spec.name) {
             let server_id = mcp_server_ids
                 .get(&spec.name)
                 .cloned()
@@ -4873,7 +4993,7 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
     let obj = args
         .as_object()
         .ok_or_else(|| format!("Arguments for '{spec_name}' must be a JSON object"))?;
-    let Some(spec) = find_tool_spec(spec_name) else {
+    let Some(spec) = find_tool_spec_ref(spec_name) else {
         return Err(format!("Unknown PlatformIm tool '{spec_name}'"));
     };
     if let Some(required) = spec
@@ -5641,7 +5761,7 @@ async fn execute_platform_im_tool(
         .map(|s| s.approvals.get_session_mode(&ctx.session_id))
         .unwrap_or(ApprovalMode::Prompt);
     if approval_mode == ApprovalMode::Deny
-        && find_tool_spec(spec_name).is_some_and(|s| {
+        && find_tool_spec_ref(spec_name).is_some_and(|s| {
             matches!(
                 s.risk_level,
                 ToolRiskLevel::High | ToolRiskLevel::CriticalDestructive
@@ -5779,5 +5899,43 @@ async fn execute_platform_im_tool(
             }
             res
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_memoized_builtin_tool_specs_and_o1_lookup_consistency() {
+        let slice_a = all_builtin_tool_specs_ref();
+        let slice_b = all_builtin_tool_specs_ref();
+        assert!(
+            std::ptr::eq(slice_a.as_ptr(), slice_b.as_ptr()),
+            "all_builtin_tool_specs_ref must return the same OnceLock-memoized slice"
+        );
+        assert!(!slice_a.is_empty());
+
+        let estimates = builtin_tool_token_estimates();
+        for spec in slice_a {
+            assert!(is_builtin_tool_name(&spec.name));
+            let found = find_tool_spec_ref(&spec.name).expect("O(1) lookup must find builtin");
+            assert_eq!(found.name, spec.name);
+            assert!(
+                estimates.get(&spec.name).copied().unwrap_or(0) >= 12,
+                "precomputed token estimate missing for {}",
+                spec.name
+            );
+        }
+        assert!(!is_builtin_tool_name("__nonexistent_tool_xyz__"));
+        assert!(find_tool_spec_ref("__nonexistent_tool_xyz__").is_none());
+
+        let mut reg = ToolsetRegistry::from_preset(ToolsetPreset::Full);
+        let fp1 = reg.fingerprint();
+        reg.disable(ToolsetId::Kanban);
+        let fp2 = reg.fingerprint();
+        assert_ne!(fp1, fp2);
+        reg.enable(ToolsetId::Kanban);
+        assert_eq!(reg.fingerprint(), fp1);
     }
 }

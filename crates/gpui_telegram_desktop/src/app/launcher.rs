@@ -7,6 +7,19 @@ use gpui_telegram_client::{
 };
 use std::sync::Arc;
 
+fn should_enable_macos_window_vibrancy() -> bool {
+    std::env::var("FABUSHI_WINDOW_VIBRANCY")
+        .ok()
+        .map(|value| {
+            let trimmed = value.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+                || trimmed.eq_ignore_ascii_case("on")
+        })
+        .unwrap_or(false)
+}
+
 /// Launches the Fabushi GPUI desktop application (including desktop `--version`, `--help`,
 /// and `--probe-macos-permissions` flags).
 pub fn run_desktop_gui() {
@@ -34,6 +47,16 @@ pub fn run_desktop_gui() {
         println!("    -V, --version             Print version information");
         std::process::exit(0);
     }
+    if args.iter().any(|a| a == "--probe-macos-permissions") {
+        let screen_preflight =
+            fabushi_remote_engine::macos_permissions::preflight_screen_capture_access();
+        let accessibility = fabushi_remote_engine::macos_permissions::is_accessibility_trusted();
+        println!(
+            "{{\"screen_preflight\":{},\"accessibility\":{}}}",
+            screen_preflight, accessibility
+        );
+        std::process::exit(0);
+    }
 
     ensure_rustls_crypto_provider();
     // Pre-warm the user's login-shell PATH & CLI env cache asynchronously (zero UI startup delay)
@@ -45,17 +68,6 @@ pub fn run_desktop_gui() {
             gpui_telegram_core::shell_env::resolve_env_var(name)
         })
     }));
-
-    if args.iter().any(|a| a == "--probe-macos-permissions") {
-        let screen_preflight =
-            fabushi_remote_engine::macos_permissions::preflight_screen_capture_access();
-        let accessibility = fabushi_remote_engine::macos_permissions::is_accessibility_trusted();
-        println!(
-            "{{\"screen_preflight\":{},\"accessibility\":{}}}",
-            screen_preflight, accessibility
-        );
-        std::process::exit(0);
-    }
 
     let config = ClientConfig::resolve();
     println!(
@@ -102,11 +114,12 @@ pub fn run_desktop_gui() {
                     ..Default::default()
                 })
             };
-            let window_background = if cfg!(target_os = "macos") {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Opaque
-            };
+            let window_background =
+                if cfg!(target_os = "macos") && should_enable_macos_window_vibrancy() {
+                    WindowBackgroundAppearance::Blurred
+                } else {
+                    WindowBackgroundAppearance::Opaque
+                };
 
             cx.open_window(
                 WindowOptions {

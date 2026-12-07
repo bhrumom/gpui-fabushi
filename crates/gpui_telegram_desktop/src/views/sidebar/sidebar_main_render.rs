@@ -86,7 +86,7 @@ fn render_sidebar_dialog_row(
 }
 
 impl Render for ChatSidebar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette.clone();
         let lang_id = self.language_id.clone();
         let active_folder = self.active_folder.clone();
@@ -612,6 +612,7 @@ impl Render for ChatSidebar {
                 .find(|cf| cf.title == active_folder)
                 .map(|cf| cf.pinned_chats.iter().copied().collect())
                 .unwrap_or_default();
+            let archived_set: HashSet<u64> = self.archived_ids.iter().copied().collect();
             let show_pinned_grid = is_apple && query.trim().is_empty();
             let mut archived: Vec<DialogItemModel> = Vec::new();
             let mut pinned_grid_items: Vec<(DialogItemModel, SidebarDialogMeta)> = Vec::new();
@@ -621,7 +622,7 @@ impl Render for ChatSidebar {
             for d in self.filtered_dialogs() {
                 let folder_pinned = active_cf_pinned.contains(&(d.id as i64));
                 let effective_pinned = d.is_pinned || folder_pinned;
-                let is_archived = self.archived_ids.contains(&d.id);
+                let is_archived = archived_set.contains(&d.id);
                 if is_default_all && is_archived {
                     let mut item = d.clone();
                     if folder_pinned {
@@ -876,12 +877,22 @@ impl Render for ChatSidebar {
                     ];
                     let avatar_sz = palette.scaled_px(if is_apple { 42.0 } else { 44.0 });
                     let row_h = palette.scaled_px(if is_apple { 58.0 } else { 62.0 });
+                    let pulse_alpha =
+                        crate::views::conversation_stage::compute_low_power_pulse_opacity(
+                            crate::components::bloub_avatar::live_avatar::avatar_clock_ms(),
+                            1200,
+                            0.48,
+                            4,
+                            window,
+                            cx,
+                        );
                     list.push(
                         div()
                             .id("sidebar-loading-dialogs-skeleton")
                             .w_full()
                             .flex()
                             .flex_col()
+                            .opacity(pulse_alpha)
                             .children(rows_spec.into_iter().map(move |(title_w, preview_w, fade)| {
                                 div()
                                     .w_full()
@@ -940,13 +951,6 @@ impl Render for ChatSidebar {
                                             ),
                                     )
                             }))
-                            .with_animation(
-                                "sidebar-dialogs-skeleton-pulse",
-                                Animation::new(std::time::Duration::from_millis(1200))
-                                    .repeat()
-                                    .with_easing(pulsating_between(0.48, 1.0)),
-                                |container, delta| container.opacity(delta),
-                            )
                             .into_any_element(),
                     );
                 } else {

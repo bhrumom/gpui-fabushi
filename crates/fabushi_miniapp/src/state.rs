@@ -632,6 +632,46 @@ pub struct DispatchResult {
     pub effects: Vec<HttpActionEffect>,
 }
 
+/// Compact per-frame live metrics (~350 bytes JSON) avoiding cloning/serializing
+/// 245 countries, 8 full sutra texts, R2 packages, and achievements on animation ticks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveMetricsSnapshot {
+    pub active_tab: AppTab,
+    pub online_global_sending_count: u64,
+    pub online_zen_room_count: u64,
+    pub is_transferring: bool,
+    pub is_current_material_completed: bool,
+    pub current_sending_scripture: String,
+    pub current_sending_country: String,
+    pub current_country_progress: f64,
+    pub global_sent_count: u64,
+    pub global_data_sent_formatted: String,
+    pub is_looping: bool,
+    pub loop_count: u64,
+    pub is_field_energy_mode: bool,
+    pub field_broadcast_count: u64,
+    pub is_local_loopback_enabled: bool,
+    pub loopback_count: u64,
+    pub is_in_session: bool,
+    pub is_paused: bool,
+    pub session_elapsed_secs: u64,
+    pub session_duration_formatted: String,
+    pub chant_count: u32,
+    pub is_circumambulating: bool,
+    pub incense_progress: f64,
+    pub globe_rot_lon_deg: f64,
+    pub has_active_animation: bool,
+}
+
+/// Lightweight frame tick output emitted by `tick_frame()` when UI structure is unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameTickResult {
+    pub live_metrics: LiveMetricsSnapshot,
+    pub draw_commands: Vec<CanvasDrawCmd>,
+    pub effects: Vec<HttpActionEffect>,
+    pub toast_message: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct TransferTarget {
     #[allow(dead_code)]
@@ -1473,13 +1513,13 @@ impl FabushiClientState {
         self.render_result(effects)
     }
 
-    pub fn tick(
+    fn tick_advance(
         &mut self,
         dt_ms: f64,
         now_ms: f64,
         viewport_w: f64,
         viewport_h: f64,
-    ) -> DispatchResult {
+    ) -> Vec<HttpActionEffect> {
         self.now_ms = now_ms;
         if viewport_w > 0.0 && viewport_h > 0.0 {
             self.last_viewport_w = viewport_w;
@@ -1508,7 +1548,89 @@ impl FabushiClientState {
             AppTab::Profile => {}
         }
 
+        effects
+    }
+
+    pub fn has_active_scene_animation(&self) -> bool {
+        match self.active_tab {
+            AppTab::Home => {
+                self.is_transferring
+                    || self.is_preparing_send
+                    || !self.globe_scene.beams.is_empty()
+                    || self.globe_scene.focus_target_lon_deg.is_some()
+                    || self.globe_scene.is_dragging
+            }
+            AppTab::ZenRoom => {
+                (self.is_in_session && !self.is_paused)
+                    || self.zen_scene.is_burning
+                    || self.is_circumambulating
+                    || self.zen_scene.auto_rotate
+                    || self.zen_scene.is_dragging
+                    || self.zen_scene.buddha_rot_y.abs() > 0.001
+            }
+            AppTab::Profile => false,
+        }
+    }
+
+    pub fn live_metrics(&self) -> LiveMetricsSnapshot {
+        let total_secs = self.session_elapsed_secs.floor() as u64;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        LiveMetricsSnapshot {
+            active_tab: self.active_tab,
+            online_global_sending_count: self.online_global_sending_count,
+            online_zen_room_count: self.online_zen_room_count,
+            is_transferring: self.is_transferring,
+            is_current_material_completed: self.is_current_material_completed,
+            current_sending_scripture: self.current_sending_scripture.clone(),
+            current_sending_country: self.current_sending_country.clone(),
+            current_country_progress: self.current_country_progress,
+            global_sent_count: self.global_sent_count,
+            global_data_sent_formatted: format_leaderboard_bytes(self.global_data_sent_bytes),
+            is_looping: self.is_looping,
+            loop_count: self.loop_count,
+            is_field_energy_mode: self.is_field_energy_mode,
+            field_broadcast_count: self.field_broadcast_count,
+            is_local_loopback_enabled: self.is_local_loopback_enabled,
+            loopback_count: self.loopback_count,
+            is_in_session: self.is_in_session,
+            is_paused: self.is_paused,
+            session_elapsed_secs: total_secs,
+            session_duration_formatted: format!("{mins:02}:{secs:02}"),
+            chant_count: self.chant_count,
+            is_circumambulating: self.is_circumambulating,
+            incense_progress: self.zen_scene.incense_progress,
+            globe_rot_lon_deg: self.globe_scene.rotation_lon_deg,
+            has_active_animation: self.has_active_scene_animation(),
+        }
+    }
+
+    pub fn tick(
+        &mut self,
+        dt_ms: f64,
+        now_ms: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+    ) -> DispatchResult {
+        let effects = self.tick_advance(dt_ms, now_ms, viewport_w, viewport_h);
         self.render_result(effects)
+    }
+
+    /// Lightweight per-frame tick avoiding full `ViewModelSnapshot` construction.
+    pub fn tick_frame(
+        &mut self,
+        dt_ms: f64,
+        now_ms: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+    ) -> FrameTickResult {
+        let effects = self.tick_advance(dt_ms, now_ms, viewport_w, viewport_h);
+        FrameTickResult {
+            live_metrics: self.live_metrics(),
+            draw_commands: self.render_scene(self.last_viewport_w, self.last_viewport_h),
+            effects,
+            toast_message: self.toast_message.clone(),
+        }
     }
 
     pub fn apply_http_effect(&mut self, payload: HttpResponsePayload) -> DispatchResult {

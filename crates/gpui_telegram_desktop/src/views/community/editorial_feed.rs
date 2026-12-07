@@ -146,6 +146,96 @@ pub fn parse_editorial_body_links(
     }
 }
 
+const MAX_EDITORIAL_PARSED_BODY_CACHE: usize = 256;
+
+struct EditorialBodyCacheEntry {
+    post_id: String,
+    parsed: std::sync::Arc<EditorialParsedBody>,
+    last_used_tick: u64,
+}
+
+#[derive(Default)]
+struct EditorialBodyLruCache {
+    entries: std::collections::HashMap<(u64, u64, usize, usize), EditorialBodyCacheEntry>,
+    tick: u64,
+}
+
+fn cached_parse_editorial_body_links(
+    post_id: &str,
+    body: &str,
+    source_links: &[EditorialSourceLink],
+) -> std::sync::Arc<EditorialParsedBody> {
+    use std::cell::RefCell;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let post_id_hash = {
+        let mut h = DefaultHasher::new();
+        post_id.hash(&mut h);
+        h.finish()
+    };
+    let body_hash = {
+        let mut h = DefaultHasher::new();
+        body.hash(&mut h);
+        for link in source_links {
+            link.label.hash(&mut h);
+            link.url.hash(&mut h);
+            link.domain.hash(&mut h);
+        }
+        h.finish()
+    };
+    let key = (post_id_hash, body_hash, body.len(), source_links.len());
+
+    thread_local! {
+        static EDITORIAL_BODY_CACHE: RefCell<EditorialBodyLruCache> =
+            RefCell::new(EditorialBodyLruCache::default());
+    }
+
+    if let Some(hit) = EDITORIAL_BODY_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        let next_tick = guard.tick.wrapping_add(1);
+        if let Some(entry) = guard.entries.get_mut(&key) {
+            if entry.post_id == post_id {
+                entry.last_used_tick = next_tick;
+                let cloned = std::sync::Arc::clone(&entry.parsed);
+                guard.tick = next_tick;
+                return Some(cloned);
+            }
+        }
+        None
+    }) {
+        return hit;
+    }
+
+    let parsed = std::sync::Arc::new(parse_editorial_body_links(body, source_links));
+    EDITORIAL_BODY_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        guard.tick = guard.tick.wrapping_add(1);
+        let tick = guard.tick;
+        if guard.entries.len() >= MAX_EDITORIAL_PARSED_BODY_CACHE
+            && !guard.entries.contains_key(&key)
+        {
+            if let Some(oldest_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_tick)
+                .map(|(&k, _)| k)
+            {
+                guard.entries.remove(&oldest_key);
+            }
+        }
+        guard.entries.insert(
+            key,
+            EditorialBodyCacheEntry {
+                post_id: post_id.to_string(),
+                parsed: std::sync::Arc::clone(&parsed),
+                last_used_tick: tick,
+            },
+        );
+    });
+    parsed
+}
+
 /// Formats relative timestamp matching Muse (`刚刚`, `11分钟前`, `1小时前`, `昨天`, `12月4日`).
 pub fn format_editorial_relative_time(created_at_ms: i64, now_ms: i64, is_zh: bool) -> String {
     let delta_secs = (now_ms.saturating_sub(created_at_ms)) / 1000;
@@ -287,10 +377,7 @@ pub fn render_editorial_feed(
     let docked = mode == EditorialFeedDisplayMode::DockedSidebar;
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    let visible_posts: Vec<EditorialPostItem> = filtered_editorial_posts(&ed.posts, ed.filter)
-        .into_iter()
-        .cloned()
-        .collect();
+    let visible_posts = filtered_editorial_posts(&ed.posts, ed.filter);
     let total_posts = ed.posts.len();
 
     // Top-left `[| ]` dock/split toggle icon button matching `image.png` & `image_3.png`.
@@ -478,7 +565,7 @@ pub fn render_editorial_feed(
     } else {
         let count = visible_posts.len();
         let mut list = div().w_full().flex().flex_col().gap(px(if docked { 6.0 } else { 10.0 }));
-        for (idx, post) in visible_posts.iter().enumerate() {
+        for (idx, post) in visible_posts.iter().copied().enumerate() {
             list = list.child(render_editorial_post_item(
                 ws,
                 post,
@@ -584,7 +671,7 @@ fn render_editorial_post_item(
         return render_editorial_inline_editor(ws, &post.id, mode, cx);
     }
 
-    let parsed = parse_editorial_body_links(&post.body, &post.source_links);
+    let parsed = cached_parse_editorial_body_links(&post.id, &post.body, &post.source_links);
 
     // Build inline styled prose with clickable blue grounded links (`InteractiveText`).
     let body_el: AnyElement = if parsed.inline_links.is_empty() {

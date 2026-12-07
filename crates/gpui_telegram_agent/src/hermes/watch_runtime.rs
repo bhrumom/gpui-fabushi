@@ -1717,7 +1717,7 @@ async fn observe_browser_target(
                 let text_changed = last_text_hash.as_deref() != Some(obs.text_hash.as_str())
                     || obs.text_len != last_text_len;
                 let frame_progressed = health.frame_count > last_frame_count;
-                if text_changed || frame_progressed {
+                if text_changed || frame_progressed || !new_alert_toasts.is_empty() {
                     unchanged_ticks = 0;
                 } else {
                     unchanged_ticks = unchanged_ticks.saturating_add(1);
@@ -1980,20 +1980,36 @@ async fn observe_browser_target(
         }
 
         ticks += 1;
-        // Adaptive poll backoff when DOM & frames are static: cuts passive CDP traffic ~3x while
-        // snapping back to `interval` immediately on any page update.
-        let sleep_dur = if unchanged_ticks >= 3 {
-            let max_backoff = if text_stable_secs.is_some() {
-                Duration::from_millis(2_000)
-            } else {
-                Duration::from_millis(2_500)
-            };
-            (interval * 2).min(max_backoff).max(interval)
-        } else {
-            interval
-        };
+        // Exponential poll backoff up to 30s when DOM & frames are static, snapping back to
+        // `interval` immediately on any page update while respecting stabilization/stall deadlines.
+        let mut sleep_dur = exponential_poll_backoff(interval, unchanged_ticks, Duration::from_secs(30));
+        if let Some(req_secs) = text_stable_secs {
+            if last_text_len > 0 {
+                let remaining = Duration::from_secs(req_secs.max(1))
+                    .saturating_sub(last_change_at.elapsed());
+                if !remaining.is_zero() {
+                    sleep_dur = sleep_dur.min(remaining.max(interval));
+                }
+            }
+        }
+        if wake_on_anomaly {
+            let remaining_stall = stall_limit.saturating_sub(last_change_at.elapsed());
+            if !remaining_stall.is_zero() {
+                sleep_dur = sleep_dur.min(remaining_stall.max(interval));
+            }
+        }
         tokio::time::sleep(sleep_dur).await;
     }
+}
+
+fn exponential_poll_backoff(base: Duration, unchanged_ticks: u32, max_cap: Duration) -> Duration {
+    let cap = max_cap.max(base);
+    if unchanged_ticks < 2 {
+        return base;
+    }
+    let shift = unchanged_ticks.saturating_sub(1).min(6);
+    let mult = 1u32.checked_shl(shift).unwrap_or(64);
+    base.saturating_mul(mult).min(cap)
 }
 
 async fn observe_file_target(
@@ -2129,23 +2145,44 @@ async fn observe_file_target(
                 last_size_change = Instant::now();
             }
         }
-        // Wait reactively on OS notify events (with exact SizeStable deadline or slow NFS safety fallback).
+        // Wait reactively on OS notify events (60s safety fallback when attached, 2s if unavailable),
+        // computing the exact SizeStable deadline when non-empty instead of 50ms spinning.
+        let safety_fallback = if fs_watch.is_some() {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(2)
+        };
         let fallback_wait = match &condition {
             FileWatchCondition::SizeStable { stable_secs } => {
-                let target_dur = Duration::from_secs((*stable_secs).max(1));
-                target_dur
-                    .saturating_sub(last_size_change.elapsed())
-                    .clamp(Duration::from_millis(50), Duration::from_secs(2))
+                if last_size.is_some_and(|sz| sz > 0) {
+                    let target_dur = Duration::from_secs((*stable_secs).max(1));
+                    let remaining = target_dur.saturating_sub(last_size_change.elapsed());
+                    if remaining.is_zero() {
+                        Duration::from_millis(10)
+                    } else {
+                        remaining.min(safety_fallback)
+                    }
+                } else {
+                    safety_fallback
+                }
             }
-            _ => Duration::from_secs(2),
+            _ => safety_fallback,
         };
         if let Some((_, ref mut rx)) = fs_watch {
-            tokio::select! {
-                _ = rx.recv() => {
-                    // Coalesce rapid bursts of OS write notifications.
-                    while rx.try_recv().is_ok() {}
+            let watcher_closed = tokio::select! {
+                ev = rx.recv() => {
+                    if ev.is_some() {
+                        // Coalesce rapid bursts of OS write notifications.
+                        while rx.try_recv().is_ok() {}
+                        false
+                    } else {
+                        true
+                    }
                 }
-                _ = tokio::time::sleep(fallback_wait) => {}
+                _ = tokio::time::sleep(fallback_wait) => false,
+            };
+            if watcher_closed {
+                fs_watch = None;
             }
         } else {
             tokio::time::sleep(fallback_wait).await;
@@ -2182,50 +2219,92 @@ async fn observe_http_target(
     let client = http_client.unwrap_or_else(shared_watch_http_client);
     let interval = Duration::from_millis(poll_interval_ms.clamp(500, 15_000));
     let mut consecutive_errs = 0u32;
+    let mut unchanged_ticks = 0u32;
+    let mut last_status: Option<u16> = None;
 
     loop {
         match client.get(&url).send().await {
             Ok(resp) => {
                 consecutive_errs = 0;
                 let status = resp.status().as_u16();
-                let body = match resp.text().await {
-                    Ok(text) => text,
-                    Err(err) => {
-                        tracing::warn!(
-                            watch_id = %watch_id,
-                            status = status,
-                            error = %err,
-                            "WatchRuntime HTTP target response body read failed; retrying on next interval"
-                        );
-                        tokio::time::sleep(interval).await;
-                        continue;
-                    }
-                };
                 let status_ok = match expect_status {
                     Some(exp) => status == exp,
                     None => (200..300).contains(&status),
                 };
-                let body_ok = match &body_contains {
-                    Some(needle) => body.contains(needle),
-                    None => true,
-                };
-                if status_ok && body_ok {
-                    let summary = format!("HTTP endpoint ready: {url} (status {status})");
-                    rt.append_output_lines(&watch_id, vec![summary.clone()], Some(summary.clone()));
-                    let _ = fire_tx
-                        .send(TargetTrigger {
-                            reason: WakeupReason::HttpReady,
-                            summary,
-                            payload: json!({"url": url, "status": status, "body_preview": truncate_str(&body, 2000), }),
-                            exit_code: None,
-                            suggested_next_action: None,
-                        })
-                        .await;
-                    return;
+                if status_ok {
+                    if let Some(ref needle) = body_contains {
+                        let body = match resp.text().await {
+                            Ok(text) => text,
+                            Err(err) => {
+                                tracing::warn!(
+                                    watch_id = %watch_id,
+                                    status = status,
+                                    error = %err,
+                                    "WatchRuntime HTTP target response body read failed; retrying with backoff"
+                                );
+                                unchanged_ticks = unchanged_ticks.saturating_add(1);
+                                let sleep_dur = exponential_poll_backoff(
+                                    interval,
+                                    unchanged_ticks,
+                                    Duration::from_secs(30),
+                                );
+                                tokio::time::sleep(sleep_dur).await;
+                                continue;
+                            }
+                        };
+                        if body.contains(needle) {
+                            let summary = format!("HTTP endpoint ready: {url} (status {status})");
+                            rt.append_output_lines(
+                                &watch_id,
+                                vec![summary.clone()],
+                                Some(summary.clone()),
+                            );
+                            let _ = fire_tx
+                                .send(TargetTrigger {
+                                    reason: WakeupReason::HttpReady,
+                                    summary,
+                                    payload: json!({"url": url, "status": status, "body_preview": truncate_str(&body, 2000), }),
+                                    exit_code: None,
+                                    suggested_next_action: None,
+                                })
+                                .await;
+                            return;
+                        }
+                    } else {
+                        // Status satisfied and no body match required: skip downloading body entirely.
+                        let summary = format!("HTTP endpoint ready: {url} (status {status})");
+                        rt.append_output_lines(
+                            &watch_id,
+                            vec![summary.clone()],
+                            Some(summary.clone()),
+                        );
+                        let _ = fire_tx
+                            .send(TargetTrigger {
+                                reason: WakeupReason::HttpReady,
+                                summary,
+                                payload: json!({"url": url, "status": status, "body_preview": "" }),
+                                exit_code: None,
+                                suggested_next_action: None,
+                            })
+                            .await;
+                        return;
+                    }
+                }
+                if last_status == Some(status) {
+                    unchanged_ticks = unchanged_ticks.saturating_add(1);
+                } else {
+                    last_status = Some(status);
+                    unchanged_ticks = 0;
                 }
             }
             Err(err) => {
                 consecutive_errs = consecutive_errs.saturating_add(1);
+                if last_status.is_none() && consecutive_errs > 1 {
+                    unchanged_ticks = unchanged_ticks.saturating_add(1);
+                } else {
+                    last_status = None;
+                    unchanged_ticks = 0;
+                }
                 if wake_on_error && consecutive_errs >= 3 {
                     let summary =
                         format!("HTTP endpoint error ({consecutive_errs}x): {url} — {err}");
@@ -2243,7 +2322,9 @@ async fn observe_http_target(
                 }
             }
         }
-        tokio::time::sleep(interval).await;
+        let sleep_dur =
+            exponential_poll_backoff(interval, unchanged_ticks, Duration::from_secs(30));
+        tokio::time::sleep(sleep_dur).await;
     }
 }
 
@@ -2289,5 +2370,24 @@ fn truncate_str(text: &str, max_chars: usize) -> String {
         let mut s: String = text.chars().take(max_chars.saturating_sub(1)).collect();
         s.push('…');
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_exponential_poll_backoff_progression_and_30s_cap() {
+        let base = Duration::from_secs(1);
+        let cap = Duration::from_secs(30);
+        assert_eq!(exponential_poll_backoff(base, 0, cap), Duration::from_secs(1));
+        assert_eq!(exponential_poll_backoff(base, 1, cap), Duration::from_secs(1));
+        assert_eq!(exponential_poll_backoff(base, 2, cap), Duration::from_secs(2));
+        assert_eq!(exponential_poll_backoff(base, 3, cap), Duration::from_secs(4));
+        assert_eq!(exponential_poll_backoff(base, 4, cap), Duration::from_secs(8));
+        assert_eq!(exponential_poll_backoff(base, 5, cap), Duration::from_secs(16));
+        assert_eq!(exponential_poll_backoff(base, 6, cap), Duration::from_secs(30));
+        assert_eq!(exponential_poll_backoff(base, 20, cap), Duration::from_secs(30));
     }
 }

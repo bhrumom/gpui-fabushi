@@ -903,6 +903,7 @@ struct ComposerTextElement {
     is_focused: bool,
     show_caret: bool,
     caret_color: Rgba,
+    allow_auto_expand: bool,
     currently_expanded: bool,
     scroll_props: Option<ComposerEditorScrollProps>,
     on_set_cursor: Option<Box<dyn Fn(usize, bool, &mut Window, &mut App)>>,
@@ -950,7 +951,10 @@ impl Element for ComposerTextElement {
             if h > 1.0 {
                 props.measured_height.set(h);
             }
-            if !self.currently_expanded && h >= OPENBOT_COMPOSER_WRAP_THRESHOLD_PX {
+            if self.allow_auto_expand
+                && !self.currently_expanded
+                && h >= OPENBOT_COMPOSER_WRAP_THRESHOLD_PX
+            {
                 window.refresh();
             }
             if props.scroll_caret_into_view {
@@ -1518,6 +1522,7 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                 is_focused,
                 show_caret: is_focused && selection.is_none(),
                 caret_color,
+                allow_auto_expand: is_apple,
                 currently_expanded: is_expanded,
                 scroll_props: editor_scroll.clone(),
                 on_set_cursor: Some(on_set_cursor),

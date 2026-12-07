@@ -200,6 +200,27 @@ impl GrokPersonaState {
         }
     }
 
+    /// Returns `true` only for active transient work/motion states that warrant continuous
+    /// frame ticks; static resting and emotional states render at 0 FPS unless an impulse is active.
+    pub const fn needs_continuous_animation(self) -> bool {
+        matches!(
+            self,
+            Self::Thinking
+                | Self::Working
+                | Self::Writing
+                | Self::Searching
+                | Self::Loading
+                | Self::Spawning
+                | Self::Orbit
+                | Self::Radar
+                | Self::Progress
+                | Self::Dictating
+                | Self::Sending
+                | Self::Receiving
+                | Self::Uploading
+        )
+    }
+
     /// Returns the 39-entry physical bob, tilt, and eye scale spec from `character.tsx`.
     pub fn motion(self) -> GrokMotionSpec {
         match self {
@@ -1164,7 +1185,7 @@ fn paint_grok_avatar(
     let colors = resolve_body_colors(&props.source_id, &props.color, props.surface_bg_rgb);
     let motion = props.state.motion();
     let id_hash = grok_shipped_hash(&props.source_id);
-    let window_focused = window.is_window_active() || window.is_window_hovered();
+    let window_focused = window.is_window_active();
 
     let (bob, bounce, spin_deg, blink_scale, gx, gy) = if props.paused || !window_focused {
         (0.0_f32, 0.0_f32, 0.0_f32, 1.0_f32, 0.0_f32, 0.0_f32)
@@ -1172,7 +1193,7 @@ fn paint_grok_avatar(
         let now = Instant::now();
         let elapsed_ms = now.saturating_duration_since(engine_epoch()).as_secs_f64() * 1000.0;
         let (spin_deg, bounce, impulse_active) = sample_impulses(&props.source_id, now);
-        let is_actively_animating = props.state != GrokPersonaState::Idle || impulse_active;
+        let is_actively_animating = props.state.needs_continuous_animation() || impulse_active;
 
         let amp = if !is_actively_animating {
             0.0

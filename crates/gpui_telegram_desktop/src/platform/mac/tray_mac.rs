@@ -61,6 +61,9 @@ pub struct TrayMacMac {
     #[cfg(target_os = "macos")]
     #[serde(skip)]
     native_slot_id: u64,
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    last_native_sync_fingerprint: Option<u64>,
 }
 
 fn default_allow_remote() -> bool {
@@ -100,6 +103,8 @@ impl TrayMacMac {
             online_devices: Vec::new(),
             #[cfg(target_os = "macos")]
             native_slot_id: 0,
+            #[cfg(target_os = "macos")]
+            last_native_sync_fingerprint: None,
         }
     }
 
@@ -112,7 +117,10 @@ impl TrayMacMac {
     pub fn destroy_icon(&mut self) -> Result<()> {
         self.has_icon = false;
         #[cfg(target_os = "macos")]
-        mac_native::destroy_status_item(&mut self.native_slot_id);
+        {
+            self.last_native_sync_fingerprint = None;
+            mac_native::destroy_status_item(&mut self.native_slot_id);
+        }
         Ok(())
     }
 
@@ -333,6 +341,43 @@ impl TrayMacMac {
         )
     }
 
+    /// Atomically updates both remote-control status and Quick Connect online devices,
+    /// rebuilding the menu and syncing native AppKit `NSStatusItem` at most once when changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_remote_control_state_and_devices(
+        &mut self,
+        is_online: bool,
+        controlled_count: usize,
+        controlled_by_ai: bool,
+        allow_remote_control: bool,
+        assist_id: impl Into<String>,
+        assist_code: Option<String>,
+        lang: &str,
+        devices: Vec<TrayQuickDevice>,
+    ) {
+        let assist_id = assist_id.into();
+        if !self.actions.is_empty()
+            && self.is_online == is_online
+            && self.controlled_count == controlled_count
+            && self.controlled_by_ai == controlled_by_ai
+            && self.allow_remote_control == allow_remote_control
+            && self.assist_id == assist_id
+            && self.assist_code == assist_code
+            && self.language_id == lang
+            && self.online_devices == devices
+        {
+            return;
+        }
+        self.is_online = is_online;
+        self.controlled_count = controlled_count;
+        self.controlled_by_ai = controlled_by_ai;
+        self.allow_remote_control = allow_remote_control;
+        self.assist_id = assist_id;
+        self.assist_code = assist_code;
+        self.online_devices = devices;
+        self.configure_fabushi_remote_menu(lang);
+    }
+
     /// Updates online/controlled/assist telemetry and refreshes native macOS status bar item + menu
     /// only when state actually changed (or menu has not yet been populated).
     #[allow(clippy::too_many_arguments)]
@@ -463,14 +508,44 @@ impl TrayMacMac {
     fn sync_native_tray(&mut self) {
         #[cfg(target_os = "macos")]
         {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+
             let (title, tooltip) = self.status_bar_title_and_tooltip();
             let is_zh = self.language_id.starts_with("zh");
+            let controlled = self.controlled_count > 0;
+            let ready = self.allow_remote_control && self.is_online;
+
+            let mut h = DefaultHasher::new();
+            title.hash(&mut h);
+            tooltip.hash(&mut h);
+            controlled.hash(&mut h);
+            ready.hash(&mut h);
+            is_zh.hash(&mut h);
+            self.actions.len().hash(&mut h);
+            for act in &self.actions {
+                act.id.hash(&mut h);
+                act.title.hash(&mut h);
+                act.is_separator.hash(&mut h);
+                act.is_enabled.hash(&mut h);
+            }
+            self.online_devices.len().hash(&mut h);
+            for dev in &self.online_devices {
+                dev.node_id.hash(&mut h);
+                dev.display_name.hash(&mut h);
+                dev.transport_label.hash(&mut h);
+            }
+            let fp = h.finish();
+            if self.native_slot_id != 0 && self.last_native_sync_fingerprint == Some(fp) {
+                return;
+            }
+            self.last_native_sync_fingerprint = Some(fp);
             mac_native::sync_status_item(
                 &mut self.native_slot_id,
                 &title,
                 &tooltip,
-                self.controlled_count > 0,
-                self.allow_remote_control && self.is_online,
+                controlled,
+                ready,
                 is_zh,
                 &self.actions,
                 &self.online_devices,

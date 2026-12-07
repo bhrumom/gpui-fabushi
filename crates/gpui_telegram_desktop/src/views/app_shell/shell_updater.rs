@@ -48,7 +48,7 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Spawns a periodic background updater loop (initial 2s delay, then every 30 minutes).
+    /// Spawns a periodic background updater loop (initial 2s delay, then every 4 hours).
     pub(crate) fn spawn_auto_update_loop(&self, cx: &mut Context<Self>) {
         cx.spawn(
             async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -70,7 +70,7 @@ impl AppShell {
                         break;
                     }
                     app.background_executor()
-                        .timer(Duration::from_secs(1800))
+                        .timer(Duration::from_secs(14_400))
                         .await;
                 }
             },

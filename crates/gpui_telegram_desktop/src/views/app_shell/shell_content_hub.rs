@@ -3910,7 +3910,7 @@ impl AppShell {
                                 return false;
                             };
                             if !s.needs_realtime_ticks() {
-                                return s.snapshot().status == GameStatus::Paused;
+                                return false;
                             }
                             let prev_status = s.snapshot().status;
                             let next = s.step(tick_ms);
@@ -3927,7 +3927,7 @@ impl AppShell {
                                 }
                             }
                             hcx.notify();
-                            matches!(next.status, GameStatus::Playing | GameStatus::Paused)
+                            next.status == GameStatus::Playing
                         });
                         if let Some((cid, req)) = emit_state {
                             shell.upsert_creation_state_fenced(cid, req, cx);

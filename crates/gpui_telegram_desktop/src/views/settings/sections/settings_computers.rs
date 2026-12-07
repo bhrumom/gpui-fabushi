@@ -33,8 +33,9 @@ use crate::components::macos_permission_modal::render_gemini_permission_modal;
 use crate::components::ui::TextInputController;
 use crate::i18n::tr_str;
 use crate::platform::mac::macos_permissions_drag::{
-    ScreenPermissionState, cached_permissions_snapshot, permissions_snapshot_generation,
-    request_permissions_refresh,
+    MacPermissionsSnapshot, ScreenPermissionState, cached_permissions_snapshot,
+    clear_active_permission_setup, has_active_permission_setup, permissions_event_notify,
+    permissions_snapshot_generation, request_permissions_refresh,
 };
 use crate::theme::palette::TdesktopThemePalette;
 use crate::views::computer_workbench::decode_data_url_image;
@@ -206,6 +207,9 @@ pub struct SettingsComputersSections {
     pub palette: TdesktopThemePalette,
     pub language_id: String,
     pub standalone_mode: bool,
+    /// Explicitly driven by `AppShell` and `SettingsRouter` so background poll loops
+    /// stop completely (0.00 Hz) whenever Remote Hub / Settings -> Computers is hidden.
+    pub panel_visible: bool,
     pub account_label: String,
     pub page: SettingsComputersPage,
     pub overview_tab: SettingsComputersTab,
@@ -269,6 +273,7 @@ pub struct SettingsComputersSections {
 
     // macOS permission setup modal & live polling state
     pub permission_modal_open: bool,
+    panel_visibility_notify: Arc<tokio::sync::Notify>,
     permission_poll_started: bool,
     assist_countdown_started: bool,
     last_perm_gen: u64,
@@ -286,6 +291,7 @@ impl SettingsComputersSections {
             palette,
             language_id: lang.to_string(),
             standalone_mode: false,
+            panel_visible: false,
             account_label: String::new(),
             page: SettingsComputersPage::Overview,
             overview_tab: SettingsComputersTab::MyDevices,
@@ -340,6 +346,7 @@ impl SettingsComputersSections {
             input_agent_url: None,
             input_workdir: None,
             permission_modal_open: false,
+            panel_visibility_notify: Arc::new(tokio::sync::Notify::new()),
             permission_poll_started: false,
             assist_countdown_started: false,
             last_perm_gen: 0,
@@ -352,16 +359,59 @@ impl SettingsComputersSections {
         }
     }
 
+    /// Updates explicit panel visibility from `AppShell` / `SettingsRouter`.
+    /// When hidden (`false`), wakes and stops both permission-probe and assist-countdown tasks
+    /// completely (`0.00 Hz`) and expires transient setup windows. When shown (`true`), performs
+    /// a single on-enter permission check if needed and re-arms active UI loops.
+    pub fn set_panel_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let changed = self.panel_visible != visible;
+        self.panel_visible = visible;
+        if changed {
+            self.panel_visibility_notify.notify_waiters();
+        }
+        if visible {
+            if changed
+                && cfg!(target_os = "macos")
+                && !cfg!(test)
+                && std::env::var_os("GPUI_OFFLINE_TEST").is_none()
+            {
+                let snap = cached_permissions_snapshot();
+                if snap.any_missing() || snap.hud_visible {
+                    request_permissions_refresh(true);
+                }
+            }
+            self.ensure_permission_poll_loop(cx);
+            self.ensure_assist_countdown_ticker(cx);
+        } else if !self.permission_modal_open {
+            clear_active_permission_setup();
+        }
+    }
+
+    pub(crate) fn should_keep_permission_poll_alive(&self, snap: &MacPermissionsSnapshot) -> bool {
+        self.panel_visible || self.permission_modal_open || snap.hud_visible
+    }
+
+    pub(crate) fn should_run_assist_countdown(&self) -> bool {
+        self.panel_visible
+            && self.standalone_mode
+            && self.page == SettingsComputersPage::Overview
+            && self.overview_tab == SettingsComputersTab::RemoteAssist
+            && self.assist_config.as_ref().is_some_and(|c| {
+                c.code_mode == AssistCodeMode::Temporary && c.expires_at_ms.is_some()
+            })
+    }
+
     fn ensure_permission_poll_loop(&mut self, cx: &mut Context<Self>) {
+        let init_snap = cached_permissions_snapshot();
         if self.permission_poll_started
             || !cfg!(target_os = "macos")
             || cfg!(test)
             || std::env::var_os("GPUI_OFFLINE_TEST").is_some()
+            || !self.should_keep_permission_poll_alive(&init_snap)
         {
             return;
         }
         self.permission_poll_started = true;
-        let init_snap = cached_permissions_snapshot();
         self.last_perm_gen = permissions_snapshot_generation();
         self.last_perm_screen_state = init_snap.screen_state;
         self.last_perm_ax_active = init_snap.accessibility_granted;
@@ -373,54 +423,74 @@ impl SettingsComputersSections {
             request_permissions_refresh(true);
         }
 
+        let perm_notify = permissions_event_notify();
+        let vis_notify = Arc::clone(&self.panel_visibility_notify);
+
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let mut next_delay = Duration::from_millis(450);
+            enum PermWaitMode {
+                Stop,
+                ActiveSetup(Duration),
+                ParkUntilEvent,
+            }
+
             loop {
-                app.background_executor().timer(next_delay).await;
-                let delay_opt = weak
+                let perm_fut = perm_notify.notified();
+                let vis_fut = vis_notify.notified();
+                tokio::pin!(perm_fut);
+                tokio::pin!(vis_fut);
+                perm_fut.as_mut().enable();
+                vis_fut.as_mut().enable();
+
+                let mode = weak
                     .update(app, |this, cx| {
                         let before_snap = cached_permissions_snapshot();
-                        let perm_ui_visible = this.permission_modal_open
-                            || !this.standalone_mode
-                            || (this.page == SettingsComputersPage::Overview
-                                && this.overview_tab == SettingsComputersTab::MyDevices);
-                        let needs_fast_poll =
-                            (perm_ui_visible && before_snap.any_missing()) || before_snap.hud_visible;
-                        if perm_ui_visible || before_snap.hud_visible {
-                            if before_snap.any_missing() || before_snap.hud_visible {
-                                request_permissions_refresh(false);
-                            }
-                            let snap = cached_permissions_snapshot();
-                            let perm_gen = permissions_snapshot_generation();
-                            if perm_gen != this.last_perm_gen
-                                || snap.screen_state != this.last_perm_screen_state
-                                || snap.accessibility_granted != this.last_perm_ax_active
-                                || snap.hud_visible != this.last_perm_hud_visible
-                                || snap.stale_screen_suspected != this.last_perm_stale_screen
-                                || snap.stale_ax_suspected != this.last_perm_stale_ax
-                                || snap.last_drag_seq != this.last_perm_drag_seq
-                            {
-                                this.last_perm_gen = perm_gen;
-                                this.last_perm_screen_state = snap.screen_state;
-                                this.last_perm_ax_active = snap.accessibility_granted;
-                                this.last_perm_hud_visible = snap.hud_visible;
-                                this.last_perm_stale_screen = snap.stale_screen_suspected;
-                                this.last_perm_stale_ax = snap.stale_ax_suspected;
-                                this.last_perm_drag_seq = snap.last_drag_seq;
-                                cx.notify();
-                            }
+                        if !this.should_keep_permission_poll_alive(&before_snap) {
+                            this.permission_poll_started = false;
+                            return PermWaitMode::Stop;
                         }
-                        if needs_fast_poll {
-                            Duration::from_millis(450)
+                        let active_setup =
+                            before_snap.hud_visible || has_active_permission_setup();
+                        if active_setup {
+                            request_permissions_refresh(false);
+                        }
+                        let snap = cached_permissions_snapshot();
+                        let perm_gen = permissions_snapshot_generation();
+                        if perm_gen != this.last_perm_gen
+                            || snap.screen_state != this.last_perm_screen_state
+                            || snap.accessibility_granted != this.last_perm_ax_active
+                            || snap.hud_visible != this.last_perm_hud_visible
+                            || snap.stale_screen_suspected != this.last_perm_stale_screen
+                            || snap.stale_ax_suspected != this.last_perm_stale_ax
+                            || snap.last_drag_seq != this.last_perm_drag_seq
+                        {
+                            this.last_perm_gen = perm_gen;
+                            this.last_perm_screen_state = snap.screen_state;
+                            this.last_perm_ax_active = snap.accessibility_granted;
+                            this.last_perm_hud_visible = snap.hud_visible;
+                            this.last_perm_stale_screen = snap.stale_screen_suspected;
+                            this.last_perm_stale_ax = snap.stale_ax_suspected;
+                            this.last_perm_drag_seq = snap.last_drag_seq;
+                            cx.notify();
+                        }
+                        if active_setup {
+                            PermWaitMode::ActiveSetup(Duration::from_millis(1_500))
                         } else {
-                            Duration::from_secs(10)
+                            PermWaitMode::ParkUntilEvent
                         }
                     })
-                    .ok();
-                let Some(d) = delay_opt else {
-                    break;
-                };
-                next_delay = d;
+                    .unwrap_or(PermWaitMode::Stop);
+
+                match mode {
+                    PermWaitMode::Stop => break,
+                    PermWaitMode::ActiveSetup(delay) => {
+                        let timer = std::pin::pin!(app.background_executor().timer(delay));
+                        let event_fut = futures::future::select(perm_fut, vis_fut);
+                        let _ = futures::future::select(timer, event_fut).await;
+                    }
+                    PermWaitMode::ParkUntilEvent => {
+                        let _ = futures::future::select(perm_fut, vis_fut).await;
+                    }
+                }
             }
         })
         .detach();
@@ -430,35 +500,33 @@ impl SettingsComputersSections {
         if self.assist_countdown_started
             || cfg!(test)
             || std::env::var_os("GPUI_OFFLINE_TEST").is_some()
+            || !self.should_run_assist_countdown()
         {
             return;
         }
         self.assist_countdown_started = true;
+        let vis_notify = Arc::clone(&self.panel_visibility_notify);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let mut delay = Duration::from_secs(1);
             loop {
-                app.background_executor().timer(delay).await;
-                let next = weak
+                let vis_fut = vis_notify.notified();
+                tokio::pin!(vis_fut);
+                vis_fut.as_mut().enable();
+                let timer = std::pin::pin!(app.background_executor().timer(Duration::from_secs(1)));
+                let _ = futures::future::select(timer, vis_fut).await;
+                let keep = weak
                     .update(app, |this, cx| {
-                        let visible = this.standalone_mode
-                            && this.page == SettingsComputersPage::Overview
-                            && this.overview_tab == SettingsComputersTab::RemoteAssist
-                            && this.assist_config.as_ref().is_some_and(|c| {
-                                c.code_mode == AssistCodeMode::Temporary
-                                    && c.expires_at_ms.is_some()
-                            });
-                        if visible {
+                        if this.should_run_assist_countdown() {
                             cx.notify();
-                            Duration::from_secs(1)
+                            true
                         } else {
-                            Duration::from_secs(5)
+                            this.assist_countdown_started = false;
+                            false
                         }
                     })
-                    .ok();
-                let Some(d) = next else {
+                    .unwrap_or(false);
+                if !keep {
                     break;
-                };
-                delay = d;
+                }
             }
         })
         .detach();
@@ -871,6 +939,7 @@ impl SettingsComputersSections {
 
 impl Render for SettingsComputersSections {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.panel_visible = true;
         self.ensure_form_inputs(cx);
         self.ensure_permission_poll_loop(cx);
         self.ensure_assist_countdown_ticker(cx);
@@ -1074,5 +1143,39 @@ mod tests {
             "en",
         );
         assert!(key_msg.contains("Meta+c") && !key_msg.contains("None"));
+    }
+
+    #[std::prelude::v1::test]
+    fn test_hidden_panel_stops_permission_and_assist_loops() {
+        let pal = TdesktopThemePalette::default();
+        let mut sc = SettingsComputersSections::new_live(pal, "zh-CN");
+        let hidden_snap = cached_permissions_snapshot();
+
+        // Hidden by default -> neither permission poller nor assist countdown should stay alive!
+        assert!(!sc.panel_visible);
+        assert!(!sc.should_keep_permission_poll_alive(&hidden_snap));
+
+        sc.standalone_mode = true;
+        sc.overview_tab = SettingsComputersTab::RemoteAssist;
+        sc.assist_config = Some(RemoteAssistConfigDto {
+            assist_id: "482910375".into(),
+            allow_assist: true,
+            code_mode: AssistCodeMode::Temporary,
+            current_code: Some("123456".into()),
+            expires_at_ms: Some(1_900_000_000_000),
+        });
+        assert!(
+            !sc.should_run_assist_countdown(),
+            "assist countdown MUST NOT tick while Remote Hub panel is hidden"
+        );
+
+        sc.panel_visible = true;
+        assert!(sc.should_keep_permission_poll_alive(&hidden_snap));
+        assert!(sc.should_run_assist_countdown());
+
+        // Switching back to Chats (panel_visible=false) immediately disarms both loops.
+        sc.panel_visible = false;
+        assert!(!sc.should_keep_permission_poll_alive(&hidden_snap));
+        assert!(!sc.should_run_assist_countdown());
     }
 }

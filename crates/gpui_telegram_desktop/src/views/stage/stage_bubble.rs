@@ -510,28 +510,98 @@ fn make_row_height_probe_canvas(
     .size_full()
 }
 
+const MAX_SHAPED_LINE_WIDTH_CACHE: usize = 512;
+const MAX_BUBBLE_WIDTH_CACHE: usize = 1024;
+
+struct BoundedLruMap<K, V> {
+    entries: HashMap<K, (V, u64)>,
+    tick: u64,
+    cap: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V: Copy> BoundedLruMap<K, V> {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(cap.min(256)),
+            tick: 0,
+            cap,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let next_tick = self.tick.wrapping_add(1);
+        if let Some((val, last_used)) = self.entries.get_mut(key) {
+            *last_used = next_tick;
+            let out = *val;
+            self.tick = next_tick;
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if self.entries.len() >= self.cap && !self.entries.contains_key(&key) {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(&k, _)| k)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(key, (val, tick));
+    }
+}
+
 fn measure_single_line_width_px(
     text: &str,
     font_px: f32,
     weight: FontWeight,
     window: &Window,
 ) -> f32 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
     if text.is_empty() {
         return 0.0;
     }
+    let style = window.text_style();
+    let cache_key = {
+        let mut h = DefaultHasher::new();
+        style.font_family.as_ref().hash(&mut h);
+        text.hash(&mut h);
+        (h.finish(), text.len(), font_px.to_bits(), weight.0.to_bits())
+    };
+    thread_local! {
+        static SINGLE_LINE_WIDTH_CACHE: RefCell<BoundedLruMap<(u64, usize, u32, u32), f32>> =
+            RefCell::new(BoundedLruMap::with_capacity(MAX_SHAPED_LINE_WIDTH_CACHE));
+    }
+    if let Some(cached) = SINGLE_LINE_WIDTH_CACHE.with(|c| c.borrow_mut().get(&cache_key)) {
+        return cached;
+    }
+
     let mut clean = String::new();
     push_sanitized_no_breaks(&mut clean, text);
-    if clean.is_empty() {
-        return 0.0;
-    }
-    let mut style = window.text_style();
-    style.font_weight = weight;
-    let run = style.to_run(clean.len());
-    let shaped =
-        window
-            .text_system()
-            .shape_line(SharedString::from(clean), px(font_px), &[run], None);
-    f32::from(shaped.width).ceil()
+    let width = if clean.is_empty() {
+        0.0
+    } else {
+        let mut run_style = style;
+        run_style.font_weight = weight;
+        let run = run_style.to_run(clean.len());
+        let shaped = window.text_system().shape_line(
+            SharedString::from(clean),
+            px(font_px),
+            &[run],
+            None,
+        );
+        f32::from(shaped.width).ceil()
+    };
+    SINGLE_LINE_WIDTH_CACHE.with(|c| c.borrow_mut().insert(cache_key, width));
+    width
 }
 
 fn measure_rich_line_width_px(
@@ -542,10 +612,49 @@ fn measure_rich_line_width_px(
     msg_id: u64,
     window: &Window,
 ) -> f32 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
     if segs.is_empty() {
         return 0.0;
     }
     let base_style = window.text_style();
+    let cache_key = {
+        let mut h = DefaultHasher::new();
+        base_style.font_family.as_ref().hash(&mut h);
+        for (seg_idx, seg) in segs.iter().enumerate() {
+            seg.flags.bold.hash(&mut h);
+            seg.flags.italic.hash(&mut h);
+            seg.flags.code.hash(&mut h);
+            seg.flags.spoiler.hash(&mut h);
+            if seg.flags.spoiler {
+                let sid = seg.spoiler_id.unwrap_or(seg_idx);
+                let revealed = revealed_spoilers.contains(&(msg_id, sid));
+                revealed.hash(&mut h);
+                if revealed {
+                    seg.text.hash(&mut h);
+                } else {
+                    seg.text.chars().count().clamp(4, 18).hash(&mut h);
+                }
+            } else {
+                seg.text.hash(&mut h);
+            }
+        }
+        (
+            h.finish(),
+            segs.len(),
+            font_px.to_bits(),
+            default_weight.0.to_bits(),
+        )
+    };
+    thread_local! {
+        static RICH_LINE_WIDTH_CACHE: RefCell<BoundedLruMap<(u64, usize, u32, u32), f32>> =
+            RefCell::new(BoundedLruMap::with_capacity(MAX_SHAPED_LINE_WIDTH_CACHE));
+    }
+    if let Some(cached) = RICH_LINE_WIDTH_CACHE.with(|c| c.borrow_mut().get(&cache_key)) {
+        return cached;
+    }
+
     let mut full = String::new();
     let mut runs = Vec::new();
     for (seg_idx, seg) in segs.iter().enumerate() {
@@ -587,14 +696,19 @@ fn measure_rich_line_width_px(
             runs.push(style.to_run(seg_len));
         }
     }
-    if full.is_empty() || runs.is_empty() {
-        return 0.0;
-    }
-    let shaped =
-        window
-            .text_system()
-            .shape_line(SharedString::from(full), px(font_px), &runs, None);
-    f32::from(shaped.width).ceil()
+    let width = if full.is_empty() || runs.is_empty() {
+        0.0
+    } else {
+        let shaped = window.text_system().shape_line(
+            SharedString::from(full),
+            px(font_px),
+            &runs,
+            None,
+        );
+        f32::from(shaped.width).ceil()
+    };
+    RICH_LINE_WIDTH_CACHE.with(|c| c.borrow_mut().insert(cache_key, width));
+    width
 }
 
 /// Computes `(inner_content_width, outer_bubble_width)` for media/album/animation/document bubbles.
@@ -653,7 +767,6 @@ fn compute_definite_bubble_width(
     eff_max_w: f32,
     window: &Window,
 ) -> Option<f32> {
-    use std::cell::RefCell;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
@@ -667,9 +780,8 @@ fn compute_definite_bubble_width(
 
     let is_apple = palette.is_apple_style();
     let font_px = palette.scaled_px(palette.font_size_px as f32);
-    let cache_key = {
+    let content_hash = {
         let mut h = DefaultHasher::new();
-        msg.id.hash(&mut h);
         match &msg.content {
             MessageContent::Text { text, is_edited } => {
                 0u8.hash(&mut h);
@@ -689,19 +801,6 @@ fn compute_definite_bubble_width(
             }
             _ => {}
         }
-        msg.timestamp.hash(&mut h);
-        if group.show_sender_name && !is_outgoing {
-            msg.sender_name.hash(&mut h);
-        }
-        group.show_sender_name.hash(&mut h);
-        is_outgoing.hash(&mut h);
-        is_apple.hash(&mut h);
-        lang_id.starts_with("zh").hash(&mut h);
-        font_px.to_bits().hash(&mut h);
-        palette.scaled_px(10.5).to_bits().hash(&mut h);
-        eff_min_w.to_bits().hash(&mut h);
-        eff_max_w.to_bits().hash(&mut h);
-        msg.reactions.len().hash(&mut h);
         if let Some(ref reply) = msg.reply_to {
             reply.sender_name.hash(&mut h);
             reply.snippet.hash(&mut h);
@@ -715,14 +814,31 @@ fn compute_definite_bubble_width(
             }
         }
         if let Some(m) = meta {
-            m.webpage.is_some().hash(&mut h);
-            m.show_translation.hash(&mut h);
-            m.edit_date.is_some().hash(&mut h);
-            m.views_count.hash(&mut h);
             if let Some(ref fwd) = m.forward_from {
                 fwd.sender_name.hash(&mut h);
             }
             m.entities.hash(&mut h);
+        }
+        h.finish()
+    };
+    let flags_hash = {
+        let mut h = DefaultHasher::new();
+        msg.timestamp.hash(&mut h);
+        if group.show_sender_name && !is_outgoing {
+            msg.sender_name.hash(&mut h);
+        }
+        group.show_sender_name.hash(&mut h);
+        is_outgoing.hash(&mut h);
+        is_apple.hash(&mut h);
+        lang_id.starts_with("zh").hash(&mut h);
+        palette.scaled_px(10.5).to_bits().hash(&mut h);
+        eff_min_w.to_bits().hash(&mut h);
+        msg.reactions.len().hash(&mut h);
+        if let Some(m) = meta {
+            m.webpage.is_some().hash(&mut h);
+            m.show_translation.hash(&mut h);
+            m.edit_date.is_some().hash(&mut h);
+            m.views_count.hash(&mut h);
         }
         let mut spoiler_count = 0u32;
         let mut spoiler_xor = 0u64;
@@ -734,22 +850,21 @@ fn compute_definite_bubble_width(
         }
         spoiler_count.hash(&mut h);
         spoiler_xor.hash(&mut h);
-        (
-            h.finish(),
-            match &msg.content {
-                MessageContent::Text { text, .. } => text.len(),
-                _ => 0,
-            },
-            eff_max_w.to_bits(),
-            font_px.to_bits(),
-        )
+        h.finish()
     };
+    let cache_key = (
+        msg.id,
+        content_hash,
+        font_px.to_bits(),
+        eff_max_w.to_bits(),
+        flags_hash,
+    );
 
     thread_local! {
-        static BUBBLE_WIDTH_CACHE: RefCell<HashMap<(u64, usize, u32, u32), Option<f32>>> =
-            RefCell::new(HashMap::with_capacity(256));
+        static BUBBLE_WIDTH_CACHE: RefCell<BoundedLruMap<(u64, u64, u32, u32, u64), Option<f32>>> =
+            RefCell::new(BoundedLruMap::with_capacity(MAX_BUBBLE_WIDTH_CACHE));
     }
-    if let Some(cached) = BUBBLE_WIDTH_CACHE.with(|c| c.borrow().get(&cache_key).copied()) {
+    if let Some(cached) = BUBBLE_WIDTH_CACHE.with(|c| c.borrow_mut().get(&cache_key)) {
         return cached;
     }
 
@@ -765,13 +880,7 @@ fn compute_definite_bubble_width(
         eff_max_w,
         window,
     );
-    BUBBLE_WIDTH_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() >= 1024 {
-            map.clear();
-        }
-        map.insert(cache_key, computed);
-    });
+    BUBBLE_WIDTH_CACHE.with(|c| c.borrow_mut().insert(cache_key, computed));
     computed
 }
 

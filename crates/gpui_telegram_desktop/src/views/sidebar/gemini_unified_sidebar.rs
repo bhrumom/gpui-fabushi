@@ -830,6 +830,7 @@ pub fn render_collapsed_gemini_sidebar_with_drop<V: 'static>(
                             .flex_col()
                             .items_center()
                             .gap(px(10.0))
+                            .opacity(0.84)
                             .children(fades.into_iter().map(move |alpha| {
                                 div()
                                     .w(px(36.0))
@@ -837,14 +838,7 @@ pub fn render_collapsed_gemini_sidebar_with_drop<V: 'static>(
                                     .rounded_full()
                                     .bg(skel_col)
                                     .opacity(alpha)
-                            }))
-                            .with_animation(
-                                "rail-dialogs-skeleton-pulse",
-                                Animation::new(std::time::Duration::from_millis(1200))
-                                    .repeat()
-                                    .with_easing(pulsating_between(0.45, 1.0)),
-                                |container, delta| container.opacity(delta),
-                            ),
+                            })),
                     )
                 })
                 .children(dialogs.iter().map(|(dialog, meta)| {

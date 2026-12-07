@@ -47,10 +47,15 @@ use std::{
     path::PathBuf,
     ptr::{self, NonNull},
     rc::Rc,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
     time::Duration,
 };
 use util::ResultExt;
+
+const IDLE_CLEAN_FRAMES_BEFORE_PAUSE: u8 = 2;
 
 const WINDOW_STATE_IVAR: &str = "windowState";
 
@@ -396,6 +401,25 @@ unsafe fn build_window_class(name: &'static str, superclass: &Class) -> *const C
     }
 }
 
+struct FrameWakeState {
+    display_link_running: AtomicBool,
+    idle_clean_frames: AtomicU8,
+}
+
+impl FrameWakeState {
+    fn new() -> Self {
+        Self {
+            display_link_running: AtomicBool::new(false),
+            idle_clean_frames: AtomicU8::new(0),
+        }
+    }
+
+    fn is_awake_and_clean(&self) -> bool {
+        self.display_link_running.load(Ordering::Acquire)
+            && self.idle_clean_frames.load(Ordering::Relaxed) == 0
+    }
+}
+
 struct MacWindowState {
     handle: AnyWindowHandle,
     executor: ForegroundExecutor,
@@ -403,6 +427,11 @@ struct MacWindowState {
     native_view: NonNull<Object>,
     blurred_view: Option<id>,
     display_link: Option<DisplayLink>,
+    display_link_id: Option<CGDirectDisplayID>,
+    display_link_running: bool,
+    idle_clean_frames: u8,
+    in_synchronous_frame: bool,
+    wake_state: Arc<FrameWakeState>,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> crate::DispatchEventResult>>,
@@ -437,6 +466,7 @@ struct MacWindowState {
 
 impl Drop for MacWindowState {
     fn drop(&mut self) {
+        self.stop_display_link();
         self.clear_pending_window_drag();
     }
 }
@@ -501,28 +531,117 @@ impl MacWindowState {
         }
     }
 
-    fn start_display_link(&mut self) {
-        self.stop_display_link();
+    fn is_visible(&self) -> bool {
         unsafe {
-            if !self
-                .native_window
+            self.native_window
                 .occlusionState()
                 .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
-            {
-                return;
-            }
-        }
-        let display_id = unsafe { display_id_for_screen(self.native_window.screen()) };
-        if let Some(mut display_link) =
-            DisplayLink::new(display_id, self.native_view.as_ptr() as *mut c_void, step).log_err()
-        {
-            display_link.start().log_err();
-            self.display_link = Some(display_link);
         }
     }
 
+    fn reset_idle_clean_frames(&mut self) {
+        self.idle_clean_frames = 0;
+        self.wake_state.idle_clean_frames.store(0, Ordering::Relaxed);
+    }
+
+    fn set_display_link_running(&mut self, running: bool) {
+        self.display_link_running = running;
+        self.wake_state
+            .display_link_running
+            .store(running, Ordering::Release);
+    }
+
+    fn request_frame_locked(&mut self) {
+        self.reset_idle_clean_frames();
+        if !self.in_synchronous_frame {
+            self.start_display_link();
+        }
+    }
+
+    fn start_display_link(&mut self) {
+        if !self.is_visible() || self.display_link_running {
+            return;
+        }
+        if self.display_link.is_none() {
+            let screen = unsafe { self.native_window.screen() };
+            if screen.is_null() {
+                return;
+            }
+            let display_id = unsafe { display_id_for_screen(screen) };
+            if let Some(display_link) =
+                DisplayLink::new(display_id, self.native_view.as_ptr() as *mut c_void, step)
+                    .log_err()
+            {
+                self.display_link = Some(display_link);
+                self.display_link_id = Some(display_id);
+            }
+        }
+        if let Some(display_link) = self.display_link.as_mut()
+            && display_link.start().log_err().is_some()
+        {
+            self.set_display_link_running(true);
+        }
+    }
+
+    fn pause_display_link(&mut self) {
+        if !self.display_link_running {
+            return;
+        }
+        if let Some(display_link) = self.display_link.as_mut() {
+            display_link.stop().log_err();
+        }
+        self.set_display_link_running(false);
+    }
+
     fn stop_display_link(&mut self) {
+        self.pause_display_link();
         self.display_link = None;
+        self.display_link_id = None;
+    }
+
+    fn update_display_link_for_current_screen(&mut self) {
+        let screen = unsafe { self.native_window.screen() };
+        if screen.is_null() {
+            self.pause_display_link();
+            return;
+        }
+        let display_id = unsafe { display_id_for_screen(screen) };
+        if self.display_link_id != Some(display_id) && self.display_link.is_some() {
+            self.pause_display_link();
+            let updated = self.display_link.as_mut().is_some_and(|display_link| {
+                display_link
+                    .set_current_display(display_id)
+                    .log_err()
+                    .is_some()
+            });
+            if updated {
+                self.display_link_id = Some(display_id);
+            } else {
+                self.stop_display_link();
+            }
+        }
+        self.request_frame_locked();
+    }
+
+    fn on_frame_completed(&mut self, idle: bool) {
+        if self.in_synchronous_frame {
+            if !idle {
+                self.reset_idle_clean_frames();
+            }
+            return;
+        }
+        if idle {
+            let count = self.idle_clean_frames.saturating_add(1);
+            self.idle_clean_frames = count;
+            self.wake_state
+                .idle_clean_frames
+                .store(count, Ordering::Relaxed);
+            if count >= IDLE_CLEAN_FRAMES_BEFORE_PAUSE {
+                self.pause_display_link();
+            }
+        } else {
+            self.reset_idle_clean_frames();
+        }
     }
 
     fn is_maximized(&self) -> bool {
@@ -593,7 +712,7 @@ impl MacWindowState {
 
 unsafe impl Send for MacWindowState {}
 
-pub(crate) struct MacWindow(Arc<Mutex<MacWindowState>>);
+pub(crate) struct MacWindow(Arc<Mutex<MacWindowState>>, Arc<FrameWakeState>);
 
 impl MacWindow {
     pub fn open(
@@ -710,53 +829,62 @@ impl MacWindow {
             let native_view = NSView::initWithFrame_(native_view, NSView::bounds(content_view));
             assert!(!native_view.is_null());
 
-            let mut window = Self(Arc::new(Mutex::new(MacWindowState {
-                handle,
-                executor,
-                native_window,
-                native_view: NonNull::new_unchecked(native_view),
-                blurred_view: None,
-                display_link: None,
-                renderer: renderer::new_renderer(
-                    renderer_context,
-                    native_window as *mut _,
-                    native_view as *mut _,
-                    bounds.size.map(|pixels| pixels.0),
-                    false,
-                ),
-                request_frame_callback: None,
-                event_callback: None,
-                activate_callback: None,
-                resize_callback: None,
-                moved_callback: None,
-                should_close_callback: None,
-                close_callback: None,
-                appearance_changed_callback: None,
-                input_handler: None,
-                last_key_equivalent: None,
-                synthetic_drag_counter: 0,
-                traffic_light_position: titlebar
-                    .as_ref()
-                    .and_then(|titlebar| titlebar.traffic_light_position),
-                transparent_titlebar: titlebar
-                    .as_ref()
-                    .is_none_or(|titlebar| titlebar.appears_transparent),
-                previous_modifiers_changed_event: None,
-                keystroke_for_do_command: None,
-                do_command_handled: None,
-                external_files_dragged: false,
-                first_mouse: false,
-                fullscreen_restore_bounds: Bounds::default(),
-                move_tab_to_new_window_callback: None,
-                merge_all_windows_callback: None,
-                select_next_tab_callback: None,
-                select_previous_tab_callback: None,
-                toggle_tab_bar_callback: None,
-                hit_test_window_control_callback: None,
-                pending_window_drag_event: None,
-                pending_window_drag_origin: None,
-                activated_least_once: false,
-            })));
+            let wake_state = Arc::new(FrameWakeState::new());
+            let mut window = Self(
+                Arc::new(Mutex::new(MacWindowState {
+                    handle,
+                    executor,
+                    native_window,
+                    native_view: NonNull::new_unchecked(native_view),
+                    blurred_view: None,
+                    display_link: None,
+                    display_link_id: None,
+                    display_link_running: false,
+                    idle_clean_frames: 0,
+                    in_synchronous_frame: false,
+                    wake_state: wake_state.clone(),
+                    renderer: renderer::new_renderer(
+                        renderer_context,
+                        native_window as *mut _,
+                        native_view as *mut _,
+                        bounds.size.map(|pixels| pixels.0),
+                        false,
+                    ),
+                    request_frame_callback: None,
+                    event_callback: None,
+                    activate_callback: None,
+                    resize_callback: None,
+                    moved_callback: None,
+                    should_close_callback: None,
+                    close_callback: None,
+                    appearance_changed_callback: None,
+                    input_handler: None,
+                    last_key_equivalent: None,
+                    synthetic_drag_counter: 0,
+                    traffic_light_position: titlebar
+                        .as_ref()
+                        .and_then(|titlebar| titlebar.traffic_light_position),
+                    transparent_titlebar: titlebar
+                        .as_ref()
+                        .is_none_or(|titlebar| titlebar.appears_transparent),
+                    previous_modifiers_changed_event: None,
+                    keystroke_for_do_command: None,
+                    do_command_handled: None,
+                    external_files_dragged: false,
+                    first_mouse: false,
+                    fullscreen_restore_bounds: Bounds::default(),
+                    move_tab_to_new_window_callback: None,
+                    merge_all_windows_callback: None,
+                    select_next_tab_callback: None,
+                    select_previous_tab_callback: None,
+                    toggle_tab_bar_callback: None,
+                    hit_test_window_control_callback: None,
+                    pending_window_drag_event: None,
+                    pending_window_drag_origin: None,
+                    activated_least_once: false,
+                })),
+                wake_state,
+            );
 
             (*native_window).set_ivar(
                 WINDOW_STATE_IVAR,
@@ -965,7 +1093,7 @@ impl Drop for MacWindow {
         let mut this = self.0.lock();
         this.renderer.destroy();
         let window = this.native_window;
-        this.display_link.take();
+        this.stop_display_link();
         unsafe {
             this.native_window.setDelegate_(nil);
         }
@@ -1339,6 +1467,7 @@ impl PlatformWindow for MacWindow {
                 }
             }
         }
+        this.request_frame_locked();
     }
 
     fn set_edited(&mut self, edited: bool) {
@@ -1507,6 +1636,30 @@ impl PlatformWindow for MacWindow {
     fn draw(&self, scene: &crate::Scene) {
         let mut this = self.0.lock();
         this.renderer.draw(scene);
+    }
+
+    fn request_frame(&self) {
+        if self.1.is_awake_and_clean() {
+            return;
+        }
+        self.0.lock().request_frame_locked();
+    }
+
+    fn request_frame_waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let weak_state = Arc::downgrade(&self.0);
+        let wake_state = self.1.clone();
+        Some(Arc::new(move || {
+            if wake_state.is_awake_and_clean() {
+                return;
+            }
+            if let Some(state) = weak_state.upgrade() {
+                state.lock().request_frame_locked();
+            }
+        }))
+    }
+
+    fn set_frame_idle(&self, idle: bool) {
+        self.0.lock().on_frame_completed(idle);
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -1749,6 +1902,7 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
     let Some(event) = event else {
         return NO;
     };
+    lock.request_frame_locked();
 
     let run_callback = |event: PlatformInput| -> BOOL {
         let mut callback = window_state.as_ref().lock().event_callback.take();
@@ -1998,6 +2152,7 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
         };
         let is_mouse_up = matches!(event, PlatformInput::MouseUp(_));
 
+        lock.request_frame_locked();
         let dispatch_result = if let Some(mut callback) = lock.event_callback.take() {
             drop(lock);
             let res = callback(event);
@@ -2077,23 +2232,19 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
 extern "C" fn window_did_change_occlusion_state(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let lock = &mut *window_state.lock();
-    unsafe {
-        if lock
-            .native_window
-            .occlusionState()
-            .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
-        {
-            lock.move_traffic_light();
-            lock.start_display_link();
-        } else {
-            lock.stop_display_link();
-        }
+    if lock.is_visible() {
+        lock.move_traffic_light();
+        lock.request_frame_locked();
+    } else {
+        lock.pause_display_link();
     }
 }
 
 extern "C" fn window_did_resize(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
-    window_state.as_ref().lock().move_traffic_light();
+    let mut lock = window_state.as_ref().lock();
+    lock.move_traffic_light();
+    lock.request_frame_locked();
 }
 
 extern "C" fn window_will_enter_fullscreen(this: &Object, _: Sel, _: id) {
@@ -2140,7 +2291,7 @@ extern "C" fn window_did_move(this: &Object, _: Sel, _: id) {
 extern "C" fn window_did_change_screen(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.start_display_link();
+    lock.update_display_link_for_current_screen();
 }
 
 extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) {
@@ -2181,18 +2332,21 @@ extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) 
             if let Some(mut callback) = lock.request_frame_callback.take() {
                 #[cfg(not(feature = "macos-blade"))]
                 lock.renderer.set_presents_with_transaction(true);
-                lock.stop_display_link();
+                lock.in_synchronous_frame = true;
+                lock.pause_display_link();
                 drop(lock);
                 callback(Default::default());
 
                 let mut lock = window_state.lock();
                 lock.request_frame_callback = Some(callback);
+                lock.in_synchronous_frame = false;
                 #[cfg(not(feature = "macos-blade"))]
                 lock.renderer.set_presents_with_transaction(false);
-                lock.start_display_link();
+                lock.request_frame_locked();
             }
         } else {
             lock.activated_least_once = true;
+            lock.request_frame_locked();
         }
     }
 
@@ -2268,8 +2422,12 @@ extern "C" fn view_did_change_backing_properties(this: &Object, _: Sel) {
         let scale_factor = lock.scale_factor();
         drop(lock);
         callback(content_size, scale_factor);
-        window_state.as_ref().lock().resize_callback = Some(callback);
-    };
+        let mut lock = window_state.as_ref().lock();
+        lock.resize_callback = Some(callback);
+        lock.request_frame_locked();
+    } else {
+        lock.request_frame_locked();
+    }
 }
 
 extern "C" fn set_frame_size(this: &Object, _: Sel, size: NSSize) {
@@ -2299,8 +2457,12 @@ extern "C" fn set_frame_size(this: &Object, _: Sel, size: NSSize) {
         let scale_factor = lock.scale_factor();
         drop(lock);
         callback(content_size, scale_factor);
-        window_state.lock().resize_callback = Some(callback);
-    };
+        let mut lock = window_state.lock();
+        lock.resize_callback = Some(callback);
+        lock.request_frame_locked();
+    } else {
+        lock.request_frame_locked();
+    }
 }
 
 extern "C" fn display_layer(this: &Object, _: Sel, _: id) {
@@ -2309,15 +2471,17 @@ extern "C" fn display_layer(this: &Object, _: Sel, _: id) {
     if let Some(mut callback) = lock.request_frame_callback.take() {
         #[cfg(not(feature = "macos-blade"))]
         lock.renderer.set_presents_with_transaction(true);
-        lock.stop_display_link();
+        lock.in_synchronous_frame = true;
+        lock.pause_display_link();
         drop(lock);
         callback(Default::default());
 
         let mut lock = window_state.lock();
         lock.request_frame_callback = Some(callback);
+        lock.in_synchronous_frame = false;
         #[cfg(not(feature = "macos-blade"))]
         lock.renderer.set_presents_with_transaction(false);
-        lock.start_display_link();
+        lock.request_frame_locked();
     }
 }
 
@@ -2416,6 +2580,7 @@ extern "C" fn insert_text(this: &Object, _: Sel, text: id, replacement_range: NS
         with_input_handler(this, |input_handler| {
             input_handler.replace_text_in_range(replacement_range, text)
         });
+        get_window_state(this).lock().request_frame_locked();
     }
 }
 
@@ -2440,10 +2605,14 @@ extern "C" fn set_marked_text(
         with_input_handler(this, |input_handler| {
             input_handler.replace_and_mark_text_in_range(replacement_range, text, selected_range)
         });
+        get_window_state(this).lock().request_frame_locked();
     }
 }
 extern "C" fn unmark_text(this: &Object, _: Sel) {
     with_input_handler(this, |input_handler| input_handler.unmark_text());
+    unsafe {
+        get_window_state(this).lock().request_frame_locked();
+    }
 }
 
 extern "C" fn attributed_substring_for_proposed_range(
@@ -2502,7 +2671,11 @@ extern "C" fn view_did_change_effective_appearance(this: &Object, _: Sel) {
         if let Some(mut callback) = lock.appearance_changed_callback.take() {
             drop(lock);
             callback();
-            state.lock().appearance_changed_callback = Some(callback);
+            let mut lock = state.lock();
+            lock.appearance_changed_callback = Some(callback);
+            lock.request_frame_locked();
+        } else {
+            lock.request_frame_locked();
         }
     }
 }

@@ -157,6 +157,31 @@ pub fn flagship_payload_files() -> BTreeMap<String, Vec<u8>> {
     files
 }
 
+/// Returns the deterministic SHA-256 hex digests of the critical runtime web & WASM assets
+/// bundled in this build (`ui/web/index.html`, `ui/web/app.js`, `logic/plugin.wasm`).
+///
+/// Hosts compare these digests against `InstalledAppRecord::file_hashes` so upgrading Fabushi
+/// automatically refreshes existing on-disk `~/.fabushi/apps/com.fabushi.global-dharma` installs
+/// even when `FLAGSHIP_APP_VERSION` remains stable.
+#[cfg(feature = "fapp")]
+pub fn flagship_runtime_asset_digests() -> [(&'static str, String); 3] {
+    let (index_html_bytes, app_js_opt) =
+        split_flagship_web_entry(include_str!("../assets/hosted_bundle.html"));
+    let app_js_bytes = app_js_opt.unwrap_or_default();
+    let wasm_bytes = include_bytes!("../assets/fabushi_miniapp.wasm");
+    [
+        (
+            "ui/web/index.html",
+            hex::encode(Sha256::digest(&index_html_bytes)),
+        ),
+        ("ui/web/app.js", hex::encode(Sha256::digest(&app_js_bytes))),
+        (
+            "logic/plugin.wasm",
+            hex::encode(Sha256::digest(wasm_bytes)),
+        ),
+    ]
+}
+
 /// Computes the canonical `integrity.sha256` body (`<64-hex-sha256>  <rel_path>\n` sorted)
 /// covering every archive file except `integrity.sha256` and `signature.ed25519`.
 #[cfg(feature = "fapp")]

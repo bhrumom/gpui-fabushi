@@ -3,9 +3,11 @@ use crate::hermes::skills::SkillsManager;
 use gpui_telegram_core::error::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 // =============================================================================
 // Workspace Context Discovery (.hermes.md, AGENTS.md, CLAUDE.md, SOUL.md)
@@ -91,11 +93,53 @@ impl DiscoveredWorkspaceContext {
     }
 }
 
+const WORKSPACE_CONTEXT_CACHE_TTL: Duration = Duration::from_secs(5);
+const MAX_WORKSPACE_CONTEXT_CACHE_ENTRIES: usize = 64;
+
+type ContextFileStamp = (u64, Option<SystemTime>);
+
+struct CachedWorkspaceContext {
+    cached_at: Instant,
+    start_dir_mtime: Option<SystemTime>,
+    stop_dir_mtime: Option<SystemTime>,
+    file_sigs: Vec<(PathBuf, Option<ContextFileStamp>)>,
+    result: Arc<DiscoveredWorkspaceContext>,
+}
+
+type WorkspaceContextCacheMap = HashMap<(PathBuf, Option<PathBuf>), CachedWorkspaceContext>;
+
+static WORKSPACE_CONTEXT_CACHE: OnceLock<Mutex<WorkspaceContextCacheMap>> = OnceLock::new();
+
+fn workspace_context_cache() -> &'static Mutex<WorkspaceContextCacheMap> {
+    WORKSPACE_CONTEXT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_dir_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn read_file_stamp(path: &Path) -> Option<ContextFileStamp> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| (m.len(), m.modified().ok()))
+}
+
 pub struct WorkspaceContextDiscovery;
 
 impl WorkspaceContextDiscovery {
+    /// Clears the in-process workspace context discovery cache.
+    pub fn clear_cache() {
+        if let Ok(mut guard) = workspace_context_cache().lock() {
+            guard.clear();
+        }
+    }
+
     /// Walks upward from `start_dir` (stopping at `stop_at` if provided, or root, max 64 levels)
-    /// to discover `.hermes.md`, `AGENTS.md`, `CLAUDE.md`, and `SOUL.md`.
+    /// to discover `.fabushi.md`, `.hermes.md`, `AGENTS.md`, `CLAUDE.md`, and `SOUL.md`.
+    /// Results are cached in a bounded table keyed by `(canonical_start, canonical_stop)` with
+    /// a 5s TTL and lightweight directory/file mtime+size validation so repeated agent turns avoid
+    /// re-walking up to 64 ancestor directories from scratch.
     pub fn discover(
         start_dir: impl AsRef<Path>,
         stop_at: Option<&Path>,
@@ -104,9 +148,39 @@ impl WorkspaceContextDiscovery {
         let canonical_start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
         let canonical_stop =
             stop_at.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        let cache_key = (canonical_start.clone(), canonical_stop.clone());
+
+        // Fast-path cache probe: copy lightweight stamps under lock, drop lock before stat().
+        let cached_probe = workspace_context_cache().lock().ok().and_then(|guard| {
+            let entry = guard.get(&cache_key)?;
+            if entry.cached_at.elapsed() >= WORKSPACE_CONTEXT_CACHE_TTL {
+                return None;
+            }
+            Some((
+                entry.start_dir_mtime,
+                entry.stop_dir_mtime,
+                entry.file_sigs.clone(),
+                Arc::clone(&entry.result),
+            ))
+        });
+
+        let cur_start_mtime = read_dir_mtime(&canonical_start);
+        let cur_stop_mtime = canonical_stop.as_deref().and_then(read_dir_mtime);
+
+        if let Some((exp_start_mtime, exp_stop_mtime, file_sigs, cached_result)) = cached_probe {
+            if cur_start_mtime == exp_start_mtime
+                && cur_stop_mtime == exp_stop_mtime
+                && file_sigs
+                    .iter()
+                    .all(|(path, expected)| read_file_stamp(path) == *expected)
+            {
+                return Ok((*cached_result).clone());
+            }
+        }
 
         let mut layers: Vec<Vec<DiscoveredContextFile>> = Vec::new();
         let mut seen_paths = BTreeSet::new();
+        let mut file_sigs: Vec<(PathBuf, Option<ContextFileStamp>)> = Vec::new();
         let mut cursor = Some(canonical_start.as_path());
         let mut distance = 0usize;
 
@@ -121,7 +195,9 @@ impl WorkspaceContextDiscovery {
                     let canon =
                         std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
                     if seen_paths.insert(canon.clone()) {
+                        let stamp = read_file_stamp(&canon);
                         if let Ok(content) = std::fs::read_to_string(&canon) {
+                            file_sigs.push((canon.clone(), stamp));
                             layer.push(DiscoveredContextFile {
                                 kind,
                                 path: canon,
@@ -149,10 +225,38 @@ impl WorkspaceContextDiscovery {
         layers.reverse();
         let files = layers.into_iter().flatten().collect();
 
-        Ok(DiscoveredWorkspaceContext {
+        let discovered = DiscoveredWorkspaceContext {
             start_dir: canonical_start,
             files,
-        })
+        };
+
+        if let Ok(mut guard) = workspace_context_cache().lock() {
+            if guard.len() >= MAX_WORKSPACE_CONTEXT_CACHE_ENTRIES && !guard.contains_key(&cache_key)
+            {
+                guard.retain(|_, v| v.cached_at.elapsed() < WORKSPACE_CONTEXT_CACHE_TTL);
+                if guard.len() >= MAX_WORKSPACE_CONTEXT_CACHE_ENTRIES {
+                    if let Some(oldest_key) = guard
+                        .iter()
+                        .min_by_key(|(_, v)| v.cached_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        guard.remove(&oldest_key);
+                    }
+                }
+            }
+            guard.insert(
+                cache_key,
+                CachedWorkspaceContext {
+                    cached_at: Instant::now(),
+                    start_dir_mtime: cur_start_mtime,
+                    stop_dir_mtime: cur_stop_mtime,
+                    file_sigs,
+                    result: Arc::new(discovered.clone()),
+                },
+            );
+        }
+
+        Ok(discovered)
     }
 }
 
@@ -2147,5 +2251,27 @@ mod tests {
         assert_eq!(estimate_tokens("a"), 1);
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens("你好世界"), 6);
+    }
+
+    #[test]
+    fn test_workspace_context_discovery_cache_refreshes_on_mutation() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let root = dir.path();
+        let nested = root.join("sub/pkg");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        let agents_path = root.join("AGENTS.md");
+        std::fs::write(&agents_path, "Rule v1").expect("write v1");
+
+        let d1 = WorkspaceContextDiscovery::discover(&nested, Some(root)).expect("discover 1");
+        assert!(d1.render_context_block().contains("Rule v1"));
+
+        // Cached hit returns identical discovered files.
+        let d2 = WorkspaceContextDiscovery::discover(&nested, Some(root)).expect("discover 2");
+        assert_eq!(d1, d2);
+
+        // Mutating a discovered file immediately invalidates the cache via length/mtime check.
+        std::fs::write(&agents_path, "Rule v2 updated content").expect("write v2");
+        let d3 = WorkspaceContextDiscovery::discover(&nested, Some(root)).expect("discover 3");
+        assert!(d3.render_context_block().contains("Rule v2 updated content"));
     }
 }

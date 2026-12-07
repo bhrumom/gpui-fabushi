@@ -59,7 +59,6 @@ pub fn render_feed_view(
         .feed_items
         .iter()
         .filter(|it| !ws.state.hidden_post_ids.contains(&it.post.post_id))
-        .cloned()
         .collect();
     let has_more = ws.state.next_cursor.is_some();
     let loading = ws.state.feed_loading;
@@ -184,6 +183,7 @@ pub fn render_feed_view(
                             col.children(
                                 visible_items
                                     .iter()
+                                    .copied()
                                     .enumerate()
                                     .map(|(idx, item)| render_post_card(ws, item, idx, cx)),
                             )

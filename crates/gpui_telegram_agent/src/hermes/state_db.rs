@@ -2,6 +2,7 @@ use crate::sync_lock::Mutex;
 use gpui_telegram_core::error::{Result, TelegramError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -60,6 +61,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_seq
 CREATE INDEX IF NOT EXISTS idx_messages_tool_name
     ON messages (tool_name)
     WHERE tool_name IS NOT NULL AND tool_name != '';
+
+CREATE INDEX IF NOT EXISTS idx_messages_created_at
+    ON messages (created_at DESC);
 
 CREATE TABLE IF NOT EXISTS cron_jobs (
     id TEXT PRIMARY KEY,
@@ -214,6 +218,21 @@ CREATE TRIGGER IF NOT EXISTS trg_hermes_messages_au AFTER UPDATE ON messages BEG
 END;
 "#;
 
+const MESSAGES_CJK_FTS5_SCHEMA_SQL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS hermes_messages_cjk_fts USING fts5(
+    cjk_tokens,
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_hermes_messages_cjk_ad AFTER DELETE ON messages BEGIN
+    DELETE FROM hermes_messages_cjk_fts WHERE rowid = old.rowid;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_hermes_messages_cjk_au AFTER UPDATE ON messages BEGIN
+    DELETE FROM hermes_messages_cjk_fts WHERE rowid = old.rowid;
+END;
+"#;
+
 const KV_FTS5_SCHEMA_SQL: &str = r#"
 CREATE VIRTUAL TABLE IF NOT EXISTS hermes_kv_fts USING fts5(
     namespace UNINDEXED,
@@ -245,6 +264,25 @@ BEGIN
     VALUES ('delete', old.rowid, old.namespace, old.key, old.value);
     INSERT INTO hermes_kv_fts(rowid, namespace, key, value)
     VALUES (new.rowid, new.namespace, new.key, new.value);
+END;
+"#;
+
+const KV_CJK_FTS5_SCHEMA_SQL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS hermes_kv_cjk_fts USING fts5(
+    cjk_tokens,
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_hermes_kv_cjk_ad AFTER DELETE ON kv_state
+WHEN old.namespace != 'user_providers_state'
+BEGIN
+    DELETE FROM hermes_kv_cjk_fts WHERE rowid = old.rowid;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_hermes_kv_cjk_au AFTER UPDATE ON kv_state
+WHEN old.namespace != 'user_providers_state'
+BEGIN
+    DELETE FROM hermes_kv_cjk_fts WHERE rowid = old.rowid;
 END;
 "#;
 
@@ -651,7 +689,9 @@ pub struct HermesStateStore {
     path: Option<PathBuf>,
     conn: Arc<Mutex<Connection>>,
     fts5_available: bool,
+    messages_cjk_fts5_available: bool,
     kv_fts5_available: bool,
+    kv_cjk_fts5_available: bool,
 }
 
 impl std::fmt::Debug for HermesStateStore {
@@ -659,7 +699,9 @@ impl std::fmt::Debug for HermesStateStore {
         f.debug_struct("HermesStateStore")
             .field("path", &self.path)
             .field("fts5_available", &self.fts5_available)
+            .field("messages_cjk_fts5_available", &self.messages_cjk_fts5_available)
             .field("kv_fts5_available", &self.kv_fts5_available)
+            .field("kv_cjk_fts5_available", &self.kv_cjk_fts5_available)
             .finish()
     }
 }
@@ -707,6 +749,7 @@ impl HermesStateStore {
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
             PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -8000;
             "#,
         )
         .map_err(db_err)?;
@@ -714,13 +757,17 @@ impl HermesStateStore {
         Self::run_schema_migrations(&conn)?;
 
         let fts5_available = Self::ensure_rowid_aligned_fts5(&conn);
+        let messages_cjk_fts5_available = fts5_available && Self::ensure_messages_cjk_fts5(&conn);
         let kv_fts5_available = Self::ensure_kv_fts5(&conn);
+        let kv_cjk_fts5_available = kv_fts5_available && Self::ensure_kv_cjk_fts5(&conn);
 
         Ok(Self {
             path,
             conn: Arc::new(Mutex::new(conn)),
             fts5_available,
+            messages_cjk_fts5_available,
             kv_fts5_available,
+            kv_cjk_fts5_available,
         })
     }
 
@@ -756,6 +803,66 @@ impl HermesStateStore {
                 false
             }
         }
+    }
+
+    fn ensure_messages_cjk_fts5(conn: &Connection) -> bool {
+        let existed: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hermes_messages_cjk_fts')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if let Err(err) = conn.execute_batch(MESSAGES_CJK_FTS5_SCHEMA_SQL) {
+            tracing::warn!(error = %err, "FTS5 unavailable for hermes_messages_cjk_fts; using LIKE fallback");
+            return false;
+        }
+        if !existed {
+            let backfill_res: std::result::Result<(), rusqlite::Error> = (|| {
+                let mut select_stmt = conn.prepare("SELECT rowid, content FROM messages")?;
+                let mut rows = select_stmt.query([])?;
+                let mut to_index: Vec<(i64, String)> = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let rowid: i64 = row.get(0)?;
+                    let content: String = row.get(1)?;
+                    if content.chars().any(is_cjk_ideograph) {
+                        to_index.push((rowid, content));
+                    }
+                }
+                drop(rows);
+                drop(select_stmt);
+                if !to_index.is_empty() {
+                    conn.execute_batch("BEGIN IMMEDIATE;")?;
+                    let res: std::result::Result<(), rusqlite::Error> = (|| {
+                        let mut ins = conn.prepare(
+                            "INSERT INTO hermes_messages_cjk_fts(rowid, cjk_tokens) VALUES (?1, ?2)",
+                        )?;
+                        let mut tokens = String::new();
+                        for (rowid, content) in to_index {
+                            tokens.clear();
+                            tokenize_cjk_for_index(&content, &mut tokens);
+                            if !tokens.is_empty() {
+                                ins.execute(params![rowid, &tokens])?;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    match res {
+                        Ok(()) => conn.execute_batch("COMMIT;")?,
+                        Err(err) => {
+                            let _ = conn.execute_batch("ROLLBACK;");
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = backfill_res {
+                tracing::warn!(error = %err, "Failed to backfill hermes_messages_cjk_fts on schema upgrade");
+                return false;
+            }
+        }
+        true
     }
 
     fn ensure_kv_fts5(conn: &Connection) -> bool {
@@ -800,6 +907,104 @@ impl HermesStateStore {
             }
         }
         true
+    }
+
+    fn ensure_kv_cjk_fts5(conn: &Connection) -> bool {
+        let existed: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hermes_kv_cjk_fts')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if let Err(err) = conn.execute_batch(KV_CJK_FTS5_SCHEMA_SQL) {
+            tracing::warn!(error = %err, "FTS5 unavailable for hermes_kv_cjk_fts; using SQL fallback");
+            return false;
+        }
+        if !existed {
+            let backfill_res: std::result::Result<(), rusqlite::Error> = (|| {
+                let mut select_stmt = conn.prepare(
+                    "SELECT rowid, key, value FROM kv_state WHERE namespace != 'user_providers_state'",
+                )?;
+                let mut rows = select_stmt.query([])?;
+                let mut to_index: Vec<(i64, String, String)> = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let rowid: i64 = row.get(0)?;
+                    let key: String = row.get(1)?;
+                    let value: String = row.get(2)?;
+                    if key.chars().any(is_cjk_ideograph) || value.chars().any(is_cjk_ideograph) {
+                        to_index.push((rowid, key, value));
+                    }
+                }
+                drop(rows);
+                drop(select_stmt);
+                if !to_index.is_empty() {
+                    conn.execute_batch("BEGIN IMMEDIATE;")?;
+                    let res: std::result::Result<(), rusqlite::Error> = (|| {
+                        let mut ins = conn.prepare(
+                            "INSERT INTO hermes_kv_cjk_fts(rowid, cjk_tokens) VALUES (?1, ?2)",
+                        )?;
+                        let mut tokens = String::new();
+                        for (rowid, key, value) in to_index {
+                            tokens.clear();
+                            tokenize_cjk_pair_for_index(&key, &value, &mut tokens);
+                            if !tokens.is_empty() {
+                                ins.execute(params![rowid, &tokens])?;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    match res {
+                        Ok(()) => conn.execute_batch("COMMIT;")?,
+                        Err(err) => {
+                            let _ = conn.execute_batch("ROLLBACK;");
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = backfill_res {
+                tracing::warn!(error = %err, "Failed to backfill hermes_kv_cjk_fts on schema upgrade");
+                return false;
+            }
+        }
+        true
+    }
+
+    fn index_message_cjk_fts(conn: &Connection, rowid: i64, content: &str) -> Result<()> {
+        if !content.chars().any(is_cjk_ideograph) {
+            return Ok(());
+        }
+        let mut tokens = String::with_capacity(content.len());
+        tokenize_cjk_for_index(content, &mut tokens);
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = conn
+            .prepare_cached("INSERT INTO hermes_messages_cjk_fts(rowid, cjk_tokens) VALUES (?1, ?2)")
+            .map_err(db_err)?;
+        stmt.execute(params![rowid, tokens]).map_err(db_err)?;
+        Ok(())
+    }
+
+    fn index_kv_cjk_fts(conn: &Connection, rowid: i64, key: &str, value: &str) -> Result<()> {
+        let mut tokens = String::with_capacity(key.len().saturating_add(value.len()));
+        tokenize_cjk_pair_for_index(key, value, &mut tokens);
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut del = conn
+                .prepare_cached("DELETE FROM hermes_kv_cjk_fts WHERE rowid = ?1")
+                .map_err(db_err)?;
+            del.execute(params![rowid]).map_err(db_err)?;
+        }
+        let mut ins = conn
+            .prepare_cached("INSERT INTO hermes_kv_cjk_fts(rowid, cjk_tokens) VALUES (?1, ?2)")
+            .map_err(db_err)?;
+        ins.execute(params![rowid, tokens]).map_err(db_err)?;
+        Ok(())
     }
 
     fn run_schema_migrations(conn: &Connection) -> Result<()> {
@@ -874,16 +1079,20 @@ impl HermesStateStore {
         };
 
         let conn = self.conn.lock();
-        conn.execute(
-            r#"
-            INSERT INTO sessions (
-                id, chat_id, bot_id, source, model, api_mode, title,
-                parent_session_id, branch_from_seq, started_at, ended_at,
-                message_count, input_tokens, output_tokens, total_cost_usd,
-                system_prompt_hash, active_toolsets_json, metadata_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, 0, 0, 0.0, ?11, ?12, ?13)
-            "#,
-            params![
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    r#"
+                    INSERT INTO sessions (
+                        id, chat_id, bot_id, source, model, api_mode, title,
+                        parent_session_id, branch_from_seq, started_at, ended_at,
+                        message_count, input_tokens, output_tokens, total_cost_usd,
+                        system_prompt_hash, active_toolsets_json, metadata_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, 0, 0, 0.0, ?11, ?12, ?13)
+                    "#,
+                )
+                .map_err(db_err)?;
+            stmt.execute(params![
                 id,
                 req.chat_id,
                 req.bot_id,
@@ -897,9 +1106,9 @@ impl HermesStateStore {
                 req.system_prompt_hash,
                 active_toolsets_json,
                 metadata_json,
-            ],
-        )
-        .map_err(db_err)?;
+            ])
+            .map_err(db_err)?;
+        }
 
         Self::get_session_conn(&conn, &id)?
             .ok_or_else(|| TelegramError::Internal("Inserted session missing".into()))
@@ -920,19 +1129,21 @@ impl HermesStateStore {
     ) -> Result<SessionRecord> {
         {
             let conn = self.conn.lock();
-            let existing_id: Option<String> = conn
-                .query_row(
-                    r#"
-                    SELECT id FROM sessions
-                    WHERE chat_id = ?1 AND bot_id = ?2 AND ended_at IS NULL
-                    ORDER BY started_at DESC
-                    LIMIT 1
-                    "#,
-                    params![chat_id, bot_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(db_err)?;
+            let existing_id: Option<String> = {
+                let mut stmt = conn
+                    .prepare_cached(
+                        r#"
+                        SELECT id FROM sessions
+                        WHERE chat_id = ?1 AND bot_id = ?2 AND ended_at IS NULL
+                        ORDER BY started_at DESC
+                        LIMIT 1
+                        "#,
+                    )
+                    .map_err(db_err)?;
+                stmt.query_row(params![chat_id, bot_id], |row| row.get(0))
+                    .optional()
+                    .map_err(db_err)?
+            };
             if let Some(id) = existing_id {
                 if let Some(sess) = Self::get_session_conn(&conn, &id)? {
                     return Ok(sess);
@@ -989,7 +1200,7 @@ impl HermesStateStore {
         params_vec.push(limit.into());
         params_vec.push(offset.into());
 
-        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+        let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
         let rows = stmt
             .query_map(params_from_iter(params_vec), Self::row_to_session)
             .map_err(db_err)?;
@@ -1027,19 +1238,23 @@ impl HermesStateStore {
             current.metadata_json = serde_json::to_string(&metadata)?;
         }
 
-        tx.execute(
-            r#"
-            UPDATE sessions SET
-                model = ?1,
-                api_mode = ?2,
-                title = ?3,
-                ended_at = ?4,
-                system_prompt_hash = ?5,
-                active_toolsets_json = ?6,
-                metadata_json = ?7
-            WHERE id = ?8
-            "#,
-            params![
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    r#"
+                    UPDATE sessions SET
+                        model = ?1,
+                        api_mode = ?2,
+                        title = ?3,
+                        ended_at = ?4,
+                        system_prompt_hash = ?5,
+                        active_toolsets_json = ?6,
+                        metadata_json = ?7
+                    WHERE id = ?8
+                    "#,
+                )
+                .map_err(db_err)?;
+            stmt.execute(params![
                 current.model,
                 current.api_mode,
                 current.title,
@@ -1048,9 +1263,9 @@ impl HermesStateStore {
                 current.active_toolsets_json,
                 current.metadata_json,
                 session_id,
-            ],
-        )
-        .map_err(db_err)?;
+            ])
+            .map_err(db_err)?;
+        }
         tx.commit().map_err(db_err)?;
         Ok(current)
     }
@@ -1102,8 +1317,8 @@ impl HermesStateStore {
         cost_usd: f64,
     ) -> Result<()> {
         let conn = self.conn.lock();
-        let affected = conn
-            .execute(
+        let mut stmt = conn
+            .prepare_cached(
                 r#"
                 UPDATE sessions
                 SET input_tokens = input_tokens + ?1,
@@ -1111,13 +1326,15 @@ impl HermesStateStore {
                     total_cost_usd = total_cost_usd + ?3
                 WHERE id = ?4
                 "#,
-                params![
-                    input_tokens.max(0),
-                    output_tokens.max(0),
-                    cost_usd.max(0.0),
-                    session_id
-                ],
             )
+            .map_err(db_err)?;
+        let affected = stmt
+            .execute(params![
+                input_tokens.max(0),
+                output_tokens.max(0),
+                cost_usd.max(0.0),
+                session_id
+            ])
             .map_err(db_err)?;
         if affected == 0 {
             return Err(TelegramError::NotFound(format!(
@@ -1141,29 +1358,31 @@ impl HermesStateStore {
             0.0
         };
         let conn = self.conn.lock();
-        conn.execute(
-            r#"
-            INSERT INTO usage_events (
-                id, session_id, user_id, bot_id, provider_id, model,
-                input_tokens, output_tokens, cached_tokens, cache_creation_tokens,
-                cost_usd, occurred_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-            "#,
-            params![
-                event.id,
-                event.session_id,
-                event.user_id,
-                event.bot_id,
-                event.provider_id,
-                event.model,
-                event.input_tokens.max(0),
-                event.output_tokens.max(0),
-                event.cached_tokens.max(0),
-                event.cache_creation_tokens.max(0),
-                cost,
-                event.occurred_at_ms,
-            ],
-        )
+        let mut stmt = conn
+            .prepare_cached(
+                r#"
+                INSERT INTO usage_events (
+                    id, session_id, user_id, bot_id, provider_id, model,
+                    input_tokens, output_tokens, cached_tokens, cache_creation_tokens,
+                    cost_usd, occurred_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                "#,
+            )
+            .map_err(db_err)?;
+        stmt.execute(params![
+            event.id,
+            event.session_id,
+            event.user_id,
+            event.bot_id,
+            event.provider_id,
+            event.model,
+            event.input_tokens.max(0),
+            event.output_tokens.max(0),
+            event.cached_tokens.max(0),
+            event.cache_creation_tokens.max(0),
+            cost,
+            event.occurred_at_ms,
+        ])
         .map_err(db_err)?;
         Ok(())
     }
@@ -1195,7 +1414,7 @@ impl HermesStateStore {
         }
         sql.push_str(" ORDER BY occurred_at_ms ASC");
 
-        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+        let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
         let rows = stmt
             .query_map(params_from_iter(params_vec), |row| {
                 Ok(UsageEventRecord {
@@ -1233,7 +1452,7 @@ impl HermesStateStore {
         let mut user_total = 0u64;
         let mut assistant_total = 0u64;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT
                     COALESCE(SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END), 0),
@@ -1259,19 +1478,20 @@ impl HermesStateStore {
     }
 
     fn get_session_conn(conn: &Connection, session_id: &str) -> Result<Option<SessionRecord>> {
-        conn.query_row(
-            r#"
-            SELECT id, chat_id, bot_id, source, model, api_mode, title,
-                   parent_session_id, branch_from_seq, started_at, ended_at,
-                   message_count, input_tokens, output_tokens, total_cost_usd,
-                   system_prompt_hash, active_toolsets_json, metadata_json
-            FROM sessions WHERE id = ?1
-            "#,
-            params![session_id],
-            Self::row_to_session,
-        )
-        .optional()
-        .map_err(db_err)
+        let mut stmt = conn
+            .prepare_cached(
+                r#"
+                SELECT id, chat_id, bot_id, source, model, api_mode, title,
+                       parent_session_id, branch_from_seq, started_at, ended_at,
+                       message_count, input_tokens, output_tokens, total_cost_usd,
+                       system_prompt_hash, active_toolsets_json, metadata_json
+                FROM sessions WHERE id = ?1
+                "#,
+            )
+            .map_err(db_err)?;
+        stmt.query_row(params![session_id], Self::row_to_session)
+            .optional()
+            .map_err(db_err)
     }
 
     fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
@@ -1307,13 +1527,13 @@ impl HermesStateStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
 
-        let exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
-                params![req.session_id],
-                |row| row.get(0),
-            )
-            .map_err(db_err)?;
+        let exists: bool = {
+            let mut stmt = tx
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)")
+                .map_err(db_err)?;
+            stmt.query_row(params![&req.session_id], |row| row.get(0))
+                .map_err(db_err)?
+        };
         if !exists {
             return Err(TelegramError::NotFound(format!(
                 "Session '{}' not found",
@@ -1321,13 +1541,15 @@ impl HermesStateStore {
             )));
         }
 
-        let next_seq: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?1",
-                params![req.session_id],
-                |row| row.get(0),
-            )
-            .map_err(db_err)?;
+        let next_seq: i64 = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?1",
+                )
+                .map_err(db_err)?;
+            stmt.query_row(params![&req.session_id], |row| row.get(0))
+                .map_err(db_err)?
+        };
 
         let id = req
             .id
@@ -1335,49 +1557,60 @@ impl HermesStateStore {
             .unwrap_or_else(|| new_id("msg"));
         let created_at = req.created_at.unwrap_or_else(now_ms);
 
-        tx.execute(
-            r#"
-            INSERT INTO messages (
-                id, session_id, seq, role, content, reasoning,
-                tool_calls_json, tool_call_id, tool_name, token_count, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-            "#,
-            params![
-                id,
-                req.session_id,
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    r#"
+                    INSERT INTO messages (
+                        id, session_id, seq, role, content, reasoning,
+                        tool_calls_json, tool_call_id, tool_name, token_count, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    "#,
+                )
+                .map_err(db_err)?;
+            stmt.execute(params![
+                &id,
+                &req.session_id,
                 next_seq,
-                req.role,
-                req.content,
-                req.reasoning,
-                req.tool_calls_json,
-                req.tool_call_id,
-                req.tool_name,
+                &req.role,
+                &req.content,
+                &req.reasoning,
+                &req.tool_calls_json,
+                &req.tool_call_id,
+                &req.tool_name,
                 req.token_count,
                 created_at,
-            ],
-        )
-        .map_err(db_err)?;
-
-        tx.execute(
-            "UPDATE sessions SET message_count = (SELECT COUNT(*) FROM messages WHERE session_id = ?1) WHERE id = ?1",
-            params![req.session_id],
-        )
-        .map_err(db_err)?;
-
-        let record = tx
-            .query_row(
-                r#"
-                SELECT id, session_id, seq, role, content, reasoning,
-                       tool_calls_json, tool_call_id, tool_name, token_count, created_at
-                FROM messages WHERE id = ?1
-                "#,
-                params![id],
-                Self::row_to_message,
-            )
+            ])
             .map_err(db_err)?;
+        }
+
+        if self.messages_cjk_fts5_available {
+            Self::index_message_cjk_fts(&tx, tx.last_insert_rowid(), &req.content)?;
+        }
+
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE sessions SET message_count = message_count + 1 WHERE id = ?1",
+                )
+                .map_err(db_err)?;
+            stmt.execute(params![&req.session_id]).map_err(db_err)?;
+        }
 
         tx.commit().map_err(db_err)?;
-        Ok(record)
+        Ok(MessageRecord {
+            id,
+            session_id: req.session_id,
+            seq: next_seq,
+            role: req.role,
+            content: req.content,
+            reasoning: req.reasoning,
+            tool_calls_json: req.tool_calls_json,
+            tool_call_id: req.tool_call_id,
+            tool_name: req.tool_name,
+            token_count: req.token_count,
+            created_at,
+        })
     }
 
     pub fn get_messages(
@@ -1388,7 +1621,7 @@ impl HermesStateStore {
         let conn = self.conn.lock();
         if let Some(lim) = limit {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT id, session_id, seq, role, content, reasoning,
                            tool_calls_json, tool_call_id, tool_name, token_count, created_at
@@ -1411,7 +1644,7 @@ impl HermesStateStore {
                 .map_err(db_err)
         } else {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT id, session_id, seq, role, content, reasoning,
                            tool_calls_json, tool_call_id, tool_name, token_count, created_at
@@ -1437,7 +1670,7 @@ impl HermesStateStore {
     ) -> Result<Vec<MessageRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT id, session_id, seq, role, content, reasoning,
                        tool_calls_json, tool_call_id, tool_name, token_count, created_at
@@ -1465,24 +1698,25 @@ impl HermesStateStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
 
-        let exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
-                params![session_id],
-                |row| row.get(0),
-            )
-            .map_err(db_err)?;
+        let exists: bool = {
+            let mut stmt = tx
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)")
+                .map_err(db_err)?;
+            stmt.query_row(params![session_id], |row| row.get(0))
+                .map_err(db_err)?
+        };
         if !exists {
             return Err(TelegramError::NotFound(format!(
                 "Session '{session_id}' not found"
             )));
         }
 
-        tx.execute(
-            "DELETE FROM messages WHERE session_id = ?1",
-            params![session_id],
-        )
-        .map_err(db_err)?;
+        {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM messages WHERE session_id = ?1")
+                .map_err(db_err)?;
+            stmt.execute(params![session_id]).map_err(db_err)?;
+        }
 
         let mut inserted = Vec::with_capacity(messages.len());
         for (idx, req) in messages.into_iter().enumerate() {
@@ -1492,28 +1726,35 @@ impl HermesStateStore {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| new_id("msg"));
             let created_at = req.created_at.unwrap_or_else(now_ms);
-            tx.execute(
-                r#"
-                INSERT INTO messages (
-                    id, session_id, seq, role, content, reasoning,
-                    tool_calls_json, tool_call_id, tool_name, token_count, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                "#,
-                params![
-                    id,
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        r#"
+                        INSERT INTO messages (
+                            id, session_id, seq, role, content, reasoning,
+                            tool_calls_json, tool_call_id, tool_name, token_count, created_at
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                        "#,
+                    )
+                    .map_err(db_err)?;
+                stmt.execute(params![
+                    &id,
                     session_id,
                     seq,
-                    req.role,
-                    req.content,
-                    req.reasoning,
-                    req.tool_calls_json,
-                    req.tool_call_id,
-                    req.tool_name,
+                    &req.role,
+                    &req.content,
+                    &req.reasoning,
+                    &req.tool_calls_json,
+                    &req.tool_call_id,
+                    &req.tool_name,
                     req.token_count,
                     created_at,
-                ],
-            )
-            .map_err(db_err)?;
+                ])
+                .map_err(db_err)?;
+            }
+            if self.messages_cjk_fts5_available {
+                Self::index_message_cjk_fts(&tx, tx.last_insert_rowid(), &req.content)?;
+            }
             inserted.push(MessageRecord {
                 id,
                 session_id: session_id.to_string(),
@@ -1529,11 +1770,13 @@ impl HermesStateStore {
             });
         }
 
-        tx.execute(
-            "UPDATE sessions SET message_count = ?1 WHERE id = ?2",
-            params![inserted.len() as i64, session_id],
-        )
-        .map_err(db_err)?;
+        {
+            let mut stmt = tx
+                .prepare_cached("UPDATE sessions SET message_count = ?1 WHERE id = ?2")
+                .map_err(db_err)?;
+            stmt.execute(params![inserted.len() as i64, session_id])
+                .map_err(db_err)?;
+        }
 
         tx.commit().map_err(db_err)?;
         Ok(inserted)
@@ -1624,28 +1867,35 @@ impl HermesStateStore {
         let copied_count = parent_msgs.len() as i64;
         for msg in parent_msgs {
             let cloned_id = new_id("msg");
-            tx.execute(
-                r#"
-                INSERT INTO messages (
-                    id, session_id, seq, role, content, reasoning,
-                    tool_calls_json, tool_call_id, tool_name, token_count, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                "#,
-                params![
-                    cloned_id,
-                    branch_id,
+            {
+                let mut ins = tx
+                    .prepare_cached(
+                        r#"
+                        INSERT INTO messages (
+                            id, session_id, seq, role, content, reasoning,
+                            tool_calls_json, tool_call_id, tool_name, token_count, created_at
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                        "#,
+                    )
+                    .map_err(db_err)?;
+                ins.execute(params![
+                    &cloned_id,
+                    &branch_id,
                     msg.seq,
-                    msg.role,
-                    msg.content,
-                    msg.reasoning,
-                    msg.tool_calls_json,
-                    msg.tool_call_id,
-                    msg.tool_name,
+                    &msg.role,
+                    &msg.content,
+                    &msg.reasoning,
+                    &msg.tool_calls_json,
+                    &msg.tool_call_id,
+                    &msg.tool_name,
                     msg.token_count,
                     msg.created_at,
-                ],
-            )
-            .map_err(db_err)?;
+                ])
+                .map_err(db_err)?;
+            }
+            if self.messages_cjk_fts5_available {
+                Self::index_message_cjk_fts(&tx, tx.last_insert_rowid(), &msg.content)?;
+            }
         }
 
         tx.execute(
@@ -1667,7 +1917,7 @@ impl HermesStateStore {
             Self::get_session_conn(&conn, session_id)?.and_then(|s| s.parent_session_id);
         let root_id = parent_id.unwrap_or_else(|| session_id.to_string());
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT id, chat_id, bot_id, source, model, api_mode, title,
                        parent_session_id, branch_from_seq, started_at, ended_at,
@@ -1805,7 +2055,7 @@ impl HermesStateStore {
     }
 
     // =========================================================================
-    // Full-Text Search (FTS5 + CJK / Substring LIKE Fallback)
+    // Full-Text Search (FTS5 + CJK Bigram FTS5 + Substring LIKE Fallback)
     // =========================================================================
 
     pub fn session_search(
@@ -1821,6 +2071,16 @@ impl HermesStateStore {
 
         let conn = self.conn.lock();
         let has_cjk = contains_cjk(trimmed);
+
+        if has_cjk && self.messages_cjk_fts5_available {
+            if let Some(cjk_fts_query) = build_cjk_fts5_query(trimmed) {
+                if let Ok(hits) =
+                    self.run_cjk_fts5_search(&conn, &cjk_fts_query, trimmed, session_id, limit)
+                {
+                    return Ok(hits);
+                }
+            }
+        }
 
         if self.fts5_available && !has_cjk {
             if let Some(fts_query) = sanitize_fts5_query(trimmed) {
@@ -1875,6 +2135,58 @@ impl HermesStateStore {
                     content,
                     created_at: row.get(6)?,
                     backend: SearchBackend::Fts5,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
+    }
+
+    /// O(log N) CJK bigram-indexed FTS5 lookup verified with exact substring `LIKE`.
+    /// Preserves `SearchBackend::LikeFallback` for backward compatibility with callers and tests
+    /// expecting CJK substring-verified hits while eliminating full-table scans.
+    fn run_cjk_fts5_search(
+        &self,
+        conn: &Connection,
+        cjk_fts_query: &str,
+        raw_query: &str,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionSearchHit>> {
+        let pattern = format!("%{}%", escape_like(raw_query));
+        let mut sql = String::from(
+            r#"
+            SELECT m.session_id, s.title, m.id, m.seq, m.role, m.content, m.created_at
+            FROM hermes_messages_cjk_fts f
+            CROSS JOIN messages m ON m.rowid = f.rowid
+            CROSS JOIN sessions s ON s.id = m.session_id
+            WHERE hermes_messages_cjk_fts MATCH ?
+              AND LOWER(m.content) LIKE LOWER(?) ESCAPE '\'
+            "#,
+        );
+        let mut params_vec: Vec<rusqlite::types::Value> =
+            vec![cjk_fts_query.to_string().into(), pattern.into()];
+        if let Some(sid) = session_id {
+            sql.push_str(" AND m.session_id = ?");
+            params_vec.push(sid.to_string().into());
+        }
+        sql.push_str(" ORDER BY m.created_at DESC, m.seq DESC LIMIT ?");
+        params_vec.push((limit as i64).into());
+
+        let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(params_vec), |row| {
+                let content: String = row.get(5)?;
+                Ok(SessionSearchHit {
+                    session_id: row.get(0)?,
+                    session_title: row.get(1)?,
+                    message_id: row.get(2)?,
+                    seq: row.get(3)?,
+                    role: row.get(4)?,
+                    snippet: build_highlighted_snippet(&content, raw_query, 160),
+                    content,
+                    created_at: row.get(6)?,
+                    backend: SearchBackend::LikeFallback,
                 })
             })
             .map_err(db_err)?;
@@ -3213,6 +3525,40 @@ impl HermesStateStore {
     }
 
     pub fn kv_set(&self, namespace: &str, key: &str, value: &str) -> Result<()> {
+        let needs_cjk = self.kv_cjk_fts5_available
+            && namespace != "user_providers_state"
+            && (key.chars().any(is_cjk_ideograph) || value.chars().any(is_cjk_ideograph));
+        let ts = now_ms();
+        if needs_cjk {
+            let mut conn = self.conn.lock();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        r#"
+                        INSERT INTO kv_state (namespace, key, value, updated_at)
+                        VALUES (?1, ?2, ?3, ?4)
+                        ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                        "#,
+                    )
+                    .map_err(db_err)?;
+                stmt.execute(params![namespace, key, value, ts])
+                    .map_err(db_err)?;
+            }
+            let rowid: i64 = {
+                let mut rowid_stmt = tx
+                    .prepare_cached("SELECT rowid FROM kv_state WHERE namespace = ?1 AND key = ?2")
+                    .map_err(db_err)?;
+                rowid_stmt
+                    .query_row(params![namespace, key], |r| r.get(0))
+                    .map_err(db_err)?
+            };
+            Self::index_kv_cjk_fts(&tx, rowid, key, value)?;
+            tx.commit().map_err(db_err)?;
+            return Ok(());
+        }
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare_cached(
@@ -3223,7 +3569,7 @@ impl HermesStateStore {
                 "#,
             )
             .map_err(db_err)?;
-        stmt.execute(params![namespace, key, value, now_ms()])
+        stmt.execute(params![namespace, key, value, ts])
             .map_err(db_err)?;
         Ok(())
     }
@@ -3234,22 +3580,36 @@ impl HermesStateStore {
             return Ok(());
         }
         let ts = now_ms();
+        let index_cjk = self.kv_cjk_fts5_available && namespace != "user_providers_state";
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
-        {
-            let mut stmt = tx
-                .prepare_cached(
-                    r#"
-                    INSERT INTO kv_state (namespace, key, value, updated_at)
-                    VALUES (?1, ?2, ?3, ?4)
-                    ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-                    "#,
-                )
-                .map_err(db_err)?;
-            for (k, v) in entries {
+        for (k, v) in entries {
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        r#"
+                        INSERT INTO kv_state (namespace, key, value, updated_at)
+                        VALUES (?1, ?2, ?3, ?4)
+                        ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                        "#,
+                    )
+                    .map_err(db_err)?;
                 stmt.execute(params![namespace, k, v, ts]).map_err(db_err)?;
+            }
+            if index_cjk && (k.chars().any(is_cjk_ideograph) || v.chars().any(is_cjk_ideograph)) {
+                let rowid: i64 = {
+                    let mut rowid_stmt = tx
+                        .prepare_cached(
+                            "SELECT rowid FROM kv_state WHERE namespace = ?1 AND key = ?2",
+                        )
+                        .map_err(db_err)?;
+                    rowid_stmt
+                        .query_row(params![namespace, k], |r| r.get(0))
+                        .map_err(db_err)?
+                };
+                Self::index_kv_cjk_fts(&tx, rowid, k, v)?;
             }
         }
         tx.commit().map_err(db_err)?;
@@ -3293,10 +3653,12 @@ impl HermesStateStore {
     /// Indexed search over `kv_state` within `namespace`, bounded by `limit`.
     ///
     /// - Empty query: B-tree primary-key index scan (`ORDER BY key ASC LIMIT ?`).
+    /// - CJK query: O(log N + K) bigram-indexed FTS5 posting lookup on `hermes_kv_cjk_fts`
+    ///   driven via `CROSS JOIN`, verified against exact case-insensitive substring match.
     /// - Non-CJK word/prefix query: SQLite FTS5 inverted posting lookup on `hermes_kv_fts`
     ///   (`O(log N + K)`) driven via `CROSS JOIN`, verified against exact case-insensitive
     ///   substring match.
-    /// - CJK or mid-word substring fallback: SQLite-side filtered `LIKE` query with `LIMIT ?`
+    /// - Mid-word substring / non-FTS fallback: SQLite-side filtered `LIKE` query with `LIMIT ?`
     ///   avoiding full-table Rust RAM materialization.
     pub fn kv_search(
         &self,
@@ -3328,6 +3690,39 @@ impl HermesStateStore {
 
         let q_lower = trimmed.to_lowercase();
         let has_cjk = contains_cjk(trimmed);
+
+        if self.kv_cjk_fts5_available && namespace != "user_providers_state" && has_cjk {
+            if let Some(cjk_fts_query) = build_cjk_fts5_query(trimmed) {
+                let pattern = format!("%{}%", escape_like(trimmed));
+                let fts_res = conn.prepare_cached(
+                    r#"
+                    SELECT k.key, k.value
+                    FROM hermes_kv_cjk_fts f
+                    CROSS JOIN kv_state k ON k.rowid = f.rowid
+                    WHERE hermes_kv_cjk_fts MATCH ?1
+                      AND k.namespace = ?2
+                      AND (LOWER(k.key) LIKE LOWER(?3) ESCAPE '\' OR LOWER(k.value) LIKE LOWER(?3) ESCAPE '\')
+                    ORDER BY k.key ASC
+                    LIMIT ?4
+                    "#,
+                );
+                if let Ok(mut stmt) = fts_res {
+                    match stmt.query_map(
+                        params![cjk_fts_query, namespace, pattern, limit as i64],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    ) {
+                        Ok(mapped) => {
+                            if let Ok(hits) = mapped.collect::<std::result::Result<Vec<_>, _>>() {
+                                return Ok(hits);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "hermes_kv_cjk_fts query failed; falling back");
+                        }
+                    }
+                }
+            }
+        }
 
         if self.kv_fts5_available && namespace != "user_providers_state" && !has_cjk {
             let candidate_limit = limit
@@ -3386,7 +3781,7 @@ impl HermesStateStore {
             }
         }
 
-        // SQLite-side bounded fallback for CJK or mid-word substrings.
+        // SQLite-side bounded fallback for CJK punctuation or mid-word substrings.
         let pattern = format!("%{}%", escape_like(trimmed));
         let mut stmt = conn
             .prepare_cached(
@@ -3427,6 +3822,126 @@ fn sanitize_kv_fts5_query(query: &str, prefix_mode: bool) -> Option<String> {
         return None;
     }
     Some(tokens.join(" AND "))
+}
+
+#[inline]
+fn is_cjk_ideograph(ch: char) -> bool {
+    ch.is_alphabetic()
+        && matches!(
+            ch as u32,
+            0x4E00..=0x9FFF
+                | 0x3400..=0x4DBF
+                | 0x20000..=0x2A6DF
+                | 0x3040..=0x309F
+                | 0x30A0..=0x30FF
+                | 0xAC00..=0xD7AF
+        )
+}
+
+fn flush_cjk_index_run(run: &mut Vec<char>, seen: &mut HashSet<(char, char)>, out: &mut String) {
+    if run.is_empty() {
+        return;
+    }
+    for &c in run.iter() {
+        if seen.insert((c, '\0')) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(c);
+        }
+    }
+    for pair in run.windows(2) {
+        if seen.insert((pair[0], pair[1])) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(pair[0]);
+            out.push(pair[1]);
+        }
+    }
+    run.clear();
+}
+
+fn tokenize_cjk_segment_with_seen(
+    text: &str,
+    seen: &mut HashSet<(char, char)>,
+    out: &mut String,
+) {
+    let mut run: Vec<char> = Vec::new();
+    for ch in text.chars() {
+        if is_cjk_ideograph(ch) {
+            run.push(ch);
+        } else if !run.is_empty() {
+            flush_cjk_index_run(&mut run, seen, out);
+        }
+    }
+    if !run.is_empty() {
+        flush_cjk_index_run(&mut run, seen, out);
+    }
+}
+
+fn tokenize_cjk_for_index(text: &str, out: &mut String) {
+    let mut seen: HashSet<(char, char)> = HashSet::new();
+    tokenize_cjk_segment_with_seen(text, &mut seen, out);
+}
+
+fn tokenize_cjk_pair_for_index(a: &str, b: &str, out: &mut String) {
+    let mut seen: HashSet<(char, char)> = HashSet::new();
+    tokenize_cjk_segment_with_seen(a, &mut seen, out);
+    tokenize_cjk_segment_with_seen(b, &mut seen, out);
+}
+
+/// Builds a selective FTS5 `AND` query from CJK bigrams (and unigrams for 1-char CJK runs).
+/// Every document containing `query` as a substring is guaranteed to contain every emitted
+/// CJK bigram/unigram, ensuring zero false negatives when paired with exact `LIKE` verification.
+fn build_cjk_fts5_query(query: &str) -> Option<String> {
+    const MAX_QUERY_TERMS: usize = 24;
+    let mut terms: Vec<String> = Vec::new();
+    let mut seen: HashSet<(char, char)> = HashSet::new();
+    let mut run: Vec<char> = Vec::new();
+
+    let flush_query_run =
+        |run: &mut Vec<char>, seen: &mut HashSet<(char, char)>, terms: &mut Vec<String>| {
+            if run.is_empty() {
+                return;
+            }
+            if run.len() == 1 {
+                let c = run[0];
+                if terms.len() < MAX_QUERY_TERMS && seen.insert((c, '\0')) {
+                    terms.push(format!("\"{c}\""));
+                }
+            } else {
+                for pair in run.windows(2) {
+                    if terms.len() >= MAX_QUERY_TERMS {
+                        break;
+                    }
+                    if seen.insert((pair[0], pair[1])) {
+                        terms.push(format!("\"{}{}\"", pair[0], pair[1]));
+                    }
+                }
+            }
+            run.clear();
+        };
+
+    for ch in query.chars() {
+        if is_cjk_ideograph(ch) {
+            run.push(ch);
+        } else if !run.is_empty() {
+            flush_query_run(&mut run, &mut seen, &mut terms);
+            if terms.len() >= MAX_QUERY_TERMS {
+                break;
+            }
+        }
+    }
+    if !run.is_empty() && terms.len() < MAX_QUERY_TERMS {
+        flush_query_run(&mut run, &mut seen, &mut terms);
+    }
+
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" AND "))
+    }
 }
 
 fn contains_cjk(text: &str) -> bool {
@@ -3540,4 +4055,110 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cjk_bigram_fts5_messages_kv_and_o1_message_count() {
+        let store = HermesStateStore::open_in_memory().expect("open in-memory store");
+        assert!(store.messages_cjk_fts5_available);
+        assert!(store.kv_cjk_fts5_available);
+
+        let s1 = store
+            .create_session(CreateSessionRequest {
+                title: Some("中文性能测试".into()),
+                ..Default::default()
+            })
+            .expect("create session");
+
+        let m1 = store
+            .append_message(AppendMessageRequest {
+                session_id: s1.id.clone(),
+                role: "user".into(),
+                content: "请排查多智能体状态一致性与 SQLite 异步写入瓶颈".into(),
+                token_count: 20,
+                ..Default::default()
+            })
+            .expect("append m1");
+        let m2 = store
+            .append_message(AppendMessageRequest {
+                session_id: s1.id.clone(),
+                role: "assistant".into(),
+                content: "已启用双字索引加速中文检索，单字书也可命中。".into(),
+                token_count: 20,
+                ..Default::default()
+            })
+            .expect("append m2");
+        assert_eq!(m1.seq, 1);
+        assert_eq!(m2.seq, 2);
+        assert_eq!(
+            store.get_session(&s1.id).unwrap().unwrap().message_count,
+            2
+        );
+
+        // Multi-char CJK, 2-char CJK, 1-char CJK, mixed ASCII+CJK, and 0-hit queries.
+        let hits = store
+            .session_search("状态一致性", Some(&s1.id), 10)
+            .expect("cjk search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, m1.id);
+        assert_eq!(hits[0].backend, SearchBackend::LikeFallback);
+
+        let hits_2char = store
+            .session_search("瓶颈", Some(&s1.id), 10)
+            .expect("2-char cjk search");
+        assert_eq!(hits_2char.len(), 1);
+
+        let hits_1char = store
+            .session_search("书", Some(&s1.id), 10)
+            .expect("1-char cjk search");
+        assert_eq!(hits_1char.len(), 1);
+        assert_eq!(hits_1char[0].message_id, m2.id);
+
+        let hits_mixed = store
+            .session_search("SQLite 异步", Some(&s1.id), 10)
+            .expect("mixed ascii+cjk search");
+        assert_eq!(hits_mixed.len(), 1);
+
+        let hits_none = store
+            .session_search("完全不存在的词组", Some(&s1.id), 10)
+            .expect("0-hit cjk search");
+        assert!(hits_none.is_empty());
+
+        // KV CJK search, overwrite with ASCII (must evict stale CJK entry), and delete.
+        store
+            .kv_set("mem", "架构笔记", "使用 WAL 与双字倒排索引")
+            .expect("kv_set cjk");
+        let kv_hits = store.kv_search("mem", "倒排索引", 10).expect("kv cjk search");
+        assert_eq!(kv_hits.len(), 1);
+        assert_eq!(kv_hits[0].0, "架构笔记");
+
+        store
+            .kv_set("mem", "架构笔记", "plain_ascii_value")
+            .expect("kv_set overwrite");
+        assert!(
+            store
+                .kv_search("mem", "倒排索引", 10)
+                .expect("kv stale check")
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .kv_search("mem", "架构", 10)
+                .expect("kv key cjk check")
+                .len(),
+            1
+        );
+
+        assert!(store.kv_delete("mem", "架构笔记").expect("kv_delete"));
+        assert!(
+            store
+                .kv_search("mem", "架构", 10)
+                .expect("kv deleted check")
+                .is_empty()
+        );
+    }
 }

@@ -230,35 +230,30 @@ fn sanitize_hostname_candidate(raw: &str) -> Option<String> {
 }
 
 /// Detects the current host's hostname cleanly via macOS `scutil`, `gethostname`, or env fallback,
-/// rejecting raw IP strings as hostnames. Cached for 5 minutes in production to avoid repeated
-/// `scutil` subprocess forks from background heartbeats.
+/// rejecting raw IP strings as hostnames. Cached for the lifetime of the process via `OnceLock`
+/// on macOS to eliminate periodic `scutil` subprocess forks from background heartbeats.
 pub fn detect_local_hostname() -> String {
     #[cfg(target_os = "macos")]
     if std::env::var_os("GPUI_OFFLINE_TEST").is_none() && !cfg!(test) {
-        static HOSTNAME_CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
-        let cache = HOSTNAME_CACHE.get_or_init(|| Mutex::new(None));
-        {
-            let guard = cache.lock();
-            if let Some((ts, ref cached)) = *guard {
-                if ts.elapsed() < Duration::from_secs(300) && !cached.is_empty() {
-                    return cached.clone();
-                }
-            }
-        }
-        for key in ["ComputerName", "LocalHostName"] {
-            if let Ok(output) = std::process::Command::new("scutil")
-                .args(["--get", key])
-                .output()
-            {
-                if output.status.success() {
-                    if let Ok(raw) = std::str::from_utf8(&output.stdout) {
-                        if let Some(clean) = sanitize_hostname_candidate(raw) {
-                            *cache.lock() = Some((Instant::now(), clean.clone()));
-                            return clean;
+        static HOSTNAME_CACHE: OnceLock<Option<String>> = OnceLock::new();
+        if let Some(cached) = HOSTNAME_CACHE.get_or_init(|| {
+            for key in ["ComputerName", "LocalHostName"] {
+                if let Ok(output) = std::process::Command::new("scutil")
+                    .args(["--get", key])
+                    .output()
+                {
+                    if output.status.success() {
+                        if let Ok(raw) = std::str::from_utf8(&output.stdout) {
+                            if let Some(clean) = sanitize_hostname_candidate(raw) {
+                                return Some(clean);
+                            }
                         }
                     }
                 }
             }
+            None
+        }) {
+            return cached.clone();
         }
     }
 
@@ -455,6 +450,18 @@ pub fn detect_real_lan_ips() -> Vec<String> {
     out
 }
 
+const DISPLAY_RESOLUTION_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn primary_display_resolution_cache() -> &'static Mutex<Option<(Instant, String)>> {
+    static RES_CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+    RES_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Invalidates the cached primary display resolution so the next host-info probe queries `list_displays()`.
+pub fn invalidate_cached_primary_display_resolution() {
+    *primary_display_resolution_cache().lock() = None;
+}
+
 fn detect_real_primary_display_resolution() -> String {
     for var in ["FABUSHI_SCREEN_RESOLUTION", "GPUI_SCREEN_RESOLUTION"] {
         if let Ok(val) = std::env::var(var) {
@@ -465,12 +472,11 @@ fn detect_real_primary_display_resolution() -> String {
         }
     }
 
-    static RES_CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
-    let cache = RES_CACHE.get_or_init(|| Mutex::new(None));
+    let cache = primary_display_resolution_cache();
     if !cfg!(test) {
         let guard = cache.lock();
         if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < Duration::from_secs(30) && !cached.is_empty() {
+            if ts.elapsed() < DISPLAY_RESOLUTION_CACHE_TTL && !cached.is_empty() {
                 return cached.clone();
             }
         }
@@ -1517,6 +1523,24 @@ pub async fn execute_local_computer_op(
         },
         RemoteComputerOp::DisplayList => match engine.capture.list_displays() {
             Ok(mut displays) => {
+                if !cfg!(test) {
+                    if let Some(primary) = displays
+                        .iter()
+                        .find(|d| d.is_primary)
+                        .or_else(|| displays.first())
+                    {
+                        let res = if primary.width > 0 && primary.height > 0 {
+                            Some(format!("{}x{}", primary.width, primary.height))
+                        } else {
+                            let (lw, lh) = effective_logical_dimensions(primary);
+                            (lw > 0 && lh > 0).then(|| format!("{lw}x{lh}"))
+                        };
+                        if let Some(res_str) = res {
+                            *primary_display_resolution_cache().lock() =
+                                Some((Instant::now(), res_str));
+                        }
+                    }
+                }
                 displays.extend(engine.display_privacy.virtual_displays());
                 result.ok = true;
                 result.exit_code = 0;

@@ -1749,7 +1749,7 @@ impl BotAttachWebView {
         }
     }
 
-    /// Parks the native child `WKWebView` in a 1x1 near-transparent frame so background PiP WebMCP executes smoothly.
+    /// Parks the native child `WKWebView` hidden & media-suspended during Floating PiP so background tabs consume 0% CPU/GPU.
     pub fn park_native_webview_for_pip(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(ref mut wv) = self.macos_webview {
@@ -1843,8 +1843,14 @@ impl BotAttachWebView {
                 return false;
             }
             if !force {
+                let min_interval = if self.cached_occlusion_snapshot.is_none() && !self.snapshot_dirty
+                {
+                    std::time::Duration::from_secs(3)
+                } else {
+                    std::time::Duration::from_millis(1500)
+                };
                 if let Some(last) = self.last_snapshot_requested_at {
-                    if last.elapsed() < std::time::Duration::from_millis(350) {
+                    if last.elapsed() < min_interval {
                         return false;
                     }
                 }

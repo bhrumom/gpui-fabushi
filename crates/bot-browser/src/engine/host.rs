@@ -9,13 +9,13 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::Value;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 #[cfg(windows)]
 use uds_windows::UnixStream;
 
@@ -53,6 +53,9 @@ use crate::engine::site_zoom::{SiteZoomStore, clamp_zoom, zoom_step_in, zoom_ste
 /// How long a freshly spawned engine may take to bind its socket and print `"listening\n"`.
 /// Matches OpenCode's 60s `LISTEN_TIMEOUT` to tolerate cold OS Gatekeeper/Defender first scans.
 const LISTEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default idle delay after the last browser tab closes before automatically shutting down the
+/// out-of-process CEF sidecar so Chromium GPU/Renderer processes do not linger forever.
+pub const DEFAULT_IDLE_SIDECAR_SHUTDOWN_TTL: Duration = Duration::from_secs(180);
 /// Upper bound on a single stdout handshake line from the browser sidecar (prevents OOM on runaway output).
 const MAX_HANDSHAKE_LINE_BYTES: usize = 64 * 1024;
 /// Upper bound on a single NDJSON engine IPC line (accommodates 4K Retina base64 CpuFrames while capping OOM).
@@ -378,6 +381,7 @@ impl InnerState {
 
 /// Thread-safe pure-Rust controller for the standalone CEF 156 Browser Engine sidecar.
 pub struct CefEngineHost {
+    self_weak: Weak<Self>,
     inner: Arc<Mutex<InnerState>>,
     surfaces: SurfaceMap,
     /// Separate lock for SQLite history writes so disk I/O never stalls `inner` or GPUI UI reads.
@@ -390,6 +394,11 @@ pub struct CefEngineHost {
     next_req_id: AtomicU64,
     next_notice_token: AtomicU64,
     shutting_down: Arc<AtomicBool>,
+    tokio_handle: Mutex<Option<tokio::runtime::Handle>>,
+    idle_shutdown_generation: Arc<AtomicU64>,
+    idle_shutdown_armed: Arc<AtomicBool>,
+    idle_shutdown_notify: Arc<Notify>,
+    idle_shutdown_cv: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl std::fmt::Debug for CefEngineHost {
@@ -446,7 +455,8 @@ impl CefEngineHost {
         let site_permissions = SitePermissions::open(data_dir.join("browser-site-permissions.json"));
         let (state_watch, _) = watch::channel(1u64);
 
-        Arc::new(Self {
+        Arc::new_cyclic(|self_weak| Self {
+            self_weak: self_weak.clone(),
             inner: Arc::new(Mutex::new(InnerState {
                 data_dir,
                 engine_root,
@@ -493,6 +503,11 @@ impl CefEngineHost {
             next_req_id: AtomicU64::new(1),
             next_notice_token: AtomicU64::new(1),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            tokio_handle: Mutex::new(tokio::runtime::Handle::try_current().ok()),
+            idle_shutdown_generation: Arc::new(AtomicU64::new(0)),
+            idle_shutdown_armed: Arc::new(AtomicBool::new(false)),
+            idle_shutdown_notify: Arc::new(Notify::new()),
+            idle_shutdown_cv: Arc::new((Mutex::new(0), Condvar::new())),
         })
     }
 
@@ -774,6 +789,9 @@ impl CefEngineHost {
     /// Quietly downloads and warms the CEF 156 engine in the background if not yet installed
     /// (OpenCode `fetch_in_background` pattern). Never blocks UI or disrupts active connections.
     pub fn prefetch_in_background(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        if let Ok(mut rt) = self.tokio_handle.lock() {
+            *rt = Some(handle.clone());
+        }
         let engine_root = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
@@ -1059,6 +1077,7 @@ impl CefEngineHost {
     }
 
     pub fn ensure_connected(self: &Arc<Self>) -> Result<(), Fault> {
+        self.cancel_idle_shutdown();
         let (generation, data_dir, engine_root, profile_dir, dark_mode, locale, installed_opt) = {
             let mut guard = self
                 .inner
@@ -1073,6 +1092,7 @@ impl CefEngineHost {
             if matches!(guard.status, EngineStatus::Connecting) {
                 return Ok(());
             }
+            self.shutting_down.store(false, Ordering::Release);
             guard.connect_generation = guard.connect_generation.wrapping_add(1);
             let generation = guard.connect_generation;
             guard.status = EngineStatus::Connecting;
@@ -1796,6 +1816,8 @@ impl CefEngineHost {
         let mut followups: Vec<HostMsg> = Vec::new();
         let mut history_records: Vec<(String, String, Option<String>)> = Vec::new();
         let mut should_wake = true;
+        let mut schedule_idle_shutdown = false;
+        let mut cancel_idle_shutdown = false;
         {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
@@ -1988,6 +2010,12 @@ impl CefEngineHost {
                         if let Ok(mut map) = self.surfaces.lock() {
                             map.remove(&tab_id);
                         }
+                    }
+                    if guard.tabs.is_empty()
+                        && guard.pending_opens.is_empty()
+                        && guard.conn.is_some()
+                    {
+                        schedule_idle_shutdown = true;
                     }
                 }
                 EngineMsg::CpuFrame { .. } | EngineMsg::CopiedImage { .. } => {
@@ -2245,6 +2273,9 @@ impl CefEngineHost {
                         if !background {
                             followups.push(HostMsg::FocusTab { tab_id: popup_tid });
                         }
+                    }
+                    if adopted_tab_id.is_some() {
+                        cancel_idle_shutdown = true;
                     }
                     guard.push_ui_event(CefHostUiEvent::PopupOpened {
                         opener_tab_id: tab_id,
@@ -2548,6 +2579,11 @@ impl CefEngineHost {
             self.send(msg);
         }
         self.flush_pending_opens();
+        if cancel_idle_shutdown {
+            self.cancel_idle_shutdown();
+        } else if schedule_idle_shutdown {
+            self.schedule_idle_shutdown_if_empty();
+        }
         if should_wake {
             self.wake();
         }
@@ -2849,12 +2885,13 @@ impl CefEngineHost {
         } else if should_try_connect {
             self.connect_async();
         }
+        self.cancel_idle_shutdown();
         self.wake();
         tab_id
     }
 
     pub fn close_tab(&self, tab_id: u64) {
-        let (was_unthrottled, next_focused, visible_ids) = {
+        let (was_unthrottled, next_focused, visible_ids, should_schedule_idle_shutdown) = {
             if let Ok(mut guard) = self.inner.lock() {
                 if let Some(prev) = guard.tabs.iter().find(|t| t.id == tab_id) {
                     let url = prev.url.clone();
@@ -2873,9 +2910,12 @@ impl CefEngineHost {
                     guard.user_visible_tab = guard.focused_tab;
                 }
                 let visible_ids = guard.compute_visible_tab_ids();
-                (was_unthrottled, guard.focused_tab, visible_ids)
+                let should_idle = guard.tabs.is_empty()
+                    && guard.pending_opens.is_empty()
+                    && guard.conn.is_some();
+                (was_unthrottled, guard.focused_tab, visible_ids, should_idle)
             } else {
-                (false, None, Vec::new())
+                (false, None, Vec::new(), false)
             }
         };
         if let Ok(mut map) = self.surfaces.lock() {
@@ -2896,18 +2936,26 @@ impl CefEngineHost {
         if let Some(next_id) = next_focused {
             self.send(HostMsg::FocusTab { tab_id: next_id });
         }
+        if should_schedule_idle_shutdown {
+            self.schedule_idle_shutdown_if_empty();
+        }
         self.wake();
     }
 
     /// Marks whether `tab_id` is currently open in the desktop `BrowserWorkspace` tab strip so
     /// background idle-session reapers never destroy a live tab the user still has open.
     pub fn set_tab_ui_attached(&self, tab_id: u64, attached: bool) {
-        if let Ok(mut guard) = self.inner.lock() {
+        let changed = if let Ok(mut guard) = self.inner.lock() {
             if attached {
-                guard.ui_attached_tabs.insert(tab_id);
+                guard.ui_attached_tabs.insert(tab_id)
             } else {
-                guard.ui_attached_tabs.remove(&tab_id);
+                guard.ui_attached_tabs.remove(&tab_id)
             }
+        } else {
+            false
+        };
+        if changed {
+            self.bump_state_generation();
         }
     }
 
@@ -2941,39 +2989,45 @@ impl CefEngineHost {
         }
     }
 
-    /// Returns `true` if `tab_id` must NOT be silently reaped by `BotBrowserOrchestrator`'s idle
-    /// session reaper (e.g. attached to `BrowserWorkspace`, currently visible/focused, loading,
-    /// showing a blocking dialog, or interacted with by the user within `idle_ttl`).
-    pub fn is_tab_protected_from_idle_reap(&self, tab_id: u64, idle_ttl: Duration) -> bool {
+    /// Returns `None` if `tab_id` is currently protected from idle reaping until a host state
+    /// transition (UI-attached, visible, focused, loading, or open JS dialog), or
+    /// `Some(remaining_ms)` until user-activity protection expires (`0` if immediately eligible).
+    pub fn tab_idle_reap_wait_ms(&self, tab_id: u64, idle_ttl: Duration) -> Option<u64> {
         let Ok(guard) = self.inner.lock() else {
-            return true;
+            return None;
         };
         if guard.ui_attached_tabs.contains(&tab_id)
             || guard.user_visible_tab == Some(tab_id)
             || guard.focused_tab == Some(tab_id)
         {
-            return true;
+            return None;
         }
         if let Some(tab) = guard.tabs.iter().find(|t| t.id == tab_id) {
             if tab.loading || tab.prompts.dialog.open().is_some() {
-                return true;
+                return None;
             }
             let ttl_ms = idle_ttl.as_millis().min(u64::MAX as u128) as u64;
-            if tab
-                .surface
-                .last_user_activity_age_ms()
-                .is_some_and(|age_ms| age_ms < ttl_ms)
-            {
-                return true;
+            if let Some(age_ms) = tab.surface.last_user_activity_age_ms() {
+                if age_ms < ttl_ms {
+                    return Some(ttl_ms - age_ms);
+                }
             }
         }
-        false
+        Some(0)
+    }
+
+    /// Returns `true` if `tab_id` must NOT be silently reaped by `BotBrowserOrchestrator`'s idle
+    /// session reaper (e.g. attached to `BrowserWorkspace`, currently visible/focused, loading,
+    /// showing a blocking dialog, or interacted with by the user within `idle_ttl`).
+    pub fn is_tab_protected_from_idle_reap(&self, tab_id: u64, idle_ttl: Duration) -> bool {
+        self.tab_idle_reap_wait_ms(tab_id, idle_ttl) != Some(0)
     }
 
     /// Cleanly respawns a single CEF browser tab in a fresh renderer process on the EXACT same
     /// `tab_id` (leaving all other tabs completely untouched). Works both for rescuing a hung,
     /// crashed, or stalled tab AND for resurrecting a tab that was unexpectedly closed.
     pub fn respawn_tab(&self, tab_id: u64, url_override: Option<&str>) -> bool {
+        self.cancel_idle_shutdown();
         let surface = Arc::new(TabSurfaceFrame::new());
         surface.touch_user_activity();
         let (
@@ -5084,7 +5138,175 @@ impl CefEngineHost {
         }
     }
 
+    fn cancel_idle_shutdown(&self) {
+        self.idle_shutdown_generation.fetch_add(1, Ordering::AcqRel);
+        self.idle_shutdown_armed.store(false, Ordering::Release);
+        self.idle_shutdown_notify.notify_waiters();
+        if let Ok(mut g) = self.idle_shutdown_cv.0.lock() {
+            *g = g.wrapping_add(1);
+            self.idle_shutdown_cv.1.notify_all();
+        }
+    }
+
+    /// Schedules a cancellable 180s idle auto-shutdown timer if the CEF sidecar is connected
+    /// and zero tabs remain open. Opening or respawning any tab cancels the timer immediately.
+    pub fn schedule_idle_shutdown_if_empty(&self) {
+        self.schedule_idle_shutdown_with_ttl(DEFAULT_IDLE_SIDECAR_SHUTDOWN_TTL);
+    }
+
+    /// Schedules a cancellable idle sidecar shutdown timer with an explicit `ttl` when zero tabs
+    /// are open and a sidecar connection is live.
+    pub fn schedule_idle_shutdown_with_ttl(&self, ttl: Duration) {
+        if ttl.is_zero() {
+            return;
+        }
+        let runtime_handle = match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                if let Ok(mut slot) = self.tokio_handle.lock() {
+                    *slot = Some(h.clone());
+                }
+                Some(h)
+            }
+            Err(_) => self.tokio_handle.lock().ok().and_then(|g| g.clone()),
+        };
+        let should_arm = self.inner.lock().ok().is_some_and(|g| {
+            g.tabs.is_empty() && g.pending_opens.is_empty() && g.conn.is_some()
+        });
+        if !should_arm {
+            return;
+        }
+        if self
+            .idle_shutdown_armed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let expected_gen = self.idle_shutdown_generation.load(Ordering::Acquire);
+        let weak = self.self_weak.clone();
+        let gen_ref = Arc::clone(&self.idle_shutdown_generation);
+        let armed_ref = Arc::clone(&self.idle_shutdown_armed);
+
+        if let Some(handle) = runtime_handle {
+            let notify = Arc::clone(&self.idle_shutdown_notify);
+            handle.spawn(async move {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if gen_ref.load(Ordering::Acquire) != expected_gen {
+                    return;
+                }
+                let fired = tokio::select! {
+                    _ = &mut notified => false,
+                    _ = tokio::time::sleep(ttl) => true,
+                };
+                if gen_ref.load(Ordering::Acquire) == expected_gen {
+                    armed_ref.store(false, Ordering::Release);
+                    if fired {
+                        if let Some(host) = weak.upgrade() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                host.shutdown_if_idle(expected_gen);
+                            })
+                            .await;
+                        }
+                    }
+                }
+            });
+        } else {
+            let cv = Arc::clone(&self.idle_shutdown_cv);
+            let spawned = thread::Builder::new()
+                .name("fabushi-cef-idle-reap".into())
+                .spawn(move || {
+                    let deadline = Instant::now() + ttl;
+                    let (lock, cvar) = &*cv;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut fired = true;
+                    loop {
+                        if gen_ref.load(Ordering::Acquire) != expected_gen {
+                            fired = false;
+                            break;
+                        }
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (next_g, timeout_res) = cvar
+                            .wait_timeout(guard, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_g;
+                        if timeout_res.timed_out() {
+                            break;
+                        }
+                    }
+                    drop(guard);
+                    if gen_ref.load(Ordering::Acquire) == expected_gen {
+                        armed_ref.store(false, Ordering::Release);
+                        if fired {
+                            if let Some(host) = weak.upgrade() {
+                                host.shutdown_if_idle(expected_gen);
+                            }
+                        }
+                    }
+                });
+            if spawned.is_err() && self.idle_shutdown_generation.load(Ordering::Acquire) == expected_gen {
+                self.idle_shutdown_armed.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn shutdown_if_idle(&self, expected_gen: u64) -> bool {
+        if self.idle_shutdown_generation.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
+        let conn = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            if self.idle_shutdown_generation.load(Ordering::Acquire) != expected_gen {
+                return false;
+            }
+            if !guard.tabs.is_empty()
+                || !guard.pending_opens.is_empty()
+                || !guard.pending_requests.is_empty()
+                || guard.conn.is_none()
+            {
+                return false;
+            }
+            guard.connect_generation = guard.connect_generation.wrapping_add(1);
+            let has_sock = std::env::var_os(ENV_ENGINE_SOCKET)
+                .or_else(|| std::env::var_os("OPENCODE_BROWSER_SOCKET"))
+                .filter(|v| !v.is_empty())
+                .is_some();
+            guard.status = if guard.resolve_installed().is_some() || has_sock {
+                EngineStatus::Installed
+            } else if current_target_key().is_none() {
+                EngineStatus::Unsupported
+            } else {
+                EngineStatus::NotInstalled
+            };
+            guard.conn.take()
+        };
+        if let Some(handle) = conn {
+            tracing::info!(
+                phase = "cef_idle_shutdown",
+                child_pid = ?handle.child_pid,
+                "Shutting down idle CEF browser sidecar after 0 active tabs"
+            );
+            let _ = handle.outbox.send(HostMsg::Shutdown);
+            if let Some(pid) = handle.child_pid {
+                wait_child_exit_or_kill(pid, handle.child_exited.as_ref(), Duration::from_secs(2));
+            }
+            let _ = std::fs::remove_file(&handle.sock_path);
+            self.wake();
+            return true;
+        }
+        false
+    }
+
     pub fn shutdown(&self) {
+        self.cancel_idle_shutdown();
         self.shutting_down.store(true, Ordering::Relaxed);
         let conn = self.inner.lock().ok().and_then(|mut g| g.conn.take());
         if let Some(handle) = conn {

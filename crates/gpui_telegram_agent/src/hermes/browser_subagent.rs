@@ -935,19 +935,22 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
         let is_chrome_tab = managed.browser_session_id.starts_with("chrome:");
         let _activity_guard = SubagentActivityGuard::acquire(Arc::clone(&managed));
         // Serialize concurrent calls targeting the same `subagent_session_id` while remaining
-        // responsive to parent turn cancellation.
+        // immediately responsive to parent turn cancellation via event-driven Notify.
         let _turn_lock_guard = {
             let cancel_ref = &parent_ctx.cancellation;
             let lock_fut = managed.turn_lock.lock();
             tokio::pin!(lock_fut);
             loop {
+                let cancel_notified = super::cancel_signal_notify().notified();
+                tokio::pin!(cancel_notified);
+                cancel_notified.as_mut().enable();
                 if cancel_ref.load(Ordering::SeqCst) {
                     return Err("CANCELLED: parent turn cancelled while waiting for browser subagent session lock".into());
                 }
                 tokio::select! {
                     biased;
                     guard = &mut lock_fut => break guard,
-                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    _ = &mut cancel_notified => {}
                 }
             }
         };
@@ -1153,6 +1156,7 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
         let mut spawned_guard = AbortJoinOnDrop::new(tokio::spawn(async move {
             if parent_cancel.load(Ordering::SeqCst) {
                 child_cancel_for_task.store(true, Ordering::SeqCst);
+                super::broadcast_cancel_signal();
                 registry_for_task
                     .origin_approval_gate()
                     .cancel_for_session(&browser_sid_for_task);
@@ -1180,8 +1184,13 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
             let mut error_msg: Option<String> = None;
 
             loop {
+                let cancel_notified = super::cancel_signal_notify().notified();
+                tokio::pin!(cancel_notified);
+                cancel_notified.as_mut().enable();
+
                 if parent_cancel.load(Ordering::SeqCst) {
                     child_cancel_for_task.store(true, Ordering::SeqCst);
+                    super::broadcast_cancel_signal();
                     turn_guard.abort();
                     registry_for_task
                         .origin_approval_gate()
@@ -1196,21 +1205,7 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
                 let ev_opt = tokio::select! {
                     biased;
                     maybe_ev = rx.recv() => maybe_ev,
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                        if parent_cancel.load(Ordering::SeqCst) {
-                            child_cancel_for_task.store(true, Ordering::SeqCst);
-                            turn_guard.abort();
-                            registry_for_task
-                                .origin_approval_gate()
-                                .cancel_for_session(&browser_sid_for_task);
-                            if let Some(bs) = registry_for_task.get_session(&browser_sid_for_task) {
-                                bs.user_cancel_ai();
-                            }
-                            error_msg = Some("CANCELLED: parent turn cancelled".into());
-                            break;
-                        }
-                        continue;
-                    }
+                    _ = &mut cancel_notified => continue,
                 };
 
                 let Some(ev) = ev_opt else {
@@ -1291,6 +1286,7 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
 
             if parent_cancel.load(Ordering::SeqCst) {
                 child_cancel_for_task.store(true, Ordering::SeqCst);
+                super::broadcast_cancel_signal();
                 turn_guard.abort();
                 registry_for_task
                     .origin_approval_gate()

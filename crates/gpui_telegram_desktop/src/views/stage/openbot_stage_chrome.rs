@@ -1894,7 +1894,7 @@ pub fn render_fabushi_plush_avatar(
 /// `PlushState::Thinking` (3 pulsing thinking dots + up-right gaze) in stage headers/activity rows.
 pub fn activity_str_to_openbot_mood(state: &str) -> (AvatarMood, Option<AgentStepActivity>) {
     match state.trim().to_ascii_lowercase().as_str() {
-        "" | "idle" => (AvatarMood::Idle, None),
+        "" | "idle" | "ready" | "standby" | "online" => (AvatarMood::Idle, None),
         "tool" | "searching" | "search" => {
             (AvatarMood::Working, Some(AgentStepActivity::Searching))
         }
@@ -1911,7 +1911,7 @@ pub fn activity_str_to_openbot_mood(state: &str) -> (AvatarMood, Option<AgentSte
         "failed" | "error" => (AvatarMood::Failed, None),
         "done" | "responded" | "completed" => (AvatarMood::Responded, None),
         "asleep" | "sleeping" | "paused" | "offline" => (AvatarMood::Asleep, None),
-        _ => (AvatarMood::Working, None),
+        _ => (AvatarMood::Idle, None),
     }
 }
 
@@ -2145,6 +2145,13 @@ mod tests {
         let (mood, act) = activity_str_to_openbot_mood("tool");
         assert_eq!(mood, AvatarMood::Working);
         assert!(act.is_some());
+
+        for idle_str in ["", "idle", "ready", "standby", "online", "unknown_status"] {
+            assert_eq!(
+                activity_str_to_openbot_mood(idle_str),
+                (AvatarMood::Idle, None)
+            );
+        }
 
         let tiles = vec![("研".to_string(), 0x3F7EE8), ("设".to_string(), 0x26C473)];
         let (members, agents) = build_channel_avatar_inputs(7, Some(&tiles), &[]);

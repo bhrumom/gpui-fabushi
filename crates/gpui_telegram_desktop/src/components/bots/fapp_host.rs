@@ -419,14 +419,24 @@ impl DesktopFappHost {
 
     /// Installs the bundled official flagship `.fapp` (`com.fabushi.global-dharma` v1.4.0) via
     /// `fabushi_miniapp::build_flagship_fapp_bytes()` if not already installed, and transparently
-    /// refreshes stale pre-CSP-fix bundled installs that lack external `ui/web/app.js`.
+    /// refreshes stale bundled installs when `ui/web/app.js` is missing or any bundled runtime
+    /// asset (`ui/web/index.html`, `ui/web/app.js`, `logic/plugin.wasm`) digest differs.
     pub fn ensure_flagship_installed(&self) -> Result<InstalledAppRecord, String> {
         let app_id = fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID;
         if let Some(rec) = self.installer.get_installed(app_id) {
-            let needs_csp_bundle_refresh = rec.version
+            let needs_bundle_refresh = rec.version
                 == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION
-                && self.installer.resolve_verified_asset(app_id, "ui/web/app.js").is_err();
-            if !needs_csp_bundle_refresh {
+                && (self
+                    .installer
+                    .resolve_verified_asset(app_id, "ui/web/app.js")
+                    .is_err()
+                    || fabushi_miniapp::flagship_fapp::flagship_runtime_asset_digests()
+                        .iter()
+                        .any(|(path, expected_sha)| {
+                            rec.file_hashes.get(*path).map(String::as_str)
+                                != Some(expected_sha.as_str())
+                        }));
+            if !needs_bundle_refresh {
                 let _ = self.dispatcher.activate_app_contributions(app_id);
                 return Ok(rec);
             }

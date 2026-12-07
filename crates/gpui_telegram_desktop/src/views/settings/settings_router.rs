@@ -1502,6 +1502,23 @@ impl SettingsRouter {
         )
     }
 
+    /// Synchronizes `SettingsComputersSections::panel_visible` so its macOS permission and
+    /// assist-countdown loops stop immediately at 0.00 Hz whenever the Computers view is hidden.
+    pub fn sync_computers_panel_visibility(
+        &self,
+        host_panel_visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref sc) = self.settings_computers {
+            let visible = host_panel_visible
+                && (self.standalone_computers_mode
+                    || (self.is_open && self.settings_section == SettingsSectionType::Computers));
+            if sc.read(cx).panel_visible != visible {
+                sc.update(cx, |view, vcx| view.set_panel_visible(visible, vcx));
+            }
+        }
+    }
+
     /// Lazily materializes `SettingsAiProvidersSections`, applies theme/locale, and attaches its observer.
     pub fn ensure_ai_providers(
         &mut self,
@@ -1657,12 +1674,14 @@ impl SettingsRouter {
             self.clear_all_preedits(cx);
             self.settings_stack.clear();
             self.settings_section = target;
+            self.sync_computers_panel_visibility(true, cx);
             self.last_active_input_key = self.current_active_input_key(cx);
             cx.emit(SettingsRouterEvent::Navigated(target));
             cx.notify();
             return;
         }
         if self.settings_section == target {
+            self.sync_computers_panel_visibility(true, cx);
             return;
         }
         self.clear_all_preedits(cx);
@@ -1670,6 +1689,7 @@ impl SettingsRouter {
             self.settings_stack.push(self.settings_section);
         }
         self.settings_section = target;
+        self.sync_computers_panel_visibility(true, cx);
         self.last_active_input_key = self.current_active_input_key(cx);
         cx.emit(SettingsRouterEvent::Navigated(target));
         cx.notify();
@@ -1693,6 +1713,7 @@ impl SettingsRouter {
         self.settings_stack.clear();
         let changed = self.settings_section != target;
         self.settings_section = target;
+        self.sync_computers_panel_visibility(true, cx);
         self.last_active_input_key = self.current_active_input_key(cx);
         if changed {
             cx.emit(SettingsRouterEvent::Navigated(target));
@@ -1727,6 +1748,7 @@ impl SettingsRouter {
             self.settings_stack.push(parent);
         }
         self.settings_section = target;
+        self.sync_computers_panel_visibility(true, cx);
         self.last_active_input_key = self.current_active_input_key(cx);
         cx.emit(SettingsRouterEvent::Navigated(target));
         cx.notify();
@@ -1783,6 +1805,7 @@ impl SettingsRouter {
         if let Some(prev) = self.settings_stack.pop() {
             self.clear_all_preedits(cx);
             self.settings_section = prev;
+            self.sync_computers_panel_visibility(true, cx);
             self.last_active_input_key = self.current_active_input_key(cx);
             cx.emit(SettingsRouterEvent::Navigated(prev));
             cx.notify();
@@ -1794,6 +1817,7 @@ impl SettingsRouter {
                 .unwrap_or(SettingsSectionType::Main);
             self.clear_all_preedits(cx);
             self.settings_section = parent;
+            self.sync_computers_panel_visibility(true, cx);
             self.last_active_input_key = self.current_active_input_key(cx);
             cx.emit(SettingsRouterEvent::Navigated(parent));
             cx.notify();
@@ -1831,6 +1855,7 @@ impl SettingsRouter {
         self.nav_search_selected_index = 0;
         self.settings_section = SettingsSectionType::Main;
         self.settings_stack.clear();
+        self.sync_computers_panel_visibility(false, cx);
         self.last_active_input_key = None;
         cx.emit(SettingsRouterEvent::CloseRequested);
         cx.notify();
@@ -1846,11 +1871,13 @@ impl SettingsRouter {
             || !self.settings_stack.is_empty()
             || !self.nav_search_query.is_empty()
             || self.nav_search_focused;
+        self.standalone_computers_mode = false;
         self.nav_search_query.clear();
         self.nav_search_focused = false;
         self.nav_search_selected_index = 0;
         self.settings_section = SettingsSectionType::Main;
         self.settings_stack.clear();
+        self.sync_computers_panel_visibility(false, cx);
         self.last_active_input_key = None;
         if changed {
             cx.notify();
@@ -1868,7 +1895,8 @@ impl SettingsRouter {
             sp.update(cx, |sec, _| sec.clear_session_custody_state());
         }
         if let Some(sc) = self.settings_computers.take() {
-            sc.update(cx, |sec, _| {
+            sc.update(cx, |sec, scx| {
+                sec.set_panel_visible(false, scx);
                 sec.assist_custom_code_draft.zeroize();
                 sec.assist_target_id_draft.zeroize();
                 sec.assist_target_code_draft.zeroize();

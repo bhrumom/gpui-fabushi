@@ -25,10 +25,10 @@ pub use super::types::{
 };
 use crate::storage::FabushiStateDb;
 
-/// Cap sleep slices to 30s so macOS/Linux sleep-wake clock jumps promptly detect due jobs
-/// while keeping zero busy-polling when idle.
-const MAX_SLEEP_SLICE_MS: u64 = 30_000;
-const DB_ERROR_BACKOFF_MS: u64 = 50;
+/// Cap sleep slices to 15 minutes so OS sleep-wake clock jumps promptly detect due jobs
+/// while keeping zero idle wakeups (`wake_notify` wakes immediately on any job mutation).
+const MAX_SLEEP_SLICE_MS: u64 = 900_000;
+const DB_ERROR_BACKOFF_STEPS_MS: &[u64] = &[50, 200, 1_000, 5_000, 30_000];
 
 /// RAII guard guaranteeing semaphore permit release happens BEFORE waking the timing wheel,
 /// even if the supervised job task panics or is cancelled.
@@ -401,6 +401,7 @@ impl FabushiScheduler {
         let job_executors = Arc::clone(&self.job_executors);
 
         let task = tokio::spawn(async move {
+            let mut consecutive_db_errors: u32 = 0;
             loop {
                 if cancel.is_cancelled() {
                     break;
@@ -415,97 +416,154 @@ impl FabushiScheduler {
                     permits.push(permit);
                 }
 
-                let mut claimed_any = false;
-                let mut claim_errored = false;
                 if permits.is_empty() {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         _ = &mut notified => continue,
                     }
-                } else {
-                    let now_ms = Utc::now().timestamp_millis();
-                    match claim_due_jobs_limited(&state_db, &config, now_ms, permits.len()) {
-                        Ok(claimed) => {
-                            claimed_any = !claimed.is_empty();
-                            for (job, run_id) in claimed {
-                                let Some(permit) = permits.pop() else {
-                                    break;
+                }
+
+                // Read-only deadline pre-check: skip `BEGIN IMMEDIATE` write-lock transactions
+                // completely whenever no enabled job is due yet (zero idle SQLite writes).
+                let now_ms = Utc::now().timestamp_millis();
+                match next_earliest_deadline_ms(&state_db, now_ms) {
+                    Ok(None) => {
+                        consecutive_db_errors = 0;
+                        drop(permits);
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = &mut notified => {},
+                        }
+                        continue;
+                    }
+                    Ok(Some(deadline_ms)) if now_ms < deadline_ms => {
+                        consecutive_db_errors = 0;
+                        drop(permits);
+                        let wait_ms = compute_bounded_sleep_ms(deadline_ms, now_ms);
+                        let target = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = &mut notified => {},
+                            _ = tokio::time::sleep_until(target) => {},
+                        }
+                        continue;
+                    }
+                    Ok(Some(_)) => {}
+                    Err(err) => {
+                        drop(permits);
+                        consecutive_db_errors = consecutive_db_errors.saturating_add(1);
+                        let backoff_ms = db_error_backoff_ms(consecutive_db_errors);
+                        tracing::warn!(
+                            error = %err,
+                            consecutive_db_errors,
+                            backoff_ms,
+                            "scheduler failed querying next deadline; backing off before retry"
+                        );
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = &mut notified => {},
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {},
+                        }
+                        continue;
+                    }
+                }
+
+                let claimed_any = match claim_due_jobs_limited(&state_db, &config, now_ms, permits.len()) {
+                    Ok(claimed) => {
+                        consecutive_db_errors = 0;
+                        let any = !claimed.is_empty();
+                        for (job, run_id) in claimed {
+                            let Some(permit) = permits.pop() else {
+                                break;
+                            };
+                            let db_c = Arc::clone(&state_db);
+                            let exec_opt = job_executors
+                                .lock()
+                                .get(&job.job_id)
+                                .cloned()
+                                .or_else(|| default_executor.lock().clone());
+                            let wake_c = Arc::clone(&wake);
+                            tokio::spawn(async move {
+                                let _guard = PermitWakeGuard {
+                                    permit: Some(permit),
+                                    wake: wake_c,
                                 };
-                                let db_c = Arc::clone(&state_db);
-                                let exec_opt = job_executors
-                                    .lock()
-                                    .get(&job.job_id)
-                                    .cloned()
-                                    .or_else(|| default_executor.lock().clone());
-                                let wake_c = Arc::clone(&wake);
-                                tokio::spawn(async move {
-                                    let _guard = PermitWakeGuard {
-                                        permit: Some(permit),
-                                        wake: wake_c,
-                                    };
-                                    let outcome = match exec_opt {
-                                        Some(exec_c) => {
-                                            let job_for_exec = job.clone();
-                                            let ctx = JobExecutionContext {
-                                                run_id: run_id.clone(),
-                                                dry_run: false,
-                                                trigger_source: "schedule".to_string(),
-                                                inputs: Value::Null,
-                                            };
-                                            match tokio::spawn(async move {
-                                                exec_c
-                                                    .execute_with_context(&job_for_exec, &ctx)
-                                                    .await
-                                            })
-                                            .await
-                                            {
-                                                Ok(res) => res,
-                                                Err(join_err) => {
-                                                    let reason = if join_err.is_panic() {
-                                                        format!("job executor panicked: {join_err}")
-                                                    } else {
-                                                        format!("job executor cancelled: {join_err}")
-                                                    };
-                                                    tracing::error!(
-                                                        job_id = %job.job_id,
-                                                        run_id = %run_id,
-                                                        error = %reason,
-                                                        "scheduled job task terminated abnormally"
-                                                    );
-                                                    Err(reason)
-                                                }
+                                let outcome = match exec_opt {
+                                    Some(exec_c) => {
+                                        let job_for_exec = job.clone();
+                                        let ctx = JobExecutionContext {
+                                            run_id: run_id.clone(),
+                                            dry_run: false,
+                                            trigger_source: "schedule".to_string(),
+                                            inputs: Value::Null,
+                                        };
+                                        match tokio::spawn(async move {
+                                            exec_c
+                                                .execute_with_context(&job_for_exec, &ctx)
+                                                .await
+                                        })
+                                        .await
+                                        {
+                                            Ok(res) => res,
+                                            Err(join_err) => {
+                                                let reason = if join_err.is_panic() {
+                                                    format!("job executor panicked: {join_err}")
+                                                } else {
+                                                    format!("job executor cancelled: {join_err}")
+                                                };
+                                                tracing::error!(
+                                                    job_id = %job.job_id,
+                                                    run_id = %run_id,
+                                                    error = %reason,
+                                                    "scheduled job task terminated abnormally"
+                                                );
+                                                Err(reason)
                                             }
                                         }
-                                        None => Err(format!(
-                                            "no job executor registered for scheduled job `{}`",
-                                            job.job_id
-                                        )),
-                                    };
-                                    let finished_ms = Utc::now().timestamp_millis();
-                                    if let Err(err) = finalize_job_run(
-                                        &db_c,
-                                        &job,
-                                        &run_id,
-                                        finished_ms,
-                                        outcome,
-                                    ) {
-                                        tracing::error!(
-                                            job_id = %job.job_id,
-                                            run_id = %run_id,
-                                            error = %err,
-                                            "failed finalizing scheduled job run in SQLite"
-                                        );
                                     }
-                                });
-                            }
+                                    None => Err(format!(
+                                        "no job executor registered for scheduled job `{}`",
+                                        job.job_id
+                                    )),
+                                };
+                                let finished_ms = Utc::now().timestamp_millis();
+                                if let Err(err) = finalize_job_run(
+                                    &db_c,
+                                    &job,
+                                    &run_id,
+                                    finished_ms,
+                                    outcome,
+                                ) {
+                                    tracing::error!(
+                                        job_id = %job.job_id,
+                                        run_id = %run_id,
+                                        error = %err,
+                                        "failed finalizing scheduled job run in SQLite"
+                                    );
+                                }
+                            });
                         }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "scheduler failed claiming due jobs");
-                            claim_errored = true;
-                        }
+                        any
                     }
-                    drop(permits);
-                }
+                    Err(err) => {
+                        drop(permits);
+                        consecutive_db_errors = consecutive_db_errors.saturating_add(1);
+                        let backoff_ms = db_error_backoff_ms(consecutive_db_errors);
+                        tracing::warn!(
+                            error = %err,
+                            consecutive_db_errors,
+                            backoff_ms,
+                            "scheduler failed claiming due jobs; backing off"
+                        );
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = &mut notified => {},
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {},
+                        }
+                        continue;
+                    }
+                };
+                drop(permits);
 
                 if sem.available_permits() == 0 {
                     tokio::select! {
@@ -514,16 +572,18 @@ impl FabushiScheduler {
                     }
                 }
 
-                match next_earliest_deadline_ms(&state_db) {
+                let now_after = Utc::now().timestamp_millis();
+                match next_earliest_deadline_ms(&state_db, now_after) {
                     Ok(Some(deadline_ms)) => {
-                        let now_after = Utc::now().timestamp_millis();
+                        consecutive_db_errors = 0;
                         let wait_ms = compute_bounded_sleep_ms(deadline_ms, now_after);
                         if wait_ms == 0 {
-                            if !claimed_any || claim_errored {
+                            if !claimed_any {
+                                let backoff_ms = DB_ERROR_BACKOFF_STEPS_MS[0];
                                 tokio::select! {
                                     _ = cancel.cancelled() => break,
                                     _ = &mut notified => {},
-                                    _ = tokio::time::sleep(Duration::from_millis(DB_ERROR_BACKOFF_MS)) => {},
+                                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {},
                                 }
                             } else {
                                 tokio::task::yield_now().await;
@@ -538,28 +598,25 @@ impl FabushiScheduler {
                         }
                     }
                     Ok(None) => {
-                        if claim_errored {
-                            tokio::select! {
-                                _ = cancel.cancelled() => break,
-                                _ = &mut notified => {},
-                                _ = tokio::time::sleep(Duration::from_millis(DB_ERROR_BACKOFF_MS)) => {},
-                            }
-                        } else {
-                            tokio::select! {
-                                _ = cancel.cancelled() => break,
-                                _ = &mut notified => {},
-                            }
+                        consecutive_db_errors = 0;
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = &mut notified => {},
                         }
                     }
                     Err(err) => {
+                        consecutive_db_errors = consecutive_db_errors.saturating_add(1);
+                        let backoff_ms = db_error_backoff_ms(consecutive_db_errors);
                         tracing::warn!(
                             error = %err,
+                            consecutive_db_errors,
+                            backoff_ms,
                             "scheduler failed querying next deadline; backing off before retry"
                         );
                         tokio::select! {
                             _ = cancel.cancelled() => break,
                             _ = &mut notified => {},
-                            _ = tokio::time::sleep(Duration::from_millis(DB_ERROR_BACKOFF_MS)) => {},
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {},
                         }
                     }
                 }
@@ -595,8 +652,15 @@ fn validate_job_identity(job_id: &str, name: &str) -> Result<(), SchedulerError>
     Ok(())
 }
 
+/// Computes exponential DB-error backoff (`50ms -> 200ms -> 1s -> 5s -> 30s`).
+fn db_error_backoff_ms(consecutive_errors: u32) -> u64 {
+    let idx = (consecutive_errors.saturating_sub(1) as usize)
+        .min(DB_ERROR_BACKOFF_STEPS_MS.len() - 1);
+    DB_ERROR_BACKOFF_STEPS_MS[idx]
+}
+
 /// Computes overflow-safe bounded sleep milliseconds from `(deadline_ms, now_ms)`.
-/// Caps each sleep slice to `MAX_SLEEP_SLICE_MS` (30s) so extreme timestamps never panic
+/// Caps each sleep slice to `MAX_SLEEP_SLICE_MS` (15m) so extreme timestamps never panic
 /// and OS sleep/wake clock jumps re-evaluate cleanly.
 fn compute_bounded_sleep_ms(deadline_ms: i64, now_ms: i64) -> u64 {
     let delta = deadline_ms.saturating_sub(now_ms);

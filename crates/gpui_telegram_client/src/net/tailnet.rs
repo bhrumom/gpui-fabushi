@@ -60,19 +60,56 @@ pub const UDP_FRAG_CHUNK_SIZE: usize = 1100;
 pub const UDP_FRAG_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub const UDP_FRAG_TTL: Duration = Duration::from_secs(2);
 
-pub const KEEPALIVE_REGISTER_INTERVAL: Duration = Duration::from_secs(20);
-const DERP_PING_INTERVAL: Duration = Duration::from_secs(20);
-const DISCO_PROBE_INTERVAL: Duration = Duration::from_secs(2);
-const DISCO_PROBE_ESTABLISHED_INTERVAL: Duration = Duration::from_secs(10);
+pub const KEEPALIVE_REGISTER_INTERVAL: Duration = Duration::from_secs(120);
+const KEEPALIVE_REGISTER_CONNECTED_REFRESH_INTERVAL: Duration = Duration::from_secs(180);
+const DERP_PING_INTERVAL: Duration = Duration::from_secs(60);
+const DISCO_PROBE_ESTABLISHED_INTERVAL: Duration = Duration::from_secs(30);
+const DISCO_ACTIVE_WINDOW: Duration = Duration::from_secs(120);
+const DISCO_MAX_CONSECUTIVE_MISSES: u8 = 6;
+const STUN_MISSING_RETRY_MIN_INTERVAL: Duration = Duration::from_secs(600);
 const DIRECT_UDP_RPC_FALLBACK_TIMEOUT: Duration = Duration::from_millis(1500);
 const PEER_EXEC_WAIT_TIMEOUT: Duration = Duration::from_secs(26);
 const LOCAL_APPROVAL_TIMEOUT: Duration = Duration::from_secs(25);
-const DIRECT_UDP_FRESH_MS: i64 = 15_000;
+const DIRECT_UDP_FRESH_MS: i64 = 75_000;
 const MAX_PENDING_FRAG_ASSEMBLIES: usize = 256;
 pub const DERP_OUTBOUND_QUEUE_CAP: usize = 256;
 const TSW2_REKEY_PACKET_LIMIT: u64 = 1_000_000;
 const MAX_RETIRED_PEER_SESSIONS: usize = 32;
 const MAX_CACHED_SESSION_KEYS: usize = 256;
+
+fn disco_miss_backoff_delay(consecutive_misses: u8) -> Option<Duration> {
+    match consecutive_misses {
+        0 | 1 => Some(Duration::from_secs(2)),
+        2 => Some(Duration::from_secs(5)),
+        3 => Some(Duration::from_secs(15)),
+        4 => Some(Duration::from_secs(30)),
+        5 => Some(Duration::from_secs(60)),
+        _ => None,
+    }
+}
+
+fn next_derp_reconnect_backoff_ms(current_ms: u64) -> u64 {
+    match current_ms {
+        0..=999 => 1_000,
+        1_000..=1_999 => 2_000,
+        2_000..=3_999 => 4_000,
+        4_000..=7_999 => 8_000,
+        8_000..=14_999 => 15_000,
+        15_000..=29_999 => 30_000,
+        30_000..=59_999 => 60_000,
+        60_000..=119_999 => 120_000,
+        _ => 300_000,
+    }
+}
+
+fn udp_recv_error_backoff(consecutive_errors: u32) -> Duration {
+    match consecutive_errors {
+        0 | 1 => Duration::from_millis(50),
+        2 => Duration::from_millis(250),
+        3 => Duration::from_secs(1),
+        _ => Duration::from_secs(5),
+    }
+}
 
 const STUN_BINDING_REQUEST: u16 = 0x0001;
 const STUN_BINDING_SUCCESS: u16 = 0x0101;
@@ -1370,6 +1407,13 @@ struct RuntimeConfigSnapshot {
     runtime_handle: Handle,
 }
 
+#[derive(Debug, Clone)]
+struct PeerDiscoBackoff {
+    consecutive_misses: u8,
+    next_probe_at: Instant,
+    endpoints_fingerprint: Vec<String>,
+}
+
 /// Shared pure-Rust Tailscale-like userspace mesh engine embedded inside `TelegramClient`.
 pub struct TailnetEngine {
     identity: RwLock<TailnetIdentity>,
@@ -1385,6 +1429,11 @@ pub struct TailnetEngine {
     derp_rtt_ms: Mutex<Option<u32>>,
     local_udp_port: AtomicU16,
     cached_stun_endpoint: RwLock<Option<TailnetEndpoint>>,
+    last_stun_probe_at: Mutex<Option<Instant>>,
+    last_registered_lan_ips: RwLock<Vec<String>>,
+    last_http_register_at: Mutex<Option<Instant>>,
+    stun_refresh_requested: AtomicBool,
+    keepalive_notify: Arc<Notify>,
     custom_stun_servers: RwLock<Vec<String>>,
     local_session_id: AtomicU64,
     tx_seq: AtomicU64,
@@ -1404,6 +1453,9 @@ pub struct TailnetEngine {
     tsdc_v1_keys: RwLock<HashMap<[u8; 32], CachedPeerKeys>>,
     frag_assembler: Mutex<UdpFragmentAssembler>,
     disco_pings: Mutex<HashMap<String, (Instant, String)>>,
+    disco_demand_active: AtomicBool,
+    last_remote_activity_at: Mutex<Option<Instant>>,
+    peer_disco_backoff: Mutex<HashMap<String, PeerDiscoBackoff>>,
     disco_notify: Arc<Notify>,
     stop_notify: Arc<Notify>,
     lifecycle_lock: Mutex<()>,
@@ -1431,6 +1483,11 @@ impl TailnetEngine {
             derp_rtt_ms: Mutex::new(None),
             local_udp_port: AtomicU16::new(0),
             cached_stun_endpoint: RwLock::new(None),
+            last_stun_probe_at: Mutex::new(None),
+            last_registered_lan_ips: RwLock::new(Vec::new()),
+            last_http_register_at: Mutex::new(None),
+            stun_refresh_requested: AtomicBool::new(false),
+            keepalive_notify: Arc::new(Notify::new()),
             custom_stun_servers: RwLock::new(Vec::new()),
             local_session_id: AtomicU64::new(session_id),
             tx_seq: AtomicU64::new(1),
@@ -1450,6 +1507,9 @@ impl TailnetEngine {
             tsdc_v1_keys: RwLock::new(HashMap::new()),
             frag_assembler: Mutex::new(UdpFragmentAssembler::new()),
             disco_pings: Mutex::new(HashMap::new()),
+            disco_demand_active: AtomicBool::new(false),
+            last_remote_activity_at: Mutex::new(None),
+            peer_disco_backoff: Mutex::new(HashMap::new()),
             disco_notify: Arc::new(Notify::new()),
             stop_notify: Arc::new(Notify::new()),
             lifecycle_lock: Mutex::new(()),
@@ -1643,6 +1703,74 @@ impl TailnetEngine {
         self.running.load(Ordering::Acquire)
     }
 
+    pub fn is_derp_connected(&self) -> bool {
+        self.derp_connected.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when on-demand Disco NAT hole-punching should run (an active remote session /
+    /// Remote Hub / workbench demand is open, a PeerAPI RPC is in flight, or recent remote activity
+    /// occurred within `DISCO_ACTIVE_WINDOW`). When idle on Chats, returns `false` so Disco pauses
+    /// completely at 0.00 Hz and relies passively on DERP WebSocket.
+    pub fn is_disco_active(&self) -> bool {
+        if self.force_derp_only.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.disco_demand_active.load(Ordering::Acquire) {
+            return true;
+        }
+        if self
+            .last_remote_activity_at
+            .lock()
+            .is_some_and(|t| t.elapsed() < DISCO_ACTIVE_WINDOW)
+        {
+            return true;
+        }
+        !self.inflight_rpc.lock().is_empty()
+    }
+
+    /// Drives on-demand Disco hole-punching from UI/session state (e.g. `true` while viewing
+    /// Remote Hub / Settings -> Computers / ComputerWorkbench or while active sessions exist;
+    /// `false` when idle on Chats).
+    pub fn set_disco_demand_active(&self, active: bool) {
+        let prev = self.disco_demand_active.swap(active, Ordering::AcqRel);
+        if active && !prev {
+            self.peer_disco_backoff.lock().clear();
+            let stun_missing_or_stale = self.cached_stun_endpoint.read().is_none()
+                || self
+                    .last_stun_probe_at
+                    .lock()
+                    .is_none_or(|t| t.elapsed() >= STUN_MISSING_RETRY_MIN_INTERVAL);
+            if stun_missing_or_stale {
+                self.stun_refresh_requested.store(true, Ordering::Release);
+                self.keepalive_notify.notify_one();
+            }
+            if self.running.load(Ordering::Acquire) {
+                self.disco_notify.notify_one();
+            }
+        }
+    }
+
+    /// Marks recent peer/remote activity so on-demand Disco can punch direct UDP for the active
+    /// session and automatically go silent again once `DISCO_ACTIVE_WINDOW` elapses.
+    pub fn note_remote_activity(&self) {
+        let was_idle = {
+            let mut last = self.last_remote_activity_at.lock();
+            let idle = last.is_none_or(|t| t.elapsed() >= DISCO_ACTIVE_WINDOW);
+            *last = Some(Instant::now());
+            idle
+        };
+        if was_idle {
+            self.peer_disco_backoff.lock().clear();
+            if self.cached_stun_endpoint.read().is_none() {
+                self.stun_refresh_requested.store(true, Ordering::Release);
+                self.keepalive_notify.notify_one();
+            }
+            if self.running.load(Ordering::Acquire) {
+                self.disco_notify.notify_one();
+            }
+        }
+    }
+
     pub fn peer_link_state(&self, node_id: &str) -> Option<PeerLinkState> {
         let target = node_id.trim();
         let now = now_ms();
@@ -1759,6 +1887,7 @@ impl TailnetEngine {
 
         {
             let mut states = self.peer_states.write();
+            let mut backoff_map = self.peer_disco_backoff.lock();
             let valid_keys: HashSet<String> = netmap
                 .peers
                 .iter()
@@ -1770,6 +1899,7 @@ impl TailnetEngine {
                 .map(|p| p.node_public_key.clone())
                 .collect();
             states.retain(|k, _| valid_keys.contains(k));
+            backoff_map.retain(|k, _| valid_keys.contains(k));
 
             for peer in &netmap.peers {
                 if peer.node_public_key.is_empty()
@@ -1779,7 +1909,20 @@ impl TailnetEngine {
                     continue;
                 }
 
+                let mut ep_fp: Vec<String> =
+                    peer.endpoints.iter().map(|e| e.addr.clone()).collect();
+                ep_fp.sort();
+                ep_fp.dedup();
+
                 let prev = states.get(&peer.node_public_key).cloned();
+                let came_online = peer.online && prev.as_ref().is_none_or(|st| !st.online);
+                let endpoints_changed = backoff_map
+                    .get(&peer.node_public_key)
+                    .is_some_and(|b| b.endpoints_fingerprint != ep_fp);
+                if came_online || endpoints_changed || !peer.online {
+                    backoff_map.remove(&peer.node_public_key);
+                }
+
                 let keep_direct = !force_derp
                     && peer.online
                     && prev.as_ref().is_some_and(|st| {
@@ -1799,7 +1942,10 @@ impl TailnetEngine {
                     st.online = peer.online;
                     st
                 } else {
-                    if peer.online && !force_derp {
+                    if peer.online
+                        && !force_derp
+                        && (came_online || endpoints_changed || !backoff_map.contains_key(&peer.node_public_key))
+                    {
                         should_probe_disco = true;
                     }
                     let relay_mode = if !peer.online {
@@ -1828,7 +1974,7 @@ impl TailnetEngine {
 
         *self.netmap.write() = Some(netmap);
 
-        if should_probe_disco && self.running.load(Ordering::Acquire) {
+        if should_probe_disco && self.running.load(Ordering::Acquire) && self.is_disco_active() {
             self.disco_notify.notify_one();
         }
     }
@@ -2106,6 +2252,10 @@ impl TailnetEngine {
         *self.udp_socket.write() = None;
         *self.netmap.write() = None;
         *self.cached_stun_endpoint.write() = None;
+        *self.last_stun_probe_at.lock() = None;
+        self.last_registered_lan_ips.write().clear();
+        *self.last_http_register_at.lock() = None;
+        self.stun_refresh_requested.store(false, Ordering::Release);
         self.peer_states.write().clear();
         self.pending_stun.lock().clear();
         self.pending_approvals.lock().clear();
@@ -2116,6 +2266,8 @@ impl TailnetEngine {
         self.clear_crypto_caches();
         self.frag_assembler.lock().pending.clear();
         self.disco_pings.lock().clear();
+        *self.last_remote_activity_at.lock() = None;
+        self.peer_disco_backoff.lock().clear();
     }
 
     fn set_derp_connected_for_gen(&self, my_gen: u64, tx: Arc<DerpOutboundQueue>) -> bool {
@@ -2383,6 +2535,7 @@ impl TailnetEngine {
     }
 
     async fn refresh_stun_endpoint(&self, my_gen: u64, http_client: &HttpClient, token: &str) {
+        *self.last_stun_probe_at.lock() = Some(Instant::now());
         // 1. Prefer real RFC 5389 UDP STUN from the Magicsock UdpSocket to discover the true UDP NAT port.
         if let Some(udp_mapped) = self.probe_udp_stun_endpoint(my_gen).await {
             let _gate = self.lifecycle_lock.lock();
@@ -2432,11 +2585,14 @@ impl TailnetEngine {
         if !self.is_gen_active(my_gen) {
             return;
         }
+        let lan_ips = detect_real_lan_ips();
         let req = self.build_register_request(user_id);
         let reg_res = tokio::select! {
             _ = self.wait_gen_inactive(my_gen) => return,
             res = http_client.register_tailnet(token, &req) => res,
         };
+        *self.last_registered_lan_ips.write() = lan_ips;
+        *self.last_http_register_at.lock() = Some(Instant::now());
         match reg_res {
             Ok(netmap) => {
                 self.apply_netmap_for_gen(my_gen, netmap);
@@ -2469,15 +2625,54 @@ impl TailnetEngine {
         interval.tick().await; // initial registration already ran
 
         while self.is_gen_active(my_gen) {
-            tokio::select! { _ = interval.tick() => {} _ = self.wait_gen_inactive(my_gen) => break, }
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = self.keepalive_notify.notified() => {}
+                _ = self.wait_gen_inactive(my_gen) => break,
+            }
             if !self.is_gen_active(my_gen) {
                 break;
             }
-            self.refresh_stun_endpoint(my_gen, &http_client, &token)
-                .await;
-            if !self.is_gen_active(my_gen) {
-                break;
+
+            let current_lan_ips = detect_real_lan_ips();
+            let lan_changed = *self.last_registered_lan_ips.read() != current_lan_ips;
+            let explicit_stun = self.stun_refresh_requested.swap(false, Ordering::AcqRel);
+            if lan_changed {
+                *self.last_registered_lan_ips.write() = current_lan_ips;
+                self.peer_disco_backoff.lock().clear();
+                if self.is_disco_active() {
+                    self.disco_notify.notify_one();
+                }
             }
+
+            // Re-probe STUN ONLY on LAN IP change, DERP reconnect / session start (`explicit_stun`),
+            // or if STUN is still uncached after a 10-minute cooldown — NEVER every 20s while idle!
+            let should_refresh_stun = lan_changed
+                || explicit_stun
+                || (self.cached_stun_endpoint.read().is_none()
+                    && self
+                        .last_stun_probe_at
+                        .lock()
+                        .is_none_or(|t| t.elapsed() >= STUN_MISSING_RETRY_MIN_INTERVAL));
+            if should_refresh_stun {
+                self.refresh_stun_endpoint(my_gen, &http_client, &token)
+                    .await;
+                if !self.is_gen_active(my_gen) {
+                    break;
+                }
+            }
+
+            let derp_up = self.derp_connected.load(Ordering::Acquire);
+            let need_http_register = !derp_up
+                || lan_changed
+                || explicit_stun
+                || self.last_http_register_at.lock().is_none_or(|t| {
+                    t.elapsed() >= KEEPALIVE_REGISTER_CONNECTED_REFRESH_INTERVAL
+                });
+            if !need_http_register {
+                continue;
+            }
+
             let mut uid = self.owner_user_id.load(Ordering::Acquire);
             if uid == 0 {
                 let me_res = tokio::select! {
@@ -2534,6 +2729,7 @@ impl TailnetEngine {
         http_client: HttpClient,
     ) {
         let mut backoff_ms = 250u64;
+        let mut has_connected_once = false;
 
         while self.is_gen_active(my_gen) {
             let ws_url = self.format_derp_ws_url(&base_url);
@@ -2561,6 +2757,12 @@ impl TailnetEngine {
                     }
                     info!("Tailnet DERP WebSocket connected: {}", redacted_url);
                     backoff_ms = 250;
+                    if has_connected_once {
+                        // Refresh STUN & endpoints once after recovering from a disconnect.
+                        self.stun_refresh_requested.store(true, Ordering::Release);
+                        self.keepalive_notify.notify_one();
+                    }
+                    has_connected_once = true;
 
                     let id = self.identity.read().clone();
                     let endpoints = self.build_local_endpoints();
@@ -2587,7 +2789,7 @@ impl TailnetEngine {
                                 _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                                 _ = self.wait_gen_inactive(my_gen) => break,
                             }
-                            backoff_ms = (backoff_ms * 2).min(15_000);
+                            backoff_ms = next_derp_reconnect_backoff_ms(backoff_ms);
                             continue;
                         }
                     }
@@ -2611,7 +2813,7 @@ impl TailnetEngine {
                                 _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                                 _ = self.wait_gen_inactive(my_gen) => break,
                             }
-                            backoff_ms = (backoff_ms * 2).min(15_000);
+                            backoff_ms = next_derp_reconnect_backoff_ms(backoff_ms);
                             continue;
                         }
                     }
@@ -2696,7 +2898,7 @@ impl TailnetEngine {
                 _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                 _ = self.wait_gen_inactive(my_gen) => break,
             }
-            backoff_ms = (backoff_ms * 2).min(15_000);
+            backoff_ms = next_derp_reconnect_backoff_ms(backoff_ms);
         }
     }
 
@@ -2804,12 +3006,14 @@ impl TailnetEngine {
 
     async fn run_udp_recv_loop(self: Arc<Self>, my_gen: u64, sock: Arc<UdpSocket>) {
         let mut buf = vec![0u8; 65_535];
+        let mut consecutive_errors: u32 = 0;
         while self.is_gen_active(my_gen) {
             tokio::select! {
                 _ = self.wait_gen_inactive(my_gen) => break,
                 recv_res = sock.recv_from(&mut buf) => {
                     match recv_res {
                         Ok((n, from_addr)) => {
+                            consecutive_errors = 0;
                             if n == 0 { continue; }
                             let datagram = &buf[..n];
                             if datagram.len() >= 20 && datagram[4..8] == STUN_MAGIC_COOKIE_BYTES {
@@ -2836,9 +3040,11 @@ impl TailnetEngine {
                             }
                         }
                         Err(err) => {
-                            debug!("Tailnet UDP recv_from error: {}", err);
+                            consecutive_errors = consecutive_errors.saturating_add(1);
+                            let delay = udp_recv_error_backoff(consecutive_errors);
+                            debug!("Tailnet UDP recv_from error (consecutive={}): {}", consecutive_errors, err);
                             tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                _ = tokio::time::sleep(delay) => {}
                                 _ = self.wait_gen_inactive(my_gen) => break,
                             }
                         }
@@ -3020,6 +3226,19 @@ impl TailnetEngine {
                 entry.rtt_ms = Some(rtt_ms);
                 entry.last_direct_pong_ms = Some(now_ms());
                 entry.online = true;
+
+                let mut ep_fp: Vec<String> =
+                    peer.endpoints.iter().map(|e| e.addr.clone()).collect();
+                ep_fp.sort();
+                ep_fp.dedup();
+                self.peer_disco_backoff.lock().insert(
+                    peer.node_public_key.clone(),
+                    PeerDiscoBackoff {
+                        consecutive_misses: 0,
+                        next_probe_at: Instant::now() + DISCO_PROBE_ESTABLISHED_INTERVAL,
+                        endpoints_fingerprint: ep_fp,
+                    },
+                );
             }
             DiscoPayload::CallMeMaybe {
                 src_node_key: _,
@@ -3028,6 +3247,7 @@ impl TailnetEngine {
                 if self.force_derp_only.load(Ordering::Acquire) {
                     return;
                 }
+                self.note_remote_activity();
                 self.probe_peer_udp_endpoints(my_gen, &peer, &my_endpoints);
             }
         }
@@ -3068,7 +3288,7 @@ impl TailnetEngine {
     }
 
     fn next_disco_wait_duration(&self) -> Option<Duration> {
-        if self.force_derp_only.load(Ordering::Acquire) {
+        if !self.is_disco_active() {
             return None;
         }
         let my_node_pub = self.identity.read().node_public_key_hex.clone();
@@ -3096,22 +3316,46 @@ impl TailnetEngine {
             return None;
         }
 
-        let now = now_ms();
+        let now = Instant::now();
+        let now_epoch_ms = now_ms();
         let states = self.peer_states.read();
-        let all_direct_fresh = online_peer_keys.iter().all(|pk| {
-            states.get(pk).is_some_and(|st| {
+        let backoff_map = self.peer_disco_backoff.lock();
+        let mut min_wait: Option<Duration> = None;
+
+        for pk in &online_peer_keys {
+            let is_direct_fresh = states.get(pk).is_some_and(|st| {
                 st.relay_mode == TailnetRelayMode::DirectUdp
                     && st.active_socket_addr.is_some()
                     && st
                         .last_direct_pong_ms
-                        .is_some_and(|ts| now.saturating_sub(ts) <= DIRECT_UDP_FRESH_MS)
-            })
-        });
-        if all_direct_fresh {
-            Some(DISCO_PROBE_ESTABLISHED_INTERVAL)
-        } else {
-            Some(DISCO_PROBE_INTERVAL)
+                        .is_some_and(|ts| now_epoch_ms.saturating_sub(ts) <= DIRECT_UDP_FRESH_MS)
+            });
+
+            let wait_for_peer = match backoff_map.get(pk) {
+                Some(entry) => {
+                    if !is_direct_fresh && entry.consecutive_misses >= DISCO_MAX_CONSECUTIVE_MISSES {
+                        // Exhausted 6 consecutive misses: stop probing this peer until its
+                        // endpoints/netmap/LAN IP change or a new remote session starts.
+                        continue;
+                    }
+                    entry.next_probe_at.saturating_duration_since(now)
+                }
+                None => {
+                    if is_direct_fresh {
+                        DISCO_PROBE_ESTABLISHED_INTERVAL
+                    } else {
+                        Duration::from_millis(250)
+                    }
+                }
+            };
+
+            min_wait = Some(match min_wait {
+                Some(cur) => cur.min(wait_for_peer),
+                None => wait_for_peer,
+            });
         }
+
+        min_wait.map(|d| d.max(Duration::from_millis(250)))
     }
 
     async fn run_disco_loop(self: Arc<Self>, my_gen: u64) {
@@ -3131,7 +3375,7 @@ impl TailnetEngine {
             if !self.is_gen_active(my_gen) {
                 break;
             }
-            if self.force_derp_only.load(Ordering::Acquire) {
+            if !self.is_disco_active() {
                 continue;
             }
             self.send_disco_probes_to_online_peers(my_gen);
@@ -3139,7 +3383,7 @@ impl TailnetEngine {
     }
 
     fn send_disco_probes_to_online_peers(self: &Arc<Self>, my_gen: u64) {
-        if !self.is_gen_active(my_gen) {
+        if !self.is_gen_active(my_gen) || !self.is_disco_active() {
             return;
         }
         let peers: Vec<TailnetPeerDescriptor> = {
@@ -3168,10 +3412,64 @@ impl TailnetEngine {
             return;
         }
 
-        let my_endpoints = self.build_local_endpoints();
+        let now = Instant::now();
+        let now_epoch_ms = now_ms();
+        let due_peers: Vec<TailnetPeerDescriptor> = {
+            let states = self.peer_states.read();
+            let mut backoff_map = self.peer_disco_backoff.lock();
+            let mut due = Vec::new();
+            for peer in peers {
+                let is_direct_fresh = states.get(&peer.node_public_key).is_some_and(|st| {
+                    st.relay_mode == TailnetRelayMode::DirectUdp
+                        && st.active_socket_addr.is_some()
+                        && st
+                            .last_direct_pong_ms
+                            .is_some_and(|ts| now_epoch_ms.saturating_sub(ts) <= DIRECT_UDP_FRESH_MS)
+                });
+                let mut ep_fp: Vec<String> =
+                    peer.endpoints.iter().map(|e| e.addr.clone()).collect();
+                ep_fp.sort();
+                ep_fp.dedup();
 
+                let entry = backoff_map
+                    .entry(peer.node_public_key.clone())
+                    .or_insert_with(|| PeerDiscoBackoff {
+                        consecutive_misses: 0,
+                        next_probe_at: now,
+                        endpoints_fingerprint: ep_fp.clone(),
+                    });
+                entry.endpoints_fingerprint = ep_fp;
+
+                if !is_direct_fresh && entry.consecutive_misses >= DISCO_MAX_CONSECUTIVE_MISSES {
+                    continue;
+                }
+                if now < entry.next_probe_at {
+                    continue;
+                }
+
+                if is_direct_fresh {
+                    entry.consecutive_misses = 0;
+                    entry.next_probe_at = now + DISCO_PROBE_ESTABLISHED_INTERVAL;
+                } else {
+                    entry.consecutive_misses = entry.consecutive_misses.saturating_add(1);
+                    if let Some(delay) = disco_miss_backoff_delay(entry.consecutive_misses) {
+                        entry.next_probe_at = now + delay;
+                    } else {
+                        entry.next_probe_at = now + Duration::from_secs(3_600);
+                    }
+                }
+                due.push(peer);
+            }
+            due
+        };
+
+        if due_peers.is_empty() {
+            return;
+        }
+
+        let my_endpoints = self.build_local_endpoints();
         let my_node_pub_hex = self.identity.read().node_public_key_hex.clone();
-        for peer in peers {
+        for peer in due_peers {
             if !self.is_gen_active(my_gen) {
                 return;
             }
@@ -3391,6 +3689,7 @@ impl TailnetEngine {
                 if caller_node_key != src_node_pub_hex {
                     return;
                 }
+                self.note_remote_activity();
                 let handle = {
                     let _gate = self.lifecycle_lock.lock();
                     if !self.is_gen_active(my_gen) {
@@ -3801,6 +4100,7 @@ impl TailnetEngine {
         if !peer.online || peer.node_public_key.is_empty() {
             return None;
         }
+        self.note_remote_activity();
 
         let id = self.identity.read().clone();
         let request_id = format!("p2preq-{}", Uuid::new_v4());
@@ -4390,8 +4690,10 @@ mod tests {
     }
 
     #[test]
-    fn keepalive_is_20s_and_telemetry_exposes_transport_and_rtt() {
-        assert_eq!(KEEPALIVE_REGISTER_INTERVAL, Duration::from_secs(20));
+    fn keepalive_is_120s_and_telemetry_exposes_transport_and_rtt() {
+        assert_eq!(KEEPALIVE_REGISTER_INTERVAL, Duration::from_secs(120));
+        assert_eq!(DERP_PING_INTERVAL, Duration::from_secs(60));
+        assert_eq!(DISCO_PROBE_ESTABLISHED_INTERVAL, Duration::from_secs(30));
 
         let engine = TailnetEngine::new(TailnetIdentity::ephemeral());
         *engine.derp_rtt_ms.lock() = Some(27);
@@ -4417,5 +4719,78 @@ mod tests {
         assert_eq!(tel.relay_mode, TailnetRelayMode::DerpRelay);
         assert_eq!(tel.transport_label, "DERP Relay");
         assert_eq!(tel.rtt_ms, Some(27));
+    }
+
+    #[test]
+    fn disco_idle_pauses_and_exponential_backoff_stops_after_six_misses() {
+        assert_eq!(disco_miss_backoff_delay(1), Some(Duration::from_secs(2)));
+        assert_eq!(disco_miss_backoff_delay(2), Some(Duration::from_secs(5)));
+        assert_eq!(disco_miss_backoff_delay(3), Some(Duration::from_secs(15)));
+        assert_eq!(disco_miss_backoff_delay(4), Some(Duration::from_secs(30)));
+        assert_eq!(disco_miss_backoff_delay(5), Some(Duration::from_secs(60)));
+        assert_eq!(disco_miss_backoff_delay(6), None);
+
+        assert_eq!(next_derp_reconnect_backoff_ms(15_000), 30_000);
+        assert_eq!(next_derp_reconnect_backoff_ms(30_000), 60_000);
+        assert_eq!(next_derp_reconnect_backoff_ms(60_000), 120_000);
+        assert_eq!(next_derp_reconnect_backoff_ms(120_000), 300_000);
+        assert_eq!(next_derp_reconnect_backoff_ms(300_000), 300_000);
+
+        assert_eq!(udp_recv_error_backoff(1), Duration::from_millis(50));
+        assert_eq!(udp_recv_error_backoff(2), Duration::from_millis(250));
+        assert_eq!(udp_recv_error_backoff(3), Duration::from_secs(1));
+        assert_eq!(udp_recv_error_backoff(4), Duration::from_secs(5));
+        assert_eq!(udp_recv_error_backoff(99), Duration::from_secs(5));
+
+        let engine = TailnetEngine::new(TailnetIdentity::ephemeral());
+        let peer_id = TailnetIdentity::ephemeral();
+        let mut peer = sample_peer_desc("dev-phone", ComputerRunPolicy::AskEveryTime, vec![]);
+        peer.node_public_key = peer_id.node_public_key_hex.clone();
+        peer.disco_public_key = peer_id.disco_public_key_hex.clone();
+        peer.endpoints = vec![TailnetEndpoint {
+            addr: "198.51.100.5:51820".into(),
+            kind: TailnetEndpointKind::StunReflexive,
+        }];
+
+        let mut netmap = TailnetNetMap::default();
+        netmap.owner_user_id = 1;
+        netmap.seq = 1;
+        netmap.peers = vec![peer.clone()];
+        engine.apply_netmap(netmap.clone());
+
+        // When idle (0 remote demand & no recent activity), Disco MUST pause completely (`None`).
+        assert!(!engine.is_disco_active());
+        assert_eq!(engine.next_disco_wait_duration(), None);
+
+        // Activating Remote Hub / session demand enables on-demand probing.
+        engine.set_disco_demand_active(true);
+        assert!(engine.is_disco_active());
+        assert!(engine.next_disco_wait_duration().is_some());
+
+        // Exhausting 6 consecutive misses stops probing this peer (`None`).
+        engine.peer_disco_backoff.lock().insert(
+            peer.node_public_key.clone(),
+            PeerDiscoBackoff {
+                consecutive_misses: DISCO_MAX_CONSECUTIVE_MISSES,
+                next_probe_at: Instant::now() + Duration::from_secs(3600),
+                endpoints_fingerprint: vec!["198.51.100.5:51820".into()],
+            },
+        );
+        assert_eq!(engine.next_disco_wait_duration(), None);
+
+        // Receiving a netmap with an updated peer endpoint resets backoff so probing resumes.
+        let mut updated_peer = peer;
+        updated_peer.endpoints = vec![TailnetEndpoint {
+            addr: "198.51.100.99:51820".into(),
+            kind: TailnetEndpointKind::StunReflexive,
+        }];
+        netmap.seq = 2;
+        netmap.peers = vec![updated_peer];
+        engine.apply_netmap(netmap);
+        assert!(engine.next_disco_wait_duration().is_some());
+
+        // Returning to idle immediately pauses Disco back to `None`.
+        engine.set_disco_demand_active(false);
+        assert_eq!(engine.next_disco_wait_duration(), None);
     }
 }

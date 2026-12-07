@@ -15,10 +15,17 @@
         <string>Aqua</string>
     </array>
     <key>ProcessType</key>
-    <string>Interactive</string>
+    <string>Background</string>
+    <key>LowPriorityBackgroundIO</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>60</integer>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
 </dict>
 </plist>

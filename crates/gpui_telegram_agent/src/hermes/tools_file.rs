@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Hard ceiling (16 MiB) for single-call `read_file` to prevent OOM on huge files/logs.
 pub(crate) const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -567,6 +569,117 @@ async fn tool_write_file(args: Value, ctx: &HermesToolContext) -> HermesToolResu
     )
 }
 
+const SHARED_LSP_IDLE_TTL_MS: u64 = 180_000;
+const MAX_CACHED_SNAPSHOT_ENGINES: usize = 32;
+
+static SHARED_LSP_MANAGER: OnceLock<Arc<tokio::sync::Mutex<crate::opencode::lsp::LspManager>>> =
+    OnceLock::new();
+static SHARED_LSP_LAST_USED_MS: AtomicU64 = AtomicU64::new(0);
+static SHARED_LSP_REAPER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+type SnapshotEngineCache =
+    Mutex<HashMap<PathBuf, Arc<crate::opencode::snapshot::ShadowSnapshotEngine>>>;
+static SHARED_SNAPSHOT_ENGINES: OnceLock<SnapshotEngineCache> = OnceLock::new();
+
+fn shared_lsp_manager() -> Arc<tokio::sync::Mutex<crate::opencode::lsp::LspManager>> {
+    Arc::clone(
+        SHARED_LSP_MANAGER
+            .get_or_init(|| Arc::new(tokio::sync::Mutex::new(crate::opencode::lsp::LspManager::new()))),
+    )
+}
+
+fn current_unix_ms() -> u64 {
+    Utc::now().timestamp_millis().max(0) as u64
+}
+
+/// Explicitly shuts down all cached stdio LSP servers managed by the file post-edit hook.
+pub async fn shutdown_shared_lsp_manager() {
+    if let Some(mgr_arc) = SHARED_LSP_MANAGER.get() {
+        let mgr = mgr_arc.lock().await;
+        mgr.shutdown_all().await;
+    }
+    SHARED_LSP_LAST_USED_MS.store(0, Ordering::Relaxed);
+}
+
+fn spawn_shared_lsp_idle_reaper() {
+    if SHARED_LSP_REAPER_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        SHARED_LSP_REAPER_ACTIVE.store(false, Ordering::Release);
+        return;
+    };
+    handle.spawn(async move {
+        struct ReaperActiveGuard;
+        impl Drop for ReaperActiveGuard {
+            fn drop(&mut self) {
+                SHARED_LSP_REAPER_ACTIVE.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ReaperActiveGuard;
+        loop {
+            let last_ms = SHARED_LSP_LAST_USED_MS.load(Ordering::Acquire);
+            if last_ms == 0 {
+                break;
+            }
+            let now_ms = current_unix_ms();
+            let elapsed = now_ms.saturating_sub(last_ms);
+            if elapsed < SHARED_LSP_IDLE_TTL_MS {
+                let remaining = SHARED_LSP_IDLE_TTL_MS.saturating_sub(elapsed);
+                tokio::time::sleep(std::time::Duration::from_millis(remaining.max(100))).await;
+                continue;
+            }
+            if let Some(mgr_arc) = SHARED_LSP_MANAGER.get() {
+                let mgr = mgr_arc.lock().await;
+                let recheck_last = SHARED_LSP_LAST_USED_MS.load(Ordering::Acquire);
+                if recheck_last > 0
+                    && current_unix_ms().saturating_sub(recheck_last) >= SHARED_LSP_IDLE_TTL_MS
+                {
+                    mgr.shutdown_all().await;
+                    SHARED_LSP_LAST_USED_MS.store(0, Ordering::Release);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    });
+}
+
+fn shared_snapshot_engine(
+    workspace_root: &Path,
+) -> Arc<crate::opencode::snapshot::ShadowSnapshotEngine> {
+    let canon = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let cache = SHARED_SNAPSHOT_ENGINES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(existing) = guard.get(&canon) {
+            return Arc::clone(existing);
+        }
+        if guard.len() >= MAX_CACHED_SNAPSHOT_ENGINES {
+            if let Some(evict_key) = guard.keys().next().cloned() {
+                guard.remove(&evict_key);
+            }
+        }
+        let shadow_root = std::env::temp_dir().join("fabushi_opencode_snapshots");
+        let engine = Arc::new(crate::opencode::snapshot::ShadowSnapshotEngine::new(
+            shadow_root,
+            "hermes_tools",
+            &canon,
+        ));
+        guard.insert(canon, Arc::clone(&engine));
+        return engine;
+    }
+    let shadow_root = std::env::temp_dir().join("fabushi_opencode_snapshots");
+    Arc::new(crate::opencode::snapshot::ShadowSnapshotEngine::new(
+        shadow_root,
+        "hermes_tools",
+        &canon,
+    ))
+}
+
 struct PostEditHookOutput {
     format_outcome: crate::opencode::formatter::FormatOutcome,
     diagnostics: Vec<crate::opencode::lsp::LspDiagnostic>,
@@ -591,20 +704,44 @@ async fn run_opencode_post_edit_hooks(
         }
     };
 
-    let content_after = fs::read_to_string(resolved).unwrap_or_default();
-    let diagnostics = crate::opencode::lsp::LspManager::new()
-        .diagnostics_for_file(&ctx.workspace_root, resolved, &content_after)
-        .await;
+    let diagnostics = {
+        let mgr_arc = shared_lsp_manager();
+        let now_ms = current_unix_ms();
+        let prev_ms = SHARED_LSP_LAST_USED_MS.load(Ordering::Acquire);
+        let mgr = mgr_arc.lock().await;
+        if prev_ms > 0 && now_ms.saturating_sub(prev_ms) >= SHARED_LSP_IDLE_TTL_MS {
+            mgr.shutdown_all().await;
+        }
+        if mgr
+            .spec_for_file(resolved)
+            .is_some_and(|spec| spec.matches_workspace_root(&ctx.workspace_root))
+        {
+            SHARED_LSP_LAST_USED_MS.store(now_ms, Ordering::Release);
+            let content_after = tokio::fs::read_to_string(resolved)
+                .await
+                .unwrap_or_default();
+            let diags = mgr
+                .diagnostics_for_file(&ctx.workspace_root, resolved, &content_after)
+                .await;
+            SHARED_LSP_LAST_USED_MS.store(current_unix_ms(), Ordering::Release);
+            drop(mgr);
+            spawn_shared_lsp_idle_reaper();
+            diags
+        } else {
+            Vec::new()
+        }
+    };
     let diagnostics_block =
         crate::opencode::lsp::format_diagnostics_for_tool_result(resolved, &diagnostics);
 
-    let shadow_root = std::env::temp_dir().join("fabushi_opencode_snapshots");
-    let snapshot_engine = crate::opencode::snapshot::ShadowSnapshotEngine::new(
-        shadow_root,
-        "hermes_tools",
-        &ctx.workspace_root,
-    );
-    let snapshot_tree = snapshot_engine.capture().ok().and_then(|cap| cap.tree_id);
+    let ws_root = ctx.workspace_root.clone();
+    let snapshot_tree = tokio::task::spawn_blocking(move || {
+        let snapshot_engine = shared_snapshot_engine(&ws_root);
+        snapshot_engine.capture().ok().and_then(|cap| cap.tree_id)
+    })
+    .await
+    .ok()
+    .flatten();
 
     PostEditHookOutput {
         format_outcome,

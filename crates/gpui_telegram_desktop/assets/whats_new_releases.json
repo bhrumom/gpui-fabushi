@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.11.2",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.11.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "根治 macOS「使用大量能耗」核心元凶，实现静置唤醒与 GPU/CPU 功耗百倍级下降：将底层 GPUI `CVDisplayLink` 升级为按需驱动（静态画面自动停表至 0.00 Hz 唤醒并彻底修复 `CVDisplayLink`/`dispatch_source` 资源泄漏），默认窗口背景切为 `Opaque` 消除全屏 `WindowServer` 实时高斯模糊开销。",
+            "重构内置「全球法布施 / 禅房」离线 `.fapp` 与 WASM 渲染管线（通过 SHA-256 资产校验自动刷新本地已安装实例）：淘汰静置 60/120Hz `rAF` + 30Hz 全量 76KB JSON 序列化与 42,600 次/秒 2D 地球分片贴图，改为隐藏/失焦/静置自动 0 FPS 休眠、2D 1-2 切片快速绘制、零 `ctx.filter=blur` 与零 CSS `backdrop-filter` 软渐变渲染、脏检查 DOM 更新与轻量 `fabushi_wasm_tick_frame` 帧协议，同时完整保留后台经文循环发送（1Hz 零 Canvas 步进）。",
+            "彻底消除桌面端与远程控制后台空转风暴：修复输入框光标 530ms 无限闪烁触发全窗口 `AppShell` Metal 重绘与 12 秒无操作自动常亮休眠；修复 `SettingsComputersSections` 切离面板后持续 450ms 派生 `--probe-macos-permissions` 子进程与登录 Shell 的递归循环；Tailnet Disco/STUN 改为按需打洞、缓存公网映射与指数退避（静置 0 探测）；移除菜单栏 RTT 毫秒抖动导致的 `NSStatusItem` 频繁重建；修复 `fabushi-remote-daemon` 与桌面端 `ipc.sock` 冲突导致的 10 秒 `launchd` 崩溃重启循环及 `macos_permission_hud` 后台 10Hz 定时器泄漏。",
+            "根治 WKWebView 与 UI 隐藏态能耗：MiniApp 默认不再注入 `MutationObserver`/`DOM` 录制脚本；隐藏/遮挡/画中画 WebView 真正挂起媒体与可见性（移除反节流 `1x1 alpha=0.01` 驻留）；去抖动并移出主线程的 BGRA8 冻结帧像素反预乘；修复休眠头像/骨架屏/经典主题多行输入/暂停画中画/暂停小游戏/暂停下载的持续重绘与轮询泄漏。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面提速渲染与内核热路径：`bot-browser` `MachReceiver` 改为零唤醒阻塞接收与无零填充帧缓冲复用，0 标签页自动回收 CEF 侧车进程；`FabushiScheduler` 与 `fabushi_miniapp` 后台循环改为零静置 SQLite 写锁与精确截止时间休眠；macOS 代理检测改为进程内 `SCDynamicStoreCopyProxies`（零 `scutil` 子进程）；`HermesEngine` 工具目录 `OnceLock` 缓存与 O(1) 索引、持久化空闲自动回收 `LspManager`（`process_group` 清理）与非阻塞增量 Git 影子快照、`state_db` O(1) 消息计数与中文双字 FTS5 索引，以及气泡文本排版宽度/本地图片零 `stat()`/侧边栏对话排序与极简 Feed 解析 LRU 缓存。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Eliminated the root causes of macOS 'Using Significant Energy' for an over 100x reduction in idle wakeups and GPU/CPU power draw: upgraded vendored GPUI `CVDisplayLink` to demand-driven scheduling (0.00 Hz idle wakeups when static and fixed `CVDisplayLink`/`dispatch_source` teardown leaks) and switched the default macOS window backdrop to `Opaque` to eliminate full-window `WindowServer` live blur compositing.",
+            "Overhauled the embedded 'Global Dharma / Zen Room' offline `.fapp` and WASM pipeline (with SHA-256 asset-digest auto-refresh for existing installs): replaced unconditional 60/120Hz `rAF` + 30Hz 76KB JSON snapshots + 42,600/s 2D globe blits with a 0 FPS idle/hidden/unfocused adaptive scheduler, 1-2 slice 2D globe rendering, zero `ctx.filter=blur` and zero CSS `backdrop-filter` soft gradients, dirty-checked DOM updates, and lightweight `fabushi_wasm_tick_frame` envelopes while preserving background sutra loop-sending via 1Hz canvas-free stepping.",
+            "Silenced desktop and Remote Control background wakeup storms: isolated composer/inspector/hub observers with zero-alloc fingerprints and added 12s idle caret freeze (0.00 Hz); stopped `SettingsComputersSections` from continuously spawning `--probe-macos-permissions` child processes and login shells when hidden; switched Tailnet Disco/STUN to on-demand hole-punching with cached STUN and exponential backoff; stripped volatile RTT jitter from macOS `NSStatusItem` tray menus; fixed `fabushi-remote-daemon` `ipc.sock` 10s `launchd` crash-loops (`ProcessType=Background` + passive standby) and the 10Hz background `macos_permission_hud` timer leak.",
+            "Hardened WKWebView and GPUI idle states: stopped injecting `MutationObserver`/DOM recorder scripts into MiniApps, properly suspended media and dispatched visibility pause events on hidden/occluded/PiP WebViews (removing the `1x1 alpha=0.01` anti-throttling hack), debounced and offloaded BGRA8 freeze-frame unpremultiplication off the main thread, and fixed continuous redraw/poll leaks across sleeping avatars, loading skeletons, Classic-theme multi-line drafts, paused Video PiP, paused Hub mini-games, and paused downloads."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Accelerated render and runtime hot paths across the entire stack: zero-wakeup blocking `MachReceiver` with non-zero-fill frame buffers and 0-tab CEF sidecar idle shutdown in `bot-browser`; zero-idle-write `FabushiScheduler` and `fabushi_miniapp` loop workers; in-process macOS `SCDynamicStoreCopyProxies` (zero `scutil` forks); `OnceLock` O(1) tool catalog memoization, persistent idle-reaped `LspManager` (`process_group` cleanup), non-blocking incremental Git shadow snapshots, O(1) `message_count` and CJK bigram FTS5 in `state_db`, plus LRU caches for bubble text shaping, zero-`stat()` local image resolution, sidebar dialog filtering, and editorial feed link parsing."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.11.1",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.11.1",

@@ -14,23 +14,85 @@ use crate::bridge_v1::{
     ToolInvocationRequest, UiSchemaRequest,
 };
 use crate::effects::{decode_http_payload, translate_effect, WasmEffect};
-use crate::globe::{compute_globe_slices, GLOBE_COLS, GLOBE_ROWS};
-use fabushi_miniapp::scene_math::CanvasDrawCmd;
+use crate::globe::{compute_globe_2d_slices, compute_globe_slices, GLOBE_COLS, GLOBE_ROWS};
+use fabushi_miniapp::scene_math::{shortest_longitude_delta, CanvasDrawCmd};
 use fabushi_miniapp::state::{
-    DispatchResult, FabushiClientState, HttpResponsePayload, UiCommand, ViewModelSnapshot,
+    DispatchResult, FabushiClientState, FrameTickResult, HttpResponsePayload, LiveMetricsSnapshot,
+    UiCommand, ViewModelSnapshot,
 };
 use serde::Serialize;
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 
 #[derive(Serialize)]
-struct WasmDispatchEnvelope {
+#[serde(untagged)]
+enum SerializedDrawCmd<'a> {
+    Globe {
+        cmd: &'static str,
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        rotation_lon_deg: f64,
+        tilt_lat_deg: f64,
+        asset: &'a str,
+        is_3d: bool,
+        slice_count: usize,
+    },
+    Other(&'a CanvasDrawCmd),
+}
+
+#[derive(Serialize)]
+struct WasmDispatchEnvelope<'a> {
     ui_revision: u64,
     snapshot: ViewModelSnapshot,
-    draw_commands: Vec<serde_json::Value>,
+    live_metrics: LiveMetricsSnapshot,
+    draw_commands: Vec<SerializedDrawCmd<'a>>,
     effects: Vec<WasmEffect>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WasmFrameEnvelope<'a> {
+    ui_revision: u64,
+    live_metrics: LiveMetricsSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<ViewModelSnapshot>,
+    draw_commands: Vec<SerializedDrawCmd<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    effects: Vec<WasmEffect>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct GlobeSliceCache {
+    valid: bool,
+    is_3d: bool,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    rot_lon_deg: f64,
+    tilt_lat_deg: f64,
+    slice_count: usize,
+}
+
+impl GlobeSliceCache {
+    fn matches(
+        &self,
+        is_3d: bool,
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        rot_lon_deg: f64,
+        tilt_lat_deg: f64,
+    ) -> bool {
+        self.valid
+            && self.is_3d == is_3d
+            && (self.cx - cx).abs() < 0.25
+            && (self.cy - cy).abs() < 0.25
+            && (self.radius - radius).abs() < 0.25
+            && shortest_longitude_delta(self.rot_lon_deg, rot_lon_deg).abs() < 0.25
+            && (self.tilt_lat_deg - tilt_lat_deg).abs() < 0.25
+    }
 }
 
 struct WasmRuntime {
@@ -39,6 +101,7 @@ struct WasmRuntime {
     ui_revision: u64,
     last_result_len: usize,
     globe_slices: Vec<f32>,
+    globe_cache: GlobeSliceCache,
     last_transferring: bool,
     last_country: String,
     last_toast: Option<String>,
@@ -52,6 +115,7 @@ impl WasmRuntime {
             ui_revision: 1,
             last_result_len: 0,
             globe_slices: Vec::with_capacity(GLOBE_COLS * GLOBE_ROWS * 8),
+            globe_cache: GlobeSliceCache::default(),
             last_transferring: false,
             last_country: String::new(),
             last_toast: None,
@@ -141,6 +205,86 @@ fn sanitize_nonneg(v: f64, fallback: f64) -> f64 {
     }
 }
 
+fn prepare_draw_commands<'a>(
+    rt: &mut WasmRuntime,
+    cmds: &'a [CanvasDrawCmd],
+) -> Vec<SerializedDrawCmd<'a>> {
+    let mut has_globe = false;
+    let mut out = Vec::with_capacity(cmds.len());
+    for cmd in cmds {
+        if let CanvasDrawCmd::DrawGlobeTextureSphere {
+            cx,
+            cy,
+            radius,
+            rotation_lon_deg,
+            tilt_lat_deg,
+            asset,
+            is_3d,
+        } = cmd
+        {
+            has_globe = true;
+            let slice_count = if rt.globe_cache.matches(
+                *is_3d,
+                *cx,
+                *cy,
+                *radius,
+                *rotation_lon_deg,
+                *tilt_lat_deg,
+            ) {
+                rt.globe_cache.slice_count
+            } else {
+                let count = if *is_3d {
+                    compute_globe_slices(
+                        *cx,
+                        *cy,
+                        *radius,
+                        *rotation_lon_deg,
+                        *tilt_lat_deg,
+                        &mut rt.globe_slices,
+                    )
+                } else {
+                    compute_globe_2d_slices(
+                        *cx,
+                        *cy,
+                        *radius,
+                        *rotation_lon_deg,
+                        &mut rt.globe_slices,
+                    )
+                };
+                rt.globe_cache = GlobeSliceCache {
+                    valid: true,
+                    is_3d: *is_3d,
+                    cx: *cx,
+                    cy: *cy,
+                    radius: *radius,
+                    rot_lon_deg: *rotation_lon_deg,
+                    tilt_lat_deg: *tilt_lat_deg,
+                    slice_count: count,
+                };
+                count
+            };
+            out.push(SerializedDrawCmd::Globe {
+                cmd: "draw_globe_texture_sphere",
+                cx: *cx,
+                cy: *cy,
+                radius: *radius,
+                rotation_lon_deg: *rotation_lon_deg,
+                tilt_lat_deg: *tilt_lat_deg,
+                asset: asset.as_str(),
+                is_3d: *is_3d,
+                slice_count,
+            });
+        } else {
+            out.push(SerializedDrawCmd::Other(cmd));
+        }
+    }
+    if !has_globe {
+        rt.globe_slices.clear();
+        rt.globe_cache.valid = false;
+    }
+    out
+}
+
 fn serialize_result(
     rt: &mut WasmRuntime,
     res: DispatchResult,
@@ -161,41 +305,52 @@ fn serialize_result(
     rt.last_country = res.snapshot.current_sending_country.clone();
     rt.last_toast = res.snapshot.toast_message.clone();
 
-    rt.globe_slices.clear();
-    let mut draw_commands = Vec::with_capacity(res.draw_commands.len());
-    for cmd in res.draw_commands {
-        let mut val = serde_json::to_value(&cmd).unwrap_or(serde_json::Value::Null);
-        if let CanvasDrawCmd::DrawGlobeTextureSphere {
-            cx,
-            cy,
-            radius,
-            rotation_lon_deg,
-            tilt_lat_deg,
-            ..
-        } = &cmd
-        {
-            let slice_count = compute_globe_slices(
-                *cx,
-                *cy,
-                *radius,
-                *rotation_lon_deg,
-                *tilt_lat_deg,
-                &mut rt.globe_slices,
-            );
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("slice_count".to_string(), serde_json::json!(slice_count));
-            }
-        }
-        draw_commands.push(val);
-    }
-
+    let live_metrics = rt.state.live_metrics();
+    let draw_commands_owned = res.draw_commands;
+    let draw_commands = prepare_draw_commands(rt, &draw_commands_owned);
     let effects: Vec<WasmEffect> = res.effects.into_iter().map(translate_effect).collect();
     let envelope = WasmDispatchEnvelope {
         ui_revision: rt.ui_revision,
         snapshot: res.snapshot,
+        live_metrics,
         draw_commands,
         effects,
         error,
+    };
+
+    let json = serde_json::to_string(&envelope)
+        .unwrap_or_else(|e| format!(r#"{{"ui_revision":0,"error":"serialize error: {e}"}}"#));
+    alloc_result_string(rt, &json)
+}
+
+fn serialize_frame_result(rt: &mut WasmRuntime, res: FrameTickResult) -> *mut u8 {
+    let should_bump = !res.effects.is_empty()
+        || res.live_metrics.is_transferring != rt.last_transferring
+        || (res.live_metrics.is_transferring
+            && res.live_metrics.current_sending_country != rt.last_country)
+        || res.toast_message != rt.last_toast;
+
+    if should_bump {
+        rt.ui_revision = rt.ui_revision.wrapping_add(1);
+    }
+    rt.last_transferring = res.live_metrics.is_transferring;
+    rt.last_country = res.live_metrics.current_sending_country.clone();
+    rt.last_toast = res.toast_message;
+
+    let snapshot = if should_bump {
+        Some(rt.state.snapshot())
+    } else {
+        None
+    };
+    let draw_commands_owned = res.draw_commands;
+    let draw_commands = prepare_draw_commands(rt, &draw_commands_owned);
+    let effects: Vec<WasmEffect> = res.effects.into_iter().map(translate_effect).collect();
+    let envelope = WasmFrameEnvelope {
+        ui_revision: rt.ui_revision,
+        live_metrics: res.live_metrics,
+        snapshot,
+        draw_commands,
+        effects,
     };
 
     let json = serde_json::to_string(&envelope)
@@ -229,6 +384,8 @@ pub extern "C" fn fabushi_wasm_init(
         rt.state.last_viewport_w = safe_w;
         rt.state.last_viewport_h = safe_h;
         rt.last_now_ms = safe_now;
+        rt.globe_cache.valid = false;
+        rt.globe_slices.clear();
         let res = rt.state.dispatch(UiCommand::InitBootstrap);
         serialize_result(&mut rt, res, true, None)
     })
@@ -265,6 +422,41 @@ pub extern "C" fn fabushi_wasm_tick(
         let safe_w = sanitize_pos(width, rt.state.last_viewport_w);
         let safe_h = sanitize_pos(height, rt.state.last_viewport_h);
         let res = rt.state.tick(safe_dt, safe_now, safe_w, safe_h);
+        serialize_result(&mut rt, res, false, None)
+    })
+}
+
+/// Lightweight frame tick returning ONLY `{ ui_revision, live_metrics, draw_commands }`
+/// (~1-5 KB instead of ~75 KB) unless `ui_revision` bumps (in which case full `snapshot` is attached).
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_wasm_tick_frame(
+    dt_ms: f64,
+    now_ms: f64,
+    width: f64,
+    height: f64,
+) -> *mut u8 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let safe_now = sanitize_nonneg(now_ms, rt.last_now_ms + 33.0);
+        let safe_dt = if dt_ms.is_finite() && dt_ms >= 0.0 {
+            dt_ms.min(1000.0)
+        } else {
+            (safe_now - rt.last_now_ms).clamp(0.0, 1000.0)
+        };
+        rt.last_now_ms = safe_now;
+        let safe_w = sanitize_pos(width, rt.state.last_viewport_w);
+        let safe_h = sanitize_pos(height, rt.state.last_viewport_h);
+        let res = rt.state.tick_frame(safe_dt, safe_now, safe_w, safe_h);
+        serialize_frame_result(&mut rt, res)
+    })
+}
+
+/// Returns a full `WasmDispatchEnvelope` snapshot on demand without advancing simulation time.
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_wasm_snapshot() -> *mut u8 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let res = current_tick(&mut rt);
         serialize_result(&mut rt, res, false, None)
     })
 }
@@ -453,7 +645,12 @@ mod tests {
         let init_json = unsafe { take_result(init_ptr) };
         let init_val: serde_json::Value = serde_json::from_str(&init_json).unwrap();
         assert_eq!(init_val["snapshot"]["active_tab"], "home");
-        assert!(fabushi_wasm_globe_slices_len() > 100);
+        // Fast 2D globe emits only 1-2 clipped equirectangular scroll rects (8 or 16 floats).
+        let slice_floats = fabushi_wasm_globe_slices_len();
+        assert!(
+            slice_floats == 8 || slice_floats == 16,
+            "2D globe must use 1-2 fast slices, got {slice_floats} floats"
+        );
         assert_eq!(
             init_val["effects"][0]["url"],
             "/api/v1/fabushi-miniapp/bootstrap"
@@ -467,6 +664,24 @@ mod tests {
             serde_json::from_str(&unsafe { take_result(tick_ptr) }).unwrap();
         assert!(tick_val["draw_commands"].as_array().unwrap().len() > 10);
 
+        let frame_ptr = fabushi_wasm_tick_frame(33.0, 1_000_066.0, 420.0, 780.0);
+        let frame_json = unsafe { take_result(frame_ptr) };
+        assert!(
+            frame_json.len() * 2 < init_json.len()
+                && init_json.len().saturating_sub(frame_json.len()) > 40_000,
+            "lightweight tick_frame ({} B) must omit the >40KB ViewModelSnapshot from init ({} B)",
+            frame_json.len(),
+            init_json.len()
+        );
+        let frame_val: serde_json::Value = serde_json::from_str(&frame_json).unwrap();
+        assert!(frame_val.get("snapshot").is_none());
+        assert!(frame_val["live_metrics"].is_object());
+        assert!(frame_val["draw_commands"].as_array().unwrap().len() > 10);
+
+        let snap_val: serde_json::Value =
+            serde_json::from_str(&unsafe { take_result(fabushi_wasm_snapshot()) }).unwrap();
+        assert_eq!(snap_val["snapshot"]["active_tab"], "home");
+
         let apply_val = call_str(
             fabushi_wasm_apply_http,
             r#"{"response_type":"ai_chat_reply","payload":{"reply":"南无阿弥陀佛"}}"#,
@@ -478,9 +693,18 @@ mod tests {
     fn compute_globe_slices_handles_tilt_and_seam_wrapping() {
         let mut buf = Vec::new();
         let count = compute_globe_slices(210.0, 260.0, 140.0, 179.0, 12.0, &mut buf);
-        assert!(count > 400);
+        assert!(
+            (150..=320).contains(&count),
+            "20x14 3D globe should emit ~220-240 slices, got {count}"
+        );
         assert_eq!(buf.len(), count * 8);
         assert!(buf.iter().all(|v| v.is_finite()));
+
+        let mut buf_2d = Vec::new();
+        let count_2d = compute_globe_2d_slices(210.0, 260.0, 140.0, 179.0, &mut buf_2d);
+        assert!(count_2d == 1 || count_2d == 2);
+        assert_eq!(buf_2d.len(), count_2d * 8);
+        assert!(buf_2d.iter().all(|v| v.is_finite()));
     }
 
     #[test]

@@ -160,16 +160,29 @@ impl AppShell {
             shell.handle_content_hub_event(ev, cx);
         })
         .detach();
-        let (mut prev_pub_open, mut prev_pub_field, mut prev_pub_queue, mut prev_hub_input) = {
+        let (
+            mut prev_pub_open,
+            mut prev_pub_field,
+            mut prev_pub_queue,
+            mut prev_hub_input,
+            mut prev_game_needs_ticks,
+        ) = {
             let h = self.content_hub.read(cx);
             (
                 h.publish_modal.is_open,
                 h.publish_modal.focused_field,
                 h.publish_modal.is_showing_reviewer_queue(),
                 h.active_input,
+                h.active_game
+                    .as_ref()
+                    .is_some_and(|g| g.needs_realtime_ticks()),
             )
         };
+        let mut prev_hub_shell_fp: Option<u64> = None;
         cx.observe(&self.content_hub, move |shell, hub, cx| {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+
             let in_hub_panel = matches!(shell.active_panel, ActiveWorkspacePanel::ContentHub(_));
             let (
                 cur_pub_open,
@@ -179,6 +192,8 @@ impl AppShell {
                 pub_close_pending_clear,
                 cur_pub_owns_preedit,
                 cur_hub_owns_preedit,
+                cur_game_needs_ticks,
+                hub_shell_fp,
             ) = hub.update(cx, |h, _| {
                 let eff_hub = if h.has_focused_input(in_hub_panel) {
                     h.active_input
@@ -243,6 +258,22 @@ impl AppShell {
                     }
                     ContentHubInputTarget::None => false,
                 };
+                let game_needs_ticks = h
+                    .active_game
+                    .as_ref()
+                    .is_some_and(|g| g.needs_realtime_ticks());
+                let mut fp = DefaultHasher::new();
+                h.publish_modal.is_open.hash(&mut fp);
+                h.publish_modal.is_showing_reviewer_queue().hash(&mut fp);
+                h.publish_modal.review_queue.len().hash(&mut fp);
+                h.quick_drawer_open.hash(&mut fp);
+                h.active_section.hash(&mut fp);
+                std::mem::discriminant(&eff_hub).hash(&mut fp);
+                std::mem::discriminant(&h.active_input).hash(&mut fp);
+                h.my_creations_revision.hash(&mut fp);
+                h.active_game.is_some().hash(&mut fp);
+                h.book_reader.is_some().hash(&mut fp);
+                h.remote_fapp_catalog.len().hash(&mut fp);
                 (
                     h.publish_modal.is_open,
                     h.publish_modal.focused_field,
@@ -251,13 +282,21 @@ impl AppShell {
                     pending_clear,
                     pub_owns_pre,
                     hub_owns_pre,
+                    game_needs_ticks,
+                    fp.finish(),
                 )
             });
+            if !prev_game_needs_ticks && cur_game_needs_ticks {
+                shell.start_game_tick_loop_if_needed(cx);
+            }
+            prev_game_needs_ticks = cur_game_needs_ticks;
+
             let pub_opening_or_switched = (!prev_pub_open && cur_pub_open)
                 || (cur_pub_open
                     && (cur_pub_field != prev_pub_field || cur_pub_queue != prev_pub_queue));
             let pub_closing_with_clear = prev_pub_open && !cur_pub_open && pub_close_pending_clear;
             let pub_changed = pub_opening_or_switched || pub_closing_with_clear;
+            let mut shell_dirty = pub_changed || cur_hub_input != prev_hub_input;
             if pub_changed && shell.is_publish_review_modal_unoccluded(cx) {
                 if pub_opening_or_switched {
                     shell.blur_community_if_focused(cx);
@@ -286,7 +325,17 @@ impl AppShell {
             prev_pub_field = cur_pub_field;
             prev_pub_queue = cur_pub_queue;
             prev_hub_input = cur_hub_input;
-            cx.notify();
+            if prev_hub_shell_fp != Some(hub_shell_fp) {
+                prev_hub_shell_fp = Some(hub_shell_fp);
+                shell_dirty = true;
+            }
+            if shell_dirty {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_self(|shell, cx| {
+            shell.ensure_video_pip_ticker_if_playing(cx);
         })
         .detach();
 
@@ -313,12 +362,12 @@ impl AppShell {
                                 || !shell.has_local_passcode_configured()
                                 || shell.preferences.auto_lock_seconds == 0
                             {
-                                return std::time::Duration::from_secs(60);
+                                return std::time::Duration::from_secs(300);
                             }
                             let elapsed = shell.overlays.last_user_activity.elapsed().as_secs();
                             let locked = shell.check_idle_auto_lock(elapsed, cx);
                             if locked {
-                                std::time::Duration::from_secs(60)
+                                std::time::Duration::from_secs(300)
                             } else {
                                 let remaining =
                                     shell.preferences.auto_lock_seconds.saturating_sub(elapsed);
@@ -345,7 +394,7 @@ impl AppShell {
                     let delay_opt = weak_shell
                         .update(app, |shell, cx| {
                             if !shell.is_authenticated {
-                                return std::time::Duration::from_secs(30);
+                                return std::time::Duration::from_secs(300);
                             }
                             let now_ms = chrono::Utc::now().timestamp_millis();
                             let earliest_store = shell.client.local_store.earliest_ttl_expiry_ms();
@@ -362,10 +411,10 @@ impl AppShell {
                                 (None, None) => None,
                             };
                             let Some(earliest_ms) = earliest else {
-                                return std::time::Duration::from_secs(30);
+                                return std::time::Duration::from_secs(300);
                             };
                             if earliest_ms > now_ms {
-                                let wait_ms = ((earliest_ms - now_ms) as u64).clamp(1_000, 30_000);
+                                let wait_ms = ((earliest_ms - now_ms) as u64).clamp(1_000, 300_000);
                                 return std::time::Duration::from_millis(wait_ms);
                             }
 
@@ -385,10 +434,10 @@ impl AppShell {
                                 (None, None) => None,
                             };
                             match next_earliest {
-                                None => std::time::Duration::from_secs(30),
+                                None => std::time::Duration::from_secs(300),
                                 Some(exp_ms) => {
                                     let wait_ms =
-                                        exp_ms.saturating_sub(now_ms).clamp(1_000, 30_000) as u64;
+                                        exp_ms.saturating_sub(now_ms).clamp(1_000, 300_000) as u64;
                                     std::time::Duration::from_millis(wait_ms)
                                 }
                             }
@@ -885,6 +934,7 @@ impl AppShell {
         let mut prev_compose_title_focused = false;
         let mut prev_compose_or_modal = false;
         let mut prev_compose_query = String::new();
+        let mut prev_sidebar_badge_sig: Option<(u32, usize)> = None;
         cx.observe(&self.sidebar, move |shell, sb, cx| {
             let (
                 selected_dialog,
@@ -1350,7 +1400,14 @@ impl AppShell {
             prev_compose_title_focused = cur_compose_title_focused;
             prev_compose_or_modal = cur_compose_or_modal;
             prev_compose_query = cur_compose_query;
-            shell.sync_apple_sidebar_badges(cx);
+            let cur_sidebar_badge_sig = {
+                let s = shell.sidebar.read(cx);
+                (s.total_unread_badge(), s.dialogs.len())
+            };
+            if prev_sidebar_badge_sig != Some(cur_sidebar_badge_sig) {
+                prev_sidebar_badge_sig = Some(cur_sidebar_badge_sig);
+                shell.sync_apple_sidebar_badges(cx);
+            }
             if shell_dirty {
                 cx.notify();
             }
@@ -1676,7 +1733,101 @@ impl AppShell {
             }
         })
         .detach();
+        fn composer_shell_fingerprint(
+            shell: &AppShell,
+            comp: &Entity<crate::views::canonical_composer::CanonicalComposer>,
+            cx: &gpui::App,
+        ) -> (bool, u64) {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+
+            let mut h = DefaultHasher::new();
+            let has_pending = {
+                let c = comp.read(cx);
+                let pending = c.submitted_message.is_some()
+                    || c.submitted_attachment.is_some()
+                    || c.pending_send_silent.is_some()
+                    || c.pending_schedule_message.is_some()
+                    || c.pending_edit_commit.is_some()
+                    || c.pending_attached_files.is_some()
+                    || c.pending_attached_caption.is_some()
+                    || c.pending_send_sticker_emoji.is_some()
+                    || c.pending_send_dice.is_some()
+                    || c.pending_send_gif.is_some()
+                    || c.pending_open_poll_modal
+                    || c.pending_open_location_modal
+                    || c.pending_open_contact_modal
+                    || c.pending_inline_bot_fetch.is_some()
+                    || c.pending_inline_bot_choose.is_some()
+                    || c.pending_inline_bot_switch_pm.is_some()
+                    || c.pending_launch_miniapp.is_some()
+                    || c.pending_bot_keyboard_press.is_some()
+                    || c.pending_openbot_add_action.is_some()
+                    || c.pending_stop_active_turn
+                    || c.pending_live_voice_start
+                    || c.pending_toggle_model_picker
+                    || c.pending_open_ai_providers_settings
+                    || c.pending_toggle_context_popover
+                    || c.pending_send_sticker_typed.is_some()
+                    || c.pending_send_gif_typed.is_some()
+                    || c.pending_open_todo_modal
+                    || c.pending_refresh_stickers.is_some()
+                    || c.pending_install_sticker_set.is_some()
+                    || c.pending_open_create_sticker_set_modal
+                    || c.pending_refresh_gifs.is_some()
+                    || c.pending_open_upload_gif_modal
+                    || c.pending_open_schedule_modal.is_some()
+                    || c.pending_agent_mode_change.is_some()
+                    || c.pending_direct_shell.is_some()
+                    || matches!(
+                        c.voice_gesture.state,
+                        crate::views::composer::voice_gesture::VoiceGestureState::Completed { .. }
+                            | crate::views::composer::voice_gesture::VoiceGestureState::Discarded
+                    );
+                let text = c.text();
+                text.len().hash(&mut h);
+                text.hash(&mut h);
+                c.is_input_focused.hash(&mut h);
+                c.is_compose_isolated.hash(&mut h);
+                c.selected_send_as_peer_id.hash(&mut h);
+                c.is_recording_voice().hash(&mut h);
+                std::mem::discriminant(&c.voice_gesture.state).hash(&mut h);
+                c.ime_machine.is_composing().hash(&mut h);
+                c.ime_machine.preedit_text().hash(&mut h);
+                c.editor.attachments.len().hash(&mut h);
+                c.editor.send_options_open.hash(&mut h);
+                c.attachments_drawer.is_open.hash(&mut h);
+                c.is_emoji_picker_open.hash(&mut h);
+                c.is_formatting_open.hash(&mut h);
+                c.is_bot_keyboard_open.hash(&mut h);
+                c.model_selector_visible.hash(&mut h);
+                c.model_picker_open.hash(&mut h);
+                c.context_popover_open.hash(&mut h);
+                c.is_agent_busy.hash(&mut h);
+                c.replying_to.as_ref().map(|(id, _, _)| *id).hash(&mut h);
+                c.editing_message.as_ref().map(|(id, _)| *id).hash(&mut h);
+                c.hermes_ac_visible.hash(&mut h);
+                c.bot_ac_visible.hash(&mut h);
+                c.dollar_ac_visible.hash(&mut h);
+                c.context_ref_hint_open.hash(&mut h);
+                c.inline_bot_query_active.is_some().hash(&mut h);
+                std::mem::discriminant(&c.agent_mode).hash(&mut h);
+                std::mem::discriminant(&c.prompt_mode).hash(&mut h);
+                pending
+            };
+            shell.prev_composer_focused.get().hash(&mut h);
+            shell.is_chats_inline_unoccluded(cx).hash(&mut h);
+            shell.should_hide_composer(cx).hash(&mut h);
+            shell.is_compose_or_creation_modal_active(cx).hash(&mut h);
+            shell.stage.read(cx).active_chat_id.hash(&mut h);
+            (has_pending, h.finish())
+        }
+        let mut prev_composer_fp: Option<u64> = None;
         cx.observe(&self.composer, move |shell, comp, cx| {
+            let (has_pending_action, cur_composer_fp) = composer_shell_fingerprint(shell, &comp, cx);
+            if !has_pending_action && prev_composer_fp == Some(cur_composer_fp) {
+                return;
+            }
             let (att_opt, focused, launch_miniapp, kb_press, selected_send_as, comp_isolated, draft_text) =
                 comp.update(cx, |c, _| {
                     (
@@ -2118,9 +2269,62 @@ impl AppShell {
             if !is_compose_or_modal && !comp_isolated {
                 shell.handle_composer_draft_change(cx);
             }
+            let (_, post_composer_fp) = composer_shell_fingerprint(shell, &comp, cx);
+            prev_composer_fp = Some(post_composer_fp);
             cx.notify();
         })
         .detach();
+        fn inspector_shell_fingerprint(
+            shell: &AppShell,
+            insp: &Entity<crate::views::context_inspector::ContextInspector>,
+            cx: &gpui::App,
+        ) -> (bool, u64) {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+
+            let mut h = DefaultHasher::new();
+            let has_pending = {
+                let i = insp.read(cx);
+                let pending = i.pending_media_open.is_some()
+                    || i.pending_action.is_some()
+                    || i.pending_leave_chat
+                    || i.pending_fapp_open_app_id.is_some()
+                    || i.pending_fapp_widget_action.is_some()
+                    || i.pending_openbot_action.is_some()
+                    || i.pending_flushed_bot_patch.is_some()
+                    || i.pending_add_member_user_id.is_some();
+                i.is_open.hash(&mut h);
+                i.floating_card_mode.hash(&mut h);
+                i.embedded_in_side_panel.hash(&mut h);
+                i.is_bot_input_active().hash(&mut h);
+                std::mem::discriminant(&i.active_tab).hash(&mut h);
+                std::mem::discriminant(&i.subpage).hash(&mut h);
+                std::mem::discriminant(&i.bot_config_focus).hash(&mut h);
+                i.is_add_member_search_active().hash(&mut h);
+                i.profile.bot_id.hash(&mut h);
+                i.openbot_subpage
+                    .map(|s| std::mem::discriminant(&s))
+                    .hash(&mut h);
+                i.openbot_text_focus
+                    .map(|f| std::mem::discriminant(&f))
+                    .hash(&mut h);
+                i.avatar_editor_open.hash(&mut h);
+                i.bot_identity_editing.hash(&mut h);
+                i.bot_profile_card_tab.hash(&mut h);
+                i.channel_picture_editor_open.hash(&mut h);
+                i.floating_card_width_px.to_bits().hash(&mut h);
+                i.floating_card_height_px.to_bits().hash(&mut h);
+                i.floating_card_compact.hash(&mut h);
+                i.floating_hero_avatar_hidden.hash(&mut h);
+                i.bot_busy_mode.hash(&mut h);
+                i.bot_is_busy.hash(&mut h);
+                pending
+            };
+            shell.is_chats_inline_unoccluded(cx).hash(&mut h);
+            shell.stage.read(cx).is_inspector_open.hash(&mut h);
+            (has_pending, h.finish())
+        }
+        let mut prev_inspector_fp: Option<u64> = None;
         let mut prev_bot_focus: Option<(
             InspectorTab,
             InspectorSubpage,
@@ -2129,6 +2333,11 @@ impl AppShell {
             u64,
         )> = None;
         cx.observe(&self.inspector, move |shell, insp, cx| {
+            let (has_pending_action, cur_inspector_fp) =
+                inspector_shell_fingerprint(shell, &insp, cx);
+            if !has_pending_action && prev_inspector_fp == Some(cur_inspector_fp) {
+                return;
+            }
             let (
                 is_open,
                 cur_bot_focus,
@@ -2238,6 +2447,8 @@ impl AppShell {
             shell
                 .stage
                 .update(cx, |st, _| st.is_inspector_open = is_open);
+            let (_, post_inspector_fp) = inspector_shell_fingerprint(shell, &insp, cx);
+            prev_inspector_fp = Some(post_inspector_fp);
             cx.notify();
         })
         .detach();

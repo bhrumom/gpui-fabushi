@@ -118,7 +118,7 @@ fn consume_throttled_tick<K: Eq + std::hash::Hash>(
 /// asynchronously: GPUI 0.2.2's `Window::request_animation_frame()` unconditionally calls
 /// `self.current_view()`, which panics (and aborts in release builds) outside `Window::draw()`.
 pub(crate) fn schedule_throttled_window_frame(window: &Window, cx: &mut App, target_fps: u32) {
-    if !window.is_window_active() && !window.is_window_hovered() {
+    if !window.is_window_active() {
         return;
     }
     let win_handle = window.window_handle();
@@ -141,7 +141,7 @@ pub(crate) fn schedule_throttled_window_frame(window: &Window, cx: &mut App, tar
             return;
         }
         let _ = app.update_window(win_handle, |_, win, cx| {
-            if win.is_window_active() || win.is_window_hovered() {
+            if win.is_window_active() {
                 cx.notify(view_id);
             }
         });
@@ -723,6 +723,8 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
     }
 
     let spec_arc = Arc::new(spec);
+    let prepaint_follow_pointer =
+        spec_arc.props.follow_pointer && !spec_arc.props.reduced_motion;
     div()
         .relative()
         .w(px(base_size))
@@ -730,70 +732,85 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
         .flex_shrink_0()
         .child(
             canvas(
-                move |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |bounds, window, _cx| {
+                    prepaint_follow_pointer
+                        .then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal))
+                },
                 move |bounds, hitbox, window, cx| {
                     let now_sec = avatar_clock_sec();
                     let now_ms = avatar_clock_ms();
                     let view_id = window.current_view();
                     let window_active = window.is_window_active();
                     let window_hovered = window.is_window_hovered();
-                    let window_focused = window_active || window_hovered;
+                    let window_focused = window_active;
                     let scale_factor = window.scale_factor();
 
-                    // Register pointer listener so direct avatar hover & followPointer work cleanly
-                    // even without an enclosing parent `.on_hover(...)`.
-                    let move_instance_key = spec_arc.instance_key.clone();
+                    // Only register a global pointer-move listener when `follow_pointer` is
+                    // enabled on an actively visible hero/stage avatar (never O(N_bots) across
+                    // sidebar rows, which already use parent `.on_hover` hover groups).
                     let move_follow_pointer =
                         spec_arc.props.follow_pointer && !spec_arc.props.reduced_motion;
-                    let move_hitbox = hitbox.clone();
-                    let move_bounds = bounds;
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, win, app| {
-                        if phase != DispatchPhase::Bubble {
-                            return;
-                        }
-                        let is_over = win.is_window_hovered() && move_hitbox.is_hovered(win);
-                        let mut needs_notify = false;
-                        {
-                            let mut reg = registry().lock();
-                            if let Some(rt) = reg.instances.get_mut(&move_instance_key) {
-                                if rt.direct_hovered != is_over {
-                                    rt.direct_hovered = is_over;
-                                    needs_notify = true;
-                                }
-                                if move_follow_pointer
-                                    && (win.is_window_active() || win.is_window_hovered())
-                                {
-                                    let vp = win.viewport_size();
-                                    let cx_px = f32::from(move_bounds.center().x);
-                                    let cy_px = f32::from(move_bounds.center().y);
-                                    let mx_px = f32::from(event.position.x);
-                                    let my_px = f32::from(event.position.y);
-                                    let half_w = cx_px.max(f32::from(vp.width) - cx_px).max(1.0);
-                                    let half_h = cy_px.max(f32::from(vp.height) - cy_px).max(1.0);
-                                    let nx = f64::from(((mx_px - cx_px) / half_w).clamp(-1.0, 1.0));
-                                    let ny = f64::from(((my_px - cy_px) / half_h).clamp(-1.0, 1.0));
-                                    let changed_gaze = match rt.pointer_gaze {
-                                        Some((ox, oy)) => {
-                                            (ox - nx).abs() > 0.015 || (oy - ny).abs() > 0.015
-                                        }
-                                        None => true,
-                                    };
-                                    if changed_gaze {
-                                        let move_now = avatar_clock_sec();
-                                        rt.pointer_gaze = Some((nx, ny));
-                                        rt.last_pointer_move_sec = move_now;
-                                        rt.morph_settle_until_sec = rt
-                                            .morph_settle_until_sec
-                                            .max(move_now + MORPH_SETTLE_SEC);
-                                        needs_notify = true;
+                    if move_follow_pointer && window_active {
+                        if let Some(move_hitbox) = hitbox.clone() {
+                            let move_instance_key = spec_arc.instance_key.clone();
+                            let move_bounds = bounds;
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, phase, win, app| {
+                                    if phase != DispatchPhase::Bubble || !win.is_window_active() {
+                                        return;
                                     }
-                                }
-                            }
+                                    let is_over =
+                                        win.is_window_hovered() && move_hitbox.is_hovered(win);
+                                    let mut needs_notify = false;
+                                    {
+                                        let mut reg = registry().lock();
+                                        if let Some(rt) =
+                                            reg.instances.get_mut(&move_instance_key)
+                                        {
+                                            if rt.direct_hovered != is_over {
+                                                rt.direct_hovered = is_over;
+                                                needs_notify = true;
+                                            }
+                                            let vp = win.viewport_size();
+                                            let cx_px = f32::from(move_bounds.center().x);
+                                            let cy_px = f32::from(move_bounds.center().y);
+                                            let mx_px = f32::from(event.position.x);
+                                            let my_px = f32::from(event.position.y);
+                                            let half_w =
+                                                cx_px.max(f32::from(vp.width) - cx_px).max(1.0);
+                                            let half_h =
+                                                cy_px.max(f32::from(vp.height) - cy_px).max(1.0);
+                                            let nx = f64::from(
+                                                ((mx_px - cx_px) / half_w).clamp(-1.0, 1.0),
+                                            );
+                                            let ny = f64::from(
+                                                ((my_px - cy_px) / half_h).clamp(-1.0, 1.0),
+                                            );
+                                            let changed_gaze = match rt.pointer_gaze {
+                                                Some((ox, oy)) => {
+                                                    (ox - nx).abs() > 0.015
+                                                        || (oy - ny).abs() > 0.015
+                                                }
+                                                None => true,
+                                            };
+                                            if changed_gaze {
+                                                let move_now = avatar_clock_sec();
+                                                rt.pointer_gaze = Some((nx, ny));
+                                                rt.last_pointer_move_sec = move_now;
+                                                rt.morph_settle_until_sec = rt
+                                                    .morph_settle_until_sec
+                                                    .max(move_now + MORPH_SETTLE_SEC);
+                                                needs_notify = true;
+                                            }
+                                        }
+                                    }
+                                    if needs_notify {
+                                        app.notify(view_id);
+                                    }
+                                },
+                            );
                         }
-                        if needs_notify {
-                            app.notify(view_id);
-                        }
-                    });
+                    }
 
                     // Drain any GPU sprite images from pruned instances and defer exclusively-owned
                     // drops to `on_next_frame` (never drop mid-paint or drop cache-shared images).
@@ -810,7 +827,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                     let mut to_drop: Vec<Arc<RenderImage>> = Vec::new();
                     let mut requested_fps: Option<u32> = None;
 
-                    // Pause live animation whenever the window is neither active nor hovered
+                    // Pause live animation whenever the window is inactive
                     // so background Fabushi consumes 0% GPU/CPU.
                     let mut live_props = spec_arc.props.clone();
                     live_props.document_focused = spec_arc.props.document_focused && window_focused;
@@ -851,7 +868,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             .entry(spec_arc.instance_key.clone())
                             .or_insert_with(|| LiveAvatarRuntime::new(&live_props.seed, now_sec));
                         rt.last_seen_sec = now_sec;
-                        if !window_hovered {
+                        if !window_active || !window_hovered {
                             rt.direct_hovered = false;
                         }
                         if !window_focused {
@@ -1231,7 +1248,7 @@ pub fn render_live_working_balls_badge(
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, cx| {
-                    let window_focused = window.is_window_active() || window.is_window_hovered();
+                    let window_focused = window.is_window_active();
                     let now_ms = if reduced_motion || !window_focused {
                         0
                     } else {
@@ -1344,7 +1361,7 @@ pub fn render_live_working_balls_pill(
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, cx| {
-                    let window_focused = window.is_window_active() || window.is_window_hovered();
+                    let window_focused = window.is_window_active();
                     let now_ms = if reduced_motion || !window_focused {
                         0
                     } else {

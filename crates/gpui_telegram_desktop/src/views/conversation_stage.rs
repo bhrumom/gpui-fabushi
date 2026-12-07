@@ -4872,35 +4872,14 @@ impl ConversationStage {
         if self.messages.len() < 3 {
             return None;
         }
-        // Collect exchange turn anchors (up to 48 ticks evenly sampled if huge history)
-        let mut turns: Vec<(u64, String, String)> = Vec::new();
+        // Collect lightweight `(msg_idx, msg_id)` anchors with zero String allocations.
+        let mut turns: Vec<(usize, u64)> = Vec::new();
         for (i, msg) in self.messages.iter().enumerate() {
             if matches!(msg.content, MessageContent::Service { .. }) {
                 continue;
             }
             if msg.direction == MessageDirection::Outgoing || turns.is_empty() {
-                let title_snip = match &msg.content {
-                    MessageContent::Text { text, .. } => {
-                        text.lines().next().unwrap_or(text).trim().to_string()
-                    }
-                    MessageContent::Media { caption, .. }
-                    | MessageContent::Album { caption, .. } => {
-                        caption.clone().unwrap_or_else(|| "Media".to_string())
-                    }
-                    _ => msg.sender_name.clone(),
-                };
-                let reply_snip = self
-                    .messages
-                    .get(i + 1)
-                    .filter(|next| next.direction == MessageDirection::Incoming)
-                    .map(|next| match &next.content {
-                        MessageContent::Text { text, .. } => {
-                            text.lines().take(2).collect::<Vec<_>>().join(" ")
-                        }
-                        _ => next.sender_name.clone(),
-                    })
-                    .unwrap_or_default();
-                turns.push((msg.id, title_snip, reply_snip));
+                turns.push((i, msg.id));
             }
         }
         let sr_layout = compute_scroll_rail_layout(self.messages.len(), turns.len());
@@ -4908,14 +4887,14 @@ impl ConversationStage {
             return None;
         }
         let max_ticks = 40usize;
-        let sampled: Vec<(u64, String, String)> = if turns.len() <= max_ticks {
+        let sampled: Vec<(usize, u64)> = if turns.len() <= max_ticks {
             turns
         } else {
             let step = turns.len() as f32 / max_ticks as f32;
             (0..max_ticks)
                 .map(|i| {
                     let idx = ((i as f32 * step).floor() as usize).min(turns.len() - 1);
-                    turns[idx].clone()
+                    turns[idx]
                 })
                 .collect()
         };
@@ -4924,7 +4903,37 @@ impl ConversationStage {
         let is_dark = self.palette.mode.is_dark();
         let rail_hovered = self.scroll_rail_hovered;
         let hovered_idx = self.scroll_rail_hovered_turn_idx;
-        let tooltip_entry = hovered_idx.and_then(|ix| sampled.get(ix)).cloned();
+        let tooltip_entry = if rail_hovered {
+            hovered_idx
+                .and_then(|ix| sampled.get(ix).copied())
+                .and_then(|(msg_idx, msg_id)| {
+                    let msg = self.messages.get(msg_idx)?;
+                    let title_snip = match &msg.content {
+                        MessageContent::Text { text, .. } => {
+                            text.lines().next().unwrap_or(text).trim().to_string()
+                        }
+                        MessageContent::Media { caption, .. }
+                        | MessageContent::Album { caption, .. } => {
+                            caption.clone().unwrap_or_else(|| "Media".to_string())
+                        }
+                        _ => msg.sender_name.clone(),
+                    };
+                    let reply_snip = self
+                        .messages
+                        .get(msg_idx + 1)
+                        .filter(|next| next.direction == MessageDirection::Incoming)
+                        .map(|next| match &next.content {
+                            MessageContent::Text { text, .. } => {
+                                text.lines().take(2).collect::<Vec<_>>().join(" ")
+                            }
+                            _ => next.sender_name.clone(),
+                        })
+                        .unwrap_or_default();
+                    Some((msg_id, title_snip, reply_snip))
+                })
+        } else {
+            None
+        };
         let tick_base_rgb = if is_dark { 0xFFFFFF_u32 } else { 0x141414_u32 };
 
         let mut rail_col = div()
@@ -4948,8 +4957,7 @@ impl ConversationStage {
                 cx.notify();
             }));
 
-        for (idx, (msg_id, _, _)) in sampled.iter().enumerate() {
-            let id_jump = *msg_id;
+        for (idx, &(_, id_jump)) in sampled.iter().enumerate() {
             let dist = hovered_idx.map(|h| h.abs_diff(idx));
             let (tick_w, alpha) = match dist {
                 Some(0) => (sr_layout.wave_widths_px[4], 0.95_f32),
@@ -5081,7 +5089,7 @@ pub(crate) fn compute_low_power_pulse_opacity(
     window: &Window,
     cx: &mut App,
 ) -> f32 {
-    if !window.is_window_active() && !window.is_window_hovered() {
+    if !window.is_window_active() {
         return 1.0;
     }
     crate::components::bloub_avatar::live_avatar::schedule_throttled_window_frame(

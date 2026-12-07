@@ -5643,12 +5643,108 @@ impl AppShell {
         cx.notify();
     }
 
+    fn active_video_pip_tickers() -> &'static parking_lot::Mutex<std::collections::HashSet<u64>> {
+        static ACTIVE: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashSet<u64>>> =
+            std::sync::OnceLock::new();
+        ACTIVE.get_or_init(|| parking_lot::Mutex::new(std::collections::HashSet::new()))
+    }
+
+    fn next_video_pip_tick_generation() -> u64 {
+        static NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn unregister_video_pip_ticker(tick_gen: u64) {
+        Self::active_video_pip_tickers().lock().remove(&tick_gen);
+    }
+
+    fn download_wake_notifiers(
+    ) -> &'static parking_lot::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<tokio::sync::Notify>>,
+    > {
+        static MAP: std::sync::OnceLock<
+            parking_lot::Mutex<
+                std::collections::HashMap<String, std::sync::Arc<tokio::sync::Notify>>,
+            >,
+        > = std::sync::OnceLock::new();
+        MAP.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn notify_download_wake(tid: &str) {
+        let wake = Self::download_wake_notifiers().lock().get(tid).cloned();
+        if let Some(n) = wake {
+            n.notify_waiters();
+        }
+    }
+
+    /// Starts the 15 Hz Video PiP frame ticker when `is_playing == true`, exiting cleanly at
+    /// **0 Hz** as soon as playback pauses or finishes.
+    fn spawn_video_pip_ticker(&mut self, cx: &mut Context<Self>) {
+        let Some(pip_state) = self.overlays.video_pip_state.as_mut() else {
+            return;
+        };
+        if !pip_state.is_playing {
+            return;
+        }
+        let tick_gen = Self::next_video_pip_tick_generation();
+        pip_state.tick_generation = tick_gen;
+        Self::active_video_pip_tickers().lock().insert(tick_gen);
+
+        struct VideoPipTickerGuard(u64);
+        impl Drop for VideoPipTickerGuard {
+            fn drop(&mut self) {
+                AppShell::unregister_video_pip_ticker(self.0);
+            }
+        }
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let _guard = VideoPipTickerGuard(tick_gen);
+            loop {
+                app.background_executor()
+                    .timer(std::time::Duration::from_millis(66))
+                    .await;
+                let keep_going = weak
+                    .update(app, |shell, cx| {
+                        let Some(pip_state) = shell.overlays.video_pip_state.as_mut() else {
+                            return false;
+                        };
+                        if pip_state.tick_generation != tick_gen || !pip_state.is_playing {
+                            return false;
+                        }
+                        pip_state.tick_frame(66);
+                        cx.notify();
+                        pip_state.is_playing
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Restarts the Video PiP frame ticker automatically if playback was resumed after a pause.
+    pub(crate) fn ensure_video_pip_ticker_if_playing(&mut self, cx: &mut Context<Self>) {
+        let Some(pip) = self.overlays.video_pip_state.as_ref() else {
+            return;
+        };
+        if !pip.is_playing {
+            return;
+        }
+        let already_running = Self::active_video_pip_tickers()
+            .lock()
+            .contains(&pip.tick_generation);
+        if !already_running {
+            self.spawn_video_pip_ticker(cx);
+        }
+    }
+
     pub fn activate_video_pip(&mut self, mut pip: VideoPipState, cx: &mut Context<Self>) {
         if let Some(mut old) = self.overlays.video_pip_state.take() {
+            Self::unregister_video_pip_ticker(old.tick_generation);
             old.audio_player.stop();
         }
-        pip.tick_generation = pip.tick_generation.wrapping_add(1);
-        let tick_gen = pip.tick_generation;
         if pip.is_playing && !pip.is_muted {
             if let Some(wav) = pip
                 .video_player
@@ -5664,38 +5760,17 @@ impl AppShell {
                 }
             }
         }
+        let should_tick = pip.is_playing;
         self.overlays.video_pip_state = Some(pip);
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            loop {
-                app.background_executor()
-                    .timer(std::time::Duration::from_millis(66))
-                    .await;
-                let keep_going = weak
-                    .update(app, |shell, cx| {
-                        let Some(pip_state) = shell.overlays.video_pip_state.as_mut() else {
-                            return false;
-                        };
-                        if pip_state.tick_generation != tick_gen {
-                            return false;
-                        }
-                        if pip_state.is_playing {
-                            pip_state.tick_frame(66);
-                            cx.notify();
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
+        if should_tick {
+            self.spawn_video_pip_ticker(cx);
+        }
         cx.notify();
     }
 
     pub fn enlarge_video_pip_to_viewer(&mut self, cx: &mut Context<Self>) {
         if let Some(pip) = self.overlays.video_pip_state.take() {
+            Self::unregister_video_pip_ticker(pip.tick_generation);
             let lang = self.active_lang_id();
             let viewer = MediaViewer::from_pip_state(pip);
             attach_media_viewer_overlay(self, viewer, lang, cx);
@@ -5705,6 +5780,7 @@ impl AppShell {
 
     pub fn close_video_pip(&mut self, cx: &mut Context<Self>) {
         if let Some(mut pip) = self.overlays.video_pip_state.take() {
+            Self::unregister_video_pip_ticker(pip.tick_generation);
             pip.audio_player.stop();
         }
         cx.notify();
@@ -5813,6 +5889,10 @@ impl AppShell {
         self.overlays
             .download_controls
             .insert(transfer_id.clone(), control.clone());
+        let wake_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        Self::download_wake_notifiers()
+            .lock()
+            .insert(transfer_id.clone(), wake_notify.clone());
 
         self.downloads_manager.update(cx, |dm, dcx| {
             dm.upsert_transfer(ManagedTransferItem {
@@ -5839,6 +5919,14 @@ impl AppShell {
             use std::io::Write;
             use std::sync::atomic::Ordering;
             const CHUNK_BYTES: u64 = 256 * 1024;
+
+            struct DownloadWakeGuard(String);
+            impl Drop for DownloadWakeGuard {
+                fn drop(&mut self) {
+                    AppShell::download_wake_notifiers().lock().remove(&self.0);
+                }
+            }
+            let _wake_guard = DownloadWakeGuard(tid.clone());
 
             if !fence.preflight_ui(&weak, app).await {
                 return;
@@ -5867,6 +5955,7 @@ impl AppShell {
             let mut total_bytes: u64 = 0;
             let mut last_err: Option<String> = None;
             let mut cancelled = false;
+            let mut paused_notified = false;
 
             loop {
                 if control.cancelled.load(Ordering::SeqCst) {
@@ -5874,25 +5963,43 @@ impl AppShell {
                     break;
                 }
                 if control.paused.load(Ordering::SeqCst) {
-                    let _ = weak.update(app, |s, cx| {
-                        s.downloads_manager.update(cx, |dm, dcx| {
-                            dm.update_progress(
-                                &tid,
-                                offset,
-                                total_bytes,
-                                0,
-                                ManagedTransferStatus::Paused,
-                                None,
-                                None,
-                            );
-                            dcx.notify();
+                    let notified = wake_notify.notified();
+                    if control.cancelled.load(Ordering::SeqCst) {
+                        cancelled = true;
+                        break;
+                    }
+                    if !control.paused.load(Ordering::SeqCst) {
+                        paused_notified = false;
+                        continue;
+                    }
+                    if !paused_notified {
+                        paused_notified = true;
+                        let _ = weak.update(app, |s, cx| {
+                            s.downloads_manager.update(cx, |dm, dcx| {
+                                dm.update_progress(
+                                    &tid,
+                                    offset,
+                                    total_bytes,
+                                    0,
+                                    ManagedTransferStatus::Paused,
+                                    None,
+                                    None,
+                                );
+                                dcx.notify();
+                            });
                         });
-                    });
-                    app.background_executor()
-                        .timer(std::time::Duration::from_millis(120))
-                        .await;
+                    }
+                    let _ = futures::future::select(
+                        std::pin::pin!(notified),
+                        std::pin::pin!(
+                            app.background_executor()
+                                .timer(std::time::Duration::from_secs(15))
+                        ),
+                    )
+                    .await;
                     continue;
                 }
+                paused_notified = false;
                 let end_incl = offset.saturating_add(CHUNK_BYTES - 1);
                 let chunk_res = fence
                     .client
@@ -6072,6 +6179,7 @@ impl AppShell {
             DownloadsManagerAction::Resume(tid) => {
                 if let Some(ctrl) = self.overlays.download_controls.get(&tid) {
                     ctrl.resume();
+                    Self::notify_download_wake(&tid);
                     self.downloads_manager.update(cx, |dm, dcx| {
                         if let Some(it) = dm.items.iter().find(|i| i.transfer_id == tid).cloned() {
                             dm.update_progress(
@@ -6112,6 +6220,7 @@ impl AppShell {
             DownloadsManagerAction::Cancel(tid) => {
                 if let Some(ctrl) = self.overlays.download_controls.get(&tid) {
                     ctrl.cancel();
+                    Self::notify_download_wake(&tid);
                 } else {
                     self.client.chunked_transfers.cancel_transfer(&tid);
                 }

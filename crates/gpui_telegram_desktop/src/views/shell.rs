@@ -2089,6 +2089,7 @@ impl AppShell {
         if !hub_open {
             self.reset_nav_destination_if(&[NavDestination::RemoteComputer], cx);
         }
+        self.sync_computers_visibility_and_tailnet_demand(cx);
     }
 
     pub fn show_media_viewer(
@@ -2163,6 +2164,7 @@ impl AppShell {
             .update(cx, |r, rcx| r.navigate_to(target, was_outside, rcx));
         self.sync_nav_rail_destination_silent(NavDestination::Settings, cx);
         self.sync_apple_sidebar_to_active_panel(cx);
+        self.sync_computers_visibility_and_tailnet_demand(cx);
         self.reconcile_chat_scoped_toasts(cx);
         if was_outside {
             self.refresh_settings_truth(cx);
@@ -2184,6 +2186,7 @@ impl AppShell {
         {
             self.close_settings(cx);
         } else {
+            self.sync_computers_visibility_and_tailnet_demand(cx);
             cx.notify();
         }
     }
@@ -2219,6 +2222,7 @@ impl AppShell {
             self.settings_router
                 .update(cx, |r, rcx| r.close_silent(rcx));
         }
+        self.sync_computers_visibility_and_tailnet_demand(cx);
         if was_in_settings || needs_router_close {
             cx.notify();
         }
@@ -5143,11 +5147,29 @@ impl Render for AppShell {
                     if stage_has_input {
                         this.stage.update(cx, |_, stcx| stcx.notify());
                     }
+                    if cfg!(target_os = "macos")
+                        && !cfg!(test)
+                        && std::env::var_os("GPUI_OFFLINE_TEST").is_none()
+                    {
+                        let viewing_remote_perms =
+                            this.active_panel == ActiveWorkspacePanel::RemoteComputers
+                                || this.overlays.computer_overlay.is_some()
+                                || (this.active_panel == ActiveWorkspacePanel::Settings
+                                    && this.settings_router.read(cx).settings_section
+                                        == SettingsSectionType::Computers);
+                        if viewing_remote_perms
+                            && crate::platform::mac::macos_permissions_drag::cached_permissions_snapshot()
+                                .any_missing()
+                        {
+                            crate::platform::mac::macos_permissions_drag::request_permissions_refresh(true);
+                        }
+                    }
                 }
                 cx.notify();
             })
             .detach();
         }
+        self.sync_computers_visibility_and_tailnet_demand(cx);
         crate::ui::defer_drop_evicted_render_images(window);
         #[cfg(target_os = "macos")]
         if let Some(ns_view_addr) =
@@ -5854,8 +5876,23 @@ impl Render for AppShell {
                 app.notify(entity_id);
             });
         }
-        let occ_ctx_with_sheet = self.build_native_occlusion_context(effective_vp_h, true, cx);
         let occ_ctx_for_sheet = self.build_native_occlusion_context(effective_vp_h, false, cx);
+        let legacy_modal_sheet_open = !occ_ctx_for_sheet.has_full_window_modal
+            && !self.miniapps.is_miniapp_minimized
+            && self.miniapps.miniapp_overlay.as_ref().is_some_and(|ov| {
+                let r = ov.read(cx);
+                r.presentation_mode
+                    == crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet
+                    && r.is_open
+            });
+        let occ_ctx_with_sheet_owned = legacy_modal_sheet_open.then(|| {
+            let mut ctx = occ_ctx_for_sheet.clone();
+            ctx.has_full_window_modal = true;
+            ctx
+        });
+        let occ_ctx_with_sheet = occ_ctx_with_sheet_owned
+            .as_ref()
+            .unwrap_or(&occ_ctx_for_sheet);
         let side_panel_rect = crate::views::app_shell::webview_occlusion::WindowRectPx::from_xywh(
             shell_frame.side_panel_rect.x,
             shell_frame.side_panel_rect.y,
@@ -7277,7 +7314,7 @@ impl Render for AppShell {
             .when(self.downloads_manager.read(cx).is_open, |el| el.child(self.render_downloads_manager_overlay(cx)))
             .when_some(self.overlays.iv_viewer_overlay.clone(), |el, ov| el.child(self.render_iv_viewer_overlay(ov)))
             .children(self.render_miniapp_overlays_with_layout(
-                &occ_ctx_with_sheet,
+                occ_ctx_with_sheet,
                 &occ_ctx_for_sheet,
                 side_panel_rect_opt,
                 chat_col_rect_opt,
@@ -7321,23 +7358,36 @@ impl Render for AppShell {
                 el.child(self.render_whats_new_overlay(effective_vp_w, effective_vp_h, cx))
             })
             .when(!self.overlays.is_passcode_locked, |el| {
-                let mut merged_sessions = self.computers.active_sessions.clone();
-                for local_s in shared_remote_engine().hub.list_sessions() {
-                    if !merged_sessions.iter().any(|s| s.session_id == local_s.session_id) {
-                        merged_sessions.push(local_s);
-                    }
-                }
-                let mut controlled_sessions = Vec::new();
-                let mut pending_consents = Vec::new();
-                for sess in merged_sessions {
-                    if sess.consent_status.as_deref() == Some("pending_host_consent") {
-                        pending_consents.push(sess);
+                let has_local_hub_sessions = self.remote_host.services_bootstrapped
+                    && shared_remote_engine().hub.active_count() > 0;
+                let (controlled_sessions, first_consent, consent_total) =
+                    if self.computers.active_sessions.is_empty() && !has_local_hub_sessions {
+                        (Vec::new(), None, 0usize)
                     } else {
-                        controlled_sessions.push(sess);
-                    }
-                }
-                let first_consent = pending_consents.first().cloned();
-                let consent_total = pending_consents.len();
+                        let mut merged_sessions = self.computers.active_sessions.clone();
+                        if has_local_hub_sessions {
+                            for local_s in shared_remote_engine().hub.list_sessions() {
+                                if !merged_sessions
+                                    .iter()
+                                    .any(|s| s.session_id == local_s.session_id)
+                                {
+                                    merged_sessions.push(local_s);
+                                }
+                            }
+                        }
+                        let mut controlled = Vec::new();
+                        let mut pending_consents = Vec::new();
+                        for sess in merged_sessions {
+                            if sess.consent_status.as_deref() == Some("pending_host_consent") {
+                                pending_consents.push(sess);
+                            } else {
+                                controlled.push(sess);
+                            }
+                        }
+                        let total = pending_consents.len();
+                        let first = pending_consents.into_iter().next();
+                        (controlled, first, total)
+                    };
                 el.when(!controlled_sessions.is_empty(), |el| {
                     el.child(self.render_host_being_controlled_banner(&controlled_sessions, cx))
                 })
@@ -7412,6 +7462,32 @@ impl AppShell {
 
     /// Processes OpenBot sidebar `+` menu / search / navigation callbacks and tracks chat history.
     fn process_openbot_sidebar_hooks(&mut self, cx: &mut Context<Self>) {
+        let (needs_update, contacts_open_sb) = {
+            let sb = self.sidebar.read(cx);
+            (
+                sb.selection_revision != self.last_nav_observed_selection_rev
+                    || sb.pending_nav_back
+                    || sb.pending_nav_forward
+                    || sb.pending_open_global_search
+                    || sb.pending_open_create_agent_studio
+                    || sb.pending_open_new_group
+                    || sb.pending_open_new_folder,
+                sb.is_contacts_modal_open,
+            )
+        };
+        if !needs_update {
+            if !contacts_open_sb
+                && self.apple_sidebar.read(cx).highlighted_destination
+                    == Some(crate::views::apple_sidebar::AppleSidebarSection::Contacts)
+                && !matches!(
+                    self.modal_container.read(cx).dialog.kind,
+                    Some(ModalDialogKind::Contacts)
+                )
+            {
+                self.sync_apple_sidebar_to_active_panel(cx);
+            }
+            return;
+        }
         let (
             active_chat,
             sel_rev,

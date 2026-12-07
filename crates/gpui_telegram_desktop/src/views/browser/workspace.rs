@@ -577,6 +577,8 @@ pub struct BrowserWorkspace {
     #[cfg(target_os = "macos")]
     wkwebview_pending_urls: BTreeMap<String, String>,
     #[cfg(target_os = "macos")]
+    wkwebview_last_warm_snap_attempt: BTreeMap<String, std::time::Instant>,
+    #[cfg(target_os = "macos")]
     wkwebview_host_ns_view: Option<usize>,
     #[cfg(target_os = "macos")]
     cef_cookie_migration_started: bool,
@@ -713,6 +715,7 @@ impl BrowserWorkspace {
                 }
                 this.wkwebview_listeners.clear();
                 this.wkwebview_pending_urls.clear();
+                this.wkwebview_last_warm_snap_attempt.clear();
             }
             this.session_registry.unregister_backend(&this.active_session_id);
         })
@@ -832,6 +835,8 @@ impl BrowserWorkspace {
             wkwebview_listeners: std::collections::HashSet::new(),
             #[cfg(target_os = "macos")]
             wkwebview_pending_urls,
+            #[cfg(target_os = "macos")]
+            wkwebview_last_warm_snap_attempt: BTreeMap::new(),
             #[cfg(target_os = "macos")]
             wkwebview_host_ns_view: None,
             #[cfg(target_os = "macos")]
@@ -5285,6 +5290,7 @@ impl BrowserWorkspace {
                 }
                 self.wkwebview_listeners.remove(id);
                 self.wkwebview_pending_urls.remove(id);
+                self.wkwebview_last_warm_snap_attempt.remove(id);
             }
             self.wkwebview_zooms.remove(id);
             self.session_registry.unregister_backend(id);
@@ -5845,6 +5851,7 @@ impl BrowserWorkspace {
             }
             self.wkwebview_listeners.clear();
             self.wkwebview_pending_urls.clear();
+            self.wkwebview_last_warm_snap_attempt.clear();
             self.active_backend = None;
             if !self.current_url.is_empty() {
                 let active_key = self.active_wkwebview_tab_key();
@@ -7017,7 +7024,10 @@ impl BrowserWorkspace {
         }
         if tab_finished_loading || finished_loading {
             if let Some(wv) = self.wkwebviews.get(tab_id) {
-                wv.request_bgra_snapshot();
+                if wv.request_bgra_snapshot() {
+                    self.wkwebview_last_warm_snap_attempt
+                        .insert(tab_id.to_string(), std::time::Instant::now());
+                }
             }
             let tid_followup = tab_id.to_string();
             cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -7026,7 +7036,10 @@ impl BrowserWorkspace {
                     .await;
                 let _ = weak.update(app, |this, _| {
                     if let Some(wv) = this.wkwebviews.get(&tid_followup) {
-                        wv.request_bgra_snapshot();
+                        if wv.request_bgra_snapshot() {
+                            this.wkwebview_last_warm_snap_attempt
+                                .insert(tid_followup, std::time::Instant::now());
+                        }
                     }
                 });
             })
@@ -7223,19 +7236,30 @@ impl BrowserWorkspace {
             && !self.drag_passthrough
             && !self.popover_passthrough
             && !self.has_focused_text_input();
+        const WARM_SNAP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(3);
+        let snap_cooldown_elapsed = self
+            .wkwebview_last_warm_snap_attempt
+            .get(&active_key)
+            .is_none_or(|t| t.elapsed() >= WARM_SNAP_RETRY_COOLDOWN);
         let needs_warm_snap = visible
+            && snap_cooldown_elapsed
             && self
                 .session
                 .tab_by_id(&active_key)
                 .is_some_and(|t| t.preview.image.is_none() && !t.loading);
+        let mut requested_warm_snap = false;
         if let Some(wv) = self.wkwebviews.get_mut(&active_key) {
             wv.set_drag_passthrough(self.drag_passthrough);
             wv.set_popover_passthrough(self.popover_passthrough);
             wv.set_allow_first_responder(allow_focus);
             wv.sync_bounds(bounds, visible);
             if needs_warm_snap {
-                wv.request_bgra_snapshot();
+                requested_warm_snap = wv.request_bgra_snapshot();
             }
+        }
+        if requested_warm_snap {
+            self.wkwebview_last_warm_snap_attempt
+                .insert(active_key, std::time::Instant::now());
         }
     }
 
@@ -7304,19 +7328,31 @@ impl BrowserWorkspace {
                 && !self.drag_passthrough
                 && !self.popover_passthrough
                 && !self.has_focused_text_input();
+            const WARM_SNAP_RETRY_COOLDOWN: std::time::Duration =
+                std::time::Duration::from_secs(3);
+            let snap_cooldown_elapsed = self
+                .wkwebview_last_warm_snap_attempt
+                .get(tab_id)
+                .is_none_or(|t| t.elapsed() >= WARM_SNAP_RETRY_COOLDOWN);
             let needs_warm_snap = visible
+                && snap_cooldown_elapsed
                 && self
                     .session
                     .tab_by_id(tab_id)
                     .is_some_and(|t| t.preview.image.is_none() && !t.loading);
+            let mut requested_warm_snap = false;
             if let Some(wv) = self.wkwebviews.get_mut(tab_id) {
                 wv.set_drag_passthrough(self.drag_passthrough);
                 wv.set_popover_passthrough(self.popover_passthrough);
                 wv.set_allow_first_responder(allow_focus);
                 wv.sync_bounds(bounds, visible);
                 if needs_warm_snap {
-                    wv.request_bgra_snapshot();
+                    requested_warm_snap = wv.request_bgra_snapshot();
                 }
+            }
+            if requested_warm_snap {
+                self.wkwebview_last_warm_snap_attempt
+                    .insert(tab_id.to_string(), std::time::Instant::now());
             }
         }
         #[cfg(not(target_os = "macos"))]

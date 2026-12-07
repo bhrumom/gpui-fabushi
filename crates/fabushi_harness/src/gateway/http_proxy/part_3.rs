@@ -304,8 +304,8 @@ pub(super) fn collect_config_proxy_candidates(
 /// 2. Recently verified sticky working route (if still valid under current proxy fingerprint).
 /// 3. Process env vars (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`).
 /// 4. Explicit in-app Fabushi proxy override.
-/// 5. Live OS per-URL proxy resolution (macOS `CFNetwork` + PAC + Scoped proxies, plus `scutil` /
-///    Windows Registry HTTP/HTTPS/SOCKS5h + loopback PAC fallback).
+/// 5. Live OS per-URL proxy resolution (macOS `CFNetwork` + PAC + Scoped proxies, plus in-process
+///    `SCDynamicStoreCopyProxies` / Windows Registry HTTP/HTTPS/SOCKS5h + loopback PAC fallback).
 /// 6. Login-shell proxy env vars (`~/.zshrc` `HTTPS_PROXY`/`ALL_PROXY`): active listening loopback
 ///    proxies are promoted cleanly when OS proxy is empty, while stale/closed loopback ports are
 ///    skipped in <1ms so TUN/Direct stays fast.
@@ -325,23 +325,30 @@ pub fn resolve_proxy_route_candidates(target: &reqwest::Url) -> Vec<ProxyRouteCa
         }
     };
 
-    let current_fp = current_proxy_fingerprint();
+    let os_cfg = read_os_system_proxy_cached();
+    let app_cfg_opt = APP_PROXY_OVERRIDE.lock().ok().and_then(|g| g.clone());
+    let env_cfg = parse_proxy_config_from_env();
+    let shell_cfg = read_shell_env_proxy_config();
+
+    let mut eff_cfg = os_cfg.clone();
+    if let Some(ref app_cfg) = app_cfg_opt {
+        eff_cfg = merge_proxy_configs(eff_cfg, app_cfg.clone());
+    }
+    eff_cfg = merge_proxy_configs(eff_cfg, env_cfg.clone());
+    let current_fp = format!("{}||shell:{}", eff_cfg.fingerprint(), shell_cfg.fingerprint());
     if let Some(sticky) = read_sticky_working_route(target, &current_fp) {
         push_unique(&mut out, sticky);
     }
 
     // 1. Explicit process environment variables
-    let env_cfg = parse_proxy_config_from_env();
     for proxy_url in collect_config_proxy_candidates(&env_cfg, target, true) {
         push_unique(&mut out, ProxyRouteCandidate::Proxy(proxy_url));
     }
 
     // 2. Explicit in-app proxy override
-    if let Ok(guard) = APP_PROXY_OVERRIDE.lock() {
-        if let Some(ref app_cfg) = *guard {
-            for proxy_url in collect_config_proxy_candidates(app_cfg, target, true) {
-                push_unique(&mut out, ProxyRouteCandidate::Proxy(proxy_url));
-            }
+    if let Some(ref app_cfg) = app_cfg_opt {
+        for proxy_url in collect_config_proxy_candidates(app_cfg, target, true) {
+            push_unique(&mut out, ProxyRouteCandidate::Proxy(proxy_url));
         }
     }
 
@@ -360,8 +367,8 @@ pub fn resolve_proxy_route_candidates(target: &reqwest::Url) -> Vec<ProxyRouteCa
         }
     }
 
-    // 4. OS static config (`scutil --proxy` / Windows Registry) + loopback PAC fallback
-    let os_cfg = read_os_system_proxy_cached();
+    // 4. OS static config (in-process macOS `SCDynamicStoreCopyProxies` / Windows Registry)
+    //    + loopback PAC fallback
     for proxy_url in collect_config_proxy_candidates(&os_cfg, target, true) {
         push_unique(&mut out, ProxyRouteCandidate::Proxy(proxy_url));
     }
@@ -379,7 +386,6 @@ pub fn resolve_proxy_route_candidates(target: &reqwest::Url) -> Vec<ProxyRouteCa
     }
 
     // 5. Login-shell proxy env vars (e.g. `~/.zshrc` on macOS GUI launch)
-    let shell_cfg = read_shell_env_proxy_config();
     if !shell_cfg.is_empty() {
         let shell_proxies = collect_config_proxy_candidates(&shell_cfg, target, true);
         let has_higher_proxy = out

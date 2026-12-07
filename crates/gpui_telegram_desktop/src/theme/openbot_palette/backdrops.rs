@@ -6,7 +6,6 @@ pub use fabushi_ui_specs::theme::backdrop_scenes::*;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
@@ -113,7 +112,6 @@ pub fn render_chat_backdrop_at(
     elapsed_override_sec: Option<f64>,
     reduced_motion: bool,
 ) -> gpui::Div {
-    static BACKDROP_START: OnceLock<Instant> = OnceLock::new();
     let base = parse_backdrop_css_color(scene.base_hex(scheme)).unwrap_or([15, 36, 38, 255]);
     let base_packed = ((base[0] as u32) << 24)
         | ((base[1] as u32) << 16)
@@ -128,28 +126,17 @@ pub fn render_chat_backdrop_at(
         .child(
             canvas(
                 |_, _, _| {},
-                move |bounds, _, window, cx| {
-                    let window_focused = window.is_window_active() || window.is_window_hovered();
+                move |bounds, _, window, _cx| {
                     let vw = f32::from(bounds.size.width).max(6.0).ceil() as u32;
                     let vh = f32::from(bounds.size.height).max(6.0).ceil() as u32;
-                    let elapsed_sec = if reduced_motion || !window_focused {
+                    let elapsed_sec = if reduced_motion {
                         BACKDROP_STILL_TIME
-                    } else if let Some(explicit) = elapsed_override_sec {
-                        explicit
                     } else {
-                        let start = BACKDROP_START.get_or_init(Instant::now);
-                        let ms = start.elapsed().as_millis() as u64;
-                        let quantized_ms = (ms / BACKDROP_FRAME_MS) * BACKDROP_FRAME_MS;
-                        (quantized_ms as f64) / 1000.0
+                        elapsed_override_sec.unwrap_or(BACKDROP_STILL_TIME)
                     };
                     let raster =
                         rasterize_chat_backdrop(scene, scheme, vw, vh, elapsed_sec, reduced_motion);
                     paint_backdrop_raster_paths(bounds, &raster, window);
-                    if !reduced_motion && elapsed_override_sec.is_none() && window_focused {
-                        crate::components::bloub_avatar::live_avatar::schedule_throttled_window_frame(
-                            window, cx, 10,
-                        );
-                    }
                 },
             )
             .size_full(),

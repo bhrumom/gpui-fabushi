@@ -285,13 +285,14 @@ fn decode_scheduled_job_row(raw: RawScheduledJobRow) -> Result<ScheduledJob, Sch
 
 pub(crate) fn next_earliest_deadline_ms(
     state_db: &FabushiStateDb,
+    now_ms: i64,
 ) -> Result<Option<i64>, SchedulerError> {
-    let now_ms = Utc::now().timestamp_millis();
     let res = state_db.with_reader(|conn| {
         let mut stmt = conn.prepare_cached(
             "SELECT MIN(
                 CASE
-                    WHEN lease_until_ms IS NOT NULL AND lease_until_ms > ?1 THEN lease_until_ms
+                    WHEN lease_until_ms IS NOT NULL AND lease_until_ms > ?1
+                        THEN MAX(lease_until_ms, next_run_at_ms)
                     ELSE next_run_at_ms
                 END
              )

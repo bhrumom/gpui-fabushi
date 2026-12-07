@@ -9,16 +9,17 @@
 //! - 10s failed-start debounce cache.
 //! - Unix `process_group(0)` + `kill_on_drop(true)` + `libc::killpg` whole-tree cleanup.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 pub use super::stdio_process::StderrRingBuffer;
 use super::stdio_process::LiveStdioProcess;
@@ -29,6 +30,8 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const DEFAULT_MCP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Failed-start debounce window (10 seconds).
 pub const FAILED_START_WINDOW: Duration = Duration::from_secs(10);
+/// Default inactivity timeout after which idle stdio MCP child processes are cleanly reaped (10 min).
+pub const DEFAULT_STDIO_IDLE_TTL: Duration = Duration::from_secs(600);
 
 pub(super) const STDERR_RING_MAX_LINES: usize = 64;
 pub(super) const STDERR_RING_MAX_BYTES: usize = 16 * 1024;
@@ -39,6 +42,27 @@ pub(super) const BLOCKED_INHERITED_PREFIXES: &[&str] =
 pub(super) const SAFE_BASELINE_ENV_KEYS: &[&str] = &[
     "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TEMP", "TMP", "TZ", "NO_COLOR",
 ];
+
+/// Terminates an entire Unix process group spawned with `process_group(0)` (`SIGTERM` or `SIGKILL`).
+/// Exposed crate-internally so `#![forbid(unsafe_code)]` submodules (e.g. `opencode_ops::lsp`)
+/// can cleanly reap child process trees without permitting `unsafe` inside those modules.
+#[cfg(unix)]
+pub(crate) fn kill_process_group(pid: u32, force: bool) {
+    if pid == 0 {
+        return;
+    }
+    let pgid = pid as libc::pid_t;
+    if pgid > 0 {
+        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+        // SAFETY: caller spawned the child with `process_group(0)`.
+        unsafe {
+            let _ = libc::killpg(pgid, sig);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn kill_process_group(_pid: u32, _force: bool) {}
 
 /// Errors produced by [`StdioMcpPool`].
 #[derive(Debug, Error)]
@@ -183,22 +207,89 @@ struct FailedStartEntry {
     last_error: String,
 }
 
+struct ProcessUsageTracker {
+    in_flight: AtomicUsize,
+    last_used_at: parking_lot::Mutex<Instant>,
+}
+
+impl ProcessUsageTracker {
+    fn new() -> Self {
+        Self {
+            in_flight: AtomicUsize::new(0),
+            last_used_at: parking_lot::Mutex::new(Instant::now()),
+        }
+    }
+
+    fn acquire_guard(self: &Arc<Self>, reaper_notify: Arc<Notify>) -> InFlightGuard {
+        *self.last_used_at.lock() = Instant::now();
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        InFlightGuard {
+            usage: Arc::clone(self),
+            reaper_notify,
+        }
+    }
+}
+
+struct InFlightGuard {
+    usage: Arc<ProcessUsageTracker>,
+    reaper_notify: Arc<Notify>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        *self.usage.last_used_at.lock() = Instant::now();
+        if self.usage.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.reaper_notify.notify_one();
+        }
+    }
+}
+
+struct PooledStdioEntry {
+    process: Arc<LiveStdioProcess>,
+    usage: Arc<ProcessUsageTracker>,
+}
+
 #[derive(Default)]
 struct PoolState {
     logical_to_fp: HashMap<String, String>,
-    by_fingerprint: HashMap<String, Arc<LiveStdioProcess>>,
+    by_fingerprint: HashMap<String, PooledStdioEntry>,
     failed_starts: HashMap<String, FailedStartEntry>,
 }
 
-/// Multiplexing pool of shared stdio MCP child processes keyed by canonical SHA-256 fingerprint.
-#[derive(Default)]
+/// Multiplexing pool of shared stdio MCP child processes keyed by canonical SHA-256 fingerprint,
+/// with demand-driven exact-deadline idle child process reaping (zero wakeups when empty).
 pub struct StdioMcpPool {
-    state: AsyncMutex<PoolState>,
+    state: Arc<AsyncMutex<PoolState>>,
+    idle_ttl: Duration,
+    reaper_notify: Arc<Notify>,
+    reaper_running: Arc<AtomicBool>,
+}
+
+impl Default for StdioMcpPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for StdioMcpPool {
+    fn drop(&mut self) {
+        self.reaper_notify.notify_waiters();
+    }
 }
 
 impl StdioMcpPool {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_idle_ttl(DEFAULT_STDIO_IDLE_TTL)
+    }
+
+    /// Creates a pool with an explicit inactivity TTL (`Duration::ZERO` disables automatic reaping).
+    pub fn with_idle_ttl(idle_ttl: Duration) -> Self {
+        Self {
+            state: Arc::new(AsyncMutex::new(PoolState::default())),
+            idle_ttl,
+            reaper_notify: Arc::new(Notify::new()),
+            reaper_running: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Ensures a live, handshaked process exists for `(logical_id, config)` and sends a JSON-RPC call.
@@ -224,7 +315,7 @@ impl StdioMcpPool {
                     .to_string(),
             ));
         }
-        let proc_handle = self.ensure_process(logical_clean, config).await?;
+        let (proc_handle, _in_flight_guard) = self.ensure_process(logical_clean, config).await?;
         let res = proc_handle
             .send_request(method_clean, params, config.rpc_timeout())
             .await;
@@ -269,8 +360,17 @@ impl StdioMcpPool {
         guard
             .by_fingerprint
             .get(fp)
-            .map(|p| p.stderr_ring.lock().snapshot())
+            .map(|e| e.process.stderr_ring.lock().snapshot())
             .unwrap_or_default()
+    }
+
+    /// Reaps any dead or idle stdio MCP child processes past `idle_ttl` immediately.
+    pub async fn reap_idle_now(&self) -> usize {
+        let (reaped, _) = Self::reap_idle_inner(&self.state, self.idle_ttl).await;
+        if reaped > 0 {
+            self.reaper_notify.notify_one();
+        }
+        reaped
     }
 
     /// Shuts down and reaps the process mapped to `logical_id` if no other logical ID shares it.
@@ -284,11 +384,12 @@ impl StdioMcpPool {
             if still_referenced {
                 None
             } else {
-                guard.by_fingerprint.remove(&fp)
+                guard.by_fingerprint.remove(&fp).map(|e| e.process)
             }
         };
         if let Some(proc_handle) = to_kill {
             proc_handle.terminate().await;
+            self.reaper_notify.notify_one();
         }
     }
 
@@ -297,18 +398,138 @@ impl StdioMcpPool {
         let all: Vec<Arc<LiveStdioProcess>> = {
             let mut guard = self.state.lock().await;
             guard.logical_to_fp.clear();
-            guard.by_fingerprint.drain().map(|(_, p)| p).collect()
+            guard.by_fingerprint.drain().map(|(_, e)| e.process).collect()
         };
         for proc_handle in all {
             proc_handle.terminate().await;
         }
+        self.reaper_notify.notify_one();
+    }
+
+    async fn reap_idle_inner(
+        state: &AsyncMutex<PoolState>,
+        idle_ttl: Duration,
+    ) -> (usize, Option<Instant>) {
+        let (to_terminate, earliest_deadline) = {
+            let mut guard = state.lock().await;
+            let mut expired_fps = HashSet::new();
+            let mut earliest: Option<Instant> = None;
+
+            for (fp, entry) in &guard.by_fingerprint {
+                if !entry.process.is_alive() {
+                    expired_fps.insert(fp.clone());
+                    continue;
+                }
+                if entry.usage.in_flight.load(Ordering::Acquire) > 0 {
+                    continue;
+                }
+                let last_used = *entry.usage.last_used_at.lock();
+                if !idle_ttl.is_zero() && last_used.elapsed() >= idle_ttl {
+                    expired_fps.insert(fp.clone());
+                } else if !idle_ttl.is_zero() {
+                    let deadline = last_used + idle_ttl;
+                    earliest = Some(earliest.map_or(deadline, |prev| prev.min(deadline)));
+                }
+            }
+
+            let mut removed = Vec::with_capacity(expired_fps.len());
+            for fp in &expired_fps {
+                if let Some(entry) = guard.by_fingerprint.remove(fp) {
+                    removed.push(entry.process);
+                }
+            }
+            if !expired_fps.is_empty() {
+                guard
+                    .logical_to_fp
+                    .retain(|_, fp| !expired_fps.contains(fp));
+            }
+            (removed, earliest)
+        };
+
+        let reaped = to_terminate.len();
+        for proc_handle in to_terminate {
+            tracing::info!(
+                pid = proc_handle.pid.unwrap_or(0),
+                phase = "mcp_stdio_idle_reap",
+                "Shutting down idle stdio MCP child process"
+            );
+            proc_handle.terminate().await;
+        }
+        (reaped, earliest_deadline)
+    }
+
+    fn maybe_spawn_idle_reaper(&self) {
+        if self.idle_ttl.is_zero() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .reaper_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.reaper_notify.notify_one();
+            return;
+        }
+        let state_weak = Arc::downgrade(&self.state);
+        let notify = Arc::clone(&self.reaper_notify);
+        let running = Arc::clone(&self.reaper_running);
+        let idle_ttl = self.idle_ttl;
+
+        handle.spawn(async move {
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let Some(state_arc) = state_weak.upgrade() else {
+                    running.store(false, Ordering::Release);
+                    break;
+                };
+
+                let (_reaped, earliest_deadline) = Self::reap_idle_inner(&state_arc, idle_ttl).await;
+                let is_empty = state_arc.lock().await.by_fingerprint.is_empty();
+                if is_empty {
+                    running.store(false, Ordering::Release);
+                    if !state_arc.lock().await.by_fingerprint.is_empty()
+                        && running
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+
+                match earliest_deadline {
+                    Some(deadline) => {
+                        let wait = deadline.saturating_duration_since(Instant::now());
+                        if wait.is_zero() {
+                            continue;
+                        }
+                        let target = tokio::time::Instant::now() + wait;
+                        tokio::select! {
+                            _ = &mut notified => {},
+                            _ = tokio::time::sleep_until(target) => {},
+                        }
+                    }
+                    None => {
+                        // All pooled processes have in-flight RPCs; park with 0 wakeups until an
+                        // `InFlightGuard` drops to 0 or the pool is shut down.
+                        notified.await;
+                    }
+                }
+            }
+        });
     }
 
     async fn ensure_process(
         &self,
         logical_id: &str,
         config: &StdioMcpServerConfig,
-    ) -> Result<Arc<LiveStdioProcess>, StdioMcpError> {
+    ) -> Result<(Arc<LiveStdioProcess>, InFlightGuard), StdioMcpError> {
         config.validate()?;
         let fp = compute_server_fingerprint(config);
         let fp_short = fp[..fp.len().min(12)].to_string();
@@ -348,20 +569,28 @@ impl StdioMcpPool {
                     let still_used = guard.logical_to_fp.values().any(|v| v == &prev_fp);
                     if !still_used {
                         if let Some(old) = guard.by_fingerprint.remove(&prev_fp) {
-                            old_to_reap.push(old);
+                            old_to_reap.push(old.process);
                         }
                     }
                 }
             }
 
             // Reuse existing live process sharing the exact same fingerprint.
-            if let Some(existing) = guard.by_fingerprint.get(&fp).cloned() {
-                if existing.is_alive() {
+            if let Some(existing) = guard.by_fingerprint.get(&fp) {
+                if existing.process.is_alive() {
+                    let proc_arc = Arc::clone(&existing.process);
+                    let in_flight_guard =
+                        existing.usage.acquire_guard(Arc::clone(&self.reaper_notify));
                     guard.logical_to_fp.insert(logical_id.to_string(), fp);
-                    return Ok(existing);
+                    drop(guard);
+                    for old in old_to_reap {
+                        old.terminate().await;
+                    }
+                    self.maybe_spawn_idle_reaper();
+                    return Ok((proc_arc, in_flight_guard));
                 }
                 if let Some(dead) = guard.by_fingerprint.remove(&fp) {
-                    old_to_reap.push(dead);
+                    old_to_reap.push(dead.process);
                 }
             }
         }
@@ -374,27 +603,50 @@ impl StdioMcpPool {
         match LiveStdioProcess::spawn_and_handshake(config).await {
             Ok(live) => {
                 // Re-check under lock so concurrent spawns for the same fingerprint never leak an orphan.
-                let (winner, redundant) = {
+                let (winner, in_flight_guard, redundant) = {
                     let mut guard = self.state.lock().await;
                     guard.failed_starts.remove(&fp);
                     guard
                         .logical_to_fp
                         .insert(logical_id.to_string(), fp.clone());
-                    if let Some(existing) = guard.by_fingerprint.get(&fp).cloned() {
-                        if existing.is_alive() {
-                            (existing, Some(live))
+                    if let Some(existing) = guard.by_fingerprint.get(&fp) {
+                        if existing.process.is_alive() {
+                            let proc_arc = Arc::clone(&existing.process);
+                            let ig =
+                                existing.usage.acquire_guard(Arc::clone(&self.reaper_notify));
+                            (proc_arc, ig, Some(live))
                         } else {
-                            let replaced = guard.by_fingerprint.insert(fp, Arc::clone(&live));
-                            (live, replaced)
+                            let usage = Arc::new(ProcessUsageTracker::new());
+                            let ig = usage.acquire_guard(Arc::clone(&self.reaper_notify));
+                            let replaced = guard
+                                .by_fingerprint
+                                .insert(
+                                    fp,
+                                    PooledStdioEntry {
+                                        process: Arc::clone(&live),
+                                        usage,
+                                    },
+                                )
+                                .map(|e| e.process);
+                            (live, ig, replaced)
                         }
                     } else {
-                        guard.by_fingerprint.insert(fp, Arc::clone(&live));
-                        (live, None)
+                        let usage = Arc::new(ProcessUsageTracker::new());
+                        let ig = usage.acquire_guard(Arc::clone(&self.reaper_notify));
+                        guard.by_fingerprint.insert(
+                            fp,
+                            PooledStdioEntry {
+                                process: Arc::clone(&live),
+                                usage,
+                            },
+                        );
+                        (live, ig, None)
                     }
                 };
                 if let Some(extra) = redundant {
                     extra.terminate().await;
                 }
+                self.maybe_spawn_idle_reaper();
                 tracing::info!(
                     server_id = %logical_id,
                     fingerprint_prefix = %fp_short,
@@ -404,7 +656,7 @@ impl StdioMcpPool {
                     elapsed_ms = spawn_started.elapsed().as_millis() as u64,
                     "Stdio MCP server process ready"
                 );
-                Ok(winner)
+                Ok((winner, in_flight_guard))
             }
             Err(err) => {
                 let safe_err = crate::engine::p0::bounded_diag_snippet(&err.to_string(), 512);

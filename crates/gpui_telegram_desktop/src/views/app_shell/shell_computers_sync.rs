@@ -14,7 +14,7 @@ use gpui::{
 use gpui_telegram_client::TelegramClient;
 use gpui_telegram_client::net::shared_remote_engine;
 use gpui_telegram_proto::computer_contracts::{
-    ComputerListResponse, ComputerNodeKind, PendingComputerCommandDto,
+    ComputerListResponse, ComputerNodeDto, ComputerNodeKind, PendingComputerCommandDto,
     RemoteComputerCommandRequest, RemoteComputerOp, UpdateBotComputerRequest,
 };
 use gpui_telegram_proto::remote_control_contracts::{
@@ -87,6 +87,131 @@ fn unix_now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn relay_poll_wake_notify() -> Arc<tokio::sync::Notify> {
+    static NOTIFY: std::sync::OnceLock<Arc<tokio::sync::Notify>> = std::sync::OnceLock::new();
+    Arc::clone(NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new())))
+}
+
+fn workbench_wake_notify() -> &'static Arc<tokio::sync::Notify> {
+    static NOTIFY: std::sync::OnceLock<Arc<tokio::sync::Notify>> = std::sync::OnceLock::new();
+    NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+}
+
+fn computers_list_semantically_eq(a: &[ComputerNodeDto], b: &[ComputerNodeDto]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| {
+        x.node_id == y.node_id
+            && x.owner_user_id == y.owner_user_id
+            && x.kind == y.kind
+            && x.display_name == y.display_name
+            && x.ip_address == y.ip_address
+            && x.host == y.host
+            && x.ssh_port == y.ssh_port
+            && x.ssh_username == y.ssh_username
+            && x.auth_method == y.auth_method
+            && x.agent_endpoint_url == y.agent_endpoint_url
+            && x.workdir == y.workdir
+            && x.has_saved_credential == y.has_saved_credential
+            && x.os_name == y.os_name
+            && x.resolution == y.resolution
+            && x.online == y.online
+            && x.is_current_device == y.is_current_device
+            && x.device_id == y.device_id
+            && x.tier_badge == y.tier_badge
+            && x.run_policy == y.run_policy
+            && x.authorized_controllers == y.authorized_controllers
+            && x.bound_bot_ids == y.bound_bot_ids
+            && x.tailnet_ip == y.tailnet_ip
+            && x.derp_connected == y.derp_connected
+            && x.relay_mode == y.relay_mode
+            && x.app_version == y.app_version
+            && x.capabilities == y.capabilities
+            && x.active_session_count == y.active_session_count
+            && x.is_favorite == y.is_favorite
+            && x.tags == y.tags
+            && x.wol_mac_address == y.wol_mac_address
+    })
+}
+
+fn tailnet_status_semantically_eq(
+    a: Option<&TailnetNodeStatus>,
+    b: Option<&TailnetNodeStatus>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.running == y.running
+                && x.device_id == y.device_id
+                && x.tailnet_ip == y.tailnet_ip
+                && x.lan_ip == y.lan_ip
+                && x.derp_connected == y.derp_connected
+                && x.relay_mode == y.relay_mode
+                && x.peers.len() == y.peers.len()
+                && x.peers.iter().zip(y.peers.iter()).all(|(px, py)| {
+                    px.node_id == py.node_id
+                        && px.device_id == py.device_id
+                        && px.tailnet_ip == py.tailnet_ip
+                        && px.lan_ip == py.lan_ip
+                        && px.relay_mode == py.relay_mode
+                        && px.online == py.online
+                })
+        }
+        _ => false,
+    }
+}
+
+fn sessions_semantically_eq(a: &[RemoteSessionDto], b: &[RemoteSessionDto]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| {
+        x.session_id == y.session_id
+            && x.controller_kind == y.controller_kind
+            && x.controller_name == y.controller_name
+            && x.controller_platform == y.controller_platform
+            && x.controller_id == y.controller_id
+            && x.target_node_id == y.target_node_id
+            && x.target_device_id == y.target_device_id
+            && x.mode == y.mode
+            && x.active_tool == y.active_tool
+            && x.relay_mode == y.relay_mode
+            && x.consent_status == y.consent_status
+    })
+}
+
+/// Compares cached remote-control state snapshots and suppresses false-positive full-window
+/// redraws caused solely by volatile telemetry (`last_seen_ms`, `latency_ms`, `derp_rtt_ms`,
+/// `rtt_ms`, `netmap_seq`, `last_activity_ms`) whenever `include_volatile_telemetry` is `false`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn computers_sync_state_changed(
+    prev_computers: &[ComputerNodeDto],
+    next_computers: &[ComputerNodeDto],
+    prev_host_id: &Option<String>,
+    next_host_id: &Option<String>,
+    prev_approvals: &[PendingComputerCommandDto],
+    next_approvals: &[PendingComputerCommandDto],
+    prev_tailnet: &Option<TailnetNodeStatus>,
+    next_tailnet: &Option<TailnetNodeStatus>,
+    prev_sessions: &[RemoteSessionDto],
+    next_sessions: &[RemoteSessionDto],
+    include_volatile_telemetry: bool,
+) -> bool {
+    if prev_host_id != next_host_id || prev_approvals != next_approvals {
+        return true;
+    }
+    if include_volatile_telemetry {
+        prev_computers != next_computers
+            || prev_tailnet != next_tailnet
+            || prev_sessions != next_sessions
+    } else {
+        !computers_list_semantically_eq(prev_computers, next_computers)
+            || !tailnet_status_semantically_eq(prev_tailnet.as_ref(), next_tailnet.as_ref())
+            || !sessions_semantically_eq(prev_sessions, next_sessions)
+    }
 }
 
 fn format_host_status_label(
@@ -453,7 +578,15 @@ impl AppShell {
     }
 
     pub fn combined_remote_sessions(&self) -> Vec<RemoteSessionDto> {
-        let mut sessions = shared_remote_engine().hub.list_sessions();
+        let has_local = shared_remote_engine().hub.active_count() > 0;
+        if !has_local && self.computers.active_sessions.is_empty() {
+            return Vec::new();
+        }
+        let mut sessions = if has_local {
+            shared_remote_engine().hub.list_sessions()
+        } else {
+            Vec::new()
+        };
         for s in &self.computers.active_sessions {
             if !sessions.iter().any(|x| x.session_id == s.session_id) {
                 sessions.push(s.clone());
@@ -461,6 +594,32 @@ impl AppShell {
         }
         sessions.sort_by_key(|s| s.started_at_ms);
         sessions
+    }
+
+    /// Synchronizes `SettingsComputersSections::panel_visible` and `TailnetEngine` on-demand
+    /// Disco hole-punching state with the currently active `AppShell` panel and overlays.
+    /// Cheap O(1) read check when unchanged; zero `cx.notify()`.
+    pub(crate) fn sync_computers_visibility_and_tailnet_demand(&self, cx: &mut Context<Self>) {
+        let computers_visible = match self.active_panel {
+            ActiveWorkspacePanel::RemoteComputers => true,
+            ActiveWorkspacePanel::Settings => {
+                let sr = self.settings_router.read(cx);
+                sr.is_open && sr.settings_section == SettingsSectionType::Computers
+            }
+            _ => false,
+        };
+        if let Some(sc) = self.settings_router.read(cx).settings_computers.clone() {
+            if sc.read(cx).panel_visible != computers_visible {
+                sc.update(cx, |view, vcx| view.set_panel_visible(computers_visible, vcx));
+            }
+        }
+        let tailnet_demand = computers_visible
+            || self.overlays.computer_overlay.is_some()
+            || !self.computers.active_sessions.is_empty()
+            || !self.computers.pending_approvals.is_empty()
+            || (self.remote_host.services_bootstrapped
+                && shared_remote_engine().hub.active_count() > 0);
+        self.client.tailnet.set_disco_demand_active(tailnet_demand);
     }
 
     /// Initializes local IPC host (`LocalIpcServer` + `PtyMuxServer` + `RemoteControlHub`),
@@ -550,18 +709,16 @@ impl AppShell {
                                 .is_some_and(|did| !did.is_empty() && p.device_id == did)
                     })
                 });
+                // Keep transport labels stable (strip volatile per-ms RTT jitter) so macOS
+                // `NSStatusItem` / `NSMenu` / `NSImage` are never rebuilt on 1ms latency noise.
                 let transport_label = if let Some(p) = peer {
-                    match (p.relay_mode, p.rtt_ms) {
-                        (TailnetRelayMode::DirectUdp, Some(rtt)) => format!("P2P {rtt}ms"),
-                        (TailnetRelayMode::DirectUdp, None) => "P2P".to_string(),
-                        (TailnetRelayMode::DerpRelay, Some(rtt)) => format!("DERP {rtt}ms"),
-                        (TailnetRelayMode::DerpRelay, None) => "DERP".to_string(),
+                    match p.relay_mode {
+                        TailnetRelayMode::DirectUdp => "P2P".to_string(),
+                        TailnetRelayMode::DerpRelay => "DERP".to_string(),
                         _ => "Online".to_string(),
                     }
                 } else if n.kind == ComputerNodeKind::CloudServer {
                     "Cloud".to_string()
-                } else if let Some(rtt) = n.latency_ms {
-                    format!("{rtt}ms")
                 } else {
                     "Online".to_string()
                 };
@@ -575,7 +732,17 @@ impl AppShell {
 
         self.remote_host
             .tray_mac
-            .set_online_quick_devices(quick_devices.clone());
+            .set_remote_control_state_and_devices(
+                online,
+                count,
+                by_ai,
+                allow_remote,
+                assist_id.clone(),
+                assist_code.clone(),
+                &lang,
+                quick_devices.clone(),
+            );
+
         self.remote_host
             .tray_win
             .set_online_quick_devices(quick_devices.clone());
@@ -583,15 +750,6 @@ impl AppShell {
             .tray_linux
             .set_online_quick_devices(quick_devices);
 
-        self.remote_host.tray_mac.set_remote_control_status(
-            online,
-            count,
-            by_ai,
-            allow_remote,
-            assist_id.clone(),
-            assist_code.clone(),
-            &lang,
-        );
         self.remote_host.tray_win.set_remote_control_status(
             online,
             count,
@@ -1097,42 +1255,62 @@ impl AppShell {
                 return;
             }
 
+            let relay_wake = relay_poll_wake_notify();
             let mut tick_count: u64 = 0;
             let mut last_heartbeat_at = std::time::Instant::now();
             loop {
-                let poll_delay = weak
-                    .update(app, |shell, _cx| {
+                let wake_fut = relay_wake.notified();
+                tokio::pin!(wake_fut);
+                wake_fut.as_mut().enable();
+
+                let poll_plan = weak
+                    .update(app, |shell, cx| {
                         if !shell.computer_fence_matches(&fence) {
                             return None;
                         }
-                        let active_remote_ui = shell.overlays.computer_overlay.is_some()
+                        let viewing_remote = shell.overlays.computer_overlay.is_some()
                             || shell.active_panel == ActiveWorkspacePanel::RemoteComputers
-                            || shell.active_panel == ActiveWorkspacePanel::Settings
-                            || !shell.computers.active_sessions.is_empty()
+                            || (shell.active_panel == ActiveWorkspacePanel::Settings
+                                && shell.settings_router.read(cx).settings_section
+                                    == SettingsSectionType::Computers);
+                        let has_active_remote = !shell.computers.active_sessions.is_empty()
                             || !shell.computers.pending_approvals.is_empty()
-                            || !shared_remote_engine().hub.list_sessions().is_empty();
-                        if active_remote_ui {
-                            Some(Duration::from_secs(3))
+                            || shared_remote_engine().hub.active_count() > 0;
+                        let active_remote_ui = viewing_remote || has_active_remote;
+                        shell.client.tailnet.set_disco_demand_active(active_remote_ui);
+                        let derp_healthy = shell.client.tailnet.is_derp_connected();
+                        let delay = if active_remote_ui {
+                            Duration::from_secs(3)
+                        } else if derp_healthy {
+                            Duration::from_secs(180)
                         } else {
-                            Some(Duration::from_secs(15))
-                        }
+                            Duration::from_secs(30)
+                        };
+                        Some((delay, active_remote_ui, derp_healthy))
                     })
                     .ok()
                     .flatten();
-                let Some(delay) = poll_delay else {
+                let Some((delay, active_remote_ui, derp_healthy)) = poll_plan else {
                     break;
                 };
-                app.background_executor().timer(delay).await;
+                let timer = std::pin::pin!(app.background_executor().timer(delay));
+                let _ = futures::future::select(timer, wake_fut).await;
                 tick_count = tick_count.wrapping_add(1);
 
                 if !fence.preflight_ui(&weak, app).await {
                     break;
                 }
 
-                let do_heartbeat = last_heartbeat_at.elapsed() >= Duration::from_secs(60);
+                let heartbeat_interval = if !active_remote_ui && derp_healthy {
+                    Duration::from_secs(180)
+                } else {
+                    Duration::from_secs(60)
+                };
+                let do_heartbeat = last_heartbeat_at.elapsed() >= heartbeat_interval;
                 if do_heartbeat {
                     last_heartbeat_at = std::time::Instant::now();
                 }
+                let skip_http_command_poll = !active_remote_ui && derp_healthy;
                 let poll_client = fence.client().clone();
                 let poll_token = fence.token().to_string();
                 let poll_epoch = fence.client_epoch();
@@ -1143,12 +1321,16 @@ impl AppShell {
                                 .register_current_host_computer_with_token(&poll_token, poll_epoch)
                                 .await;
                         }
-                        let relay = poll_client
-                            .process_ready_local_computer_commands_with_token(
-                                &poll_token,
-                                poll_epoch,
-                            )
-                            .await;
+                        let relay = if skip_http_command_poll {
+                            Ok(Vec::new())
+                        } else {
+                            poll_client
+                                .process_ready_local_computer_commands_with_token(
+                                    &poll_token,
+                                    poll_epoch,
+                                )
+                                .await
+                        };
                         let list = poll_client
                             .list_computers_with_token(&poll_token, poll_epoch)
                             .await;
@@ -1160,7 +1342,7 @@ impl AppShell {
                         } else {
                             (None, Vec::new())
                         };
-                        let sess = if tick_count % 3 == 0 {
+                        let sess = if tick_count % 3 == 0 || active_remote_ui {
                             poll_client
                                 .list_remote_sessions_with_token(&poll_token, poll_epoch)
                                 .await
@@ -1207,11 +1389,25 @@ impl AppShell {
                         }
                         shell.merge_pending_approvals(tailnet_waiting);
 
-                        let state_changed = shell.computers.computers != prev_computers
-                            || shell.computers.current_host_node_id != prev_host_id
-                            || shell.computers.pending_approvals != prev_approvals
-                            || shell.computers.tailnet_status != prev_tailnet
-                            || shell.computers.active_sessions != prev_sessions;
+                        let include_volatile_telemetry = shell.overlays.computer_overlay.is_some()
+                            || shell.active_panel == ActiveWorkspacePanel::RemoteComputers
+                            || (shell.active_panel == ActiveWorkspacePanel::Settings
+                                && shell.settings_router.read(cx).settings_section
+                                    == SettingsSectionType::Computers);
+
+                        let state_changed = computers_sync_state_changed(
+                            &prev_computers,
+                            &shell.computers.computers,
+                            &prev_host_id,
+                            &shell.computers.current_host_node_id,
+                            &prev_approvals,
+                            &shell.computers.pending_approvals,
+                            &prev_tailnet,
+                            &shell.computers.tailnet_status,
+                            &prev_sessions,
+                            &shell.computers.active_sessions,
+                            include_volatile_telemetry,
+                        );
                         if state_changed {
                             shell.sync_computers_to_views(cx);
                             cx.notify();
@@ -1444,8 +1640,11 @@ impl AppShell {
         });
 
         let nid_for_obs = node_id.clone();
+        let wb_wake_notify = Arc::clone(workbench_wake_notify());
+        let wb_wake_for_obs = Arc::clone(&wb_wake_notify);
         let mut prev_term_focus: Option<(WorkbenchTab, bool, bool, Option<usize>)> = None;
         cx.observe(&overlay, move |shell, ov, cx| {
+            wb_wake_for_obs.notify_waiters();
             let (close, cmds, cur_term_focus) = ov.update(cx, |w, wcx| {
                 let (pty_focused, renaming_tab) = w
                     .terminal_view
@@ -1482,6 +1681,8 @@ impl AppShell {
         self.occlude_browser_for_overlay(cx);
         self.prepare_for_computer_overlay_open(cx);
         self.overlays.computer_overlay = Some(overlay.clone());
+        self.sync_computers_visibility_and_tailnet_demand(cx);
+        relay_poll_wake_notify().notify_waiters();
         self.reconcile_chat_scoped_toasts(cx);
 
         // Drain any initial commands queued during workbench construction (e.g. initial PTY NewSession).
@@ -1508,8 +1709,13 @@ impl AppShell {
         }
 
         // Start continuous adaptive frame streaming loop & incremental PTY output stream loop.
-        self.spawn_remote_stream_loop(node_id.clone(), overlay.clone(), cx);
-        self.spawn_remote_terminal_stream_loop(node_id, overlay, cx);
+        self.spawn_remote_stream_loop(
+            node_id.clone(),
+            overlay.clone(),
+            Arc::clone(&wb_wake_notify),
+            cx,
+        );
+        self.spawn_remote_terminal_stream_loop(node_id, overlay, wb_wake_notify, cx);
         cx.notify();
     }
 
@@ -1520,8 +1726,9 @@ impl AppShell {
         let Some(ov) = self.overlays.computer_overlay.clone() else {
             return;
         };
-        let (node_id_opt, macos_remap, relay_token) = ov.update(cx, |wb, _| {
+        let (node_id_opt, macos_remap, relay_token) = ov.update(cx, |wb, wcx| {
             wb.stream_generation = wb.stream_generation.wrapping_add(1);
+            wcx.notify();
             (
                 wb.node_id.clone(),
                 wb.stream_settings.macos_hotkey_mapping,
@@ -1676,6 +1883,7 @@ impl AppShell {
         &mut self,
         node_id: String,
         overlay: Entity<ComputerWorkbench>,
+        wb_wake_notify: Arc<tokio::sync::Notify>,
         cx: &mut Context<Self>,
     ) {
         if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
@@ -1696,6 +1904,10 @@ impl AppShell {
             let mut last_clip_poll_at = Instant::now();
 
             loop {
+                let wake_fut = wb_wake_notify.notified();
+                tokio::pin!(wake_fut);
+                wake_fut.as_mut().enable();
+
                 let tick_cfg = weak
                     .update(app, |shell, cx| {
                         if !shell.computer_fence_matches(&fence)
@@ -1735,9 +1947,9 @@ impl AppShell {
                 };
 
                 if paused {
-                    app.background_executor()
-                        .timer(Duration::from_millis(250))
-                        .await;
+                    let safety_timer =
+                        std::pin::pin!(app.background_executor().timer(Duration::from_secs(30)));
+                    let _ = futures::future::select(wake_fut, safety_timer).await;
                     continue;
                 }
 
@@ -1919,6 +2131,7 @@ impl AppShell {
         &mut self,
         node_id: String,
         overlay: Entity<ComputerWorkbench>,
+        wb_wake_notify: Arc<tokio::sync::Notify>,
         cx: &mut Context<Self>,
     ) {
         if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
@@ -1935,6 +2148,10 @@ impl AppShell {
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             loop {
+                let wake_fut = wb_wake_notify.notified();
+                tokio::pin!(wake_fut);
+                wake_fut.as_mut().enable();
+
                 let cursor_opt = weak
                     .update(app, |shell, cx| {
                         if !shell.computer_fence_matches(&fence)
@@ -1962,9 +2179,9 @@ impl AppShell {
                     break;
                 };
                 let Some((session_id, since_seq, relay_token)) = maybe_active else {
-                    app.background_executor()
-                        .timer(Duration::from_millis(240))
-                        .await;
+                    let safety_timer =
+                        std::pin::pin!(app.background_executor().timer(Duration::from_secs(30)));
+                    let _ = futures::future::select(wake_fut, safety_timer).await;
                     continue;
                 };
 
@@ -2893,7 +3110,12 @@ impl AppShell {
                 return;
             }
             WorkbenchCommand::ReconnectNow => {
-                self.spawn_remote_stream_loop(node_id, overlay, cx);
+                self.spawn_remote_stream_loop(
+                    node_id,
+                    overlay,
+                    Arc::clone(workbench_wake_notify()),
+                    cx,
+                );
                 return;
             }
             WorkbenchCommand::UploadLocalFile { remote_dir } => {
@@ -3844,7 +4066,7 @@ impl AppShell {
             st_cx.notify();
         });
         if cfg!(target_os = "macos") {
-            request_permissions_refresh(false);
+            request_permissions_refresh(true);
         }
         self.settings_router.update(cx, |sr, scx| {
             sr.standalone_computers_mode = true;
@@ -3853,6 +4075,7 @@ impl AppShell {
             sc.update(scx, |view, vcx| {
                 view.standalone_mode = true;
                 view.open_overview();
+                view.set_panel_visible(true, vcx);
                 vcx.notify();
             });
             scx.notify();
@@ -3860,6 +4083,8 @@ impl AppShell {
         self.active_panel = ActiveWorkspacePanel::RemoteComputers;
         self.sync_nav_rail_destination_silent(NavDestination::RemoteComputer, cx);
         self.sync_apple_sidebar_to_active_panel(cx);
+        self.sync_computers_visibility_and_tailnet_demand(cx);
+        relay_poll_wake_notify().notify_waiters();
         self.reconcile_chat_scoped_toasts(cx);
         self.sync_computers_to_views(cx);
         self.refresh_computers(cx);
@@ -3903,6 +4128,7 @@ impl AppShell {
                 } else {
                     view.open_overview();
                 }
+                view.set_panel_visible(true, vcx);
                 vcx.notify();
             });
             scx.notify();
@@ -3913,6 +4139,8 @@ impl AppShell {
         self.active_panel = ActiveWorkspacePanel::Settings;
         self.sync_nav_rail_destination_silent(NavDestination::Settings, cx);
         self.sync_apple_sidebar_to_active_panel(cx);
+        self.sync_computers_visibility_and_tailnet_demand(cx);
+        relay_poll_wake_notify().notify_waiters();
         self.reconcile_chat_scoped_toasts(cx);
         self.sync_computers_to_views(cx);
         self.refresh_computers(cx);
@@ -4821,5 +5049,108 @@ mod official_mcp_url_tests {
             resolve_official_mcp_endpoint_url("https://mcp.company.example/mcp"),
             "https://mcp.company.example/mcp"
         );
+    }
+
+    #[test]
+    fn idle_sync_diff_ignores_volatile_telemetry_but_detects_semantic_changes() {
+        use super::computers_sync_state_changed;
+        use gpui_telegram_proto::computer_contracts::ComputerNodeDto;
+        use gpui_telegram_proto::remote_control_contracts::RemoteSessionDto;
+        use gpui_telegram_proto::tailnet_contracts::{
+            TailnetNodeStatus, TailnetPeerLiveState, TailnetRelayMode,
+        };
+
+        let mut comp_a = ComputerNodeDto::default();
+        comp_a.node_id = "local:1:dev-a".into();
+        comp_a.display_name = "MacBook".into();
+        comp_a.online = true;
+        comp_a.last_seen_ms = 1_000;
+        comp_a.latency_ms = Some(12);
+
+        let mut comp_b = comp_a.clone();
+        comp_b.last_seen_ms = 16_000;
+        comp_b.latency_ms = Some(19);
+
+        let ts_a = Some(TailnetNodeStatus {
+            running: true,
+            device_id: "dev-self".into(),
+            derp_connected: true,
+            relay_mode: TailnetRelayMode::DerpRelay,
+            derp_rtt_ms: Some(15),
+            netmap_seq: 1,
+            peers: vec![TailnetPeerLiveState {
+                node_id: "local:1:dev-a".into(),
+                device_id: "dev-a".into(),
+                relay_mode: TailnetRelayMode::DirectUdp,
+                active_endpoint: Some("10.0.0.2:51820".into()),
+                rtt_ms: Some(11),
+                online: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut ts_b = ts_a.clone();
+        if let Some(ref mut t) = ts_b {
+            t.derp_rtt_ms = Some(28);
+            t.netmap_seq = 2;
+            t.peers[0].rtt_ms = Some(14);
+        }
+
+        let mut sess_a = RemoteSessionDto::default();
+        sess_a.session_id = "s-1".into();
+        sess_a.last_activity_ms = 1_000;
+        sess_a.rtt_ms = Some(11);
+        sess_a.fps = Some(30);
+        let mut sess_b = sess_a.clone();
+        sess_b.last_activity_ms = 16_000;
+        sess_b.rtt_ms = Some(15);
+        sess_b.fps = Some(28);
+
+        // Idle (include_volatile_telemetry = false): volatile telemetry jitter MUST NOT trigger redraw!
+        assert!(!computers_sync_state_changed(
+            std::slice::from_ref(&comp_a),
+            std::slice::from_ref(&comp_b),
+            &Some("local:1:self".into()),
+            &Some("local:1:self".into()),
+            &[],
+            &[],
+            &ts_a,
+            &ts_b,
+            std::slice::from_ref(&sess_a),
+            std::slice::from_ref(&sess_b),
+            false,
+        ));
+
+        // Active remote UI (include_volatile_telemetry = true): telemetry updates DO trigger refresh.
+        assert!(computers_sync_state_changed(
+            std::slice::from_ref(&comp_a),
+            std::slice::from_ref(&comp_b),
+            &Some("local:1:self".into()),
+            &Some("local:1:self".into()),
+            &[],
+            &[],
+            &ts_a,
+            &ts_b,
+            std::slice::from_ref(&sess_a),
+            std::slice::from_ref(&sess_b),
+            true,
+        ));
+
+        // Semantic change (peer goes offline) MUST trigger redraw even when idle!
+        let mut comp_offline = comp_b.clone();
+        comp_offline.online = false;
+        assert!(computers_sync_state_changed(
+            std::slice::from_ref(&comp_a),
+            std::slice::from_ref(&comp_offline),
+            &Some("local:1:self".into()),
+            &Some("local:1:self".into()),
+            &[],
+            &[],
+            &ts_a,
+            &ts_b,
+            &[],
+            &[],
+            false,
+        ));
     }
 }

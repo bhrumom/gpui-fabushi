@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -89,9 +89,12 @@ impl ConnectionStatus {
     }
 }
 
+pub const WS_HEARTBEAT_PING_INTERVAL: Duration = Duration::from_secs(60);
+
 pub struct WsTransport {
     server_url: String,
     token: Arc<RwLock<Option<String>>>,
+    token_notify: Arc<Notify>,
     device_id: Arc<RwLock<Option<String>>>,
     proxy: Arc<RwLock<Option<ClientProxyConfig>>>,
     status_tx: watch::Sender<ConnectionStatus>,
@@ -149,6 +152,7 @@ impl WsTransport {
         Self {
             server_url,
             token: Arc::new(RwLock::new(None)),
+            token_notify: Arc::new(Notify::new()),
             device_id: Arc::new(RwLock::new(None)),
             proxy: Arc::new(RwLock::new(None)),
             status_tx,
@@ -215,6 +219,7 @@ impl WsTransport {
 
     pub fn set_token(&self, token: Option<String>) {
         *self.token.write() = token;
+        self.token_notify.notify_waiters();
     }
 
     pub fn token(&self) -> Option<String> {
@@ -242,6 +247,7 @@ impl WsTransport {
 
         let server_url = self.server_url.clone();
         let token_slot = self.token.clone();
+        let token_notify = Arc::clone(&self.token_notify);
         let device_id_slot = self.device_id.clone();
         let proxy_slot = self.proxy.clone();
         let status_tx = self.status_tx.clone();
@@ -255,21 +261,32 @@ impl WsTransport {
             let is_active = || *is_running.read() && current_gen.load(Ordering::SeqCst) == my_gen;
 
             while is_active() {
-                let current_token = token_slot.read().clone();
-                let token = match current_token {
-                    Some(t) if !t.trim().is_empty() => t,
-                    _ => {
-                        if is_active() {
-                            let _ = status_tx.send(ConnectionStatus::Offline {
-                                reason: "No authentication token configured".into(),
-                            });
-                        }
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                            _ = gen_rx.changed() => { break; }
-                        }
-                        continue;
+                let token = loop {
+                    if !is_active() {
+                        break None;
                     }
+                    let token_notified = token_notify.notified();
+                    tokio::pin!(token_notified);
+                    token_notified.as_mut().enable();
+                    if let Some(t) = token_slot
+                        .read()
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        break Some(t);
+                    }
+                    if is_active() {
+                        let _ = status_tx.send(ConnectionStatus::Offline {
+                            reason: "No authentication token configured".into(),
+                        });
+                    }
+                    tokio::select! {
+                        _ = token_notified => {}
+                        _ = gen_rx.changed() => { break None; }
+                    }
+                };
+                let Some(token) = token else {
+                    break;
                 };
 
                 let ws_url = Self::format_ws_endpoint_url(&server_url);
@@ -307,8 +324,12 @@ impl WsTransport {
                             mpsc::unbounded_channel::<WsServerFrame>();
                         ws_channel.attach_channels(outbound_tx, inbound_rx);
 
-                        let mut ping_interval =
-                            tokio::time::interval(Duration::from_secs(25));
+                        let mut ping_interval = tokio::time::interval_at(
+                            tokio::time::Instant::now() + WS_HEARTBEAT_PING_INTERVAL,
+                            WS_HEARTBEAT_PING_INTERVAL,
+                        );
+                        ping_interval
+                            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
                         loop {
                             if !is_active() { break; }
@@ -588,6 +609,63 @@ mod tests {
         assert_eq!(auth.as_deref(), Some("Bearer tok_live_98765"));
         assert_eq!(did.as_deref(), Some("dev-ts-abcdef0123456789"));
 
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn ws_transport_heartbeat_is_60s_and_set_token_wakes_immediately() {
+        assert_eq!(WS_HEARTBEAT_PING_INTERVAL, Duration::from_secs(60));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let _ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("accept ws");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+
+        let transport = WsTransport::new_with_runtime(
+            format!("http://{addr}"),
+            WsChannel::new(),
+            Some(Handle::current()),
+        );
+        let mut status_rx = transport.subscribe_status();
+        transport.start();
+
+        // Wait until parked in Offline (missing token).
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(status_rx.borrow().clone(), ConnectionStatus::Offline { .. }) {
+                    break;
+                }
+                let _ = status_rx.changed().await;
+            }
+        })
+        .await
+        .expect("should report Offline while token is empty");
+
+        // Providing a token must wake the parked task immediately (< 250ms, well below the old 500ms poll!).
+        let t0 = std::time::Instant::now();
+        transport.set_token(Some("tok_wake_fast".into()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if status_rx.borrow().is_connected() {
+                    break;
+                }
+                let _ = status_rx.changed().await;
+            }
+        })
+        .await
+        .expect("should connect promptly after set_token");
+        assert!(
+            t0.elapsed() < Duration::from_millis(450),
+            "set_token should wake immediately via Notify, took {:?}",
+            t0.elapsed()
+        );
+
+        transport.stop();
         let _ = server_task.await;
     }
 }

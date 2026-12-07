@@ -18,7 +18,7 @@ use gpui_telegram_proto::remote_control_contracts::{
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonRunMode {
@@ -746,6 +746,70 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+const STANDBY_REBIND_INTERVAL: Duration = Duration::from_secs(60);
+
+fn is_ipc_endpoint_already_active(err: &RemoteEngineError) -> bool {
+    match err {
+        RemoteEngineError::Ipc(msg) => msg.contains("is already active"),
+        RemoteEngineError::Io(io_err) => io_err.kind() == std::io::ErrorKind::AddrInUse,
+        _ => false,
+    }
+}
+
+async fn bind_ipc_server_with_standby<F>(
+    endpoint: PathBuf,
+    handler: Arc<dyn LocalIpcHandler>,
+    mode: DaemonRunMode,
+    standby_interval: Duration,
+    shutdown_fut: F,
+) -> EngineResult<Option<LocalIpcServer>>
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::pin!(shutdown_fut);
+    let mut logged_standby = false;
+    loop {
+        match LocalIpcServer::bind(endpoint.clone(), Arc::clone(&handler)).await {
+            Ok(server) => {
+                if logged_standby {
+                    log_daemon_event(
+                        "info",
+                        "daemon_acquired_endpoint_after_standby",
+                        serde_json::json!({
+                            "endpoint": endpoint.display().to_string(),
+                            "mode": format!("{mode:?}"),
+                        }),
+                    );
+                }
+                return Ok(Some(server));
+            }
+            Err(err)
+                if mode != DaemonRunMode::Foreground && is_ipc_endpoint_already_active(&err) =>
+            {
+                if !logged_standby {
+                    logged_standby = true;
+                    log_daemon_event(
+                        "info",
+                        "daemon_standby_endpoint_owned",
+                        serde_json::json!({
+                            "endpoint": endpoint.display().to_string(),
+                            "mode": format!("{mode:?}"),
+                            "retry_interval_secs": standby_interval.as_secs(),
+                        }),
+                    );
+                }
+                tokio::select! {
+                    _ = &mut shutdown_fut => {
+                        return Ok(None);
+                    }
+                    _ = tokio::time::sleep(standby_interval) => {}
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -808,8 +872,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let services = Arc::new(DaemonServices::new(mode, default_transfer_state_dir())?);
-    let server = LocalIpcServer::bind(endpoint.clone(), services).await?;
+    let services: Arc<dyn LocalIpcHandler> =
+        Arc::new(DaemonServices::new(mode, default_transfer_state_dir())?);
+    let Some(server) = bind_ipc_server_with_standby(
+        endpoint.clone(),
+        services,
+        mode,
+        STANDBY_REBIND_INTERVAL,
+        wait_for_shutdown_signal(),
+    )
+    .await?
+    else {
+        log_daemon_event("info", "daemon_stopped_in_standby", serde_json::json!({}));
+        return Ok(());
+    };
     log_daemon_event(
         "info",
         "daemon_started",
@@ -1182,5 +1258,69 @@ mod tests {
 
         server.shutdown();
         server.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn daemon_agent_standby_waits_for_owner_release_without_crashing() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let sock = tmp.path().join("standby.sock");
+        let state_dir1 = tmp.path().join("t1");
+        let state_dir2 = tmp.path().join("t2");
+        let svc1: Arc<dyn LocalIpcHandler> = Arc::new(
+            DaemonServices::with_control_hub(
+                DaemonRunMode::Foreground,
+                state_dir1,
+                Arc::new(RemoteControlHub::new()),
+            )
+            .expect("svc1"),
+        );
+        let svc2: Arc<dyn LocalIpcHandler> = Arc::new(
+            DaemonServices::with_control_hub(
+                DaemonRunMode::Agent,
+                state_dir2,
+                Arc::new(RemoteControlHub::new()),
+            )
+            .expect("svc2"),
+        );
+
+        let owner = LocalIpcServer::bind(sock.clone(), svc1)
+            .await
+            .expect("owner bind");
+
+        let sock_for_standby = sock.clone();
+        let standby_task = tokio::spawn(async move {
+            bind_ipc_server_with_standby(
+                sock_for_standby,
+                svc2,
+                DaemonRunMode::Agent,
+                Duration::from_millis(25),
+                std::future::pending::<()>(),
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !standby_task.is_finished(),
+            "agent must remain passively parked in standby while desktop owns ipc.sock"
+        );
+
+        owner.shutdown();
+        owner.wait_stopped().await;
+
+        let acquired = tokio::time::timeout(Duration::from_secs(3), standby_task)
+            .await
+            .expect("standby should acquire socket once owner exits")
+            .expect("join")
+            .expect("bind ok")
+            .expect("server acquired");
+
+        let client = LocalIpcClient::new(sock);
+        let resp = client.call("status", serde_json::json!({})).await.expect("status");
+        assert!(resp.success);
+        assert_eq!(resp.data.as_ref().unwrap()["mode"], "agent");
+
+        acquired.shutdown();
+        acquired.wait_stopped().await;
     }
 }

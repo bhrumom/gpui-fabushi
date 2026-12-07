@@ -110,10 +110,12 @@ use state_db::{
     CronJobRecord, HermesStateStore, KanbanCardPatch, MessageRecord, RecordCronRunRequest,
     SessionListFilter, SessionPatch, SessionRecord, UsageEventRecord,
 };
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 use tools_agentic::LocalAgenticStore;
@@ -618,6 +620,19 @@ struct MessageQueueState {
     active_cancellations: HashMap<String, Arc<AtomicBool>>,
 }
 
+static GLOBAL_CANCEL_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+/// Returns the process-wide cancellation notifier signaled whenever any turn, subagent,
+/// or tool context cancellation flag is flipped to `true`.
+pub(crate) fn cancel_signal_notify() -> &'static tokio::sync::Notify {
+    GLOBAL_CANCEL_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Wakes all waiters awaiting event-driven cancellation across turns, subagents, and gates.
+pub(crate) fn broadcast_cancel_signal() {
+    cancel_signal_notify().notify_waiters();
+}
+
 #[derive(Clone, Default)]
 pub struct MessageQueueManager {
     inner: Arc<Mutex<MessageQueueState>>,
@@ -637,6 +652,7 @@ impl MessageQueueManager {
     /// Wakes any subagent/turn watchers awaiting ancestor cancellation.
     pub fn notify_cancel(&self) {
         self.cancel_notify.notify_waiters();
+        broadcast_cancel_signal();
     }
 
     pub fn enqueue(&self, session_id: &str, text: impl Into<String>) -> QueuedMessage {
@@ -708,6 +724,7 @@ impl MessageQueueManager {
         state.active_cancellations.remove(session_id);
         drop(state);
         self.cancel_notify.notify_waiters();
+        broadcast_cancel_signal();
     }
 
     pub fn cancel_session(&self, session_id: &str) -> bool {
@@ -722,6 +739,7 @@ impl MessageQueueManager {
         };
         if cancelled {
             self.cancel_notify.notify_waiters();
+            broadcast_cancel_signal();
         }
         cancelled
     }
@@ -1799,6 +1817,7 @@ impl HermesStateBridge for ToolContextBridge {
             impl Drop for SubagentCleanupGuard {
                 fn drop(&mut self) {
                     self.child_cancel_flag.store(true, Ordering::SeqCst);
+                    self.engine.inner.queues.notify_cancel();
                     if let Some(ah) = self.abort_handle.take() {
                         ah.abort();
                     }
@@ -1819,19 +1838,15 @@ impl HermesStateBridge for ToolContextBridge {
             let mut handle = tokio::spawn(async move { engine_for_task.run_turn(child_req).await });
             cleanup_guard.abort_handle = Some(handle.abort_handle());
 
-            let cancel_notify = engine.inner.queues.cancel_notify();
             let wait_parent_cancel = async {
                 loop {
-                    let notified = cancel_notify.notified();
+                    let notified = cancel_signal_notify().notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     if ancestor_cancels.iter().any(|f| f.load(Ordering::SeqCst)) {
                         break;
                     }
-                    tokio::select! {
-                        _ = &mut notified => {}
-                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                    }
+                    notified.await;
                 }
             };
 
@@ -1839,12 +1854,14 @@ impl HermesStateBridge for ToolContextBridge {
                 biased;
                 _ = wait_parent_cancel => {
                     child_cancel_flag.store(true, Ordering::SeqCst);
+                    engine.inner.queues.notify_cancel();
                     handle.abort();
                     Err("Subagent task cancelled because parent turn was cancelled".to_string())
                 }
                 timed = tokio::time::timeout(Duration::from_secs(timeout_secs), &mut handle) => {
                     if ancestor_cancels.iter().any(|f| f.load(Ordering::SeqCst)) {
                         child_cancel_flag.store(true, Ordering::SeqCst);
+                        engine.inner.queues.notify_cancel();
                         handle.abort();
                         Err("Subagent task cancelled because parent turn was cancelled".to_string())
                     } else {
@@ -1861,6 +1878,7 @@ impl HermesStateBridge for ToolContextBridge {
                             Ok(Err(join_err)) => Err(format!("Subagent task panicked or cancelled: {join_err}")),
                             Err(_) => {
                                 child_cancel_flag.store(true, Ordering::SeqCst);
+                                engine.inner.queues.notify_cancel();
                                 handle.abort();
                                 Err(format!(
                                     "Subagent task '{}' timed out after {}s",
@@ -3841,6 +3859,12 @@ impl CommandHost for EngineCommandHost<'_> {
 // HermesEngine Core
 // ============================================================================
 
+struct CachedProgressiveToolCatalog {
+    fingerprint: u64,
+    active_specs: Vec<HermesToolSpec>,
+    catalog: Arc<fabushi_harness::tools::catalog::FabushiToolCatalog>,
+}
+
 pub(crate) struct HermesEngineInner {
     config: HermesEngineConfig,
     store: HermesStateStore,
@@ -3892,6 +3916,7 @@ pub(crate) struct HermesEngineInner {
     workflow_scheduler_started: AtomicBool,
     feed_service: RwLock<Option<Arc<fabushi_harness::feed::FabushiFeedService>>>,
     miniapp_studio_bridge: RwLock<Option<Arc<dyn MiniAppStudioHostBridge>>>,
+    cached_progressive_catalog: RwLock<Option<CachedProgressiveToolCatalog>>,
 }
 
 #[derive(Clone)]
@@ -4218,6 +4243,7 @@ impl HermesEngine {
             workflow_scheduler_started: AtomicBool::new(false),
             feed_service: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
+            cached_progressive_catalog: RwLock::new(None),
             config,
         });
         let local_transport = Arc::new(LocalBrowserSubagentTransport::new(
@@ -4331,12 +4357,29 @@ impl HermesEngine {
         persisted
     }
 
-    fn save_context_guard(&self, session_id: &str, guard: ContextCompactionGuardState) {
+    fn update_context_guard_memory(&self, session_id: &str, guard: ContextCompactionGuardState) {
         self.inner
             .session_context_guards
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id.to_string(), guard.clone());
+            .insert(session_id.to_string(), guard);
+    }
+
+    fn context_guard_metrics_changed(
+        prev: &ContextCompactionGuardState,
+        next: &ContextCompactionGuardState,
+    ) -> bool {
+        prev.last_actual_context_tokens != next.last_actual_context_tokens
+            || prev.last_actual_message_count != next.last_actual_message_count
+            || prev.last_compacted_tokens != next.last_compacted_tokens
+            || prev.ineffective_compactions != next.ineffective_compactions
+            || prev.failed_compactions != next.failed_compactions
+            || prev.last_duration_ms != next.last_duration_ms
+            || prev.last_compaction != next.last_compaction
+    }
+
+    fn save_context_guard(&self, session_id: &str, guard: ContextCompactionGuardState) {
+        self.update_context_guard_memory(session_id, guard.clone());
         if let Ok(Some(sess)) = self.inner.store.get_session(session_id) {
             let mut meta = serde_json::from_str::<Value>(&sess.metadata_json)
                 .ok()
@@ -4358,41 +4401,91 @@ impl HermesEngine {
     }
 
     fn estimate_tool_specs_tokens(tools: &[ProviderToolSpec]) -> u64 {
+        const MAX_DYNAMIC_TOOL_TOKEN_CACHE_ENTRIES: usize = 512;
+        static DYNAMIC_TOOL_TOKEN_CACHE: OnceLock<Mutex<HashMap<(String, u64), usize>>> =
+            OnceLock::new();
+
+        let builtin_estimates = toolsets::builtin_tool_token_estimates();
         let mut total = 0u64;
         for spec in tools {
-            let schema_len = serde_json::to_string(&spec.parameters)
-                .map(|s| estimate_tokens(&s))
-                .unwrap_or(16);
-            total = total
-                .saturating_add(estimate_tokens(&spec.name) as u64)
-                .saturating_add(estimate_tokens(&spec.description) as u64)
-                .saturating_add(schema_len as u64)
-                .saturating_add(12);
+            let is_meta_tool = matches!(
+                spec.name.as_str(),
+                fabushi_harness::tools::catalog::META_TOOL_SEARCH
+                    | fabushi_harness::tools::catalog::META_TOOL_DESCRIBE
+                    | fabushi_harness::tools::catalog::META_TOOL_CALL
+            );
+            if !is_meta_tool {
+                if let (Some(&est), Some(builtin)) = (
+                    builtin_estimates.get(&spec.name),
+                    toolsets::find_tool_spec_ref(&spec.name),
+                ) {
+                    if builtin.description.len() == spec.description.len() {
+                        total = total.saturating_add(est as u64);
+                        continue;
+                    }
+                }
+            }
+
+            let mut hasher = DefaultHasher::new();
+            spec.description.hash(&mut hasher);
+            hash_json_value(&spec.parameters, &mut hasher);
+            let fp = hasher.finish();
+
+            let cache = DYNAMIC_TOOL_TOKEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let cached_est = cache
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&(spec.name.clone(), fp)).copied());
+            let est = if let Some(v) = cached_est {
+                v
+            } else {
+                let schema_len = serde_json::to_string(&spec.parameters)
+                    .map(|s| estimate_tokens(&s))
+                    .unwrap_or(16);
+                let computed = estimate_tokens(&spec.name)
+                    .saturating_add(estimate_tokens(&spec.description))
+                    .saturating_add(schema_len)
+                    .saturating_add(12);
+                if let Ok(mut guard) = cache.lock() {
+                    if guard.len() >= MAX_DYNAMIC_TOOL_TOKEN_CACHE_ENTRIES {
+                        guard.clear();
+                    }
+                    guard.insert((spec.name.clone(), fp), computed);
+                }
+                computed
+            };
+            total = total.saturating_add(est as u64);
         }
         total
+    }
+
+    fn message_record_category_tokens(rec: &MessageRecord) -> (u64, u64) {
+        let body_toks = if rec.token_count > 0 {
+            rec.token_count as u64
+        } else {
+            estimate_tokens(&rec.content) as u64
+        }
+        .saturating_add(4);
+        if rec.role == "tool" {
+            (body_toks, 0)
+        } else {
+            let tc_toks = rec
+                .tool_calls_json
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| estimate_tokens(s) as u64 + 6)
+                .unwrap_or(0);
+            (tc_toks, body_toks)
+        }
     }
 
     fn estimate_history_category_tokens(records: &[MessageRecord]) -> (u64, u64) {
         let mut tool_results_tokens = 0u64;
         let mut messages_tokens = 0u64;
         for rec in records {
-            let body_toks = if rec.token_count > 0 {
-                rec.token_count as u64
-            } else {
-                estimate_tokens(&rec.content) as u64
-            }
-            .saturating_add(4);
-            if rec.role == "tool" {
-                tool_results_tokens = tool_results_tokens.saturating_add(body_toks);
-            } else {
-                messages_tokens = messages_tokens.saturating_add(body_toks);
-                if let Some(ref tc_json) = rec.tool_calls_json {
-                    if !tc_json.trim().is_empty() {
-                        tool_results_tokens =
-                            tool_results_tokens.saturating_add(estimate_tokens(tc_json) as u64 + 6);
-                    }
-                }
-            }
+            let (t_toks, m_toks) = Self::message_record_category_tokens(rec);
+            tool_results_tokens = tool_results_tokens.saturating_add(t_toks);
+            messages_tokens = messages_tokens.saturating_add(m_toks);
         }
         (tool_results_tokens, messages_tokens)
     }
@@ -4420,6 +4513,38 @@ impl HermesEngine {
         guard: &ContextCompactionGuardState,
         active_compaction: Option<ContextCompactionSnapshot>,
     ) -> SessionContextState {
+        let (tool_results_tokens, messages_tokens) =
+            Self::estimate_history_category_tokens(history_records);
+        self.build_session_context_state_with_tokens(
+            session_id,
+            model,
+            window_tokens,
+            assembled,
+            tools,
+            history_records.len(),
+            tool_results_tokens,
+            messages_tokens,
+            authoritative_used_tokens,
+            guard,
+            active_compaction,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_session_context_state_with_tokens(
+        &self,
+        session_id: &str,
+        model: &str,
+        window_tokens: u64,
+        assembled: &AssembledPrompt,
+        tools: &[ProviderToolSpec],
+        history_len: usize,
+        tool_results_tokens: u64,
+        messages_tokens: u64,
+        authoritative_used_tokens: Option<u64>,
+        guard: &ContextCompactionGuardState,
+        active_compaction: Option<ContextCompactionSnapshot>,
+    ) -> SessionContextState {
         let trigger_ratio = self.inner.config.context_compression.trigger_ratio;
         let auto_compact_at = if trigger_ratio > 0.0 && trigger_ratio <= 1.0 {
             Some(trigger_ratio)
@@ -4430,11 +4555,11 @@ impl HermesEngine {
         let effective_actual = authoritative_used_tokens.or_else(|| {
             guard
                 .last_actual_context_tokens
-                .filter(|_| guard.last_actual_message_count == Some(history_records.len()))
+                .filter(|_| guard.last_actual_message_count == Some(history_len))
         });
 
         let (used_tokens, estimated, categories) =
-            if history_records.is_empty() && effective_actual.is_none() {
+            if history_len == 0 && effective_actual.is_none() {
                 (0u64, false, Vec::new())
             } else {
                 let skills_tokens = assembled.skills_estimated_tokens as u64;
@@ -4446,8 +4571,6 @@ impl HermesEngine {
                     as u64;
                 let memory_files_tokens = assembled.tier2_context.estimated_tokens as u64;
                 let tools_tokens = Self::estimate_tool_specs_tokens(tools);
-                let (tool_results_tokens, messages_tokens) =
-                    Self::estimate_history_category_tokens(history_records);
                 let (total, cats) = build_context_categories(
                     system_prompt_tokens,
                     memory_files_tokens,
@@ -4547,14 +4670,8 @@ impl HermesEngine {
             false,
             true,
         );
-        let provider_tools: Vec<ProviderToolSpec> = HermesToolExecutor::list_specs(&tool_ctx)
-            .into_iter()
-            .map(|s| ProviderToolSpec {
-                name: s.name,
-                description: s.description,
-                parameters: s.parameters_schema,
-            })
-            .collect();
+        let inspect_req = HermesTurnRequest::new("");
+        let (_, provider_tools, _) = self.resolve_turn_tool_surface(&inspect_req, &tool_ctx);
 
         self.build_session_context_state(
             session_id,
@@ -4916,14 +5033,8 @@ impl HermesEngine {
             false,
             true,
         );
-        let provider_tools: Vec<ProviderToolSpec> = HermesToolExecutor::list_specs(&tool_ctx)
-            .into_iter()
-            .map(|s| ProviderToolSpec {
-                name: s.name,
-                description: s.description,
-                parameters: s.parameters_schema,
-            })
-            .collect();
+        let compact_req = HermesTurnRequest::new("");
+        let (_, provider_tools, _) = self.resolve_turn_tool_surface(&compact_req, &tool_ctx);
 
         match self
             .run_session_compaction_internal(
@@ -5386,11 +5497,96 @@ impl HermesEngine {
         self.inner.progressive_tool_discovery.load(Ordering::SeqCst)
     }
 
-    pub fn resolve_turn_tool_surface(
+    fn compute_catalog_fingerprint(
+        &self,
+        req: &HermesTurnRequest,
+        effective_ctx: &HermesToolContext,
+    ) -> (u64, bool) {
+        let (ts_fp, mcp_enabled, platform_im_enabled) = effective_ctx
+            .toolsets
+            .read()
+            .map(|r| {
+                (
+                    r.fingerprint(),
+                    r.is_toolset_enabled(ToolsetId::Mcp),
+                    r.is_toolset_enabled(ToolsetId::PlatformIm),
+                )
+            })
+            .unwrap_or((0, true, true));
+
+        let mut h = DefaultHasher::new();
+        ts_fp.hash(&mut h);
+        self.inner
+            .browser_subagent_only_mode
+            .load(Ordering::SeqCst)
+            .hash(&mut h);
+        req.locked_tool_policy.is_some().hash(&mut h);
+        req.browser_subagent_runtime.is_some().hash(&mut h);
+        if let Some(ref adaptive_ids) = req.adaptive_toolsets {
+            true.hash(&mut h);
+            adaptive_ids.len().hash(&mut h);
+            for id in adaptive_ids {
+                id.hash(&mut h);
+            }
+        } else {
+            false.hash(&mut h);
+        }
+
+        mcp_enabled.hash(&mut h);
+        if mcp_enabled {
+            if let Ok(reg) = effective_ctx.mcp_registry.read() {
+                reg.tools.len().hash(&mut h);
+                let mut mcp_xor = 0u64;
+                for tool in reg.tools.values() {
+                    let mut th = DefaultHasher::new();
+                    tool.name.hash(&mut th);
+                    tool.server_id.hash(&mut th);
+                    tool.description.hash(&mut th);
+                    tool.input_schema_json.hash(&mut th);
+                    tool.risk_level.hash(&mut th);
+                    mcp_xor ^= th.finish().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                }
+                mcp_xor.hash(&mut h);
+            }
+            effective_ctx.reverse_mcp_bridge.is_some().hash(&mut h);
+        }
+
+        platform_im_enabled.hash(&mut h);
+        effective_ctx.projected_miniapp_tools.len().hash(&mut h);
+        for proj in &effective_ctx.projected_miniapp_tools {
+            proj.projected_name.hash(&mut h);
+            proj.bot_username.hash(&mut h);
+            proj.short_name.hash(&mut h);
+            proj.tool_name.hash(&mut h);
+            proj.short_summary.hash(&mut h);
+            proj.description.hash(&mut h);
+            hash_json_value(&proj.parameters_schema, &mut h);
+        }
+
+        (h.finish(), platform_im_enabled)
+    }
+
+    fn compute_hydrated_tools_fingerprint(effective_ctx: &HermesToolContext) -> u64 {
+        let mut h = DefaultHasher::new();
+        if let Ok(guard) = effective_ctx.hydrated_tools.read() {
+            guard.len().hash(&mut h);
+            let mut xor_mix = 0u64;
+            for name in guard.iter() {
+                let mut nh = DefaultHasher::new();
+                name.hash(&mut nh);
+                xor_mix ^= nh.finish().wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            }
+            xor_mix.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn resolve_turn_tool_surface_cached(
         &self,
         req: &HermesTurnRequest,
         tool_ctx: &HermesToolContext,
-    ) -> (Vec<HermesToolSpec>, Vec<ProviderToolSpec>, Option<String>) {
+        prev_surface_sig: Option<u64>,
+    ) -> Option<(u64, Vec<HermesToolSpec>, Vec<ProviderToolSpec>, Option<String>)> {
         let effective_ctx_storage: Option<HermesToolContext> = if tool_ctx.bound_miniapps.is_empty()
             && !req.bound_miniapps.is_empty()
             && req.browser_subagent_runtime.is_none()
@@ -5406,45 +5602,88 @@ impl HermesEngine {
         let effective_ctx: &HermesToolContext =
             effective_ctx_storage.as_ref().unwrap_or(tool_ctx);
 
-        let mut active_specs = HermesToolExecutor::list_specs(effective_ctx);
-        if self.inner.browser_subagent_only_mode.load(Ordering::SeqCst)
-            && req.locked_tool_policy.is_none()
-            && req.browser_subagent_runtime.is_none()
-        {
-            active_specs.retain(|spec| {
-                spec.toolset != ToolsetId::Browser
-                    || matches!(
-                        spec.name.as_str(),
-                        "browser_subagent" | "browser_subagent_close"
-                    )
-            });
-        }
-        if let Some(ref adaptive_ids) = req.adaptive_toolsets {
-            if req.locked_tool_policy.is_none() {
-                let allowed_set: HashSet<ToolsetId> = adaptive_ids
-                    .iter()
-                    .copied()
-                    .chain([ToolsetId::Core, ToolsetId::PlatformIm])
-                    .collect();
-                active_specs.retain(|spec| allowed_set.contains(&spec.toolset));
-            }
-        }
-
+        let (catalog_fp, platform_im_enabled) =
+            self.compute_catalog_fingerprint(req, effective_ctx);
         let has_bound_miniapps = !effective_ctx.bound_miniapps.is_empty()
             || !effective_ctx.projected_miniapp_tools.is_empty();
-        let platform_im_enabled = effective_ctx
-            .toolsets
-            .read()
-            .map(|r| r.is_toolset_enabled(ToolsetId::PlatformIm))
-            .unwrap_or(true);
-
         let use_progressive = self.inner.progressive_tool_discovery.load(Ordering::SeqCst)
             && req.locked_tool_policy.is_none()
             && (req.adaptive_toolsets.is_none() || has_bound_miniapps);
 
+        let active_scenes = if use_progressive {
+            toolsets::active_progressive_scenes(&req.prompt, effective_ctx)
+        } else {
+            Vec::new()
+        };
+        let hydrated_fp = if use_progressive {
+            Self::compute_hydrated_tools_fingerprint(effective_ctx)
+        } else {
+            0
+        };
+
+        let mut sig_hasher = DefaultHasher::new();
+        use_progressive.hash(&mut sig_hasher);
+        catalog_fp.hash(&mut sig_hasher);
+        active_scenes.hash(&mut sig_hasher);
+        hydrated_fp.hash(&mut sig_hasher);
+        let surface_sig = sig_hasher.finish();
+
+        if prev_surface_sig == Some(surface_sig) {
+            return None;
+        }
+
         if use_progressive {
-            let catalog = toolsets::build_progressive_tool_catalog(&active_specs, effective_ctx);
-            let active_scenes = toolsets::active_progressive_scenes(&req.prompt, effective_ctx);
+            let cached_hit = self
+                .inner
+                .cached_progressive_catalog
+                .read()
+                .ok()
+                .and_then(|guard| {
+                    let entry = guard.as_ref()?;
+                    (entry.fingerprint == catalog_fp)
+                        .then(|| (entry.active_specs.clone(), Arc::clone(&entry.catalog)))
+                });
+
+            let (active_specs, catalog) = if let Some(hit) = cached_hit {
+                hit
+            } else {
+                let mut active_specs = HermesToolExecutor::list_specs(effective_ctx);
+                if self.inner.browser_subagent_only_mode.load(Ordering::SeqCst)
+                    && req.locked_tool_policy.is_none()
+                    && req.browser_subagent_runtime.is_none()
+                {
+                    active_specs.retain(|spec| {
+                        spec.toolset != ToolsetId::Browser
+                            || matches!(
+                                spec.name.as_str(),
+                                "browser_subagent" | "browser_subagent_close"
+                            )
+                    });
+                }
+                if let Some(ref adaptive_ids) = req.adaptive_toolsets {
+                    if req.locked_tool_policy.is_none() {
+                        let allowed_set: HashSet<ToolsetId> = adaptive_ids
+                            .iter()
+                            .copied()
+                            .chain([ToolsetId::Core, ToolsetId::PlatformIm])
+                            .collect();
+                        active_specs.retain(|spec| allowed_set.contains(&spec.toolset));
+                    }
+                }
+                let built = Arc::new(toolsets::build_progressive_tool_catalog(
+                    &active_specs,
+                    effective_ctx,
+                ));
+                if let Ok(mut guard) = self.inner.cached_progressive_catalog.write() {
+                    *guard = Some(CachedProgressiveToolCatalog {
+                        fingerprint: catalog_fp,
+                        active_specs: active_specs.clone(),
+                        catalog: Arc::clone(&built),
+                    });
+                }
+                (active_specs, built)
+            };
+
             let hydrated = toolsets::snapshot_hydrated_tools(effective_ctx);
             let payload = catalog.build_prompt_payload(&active_scenes, &hydrated);
             let provider_tools: Vec<ProviderToolSpec> = payload
@@ -5458,8 +5697,31 @@ impl HermesEngine {
                 .collect();
             let deferred_text = payload.render_deferred_directory_prompt();
             let deferred_prompt = (!deferred_text.is_empty()).then_some(deferred_text);
-            (active_specs, provider_tools, deferred_prompt)
+            Some((surface_sig, active_specs, provider_tools, deferred_prompt))
         } else {
+            let mut active_specs = HermesToolExecutor::list_specs(effective_ctx);
+            if self.inner.browser_subagent_only_mode.load(Ordering::SeqCst)
+                && req.locked_tool_policy.is_none()
+                && req.browser_subagent_runtime.is_none()
+            {
+                active_specs.retain(|spec| {
+                    spec.toolset != ToolsetId::Browser
+                        || matches!(
+                            spec.name.as_str(),
+                            "browser_subagent" | "browser_subagent_close"
+                        )
+                });
+            }
+            if let Some(ref adaptive_ids) = req.adaptive_toolsets {
+                if req.locked_tool_policy.is_none() {
+                    let allowed_set: HashSet<ToolsetId> = adaptive_ids
+                        .iter()
+                        .copied()
+                        .chain([ToolsetId::Core, ToolsetId::PlatformIm])
+                        .collect();
+                    active_specs.retain(|spec| allowed_set.contains(&spec.toolset));
+                }
+            }
             let mut provider_tools: Vec<ProviderToolSpec> = active_specs
                 .iter()
                 .map(|s| ProviderToolSpec {
@@ -5481,8 +5743,19 @@ impl HermesEngine {
                     }
                 }
             }
-            (active_specs, provider_tools, None)
+            Some((surface_sig, active_specs, provider_tools, None))
         }
+    }
+
+    pub fn resolve_turn_tool_surface(
+        &self,
+        req: &HermesTurnRequest,
+        tool_ctx: &HermesToolContext,
+    ) -> (Vec<HermesToolSpec>, Vec<ProviderToolSpec>, Option<String>) {
+        let (_, active_specs, provider_tools, deferred_prompt) = self
+            .resolve_turn_tool_surface_cached(req, tool_ctx, None)
+            .expect("resolve_turn_tool_surface_cached(None) always resolves");
+        (active_specs, provider_tools, deferred_prompt)
     }
 
     pub fn list_pending_browser_origin_approvals(&self) -> Vec<PendingOriginApproval> {
@@ -6633,13 +6906,12 @@ impl HermesEngine {
                     .await;
             };
 
-            let cancel_notify = engine.inner.queues.cancel_notify();
             let wait_parent_cancel = async {
                 if parent_cancel_flags_for_watch.is_empty() {
                     std::future::pending::<()>().await;
                 } else {
                     loop {
-                        let notified = cancel_notify.notified();
+                        let notified = cancel_signal_notify().notified();
                         tokio::pin!(notified);
                         notified.as_mut().enable();
                         if parent_cancel_flags_for_watch
@@ -6648,10 +6920,7 @@ impl HermesEngine {
                         {
                             break;
                         }
-                        tokio::select! {
-                            _ = &mut notified => {}
-                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                        }
+                        notified.await;
                     }
                 }
             };
@@ -7047,6 +7316,7 @@ impl HermesEngine {
                 .any(|f| f.load(Ordering::SeqCst))
         {
             cancel_flag.store(true, Ordering::SeqCst);
+            self.inner.queues.notify_cancel();
             let e = HermesEvent::Error {
                 code: "CANCELLED".into(),
                 message: "Turn cancelled because parent turn was cancelled".into(),
@@ -7133,6 +7403,8 @@ impl HermesEngine {
             .get_messages(session_id, None)
             .unwrap_or_default();
         self.heal_session_tool_history(session_id, &mut history_records);
+        let (mut history_tool_tokens, mut history_msg_tokens) =
+            Self::estimate_history_category_tokens(&history_records);
 
         let turn_index = history_records
             .iter()
@@ -7194,8 +7466,14 @@ impl HermesEngine {
             Some(tx.clone()),
         );
 
-        let (mut active_specs, mut provider_tools, mut deferred_directory_prompt) =
-            self.resolve_turn_tool_surface(req, &tool_ctx);
+        let (
+            mut last_tool_surface_sig,
+            mut active_specs,
+            mut provider_tools,
+            mut deferred_directory_prompt,
+        ) = self
+            .resolve_turn_tool_surface_cached(req, &tool_ctx, None)
+            .expect("initial tool surface must resolve");
 
         let mut prefetch_hints: Vec<String> = resolved_refs.warnings.clone();
         if req.browser_subagent_runtime.is_none() {
@@ -7298,13 +7576,15 @@ impl HermesEngine {
             }
         };
         let mut ctx_guard = self.load_context_guard(session_id);
-        let pre_ctx_state = self.build_session_context_state(
+        let pre_ctx_state = self.build_session_context_state_with_tokens(
             session_id,
             &effective_display_model,
             window_tokens,
             &assembled,
             &provider_tools,
-            &history_records,
+            history_records.len(),
+            history_tool_tokens,
+            history_msg_tokens,
             None,
             &ctx_guard,
             None,
@@ -7352,6 +7632,8 @@ impl HermesEngine {
             {
                 Ok((new_recs, completed_cmp, post_state)) => {
                     history_records = new_recs;
+                    (history_tool_tokens, history_msg_tokens) =
+                        Self::estimate_history_category_tokens(&history_records);
                     ctx_guard = self.load_context_guard(session_id);
                     let done_cmp_ev = HermesEvent::ContextCompaction {
                         session_id: session_id.to_string(),
@@ -7466,6 +7748,7 @@ impl HermesEngine {
                     .any(|f| f.load(Ordering::SeqCst))
             {
                 cancel_flag.store(true, Ordering::SeqCst);
+                self.inner.queues.notify_cancel();
                 if final_response_text.is_empty() {
                     final_response_text = "Turn cancelled by user.".to_string();
                 }
@@ -7475,14 +7758,19 @@ impl HermesEngine {
             // Pick up any mid-turn /steer instructions injected while tools were running
             for steer in self.inner.queues.take_steers(session_id) {
                 let msg = format!("[User steering instruction]: {steer}");
-                let _ = self.inner.store.append_message(AppendMessageRequest {
+                if let Ok(rec) = self.inner.store.append_message(AppendMessageRequest {
                     id: None,
                     session_id: session_id.to_string(),
                     role: "user".into(),
                     content: msg.clone(),
                     token_count: estimate_tokens(&msg) as i64,
                     ..Default::default()
-                });
+                }) {
+                    let (t_toks, m_toks) = Self::message_record_category_tokens(&rec);
+                    history_tool_tokens = history_tool_tokens.saturating_add(t_toks);
+                    history_msg_tokens = history_msg_tokens.saturating_add(m_toks);
+                    history_records.push(rec);
+                }
                 llm_messages.push(ProviderChatMessage::user(msg));
             }
 
@@ -7594,6 +7882,7 @@ impl HermesEngine {
                 biased;
                 _ = tx.closed() => {
                     cancel_flag.store(true, Ordering::SeqCst);
+                    self.inner.queues.notify_cancel();
                     Err(providers::ProviderError::Transport("Stream client disconnected".to_string()))
                 }
                 res = turn_providers.complete(prov_req, Some(ptx)) => res,
@@ -7784,7 +8073,7 @@ impl HermesEngine {
                 }
 
                 final_response_text = resp.content.clone();
-                let _ = self.inner.store.append_message(AppendMessageRequest {
+                if let Ok(rec) = self.inner.store.append_message(AppendMessageRequest {
                     id: None,
                     session_id: session_id.to_string(),
                     role: "assistant".into(),
@@ -7795,16 +8084,16 @@ impl HermesEngine {
                     tool_name: None,
                     token_count: estimate_tokens(&final_response_text) as i64,
                     created_at: None,
-                });
-                let latest_recs = self
-                    .inner
-                    .store
-                    .get_messages(session_id, None)
-                    .unwrap_or_default();
+                }) {
+                    let (t_toks, m_toks) = Self::message_record_category_tokens(&rec);
+                    history_tool_tokens = history_tool_tokens.saturating_add(t_toks);
+                    history_msg_tokens = history_msg_tokens.saturating_add(m_toks);
+                    history_records.push(rec);
+                }
                 ctx_guard.last_activity_at_ms = Some(Utc::now().timestamp_millis());
                 if let Some(actual_toks) = iter_actual_context_tokens {
                     ctx_guard.last_actual_context_tokens = Some(actual_toks);
-                    ctx_guard.last_actual_message_count = Some(latest_recs.len());
+                    ctx_guard.last_actual_message_count = Some(history_records.len());
                     let ratio = (actual_toks as f32) / (window_tokens.max(1) as f32);
                     if ratio < INEFFECTIVE_COMPACTION_SHARE {
                         ctx_guard.ineffective_compactions = 0;
@@ -7812,13 +8101,15 @@ impl HermesEngine {
                     }
                 }
                 self.save_context_guard(session_id, ctx_guard.clone());
-                let live_ctx = self.build_session_context_state(
+                let live_ctx = self.build_session_context_state_with_tokens(
                     session_id,
                     &effective_display_model,
                     window_tokens,
                     &assembled,
                     &provider_tools,
-                    &latest_recs,
+                    history_records.len(),
+                    history_tool_tokens,
+                    history_msg_tokens,
                     iter_actual_context_tokens,
                     &ctx_guard,
                     None,
@@ -7855,7 +8146,7 @@ impl HermesEngine {
 
             // Persist assistant message containing tool calls
             let tool_calls_json = serde_json::to_string(&normalized_calls).ok();
-            let _ = self.inner.store.append_message(AppendMessageRequest {
+            if let Ok(rec) = self.inner.store.append_message(AppendMessageRequest {
                 id: None,
                 session_id: session_id.to_string(),
                 role: "assistant".into(),
@@ -7866,7 +8157,12 @@ impl HermesEngine {
                 tool_name: None,
                 token_count: estimate_tokens(&resp.content) as i64,
                 created_at: None,
-            });
+            }) {
+                let (t_toks, m_toks) = Self::message_record_category_tokens(&rec);
+                history_tool_tokens = history_tool_tokens.saturating_add(t_toks);
+                history_msg_tokens = history_msg_tokens.saturating_add(m_toks);
+                history_records.push(rec);
+            }
             // Guarantee every persisted assistant `tool_call` receives a paired `role="tool"`
             // record in SQLite even if this task is aborted mid-tool-execution (Stop button,
             // follow-up message interruption, stream disconnect, or panic).
@@ -7935,7 +8231,7 @@ impl HermesEngine {
                     for tc in &normalized_calls[call_idx..] {
                         let cancelled_msg =
                             providers::build_interrupted_tool_result_content(&tc.name);
-                        let _ = self.inner.store.append_message(AppendMessageRequest {
+                        if let Ok(rec) = self.inner.store.append_message(AppendMessageRequest {
                             id: None,
                             session_id: session_id.to_string(),
                             role: "tool".into(),
@@ -7946,7 +8242,12 @@ impl HermesEngine {
                             tool_name: Some(tc.name.clone()),
                             token_count: estimate_tokens(&cancelled_msg) as i64,
                             created_at: None,
-                        });
+                        }) {
+                            let (t_toks, m_toks) = Self::message_record_category_tokens(&rec);
+                            history_tool_tokens = history_tool_tokens.saturating_add(t_toks);
+                            history_msg_tokens = history_msg_tokens.saturating_add(m_toks);
+                            history_records.push(rec);
+                        }
                         pending_tools_guard.mark_completed(&tc.id);
                         llm_messages.push(ProviderChatMessage::tool_result(
                             tc.id.clone(),
@@ -7987,7 +8288,7 @@ impl HermesEngine {
                         "Tool execution skipped: stall/cycle guardrail short-circuited the loop."
                     };
                     let skipped_msg = build_non_fatal_tool_error_envelope(&tc.name, skip_reason);
-                    let _ = self.inner.store.append_message(AppendMessageRequest {
+                    if let Ok(rec) = self.inner.store.append_message(AppendMessageRequest {
                         id: None,
                         session_id: session_id.to_string(),
                         role: "tool".into(),
@@ -7998,7 +8299,12 @@ impl HermesEngine {
                         tool_name: Some(tc.name.clone()),
                         token_count: estimate_tokens(&skipped_msg) as i64,
                         created_at: None,
-                    });
+                    }) {
+                        let (t_toks, m_toks) = Self::message_record_category_tokens(&rec);
+                        history_tool_tokens = history_tool_tokens.saturating_add(t_toks);
+                        history_msg_tokens = history_msg_tokens.saturating_add(m_toks);
+                        history_records.push(rec);
+                    }
                     pending_tools_guard.mark_completed(&tc.id);
                     llm_messages.push(ProviderChatMessage::tool_result(
                         tc.id.clone(),
@@ -8384,7 +8690,7 @@ impl HermesEngine {
                     recorded.push(res_ev.clone());
                     let _ = tx.send(res_ev).await;
 
-                    let _ = self.inner.store.append_message(AppendMessageRequest {
+                    if let Ok(rec) = self.inner.store.append_message(AppendMessageRequest {
                         id: None,
                         session_id: session_id.to_string(),
                         role: "tool".into(),
@@ -8395,7 +8701,12 @@ impl HermesEngine {
                         tool_name: Some(tc.name.clone()),
                         token_count: estimate_tokens(&output_for_model) as i64,
                         created_at: None,
-                    });
+                    }) {
+                        let (t_toks, m_toks) = Self::message_record_category_tokens(&rec);
+                        history_tool_tokens = history_tool_tokens.saturating_add(t_toks);
+                        history_msg_tokens = history_msg_tokens.saturating_add(m_toks);
+                        history_records.push(rec);
+                    }
                     pending_tools_guard.mark_completed(&tc.id);
 
                     llm_messages.push(ProviderChatMessage::tool_result(
@@ -8435,7 +8746,7 @@ impl HermesEngine {
             // Channel B: persist and inject host-verified `[BROWSER_HOST_FACTS]` as independent
             // `role="system"` messages directly following the tool_result block.
             for facts_block in deferred_trusted_host_facts {
-                let _ = self.inner.store.append_message(AppendMessageRequest {
+                if let Ok(rec) = self.inner.store.append_message(AppendMessageRequest {
                     id: None,
                     session_id: session_id.to_string(),
                     role: "system".into(),
@@ -8446,7 +8757,12 @@ impl HermesEngine {
                     tool_name: None,
                     token_count: estimate_tokens(&facts_block) as i64,
                     created_at: None,
-                });
+                }) {
+                    let (t_toks, m_toks) = Self::message_record_category_tokens(&rec);
+                    history_tool_tokens = history_tool_tokens.saturating_add(t_toks);
+                    history_msg_tokens = history_msg_tokens.saturating_add(m_toks);
+                    history_records.push(rec);
+                }
                 llm_messages.push(ProviderChatMessage {
                     role: ProviderMessageRole::System,
                     content: facts_block,
@@ -8491,42 +8807,47 @@ impl HermesEngine {
                 break;
             }
 
-            // Refresh the active tool surface after each tool batch so mid-turn
-            // `tool_describe`, `tool_call`, `toolset_enable`, and `toolset_disable`
-            // immediately reflect in the next iteration's `provider_tools`.
-            let (refreshed_specs, refreshed_tools, refreshed_deferred) =
-                self.resolve_turn_tool_surface(req, &tool_ctx);
-            active_specs = refreshed_specs;
-            provider_tools = refreshed_tools;
-            deferred_directory_prompt = refreshed_deferred;
-
-            // Emit live mid-turn context utilization and trigger mid-turn auto-compaction
-            // if tool outputs pushed the session across the 80% threshold.
+            // Refresh the active tool surface after each tool batch ONLY when toolsets, MCP,
+            // miniapps, active scenes, or hydrated tools changed (`tool_describe`, `tool_call`,
+            // `toolset_enable`, `toolset_disable`), avoiding redundant catalog rebuilds.
+            if let Some((next_sig, refreshed_specs, refreshed_tools, refreshed_deferred)) =
+                self.resolve_turn_tool_surface_cached(req, &tool_ctx, Some(last_tool_surface_sig))
             {
-                let latest_recs = self
-                    .inner
-                    .store
-                    .get_messages(session_id, None)
-                    .unwrap_or_default();
-                let est_after_tools = self.build_session_context_state(
+                last_tool_surface_sig = next_sig;
+                active_specs = refreshed_specs;
+                provider_tools = refreshed_tools;
+                deferred_directory_prompt = refreshed_deferred;
+            }
+
+            // Emit live mid-turn context utilization from in-memory incremental totals and trigger
+            // mid-turn auto-compaction if tool outputs pushed the session across the 80% threshold.
+            {
+                let est_after_tools = self.build_session_context_state_with_tokens(
                     session_id,
                     &effective_display_model,
                     window_tokens,
                     &assembled,
                     &provider_tools,
-                    &latest_recs,
+                    history_records.len(),
+                    history_tool_tokens,
+                    history_msg_tokens,
                     iter_actual_context_tokens,
                     &ctx_guard,
                     None,
                 );
                 let live_used = est_after_tools.usage.used_tokens;
                 let live_share = est_after_tools.usage.used_share();
+                let prev_guard = ctx_guard.clone();
                 ctx_guard.last_activity_at_ms = Some(Utc::now().timestamp_millis());
                 if let Some(actual_toks) = iter_actual_context_tokens {
                     ctx_guard.last_actual_context_tokens = Some(actual_toks);
-                    ctx_guard.last_actual_message_count = Some(latest_recs.len());
+                    ctx_guard.last_actual_message_count = Some(history_records.len());
                 }
-                self.save_context_guard(session_id, ctx_guard.clone());
+                if Self::context_guard_metrics_changed(&prev_guard, &ctx_guard) {
+                    self.save_context_guard(session_id, ctx_guard.clone());
+                } else {
+                    self.update_context_guard_memory(session_id, ctx_guard.clone());
+                }
 
                 let growth_ok = ctx_guard
                     .last_compacted_tokens
@@ -8564,7 +8885,7 @@ impl HermesEngine {
                             window_tokens,
                             &assembled,
                             &provider_tools,
-                            &latest_recs,
+                            &history_records,
                             None,
                             ContextCompactionReason::Auto,
                             true,
@@ -8573,9 +8894,12 @@ impl HermesEngine {
                         .await
                     {
                         Ok((new_recs, completed_cmp, post_state)) => {
+                            history_records = new_recs;
+                            (history_tool_tokens, history_msg_tokens) =
+                                Self::estimate_history_category_tokens(&history_records);
                             ctx_guard = self.load_context_guard(session_id);
                             llm_messages = records_to_provider_messages(
-                                &new_recs,
+                                &history_records,
                                 &user_record.id,
                                 &resolved_refs.expanded_prompt,
                             );
@@ -8735,6 +9059,7 @@ impl HermesEngine {
                     biased;
                     _ = tx.closed() => {
                         cancel_flag.store(true, Ordering::SeqCst);
+                        self.inner.queues.notify_cancel();
                         Err(providers::ProviderError::Transport("Stream client disconnected".to_string()))
                     }
                     res = turn_providers.complete(final_req, Some(ptx)) => res,
@@ -10686,6 +11011,48 @@ pub fn enrich_tool_start_args_for_event(
     }
 }
 
+fn hash_json_value(value: &Value, hasher: &mut DefaultHasher) {
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(b) => {
+            1u8.hash(hasher);
+            b.hash(hasher);
+        }
+        Value::Number(n) => {
+            2u8.hash(hasher);
+            if let Some(u) = n.as_u64() {
+                0u8.hash(hasher);
+                u.hash(hasher);
+            } else if let Some(i) = n.as_i64() {
+                1u8.hash(hasher);
+                i.hash(hasher);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(hasher);
+                f.to_bits().hash(hasher);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(hasher);
+            s.hash(hasher);
+        }
+        Value::Array(arr) => {
+            4u8.hash(hasher);
+            arr.len().hash(hasher);
+            for item in arr {
+                hash_json_value(item, hasher);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            for (k, v) in map {
+                k.hash(hasher);
+                hash_json_value(v, hasher);
+            }
+        }
+    }
+}
+
 // ============================================================================
 // End-to-End Engine Tests
 // ============================================================================
@@ -10740,5 +11107,98 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(200), notified)
             .await
             .expect("cancel_notify must wake immediately without polling");
+    }
+
+    #[tokio::test]
+    async fn test_global_cancel_signal_wakes_on_tool_context_cancel() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let ctx = HermesToolContext::new(dir.path());
+        let notified = cancel_signal_notify().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        ctx.cancel();
+        assert!(ctx.is_cancelled());
+        tokio::time::timeout(Duration::from_millis(200), notified)
+            .await
+            .expect("global cancel signal must wake immediately on HermesToolContext::cancel");
+    }
+
+    #[test]
+    fn test_estimate_tool_specs_tokens_matches_unmemoized_formula() {
+        let builtin = toolsets::find_tool_spec("read_file").expect("read_file spec");
+        let tools = vec![
+            ProviderToolSpec {
+                name: builtin.name.clone(),
+                description: builtin.description.clone(),
+                parameters: builtin.parameters_schema.clone(),
+            },
+            ProviderToolSpec {
+                name: "mcp_custom_lookup".to_string(),
+                description: "Lookup an external ticket by ID".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "ticket_id": { "type": "string" } },
+                    "required": ["ticket_id"]
+                }),
+            },
+        ];
+        let expected: u64 = tools
+            .iter()
+            .map(|spec| {
+                let schema_len = serde_json::to_string(&spec.parameters)
+                    .map(|s| estimate_tokens(&s))
+                    .unwrap_or(16);
+                (estimate_tokens(&spec.name) as u64)
+                    .saturating_add(estimate_tokens(&spec.description) as u64)
+                    .saturating_add(schema_len as u64)
+                    .saturating_add(12)
+            })
+            .sum();
+        assert_eq!(HermesEngine::estimate_tool_specs_tokens(&tools), expected);
+        // Second call exercises dynamic & builtin cache hits.
+        assert_eq!(HermesEngine::estimate_tool_specs_tokens(&tools), expected);
+    }
+
+    #[test]
+    fn test_resolve_turn_tool_surface_cache_tracks_toolset_and_hydration_changes() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let engine = HermesEngine::open(dir.path().join("data"), dir.path()).expect("open engine");
+        let req = HermesTurnRequest::new("inspect repository files");
+        let ctx = HermesToolContext::new(dir.path());
+
+        let (sig1, specs1, tools1, deferred1) = engine
+            .resolve_turn_tool_surface_cached(&req, &ctx, None)
+            .expect("first resolve");
+        assert!(!specs1.is_empty());
+        assert!(!tools1.is_empty());
+        assert!(deferred1.is_some());
+
+        // Unchanged toolsets/hydration must short-circuit with None.
+        assert!(
+            engine
+                .resolve_turn_tool_surface_cached(&req, &ctx, Some(sig1))
+                .is_none()
+        );
+
+        // Hydrating a deferred tool must invalidate surface signature while reusing cached catalog.
+        if let Ok(mut hydrated) = ctx.hydrated_tools.write() {
+            hydrated.insert("kanban_list_boards".to_string());
+        }
+        let (sig2, _, tools2, _) = engine
+            .resolve_turn_tool_surface_cached(&req, &ctx, Some(sig1))
+            .expect("hydration must refresh surface");
+        assert_ne!(sig1, sig2);
+        assert!(tools2.iter().any(|t| t.name == "kanban_list_boards"));
+
+        // Disabling a toolset must invalidate the cached catalog fingerprint.
+        if let Ok(mut reg) = ctx.toolsets.write() {
+            reg.disable(ToolsetId::Kanban);
+        }
+        let (sig3, specs3, tools3, _) = engine
+            .resolve_turn_tool_surface_cached(&req, &ctx, Some(sig2))
+            .expect("toolset disable must invalidate catalog cache");
+        assert_ne!(sig2, sig3);
+        assert!(!specs3.iter().any(|s| s.name == "kanban_list_boards"));
+        assert!(!tools3.iter().any(|t| t.name == "kanban_list_boards"));
     }
 }

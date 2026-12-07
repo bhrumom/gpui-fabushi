@@ -857,6 +857,33 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     }
 }
 
+- (BOOL)isSystemSettingsFrontmost {
+    NSRunningApplication *frontApp = NSWorkspace.sharedWorkspace.frontmostApplication;
+    return (frontApp != nil &&
+            !frontApp.isTerminated &&
+            [frontApp.bundleIdentifier isEqualToString:kSystemSettingsBundleID]);
+}
+
+- (void)stopSyncTimer {
+    [self.syncTimer invalidate];
+    self.syncTimer = nil;
+}
+
+- (void)startSyncTimerIfNeeded {
+    if (!self.sessionActive || self.syncTimer != nil) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    self.syncTimer = [NSTimer timerWithTimeInterval:0.10
+                                            repeats:YES
+                                              block:^(NSTimer * _Nonnull timer) {
+        (void)timer;
+        [weakSelf syncWithSystemSettings];
+    }];
+    self.syncTimer.tolerance = 0.05;
+    [[NSRunLoop mainRunLoop] addTimer:self.syncTimer forMode:NSRunLoopCommonModes];
+}
+
 - (void)handleWorkspaceDidActivateApp:(NSNotification *)notification {
     NSRunningApplication *app = notification.userInfo[NSWorkspaceApplicationKey];
     [self runOnMain:^{
@@ -870,9 +897,15 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
             if (self.panel.isVisible) {
                 [self.panel orderOut:nil];
             }
+            if (self.sawSettingsWindow) {
+                [self stopSyncTimer];
+            }
             return;
         }
         [self syncWithSystemSettings];
+        if (self.sessionActive && [self isSystemSettingsFrontmost]) {
+            [self startSyncTimerIfNeeded];
+        }
     }];
 }
 
@@ -885,8 +918,13 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
         if (self.pillView.dragging) {
             return;
         }
-        if ([app.bundleIdentifier isEqualToString:kSystemSettingsBundleID] && self.panel.isVisible) {
-            [self.panel orderOut:nil];
+        if ([app.bundleIdentifier isEqualToString:kSystemSettingsBundleID]) {
+            if (self.panel.isVisible) {
+                [self.panel orderOut:nil];
+            }
+            if (self.sawSettingsWindow) {
+                [self stopSyncTimer];
+            }
         }
     }];
 }
@@ -900,8 +938,13 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
         if (self.pillView.dragging) {
             return;
         }
-        if ([app.bundleIdentifier isEqualToString:kSystemSettingsBundleID] && self.panel.isVisible) {
-            [self.panel orderOut:nil];
+        if ([app.bundleIdentifier isEqualToString:kSystemSettingsBundleID]) {
+            if (self.panel.isVisible) {
+                [self.panel orderOut:nil];
+            }
+            if (self.sawSettingsWindow) {
+                [self stopSyncTimer];
+            }
         }
     }];
 }
@@ -914,6 +957,9 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
         }
         if ([app.bundleIdentifier isEqualToString:kSystemSettingsBundleID]) {
             [self syncWithSystemSettings];
+            if (self.sessionActive && [self isSystemSettingsFrontmost]) {
+                [self startSyncTimerIfNeeded];
+            }
         }
     }];
 }
@@ -939,7 +985,17 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
         if (self.pillView.dragging) {
             return;
         }
+        if (self.sawSettingsWindow && ![self isSystemSettingsFrontmost]) {
+            if (self.panel.isVisible) {
+                [self.panel orderOut:nil];
+            }
+            [self stopSyncTimer];
+            return;
+        }
         [self syncWithSystemSettings];
+        if (self.sessionActive && [self isSystemSettingsFrontmost]) {
+            [self startSyncTimerIfNeeded];
+        }
     }];
 }
 
@@ -960,6 +1016,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 
 - (void)syncWithSystemSettings {
     if (!self.sessionActive || !self.panel) {
+        [self stopSyncTimer];
         return;
     }
     if (self.pillView.dragging) {
@@ -967,11 +1024,24 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
         return;
     }
 
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - self.sessionStartedAt > 600.0) {
+        [self hideHud];
+        return;
+    }
+
+    // Zero WindowServer IPC when System Settings is not frontmost after initial appearance.
+    if (self.sawSettingsWindow && ![self isSystemSettingsFrontmost]) {
+        if (self.panel.isVisible) {
+            [self.panel orderOut:nil];
+        }
+        [self stopSyncTimer];
+        return;
+    }
+
     CGWindowID hudWinNum =
         (self.panel.windowNumber > 0) ? (CGWindowID)self.panel.windowNumber : kCGNullWindowID;
     FabushiSettingsWindowState st = fabushi_inspect_system_settings(hudWinNum);
-
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
 
     if (self.sawSettingsWindow) {
         if (!st.running) {
@@ -1027,6 +1097,9 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
         if (self.panel.isVisible) {
             [self.panel orderOut:nil];
         }
+        if (self.sawSettingsWindow && !st.frontmost) {
+            [self stopSyncTimer];
+        }
     }
 }
 
@@ -1052,18 +1125,14 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     atomic_store(&g_hud_kind, kind);
     atomic_store(&g_hud_visible, true);
 
+    [self stopSyncTimer];
+
     // Only order on-screen once System Settings is actually on-screen & frontmost (no corner flash).
     [self syncWithSystemSettings];
 
-    [self.syncTimer invalidate];
-    __weak typeof(self) weakSelf = self;
-    self.syncTimer = [NSTimer timerWithTimeInterval:0.10
-                                            repeats:YES
-                                              block:^(NSTimer * _Nonnull timer) {
-        (void)timer;
-        [weakSelf syncWithSystemSettings];
-    }];
-    [[NSRunLoop mainRunLoop] addTimer:self.syncTimer forMode:NSRunLoopCommonModes];
+    if (self.sessionActive && (!self.sawSettingsWindow || [self isSystemSettingsFrontmost])) {
+        [self startSyncTimerIfNeeded];
+    }
 }
 
 - (void)hideHud {
@@ -1074,8 +1143,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     self.pillView.cachedSettingsFrame = NSZeroRect;
     self.pillView.cachedSettingsFrameValid = NO;
 
-    [self.syncTimer invalidate];
-    self.syncTimer = nil;
+    [self stopSyncTimer];
     if (self.panel) {
         [self.panel orderOut:nil];
     }

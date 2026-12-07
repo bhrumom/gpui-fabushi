@@ -135,7 +135,7 @@ pub(super) fn fetch_loopback_pac_candidates_uncached(
     extract_pac_candidates_from_script(body)
 }
 
-/// Checks quickly (<= 40ms, cached 3s) whether a loopback proxy URL (`127.0.0.1` / `localhost` /
+/// Checks quickly (<= 40ms, cached 30s) whether a loopback proxy URL (`127.0.0.1` / `localhost` /
 /// `[::1]`) is actively accepting TCP connections. Used to safely promote an active login-shell
 /// proxy while skipping stale/closed `~/.zshrc` proxy exports without adding latency.
 pub(super) fn is_loopback_proxy_listening(proxy_url: &str) -> bool {
@@ -233,6 +233,9 @@ pub(super) mod macos_cfnetwork {
         fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
         fn CFStringGetTypeID() -> CFTypeID;
         fn CFNumberGetTypeID() -> CFTypeID;
+        fn CFBooleanGetTypeID() -> CFTypeID;
+        fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
+        fn CFArrayGetTypeID() -> CFTypeID;
         fn CFURLGetTypeID() -> CFTypeID;
         fn CFDictionaryGetTypeID() -> CFTypeID;
 
@@ -627,6 +630,91 @@ pub(super) mod macos_cfnetwork {
         .unwrap_or_default()
     }
 
+    unsafe fn dict_bool(dict: CFDictionaryRef, key: &str) -> bool {
+        let Some(cf_key) = create_cf_string(key) else { return false; };
+        unsafe {
+            let val = CFDictionaryGetValue(dict, cf_key.0);
+            if val.is_null() { return false; }
+            let tid = CFGetTypeID(val);
+            if tid == CFNumberGetTypeID() {
+                let mut num: i32 = 0;
+                CFNumberGetValue(val, K_CF_NUMBER_SINT32_TYPE, (&mut num as *mut i32).cast()) != 0
+                    && num != 0
+            } else {
+                tid == CFBooleanGetTypeID() && CFBooleanGetValue(val) != 0
+            }
+        }
+    }
+
+    unsafe fn dict_str_by_name(dict: CFDictionaryRef, key: &str) -> Option<String> {
+        let cf_key = create_cf_string(key)?;
+        unsafe { dict_string(dict, cf_key.0) }
+    }
+
+    unsafe fn dict_port_by_name(dict: CFDictionaryRef, key: &str) -> Option<u16> {
+        let cf_key = create_cf_string(key)?;
+        unsafe { dict_port(dict, cf_key.0) }
+    }
+
+    unsafe fn dict_string_array(dict: CFDictionaryRef, key: &str) -> Vec<String> {
+        let Some(cf_key) = create_cf_string(key) else { return Vec::new(); };
+        unsafe {
+            let val = CFDictionaryGetValue(dict, cf_key.0);
+            if val.is_null() || CFGetTypeID(val) != CFArrayGetTypeID() { return Vec::new(); }
+            let count = CFArrayGetCount(val);
+            let mut out = Vec::with_capacity(count.max(0) as usize);
+            for idx in 0..count {
+                if let Some(s) = cf_string_to_rust(CFArrayGetValueAtIndex(val, idx)) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() { out.push(trimmed.to_string()); }
+                }
+            }
+            out
+        }
+    }
+
+    unsafe fn dict_proxy_endpoint(
+        dict: CFDictionaryRef,
+        enable_key: &str,
+        host_key: &str,
+        port_key: &str,
+        scheme: &str,
+    ) -> Option<String> {
+        unsafe {
+            if !dict_bool(dict, enable_key) {
+                return None;
+            }
+            let host = dict_str_by_name(dict, host_key)?;
+            let port = dict_port_by_name(dict, port_key);
+            format_os_proxy_endpoint(scheme, &host, port)
+        }
+    }
+
+    /// Reads macOS global proxy settings directly in-process via `SCDynamicStoreCopyProxies`
+    /// with zero subprocess forks (replacing `/usr/sbin/scutil --proxy`).
+    pub(crate) fn read_system_proxy_config() -> super::SystemProxyConfig {
+        let Some(dict) = OwnedCf::new(unsafe { SCDynamicStoreCopyProxies(ptr::null()) }) else {
+            return super::SystemProxyConfig::default();
+        };
+        unsafe {
+            let pac_url = if dict_bool(dict.0, "ProxyAutoConfigEnable") {
+                dict_str_by_name(dict.0, "ProxyAutoConfigURLString")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            super::SystemProxyConfig {
+                http_proxy: dict_proxy_endpoint(dict.0, "HTTPEnable", "HTTPProxy", "HTTPPort", "http"),
+                https_proxy: dict_proxy_endpoint(dict.0, "HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http"),
+                all_proxy: dict_proxy_endpoint(dict.0, "SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5h"),
+                pac_url,
+                no_proxy: dict_string_array(dict.0, "ExceptionsList"),
+                exclude_simple_hostnames: dict_bool(dict.0, "ExcludeSimpleHostnames"),
+            }
+        }
+    }
+
     /// Resolves ordered per-URL proxy candidates using native macOS SystemConfiguration +
     /// CFNetwork (honoring global proxies, per-interface Scoped VPN proxies, `ExceptionsList`,
     /// SOCKS5, and PAC URL / JavaScript auto-configuration).
@@ -644,17 +732,7 @@ pub(super) mod macos_cfnetwork {
 
 #[cfg(target_os = "macos")]
 pub(super) fn query_os_system_proxy_uncached() -> SystemProxyConfig {
-    let output = std::process::Command::new("/usr/sbin/scutil")
-        .arg("--proxy")
-        .output()
-        .or_else(|_| std::process::Command::new("scutil").arg("--proxy").output());
-    match output {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            parse_macos_scutil_proxy_output(&text)
-        }
-        _ => SystemProxyConfig::default(),
-    }
+    macos_cfnetwork::read_system_proxy_config()
 }
 
 #[cfg(target_os = "windows")]

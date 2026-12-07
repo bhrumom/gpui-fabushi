@@ -186,29 +186,20 @@ pub const TELEGRAM_WEBVIEW_PROXY_BOOT_JS: &str = r#"
       } catch (e) {}
     });
     var visualDirtyTimer = null;
-    var emitVisualDirtyNow = function() {
-      if (visualDirtyTimer !== null) {
-        clearTimeout(visualDirtyTimer);
-        visualDirtyTimer = null;
-      }
-      postBridgeEvent('__gpui_visual_dirty', {});
-    };
+    var lastVisualDirtyAt = 0;
     var notifyVisualDirty = function() {
       if (visualDirtyTimer !== null) return;
+      var now = Date.now();
+      var delay = Math.max(1500, 1500 - (now - lastVisualDirtyAt));
       visualDirtyTimer = setTimeout(function() {
         visualDirtyTimer = null;
+        lastVisualDirtyAt = Date.now();
         postBridgeEvent('__gpui_visual_dirty', {});
-      }, 400);
+      }, delay);
     };
-    window.addEventListener('click', notifyVisualDirty, { passive: true, capture: true });
-    window.addEventListener('scroll', notifyVisualDirty, { passive: true, capture: true });
-    window.addEventListener('keyup', notifyVisualDirty, { passive: true, capture: true });
     window.addEventListener('hashchange', notifyVisualDirty, { passive: true });
     window.addEventListener('popstate', notifyVisualDirty, { passive: true });
-    window.addEventListener('blur', emitVisualDirtyNow, { passive: true });
-    if (document.documentElement) {
-      document.documentElement.addEventListener('mouseleave', emitVisualDirtyNow, { passive: true });
-    }
+    window.addEventListener('blur', notifyVisualDirty, { passive: true });
   }
 })();
 "#;
@@ -3600,6 +3591,57 @@ impl Drop for SnapshotInFlightGuard<'_> {
     }
 }
 
+struct OwnedSnapshotInFlightGuard(Arc<SharedWebViewState>);
+
+impl Drop for OwnedSnapshotInFlightGuard {
+    fn drop(&mut self) {
+        self.0.snapshot_in_flight.store(false, Ordering::Release);
+    }
+}
+
+struct BgraSnapshotPostProcessJob {
+    shared: Arc<SharedWebViewState>,
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+    in_flight_guard: OwnedSnapshotInFlightGuard,
+}
+
+static BGRA_SNAPSHOT_WORKER_TX: LazyLock<std::sync::mpsc::SyncSender<BgraSnapshotPostProcessJob>> =
+    LazyLock::new(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<BgraSnapshotPostProcessJob>(4);
+        let _ = std::thread::Builder::new()
+            .name("fabushi-wk-bgra-snap".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _guard = job.in_flight_guard;
+                    if !job.shared.alive.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let mut bgra = job.bgra;
+                    if !crate::views::app_shell::webview_occlusion::bgra8_has_visible_pixels(&bgra)
+                    {
+                        continue;
+                    }
+                    crate::views::app_shell::webview_occlusion::unpremultiply_bgra8_in_place(
+                        &mut bgra,
+                    );
+                    if !job.shared.alive.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if let Ok(mut slot) = job.shared.pending_bgra_snapshot.lock() {
+                        *slot = Some(WkWebViewBgraSnapshot {
+                            width: job.width,
+                            height: job.height,
+                            bgra,
+                        });
+                    }
+                    let _ = job.shared.wakeup_tx.send(());
+                }
+            });
+        tx
+    });
+
 unsafe extern "C" fn bgra_snapshot_completion_invoke(
     blk_ptr: *mut c_void,
     ns_image: *mut Object,
@@ -3664,18 +3706,18 @@ unsafe extern "C" fn bgra_snapshot_completion_invoke(
         };
         CGContextDrawImage(ctx, rect, cg_img);
         CGContextRelease(ctx);
-        if !crate::views::app_shell::webview_occlusion::bgra8_has_visible_pixels(&bgra) {
-            return;
-        }
-        crate::views::app_shell::webview_occlusion::unpremultiply_bgra8_in_place(&mut bgra);
-        if let Ok(mut slot) = state.shared.pending_bgra_snapshot.lock() {
-            *slot = Some(WkWebViewBgraSnapshot {
+        // Transfer `snapshot_in_flight` ownership to the background worker so CPU pixel scanning
+        // and unpremultiplication never stall the AppKit main thread.
+        if !state.completed.swap(true, Ordering::AcqRel) {
+            let job = BgraSnapshotPostProcessJob {
+                shared: Arc::clone(&state.shared),
                 width: width as u32,
                 height: height as u32,
                 bgra,
-            });
+                in_flight_guard: OwnedSnapshotInFlightGuard(Arc::clone(&state.shared)),
+            };
+            let _ = BGRA_SNAPSHOT_WORKER_TX.try_send(job);
         }
-        let _ = state.shared.wakeup_tx.send(());
     });
 }
 
@@ -4110,6 +4152,7 @@ pub struct EmbeddedWkWebView {
     bring_to_front_on_show: bool,
     is_hidden: bool,
     last_frame: Option<(f64, f64, f64, f64)>,
+    last_alpha: Option<f64>,
     last_zoom: Option<f64>,
 }
 
@@ -4287,12 +4330,9 @@ impl EmbeddedWkWebView {
                 }
             }
 
-            if config.inject_observer_scripts {
-                let recorder_boot_source = if config.enable_dom_recorder {
-                    format!("window.__gpuiDomRecorderEnabled = true;\n{WK_DOM_RECORDER_JS}")
-                } else {
-                    format!("window.__gpuiDomRecorderEnabled = false;\n{WK_DOM_RECORDER_JS}")
-                };
+            if config.inject_observer_scripts && config.enable_dom_recorder {
+                let recorder_boot_source =
+                    format!("window.__gpuiDomRecorderEnabled = true;\n{WK_DOM_RECORDER_JS}");
                 let rec_js = alloc_nsstring(&recorder_boot_source);
                 let rec_script: *mut Object = msg_send![script_cls, alloc];
                 let rec_script: *mut Object = msg_send![
@@ -4306,7 +4346,9 @@ impl EmbeddedWkWebView {
                     let _: () = msg_send![ucc, addUserScript: rec_script];
                     let _: () = msg_send![rec_script, release];
                 }
+            }
 
+            if config.inject_observer_scripts && !config.inject_telegram_proxy {
                 let obs_js = alloc_nsstring(FABUSHI_OBSERVER_BOOT_JS);
                 let obs_script: *mut Object = msg_send![script_cls, alloc];
                 let obs_script: *mut Object = msg_send![
@@ -4596,6 +4638,7 @@ impl EmbeddedWkWebView {
                         || config.require_isolated_data_store,
                     is_hidden: true,
                     last_frame: None,
+                    last_alpha: Some(1.0),
                     last_zoom: None,
                 },
                 notify_rx,
@@ -4838,11 +4881,17 @@ impl EmbeddedWkWebView {
     }
 
     pub fn set_dom_recording(&self, enabled: bool) {
-        self.shared
+        let prev = self
+            .shared
             .dom_recording_enabled
-            .store(enabled, Ordering::Release);
-        let flag = if enabled { "true" } else { "false" };
-        self.evaluate_js(&format!("window.__gpuiDomRecorderEnabled = {flag};"));
+            .swap(enabled, Ordering::AcqRel);
+        if enabled {
+            self.evaluate_js(&format!(
+                "window.__gpuiDomRecorderEnabled = true;\n{WK_DOM_RECORDER_JS}"
+            ));
+        } else if prev {
+            self.evaluate_js("window.__gpuiDomRecorderEnabled = false;");
+        }
     }
 
     pub fn is_dom_recording(&self) -> bool {
@@ -4897,6 +4946,32 @@ impl EmbeddedWkWebView {
             .store(false, Ordering::Release);
     }
 
+    fn apply_host_visibility_state(&self, visible: bool) {
+        if self.webview.is_null() {
+            return;
+        }
+        unsafe {
+            let responds_suspend: BOOL = msg_send![
+                self.webview,
+                respondsToSelector: sel!(setAllMediaPlaybackSuspended:completionHandler:)
+            ];
+            if responds_suspend != NO {
+                let suspend: BOOL = if visible { NO } else { YES };
+                let _: () = msg_send![
+                    self.webview,
+                    setAllMediaPlaybackSuspended: suspend
+                    completionHandler: ptr::null_mut::<c_void>()
+                ];
+            }
+        }
+        let vis_js = if visible {
+            "(function(){try{window.dispatchEvent(new CustomEvent('fabushi:host-visibility',{detail:{visible:true}}));}catch(_){}})();"
+        } else {
+            "(function(){try{window.dispatchEvent(new CustomEvent('fabushi:host-visibility',{detail:{visible:false}}));}catch(_){}})();"
+        };
+        self.evaluate_js(vis_js);
+    }
+
     pub fn set_hidden(&mut self, hidden: bool) {
         if self.webview.is_null() {
             return;
@@ -4922,6 +4997,7 @@ impl EmbeddedWkWebView {
                 let flag: BOOL = YES;
                 let _: () = msg_send![self.webview, setHidden: flag];
             }
+            self.apply_host_visibility_state(false);
             self.restore_parent_first_responder();
             return;
         }
@@ -4932,53 +5008,18 @@ impl EmbeddedWkWebView {
                 let flag: BOOL = NO;
                 let _: () = msg_send![self.webview, setHidden: flag];
             }
+            self.apply_host_visibility_state(true);
         }
         if !self.shared.allow_first_responder.load(Ordering::Acquire) {
             self.restore_parent_first_responder();
         }
     }
 
-    /// Parks the WebView at a 1x1 near-transparent live frame during Floating PiP mode so
-    /// macOS does not throttle JS timers/WASM while hidden from the main full-screen overlay.
+    /// Parks the WebView cleanly hidden and media-suspended during Floating PiP mode so
+    /// macOS WebKit throttles idle timers/rAF to 0% CPU/GPU while keeping `evaluateJavaScript:`
+    /// available for on-demand WebMCP calls.
     pub fn park_for_pip(&mut self) {
-        if self.webview.is_null() || self.parent_ns_view.is_null() {
-            return;
-        }
-        let was_allowed = self
-            .shared
-            .allow_first_responder
-            .swap(false, Ordering::AcqRel);
-        let was_ignoring_hit = self.shared.ignore_hit_test.swap(true, Ordering::AcqRel);
-        self.shared
-            .became_first_responder
-            .store(false, Ordering::Release);
-        if !self.is_hidden
-            && self.last_frame == Some((0.0, 0.0, 1.0, 1.0))
-            && !was_allowed
-            && was_ignoring_hit
-        {
-            self.restore_parent_first_responder();
-            return;
-        }
-        self.blur_active_dom_element();
-        self.restore_parent_first_responder();
-        unsafe {
-            let rect = CgRect {
-                origin: CgPoint { x: 0.0, y: 0.0 },
-                size: CgSize {
-                    width: 1.0,
-                    height: 1.0,
-                },
-            };
-            let _: () = msg_send![self.webview, setFrame: rect];
-            let alpha: f64 = 0.01;
-            let _: () = msg_send![self.webview, setAlphaValue: alpha];
-            let flag: BOOL = NO;
-            let _: () = msg_send![self.webview, setHidden: flag];
-            self.is_hidden = false;
-            self.last_frame = Some((0.0, 0.0, 1.0, 1.0));
-        }
-        self.restore_parent_first_responder();
+        self.set_hidden(true);
     }
 
     /// Synchronizes child `WKWebView` frame and visibility against GPUI canvas `bounds` (top-left origin).
@@ -5035,7 +5076,10 @@ impl EmbeddedWkWebView {
                 self.last_frame = Some(next_tuple);
             }
             let alpha: f64 = 1.0;
-            let _: () = msg_send![self.webview, setAlphaValue: alpha];
+            if self.last_alpha != Some(alpha) {
+                let _: () = msg_send![self.webview, setAlphaValue: alpha];
+                self.last_alpha = Some(alpha);
+            }
             if frame_changed || was_hidden_or_parked {
                 let _: () = msg_send![self.webview, setNeedsLayout: YES];
                 let _: () = msg_send![self.webview, setNeedsDisplay: YES];

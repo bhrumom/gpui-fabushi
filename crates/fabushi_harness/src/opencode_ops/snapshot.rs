@@ -6,14 +6,36 @@ use super::sha256_hex;
 use chrono::Utc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use thiserror::Error;
 
 pub const DEFAULT_PACK_INTERVAL_SECS: u64 = 600;
 pub const EMPTY_GIT_TREE_ID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+static INITIALIZED_SHADOW_REPOS: OnceLock<Mutex<HashSet<(PathBuf, PathBuf)>>> = OnceLock::new();
+static SHADOW_DIR_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+
+fn initialized_shadow_repos() -> &'static Mutex<HashSet<(PathBuf, PathBuf)>> {
+    INITIALIZED_SHADOW_REPOS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn shared_op_lock_for(shadow_dir: &Path) -> Arc<Mutex<()>> {
+    let mut map = SHADOW_DIR_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock();
+    if let Some(existing) = map.get(shadow_dir).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if map.len() >= 256 {
+        map.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(shadow_dir.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -146,7 +168,7 @@ pub struct ShadowSnapshotEngine {
     worktree: PathBuf,
     shadow_dir: PathBuf,
     init_guard: Mutex<bool>,
-    op_lock: Mutex<()>,
+    op_lock: Arc<Mutex<()>>,
     staged_reverts: Mutex<HashMap<String, StagedRevertState>>,
     session_baselines: Mutex<HashMap<String, String>>,
 }
@@ -160,13 +182,14 @@ impl ShadowSnapshotEngine {
         let (data_dir, project_id) = (data_dir.into(), project_id.into());
         let worktree = canonical_worktree(&worktree.into());
         let shadow_dir = compute_shadow_dir(&data_dir, &project_id, &worktree);
+        let op_lock = shared_op_lock_for(&shadow_dir);
         Self {
             data_dir,
             project_id,
             worktree,
             shadow_dir,
             init_guard: Mutex::new(false),
-            op_lock: Mutex::new(()),
+            op_lock,
             staged_reverts: Mutex::new(HashMap::new()),
             session_baselines: Mutex::new(HashMap::new()),
         }
@@ -190,8 +213,16 @@ impl ShadowSnapshotEngine {
 
     pub fn ensure_repo(&self) -> Result<bool, SnapshotError> {
         if !self.is_git_worktree() { return Ok(false); }
+        let repo_ready = self.shadow_dir.join("HEAD").is_file()
+            && self.shadow_dir.join("objects").is_dir();
+        let cache_key = (self.worktree.clone(), self.shadow_dir.clone());
+        if repo_ready && initialized_shadow_repos().lock().contains(&cache_key) {
+            *self.init_guard.lock() = true;
+            return Ok(true);
+        }
         let mut initialized = self.init_guard.lock();
-        if *initialized && self.shadow_dir.join("HEAD").is_file() && self.shadow_dir.join("objects").is_dir() {
+        if *initialized && repo_ready {
+            initialized_shadow_repos().lock().insert(cache_key);
             return Ok(true);
         }
         std::fs::create_dir_all(&self.shadow_dir).map_err(|e| SnapshotError::IoError {
@@ -214,6 +245,11 @@ impl ShadowSnapshotEngine {
             let _ = self.run_shadow_git(&["config", k, v]);
         }
         *initialized = true;
+        let mut cache = initialized_shadow_repos().lock();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(cache_key);
         Ok(true)
     }
 
@@ -228,8 +264,28 @@ impl ShadowSnapshotEngine {
         })
     }
 
+    /// Runs [`Self::capture`] on Tokio's blocking pool so async callers never stall runtime workers.
+    pub async fn capture_async(self) -> Result<SnapshotCapture, SnapshotError> {
+        tokio::task::spawn_blocking(move || self.capture())
+            .await
+            .map_err(|e| SnapshotError::IoError {
+                message: format!("Shadow snapshot blocking task failed: {e}"),
+            })?
+    }
+
+    /// Runs [`Self::capture`] on Tokio's blocking pool for an `Arc<ShadowSnapshotEngine>`.
+    pub async fn capture_in_blocking(self: &Arc<Self>) -> Result<SnapshotCapture, SnapshotError> {
+        let engine = Arc::clone(self);
+        tokio::task::spawn_blocking(move || engine.capture())
+            .await
+            .map_err(|e| SnapshotError::IoError {
+                message: format!("Shadow snapshot blocking task failed: {e}"),
+            })?
+    }
+
     fn capture_locked(&self) -> Result<String, SnapshotError> {
-        self.run_shadow_git(&["read-tree", "--empty"])?;
+        // Preserve Git's index stat cache by running `git add -A` incrementally without clearing
+        // the index first; `git add -A` still captures added, modified, and deleted files accurately.
         self.run_shadow_git(&["-c", "core.autocrlf=false", "add", "-A"])?;
         let out = self.run_shadow_git(&["write-tree"])?;
         let tree_id = String::from_utf8_lossy(&out).trim().to_string();

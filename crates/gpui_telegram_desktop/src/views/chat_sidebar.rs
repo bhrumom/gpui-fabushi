@@ -427,6 +427,15 @@ pub struct ChatSidebar {
         Option<(crate::views::app_shell::shell_floating_tabs::TabDragPayload, u64)>,
     /// Count of floating windows currently bound to each chat ID (for subtle contact/bot row badges).
     pub floating_window_counts_by_chat: std::collections::HashMap<u64, usize>,
+    /// Bounded render cache for [`ChatSidebar::filtered_dialogs`] keyed by a zero-alloc filter/dialog fingerprint.
+    pub(crate) filtered_dialogs_cache: std::cell::RefCell<FilteredDialogsCache>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct FilteredDialogsCache {
+    pub valid: bool,
+    pub fingerprint: u64,
+    pub indices: Vec<usize>,
 }
 
 /// Atomic JSON filename for persisted OpenBot `ChatSidebar` width & collapse state.
@@ -562,6 +571,7 @@ impl ChatSidebar {
             adaptive_compact_override: false,
             pending_drop_tab_to_chat: None,
             floating_window_counts_by_chat: std::collections::HashMap::new(),
+            filtered_dialogs_cache: std::cell::RefCell::new(FilteredDialogsCache::default()),
         }
     }
 

@@ -412,14 +412,34 @@ fn quadratic_point(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, t: f64)
 }
 
 fn push_lotus_mark(cmds: &mut Vec<CanvasDrawCmd>, cx: f64, cy: f64, radius: f64) {
-    cmds.push(CanvasDrawCmd::DrawCircle {
+    let glow_r = radius * 3.1;
+    cmds.push(CanvasDrawCmd::DrawRadialCircle {
         cx,
         cy,
-        r: radius * 2.6,
-        fill: Some("rgba(255, 215, 107, 0.33)".to_string()),
-        stroke: None,
-        line_width: 0.0,
-        blur: 8.0,
+        r: glow_r,
+        gradient: RadialGradient {
+            fx: cx,
+            fy: cy,
+            r0: 0.0,
+            cx,
+            cy,
+            r1: glow_r,
+            stops: vec![
+                ColorStop {
+                    offset: 0.0,
+                    color: "rgba(255, 215, 107, 0.36)".to_string(),
+                },
+                ColorStop {
+                    offset: 0.55,
+                    color: "rgba(255, 215, 107, 0.14)".to_string(),
+                },
+                ColorStop {
+                    offset: 1.0,
+                    color: "rgba(255, 215, 107, 0.0)".to_string(),
+                },
+            ],
+        },
+        blur: 0.0,
         alpha: 1.0,
     });
 
@@ -660,27 +680,72 @@ pub fn render_home_scene(
         let sx = ((phase * 1.7).sin() * 0.5 + 0.5) * width;
         let sy = ((phase * 1.1).cos() * 0.5 + 0.5) * height * 0.58;
         let opacity = 0.12 + ((phase * 2.3).sin() * 0.5 + 0.5) * 0.18;
-        cmds.push(CanvasDrawCmd::DrawCircle {
+        let mid_opacity = opacity * 0.45;
+        let mote_r = (1.2 + (i % 4) as f64 * 0.8) * 2.1;
+        cmds.push(CanvasDrawCmd::DrawRadialCircle {
             cx: sx,
             cy: sy,
-            r: 1.2 + (i % 4) as f64 * 0.8,
-            fill: Some(format!("rgba(255, 246, 196, {opacity:.3})")),
-            stroke: None,
-            line_width: 0.0,
-            blur: 2.0,
+            r: mote_r,
+            gradient: RadialGradient {
+                fx: sx,
+                fy: sy,
+                r0: 0.0,
+                cx: sx,
+                cy: sy,
+                r1: mote_r,
+                stops: vec![
+                    ColorStop {
+                        offset: 0.0,
+                        color: format!("rgba(255, 246, 196, {opacity:.3})"),
+                    },
+                    ColorStop {
+                        offset: 0.48,
+                        color: format!("rgba(255, 246, 196, {mid_opacity:.3})"),
+                    },
+                    ColorStop {
+                        offset: 1.0,
+                        color: "rgba(255, 246, 196, 0.0)".to_string(),
+                    },
+                ],
+            },
+            blur: 0.0,
             alpha: 1.0,
         });
     }
 
     // 3. Outer sphere glow + earth texture sphere
-    cmds.push(CanvasDrawCmd::DrawCircle {
+    let outer_glow_r = radius * 1.24;
+    cmds.push(CanvasDrawCmd::DrawRadialCircle {
         cx,
         cy,
-        r: radius * 1.08,
-        fill: Some("rgba(255, 255, 255, 0.26)".to_string()),
-        stroke: None,
-        line_width: 0.0,
-        blur: 18.0,
+        r: outer_glow_r,
+        gradient: RadialGradient {
+            fx: cx,
+            fy: cy,
+            r0: 0.0,
+            cx,
+            cy,
+            r1: outer_glow_r,
+            stops: vec![
+                ColorStop {
+                    offset: 0.0,
+                    color: "rgba(255, 255, 255, 0.28)".to_string(),
+                },
+                ColorStop {
+                    offset: 0.78,
+                    color: "rgba(255, 248, 220, 0.22)".to_string(),
+                },
+                ColorStop {
+                    offset: 0.90,
+                    color: "rgba(255, 240, 190, 0.08)".to_string(),
+                },
+                ColorStop {
+                    offset: 1.0,
+                    color: "rgba(255, 255, 255, 0.0)".to_string(),
+                },
+            ],
+        },
+        blur: 0.0,
         alpha: 1.0,
     });
     let tilt = if is_3d { state.tilt_lat_deg } else { 0.0 };
@@ -706,7 +771,7 @@ pub fn render_home_scene(
             "rgba(255, 242, 168, 0.80)".to_string()
         }),
         line_width: if is_3d { 1.6 } else { 1.2 },
-        blur: 1.5,
+        blur: 0.0,
         alpha: 1.0,
     });
 
@@ -868,14 +933,33 @@ pub fn render_home_scene(
             line_cap_round: true,
         });
 
-        cmds.push(CanvasDrawCmd::DrawCircle {
+        cmds.push(CanvasDrawCmd::DrawRadialCircle {
             cx: hx,
             cy: hy,
-            r: 4.6,
-            fill: Some("#FFFFFF".to_string()),
-            stroke: None,
-            line_width: 0.0,
-            blur: 4.0,
+            r: 8.5,
+            gradient: RadialGradient {
+                fx: hx,
+                fy: hy,
+                r0: 0.0,
+                cx: hx,
+                cy: hy,
+                r1: 8.5,
+                stops: vec![
+                    ColorStop {
+                        offset: 0.0,
+                        color: "rgba(255, 255, 255, 0.95)".to_string(),
+                    },
+                    ColorStop {
+                        offset: 0.45,
+                        color: "rgba(255, 232, 148, 0.45)".to_string(),
+                    },
+                    ColorStop {
+                        offset: 1.0,
+                        color: "rgba(255, 215, 107, 0.0)".to_string(),
+                    },
+                ],
+            },
+            blur: 0.0,
             alpha: 1.0,
         });
         cmds.push(CanvasDrawCmd::DrawCircle {
@@ -900,7 +984,7 @@ pub fn render_home_scene(
                     bold: true,
                     align: "center".to_string(),
                     shadow_color: Some("rgba(0,0,0,0.65)".to_string()),
-                    shadow_blur: 6.0,
+                    shadow_blur: 0.0,
                     alpha: 1.0,
                 });
             }
@@ -1075,6 +1159,36 @@ fn push_2d_buddha(
         blur: 0.0,
         alpha: 1.0,
     });
+    let pearl_halo_r = 13.0 * scale;
+    cmds.push(CanvasDrawCmd::DrawRadialCircle {
+        cx,
+        cy: cy + 38.0 * scale,
+        r: pearl_halo_r,
+        gradient: RadialGradient {
+            fx: cx,
+            fy: cy + 38.0 * scale,
+            r0: 0.0,
+            cx,
+            cy: cy + 38.0 * scale,
+            r1: pearl_halo_r,
+            stops: vec![
+                ColorStop {
+                    offset: 0.0,
+                    color: "rgba(255, 248, 212, 0.65)".to_string(),
+                },
+                ColorStop {
+                    offset: 0.55,
+                    color: "rgba(255, 224, 128, 0.24)".to_string(),
+                },
+                ColorStop {
+                    offset: 1.0,
+                    color: "rgba(255, 215, 0, 0.0)".to_string(),
+                },
+            ],
+        },
+        blur: 0.0,
+        alpha: 1.0,
+    });
     cmds.push(CanvasDrawCmd::DrawCircle {
         cx,
         cy: cy + 38.0 * scale,
@@ -1082,7 +1196,7 @@ fn push_2d_buddha(
         fill: Some("#FFF8D4".to_string()),
         stroke: Some("#FFD700".to_string()),
         line_width: 1.0,
-        blur: 4.0,
+        blur: 0.0,
         alpha: 1.0,
     });
 
@@ -1192,14 +1306,34 @@ fn push_2d_buddha(
             line_cap_round: true,
         });
     }
-    cmds.push(CanvasDrawCmd::DrawCircle {
+    let urna_r = 4.4 * scale;
+    cmds.push(CanvasDrawCmd::DrawRadialCircle {
         cx,
         cy: head_y - 12.0 * scale,
-        r: 2.4 * scale,
-        fill: Some("#FFFDF0".to_string()),
-        stroke: None,
-        line_width: 0.0,
-        blur: 2.0,
+        r: urna_r,
+        gradient: RadialGradient {
+            fx: cx,
+            fy: head_y - 12.0 * scale,
+            r0: 0.0,
+            cx,
+            cy: head_y - 12.0 * scale,
+            r1: urna_r,
+            stops: vec![
+                ColorStop {
+                    offset: 0.0,
+                    color: "rgba(255, 253, 240, 0.95)".to_string(),
+                },
+                ColorStop {
+                    offset: 0.5,
+                    color: "rgba(255, 242, 180, 0.42)".to_string(),
+                },
+                ColorStop {
+                    offset: 1.0,
+                    color: "rgba(255, 242, 180, 0.0)".to_string(),
+                },
+            ],
+        },
+        blur: 0.0,
         alpha: 1.0,
     });
 }
@@ -1665,14 +1799,34 @@ fn push_incense_and_offerings(
         let fx = right_x + noise_x * 2.5 * scale;
         let fy_base = offer_y - 21.0 * scale;
         let fy_tip = fy_base - (22.0 + noise_y * 3.0) * scale;
-        cmds.push(CanvasDrawCmd::DrawCircle {
+        let lamp_glow_r = 32.0 * scale;
+        cmds.push(CanvasDrawCmd::DrawRadialCircle {
             cx: right_x,
             cy: fy_base - 10.0 * scale,
-            r: 22.0 * scale,
-            fill: Some("rgba(255, 153, 0, 0.35)".to_string()),
-            stroke: None,
-            line_width: 0.0,
-            blur: 10.0,
+            r: lamp_glow_r,
+            gradient: RadialGradient {
+                fx: right_x,
+                fy: fy_base - 10.0 * scale,
+                r0: 0.0,
+                cx: right_x,
+                cy: fy_base - 10.0 * scale,
+                r1: lamp_glow_r,
+                stops: vec![
+                    ColorStop {
+                        offset: 0.0,
+                        color: "rgba(255, 175, 40, 0.42)".to_string(),
+                    },
+                    ColorStop {
+                        offset: 0.55,
+                        color: "rgba(255, 153, 0, 0.16)".to_string(),
+                    },
+                    ColorStop {
+                        offset: 1.0,
+                        color: "rgba(255, 153, 0, 0.0)".to_string(),
+                    },
+                ],
+            },
+            blur: 0.0,
             alpha: 1.0,
         });
         cmds.push(CanvasDrawCmd::DrawPath {
@@ -1834,14 +1988,34 @@ fn push_incense_and_offerings(
         });
 
         if is_burning {
-            cmds.push(CanvasDrawCmd::DrawCircle {
+            let ember_r = 9.5 * scale;
+            cmds.push(CanvasDrawCmd::DrawRadialCircle {
                 cx: sx,
                 cy: sy_tip,
-                r: 5.5 * scale,
-                fill: Some("rgba(255, 107, 26, 0.6)".to_string()),
-                stroke: None,
-                line_width: 0.0,
-                blur: 4.0,
+                r: ember_r,
+                gradient: RadialGradient {
+                    fx: sx,
+                    fy: sy_tip,
+                    r0: 0.0,
+                    cx: sx,
+                    cy: sy_tip,
+                    r1: ember_r,
+                    stops: vec![
+                        ColorStop {
+                            offset: 0.0,
+                            color: "rgba(255, 120, 32, 0.72)".to_string(),
+                        },
+                        ColorStop {
+                            offset: 0.5,
+                            color: "rgba(255, 107, 26, 0.25)".to_string(),
+                        },
+                        ColorStop {
+                            offset: 1.0,
+                            color: "rgba(255, 107, 26, 0.0)".to_string(),
+                        },
+                    ],
+                },
+                blur: 0.0,
                 alpha: 1.0,
             });
             cmds.push(CanvasDrawCmd::DrawCircle {
@@ -1860,16 +2034,36 @@ fn push_incense_and_offerings(
                 let t = (time_seconds * 0.18 + (i as f64) / 11.0 + dx * 0.006).rem_euclid(1.0);
                 let wx = sx + (t * PI * 2.0 + dx).sin() * (7.0 + t * 26.0);
                 let wy = sy_tip - t * 122.0 - (i as f64) * 3.2;
-                let wr = 2.4 + t * 9.5;
+                let wr = 2.4 + t * 9.5 + (3.0 + t * 7.0);
                 let opacity = ((1.0 - t) * 0.17 + 0.025).clamp(0.0, 0.20);
-                cmds.push(CanvasDrawCmd::DrawCircle {
+                let mid_opacity = opacity * 0.45;
+                cmds.push(CanvasDrawCmd::DrawRadialCircle {
                     cx: wx,
                     cy: wy,
                     r: wr,
-                    fill: Some(format!("rgba(235, 229, 214, {opacity:.3})")),
-                    stroke: None,
-                    line_width: 0.0,
-                    blur: 3.0 + t * 7.0,
+                    gradient: RadialGradient {
+                        fx: wx,
+                        fy: wy,
+                        r0: 0.0,
+                        cx: wx,
+                        cy: wy,
+                        r1: wr,
+                        stops: vec![
+                            ColorStop {
+                                offset: 0.0,
+                                color: format!("rgba(235, 229, 214, {opacity:.3})"),
+                            },
+                            ColorStop {
+                                offset: 0.48,
+                                color: format!("rgba(235, 229, 214, {mid_opacity:.3})"),
+                            },
+                            ColorStop {
+                                offset: 1.0,
+                                color: "rgba(235, 229, 214, 0.0)".to_string(),
+                            },
+                        ],
+                    },
+                    blur: 0.0,
                     alpha: 1.0,
                 });
             }
@@ -2020,7 +2214,7 @@ pub fn render_zen_scene(
                 },
             ],
         },
-        blur: 10.0,
+        blur: 0.0,
         alpha: 1.0,
     });
 
@@ -2033,7 +2227,7 @@ pub fn render_zen_scene(
             fill: None,
             stroke: Some("rgba(255, 242, 168, 0.66)".to_string()),
             line_width: 0.8 + i as f64 * 0.25,
-            blur: 1.5,
+            blur: 0.0,
             alpha: 1.0,
         });
     }
@@ -2051,14 +2245,34 @@ pub fn render_zen_scene(
         let ly = halo_cy + angle.sin() * base_radius;
         let lscale = 0.72 + (i % 2) as f64 * 0.18;
 
-        cmds.push(CanvasDrawCmd::DrawCircle {
+        let lotus_glow_r = 23.0 * lscale;
+        cmds.push(CanvasDrawCmd::DrawRadialCircle {
             cx: lx,
             cy: ly,
-            r: 16.0 * lscale,
-            fill: Some("rgba(255, 215, 107, 0.20)".to_string()),
-            stroke: None,
-            line_width: 0.0,
-            blur: 7.0,
+            r: lotus_glow_r,
+            gradient: RadialGradient {
+                fx: lx,
+                fy: ly,
+                r0: 0.0,
+                cx: lx,
+                cy: ly,
+                r1: lotus_glow_r,
+                stops: vec![
+                    ColorStop {
+                        offset: 0.0,
+                        color: "rgba(255, 215, 107, 0.28)".to_string(),
+                    },
+                    ColorStop {
+                        offset: 0.55,
+                        color: "rgba(255, 215, 107, 0.10)".to_string(),
+                    },
+                    ColorStop {
+                        offset: 1.0,
+                        color: "rgba(255, 215, 107, 0.0)".to_string(),
+                    },
+                ],
+            },
+            blur: 0.0,
             alpha: 1.0,
         });
 
@@ -2146,14 +2360,35 @@ pub fn render_zen_scene(
         let mx = ((phase * 1.7).sin() * 0.5 + 0.5) * width;
         let my = ((phase * 1.3).cos() * 0.5 + 0.5) * height * 0.72;
         let opacity = 0.08 + ((phase * 3.0).sin() * 0.5 + 0.5) * 0.16;
-        cmds.push(CanvasDrawCmd::DrawCircle {
+        let mid_opacity = opacity * 0.45;
+        let mote_r = (1.2 + (i % 3) as f64 * 0.9) * 2.2;
+        cmds.push(CanvasDrawCmd::DrawRadialCircle {
             cx: mx,
             cy: my,
-            r: 1.2 + (i % 3) as f64 * 0.9,
-            fill: Some(format!("rgba(255, 241, 182, {opacity:.3})")),
-            stroke: None,
-            line_width: 0.0,
-            blur: 2.0,
+            r: mote_r,
+            gradient: RadialGradient {
+                fx: mx,
+                fy: my,
+                r0: 0.0,
+                cx: mx,
+                cy: my,
+                r1: mote_r,
+                stops: vec![
+                    ColorStop {
+                        offset: 0.0,
+                        color: format!("rgba(255, 241, 182, {opacity:.3})"),
+                    },
+                    ColorStop {
+                        offset: 0.48,
+                        color: format!("rgba(255, 241, 182, {mid_opacity:.3})"),
+                    },
+                    ColorStop {
+                        offset: 1.0,
+                        color: "rgba(255, 241, 182, 0.0)".to_string(),
+                    },
+                ],
+            },
+            blur: 0.0,
             alpha: 1.0,
         });
     }

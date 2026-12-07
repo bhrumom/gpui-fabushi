@@ -35,6 +35,11 @@ pub const CARET_BLINK_HALF_PERIOD_MS: u64 = 530;
 /// Full blink cycle period (`1060ms`).
 pub const CARET_BLINK_CYCLE_MS: u64 = CARET_BLINK_HALF_PERIOD_MS * 2;
 
+/// Idle duration after which a focused caret freezes steadily visible (solid ON) with 0 Hz
+/// timer wakeups until the next typing, click, selection, or focus event calls
+/// [`notify_caret_activity`].
+pub const CARET_BLINK_IDLE_FREEZE_MS: u64 = 12_000;
+
 /// Minimum delay between scheduled blink notifications to guard against hot loops.
 const MIN_BLINK_TIMER_DELAY_MS: u64 = 16;
 
@@ -141,12 +146,18 @@ pub fn notify_caret_activity() {
 }
 
 /// Pure blink phase evaluator returning `(is_caret_visible, ms_until_next_toggle)`.
+///
+/// Once idle for at least [`CARET_BLINK_IDLE_FREEZE_MS`], returns `(true, 0)` so the caret
+/// remains steadily visible with 0 Hz wakeups until the next user activity.
 #[inline]
 pub fn compute_caret_blink_phase(now_ms: u64, last_activity_ms: u64) -> (bool, u64) {
     if now_ms <= last_activity_ms {
         return (true, CARET_BLINK_HALF_PERIOD_MS);
     }
     let elapsed = now_ms - last_activity_ms;
+    if elapsed >= CARET_BLINK_IDLE_FREEZE_MS {
+        return (true, 0);
+    }
     let cycle_pos = elapsed % CARET_BLINK_CYCLE_MS;
     if cycle_pos < CARET_BLINK_HALF_PERIOD_MS {
         let remaining = (CARET_BLINK_HALF_PERIOD_MS - cycle_pos)
@@ -216,6 +227,9 @@ pub fn evaluate_and_schedule_caret_blink(
     let now_ms = caret_monotonic_ms();
     let last_ms = LAST_CARET_ACTIVITY_MS.load(Ordering::Relaxed);
     let (visible, delay_ms) = compute_caret_blink_phase(now_ms, last_ms);
+    if delay_ms == 0 {
+        return visible;
+    }
     let win_handle = window.window_handle();
     let view_id = window.current_view();
     let key = (win_handle, view_id);
@@ -1130,6 +1144,23 @@ mod caret_blink_scheduler_tests {
         assert!(!consume_caret_blink_tick(&mut ticks, &1, gen2));
         assert!(consume_caret_blink_tick(&mut ticks, &1, gen3));
         assert!(ticks.is_empty());
+    }
+
+    #[std::prelude::v1::test]
+    fn caret_blink_freezes_solid_visible_after_idle_timeout() {
+        assert_eq!(CARET_BLINK_IDLE_FREEZE_MS, 12_000);
+        // Active period (< 12s) still blinks cleanly
+        assert_eq!(compute_caret_blink_phase(5000, 5000), (true, 530));
+        assert_eq!(compute_caret_blink_phase(5530, 5000), (false, 530));
+        // At and past idle freeze timeout -> solid visible with 0ms delay (no timer scheduled)
+        assert_eq!(
+            compute_caret_blink_phase(5000 + CARET_BLINK_IDLE_FREEZE_MS, 5000),
+            (true, 0)
+        );
+        assert_eq!(
+            compute_caret_blink_phase(5000 + CARET_BLINK_IDLE_FREEZE_MS + 60_000, 5000),
+            (true, 0)
+        );
     }
 }
 

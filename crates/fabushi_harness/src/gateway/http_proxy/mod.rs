@@ -9,22 +9,21 @@
 //!    macOS `ExceptionsList` (`NO_PROXY`), which would otherwise route `127.0.0.1` / `localhost`
 //!    through the user's HTTP proxy.
 //! 3. This module resolves process env vars + optional in-app proxy + live OS system proxy (macOS
-//!    native `CFNetworkCopyProxiesForURL` + PAC execution + `scutil --proxy` HTTP/HTTPS/SOCKS5h +
-//!    `ExceptionsList`, Windows Registry `Internet Settings` including per-protocol
-//!    `http=...;https=...;socks=...` + `AutoConfigURL` + `ProxyOverride`) + optional login-shell
-//!    proxy fallback with a short TTL cache (invalidatable on demand), unconditional loopback
-//!    safety, ordered multi-route failover candidates, custom CA support, and IPv4-preferred DNS
-//!    fallback on retry.
+//!    native `CFNetworkCopyProxiesForURL` + PAC execution + in-process `SCDynamicStoreCopyProxies`
+//!    HTTP/HTTPS/SOCKS5h + `ExceptionsList`, Windows Registry `Internet Settings` including
+//!    per-protocol `http=...;https=...;socks=...` + `AutoConfigURL` + `ProxyOverride`) + optional
+//!    login-shell proxy fallback with a TTL cache (invalidated immediately on proxy connect error
+//!    or on demand), unconditional loopback safety, ordered multi-route failover candidates, custom
+//!    CA support, and IPv4-preferred DNS fallback on retry.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-/// Short cache TTL for OS system proxy queries so toggling Clash/V2Ray/Surge/VPN takes effect
-/// immediately without restarting the desktop app, while avoiding redundant OS queries during
-/// concurrent requests.
-const SYSTEM_PROXY_CACHE_TTL: Duration = Duration::from_secs(3);
+/// Cache TTL for OS system proxy queries (invalidated immediately on proxy connect errors or
+/// explicit refresh so toggling Clash/V2Ray/Surge/VPN heals immediately without frequent re-reads).
+const SYSTEM_PROXY_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Short TTL for remembering a verified working failover route (e.g. SOCKS5h or Direct after
 /// primary HTTP proxy failed) so consecutive requests succeed on Attempt 1 without repeating
@@ -166,6 +165,12 @@ pub fn invalidate_system_proxy_cache() {
     if let Ok(mut guard) = STICKY_WORKING_ROUTES.lock() {
         guard.clear();
     }
+}
+
+/// Explicitly invalidates cached OS system proxy snapshots and sticky routes upon a proxy
+/// connection error so the retry immediately picks up freshly toggled Clash/V2Ray/VPN settings.
+pub fn note_proxy_connect_error(_target: Option<&reqwest::Url>) {
+    invalidate_system_proxy_cache();
 }
 
 /// Installs or clears an in-app proxy override (e.g. configured in Fabushi Connection Settings).

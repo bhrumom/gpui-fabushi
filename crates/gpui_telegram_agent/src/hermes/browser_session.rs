@@ -319,11 +319,15 @@ impl OriginApprovalGate {
         }
 
         loop {
-            // Register the Notify waiter BEFORE inspecting `entry.decision` so a concurrent
-            // `resolve()` calling `notify_waiters()` can never be lost between check and await.
+            // Register both Notify waiters BEFORE inspecting decision/cancellation so concurrent
+            // `resolve()` or turn cancellation can never be lost between check and await.
             let notified = entry.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+
+            let cancel_notified = super::cancel_signal_notify().notified();
+            tokio::pin!(cancel_notified);
+            cancel_notified.as_mut().enable();
 
             if let Some(dec) = entry.decision.lock().clone() {
                 return Ok((approval_id, dec));
@@ -333,16 +337,10 @@ impl OriginApprovalGate {
                     "Origin approval '{approval_id}' cancelled"
                 )));
             }
-            if let Some(cancel) = cancellation {
+            if cancellation.is_some() {
                 tokio::select! {
                     _ = notified => {}
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                        if cancel.load(Ordering::SeqCst) {
-                            return Err(BotBrowserError::ControlCancelled(format!(
-                                "Origin approval '{approval_id}' cancelled"
-                            )));
-                        }
-                    }
+                    _ = cancel_notified => {}
                 }
             } else {
                 notified.await;

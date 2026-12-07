@@ -190,11 +190,16 @@ pub fn spawn_background_loop_worker(state: &Arc<FabushiServerState>) {
     let notify = Arc::clone(&state.loop_notify);
     let shutdown = Arc::clone(&state.loop_shutdown);
     tokio::spawn(async move {
+        let mut stall_backoff_ms: u64 = 0;
         while !shutdown.load(Ordering::Acquire) {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let Some(st) = weak.upgrade() else {
                 break;
             };
-            let _ = process_due_loop_jobs_once(&st).await;
+            let processed = process_due_loop_jobs_once(&st).await;
             let next_due_opt = {
                 let conn = st.db_lock();
                 storage::next_active_loop_due_ms(&conn).ok().flatten()
@@ -203,16 +208,30 @@ pub fn spawn_background_loop_worker(state: &Arc<FabushiServerState>) {
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
-            let sleep_dur = match next_due_opt {
-                Some(due_ms) => {
-                    let delta_ms = due_ms.saturating_sub(now_epoch_ms()).clamp(50, 30_000);
-                    Duration::from_millis(delta_ms as u64)
+            match next_due_opt {
+                None => {
+                    stall_backoff_ms = 0;
+                    notified.await;
                 }
-                None => Duration::from_secs(30),
-            };
-            tokio::select! {
-                _ = notify.notified() => {},
-                _ = tokio::time::sleep(sleep_dur) => {},
+                Some(due_ms) => {
+                    let now_ms = now_epoch_ms();
+                    let raw_delta_ms = due_ms.saturating_sub(now_ms);
+                    let wait_ms = if raw_delta_ms <= 0 && processed == 0 {
+                        stall_backoff_ms = if stall_backoff_ms == 0 {
+                            250
+                        } else {
+                            (stall_backoff_ms.saturating_mul(2)).min(30_000)
+                        };
+                        stall_backoff_ms
+                    } else {
+                        stall_backoff_ms = 0;
+                        raw_delta_ms.clamp(50, 86_400_000) as u64
+                    };
+                    tokio::select! {
+                        _ = notified => {},
+                        _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {},
+                    }
+                }
             }
         }
     });

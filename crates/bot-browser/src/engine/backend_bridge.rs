@@ -1640,6 +1640,7 @@ impl SessionTransportFactory for CefEngineSessionFactory {
             if let Some(h) = host {
                 h.set_tab_unthrottled(tab_id, false);
                 h.close_tab(tab_id);
+                h.schedule_idle_shutdown_if_empty();
             }
         }
         Ok(())

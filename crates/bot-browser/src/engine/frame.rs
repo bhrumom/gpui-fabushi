@@ -203,6 +203,7 @@ pub mod mach_pipe {
 
     const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
     const MACH_MSG_TYPE_PORT_SEND: u8 = 17;
+    const MACH_MSG_TYPE_COPY_SEND: u32 = 19;
     const MACH_MSG_TYPE_MAKE_SEND: u32 = 20;
     const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
     const MACH_PORT_DEAD: MachPort = u32::MAX;
@@ -210,8 +211,15 @@ pub mod mach_pipe {
     const MACH_PORT_LIMITS_INFO: i32 = 1;
     const MACH_PORT_LIMITS_INFO_COUNT: u32 = 1;
     const MACH_PORT_QLIMIT_BOOST: u32 = 32;
+    const MACH_SEND_MSG: i32 = 0x0000_0001;
     const MACH_RCV_MSG: i32 = 0x0000_0002;
+    const MACH_SEND_TIMEOUT: i32 = 0x0000_0010;
     const MACH_RCV_TIMEOUT: i32 = 0x0000_0100;
+    const MACH_MSG_TIMEOUT_NONE: u32 = 0;
+    const MACH_RCV_INVALID_NAME: KernReturn = 0x1000_4002;
+    const MACH_RCV_PORT_DIED: KernReturn = 0x1000_4006;
+    const MACH_RCV_PORT_CHANGED: KernReturn = 0x1000_4007;
+    const MACH_WAKE_MSG_ID: i32 = 0x5741_4B45;
     const TASK_BOOTSTRAP_PORT: i32 = 4;
     const K_IOSURFACE_LOCK_READ_ONLY: u32 = 0x0000_0001;
 
@@ -332,24 +340,45 @@ pub mod mach_pipe {
         }
     }
 
-    /// Reads one Mach frame descriptor from `recv_port` with the given timeout (`0` = non-blocking poll).
-    fn recv_one_frame_msg(recv_port: MachPort, timeout_ms: u32) -> Option<(u64, u64, MachPort)> {
+    enum RecvFrameOutcome {
+        Frame(u64, u64, MachPort),
+        EmptyOrWake,
+        PortClosed,
+    }
+
+    /// Reads one Mach frame descriptor from `recv_port`.
+    /// Passing `None` blocks indefinitely (`MACH_MSG_TIMEOUT_NONE`) for 0.00 Hz idle wakeups;
+    /// passing `Some(0)` performs a non-blocking poll to drain queued bursts.
+    fn recv_one_frame_msg(recv_port: MachPort, timeout_ms: Option<u32>) -> RecvFrameOutcome {
         let mut buf = FrameRecvMsg::default();
+        let (option, timeout) = match timeout_ms {
+            Some(ms) => (MACH_RCV_MSG | MACH_RCV_TIMEOUT, ms),
+            None => (MACH_RCV_MSG, MACH_MSG_TIMEOUT_NONE),
+        };
         let kr = unsafe {
             mach_msg(
                 &mut buf.msg.header,
-                MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                option,
                 0,
                 std::mem::size_of::<FrameRecvMsg>() as u32,
                 recv_port,
-                timeout_ms,
+                timeout,
                 0,
             )
         };
         if kr != 0 {
-            return None;
+            if matches!(
+                kr,
+                MACH_RCV_INVALID_NAME | MACH_RCV_PORT_DIED | MACH_RCV_PORT_CHANGED
+            ) {
+                return RecvFrameOutcome::PortClosed;
+            }
+            return RecvFrameOutcome::EmptyOrWake;
         }
         let is_complex = (buf.msg.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0;
+        if !is_complex && buf.msg.header.msgh_id == MACH_WAKE_MSG_ID {
+            return RecvFrameOutcome::EmptyOrWake;
+        }
         let port = buf.msg.port_desc.name;
         let valid_desc = is_complex
             && buf.msg.body.msgh_descriptor_count >= 1
@@ -359,9 +388,34 @@ pub mod mach_pipe {
             && port != MACH_PORT_DEAD;
         if !valid_desc {
             unsafe { mach_msg_destroy(&mut buf.msg.header) };
-            return None;
+            return RecvFrameOutcome::EmptyOrWake;
         }
-        Some((buf.msg.tab_id, buf.msg.frame_id, port))
+        RecvFrameOutcome::Frame(buf.msg.tab_id, buf.msg.frame_id, port)
+    }
+
+    /// Sends a 0-payload empty Mach wake message to `recv_port` using our send right with
+    /// non-blocking `MACH_SEND_TIMEOUT = 0` so `Drop` unblocks `mach_msg` immediately and can
+    /// never deadlock even if the port queue is already full.
+    fn send_wake_msg(recv_port: MachPort) {
+        let mut header = MachMsgHeader {
+            msgh_bits: MACH_MSG_TYPE_COPY_SEND,
+            msgh_size: std::mem::size_of::<MachMsgHeader>() as u32,
+            msgh_remote_port: recv_port,
+            msgh_local_port: 0,
+            msgh_voucher_port: 0,
+            msgh_id: MACH_WAKE_MSG_ID,
+        };
+        unsafe {
+            let _ = mach_msg(
+                &mut header,
+                MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                std::mem::size_of::<MachMsgHeader>() as u32,
+                0,
+                0,
+                0,
+                0,
+            );
+        }
     }
 
     pub struct MachReceiver {
@@ -418,11 +472,18 @@ pub mod mach_pipe {
                 .name("fabushi-browser-mach".into())
                 .spawn(move || {
                     let mut latest_by_tab: HashMap<u64, (u64, MachPort)> = HashMap::new();
-                    while !stop_flag.load(Ordering::Relaxed) {
-                        let Some((tab_id, frame_id, port)) = recv_one_frame_msg(recv_port, 100)
-                        else {
-                            continue;
+                    while !stop_flag.load(Ordering::Acquire) {
+                        let (tab_id, frame_id, port) = match recv_one_frame_msg(recv_port, None) {
+                            RecvFrameOutcome::Frame(t, f, p) => (t, f, p),
+                            RecvFrameOutcome::EmptyOrWake => continue,
+                            RecvFrameOutcome::PortClosed => break,
                         };
+                        if stop_flag.load(Ordering::Acquire) {
+                            unsafe {
+                                let _ = mach_port_deallocate(mach_task_self(), port);
+                            }
+                            break;
+                        }
                         latest_by_tab.clear();
                         latest_by_tab.insert(tab_id, (frame_id, port));
 
@@ -430,14 +491,29 @@ pub mod mach_pipe {
                         // copied the prior frame, drop superseded IOSurface ports immediately
                         // without locking or copying them so we never fall behind or stall CEF.
                         for _ in 0..64 {
-                            let Some((t_id, f_id, p)) = recv_one_frame_msg(recv_port, 0) else {
+                            if stop_flag.load(Ordering::Acquire) {
                                 break;
+                            }
+                            let (t_id, f_id, p) = match recv_one_frame_msg(recv_port, Some(0)) {
+                                RecvFrameOutcome::Frame(t, f, p) => (t, f, p),
+                                RecvFrameOutcome::EmptyOrWake | RecvFrameOutcome::PortClosed => {
+                                    break;
+                                }
                             };
                             if let Some((_, old_port)) = latest_by_tab.insert(t_id, (f_id, p)) {
                                 unsafe {
                                     let _ = mach_port_deallocate(mach_task_self(), old_port);
                                 }
                             }
+                        }
+
+                        if stop_flag.load(Ordering::Acquire) {
+                            for (_, (_, p)) in latest_by_tab.drain() {
+                                unsafe {
+                                    let _ = mach_port_deallocate(mach_task_self(), p);
+                                }
+                            }
+                            break;
                         }
 
                         for (t_id, (f_id, p)) in latest_by_tab.drain() {
@@ -469,19 +545,22 @@ pub mod mach_pipe {
                                     let bpr = IOSurfaceGetBytesPerRow(surface_ptr);
                                     let base = IOSurfaceGetBaseAddress(surface_ptr);
                                     let row_bytes = w.saturating_mul(4);
-                                    let res = if !base.is_null()
-                                        && w > 0
-                                        && h > 0
-                                        && bpr >= row_bytes
-                                        && w <= 16384
-                                        && h <= 16384
-                                    {
-                                        let mut bgra = vec![0u8; row_bytes * h];
+                                    let total_bytes = row_bytes.checked_mul(h);
+                                    let res = if let Some(total_bytes) = total_bytes.filter(|&n| {
+                                        !base.is_null()
+                                            && w > 0
+                                            && h > 0
+                                            && bpr >= row_bytes
+                                            && w <= 16384
+                                            && h <= 16384
+                                            && n > 0
+                                    }) {
+                                        let mut bgra = Vec::<u8>::with_capacity(total_bytes);
                                         if bpr == row_bytes {
                                             std::ptr::copy_nonoverlapping(
                                                 base,
                                                 bgra.as_mut_ptr(),
-                                                row_bytes * h,
+                                                total_bytes,
                                             );
                                         } else {
                                             for row in 0..h {
@@ -490,6 +569,8 @@ pub mod mach_pipe {
                                                 std::ptr::copy_nonoverlapping(src, dst, row_bytes);
                                             }
                                         }
+                                        // SAFETY: all `0..total_bytes` were written above.
+                                        bgra.set_len(total_bytes);
                                         Some((w as u32, h as u32, bgra))
                                     } else {
                                         None
@@ -525,7 +606,8 @@ pub mod mach_pipe {
 
     impl Drop for MachReceiver {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
+            self.stop.store(true, Ordering::Release);
+            send_wake_msg(self.recv_port);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }

@@ -3652,30 +3652,35 @@ pub(crate) async fn spawn_chrome_cdp_process(
     if let Some(err_stream) = stderr {
         let tail_ref = Arc::clone(&stderr_tail);
         tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
+            use tokio::io::AsyncBufReadExt;
             const MAX_STDERR_LINE_BYTES: usize = 4096;
             let mut reader = BufReader::new(err_stream);
             let mut tx_opt = Some(ws_tx);
             let mut buf = Vec::with_capacity(256);
             loop {
                 buf.clear();
-                let mut total = 0usize;
                 let mut eof = false;
                 loop {
-                    let mut byte = [0u8; 1];
-                    match reader.read(&mut byte).await {
-                        Ok(0) => {
+                    match reader.fill_buf().await {
+                        Ok([]) => {
                             eof = true;
                             break;
                         }
-                        Ok(_) => {
-                            if byte[0] == b'\n' {
+                        Ok(available) => {
+                            let (take_len, found_nl) =
+                                match available.iter().position(|&b| b == b'\n') {
+                                    Some(pos) => (pos, true),
+                                    None => (available.len(), false),
+                                };
+                            let remaining = MAX_STDERR_LINE_BYTES.saturating_sub(buf.len());
+                            if remaining > 0 && take_len > 0 {
+                                let copy_len = take_len.min(remaining);
+                                buf.extend_from_slice(&available[..copy_len]);
+                            }
+                            reader.consume(if found_nl { take_len + 1 } else { take_len });
+                            if found_nl {
                                 break;
                             }
-                            if total < MAX_STDERR_LINE_BYTES {
-                                buf.push(byte[0]);
-                            }
-                            total += 1;
                         }
                         Err(_) => {
                             eof = true;

@@ -385,6 +385,7 @@ pub struct BotBrowserOrchestrator {
     sandboxes: Arc<RwLock<HashMap<String, Arc<SessionSandbox>>>>,
     host_facts: Arc<RwLock<HashMap<String, Arc<HostFactsCollector>>>>,
     reaper_running: Arc<std::sync::atomic::AtomicBool>,
+    reaper_notify: Arc<Notify>,
     event_tx: broadcast::Sender<BotBrowserEvent>,
     wakeup_tx: broadcast::Sender<TaskWakeup>,
 }
@@ -436,6 +437,7 @@ impl BotBrowserOrchestrator {
             sandboxes: Arc::new(RwLock::new(HashMap::new())),
             host_facts: Arc::new(RwLock::new(HashMap::new())),
             reaper_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reaper_notify: Arc::new(Notify::new()),
             event_tx,
             wakeup_tx,
         }
@@ -567,13 +569,20 @@ impl BotBrowserOrchestrator {
 
     /// Releases one pin acquired via [`Self::pin_session`].
     pub fn unpin_session(&self, session_id: &str) {
-        let mut guard = self.pinned_sessions.write();
-        if let Some(count) = guard.get_mut(session_id) {
-            if *count <= 1 {
-                guard.remove(session_id);
-            } else {
-                *count -= 1;
+        let mut unpinned = false;
+        {
+            let mut guard = self.pinned_sessions.write();
+            if let Some(count) = guard.get_mut(session_id) {
+                if *count <= 1 {
+                    guard.remove(session_id);
+                    unpinned = true;
+                } else {
+                    *count -= 1;
+                }
             }
+        }
+        if unpinned {
+            self.reaper_notify.notify_one();
         }
     }
 
@@ -627,8 +636,82 @@ impl BotBrowserOrchestrator {
         self.cards.read().len()
     }
 
-    /// Lazily spawns an idle-session reaper while at least one browser session is open.
-    /// Automatically exits as soon as all sessions are closed (zero idle wakeups).
+    /// Computes whether the session table is empty, the earliest millisecond wait across reapable
+    /// (unpinned, unattached, non-awaiting) sessions (`None` when all live sessions are protected),
+    /// and the active `CefEngineHost` (if any) so the reaper can park on `Notify` + `watch` with
+    /// 0.00 Hz idle wakeups until a session detaches/unpins.
+    async fn compute_next_reap_wait_ms(
+        sessions_arc: &Mutex<HashMap<String, SessionState>>,
+        cards_arc: &RwLock<HashMap<String, ActiveCardEntry>>,
+        pinned_arc: &RwLock<HashMap<String, usize>>,
+        idle_ttl: Duration,
+    ) -> (bool, Option<u64>, Option<Arc<crate::engine::CefEngineHost>>) {
+        let ttl_ms = idle_ttl.as_millis().min(u64::MAX as u128) as u64;
+        let now_ms = Utc::now().timestamp_millis();
+        let active_awaiting: std::collections::HashSet<String> = cards_arc
+            .read()
+            .values()
+            .filter(|entry| entry.payload.status() == AssistCardStatus::AwaitingUser)
+            .map(|entry| entry.payload.session_id().to_string())
+            .collect();
+        let pinned_ids: std::collections::HashSet<String> = pinned_arc
+            .read()
+            .iter()
+            .filter(|(_, count)| **count > 0)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+
+        let guard = sessions_arc.lock().await;
+        if guard.is_empty() {
+            return (true, None, None);
+        }
+
+        let mut earliest_wait_ms: Option<u64> = None;
+        let mut first_cef_host: Option<Arc<crate::engine::CefEngineHost>> = None;
+
+        for (sid, state) in guard.iter() {
+            let cef_target = state.bridge.transport().cef_surface_target();
+            if first_cef_host.is_none() {
+                if let Some((ref host, _)) = cef_target {
+                    first_cef_host = Some(Arc::clone(host));
+                }
+            }
+            if active_awaiting.contains(sid) || pinned_ids.contains(sid) {
+                continue;
+            }
+            let transport_wait_ms = match cef_target {
+                Some((host, tab_id)) => match host.tab_idle_reap_wait_ms(tab_id, idle_ttl) {
+                    Some(wait) => wait,
+                    None => continue,
+                },
+                None => {
+                    if state.bridge.transport().is_pinned_or_user_active(idle_ttl) {
+                        continue;
+                    }
+                    0
+                }
+            };
+            let bridge_wait_ms = if state.bridge.is_atomic_fill_active() {
+                ttl_ms
+            } else {
+                let elapsed_ms = now_ms
+                    .saturating_sub(state.bridge.last_activity_ms())
+                    .max(0) as u64;
+                ttl_ms.saturating_sub(elapsed_ms)
+            };
+            let session_wait_ms = bridge_wait_ms.max(transport_wait_ms);
+            earliest_wait_ms = Some(
+                earliest_wait_ms.map_or(session_wait_ms, |prev| prev.min(session_wait_ms)),
+            );
+        }
+
+        (false, earliest_wait_ms, first_cef_host)
+    }
+
+    /// Lazily spawns an exact-deadline idle-session reaper while at least one browser session is
+    /// open. Sleeps directly until the earliest reapable session expiry, parks completely on
+    /// `Notify` + CEF state watch (0.00 Hz wakeups) when all live sessions are UI-attached or
+    /// pinned, and exits automatically once all sessions are closed.
     fn maybe_spawn_idle_reaper(&self) {
         let idle_ttl = self.config.idle_session_ttl;
         if idle_ttl.is_zero() {
@@ -647,6 +730,7 @@ impl BotBrowserOrchestrator {
             )
             .is_err()
         {
+            self.reaper_notify.notify_one();
             return;
         }
         let sessions_weak = Arc::downgrade(&self.sessions);
@@ -658,11 +742,15 @@ impl BotBrowserOrchestrator {
         let allows_weak = Arc::downgrade(&self.session_allowed_origins);
         let factory = Arc::clone(&self.transport_factory);
         let running = Arc::clone(&self.reaper_running);
-        let check_interval = (idle_ttl / 4).clamp(Duration::from_millis(50), Duration::from_secs(30));
+        let notify = Arc::clone(&self.reaper_notify);
 
         handle.spawn(async move {
+            let mut watched_cef: Option<(usize, tokio::sync::watch::Receiver<u64>)> = None;
             loop {
-                tokio::time::sleep(check_interval).await;
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
                 let (
                     Some(sessions_arc),
                     Some(session_init_locks_arc),
@@ -683,19 +771,19 @@ impl BotBrowserOrchestrator {
                     running.store(false, std::sync::atomic::Ordering::Release);
                     break;
                 };
-                let _ = Self::reap_idle_sessions_inner(
+
+                if let Some((_, ref mut rx)) = watched_cef {
+                    let _ = rx.borrow_and_update();
+                }
+
+                let (is_empty, earliest_wait_ms, cef_host_opt) = Self::compute_next_reap_wait_ms(
                     &sessions_arc,
-                    &session_init_locks_arc,
-                    &session_backends_arc,
                     &cards_arc,
                     &pinned_arc,
-                    &sandboxes_arc,
-                    &allows_arc,
-                    &factory,
                     idle_ttl,
                 )
                 .await;
-                let is_empty = sessions_arc.lock().await.is_empty();
+
                 if is_empty {
                     running.store(false, std::sync::atomic::Ordering::Release);
                     // Re-check after clearing flag to avoid racing with a concurrent insert.
@@ -712,6 +800,97 @@ impl BotBrowserOrchestrator {
                         continue;
                     }
                     break;
+                }
+
+                if let Some(host) = cef_host_opt {
+                    let ptr_key = Arc::as_ptr(&host) as usize;
+                    if watched_cef.as_ref().is_none_or(|(k, _)| *k != ptr_key) {
+                        watched_cef = Some((ptr_key, host.subscribe_state()));
+                        continue;
+                    }
+                } else {
+                    watched_cef = None;
+                }
+
+                match earliest_wait_ms {
+                    Some(0) => {
+                        let closed = Self::reap_idle_sessions_inner(
+                            &sessions_arc,
+                            &session_init_locks_arc,
+                            &session_backends_arc,
+                            &cards_arc,
+                            &pinned_arc,
+                            &sandboxes_arc,
+                            &allows_arc,
+                            &factory,
+                            idle_ttl,
+                        )
+                        .await;
+                        if closed.is_empty() {
+                            let backoff = Duration::from_millis(50);
+                            let mut clear_watched = false;
+                            if let Some((_, ref mut rx)) = watched_cef {
+                                tokio::select! {
+                                    _ = &mut notified => {},
+                                    res = rx.changed() => {
+                                        if res.is_err() {
+                                            clear_watched = true;
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(backoff) => {},
+                                }
+                            } else {
+                                tokio::select! {
+                                    _ = &mut notified => {},
+                                    _ = tokio::time::sleep(backoff) => {},
+                                }
+                            }
+                            if clear_watched {
+                                watched_cef = None;
+                            }
+                        }
+                    }
+                    Some(wait_ms) => {
+                        let target = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+                        let mut clear_watched = false;
+                        if let Some((_, ref mut rx)) = watched_cef {
+                            tokio::select! {
+                                _ = &mut notified => {},
+                                res = rx.changed() => {
+                                    if res.is_err() {
+                                        clear_watched = true;
+                                    }
+                                }
+                                _ = tokio::time::sleep_until(target) => {},
+                            }
+                        } else {
+                            tokio::select! {
+                                _ = &mut notified => {},
+                                _ = tokio::time::sleep_until(target) => {},
+                            }
+                        }
+                        if clear_watched {
+                            watched_cef = None;
+                        }
+                    }
+                    None => {
+                        let mut clear_watched = false;
+                        if let Some((_, ref mut rx)) = watched_cef {
+                            tokio::select! {
+                                _ = &mut notified => {},
+                                res = rx.changed() => {
+                                    if res.is_err() {
+                                        clear_watched = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            notified.await;
+                        }
+                        if clear_watched {
+                            watched_cef = None;
+                        }
+                    }
                 }
             }
         });
@@ -1178,6 +1357,7 @@ impl BotBrowserOrchestrator {
         self.session_allowed_origins.write().remove(session_id);
 
         if let Some(state) = removed {
+            self.reaper_notify.notify_one();
             if let Some((host, tab_id)) = state.bridge.transport().cef_surface_target() {
                 host.unbind_tab_sandbox(tab_id);
             }
@@ -3053,6 +3233,9 @@ impl BotBrowserOrchestrator {
         saved_account_hint: Option<String>,
         redirected_url: Option<String>,
     ) {
+        if status != AssistCardStatus::AwaitingUser {
+            self.reaper_notify.notify_one();
+        }
         let _ = self.event_tx.send(BotBrowserEvent::UpdateCardStatus {
             card_id: card_id.to_string(),
             chat_id,
@@ -3062,6 +3245,12 @@ impl BotBrowserOrchestrator {
             saved_account_hint,
             redirected_url,
         });
+    }
+}
+
+impl Drop for BotBrowserOrchestrator {
+    fn drop(&mut self) {
+        self.reaper_notify.notify_waiters();
     }
 }
 

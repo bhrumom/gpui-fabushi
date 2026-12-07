@@ -2,8 +2,8 @@
 
 use fabushi_miniapp::scene_math::{normalize_longitude, shortest_longitude_delta};
 
-pub const GLOBE_COLS: usize = 48;
-pub const GLOBE_ROWS: usize = 36;
+pub const GLOBE_COLS: usize = 20;
+pub const GLOBE_ROWS: usize = 14;
 
 fn inv_project_disc(
     nx: f64,
@@ -22,7 +22,70 @@ fn inv_project_disc(
     (lat, lon)
 }
 
-/// Computes equirectangular texture slice rects (`[sx, sy, sw, sh, dx, dy, dw, dh]`,
+/// Fast 2D globe texture projection emitting only 1-2 clipped equirectangular scroll rects
+/// (`[sx, sy, sw, sh, dx, dy, dw, dh]` with `sx/sy/sw/sh` normalized in `[0, 1]`) instead of
+/// hundreds of per-cell blits.
+pub fn compute_globe_2d_slices(
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    rot_lon_deg: f64,
+    out: &mut Vec<f32>,
+) -> usize {
+    out.clear();
+    if radius <= 1.0 || !radius.is_finite() {
+        return 0;
+    }
+
+    let u_center = (normalize_longitude(rot_lon_deg) + 180.0) / 360.0;
+    let sw = 0.5_f64;
+    let sx = (u_center - sw * 0.5).rem_euclid(1.0);
+    let dx = cx - radius;
+    let dy = cy - radius;
+    let dw = 2.0 * radius;
+    let dh = 2.0 * radius;
+
+    if sx + sw <= 1.0 {
+        out.extend_from_slice(&[
+            sx as f32,
+            0.0_f32,
+            sw as f32,
+            1.0_f32,
+            dx as f32,
+            dy as f32,
+            dw as f32,
+            dh as f32,
+        ]);
+        1
+    } else {
+        let first_w = (1.0 - sx).max(1.0 / 1024.0);
+        let first_ratio = (first_w / sw).clamp(0.0, 1.0);
+        let second_w = (sw - first_w).max(1.0 / 1024.0);
+        out.extend_from_slice(&[
+            sx as f32,
+            0.0_f32,
+            first_w as f32,
+            1.0_f32,
+            dx as f32,
+            dy as f32,
+            (dw * first_ratio + 0.75) as f32,
+            dh as f32,
+        ]);
+        out.extend_from_slice(&[
+            0.0_f32,
+            0.0_f32,
+            second_w as f32,
+            1.0_f32,
+            (dx + dw * first_ratio) as f32,
+            dy as f32,
+            (dw * (1.0 - first_ratio)) as f32,
+            dh as f32,
+        ]);
+        2
+    }
+}
+
+/// Computes equirectangular 3D spherical texture slice rects (`[sx, sy, sw, sh, dx, dy, dw, dh]`,
 /// with `sx/sy/sw/sh` normalized in `[0, 1]`) in pure Rust so JS performs zero trig.
 pub fn compute_globe_slices(
     cx: f64,
@@ -46,14 +109,14 @@ pub fn compute_globe_slices(
 
     for col in 0..GLOBE_COLS {
         let x0 = -radius + col as f64 * cell_w;
-        let x1 = x0 + cell_w + 0.85;
+        let x1 = x0 + cell_w + 1.0;
         let nx0 = (x0 / radius).clamp(-0.995, 0.995);
         let nx1 = ((x0 + cell_w) / radius).clamp(-0.995, 0.995);
         let mid_x = ((nx0 + nx1) * 0.5).clamp(-0.995, 0.995);
 
         for row in 0..GLOBE_ROWS {
             let y0 = -radius + row as f64 * cell_h;
-            let y1 = y0 + cell_h + 0.85;
+            let y1 = y0 + cell_h + 1.0;
             let ny0 = -(y0 / radius).clamp(-0.995, 0.995);
             let ny1 = -((y0 + cell_h) / radius).clamp(-0.995, 0.995);
             let mid_y = ((ny0 + ny1) * 0.5).clamp(-0.995, 0.995);

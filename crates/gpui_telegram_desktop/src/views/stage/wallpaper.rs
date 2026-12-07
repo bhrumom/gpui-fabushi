@@ -325,19 +325,11 @@ pub fn render_syncing_workspace_placeholder(
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            pill.with_animation(
-                "stage-syncing-workspace-pulse",
-                Animation::new(std::time::Duration::from_millis(1200))
-                    .repeat()
-                    .with_easing(pulsating_between(0.50, 1.0)),
-                |el, delta| el.opacity(delta),
-            ),
-        )
+        .child(pill.opacity(0.86))
         .into_any_element()
 }
 
-/// Telegram-style animated skeleton chat bubbles displayed while an uncached chat's history
+/// Telegram-style skeleton chat bubbles displayed while an uncached chat's history
 /// is loading from the server, preventing false "No messages here yet..." flashes.
 pub fn render_loading_history_skeleton(
     palette: &TdesktopThemePalette,
@@ -386,6 +378,7 @@ pub fn render_loading_history_skeleton(
         .flex_col()
         .justify_end()
         .gap(px(10.0))
+        .opacity(0.84)
         .children(bubbles.into_iter().map(move |(is_out, bw, l1, l2, fade)| {
             let bg = if is_out { outgoing_bg } else { incoming_bg };
             let line_col = if is_out { line_out } else { line_in };
@@ -418,13 +411,6 @@ pub fn render_loading_history_skeleton(
                         }),
                 )
         }))
-        .with_animation(
-            "stage-history-skeleton-pulse",
-            Animation::new(std::time::Duration::from_millis(1200))
-                .repeat()
-                .with_easing(pulsating_between(0.48, 1.0)),
-            |el, delta| el.opacity(delta),
-        )
         .into_any_element()
 }
 

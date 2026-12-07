@@ -13,7 +13,7 @@
     #scene{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none}
     #hud{position:relative;flex:1;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none;padding:12px 14px 8px;z-index:2;overflow-y:auto}
     .pe{pointer-events:auto}.row{display:flex;align-items:center;gap:8px}.col{display:flex;flex-direction:column;gap:8px}.wrap{display:flex;flex-wrap:wrap;gap:6px}.sp{justify-content:space-between}.grow{flex:1;min-width:0}
-    .glass{background:rgba(15,20,32,.68);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border:1px solid var(--border);border-radius:18px;box-shadow:0 8px 28px rgba(0,0,0,.35)}
+    .glass{background:rgba(14,19,31,.88);border:1px solid var(--border);border-radius:18px;box-shadow:0 6px 20px rgba(0,0,0,.32)}
     .pill{display:inline-flex;align-items:center;gap:5px;padding:6px 11px;border-radius:999px;background:rgba(11,14,20,.65);border:1px solid var(--border);color:var(--text);font-size:12px;font-weight:600;cursor:pointer}
     .seg{display:inline-flex;padding:3px;border-radius:999px;background:rgba(0,0,0,.36);border:1px solid var(--border)}
     .seg button{border:0;background:transparent;color:rgba(232,234,246,.72);padding:5px 12px;border-radius:999px;font-size:12px;font-weight:700;cursor:pointer}
@@ -35,10 +35,10 @@
     .zen-num{font-size:52px;font-weight:800;color:var(--zen);line-height:1}
     .prog{height:5px;background:rgba(255,255,255,.15);border-radius:999px;overflow:hidden}.prog>i{display:block;height:100%;background:linear-gradient(90deg,var(--purple),var(--gold))}
     .card{padding:14px;border-radius:16px;background:var(--glass);border:1px solid var(--border)}.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-    #tabs{position:relative;z-index:3;display:flex;height:62px;background:rgba(16,20,32,.86);backdrop-filter:blur(16px);border-top:1px solid var(--border)}
+    #tabs{position:relative;z-index:3;display:flex;height:62px;background:rgba(14,18,30,.94);border-top:1px solid var(--border)}
     #tabs button{flex:1;border:0;background:transparent;color:rgba(232,234,246,.65);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:11px;font-weight:600;cursor:pointer}
     #tabs button.on{color:var(--gold);background:rgba(123,31,162,.24)}
-    #sheet{position:fixed;inset:0;z-index:10;background:rgba(5,7,12,.68);backdrop-filter:blur(6px);display:none;align-items:flex-end;justify-content:center}#sheet.open{display:flex}
+    #sheet{position:fixed;inset:0;z-index:10;background:rgba(5,7,12,.78);display:none;align-items:flex-end;justify-content:center}#sheet.open{display:flex}
     .sheet-card{width:100%;max-width:520px;max-height:84vh;display:flex;flex-direction:column;gap:10px;padding:16px;border-radius:22px 22px 0 0;background:#161922;border-top:1px solid var(--border);overflow:hidden}
     .scroll{overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:8px;min-height:0}
     #toast{position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:20;background:rgba(20,24,36,.95);border:1px solid var(--gold);color:#fff;padding:9px 16px;border-radius:999px;font-size:12.5px;font-weight:600;display:none;max-width:90%;text-align:center}
@@ -485,10 +485,11 @@
   const enc = new TextEncoder(), dec = new TextDecoder(), imgs = {};
   ['earth_texture.jpg', 'home_world_lightfield.webp', 'zen_room_backdrop_2d.webp'].forEach(n => {
     const im = new Image();
+    im.onload = () => { if (wasm && lastVm) requestStaticRedraw(); };
     im.src = resolveAssetUrl('assets/' + n, '/api/v1/fabushi-miniapp/assets/' + n);
     imgs[n] = im;
   });
-  let wasm = null, lastVm = null, bootError = null, lastUiRev = -1, lastSheetKey = '', lastTab = '', editRec = null, composing = false;
+  let wasm = null, lastVm = null, lastLiveMetrics = null, bootError = null, lastUiRev = -1, lastSheetKey = '', lastRegListKey = '', lastTab = '', editRec = null, composing = false;
 
   const h = (tag, props, ...kids) => {
     const el = document.createElement(tag);
@@ -504,7 +505,7 @@
   };
   function readResult(ptr) { const len = wasm.fabushi_wasm_result_len(), s = dec.decode(new Uint8Array(wasm.memory.buffer, ptr, len)); wasm.wasm_dealloc(ptr, len); return JSON.parse(s); }
   function callStr(fn, str) { const b = enc.encode(str), p = wasm.wasm_alloc(b.length); new Uint8Array(wasm.memory.buffer, p, b.length).set(b); const out = wasm[fn](p, b.length); wasm.wasm_dealloc(p, b.length); return readResult(out); }
-  const dispatch = cmd => applyResult(callStr('fabushi_wasm_dispatch', typeof cmd === 'string' ? cmd : JSON.stringify(cmd)));
+  const dispatch = cmd => { markInteraction(); return applyResult(callStr('fabushi_wasm_dispatch', typeof cmd === 'string' ? cmd : JSON.stringify(cmd))); };
   const applyGrad = (g, rad) => { const cg = rad ? ctx.createRadialGradient(g.fx, g.fy, g.r0, g.cx, g.cy, g.r1) : ctx.createLinearGradient(g.x0, g.y0, g.x1, g.y1); g.stops.forEach(s => cg.addColorStop(s.offset, s.color)); return cg; };
 
   function drawCanvas(cmds) {
@@ -512,7 +513,7 @@
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(hPx * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(hPx * dpr); }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, hPx);
     for (const c of cmds) {
-      ctx.save(); if (c.alpha != null && c.alpha < 1) ctx.globalAlpha = c.alpha; if (c.blur > 0 && 'filter' in ctx) ctx.filter = `blur(${c.blur}px)`;
+      ctx.save(); if (c.alpha != null && c.alpha < 1) ctx.globalAlpha = c.alpha;
       if (c.cmd === 'draw_background_image') {
         const im = imgs[c.asset]; if (im && im.complete && im.naturalWidth) { const sc = Math.max(c.w / im.naturalWidth, c.h / im.naturalHeight), dw = im.naturalWidth * sc, dh = im.naturalHeight * sc; ctx.drawImage(im, c.x + (c.w - dw) / 2, c.y + (c.h - dh) / 2, dw, dh); }
       } else if (c.cmd === 'draw_globe_texture_sphere') {
@@ -530,7 +531,15 @@
       } else if (c.cmd === 'draw_linear_rect') {
         ctx.fillStyle = c.gradient ? applyGrad(c.gradient, false) : (c.fill || '#000'); ctx.beginPath(); if (c.corner_radius > 0 && ctx.roundRect) ctx.roundRect(c.x, c.y, c.w, c.h, c.corner_radius); else ctx.rect(c.x, c.y, c.w, c.h); ctx.fill();
       } else if (c.cmd === 'draw_radial_circle') { ctx.fillStyle = applyGrad(c.gradient, true); ctx.beginPath(); ctx.arc(c.cx, c.cy, c.r, 0, 6.2831853); ctx.fill();
-      } else if (c.cmd === 'draw_circle') { ctx.beginPath(); ctx.arc(c.cx, c.cy, c.r, 0, 6.2831853); if (c.fill) { ctx.fillStyle = c.fill; ctx.fill(); } if (c.stroke) { ctx.strokeStyle = c.stroke; ctx.lineWidth = c.line_width || 1; ctx.stroke(); }
+      } else if (c.cmd === 'draw_circle') {
+        if (c.blur > 0 && c.fill && !c.stroke) {
+          const outerR = c.r + c.blur;
+          const rg = ctx.createRadialGradient(c.cx, c.cy, 0, c.cx, c.cy, outerR);
+          rg.addColorStop(0, c.fill); rg.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = rg; ctx.beginPath(); ctx.arc(c.cx, c.cy, outerR, 0, 6.2831853); ctx.fill();
+        } else {
+          ctx.beginPath(); ctx.arc(c.cx, c.cy, c.r, 0, 6.2831853); if (c.fill) { ctx.fillStyle = c.fill; ctx.fill(); } if (c.stroke) { ctx.strokeStyle = c.stroke; ctx.lineWidth = c.line_width || 1; ctx.stroke(); }
+        }
       } else if (c.cmd === 'draw_ellipse') { ctx.beginPath(); ctx.ellipse(c.cx, c.cy, c.rx, c.ry, c.rotation || 0, 0, 6.2831853); if (c.fill) { ctx.fillStyle = c.fill; ctx.fill(); } if (c.stroke) { ctx.strokeStyle = c.stroke; ctx.lineWidth = c.line_width || 1; ctx.stroke(); }
       } else if (c.cmd === 'draw_line') { if (c.line_cap_round) ctx.lineCap = 'round'; ctx.strokeStyle = c.gradient ? applyGrad(c.gradient, false) : (c.stroke || '#fff'); ctx.lineWidth = c.line_width || 1; ctx.beginPath(); ctx.moveTo(c.x0, c.y0); ctx.lineTo(c.x1, c.y1); ctx.stroke();
       } else if (c.cmd === 'draw_path') {
@@ -542,8 +551,9 @@
         ctx.beginPath(); ctx.moveTo(c.points[0][0], c.points[0][1]); for (let i = 1; i < c.points.length; i++) ctx.lineTo(c.points[i][0], c.points[i][1]);
         ctx.closePath(); ctx.fillStyle = c.fill; ctx.fill(); if (c.stroke) { ctx.strokeStyle = c.stroke; ctx.lineWidth = c.line_width || .6; ctx.stroke(); }
       } else if (c.cmd === 'draw_text') {
-        ctx.font = `${c.bold ? '700 ' : ''}${c.font_size || 12}px sans-serif`; ctx.textAlign = c.align || 'left'; ctx.fillStyle = c.color || '#fff';
-        if (c.shadow_color) { ctx.shadowColor = c.shadow_color; ctx.shadowBlur = c.shadow_blur || 4; } ctx.fillText(c.text, c.x, c.y);
+        ctx.font = `${c.bold ? '700 ' : ''}${c.font_size || 12}px sans-serif`; ctx.textAlign = c.align || 'left';
+        if (c.shadow_color) { ctx.fillStyle = c.shadow_color; ctx.fillText(c.text, c.x, c.y + 1); }
+        ctx.fillStyle = c.color || '#fff'; ctx.fillText(c.text, c.x, c.y);
       }
       ctx.restore();
     }
@@ -663,6 +673,8 @@
   };
 
   let lastReportedStatus = '', lastStatusPushAt = 0;
+  const setTextIfChanged = (el, next) => { if (el && el.textContent !== next) el.textContent = next; };
+  const setWidthIfChanged = (el, next) => { if (el && el.style.width !== next) el.style.width = next; };
   function syncLiveMetrics(vm) {
     if (vm && vm.is_transferring && vm.is_looping && activeLoopMaxRounds > 0 && vm.loop_count > activeLoopMaxRounds) {
       activeLoopMaxRounds = 0;
@@ -673,13 +685,13 @@
       activeLoopIntervalSecs = 0;
     }
     const byId = id => document.getElementById(id), s = vm.strings;
-    const oh = byId('online-home-pill'); if (oh) oh.textContent = isOfflineFappMode() ? `🪷 离线禅境 · ${vm.global_sent_count} 国` : `${s.online_global_prefix} ${vm.online_global_sending_count}`;
-    const xt = byId('xfer-title'); if (xt) xt.textContent = `${vm.is_current_material_completed ? '已完成' : '正在发送'}《${vm.current_sending_scripture}》`;
-    const xs = byId('xfer-stat'); if (xs) xs.textContent = `${vm.global_sent_count} 国 · ${vm.global_data_sent_formatted}`;
-    const xb = byId('xfer-sub'); if (xb) xb.textContent = `发送到 ${vm.current_sending_country}${vm.is_looping ? ` · 第 ${vm.loop_count} 轮${activeLoopMaxRounds > 0 ? '/' + activeLoopMaxRounds : ''}` : ''}${vm.is_field_energy_mode ? ` · 场能 ${vm.field_broadcast_count}` : ''}${vm.is_local_loopback_enabled ? ` · 转经轮 ${vm.loopback_count}` : ''}`;
-    const xp = byId('xfer-prog-bar'); if (xp) xp.style.width = `${Math.round(vm.current_country_progress * 100)}%`;
-    const oz = byId('online-zen-pill'); if (oz) oz.textContent = `🧘 ${vm.online_zen_room_count}`;
-    const zt = byId('zen-timer'); if (zt) zt.textContent = `⏱ ${vm.session_duration_formatted}`;
+    setTextIfChanged(byId('online-home-pill'), isOfflineFappMode() ? `🪷 离线禅境 · ${vm.global_sent_count} 国` : `${s.online_global_prefix} ${vm.online_global_sending_count}`);
+    setTextIfChanged(byId('xfer-title'), `${vm.is_current_material_completed ? '已完成' : '正在发送'}《${vm.current_sending_scripture}》`);
+    setTextIfChanged(byId('xfer-stat'), `${vm.global_sent_count} 国 · ${vm.global_data_sent_formatted}`);
+    setTextIfChanged(byId('xfer-sub'), `发送到 ${vm.current_sending_country}${vm.is_looping ? ` · 第 ${vm.loop_count} 轮${activeLoopMaxRounds > 0 ? '/' + activeLoopMaxRounds : ''}` : ''}${vm.is_field_energy_mode ? ` · 场能 ${vm.field_broadcast_count}` : ''}${vm.is_local_loopback_enabled ? ` · 转经轮 ${vm.loopback_count}` : ''}`);
+    setWidthIfChanged(byId('xfer-prog-bar'), `${Math.round(vm.current_country_progress * 100)}%`);
+    setTextIfChanged(byId('online-zen-pill'), `🧘 ${vm.online_zen_room_count}`);
+    setTextIfChanged(byId('zen-timer'), `⏱ ${vm.session_duration_formatted}`);
     const snap = snapshotSummary(), nowMs = Date.now();
     if (snap && snap.status_text !== lastReportedStatus && (nowMs - lastStatusPushAt >= 800 || !snap.status_text)) {
       lastReportedStatus = snap.status_text;
@@ -769,24 +781,38 @@
     [['home', '🌍', s.tab_home], ['zen_room', '🧘', s.tab_zen], ['profile', '👤', s.tab_profile]].forEach(([id, ic, lbl]) => tabsEl.append(h('button', { class: vm.active_tab === id ? 'on' : '', 'data-tab': id, onClick: () => dispatch({ type: 'select_tab', tab: id }) }, h('span', { text: ic }), h('span', { text: lbl }))));
   }
 
-  function renderSheet(vm) {
+  function renderSheet(vm, uiRev = lastUiRev) {
     const s = vm.strings, modal = vm.is_region_selector_open ? 'reg' : vm.is_leaderboard_open ? 'lb' : vm.is_practice_leaderboard_open ? 'plb' : vm.is_practice_selector_open ? 'psel' : vm.is_sutra_reader_open ? 'read' : vm.is_reflection_open ? 'refl' : vm.is_practice_records_open ? 'rec' : vm.is_membership_open ? 'vip' : vm.is_edit_profile_open ? 'prof' : '';
-    sheetEl.classList.toggle('open', !!modal); if (!modal) { lastSheetKey = ''; sheetEl.innerHTML = ''; return; }
-    if (modal === 'reg') {
-      if (lastSheetKey !== 'reg') {
-        lastSheetKey = 'reg'; sheetEl.innerHTML = '';
-        sheetEl.append(h('div', { class: 'sheet-card' }, h('div', { class: 'row sp' }, h('strong', { text: '地区选择 (245+ 节点)' }), h('button', { class: 'btn btn-gold', text: '完成', onClick: () => dispatch({ type: 'open_region_selector', open: false }) })), h('input', { id: 'region-q', class: 'inp', placeholder: '搜索国家或代码', value: vm.region_search_query, onInput: e => dispatch({ type: 'set_region_search_query', query: e.target.value }) }), h('div', { id: 'reg-list', class: 'scroll' })));
-      }
-      const list = document.getElementById('reg-list');
-      if (list) {
-        list.innerHTML = '';
-        const rowTile = (lbl, sub, on, fn) => h('div', { class: 'card row sp', style: on ? 'border-color:#FFD700;cursor:pointer' : 'cursor:pointer', onClick: fn }, h('div', null, h('div', { text: lbl }), h('div', { style: 'font-size:11px;opacity:.65', text: sub })), h('span', { text: on ? '✅' : '⬜' }));
-        list.append(rowTile('🌍 全球 (ALL)', '全部国家节点发送', vm.country_list.includes('ALL'), () => dispatch({ type: 'toggle_region_all', selected: !vm.country_list.includes('ALL') })), rowTile('📡 本地场能', '向周围广播经文能量', vm.is_field_energy_mode, () => dispatch({ type: 'set_field_energy_mode', enabled: !vm.is_field_energy_mode })), rowTile((vm.can_use_3d ? '☸️ ' : '🔒 ') + '本地转经轮', vm.can_use_3d ? '本地回环独立运行' : '会员专享', vm.is_local_loopback_enabled, () => dispatch({ type: 'set_local_loopback_enabled', enabled: !vm.is_local_loopback_enabled })));
-        vm.region_countries.forEach(c => list.append(rowTile(`${c.name_zh} (${c.code})`, `${c.name_en} · ${c.continent}`, c.selected, () => dispatch({ type: 'toggle_region_country', code: c.code }))));
+    if (!modal) {
+      if (lastSheetKey !== '' || lastRegListKey !== '' || sheetEl.classList.contains('open') || sheetEl.childNodes.length > 0) {
+        lastSheetKey = '';
+        lastRegListKey = '';
+        sheetEl.classList.remove('open');
+        sheetEl.innerHTML = '';
       }
       return;
     }
-    const key = `${modal}:${vm.ui_revision}:${editRec ? editRec.id : ''}`; if (key === lastSheetKey) return;
+    if (!sheetEl.classList.contains('open')) sheetEl.classList.add('open');
+    if (modal === 'reg') {
+      if (lastSheetKey !== 'reg') {
+        lastSheetKey = 'reg'; lastRegListKey = ''; sheetEl.innerHTML = '';
+        sheetEl.append(h('div', { class: 'sheet-card' }, h('div', { class: 'row sp' }, h('strong', { text: '地区选择 (245+ 节点)' }), h('button', { class: 'btn btn-gold', text: '完成', onClick: () => dispatch({ type: 'open_region_selector', open: false }) })), h('input', { id: 'region-q', class: 'inp', placeholder: '搜索国家或代码', value: vm.region_search_query, onInput: e => dispatch({ type: 'set_region_search_query', query: e.target.value }) }), h('div', { id: 'reg-list', class: 'scroll' })));
+      }
+      const regKey = `${uiRev}:${vm.region_search_query}:${(vm.country_list || []).join(',')}:${vm.is_field_energy_mode}:${vm.is_local_loopback_enabled}:${vm.can_use_3d}`;
+      if (regKey !== lastRegListKey) {
+        lastRegListKey = regKey;
+        const list = document.getElementById('reg-list');
+        if (list) {
+          list.innerHTML = '';
+          const rowTile = (lbl, sub, on, fn) => h('div', { class: 'card row sp', style: on ? 'border-color:#FFD700;cursor:pointer' : 'cursor:pointer', onClick: fn }, h('div', null, h('div', { text: lbl }), h('div', { style: 'font-size:11px;opacity:.65', text: sub })), h('span', { text: on ? '✅' : '⬜' }));
+          list.append(rowTile('🌍 全球 (ALL)', '全部国家节点发送', vm.country_list.includes('ALL'), () => dispatch({ type: 'toggle_region_all', selected: !vm.country_list.includes('ALL') })), rowTile('📡 本地场能', '向周围广播经文能量', vm.is_field_energy_mode, () => dispatch({ type: 'set_field_energy_mode', enabled: !vm.is_field_energy_mode })), rowTile((vm.can_use_3d ? '☸️ ' : '🔒 ') + '本地转经轮', vm.can_use_3d ? '本地回环独立运行' : '会员专享', vm.is_local_loopback_enabled, () => dispatch({ type: 'set_local_loopback_enabled', enabled: !vm.is_local_loopback_enabled })));
+          vm.region_countries.forEach(c => list.append(rowTile(`${c.name_zh} (${c.code})`, `${c.name_en} · ${c.continent}`, c.selected, () => dispatch({ type: 'toggle_region_country', code: c.code }))));
+        }
+      }
+      return;
+    }
+    lastRegListKey = '';
+    const key = `${modal}:${uiRev}:${editRec ? editRec.id : ''}`; if (key === lastSheetKey) return;
     lastSheetKey = key; sheetEl.innerHTML = '';
     const hdr = (t, closeCmd, extra) => h('div', { class: 'row sp' }, h('strong', { style: 'font-size:16px', text: t }), h('div', { class: 'row' }, extra, h('button', { class: 'btn', text: '关闭', onClick: () => dispatch(closeCmd) })));
     if (modal === 'lb' || modal === 'plb') {
@@ -807,7 +833,7 @@
       const rS = h('input', { class: 'inp', placeholder: '功课名称', value: editRec ? editRec.sutra_name : (vm.locked_practice?.title || '心经') }), rC = h('input', { class: 'inp', type: 'number', value: String(editRec ? editRec.chant_count : 1) }), rD = h('input', { class: 'inp', type: 'number', value: String(editRec ? editRec.duration_minutes : 15) }), rN = h('input', { class: 'inp', placeholder: '心得备注(可选)', value: editRec?.notes || '' }), today = new Date().toISOString().slice(0, 10);
       sheetEl.append(h('div', { class: 'sheet-card' }, hdr(s.practice_records_title, { type: 'open_practice_records', open: false }), h('div', { class: 'card row sp', text: `今日 ${vm.practice_stats.today_count} 遍 · 累计 ${vm.practice_stats.total_count} 遍 · ${vm.practice_stats.total_duration_minutes} 分钟` }),
         h('div', { class: 'card col' }, h('div', { class: 'row' }, rS, rC, rD), h('div', { class: 'row' }, rN, h('button', { class: 'btn btn-gold', text: editRec ? '保存修改' : '补录功课', onClick: () => { const p = { sutra_name: rS.value, chant_count: +rC.value || 1, duration_minutes: +rD.value || 0, record_date: editRec?.record_date || today, local_time: editRec?.local_time || '08:00', notes: rN.value || null }; dispatch(editRec ? { type: 'update_practice_record', id: editRec.id, ...p } : { type: 'add_practice_record', ...p }); editRec = null; } }))),
-        h('div', { class: 'scroll' }, vm.practice_records.map(r => h('div', { class: 'card row sp' }, h('div', { class: 'grow' }, h('strong', { text: `${r.sutra_name} · ${r.chant_count} 遍` }), h('div', { style: 'font-size:11px;opacity:.7', text: `${r.record_date} ${r.local_time} · ${r.duration_minutes} 分钟${r.notes ? ' · ' + r.notes : ''}` })), h('div', { class: 'row' }, h('button', { class: 'btn', text: '编辑', onClick: () => { editRec = r; lastSheetKey = ''; renderSheet(vm); } }), h('button', { class: 'btn btn-red', text: '删除', onClick: () => dispatch({ type: 'delete_practice_record', id: r.id }) })))))
+        h('div', { class: 'scroll' }, vm.practice_records.map(r => h('div', { class: 'card row sp' }, h('div', { class: 'grow' }, h('strong', { text: `${r.sutra_name} · ${r.chant_count} 遍` }), h('div', { style: 'font-size:11px;opacity:.7', text: `${r.record_date} ${r.local_time} · ${r.duration_minutes} 分钟${r.notes ? ' · ' + r.notes : ''}` })), h('div', { class: 'row' }, h('button', { class: 'btn', text: '编辑', onClick: () => { editRec = r; lastSheetKey = ''; renderSheet(vm, lastUiRev); } }), h('button', { class: 'btn btn-red', text: '删除', onClick: () => dispatch({ type: 'delete_practice_record', id: r.id }) })))))
       ));
     } else if (modal === 'vip') {
       sheetEl.append(h('div', { class: 'sheet-card' }, hdr(s.membership_title, { type: 'open_membership', open: false }), h('div', { class: 'scroll' }, vm.membership_plans.map(pl => h('div', { class: 'card col', style: pl.recommended ? 'border-color:#FFD700' : '' }, h('div', { class: 'row sp' }, h('strong', { text: `${pl.name} (${pl.duration_label})` }), h('strong', { style: 'color:#FFD700', text: pl.price })), h('div', { style: 'font-size:12px;opacity:.8', text: pl.features.join(' · ') }), h('button', { class: 'btn btn-gold', text: '立即开通', onClick: () => dispatch({ type: 'unlock_membership', plan: pl.id }) }))))));
@@ -817,11 +843,50 @@
     }
   }
 
-  function applyResult(res) { lastVm = res.snapshot; drawCanvas(res.draw_commands); if (res.ui_revision !== lastUiRev) { lastUiRev = res.ui_revision; renderHud(res.snapshot); } syncLiveMetrics(res.snapshot); renderSheet(res.snapshot); runEffects(res.effects); return res; }
+  function applyResult(res, opts) {
+    if (!res) return res;
+    const skipDraw = !!(opts && opts.skipDraw);
+    if (res.snapshot) lastVm = res.snapshot;
+    if (res.live_metrics) lastLiveMetrics = res.live_metrics;
+    if (!skipDraw && !document.hidden && hostVisible && Array.isArray(res.draw_commands)) {
+      drawCanvas(res.draw_commands);
+    }
+    if (lastVm && res.ui_revision !== lastUiRev) {
+      lastUiRev = res.ui_revision;
+      renderHud(lastVm);
+      renderSheet(lastVm, lastUiRev);
+    }
+    if (lastVm) syncLiveMetrics(lastVm);
+    if (res.effects && res.effects.length) runEffects(res.effects);
+    updateAnimationSchedule();
+    return res;
+  }
+
+  function applyFrameResult(res, opts) {
+    if (!res) return res;
+    const skipDraw = !!(opts && opts.skipDraw);
+    if (res.snapshot || res.ui_revision !== lastUiRev) {
+      if (!res.snapshot && wasm && typeof wasm.fabushi_wasm_snapshot === 'function') {
+        return applyResult(readResult(wasm.fabushi_wasm_snapshot()), opts);
+      }
+      return applyResult(res, opts);
+    }
+    if (res.live_metrics) {
+      lastLiveMetrics = res.live_metrics;
+      if (lastVm) Object.assign(lastVm, res.live_metrics);
+    }
+    if (!skipDraw && !document.hidden && hostVisible && Array.isArray(res.draw_commands)) {
+      drawCanvas(res.draw_commands);
+    }
+    if (lastVm) syncLiveMetrics(lastVm);
+    if (res.effects && res.effects.length) runEffects(res.effects);
+    return res;
+  }
+
   let drag = null, moved = false;
-  canvas.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY }; moved = false; });
+  canvas.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY }; moved = false; markInteraction(); });
   canvas.addEventListener('pointermove', e => { if (!drag) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag = { x: e.clientX, y: e.clientY }; if (Math.abs(dx) + Math.abs(dy) > 2) { moved = true; dispatch({ type: 'drag_scene', dx, dy }); } });
-  canvas.addEventListener('pointerup', () => { if (drag && !moved && lastVm?.active_tab === 'zen_room' && lastVm.is_in_session) { triggerHaptic('light'); dispatch({ type: 'increment_chant' }); } drag = null; });
+  canvas.addEventListener('pointerup', () => { if (drag && !moved && lastVm?.active_tab === 'zen_room' && lastVm.is_in_session) { triggerHaptic('light'); dispatch({ type: 'increment_chant' }); } drag = null; updateAnimationSchedule(); });
   filePicker.addEventListener('change', async () => { const f = filePicker.files && filePicker.files[0]; if (!f) return; let preview = null; if (f.size < 65536 && /text|json|md/.test(f.type || f.name)) preview = await f.text().catch(() => null); dispatch({ type: 'attach_custom_file', name: f.name, size_bytes: f.size, preview_text: preview }); filePicker.value = ''; });
 
   let resolveBootReady = () => {};
@@ -1820,6 +1885,255 @@
     throw lastErr || new Error('无法加载 fabushi_miniapp.wasm');
   }
 
+  var IDLE_SETTLE_MS = 8000;
+  var ACTIVE_FOCUSED_MS = 40;
+  var ACTIVE_UNFOCUSED_MS = 50;
+  var AMBIENT_SETTLE_MS = 250;
+  var BG_STEP_MS = 1000;
+  var hostVisible = true;
+  var windowFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+  var reducedMotionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  var prefersReducedMotion = !!(reducedMotionQuery && reducedMotionQuery.matches);
+  var lastInteractionAt = performance.now();
+  var lastTick = performance.now();
+  var rafId = null;
+  var timerId = null;
+  var bgTimerId = null;
+  var scheduledIntervalMs = 0;
+  var staticRedrawScheduled = false;
+
+  function cancelScheduledFrames() {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    scheduledIntervalMs = 0;
+  }
+
+  function cancelBackgroundStep() {
+    if (bgTimerId !== null) {
+      clearTimeout(bgTimerId);
+      bgTimerId = null;
+    }
+  }
+
+  function hasActiveSceneAnimation() {
+    if (drag) return true;
+    if (lastLiveMetrics && typeof lastLiveMetrics.has_active_animation === 'boolean') {
+      return lastLiveMetrics.has_active_animation;
+    }
+    if (!lastVm) return false;
+    if (lastVm.active_tab === 'profile') return false;
+    if (lastVm.active_tab === 'home') {
+      return !!(lastVm.is_transferring || lastVm.is_preparing_send);
+    }
+    if (lastVm.active_tab === 'zen_room') {
+      return !!((lastVm.is_in_session && !lastVm.is_paused) || lastVm.is_circumambulating);
+    }
+    return false;
+  }
+
+  function hasBackgroundSimulationWork() {
+    if (!wasm || !lastVm) return false;
+    if (lastVm.is_transferring) return true;
+    if (lastVm.active_tab === 'zen_room' && lastVm.is_in_session && !lastVm.is_paused) return true;
+    return false;
+  }
+
+  function desiredFrameIntervalMs(now) {
+    if (!wasm || !lastVm) return 0;
+    if (document.hidden || !hostVisible) return 0;
+    if (lastVm.active_tab === 'profile') return 0;
+    if (hasActiveSceneAnimation()) {
+      return windowFocused ? ACTIVE_FOCUSED_MS : ACTIVE_UNFOCUSED_MS;
+    }
+    if (!windowFocused || prefersReducedMotion) return 0;
+    if (now - lastInteractionAt >= IDLE_SETTLE_MS) return 0;
+    return AMBIENT_SETTLE_MS;
+  }
+
+  function runSingleTick(dtMs, opts) {
+    if (!wasm) return;
+    const w = safeCanvasWidth(), hPx = safeCanvasHeight(), nowEpoch = Date.now();
+    if (typeof wasm.fabushi_wasm_tick_frame === 'function') {
+      applyFrameResult(readResult(wasm.fabushi_wasm_tick_frame(dtMs, nowEpoch, w, hPx)), opts);
+    } else {
+      applyResult(readResult(wasm.fabushi_wasm_tick(dtMs, nowEpoch, w, hPx)), opts);
+    }
+  }
+
+  function scheduleBackgroundStep() {
+    if (bgTimerId !== null) return;
+    if (!hasBackgroundSimulationWork()) return;
+    bgTimerId = setTimeout(() => {
+      bgTimerId = null;
+      const wakeNow = performance.now();
+      if (desiredFrameIntervalMs(wakeNow) > 0) {
+        updateAnimationSchedule();
+        return;
+      }
+      if (!hasBackgroundSimulationWork()) return;
+      const dt = Math.max(0, Math.min(wakeNow - lastTick, 1000));
+      lastTick = wakeNow;
+      runSingleTick(dt, { skipDraw: true });
+      updateAnimationSchedule();
+    }, BG_STEP_MS);
+  }
+
+  function requestStaticRedraw() {
+    if (!wasm || !lastVm || document.hidden || !hostVisible || lastVm.active_tab === 'profile') return;
+    if (staticRedrawScheduled) return;
+    staticRedrawScheduled = true;
+    requestAnimationFrame(() => {
+      staticRedrawScheduled = false;
+      if (!wasm || !lastVm || document.hidden || !hostVisible || lastVm.active_tab === 'profile') return;
+      lastTick = performance.now();
+      runSingleTick(0);
+    });
+  }
+
+  function scheduleLoopStep() {
+    if (rafId !== null || timerId !== null) return;
+    const now = performance.now();
+    const interval = desiredFrameIntervalMs(now);
+    if (interval <= 0) {
+      scheduledIntervalMs = 0;
+      if (hasBackgroundSimulationWork()) scheduleBackgroundStep();
+      else cancelBackgroundStep();
+      return;
+    }
+    cancelBackgroundStep();
+    scheduledIntervalMs = interval;
+
+    const onWake = () => {
+      rafId = null;
+      timerId = null;
+      scheduledIntervalMs = 0;
+      const wakeNow = performance.now();
+      const nextInterval = desiredFrameIntervalMs(wakeNow);
+      if (nextInterval <= 0) {
+        if (hasBackgroundSimulationWork()) scheduleBackgroundStep();
+        else cancelBackgroundStep();
+        return;
+      }
+      const dt = Math.max(0, Math.min(wakeNow - lastTick, 1000));
+      if (dt >= nextInterval * 0.85) {
+        lastTick = wakeNow;
+        runSingleTick(dt);
+      }
+      scheduleLoopStep();
+    };
+
+    const elapsed = now - lastTick;
+    const waitMs = Math.max(0, interval - elapsed);
+    if (interval <= 50 && waitMs <= 16) {
+      rafId = requestAnimationFrame(onWake);
+    } else {
+      timerId = setTimeout(() => {
+        timerId = null;
+        if (desiredFrameIntervalMs(performance.now()) <= 0) {
+          scheduledIntervalMs = 0;
+          if (hasBackgroundSimulationWork()) scheduleBackgroundStep();
+          else cancelBackgroundStep();
+          return;
+        }
+        rafId = requestAnimationFrame(onWake);
+      }, Math.max(16, Math.round(waitMs)));
+    }
+  }
+
+  function updateAnimationSchedule() {
+    const now = performance.now();
+    const interval = desiredFrameIntervalMs(now);
+    if (interval <= 0) {
+      cancelScheduledFrames();
+      if (hasBackgroundSimulationWork()) {
+        if (bgTimerId === null) {
+          lastTick = now;
+          scheduleBackgroundStep();
+        }
+      } else {
+        cancelBackgroundStep();
+      }
+      return;
+    }
+    cancelBackgroundStep();
+    if ((rafId !== null || timerId !== null) && scheduledIntervalMs > 0 && interval < scheduledIntervalMs) {
+      cancelScheduledFrames();
+    }
+    if (rafId === null && timerId === null) {
+      lastTick = now;
+      scheduleLoopStep();
+    }
+  }
+
+  function markInteraction() {
+    lastInteractionAt = performance.now();
+    updateAnimationSchedule();
+  }
+
+  if (reducedMotionQuery && typeof reducedMotionQuery.addEventListener === 'function') {
+    reducedMotionQuery.addEventListener('change', ev => {
+      prefersReducedMotion = !!ev.matches;
+      updateAnimationSchedule();
+    });
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && hostVisible) {
+      lastTick = performance.now();
+      requestStaticRedraw();
+    }
+    updateAnimationSchedule();
+  });
+  window.addEventListener('focus', () => {
+    windowFocused = true;
+    lastInteractionAt = performance.now();
+    lastTick = performance.now();
+    requestStaticRedraw();
+    updateAnimationSchedule();
+  });
+  window.addEventListener('blur', () => {
+    windowFocused = false;
+    updateAnimationSchedule();
+  });
+  window.addEventListener('fabushi:host-visibility', ev => {
+    hostVisible = !!(ev && ev.detail && ev.detail.visible);
+    if (hostVisible && !document.hidden) {
+      lastTick = performance.now();
+      requestStaticRedraw();
+    }
+    updateAnimationSchedule();
+  });
+  hostBridge.on('host.visibilityChanged', payload => {
+    hostVisible = !(payload && payload.visible === false);
+    if (hostVisible && !document.hidden) {
+      lastTick = performance.now();
+      requestStaticRedraw();
+    }
+    updateAnimationSchedule();
+  });
+  window.addEventListener('resize', () => {
+    if (wasm && lastVm) requestStaticRedraw();
+  }, { passive: true });
+  ['pointerdown', 'click', 'keydown', 'wheel', 'touchstart'].forEach(evName => {
+    document.addEventListener(evName, markInteraction, { passive: true, capture: true });
+  });
+
+  if (window.__FABUSHI_TEST_HOOK__) {
+    window.__FABUSHI_TEST_HOOK__.getSchedulerState = () => ({
+      hostVisible,
+      windowFocused,
+      prefersReducedMotion,
+      running: rafId !== null || timerId !== null,
+      backgroundStepping: bgTimerId !== null,
+      desiredIntervalMs: desiredFrameIntervalMs(performance.now()),
+    });
+  }
+
   function safeCanvasWidth() { return canvas.clientWidth > 16 ? canvas.clientWidth : 420; }
   function safeCanvasHeight() { return canvas.clientHeight > 16 ? canvas.clientHeight : 780; }
   window.addEventListener('hashchange', () => {
@@ -1843,6 +2157,8 @@
     const tab = new URLSearchParams(window.location.search).get('tab');
     let res = readResult(wasm.fabushi_wasm_init(Date.now(), -new Date().getTimezoneOffset(), safeCanvasWidth(), safeCanvasHeight()));
     if (tab) res = callStr('fabushi_wasm_set_initial_tab', tab);
+    lastInteractionAt = performance.now();
+    lastTick = performance.now();
     applyResult(res);
     resolveBootReady();
     registerFabushiWebMcpTools();
@@ -1854,26 +2170,7 @@
     if (mc && typeof mc.notifyReady === 'function') {
       mc.notifyReady();
     }
-    let lastTick = performance.now();
-    const stepTick = () => {
-      if (!wasm) return;
-      const now = performance.now();
-      if (now - lastTick >= 33) {
-        const dt = Math.min(now - lastTick, 2000);
-        lastTick = now;
-        applyResult(readResult(wasm.fabushi_wasm_tick(dt, Date.now(), safeCanvasWidth(), safeCanvasHeight())));
-      }
-    };
-    const frame = () => {
-      stepTick();
-      requestAnimationFrame(frame);
-    };
-    requestAnimationFrame(frame);
-    setInterval(() => {
-      if ((document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus())) && wasm && lastVm && (lastVm.is_transferring || lastVm.is_in_session)) {
-        stepTick();
-      }
-    }, 250);
+    updateAnimationSchedule();
   }
 
   boot().catch(err => {

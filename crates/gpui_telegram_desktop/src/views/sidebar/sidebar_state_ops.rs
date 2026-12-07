@@ -1011,47 +1011,34 @@ impl ChatSidebar {
         Some(local_id)
     }
 
+    fn is_working_exec_state(raw: &str) -> bool {
+        let st = raw.trim();
+        st.eq_ignore_ascii_case("working")
+            || st.eq_ignore_ascii_case("thinking")
+            || st.eq_ignore_ascii_case("tool")
+            || st.eq_ignore_ascii_case("coding")
+            || st.eq_ignore_ascii_case("writing")
+            || st.eq_ignore_ascii_case("searching")
+            || st.eq_ignore_ascii_case("running")
+            || st.eq_ignore_ascii_case("browsing")
+            || st.eq_ignore_ascii_case("reading")
+            || st.eq_ignore_ascii_case("editing")
+            || st.eq_ignore_ascii_case("delegating")
+            || st.eq_ignore_ascii_case("reviewing")
+            || st.eq_ignore_ascii_case("connecting")
+    }
+
     fn is_dialog_working(&self, d: &DialogItemModel) -> bool {
-        let exec_working = self.bot_execution_states.get(&d.id).is_some_and(|raw| {
-            let st = raw.trim().to_ascii_lowercase();
-            matches!(
-                st.as_str(),
-                "working"
-                    | "thinking"
-                    | "tool"
-                    | "coding"
-                    | "writing"
-                    | "searching"
-                    | "running"
-                    | "browsing"
-                    | "reading"
-                    | "editing"
-                    | "delegating"
-                    | "reviewing"
-                    | "connecting"
-            )
-        });
+        let exec_working = self
+            .bot_execution_states
+            .get(&d.id)
+            .is_some_and(|raw| Self::is_working_exec_state(raw));
         d.typing_indicator.is_some()
             || exec_working
-            || self.bot_grok_avatars.get(&d.id).is_some_and(|g| {
-                let st = g.execution_state.trim().to_ascii_lowercase();
-                matches!(
-                    st.as_str(),
-                    "working"
-                        | "thinking"
-                        | "tool"
-                        | "coding"
-                        | "writing"
-                        | "searching"
-                        | "running"
-                        | "browsing"
-                        | "reading"
-                        | "editing"
-                        | "delegating"
-                        | "reviewing"
-                        | "connecting"
-                )
-            })
+            || self
+                .bot_grok_avatars
+                .get(&d.id)
+                .is_some_and(|g| Self::is_working_exec_state(&g.execution_state))
     }
 
     fn is_dialog_agent(&self, d: &DialogItemModel) -> bool {
@@ -1111,17 +1098,130 @@ impl ChatSidebar {
         }
     }
 
+    fn filtered_dialogs_fingerprint(
+        &self,
+        active_cf: Option<&gpui_telegram_proto::contracts::chats::ChatFolderDto>,
+    ) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        #[inline]
+        fn xor_u64_set(set: &HashSet<u64>) -> (usize, u64) {
+            let mut acc = 0u64;
+            for &id in set {
+                acc ^= id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+            (set.len(), acc)
+        }
+
+        let mut h = DefaultHasher::new();
+        self.active_folder.hash(&mut h);
+        self.search_query.hash(&mut h);
+        let has_query = !self.search_query.is_empty();
+        std::mem::discriminant(&self.list_filter.show).hash(&mut h);
+        self.list_filter.unread_only.hash(&mut h);
+        self.list_filter.working_only.hash(&mut h);
+        self.list_filter.muted_only.hash(&mut h);
+        std::mem::discriminant(&self.list_filter.sort_order).hash(&mut h);
+        self.saved_messages_id.hash(&mut h);
+        self.archived_ids.hash(&mut h);
+        xor_u64_set(&self.unread_marked_ids).hash(&mut h);
+        xor_u64_set(&self.bot_ids).hash(&mut h);
+        xor_u64_set(&self.group_chat_ids).hash(&mut h);
+        xor_u64_set(&self.channel_chat_ids).hash(&mut h);
+        xor_u64_set(&self.contact_chat_ids).hash(&mut h);
+
+        if self.list_filter.working_only
+            || self.list_filter.sort_order == SidebarChatSortOrder::UnreadGroup
+        {
+            let mut exec_xor = 0u64;
+            for (&id, raw) in &self.bot_execution_states {
+                if Self::is_working_exec_state(raw) {
+                    exec_xor ^= id.wrapping_mul(0x517C_C1B7_2722_0A95);
+                }
+            }
+            exec_xor.hash(&mut h);
+            let mut grok_xor = 0u64;
+            for (&id, g) in &self.bot_grok_avatars {
+                if Self::is_working_exec_state(&g.execution_state) {
+                    grok_xor ^= id.wrapping_mul(0x94D0_49BB_1331_11EB);
+                }
+            }
+            grok_xor.hash(&mut h);
+        }
+
+        if let Some(cf) = active_cf {
+            1u8.hash(&mut h);
+            cf.id.hash(&mut h);
+            cf.title.hash(&mut h);
+            cf.exclude_muted.hash(&mut h);
+            cf.exclude_read.hash(&mut h);
+            cf.exclude_archived.hash(&mut h);
+            cf.include_bots.hash(&mut h);
+            cf.include_channels.hash(&mut h);
+            cf.include_groups.hash(&mut h);
+            cf.include_contacts.hash(&mut h);
+            cf.include_non_contacts.hash(&mut h);
+            cf.include_chats.hash(&mut h);
+            cf.exclude_chats.hash(&mut h);
+            cf.pinned_chats.hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+
+        self.dialogs.len().hash(&mut h);
+        for d in &self.dialogs {
+            d.id.hash(&mut h);
+            d.folder.hash(&mut h);
+            d.unread_count.hash(&mut h);
+            d.is_muted.hash(&mut h);
+            d.is_pinned.hash(&mut h);
+            d.typing_indicator.is_some().hash(&mut h);
+            d.timestamp.trim().is_empty().hash(&mut h);
+            if has_query {
+                d.peer_name.hash(&mut h);
+                d.last_message.hash(&mut h);
+            } else if active_cf.is_some() {
+                (d.peer_name == "Saved Messages"
+                    || d.peer_name == "已保存消息"
+                    || d.peer_name == "收藏夹")
+                    .hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
     pub fn filtered_dialogs(&self) -> Vec<&DialogItemModel> {
-        let q = self.search_query.to_lowercase();
         let active_cf = self
             .custom_folders
             .iter()
             .find(|cf| cf.title == self.active_folder);
+        let fp = self.filtered_dialogs_fingerprint(active_cf);
+        {
+            let cache = self.filtered_dialogs_cache.borrow();
+            if cache.valid
+                && cache.fingerprint == fp
+                && cache.indices.len() <= self.dialogs.len()
+            {
+                return cache
+                    .indices
+                    .iter()
+                    .filter_map(|&idx| self.dialogs.get(idx))
+                    .collect();
+            }
+        }
+
+        let q = if self.search_query.is_empty() {
+            String::new()
+        } else {
+            self.search_query.to_lowercase()
+        };
         let filter = self.list_filter;
-        let mut out: Vec<&DialogItemModel> = self
+        let mut indices: Vec<usize> = self
             .dialogs
             .iter()
-            .filter(|d| {
+            .enumerate()
+            .filter_map(|(idx, d)| {
                 let matches_folder = if self.active_folder == "All" {
                     true
                 } else if let Some(cf) = active_cf {
@@ -1156,20 +1256,27 @@ impl ChatSidebar {
                         || d.last_message.to_lowercase().contains(&q)
                 };
 
-                matches_folder
+                (matches_folder
                     && matches_list_show
                     && matches_unread
                     && matches_working
                     && matches_muted
-                    && matches_search
+                    && matches_search)
+                    .then_some(idx)
             })
             .collect();
         if let Some(cf) = active_cf {
             if !cf.pinned_chats.is_empty() {
-                out.sort_by_key(|d| {
-                    cf.pinned_chats
-                        .iter()
-                        .position(|&pid| pid == d.id as i64)
+                let pinned_rank: HashMap<i64, usize> = cf
+                    .pinned_chats
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &pid)| (pid, pos))
+                    .collect();
+                indices.sort_by_key(|&i| {
+                    pinned_rank
+                        .get(&(self.dialogs[i].id as i64))
+                        .copied()
                         .unwrap_or(usize::MAX)
                 });
             }
@@ -1178,22 +1285,30 @@ impl ChatSidebar {
             SidebarChatSortOrder::Manual => {}
             SidebarChatSortOrder::Recent => {
                 // Preserve live recent ordering (non-empty timestamps first)
-                out.sort_by_key(|d| d.timestamp.trim().is_empty());
+                indices.sort_by_cached_key(|&i| self.dialogs[i].timestamp.trim().is_empty());
             }
             SidebarChatSortOrder::UnreadFirst => {
-                out.sort_by_key(|d| {
+                indices.sort_by_cached_key(|&i| {
+                    let d = &self.dialogs[i];
                     let unread = d.unread_count > 0 || self.unread_marked_ids.contains(&d.id);
                     (!unread, std::cmp::Reverse(d.unread_count))
                 });
             }
             SidebarChatSortOrder::UnreadGroup => {
-                out.sort_by_key(|d| {
+                indices.sort_by_cached_key(|&i| {
+                    let d = &self.dialogs[i];
                     let working = self.is_dialog_working(d);
                     let unread = d.unread_count > 0 || self.unread_marked_ids.contains(&d.id);
                     (!working, !unread)
                 });
             }
         }
+
+        let out: Vec<&DialogItemModel> = indices.iter().map(|&idx| &self.dialogs[idx]).collect();
+        let mut cache = self.filtered_dialogs_cache.borrow_mut();
+        cache.valid = true;
+        cache.fingerprint = fp;
+        cache.indices = indices;
         out
     }
 
@@ -1535,13 +1650,14 @@ impl ChatSidebar {
     /// each dialog's [`SidebarDialogMeta`] so the collapsed rail renders identical avatars and
     /// badges as the expanded sidebar.
     pub fn collapsed_rail_dialogs(&self) -> Vec<(&DialogItemModel, SidebarDialogMeta)> {
+        let archived_set: HashSet<u64> = self.archived_ids.iter().copied().collect();
         self.dialogs
             .iter()
-            .filter(|d| !self.archived_ids.contains(&d.id) && d.is_pinned)
+            .filter(|d| !archived_set.contains(&d.id) && d.is_pinned)
             .chain(
                 self.dialogs
                     .iter()
-                    .filter(|d| !self.archived_ids.contains(&d.id) && !d.is_pinned),
+                    .filter(|d| !archived_set.contains(&d.id) && !d.is_pinned),
             )
             .map(|d| (d, self.dialog_meta(d)))
             .collect()

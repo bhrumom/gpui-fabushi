@@ -718,9 +718,31 @@ impl AppShell {
     /// state DB in non-persistent/headless test environments without touching user home directories.
     pub fn ensure_fabushi_harness(&mut self) -> Arc<FabushiLocalHarness> {
         let scope_slug = self.active_account_scope_slug();
+        let feed_user_id = self.session_sync.user_id.map(|uid| uid.to_string());
+        let feed_lang = self.active_lang_id().to_string();
         if let Some(ref existing) = self.fabushi_harness {
             if existing.matches_scope(&self.preferences_dir, scope_slug.as_deref()) {
                 existing.start_autonomous_feed_scheduler(self.client.runtime().handle());
+                if let Some(ref driver) = self.bot_browser.desktop_feed_driver {
+                    driver.set_user_id(feed_user_id);
+                    driver.set_language_id(feed_lang);
+                    if !existing.feed_service().has_driver() {
+                        existing.feed_service().set_driver(Arc::clone(driver)
+                            as Arc<dyn fabushi_harness::feed::FeedGenerationDriver>);
+                    }
+                } else {
+                    let driver = Arc::new(
+                        crate::views::app_shell::desktop_feed_driver::DesktopCompositeFeedDriver::new(
+                            Arc::clone(&self.bot_browser.shared_local_fabushi),
+                            Arc::clone(&self.client),
+                            feed_user_id,
+                            feed_lang,
+                        ),
+                    );
+                    existing.feed_service().set_driver(Arc::clone(&driver)
+                        as Arc<dyn fabushi_harness::feed::FeedGenerationDriver>);
+                    self.bot_browser.desktop_feed_driver = Some(driver);
+                }
                 return Arc::clone(existing);
             }
         }
@@ -747,6 +769,21 @@ impl AppShell {
         let harness = Arc::new(opened.expect("open FabushiLocalHarness ephemeral fallback"));
         if let Some(ref orch) = self.bot_browser.orchestrator {
             harness.attach_browser_orchestrator(Arc::clone(orch));
+        }
+        let driver = Arc::new(
+            crate::views::app_shell::desktop_feed_driver::DesktopCompositeFeedDriver::new(
+                Arc::clone(&self.bot_browser.shared_local_fabushi),
+                Arc::clone(&self.client),
+                feed_user_id,
+                feed_lang,
+            ),
+        );
+        harness.feed_service().set_driver(
+            Arc::clone(&driver) as Arc<dyn fabushi_harness::feed::FeedGenerationDriver>
+        );
+        self.bot_browser.desktop_feed_driver = Some(driver);
+        if let Some(ref host) = self.bot_browser.local_fabushi {
+            host.attach_feed_service(Arc::clone(harness.feed_service()));
         }
         if self.persist_account_stores {
             let _ = harness.start_workflow_scheduler_on(self.client.runtime().handle());

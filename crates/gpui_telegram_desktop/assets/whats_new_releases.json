@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.12.2",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.12.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复「动态」点击「立即生成第一条动态」后长时间卡在「正在生成… / 正在更新…」且界面无变化的问题：新增 `DesktopCompositeFeedDriver` 统一接管桌面端动态生成——有本地 OAuth 订阅/Ollama 时优先本地生成，使用服务端 API 密钥供应商或本地密钥库尚未解锁时自动无缝回退至已鉴权的 `POST /api/v1/fabushi/feed/generate` 并在本地持久化，彻底打通两套 AI 配置路径（无可用供应商时仍严格诚实提示并引导「配置模型」）。",
+            "根治生成卡死、状态竞态与静默跳过：为上下文检索（MCP 只读 + 自动多引擎网页搜索并行 10s 上限）、模型推理（55s 超时与更高输出预算防止思考模型截断 JSON）与整条流水线（75s 硬上限）补齐严格超时边界；在广播完成/失败事件前先原子清零 `is_generating` 消除界面卡在「正在更新…」的竞态；重构容错 JSON 解析器（自动剥离 `<think>` 思考块并容忍不规范字段）与单次修复重试机制，避免首次空动态点击被模型误跳过。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面升级「动态」极简生成体验：新增三阶段实时进度反馈（检索上下文 → AI 撰写 → 保存呈现）与静谧排版骨架卡片，标题栏右侧新增一键快捷生成按钮，空状态突出主按钮并提供三个一键主题灵感入口，同时确保所有状态提示、跳过说明与错误横幅均清晰可见并支持一键重试或关闭。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed clicking 'Generate first post' in the Editorial Feed getting stuck on 'Generating… / Updating…' with no visible change: introduced `DesktopCompositeFeedDriver` to run locally whenever local OAuth subscriptions or Ollama are ready and seamlessly fall back to authenticated `POST /api/v1/fabushi/feed/generate` (with SSRF sanitization and local persistence) when providers are configured on the server or while local vault bootstrap is pending, while remaining strictly fail-closed when no provider is configured.",
+            "Eliminated generation hangs, `is_generating` broadcast races, and silent skips: added strict timeouts across parallel context gathering (10s concurrent MCP + auto multi-engine web search), LLM synthesis (55s timeout with larger token budget for reasoning models), and end-to-end generation (75s cap); cleared `is_generating` atomically before broadcasting terminal events; and added resilient `<think>`-aware JSON parsing plus single-shot repair retry for explicit on-demand clicks."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Refined the Editorial Feed generation UX with live three-stage progress feedback (Gather → Synthesize → Save), a calm composing skeleton card (and inline strip when posts exist), a one-click header quick-generate button, prominent empty-state CTA with starter topic chips, and always-visible dismissible status/error banners with instant Retry."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.12.1",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.12.1",

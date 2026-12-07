@@ -2444,4 +2444,41 @@ impl HermesClient {
             )
             .await
     }
+
+    pub async fn fabushi_feed_generate(
+        &self,
+        token: &str,
+        req: &gpui_telegram_proto::fabushi_harness_contracts::FabushiFeedGenerateRequest,
+    ) -> Result<
+        gpui_telegram_proto::fabushi_harness_contracts::FabushiFeedGenerateResponse,
+        HttpClientError,
+    > {
+        self.http
+            .request_json_with_timeout(
+                Method::POST,
+                "/api/v1/fabushi/feed/generate",
+                Some(token),
+                Some(req),
+                Some(std::time::Duration::from_secs(65)),
+            )
+            .await
+    }
+
+    pub async fn fabushi_feed_update_brief(
+        &self,
+        token: &str,
+        req: &gpui_telegram_proto::fabushi_harness_contracts::FabushiFeedUpdateBriefRequest,
+    ) -> Result<
+        gpui_telegram_proto::fabushi_harness_contracts::FabushiFeedUpdateBriefResponse,
+        HttpClientError,
+    > {
+        self.http
+            .request_json(
+                Method::PUT,
+                "/api/v1/fabushi/feed/brief",
+                Some(token),
+                Some(req),
+            )
+            .await
+    }
 }

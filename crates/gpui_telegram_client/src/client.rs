@@ -903,6 +903,32 @@ impl TelegramClient {
         self.hermes.magpie_delete_group(token, group_id).await
     }
 
+    pub async fn fabushi_feed_generate_with_active_token(
+        &self,
+        req: &gpui_telegram_proto::fabushi_harness_contracts::FabushiFeedGenerateRequest,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_harness_contracts::FabushiFeedGenerateResponse,
+        HttpClientError,
+    > {
+        let token = self.token().ok_or_else(|| {
+            HttpClientError::Unauthorized("Not signed in to Fabushi server".to_string())
+        })?;
+        self.hermes.fabushi_feed_generate(&token, req).await
+    }
+
+    pub async fn fabushi_feed_update_brief_with_active_token(
+        &self,
+        req: &gpui_telegram_proto::fabushi_harness_contracts::FabushiFeedUpdateBriefRequest,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_harness_contracts::FabushiFeedUpdateBriefResponse,
+        HttpClientError,
+    > {
+        let token = self.token().ok_or_else(|| {
+            HttpClientError::Unauthorized("Not signed in to Fabushi server".to_string())
+        })?;
+        self.hermes.fabushi_feed_update_brief(&token, req).await
+    }
+
     pub async fn hermes_magpie_update_masking_with_token(
         &self,
         token: &str,

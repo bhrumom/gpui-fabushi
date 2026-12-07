@@ -5,6 +5,7 @@
 //! local schedule visibility, and the optional legacy Community Hub escape hatch cleanly behind
 //! the top-right sliders toggle.
 
+use fabushi_harness::feed::FeedGenerationStage;
 use std::collections::HashSet;
 
 use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Timelike};
@@ -152,6 +153,7 @@ pub struct EditorialFeedUiState {
     pub taste: EditorialTasteSummary,
     pub schedule: EditorialScheduleInfo,
     pub is_generating: bool,
+    pub generation_stage: Option<FeedGenerationStage>,
     pub status_notice: Option<(String, bool)>,
     pub provider_unavailable_reason: Option<String>,
     pub open_menu_post_id: Option<String>,
@@ -185,6 +187,7 @@ impl Default for EditorialFeedUiState {
             taste: EditorialTasteSummary::default(),
             schedule: EditorialScheduleInfo::default(),
             is_generating: false,
+            generation_stage: None,
             status_notice: None,
             provider_unavailable_reason: None,
             open_menu_post_id: None,
@@ -207,6 +210,24 @@ impl EditorialFeedUiState {
 
     pub fn unread_count(&self) -> u32 {
         self.posts.iter().filter(|p| !p.is_read).count() as u32
+    }
+}
+
+/// Human-readable live stage label displayed while an editorial post is being generated.
+pub(super) fn format_generation_stage_label(
+    stage: Option<FeedGenerationStage>,
+    lang: &str,
+) -> &'static str {
+    match stage {
+        None | Some(FeedGenerationStage::GatheringContext) => {
+            tr_str(lang, "正在整理 Brief 与检索最新信息…", "Gathering context & fresh sources…")
+        }
+        Some(FeedGenerationStage::Synthesizing) => {
+            tr_str(lang, "正在调用 AI 为你撰写动态…", "Writing your editorial post…")
+        }
+        Some(FeedGenerationStage::Saving) => {
+            tr_str(lang, "正在保存并排序…", "Saving to your feed…")
+        }
     }
 }
 
@@ -500,24 +521,30 @@ pub fn render_editorial_controls_panel(
                     .child(
                         div()
                             .id("editorial-generate-now-btn")
-                            .cursor_pointer()
+                            .when(!ed.is_generating, |el| el.cursor_pointer())
+                            .when(ed.is_generating, |el| el.opacity(0.75))
                             .px(px(11.0))
                             .py(px(5.0))
                             .rounded(px(8.0))
-                            .bg(ob.bg_control())
+                            .bg(if ed.is_generating {
+                                ob.bg_control_active()
+                            } else {
+                                ob.bg_control()
+                            })
                             .border_1()
                             .border_color(ob.border_hairline())
-                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .when(!ed.is_generating, |el| {
+                                el.hover(|s| s.bg(ob.bg_control_hover())).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.trigger_editorial_generate_now(cx);
+                                    }),
+                                )
+                            })
                             .flex()
                             .items_center()
                             .gap(px(5.0))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.trigger_editorial_generate_now(cx);
-                                }),
-                            )
                             .child(openbot_stage_icon(
                                 OpenBotStageIcon::Sparkles,
                                 12.5,
@@ -593,27 +620,14 @@ pub fn render_editorial_controls_panel(
     if let Some(ref reason) = ed.provider_unavailable_reason {
         panel = panel.child(render_provider_unavailable_banner(reason, &pal, lang, cx));
     } else if let Some((ref notice, is_err)) = ed.status_notice {
-        panel = panel.child(
-            div()
-                .w_full()
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
-                .bg(ob.bg_canvas())
-                .border_1()
-                .border_color(if is_err {
-                    ob.danger()
-                } else {
-                    ob.border_hairline()
-                })
-                .text_size(px(12.0))
-                .text_color(if is_err {
-                    ob.danger()
-                } else {
-                    ob.text_secondary()
-                })
-                .child(notice.clone()),
-        );
+        panel = panel.child(render_editorial_status_banner(
+            notice,
+            is_err,
+            ed.is_generating,
+            &pal,
+            lang,
+            cx,
+        ));
     }
 
     // --- 3. Filter Pills + Mark-All-Read + Manual Post Toggle ---
@@ -1078,7 +1092,7 @@ pub fn render_editorial_controls_panel(
     panel.into_any_element()
 }
 
-/// Renders an honest, fail-closed notice when no local AI provider is available for generation.
+/// Renders an honest, fail-closed notice when no AI provider is available for generation.
 pub(super) fn render_provider_unavailable_banner(
     reason: &str,
     pal: &crate::theme::TdesktopThemePalette,
@@ -1090,11 +1104,115 @@ pub(super) fn render_provider_unavailable_banner(
         .id("editorial-provider-unavailable-banner")
         .w_full()
         .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(11.0))
+        .bg(ob.bg_surface())
+        .border_1()
+        .border_color(ob.border_strong_hairline())
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(180.0))
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    div().pt(px(2.0)).child(openbot_stage_icon(
+                        OpenBotStageIcon::TriangleAlert,
+                        14.0,
+                        ob.warning(),
+                    )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .line_height(px(17.5))
+                        .text_color(ob.text_secondary())
+                        .child(reason.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("editorial-unavailable-retry-btn")
+                        .cursor_pointer()
+                        .px(px(9.0))
+                        .py(px(4.5))
+                        .rounded(px(7.0))
+                        .bg(ob.bg_control())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .text_size(px(11.5))
+                        .text_color(ob.text_secondary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.trigger_editorial_generate_now(cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "重试", "Retry")),
+                )
+                .child(
+                    div()
+                        .id("editorial-open-provider-settings")
+                        .cursor_pointer()
+                        .px(px(10.0))
+                        .py(px(4.5))
+                        .rounded(px(7.0))
+                        .bg(ob.accent())
+                        .hover(|s| s.bg(ob.accent_hover()))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xFFFFFF))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_editorial_provider_settings(cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "配置模型", "Configure AI")),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Renders a crisp, dismissible status / error feedback banner so generation failures or skipped
+/// runs are never silently hidden from the user.
+pub(super) fn render_editorial_status_banner(
+    notice: &str,
+    is_err: bool,
+    is_generating: bool,
+    pal: &crate::theme::TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    div()
+        .id("editorial-status-banner")
+        .w_full()
+        .px(px(12.0))
         .py(px(9.0))
         .rounded(px(10.0))
         .bg(ob.bg_surface())
         .border_1()
-        .border_color(ob.border_strong_hairline())
+        .border_color(if is_err {
+            ob.danger()
+        } else {
+            ob.border_strong_hairline()
+        })
         .flex()
         .items_center()
         .justify_between()
@@ -1104,43 +1222,86 @@ pub(super) fn render_provider_unavailable_banner(
                 .flex_1()
                 .min_w(px(0.0))
                 .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(openbot_stage_icon(
-                    OpenBotStageIcon::TriangleAlert,
-                    14.0,
-                    ob.warning(),
-                ))
+                .items_start()
+                .gap(px(7.0))
+                .child(div().pt(px(2.0)).child(openbot_stage_icon(
+                    if is_err {
+                        OpenBotStageIcon::TriangleAlert
+                    } else {
+                        OpenBotStageIcon::Sparkles
+                    },
+                    13.0,
+                    if is_err {
+                        ob.danger()
+                    } else {
+                        ob.accent_text()
+                    },
+                )))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
                         .text_size(px(12.0))
-                        .text_color(ob.text_secondary())
-                        .child(reason.to_string()),
+                        .line_height(px(17.5))
+                        .text_color(if is_err {
+                            ob.danger()
+                        } else {
+                            ob.text_secondary()
+                        })
+                        .child(notice.to_string()),
                 ),
         )
         .child(
             div()
-                .id("editorial-open-provider-settings")
                 .flex_shrink_0()
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(4.5))
-                .rounded(px(7.0))
-                .bg(ob.bg_control())
-                .hover(|s| s.bg(ob.bg_control_hover()))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ob.text_primary())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.open_editorial_provider_settings(cx);
-                    }),
-                )
-                .child(tr_str(lang, "配置模型", "Configure AI")),
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .when(!is_generating, |row| {
+                    row.child(
+                        div()
+                            .id("editorial-status-retry-btn")
+                            .cursor_pointer()
+                            .px(px(8.5))
+                            .py(px(4.0))
+                            .rounded(px(7.0))
+                            .bg(ob.bg_control())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.trigger_editorial_generate_now(cx);
+                                }),
+                            )
+                            .child(tr_str(lang, "重试", "Retry")),
+                    )
+                })
+                .child(
+                    div()
+                        .id("editorial-status-dismiss-btn")
+                        .cursor_pointer()
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .text_color(ob.text_muted())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.dismiss_editorial_notice(cx);
+                            }),
+                        )
+                        .child("×"),
+                ),
         )
         .into_any_element()
 }

@@ -9,6 +9,8 @@
 //! - 8 progressive `fabushi_feed_*` agent tools ([`tools`]).
 
 pub mod generator;
+pub mod parser;
+mod pipeline;
 pub mod ranking;
 pub mod scheduler;
 pub mod schema;
@@ -19,6 +21,7 @@ pub mod types;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
@@ -49,20 +52,30 @@ pub use types::{
     CreateFeedPostInput, DEFAULT_FEED_BRIEF, FEED_SCHEDULER_JOB_ID, FeedActionKind, FeedBrief,
     FeedBriefUpdateResult, FeedContextGatherRequest, FeedDriverError, FeedEngagement,
     FeedEngagementKind, FeedError, FeedEvent, FeedExternalContext, FeedExternalSnippet,
-    FeedGenerationOutcome, FeedMainChatTurn, FeedPost, FeedPreviewCard, FeedRankedItem,
-    FeedScheduleState, FeedSnapshot, FeedSourceLink, FeedTasteProfile, FeedTriggerKind,
-    RECENT_WINDOW_MS, UpdateFeedPostPatch,
+    FeedGenerationOutcome, FeedGenerationStage, FeedMainChatTurn, FeedPost, FeedPreviewCard,
+    FeedRankedItem, FeedScheduleState, FeedSnapshot, FeedSourceLink, FeedTasteProfile,
+    FeedTriggerKind, RECENT_WINDOW_MS, UpdateFeedPostPatch,
 };
 
-use crate::feed::generator::{materialize_grounded_post, parse_llm_post_payload};
+use crate::feed::pipeline::{PipelineResult, execute_generation_pipeline};
 use crate::feed::scheduler::arm_next_scheduled_slot;
 use crate::memory::FabushiMemoryService;
 use crate::scheduler::FabushiScheduler;
 use crate::storage::FabushiStateDb;
 
 const EVENT_CHANNEL_CAPACITY: usize = 64;
+const MAX_GENERATION_TOTAL_SECS: u64 = 75;
 
 struct GeneratingFlagGuard(Arc<AtomicBool>);
+
+impl GeneratingFlagGuard {
+    /// Clears `is_generating` immediately BEFORE emitting terminal `PostsChanged` /
+    /// `ScheduleUpdated` / `GenerationFailed` events so UI snapshot listeners never observe
+    /// a stale `is_generating == true` after generation finishes.
+    fn clear(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 impl Drop for GeneratingFlagGuard {
     fn drop(&mut self) {
@@ -290,7 +303,7 @@ impl FabushiFeedService {
     ) -> Result<FeedGenerationOutcome, FeedDriverError> {
         let _gen_guard = self.generation_lock.lock().await;
         self.is_generating.store(true, Ordering::SeqCst);
-        let _flag_guard = GeneratingFlagGuard(Arc::clone(&self.is_generating));
+        let flag_guard = GeneratingFlagGuard(Arc::clone(&self.is_generating));
 
         let _ = self
             .events_tx
@@ -298,7 +311,8 @@ impl FabushiFeedService {
 
         let now_ms = Utc::now().timestamp_millis();
         let Some(driver) = self.driver.read().clone() else {
-            let msg = "No real local AI provider driver is connected for Fabushi Feed. Configure an AI provider or subscription in Settings.".to_string();
+            let msg = "未检测到已连接的本地或云端 AI 供应商，无法生成动态。请在「设置 → AI 订阅与模型供应商」配置后重试。 / No real AI provider driver is connected for Fabushi Feed. Configure an AI provider or subscription in Settings.".to_string();
+            flag_guard.clear();
             self.record_generation_failure(trigger, true, &msg, now_ms);
             return Err(FeedDriverError::Unavailable(msg));
         };
@@ -316,113 +330,80 @@ impl FabushiFeedService {
             .list_active_posts(20)
             .map_err(|e| FeedDriverError::Failed(e.to_string()))?;
 
-        let gather_req = FeedContextGatherRequest {
-            brief: brief.brief_text.clone(),
-            taste_summary: taste.summary_text.clone(),
-            preferred_topics: taste.preferred_topics.clone(),
-            avoid_topics: taste.avoid_topics.clone(),
-            topic_instruction: topic_instruction.clone(),
-            recent_post_titles: recent_posts
-                .iter()
-                .take(12)
-                .map(|p| p.title.clone())
-                .collect(),
-            trigger,
-        };
-
-        let external = match driver.gather_context(&gather_req).await {
-            Ok(ctx) => ctx,
-            Err(err) => {
-                let unavailable = matches!(err, FeedDriverError::Unavailable(_));
-                self.record_generation_failure(trigger, unavailable, &err.to_string(), now_ms);
-                return Err(err);
-            }
-        };
-
-        let (allowed_urls, allowed_images) = collect_grounded_url_sets(
-            &external,
-            &brief.brief_text,
-            topic_instruction.as_deref(),
-        );
-        let (system_prompt, user_prompt) = build_generation_prompts(
-            &brief,
-            &taste,
-            self.memory.as_deref(),
-            &external,
-            &recent_posts,
-            topic_instruction.as_deref(),
-            trigger,
-            &allowed_urls,
-        );
-
-        let raw_output = match driver.synthesize_post(&system_prompt, &user_prompt).await {
-            Ok(out) => out,
-            Err(err) => {
-                let unavailable = matches!(err, FeedDriverError::Unavailable(_));
-                self.record_generation_failure(trigger, unavailable, &err.to_string(), now_ms);
-                return Err(err);
-            }
-        };
-
-        let draft = match parse_llm_post_payload(&raw_output) {
-            Ok(d) => d,
-            Err(err) => {
-                self.record_generation_failure(trigger, false, &err.to_string(), now_ms);
-                return Err(err);
-            }
-        };
-
-        if let Some(skip) = draft
-            .skip_reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            self.record_generation_skipped(trigger, skip, now_ms);
-            return Ok(FeedGenerationOutcome::SkippedDuplicate {
-                reason: skip.to_string(),
-            });
-        }
-
-        let finish_ms = Utc::now().timestamp_millis();
         let top_rank = if trigger == FeedTriggerKind::BriefChanged {
             let min_rank = self
                 .store
-                .min_recent_manual_rank(finish_ms)
+                .min_recent_manual_rank(now_ms)
                 .map_err(|e| FeedDriverError::Failed(e.to_string()))?;
             Some(min_rank.unwrap_or(1).saturating_sub(1))
         } else {
             None
         };
 
-        let post = match materialize_grounded_post(
-            draft,
-            &allowed_urls,
-            &allowed_images,
-            trigger,
-            top_rank,
-            finish_ms,
-        ) {
-            Ok(p) => p,
+        let pipeline_res = match tokio::time::timeout(
+            Duration::from_secs(MAX_GENERATION_TOTAL_SECS),
+            execute_generation_pipeline(
+                &driver,
+                self.memory.as_deref(),
+                &self.events_tx,
+                &brief,
+                &taste,
+                &recent_posts,
+                topic_instruction.as_deref(),
+                trigger,
+                top_rank,
+                now_ms,
+            ),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                let msg = "生成动态超时，请检查当前 AI 模型连接或网络代理后重试。 / Feed generation timed out — check your AI provider connection or network proxy and retry.".to_string();
+                flag_guard.clear();
+                self.record_generation_failure(trigger, false, &msg, Utc::now().timestamp_millis());
+                return Err(FeedDriverError::Failed(msg));
+            }
+        };
+
+        let finish_ms = Utc::now().timestamp_millis();
+        let post = match pipeline_res {
+            Ok(PipelineResult::Post(post)) => post,
+            Ok(PipelineResult::Skipped(reason)) => {
+                flag_guard.clear();
+                self.record_generation_skipped(trigger, &reason, finish_ms);
+                return Ok(FeedGenerationOutcome::SkippedDuplicate { reason });
+            }
             Err(err) => {
-                self.record_generation_failure(trigger, false, &err.to_string(), finish_ms);
+                let unavailable = matches!(err, FeedDriverError::Unavailable(_));
+                flag_guard.clear();
+                self.record_generation_failure(trigger, unavailable, &err.to_string(), finish_ms);
                 return Err(err);
             }
         };
 
-        let strict_overlap =
-            trigger != FeedTriggerKind::BriefChanged && topic_instruction.is_none();
+        let strict_overlap = matches!(
+            trigger,
+            FeedTriggerKind::ScheduledMorning
+                | FeedTriggerKind::ScheduledEvening
+                | FeedTriggerKind::EngagementNudge
+        ) && topic_instruction.is_none();
         if let Some(reason) = find_duplicate_reason(&post, &recent_posts, strict_overlap, finish_ms)
         {
+            flag_guard.clear();
             self.record_generation_skipped(trigger, &reason, finish_ms);
             return Ok(FeedGenerationOutcome::SkippedDuplicate { reason });
         }
 
-        self.store
-            .insert_post(&post)
-            .map_err(|e| FeedDriverError::Failed(e.to_string()))?;
-        self.record_generation_success(trigger, finish_ms);
+        if let Err(err) = self.store.insert_post(&post) {
+            let msg = err.to_string();
+            flag_guard.clear();
+            self.record_generation_failure(trigger, false, &msg, finish_ms);
+            return Err(FeedDriverError::Failed(msg));
+        }
 
+        flag_guard.clear();
+        self.record_generation_success(trigger, finish_ms);
         let _ = self.events_tx.send(FeedEvent::PostsChanged {
             reason: trigger.as_str().to_string(),
             post_id: Some(post.id.clone()),

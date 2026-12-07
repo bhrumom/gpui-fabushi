@@ -531,6 +531,8 @@ pub struct ShellBotBrowserState {
     pub feed_event_listener_generation: u64,
     /// Whether the `FabushiFeedService` broadcast listener task is currently active for this session.
     pub feed_event_listener_running: bool,
+    /// Live composite desktop feed driver unifying local providers with fail-closed server fallback.
+    pub desktop_feed_driver: Option<Arc<super::desktop_feed_driver::DesktopCompositeFeedDriver>>,
     /// Shared Desktop MiniApp Studio & Official Local AI Review host bridge attached to `local_fabushi`.
     pub miniapp_studio_bridge:
         Option<Arc<super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioBridge>>,
@@ -620,6 +622,7 @@ impl ShellBotBrowserState {
             platform_im_event_listener_generation: 0,
             feed_event_listener_generation: 0,
             feed_event_listener_running: false,
+            desktop_feed_driver: None,
             miniapp_studio_bridge: None,
             miniapp_studio_event_listener_generation: 0,
             miniapp_studio_pending_consent: None,
@@ -647,6 +650,7 @@ impl ShellBotBrowserState {
         self.feed_event_listener_generation =
             self.feed_event_listener_generation.wrapping_add(1);
         self.feed_event_listener_running = false;
+        self.desktop_feed_driver = None;
         if let Some(pending) = self.miniapp_studio_pending_consent.take() {
             pending.resolve(false);
         }
@@ -2103,8 +2107,7 @@ impl AppShell {
         *self.bot_browser.shared_local_fabushi.write() = Some(Arc::clone(&host));
         self.sync_browser_subagent_preferences_to_host(&host);
         let feed_service = Arc::clone(self.ensure_fabushi_harness().feed_service());
-        let feed_user_id = self.session_sync.user_id.map(|uid| uid.to_string());
-        host.attach_feed_service_with_driver(feed_service, None, feed_user_id);
+        host.attach_feed_service(feed_service);
         self.bot_browser.local_fabushi = Some(host);
         self.sync_local_fabushi_provider_preferences();
     }

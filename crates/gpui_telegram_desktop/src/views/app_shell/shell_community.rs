@@ -174,7 +174,9 @@ impl AppShell {
                         | FeedEvent::GenerationStarted { .. }
                         | FeedEvent::GenerationFailed { .. },
                     ) => true,
-                    Ok(FeedEvent::TasteUpdated { .. }) => false,
+                    Ok(FeedEvent::TasteUpdated { .. } | FeedEvent::GenerationProgress { .. }) => {
+                        false
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };

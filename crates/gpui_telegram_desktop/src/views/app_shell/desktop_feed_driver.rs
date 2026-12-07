@@ -1,0 +1,255 @@
+//! Desktop composite [`FeedGenerationDriver`] unifying local `FabushiBotHost` providers
+//! (OAuth subscriptions, local Ollama, 3-tier memory, Honcho, MCP, zero-config web search)
+//! with seamless authenticated server fallback (`POST /api/v1/fabushi/feed/generate`) when
+//! the user configured API-key providers on the server or while local vault bootstrap is pending.
+//!
+//! Strictly fail-closed: if neither local nor server has a real configured AI provider, returns
+//! `Err(FeedDriverError::Unavailable(..))` and NEVER fabricates posts.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use fabushi_harness::feed::{
+    FeedActionKind, FeedContextGatherRequest, FeedDriverError, FeedExternalContext,
+    FeedGenerationDriver, FeedPost, FeedPreviewCard, FeedSourceLink, FeedTriggerKind,
+};
+use gpui_telegram_agent::FabushiFeedDriverImpl;
+use gpui_telegram_agent::fabushi_bot::FabushiBotHost;
+use gpui_telegram_client::{HttpClientError, TelegramClient};
+use gpui_telegram_proto::fabushi_harness_contracts::{
+    FabushiFeedGenerateRequest, FabushiFeedPostDto,
+};
+use parking_lot::RwLock;
+
+/// Live Desktop feed driver installed on `FabushiLocalHarness::feed_service()`.
+///
+/// Dynamically observes `shared_local_fabushi`, `user_id`, and `language_id` so late-booted
+/// local hosts, account switches, and locale changes take effect immediately without stale handles.
+pub struct DesktopCompositeFeedDriver {
+    shared_local_fabushi: Arc<RwLock<Option<Arc<FabushiBotHost>>>>,
+    client: Arc<TelegramClient>,
+    user_id: Arc<RwLock<Option<String>>>,
+    language_id: Arc<RwLock<String>>,
+}
+
+impl std::fmt::Debug for DesktopCompositeFeedDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopCompositeFeedDriver")
+            .field("has_local_host", &self.shared_local_fabushi.read().is_some())
+            .field("user_id", &self.user_id.read().as_deref())
+            .field("language_id", &self.language_id.read().as_str())
+            .finish()
+    }
+}
+
+impl DesktopCompositeFeedDriver {
+    pub fn new(
+        shared_local_fabushi: Arc<RwLock<Option<Arc<FabushiBotHost>>>>,
+        client: Arc<TelegramClient>,
+        user_id: Option<String>,
+        language_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            shared_local_fabushi,
+            client,
+            user_id: Arc::new(RwLock::new(
+                user_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            )),
+            language_id: Arc::new(RwLock::new(language_id.into())),
+        }
+    }
+
+    pub fn set_user_id(&self, user_id: Option<String>) {
+        *self.user_id.write() = user_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    pub fn set_language_id(&self, language_id: impl Into<String>) {
+        let trimmed = language_id.into().trim().to_string();
+        if !trimmed.is_empty() {
+            *self.language_id.write() = trimmed;
+        }
+    }
+
+    fn build_local_driver(&self) -> Option<FabushiFeedDriverImpl> {
+        let host = self.shared_local_fabushi.read().clone()?;
+        let engine = host.engine_for_bot(None);
+        let mut driver = FabushiFeedDriverImpl::new(engine);
+        if let Some(uid) = self.user_id.read().clone() {
+            driver = driver.with_user_id(uid);
+        }
+        let lang = self.language_id.read().clone();
+        if !lang.trim().is_empty() {
+            driver = driver.with_preferred_language(lang);
+        }
+        Some(driver)
+    }
+
+    fn can_attempt_server_fallback(&self) -> bool {
+        if std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
+            return false;
+        }
+        self.client.token().is_some()
+    }
+
+    fn no_provider_error(&self) -> FeedDriverError {
+        let is_zh = self
+            .language_id
+            .read()
+            .to_ascii_lowercase()
+            .starts_with("zh");
+        let msg = if is_zh {
+            "未检测到已配置的 AI 订阅或模型供应商，无法生成动态。请在「设置 → AI 订阅与模型供应商」配置真实供应商或订阅后重试。"
+        } else {
+            "No configured AI provider or subscription is available for Fabushi Feed. Configure a provider in Settings → AI Subscriptions & Providers and retry."
+        };
+        FeedDriverError::Unavailable(msg.to_string())
+    }
+}
+
+#[async_trait]
+impl FeedGenerationDriver for DesktopCompositeFeedDriver {
+    fn prefers_fallback_generation(&self) -> bool {
+        let has_local = self
+            .build_local_driver()
+            .is_some_and(|driver| driver.has_usable_local_provider());
+        !has_local && self.can_attempt_server_fallback()
+    }
+
+    async fn gather_context(
+        &self,
+        req: &FeedContextGatherRequest,
+    ) -> Result<FeedExternalContext, FeedDriverError> {
+        let Some(driver) = self.build_local_driver() else {
+            return Err(self.no_provider_error());
+        };
+        driver.gather_context(req).await
+    }
+
+    async fn synthesize_post(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<String, FeedDriverError> {
+        let Some(driver) = self.build_local_driver() else {
+            return Err(self.no_provider_error());
+        };
+        driver.synthesize_post(system_prompt, user_prompt).await
+    }
+
+    async fn fallback_generate_post(
+        &self,
+        req: &FeedContextGatherRequest,
+        _now_ms: i64,
+    ) -> Result<Option<FeedPost>, FeedDriverError> {
+        if !self.can_attempt_server_fallback() {
+            return Ok(None);
+        }
+        let lang = self.language_id.read().clone();
+        let brief_trimmed = req.brief.trim();
+        let brief_override = (!brief_trimmed.is_empty()).then(|| brief_trimmed.to_string());
+        let api_req = FabushiFeedGenerateRequest {
+            topic_instruction: req
+                .topic_instruction
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            brief_text: brief_override,
+            preferred_language: (!lang.trim().is_empty()).then_some(lang.clone()),
+        };
+
+        match self
+            .client
+            .fabushi_feed_generate_with_active_token(&api_req)
+            .await
+        {
+            Ok(resp) => {
+                if let Some(dto) = resp.post {
+                    return Ok(Some(feed_post_from_dto(dto)));
+                }
+                let reason = resp
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        if lang.to_ascii_lowercase().starts_with("zh") {
+                            "暂未发现需要新增的新动态，可尝试修改 Brief 或输入指定主题重试。"
+                                .to_string()
+                        } else {
+                            "No fresh post was produced; try refining your Brief or specifying a topic."
+                                .to_string()
+                        }
+                    });
+                Err(FeedDriverError::Failed(reason))
+            }
+            Err(HttpClientError::Api { status: 503, message }) => {
+                let clean = message.trim();
+                if clean.is_empty() {
+                    Err(self.no_provider_error())
+                } else {
+                    Err(FeedDriverError::Unavailable(clean.to_string()))
+                }
+            }
+            Err(HttpClientError::Unauthorized(_)) => Ok(None),
+            Err(err) => {
+                let is_zh = lang.to_ascii_lowercase().starts_with("zh");
+                let msg = if is_zh {
+                    format!("生成动态失败：{err}")
+                } else {
+                    format!("Failed to generate feed post: {err}")
+                };
+                Err(FeedDriverError::Failed(msg))
+            }
+        }
+    }
+}
+
+fn feed_post_from_dto(dto: FabushiFeedPostDto) -> FeedPost {
+    FeedPost {
+        id: dto.id,
+        title: dto.title,
+        body: dto.body,
+        icon: dto.icon,
+        category: dto.category,
+        why_shown: dto.why_shown,
+        source_links: dto
+            .source_links
+            .into_iter()
+            .map(|l| FeedSourceLink {
+                label: l.label,
+                url: l.url,
+                domain: l.domain,
+            })
+            .collect(),
+        preview_cards: dto
+            .preview_cards
+            .into_iter()
+            .map(|c| FeedPreviewCard {
+                title: c.title,
+                excerpt: c.excerpt,
+                url: c.url,
+                site_name: c.site_name,
+                domain: c.domain,
+                image_url: c.image_url,
+            })
+            .collect(),
+        action_kind: FeedActionKind::parse(&dto.action_kind),
+        action_label: dto.action_label,
+        action_prompt: dto.action_prompt,
+        deadline_at_ms: dto.deadline_at_ms,
+        is_read: dto.is_read,
+        is_liked: dto.is_liked,
+        manual_rank: dto.manual_rank,
+        author_name: dto.author_name,
+        trigger_kind: FeedTriggerKind::parse(&dto.trigger_kind),
+        created_at_ms: dto.created_at_ms,
+        updated_at_ms: dto.updated_at_ms,
+        deleted_at_ms: None,
+    }
+}

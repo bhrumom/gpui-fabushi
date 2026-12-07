@@ -561,3 +561,186 @@ async fn agent_tools_catalog_registration_sanitization_and_full_crud_work() {
     assert!(sched_state.next_run_at_ms.is_some());
     scheduler.stop().await;
 }
+
+#[tokio::test]
+async fn terminal_events_observe_is_generating_false_without_race() {
+    let (_dir, _db, svc) = open_test_service();
+    let ok_driver = Arc::new(MockFeedDriver::ok(
+        FeedExternalContext::default(),
+        r#"{"title":"Race-Free Post","body":"Short clear body.","icon":"✨","category":"ai","why_shown":"Relevant."}"#,
+    ));
+    svc.set_driver(ok_driver);
+    let mut rx = svc.subscribe_events();
+
+    let outcome = svc
+        .generate_now(Some("rust".into()), FeedTriggerKind::OnDemand)
+        .await
+        .expect("generate ok");
+    assert!(matches!(outcome, FeedGenerationOutcome::Created { .. }));
+
+    let mut saw_progress = false;
+    let mut saw_posts_changed = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            FeedEvent::GenerationProgress { .. } => saw_progress = true,
+            FeedEvent::PostsChanged { .. } => {
+                assert!(
+                    !svc.is_generating(),
+                    "is_generating must already be false when PostsChanged is broadcast"
+                );
+                saw_posts_changed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_progress, "expected GenerationProgress stage events");
+    assert!(saw_posts_changed, "expected PostsChanged terminal event");
+
+    // Verify failure path also clears is_generating before GenerationFailed.
+    svc.set_driver(Arc::new(MockFeedDriver::unavailable("no provider")));
+    let err = svc
+        .generate_now(None, FeedTriggerKind::OnDemand)
+        .await
+        .expect_err("must fail");
+    assert!(matches!(err, FeedDriverError::Unavailable(_)));
+    let mut saw_failed = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let FeedEvent::GenerationFailed { unavailable, .. } = ev {
+            assert!(unavailable);
+            assert!(
+                !svc.is_generating(),
+                "is_generating must already be false when GenerationFailed is broadcast"
+            );
+            saw_failed = true;
+        }
+    }
+    assert!(saw_failed);
+}
+
+#[tokio::test]
+async fn fallback_generation_path_sanitizes_urls_and_persists_locally() {
+    struct FallbackDriver;
+    #[async_trait]
+    impl FeedGenerationDriver for FallbackDriver {
+        async fn gather_context(
+            &self,
+            _req: &FeedContextGatherRequest,
+        ) -> Result<FeedExternalContext, FeedDriverError> {
+            Ok(FeedExternalContext::default())
+        }
+        async fn synthesize_post(
+            &self,
+            _system_prompt: &str,
+            _user_prompt: &str,
+        ) -> Result<String, FeedDriverError> {
+            Err(FeedDriverError::Unavailable(
+                "local provider unavailable".into(),
+            ))
+        }
+        fn prefers_fallback_generation(&self) -> bool {
+            true
+        }
+        async fn fallback_generate_post(
+            &self,
+            _req: &FeedContextGatherRequest,
+            now_ms: i64,
+        ) -> Result<Option<FeedPost>, FeedDriverError> {
+            Ok(Some(FeedPost {
+                id: "remote_post_1".into(),
+                title: "Server Fallback Brief".into(),
+                body: "Synthesized via server provider.".into(),
+                icon: "🚀".into(),
+                category: "tech".into(),
+                why_shown: "Matches your brief.".into(),
+                source_links: vec![
+                    FeedSourceLink {
+                        label: "Rust".into(),
+                        url: "https://www.rust-lang.org/".into(),
+                        domain: "rust-lang.org".into(),
+                    },
+                    FeedSourceLink {
+                        label: "Internal".into(),
+                        url: "http://127.0.0.1:8080/admin".into(),
+                        domain: "127.0.0.1".into(),
+                    },
+                ],
+                preview_cards: vec![],
+                action_kind: FeedActionKind::Discuss,
+                action_label: "讨论".into(),
+                action_prompt: None,
+                deadline_at_ms: None,
+                is_read: false,
+                is_liked: false,
+                manual_rank: None,
+                author_name: "Fabushi".into(),
+                trigger_kind: FeedTriggerKind::OnDemand,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                deleted_at_ms: None,
+            }))
+        }
+    }
+
+    let (_dir, _db, svc) = open_test_service();
+    svc.set_driver(Arc::new(FallbackDriver));
+    let out = svc
+        .generate_now(Some("rust".into()), FeedTriggerKind::OnDemand)
+        .await
+        .expect("fallback should succeed");
+    match out {
+        FeedGenerationOutcome::Created { post } => {
+            assert_eq!(post.title, "Server Fallback Brief");
+            assert_eq!(post.source_links.len(), 1);
+            assert_eq!(post.source_links[0].url, "https://www.rust-lang.org/");
+        }
+        other => panic!("expected Created, got {other:?}"),
+    }
+    let snap = svc.snapshot(10).expect("snapshot");
+    assert_eq!(snap.items.len(), 1);
+    assert!(!snap.is_generating);
+}
+
+#[tokio::test]
+async fn on_demand_repairs_malformed_or_skipped_first_response() {
+    struct RepairOnceDriver {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl FeedGenerationDriver for RepairOnceDriver {
+        async fn gather_context(
+            &self,
+            _req: &FeedContextGatherRequest,
+        ) -> Result<FeedExternalContext, FeedDriverError> {
+            Ok(FeedExternalContext::default())
+        }
+        async fn synthesize_post(
+            &self,
+            _system_prompt: &str,
+            _user_prompt: &str,
+        ) -> Result<String, FeedDriverError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(r#"{"skip_reason":"nothing new right now"}"#.to_string())
+            } else {
+                Ok("<think>Need a real concise post</think>\n{\"title\":\"Repaired Post\",\"body\":\"Concise insight ready to read.\",\"icon\":\"💡\",\"category\":\"tech\",\"why_shown\":\"Requested directly.\"}".to_string())
+            }
+        }
+    }
+
+    let (_dir, _db, svc) = open_test_service();
+    let driver = Arc::new(RepairOnceDriver {
+        calls: AtomicUsize::new(0),
+    });
+    svc.set_driver(driver.clone());
+    let out = svc
+        .generate_now(None, FeedTriggerKind::OnDemand)
+        .await
+        .expect("repair retry should succeed");
+    assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
+    match out {
+        FeedGenerationOutcome::Created { post } => {
+            assert_eq!(post.title, "Repaired Post");
+        }
+        other => panic!("expected Created after repair, got {other:?}"),
+    }
+}

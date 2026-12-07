@@ -2,6 +2,7 @@
 
 pub mod account_isolation;
 pub mod bot_fusion_runtime;
+pub mod desktop_feed_driver;
 pub mod desktop_ipc_host;
 pub mod desktop_miniapp_studio_bridge;
 pub use desktop_miniapp_studio_bridge::{

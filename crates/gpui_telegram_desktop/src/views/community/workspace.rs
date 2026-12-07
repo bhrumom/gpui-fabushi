@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use fabushi_harness::feed::{
     CreateFeedPostInput, FabushiFeedService, FeedActionKind, FeedDriverError, FeedEvent,
-    FeedGenerationOutcome, FeedPreviewCard, FeedRankedItem, FeedSnapshot, FeedSourceLink,
-    FeedTriggerKind, UpdateFeedPostPatch,
+    FeedGenerationOutcome, FeedGenerationStage, FeedPreviewCard, FeedRankedItem, FeedSnapshot,
+    FeedSourceLink, FeedTriggerKind, UpdateFeedPostPatch,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -5365,7 +5365,15 @@ impl CommunityWorkspace {
         match ev {
             FeedEvent::GenerationStarted { .. } => {
                 self.state.editorial.is_generating = true;
+                self.state.editorial.generation_stage =
+                    Some(FeedGenerationStage::GatheringContext);
                 self.state.editorial.provider_unavailable_reason = None;
+                self.state.editorial.status_notice = None;
+                cx.notify();
+            }
+            FeedEvent::GenerationProgress { stage, .. } => {
+                self.state.editorial.is_generating = true;
+                self.state.editorial.generation_stage = Some(stage);
                 cx.notify();
             }
             FeedEvent::GenerationFailed {
@@ -5375,6 +5383,7 @@ impl CommunityWorkspace {
             } => {
                 self.refresh_editorial_feed(cx);
                 self.state.editorial.is_generating = false;
+                self.state.editorial.generation_stage = None;
                 if unavailable {
                     self.state.editorial.provider_unavailable_reason = Some(message);
                 } else {
@@ -5382,8 +5391,16 @@ impl CommunityWorkspace {
                 }
                 cx.notify();
             }
-            FeedEvent::PostsChanged { .. }
-            | FeedEvent::BriefUpdated { .. }
+            FeedEvent::PostsChanged { .. } => {
+                self.refresh_editorial_feed(cx);
+                if !self.state.editorial.is_generating
+                    && matches!(self.state.editorial.status_notice, Some((_, false)))
+                {
+                    self.state.editorial.status_notice = None;
+                    cx.notify();
+                }
+            }
+            FeedEvent::BriefUpdated { .. }
             | FeedEvent::TasteUpdated { .. }
             | FeedEvent::ScheduleUpdated { .. } => {
                 self.refresh_editorial_feed(cx);
@@ -5430,6 +5447,9 @@ impl CommunityWorkspace {
             runs_today: snap.schedule.runs_today.max(0) as u32,
         };
         ed.is_generating = snap.is_generating;
+        if !ed.is_generating {
+            ed.generation_stage = None;
+        }
         if snap.schedule.last_status.eq_ignore_ascii_case("unavailable") {
             if ed.provider_unavailable_reason.is_none() {
                 ed.provider_unavailable_reason = snap.schedule.last_error;
@@ -5542,6 +5562,8 @@ impl CommunityWorkspace {
                 if res.changed {
                     self.state.editorial.provider_unavailable_reason = None;
                     self.state.editorial.is_generating = true;
+                    self.state.editorial.generation_stage =
+                        Some(FeedGenerationStage::GatheringContext);
                     self.state.editorial.status_notice = Some((
                         tr_str(
                             lang,
@@ -5574,14 +5596,31 @@ impl CommunityWorkspace {
         cx.notify();
     }
 
+    pub(super) fn dismiss_editorial_notice(&mut self, cx: &mut Context<Self>) {
+        self.state.editorial.status_notice = None;
+        self.state.editorial.provider_unavailable_reason = None;
+        cx.notify();
+    }
+
     pub(super) fn trigger_editorial_generate_now(&mut self, cx: &mut Context<Self>) {
-        let lang = self.language_id.as_str();
         let topic = self.state.editorial.topic_prompt_draft.trim().to_string();
         let topic_opt = (!topic.is_empty()).then_some(topic);
         self.state.editorial.topic_prompt_draft.clear();
         if self.state.active_input == ActiveCommunityInput::EditorialTopicPrompt {
             self.state.blur_input();
         }
+        self.trigger_editorial_generate_with_topic(topic_opt, cx);
+    }
+
+    pub(super) fn trigger_editorial_generate_with_topic(
+        &mut self,
+        topic_opt: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.editorial.is_generating {
+            return;
+        }
+        let lang = self.language_id.as_str();
         let Some(svc) = self.feed_service.clone() else {
             self.state.editorial.provider_unavailable_reason = Some(
                 tr_str(
@@ -5594,7 +5633,17 @@ impl CommunityWorkspace {
             cx.notify();
             return;
         };
+        if svc.is_generating() {
+            self.state.editorial.is_generating = true;
+            if self.state.editorial.generation_stage.is_none() {
+                self.state.editorial.generation_stage =
+                    Some(FeedGenerationStage::GatheringContext);
+            }
+            cx.notify();
+            return;
+        }
         self.state.editorial.is_generating = true;
+        self.state.editorial.generation_stage = Some(FeedGenerationStage::GatheringContext);
         self.state.editorial.provider_unavailable_reason = None;
         self.state.editorial.status_notice = None;
         cx.notify();
@@ -5616,22 +5665,40 @@ impl CommunityWorkspace {
             })
             .await;
             let _ = weak.update(app, |this, cx| {
-                this.state.editorial.is_generating = false;
                 this.refresh_editorial_feed(cx);
+                this.state.editorial.is_generating = false;
+                this.state.editorial.generation_stage = None;
                 match outcome {
                     Ok(Ok(FeedGenerationOutcome::Created { .. })) => {
                         this.state.editorial.provider_unavailable_reason = None;
-                        this.state.editorial.status_notice = Some((
-                            if is_zh {
-                                "已为你生成一条新动态".to_string()
-                            } else {
-                                "Generated a new feed post".to_string()
-                            },
-                            false,
-                        ));
+                        this.state.editorial.status_notice = if this.state.editorial.controls_open {
+                            Some((
+                                if is_zh {
+                                    "已为你生成一条新动态".to_string()
+                                } else {
+                                    "Generated a new feed post".to_string()
+                                },
+                                false,
+                            ))
+                        } else {
+                            None
+                        };
                     }
                     Ok(Ok(FeedGenerationOutcome::SkippedDuplicate { reason })) => {
-                        this.state.editorial.status_notice = Some((reason, false));
+                        let friendly = if reason.trim().is_empty() {
+                            if is_zh {
+                                "暂未发现需要新增的新动态，可点击重试或编辑 Brief 调整关注方向。"
+                                    .to_string()
+                            } else {
+                                "No fresh topic was added — try retrying or updating your Brief."
+                                    .to_string()
+                            }
+                        } else if is_zh {
+                            format!("暂未新增动态：{reason}")
+                        } else {
+                            format!("Skipped generating duplicate post: {reason}")
+                        };
+                        this.state.editorial.status_notice = Some((friendly, false));
                     }
                     Ok(Err(FeedDriverError::Unavailable(msg))) => {
                         this.state.editorial.provider_unavailable_reason = Some(msg);

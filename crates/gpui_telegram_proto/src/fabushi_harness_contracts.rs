@@ -386,6 +386,10 @@ pub struct FabushiFeedSnapshotResponse {
 pub struct FabushiFeedGenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_instruction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_language: Option<String>,
 }
 
 /// Response payload for `POST /api/v1/fabushi/feed/generate`.

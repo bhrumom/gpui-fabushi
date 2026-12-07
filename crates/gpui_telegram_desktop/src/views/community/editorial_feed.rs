@@ -19,10 +19,13 @@ use crate::components::ui::{
 use crate::i18n::tr_str;
 use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
 
+use fabushi_harness::feed::FeedGenerationStage;
+
 use super::editorial_feed_controls::{
     EditorialActionKind, EditorialFeedDisplayMode, EditorialFeedFilter, EditorialPostItem,
     EditorialPreviewCard, EditorialSourceLink, editorial_ime_anchor,
-    render_editorial_controls_panel, render_provider_unavailable_banner,
+    format_generation_stage_label, render_editorial_controls_panel,
+    render_editorial_status_banner, render_provider_unavailable_banner,
 };
 use super::state::ActiveCommunityInput;
 use super::workspace::CommunityWorkspace;
@@ -410,8 +413,43 @@ pub fn render_editorial_feed(
             )),
     );
 
-    // Top-right circular sliders button matching `image.png` & `image_3.png`.
+    // Top-right circular quick-generate (`✦`) & sliders buttons.
     let sliders_size = if docked { 30.0 } else { 34.0 };
+    let quick_generate_btn = div()
+        .id(if docked {
+            "editorial-feed-quick-generate-docked"
+        } else {
+            "editorial-feed-quick-generate-standalone"
+        })
+        .w(px(sliders_size))
+        .h(px(sliders_size))
+        .rounded_full()
+        .bg(ob.bg_control())
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(!ed.is_generating, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(ob.bg_control_hover()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.trigger_editorial_generate_now(cx);
+                    }),
+                )
+        })
+        .when(ed.is_generating, |el| el.opacity(0.55))
+        .child(openbot_stage_icon(
+            OpenBotStageIcon::Sparkles,
+            if docked { 14.0 } else { 15.0 },
+            if ed.is_generating {
+                ob.text_muted()
+            } else {
+                ob.accent_text()
+            },
+        ));
+
     let sliders_btn = div()
         .id(if docked {
             "editorial-feed-sliders-docked"
@@ -448,6 +486,20 @@ pub fn render_editorial_feed(
             },
         ));
 
+    let generating_pill_text = if docked {
+        tr_str(lang, "更新中…", "Updating…")
+    } else {
+        match ed.generation_stage {
+            None | Some(FeedGenerationStage::GatheringContext) => {
+                tr_str(lang, "检索素材…", "Gathering…")
+            }
+            Some(FeedGenerationStage::Synthesizing) => {
+                tr_str(lang, "撰写动态…", "Writing…")
+            }
+            Some(FeedGenerationStage::Saving) => tr_str(lang, "保存中…", "Saving…"),
+        }
+    };
+
     let generating_pill = ed.is_generating.then(|| {
         div()
             .px(px(9.0))
@@ -466,11 +518,11 @@ pub fn render_editorial_feed(
                 div()
                     .text_size(px(11.5))
                     .text_color(ob.text_secondary())
-                    .child(tr_str(lang, "正在更新…", "Updating…")),
+                    .child(generating_pill_text),
             )
     });
 
-    // Editorial column header (`动态` + sliders toggle).
+    // Editorial column header (`动态` + quick generate + sliders toggle).
     let header_row = div()
         .w_full()
         .pt(px(if docked { 4.0 } else { 8.0 }))
@@ -493,7 +545,14 @@ pub fn render_editorial_feed(
                 )
                 .when_some(generating_pill, |row, pill| row.child(pill)),
         )
-        .child(sliders_btn);
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(if docked { 6.0 } else { 8.0 }))
+                .child(quick_generate_btn)
+                .child(sliders_btn),
+        );
 
     let mut column = div()
         .id(if docked {
@@ -535,36 +594,53 @@ pub fn render_editorial_feed(
                 .child(render_provider_unavailable_banner(reason, &pal, lang, cx)),
         );
     } else if let Some((ref notice, is_err)) = ed.status_notice {
-        if is_err {
-            column = column.child(
-                div()
-                    .mb(px(12.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(9.0))
-                    .bg(ob.bg_surface())
-                    .border_1()
-                    .border_color(ob.danger())
-                    .text_size(px(12.0))
-                    .text_color(ob.danger())
-                    .child(notice.clone()),
-            );
-        }
+        column = column.child(
+            div().mb(px(14.0)).child(render_editorial_status_banner(
+                notice,
+                is_err,
+                ed.is_generating,
+                &pal,
+                lang,
+                cx,
+            )),
+        );
     }
 
-    // Feed Stream or Honest Empty State
+    // Feed Stream, Live Composing State, or Honest Empty State
+    let filtered_out = total_posts > 0 && ed.filter != EditorialFeedFilter::All;
     if visible_posts.is_empty() {
-        column = column.child(render_editorial_empty_state(
-            total_posts,
-            ed.filter,
-            ed.is_generating,
-            &pal,
-            lang,
-            cx,
-        ));
+        if ed.is_generating && !filtered_out {
+            column = column.child(render_editorial_generating_card(
+                ed.generation_stage,
+                docked,
+                &pal,
+                lang,
+            ));
+        } else {
+            column = column.child(render_editorial_empty_state(
+                total_posts,
+                ed.filter,
+                ed.is_generating,
+                docked,
+                &pal,
+                lang,
+                cx,
+            ));
+        }
     } else {
+        if ed.is_generating {
+            column = column.child(render_editorial_inline_generating_strip(
+                ed.generation_stage,
+                &pal,
+                lang,
+            ));
+        }
         let count = visible_posts.len();
-        let mut list = div().w_full().flex().flex_col().gap(px(if docked { 6.0 } else { 10.0 }));
+        let mut list = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(if docked { 6.0 } else { 10.0 }));
         for (idx, post) in visible_posts.iter().copied().enumerate() {
             list = list.child(render_editorial_post_item(
                 ws,
@@ -1711,10 +1787,210 @@ fn render_editorial_inline_editor(
         .into_any_element()
 }
 
+fn render_editorial_generating_card(
+    stage: Option<FeedGenerationStage>,
+    docked: bool,
+    pal: &crate::theme::TdesktopThemePalette,
+    lang: &str,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    let active_step: u8 = match stage {
+        None | Some(FeedGenerationStage::GatheringContext) => 0,
+        Some(FeedGenerationStage::Synthesizing) => 1,
+        Some(FeedGenerationStage::Saving) => 2,
+    };
+    let steps = [
+        tr_str(lang, "1. 检索上下文", "1. Gather"),
+        tr_str(lang, "2. AI 撰写", "2. Synthesize"),
+        tr_str(lang, "3. 保存呈现", "3. Save"),
+    ];
+
+    let mut step_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+    for (idx, label) in steps.iter().enumerate() {
+        let step_idx = idx as u8;
+        let is_active = step_idx == active_step;
+        let is_done = step_idx < active_step;
+        step_row = step_row.child(
+            div()
+                .px(px(8.5))
+                .py(px(3.0))
+                .rounded_full()
+                .bg(if is_active {
+                    ob.bg_control_active()
+                } else {
+                    ob.bg_control()
+                })
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .w(px(5.5))
+                        .h(px(5.5))
+                        .rounded_full()
+                        .bg(if is_active {
+                            ob.accent()
+                        } else if is_done {
+                            ob.text_secondary()
+                        } else {
+                            ob.text_muted()
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(if is_active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_active {
+                            ob.text_primary()
+                        } else if is_done {
+                            ob.text_secondary()
+                        } else {
+                            ob.text_muted()
+                        })
+                        .child(*label),
+                ),
+        );
+    }
+
+    div()
+        .id("editorial-feed-generating-card")
+        .w_full()
+        .my(px(if docked { 8.0 } else { 14.0 }))
+        .p(px(if docked { 14.0 } else { 20.0 }))
+        .rounded(px(14.0))
+        .bg(ob.bg_surface())
+        .border_1()
+        .border_color(ob.border_hairline())
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(11.0))
+                .child(
+                    div()
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .rounded_full()
+                        .bg(ob.bg_control())
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Sparkles,
+                            15.5,
+                            ob.accent_text(),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.5))
+                        .child(
+                            div()
+                                .text_size(px(if docked { 13.5 } else { 14.5 }))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ob.text_primary())
+                                .child(format_generation_stage_label(stage, lang)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(ob.text_muted())
+                                .child(tr_str(
+                                    lang,
+                                    "正在结合你的 Brief 与最新信息整理一条高信号动态，完成后将自动呈现。",
+                                    "Curating a high-signal post from your Brief and fresh sources — it will appear here automatically.",
+                                )),
+                        ),
+                ),
+        )
+        .child(step_row)
+        .child(
+            div()
+                .pt(px(2.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w(relative(0.58))
+                        .h(px(12.0))
+                        .rounded(px(6.0))
+                        .bg(ob.bg_control()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(10.0))
+                        .rounded(px(5.0))
+                        .bg(ob.bg_control())
+                        .opacity(0.75),
+                )
+                .child(
+                    div()
+                        .w(relative(0.82))
+                        .h(px(10.0))
+                        .rounded(px(5.0))
+                        .bg(ob.bg_control())
+                        .opacity(0.55),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_editorial_inline_generating_strip(
+    stage: Option<FeedGenerationStage>,
+    pal: &crate::theme::TdesktopThemePalette,
+    lang: &str,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    div()
+        .id("editorial-feed-inline-generating")
+        .w_full()
+        .mb(px(12.0))
+        .px(px(12.0))
+        .py(px(9.0))
+        .rounded(px(11.0))
+        .bg(ob.bg_surface())
+        .border_1()
+        .border_color(ob.border_hairline())
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(openbot_stage_icon(
+            OpenBotStageIcon::Sparkles,
+            13.5,
+            ob.accent_text(),
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ob.text_secondary())
+                .child(format_generation_stage_label(stage, lang)),
+        )
+        .into_any_element()
+}
+
 fn render_editorial_empty_state(
     total_posts: usize,
     filter: EditorialFeedFilter,
     is_generating: bool,
+    docked: bool,
     pal: &crate::theme::TdesktopThemePalette,
     lang: &str,
     cx: &mut Context<CommunityWorkspace>,
@@ -1722,10 +1998,40 @@ fn render_editorial_empty_state(
     let ob = pal.openbot_palette();
     let filtered_out = total_posts > 0 && filter != EditorialFeedFilter::All;
 
+    let starter_topics: [(&'static str, &'static str, &'static str); 3] = [
+        (
+            "editorial-starter-topic-ai",
+            tr_str(lang, "科技与 AI", "Tech & AI"),
+            tr_str(
+                lang,
+                "AI、大模型与前沿工程动态",
+                "Notable AI, developer tools, and engineering updates today",
+            ),
+        ),
+        (
+            "editorial-starter-topic-news",
+            tr_str(lang, "今日热点", "Today's Highlights"),
+            tr_str(
+                lang,
+                "今日值得关注的重要科技与行业新闻",
+                "Important tech and world highlights worth knowing today",
+            ),
+        ),
+        (
+            "editorial-starter-topic-craft",
+            tr_str(lang, "效率与工作流", "Workflow & Craft"),
+            tr_str(
+                lang,
+                "提升个人效率、工具链与工作流的实用发现",
+                "Practical tools and ideas for better personal workflows",
+            ),
+        ),
+    ];
+
     div()
         .id("editorial-feed-empty-state")
         .w_full()
-        .py(px(56.0))
+        .py(px(if docked { 40.0 } else { 56.0 }))
         .px(px(16.0))
         .flex()
         .flex_col()
@@ -1734,8 +2040,8 @@ fn render_editorial_empty_state(
         .gap(px(10.0))
         .child(
             div()
-                .w(px(42.0))
-                .h(px(42.0))
+                .w(px(44.0))
+                .h(px(44.0))
                 .rounded_full()
                 .bg(ob.bg_control())
                 .flex()
@@ -1743,13 +2049,13 @@ fn render_editorial_empty_state(
                 .justify_center()
                 .child(openbot_stage_icon(
                     OpenBotStageIcon::Sparkles,
-                    19.0,
-                    ob.text_muted(),
+                    20.0,
+                    ob.accent_text(),
                 )),
         )
         .child(
             div()
-                .text_size(px(15.0))
+                .text_size(px(15.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ob.text_primary())
                 .child(if filtered_out {
@@ -1760,7 +2066,7 @@ fn render_editorial_empty_state(
         )
         .child(
             div()
-                .max_w(px(360.0))
+                .max_w(px(380.0))
                 .text_center()
                 .text_size(px(12.5))
                 .line_height(px(19.0))
@@ -1774,24 +2080,26 @@ fn render_editorial_empty_state(
                 } else {
                     tr_str(
                         lang,
-                        "本地助手会根据你的 Brief、记忆与关注目标，在早晚安静地为你整理真正相关的动态。",
-                        "Your local assistant quietly curates relevant updates from your Brief, memory, and active goals.",
+                        "助手会根据你的 Brief、记忆与实时信息，在早晚安静地为你整理真正相关的动态。",
+                        "Your assistant quietly curates relevant updates from your Brief, memory, and fresh sources.",
                     )
                 }),
         )
         .child(
             div()
-                .pt(px(6.0))
+                .pt(px(8.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
+                .justify_center()
                 .gap(px(8.0))
                 .when(filtered_out, |row| {
                     row.child(
                         div()
                             .id("editorial-empty-reset-filter")
                             .cursor_pointer()
-                            .px(px(13.0))
-                            .py(px(6.5))
+                            .px(px(14.0))
+                            .py(px(7.0))
                             .rounded(px(9.0))
                             .bg(ob.bg_control())
                             .hover(|s| s.bg(ob.bg_control_hover()))
@@ -1812,34 +2120,35 @@ fn render_editorial_empty_state(
                     row.child(
                         div()
                             .id("editorial-empty-generate-first")
-                            .cursor_pointer()
-                            .px(px(13.0))
-                            .py(px(6.5))
-                            .rounded(px(9.0))
-                            .bg(ob.bg_control())
-                            .border_1()
-                            .border_color(ob.border_hairline())
-                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .px(px(15.0))
+                            .py(px(7.5))
+                            .rounded(px(9.5))
+                            .bg(ob.accent())
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.trigger_editorial_generate_now(cx);
-                                }),
-                            )
+                            .when(!is_generating, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(ob.accent_hover()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.trigger_editorial_generate_now(cx);
+                                        }),
+                                    )
+                            })
+                            .when(is_generating, |el| el.opacity(0.65))
                             .child(openbot_stage_icon(
                                 OpenBotStageIcon::Sparkles,
-                                13.0,
-                                ob.accent_text(),
+                                13.5,
+                                rgb(0xFFFFFF),
                             ))
                             .child(
                                 div()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ob.text_primary())
+                                    .text_color(rgb(0xFFFFFF))
                                     .child(if is_generating {
                                         tr_str(lang, "正在生成…", "Generating…")
                                     } else {
@@ -1851,10 +2160,11 @@ fn render_editorial_empty_state(
                         div()
                             .id("editorial-empty-edit-brief")
                             .cursor_pointer()
-                            .px(px(12.0))
-                            .py(px(6.5))
-                            .rounded(px(9.0))
-                            .hover(|s| s.bg(ob.hover()))
+                            .px(px(13.0))
+                            .py(px(7.5))
+                            .rounded(px(9.5))
+                            .bg(ob.bg_control())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
                             .text_size(px(12.5))
                             .text_color(ob.text_secondary())
                             .on_mouse_down(
@@ -1872,6 +2182,61 @@ fn render_editorial_empty_state(
                     )
                 }),
         )
+        .when(!filtered_out && !is_generating, |col| {
+            let mut chips = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0));
+            for (chip_id, label, topic_prompt) in starter_topics {
+                let prompt = topic_prompt.to_string();
+                chips = chips.child(
+                    div()
+                        .id(chip_id)
+                        .cursor_pointer()
+                        .px(px(10.5))
+                        .py(px(5.0))
+                        .rounded_full()
+                        .bg(ob.bg_surface())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .hover(|s| s.bg(ob.bg_control()))
+                        .text_size(px(11.5))
+                        .text_color(ob.text_secondary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.trigger_editorial_generate_with_topic(
+                                    Some(prompt.clone()),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(label),
+                );
+            }
+            col.child(
+                div()
+                    .pt(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(ob.text_muted())
+                            .child(tr_str(
+                                lang,
+                                "或直接选一个主题开始",
+                                "Or start directly from a topic",
+                            )),
+                    )
+                    .child(chips),
+            )
+        })
         .into_any_element()
 }
 
@@ -1944,5 +2309,22 @@ mod tests {
         assert!(lbl_soon.contains("6"));
         assert!(urgent_soon);
         assert!(!expired_soon);
+    }
+
+    #[std::prelude::v1::test]
+    fn formats_generation_stage_labels_bilingually() {
+        let g_zh = format_generation_stage_label(Some(FeedGenerationStage::GatheringContext), "zh-CN");
+        let s_zh = format_generation_stage_label(Some(FeedGenerationStage::Synthesizing), "zh-CN");
+        let w_zh = format_generation_stage_label(Some(FeedGenerationStage::Saving), "zh-CN");
+        assert_ne!(g_zh, s_zh);
+        assert_ne!(s_zh, w_zh);
+        assert!(s_zh.contains("AI"));
+
+        let g_en = format_generation_stage_label(Some(FeedGenerationStage::GatheringContext), "en");
+        let s_en = format_generation_stage_label(Some(FeedGenerationStage::Synthesizing), "en");
+        let w_en = format_generation_stage_label(Some(FeedGenerationStage::Saving), "en");
+        assert_ne!(g_en, s_en);
+        assert_ne!(s_en, w_en);
+        assert!(s_en.contains("Writing"));
     }
 }

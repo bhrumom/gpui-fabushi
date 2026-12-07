@@ -124,6 +124,25 @@ impl FeedEngagementKind {
     }
 }
 
+/// Fine-grained lifecycle stage reported silently while generating an editorial feed post.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedGenerationStage {
+    GatheringContext,
+    Synthesizing,
+    Saving,
+}
+
+impl FeedGenerationStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GatheringContext => "gathering_context",
+            Self::Synthesizing => "synthesizing",
+            Self::Saving => "saving",
+        }
+    }
+}
+
 /// Real-time silent feed broadcast events (never push notifications or chat spam).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -145,6 +164,10 @@ pub enum FeedEvent {
     },
     GenerationStarted {
         trigger: FeedTriggerKind,
+    },
+    GenerationProgress {
+        trigger: FeedTriggerKind,
+        stage: FeedGenerationStage,
     },
     GenerationFailed {
         trigger: FeedTriggerKind,
@@ -184,7 +207,9 @@ pub enum FeedError {
 /// Grounded external link verified against public HTTP(S) policy and gathered sources.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedSourceLink {
+    #[serde(default, alias = "title")]
     pub label: String,
+    #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub domain: String,
@@ -193,9 +218,11 @@ pub struct FeedSourceLink {
 /// Rich editorial preview card attached to a feed post (1 card = hero card; 2+ = 2-up thumbnails).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedPreviewCard {
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub excerpt: String,
+    #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub site_name: String,
@@ -461,4 +488,6 @@ pub struct FeedExternalContext {
     pub allowed_urls: Vec<String>,
     #[serde(default)]
     pub connected_services: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_language: Option<String>,
 }

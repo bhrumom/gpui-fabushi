@@ -13,10 +13,10 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use serde::Deserialize;
 use url::Url;
 use uuid::Uuid;
 
+use crate::feed::parser::GeneratedPostDraft;
 use crate::feed::taste::extract_topic_tokens;
 use crate::feed::types::{
     FeedActionKind, FeedBrief, FeedContextGatherRequest, FeedDriverError, FeedExternalContext,
@@ -43,35 +43,24 @@ pub trait FeedGenerationDriver: Send + Sync {
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<String, FeedDriverError>;
-}
 
-/// Structured draft decoded from the LLM JSON output prior to link grounding & persistence.
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct GeneratedPostDraft {
-    #[serde(default)]
-    pub skip_reason: Option<String>,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub body: String,
-    #[serde(default)]
-    pub icon: Option<String>,
-    #[serde(default)]
-    pub category: Option<String>,
-    #[serde(default)]
-    pub why_shown: Option<String>,
-    #[serde(default)]
-    pub source_links: Vec<FeedSourceLink>,
-    #[serde(default)]
-    pub preview_cards: Vec<FeedPreviewCard>,
-    #[serde(default)]
-    pub action_kind: Option<String>,
-    #[serde(default)]
-    pub action_label: Option<String>,
-    #[serde(default)]
-    pub action_prompt: Option<String>,
-    #[serde(default)]
-    pub deadline_at_ms: Option<i64>,
+    /// Hints that this driver currently has no local provider available and should go directly
+    /// to [`Self::fallback_generate_post`] (e.g. authenticated server-side generation when the
+    /// user configured API keys on the server rather than local OAuth subscriptions).
+    fn prefers_fallback_generation(&self) -> bool {
+        false
+    }
+
+    /// Optional fail-closed fallback generation path (e.g. authenticated server endpoint) invoked
+    /// when local synthesis is unavailable. Returned posts are still SSRF-sanitized and persisted
+    /// locally by [`crate::feed::FabushiFeedService`]. Returning `Ok(None)` signals no fallback.
+    async fn fallback_generate_post(
+        &self,
+        _req: &FeedContextGatherRequest,
+        _now_ms: i64,
+    ) -> Result<Option<FeedPost>, FeedDriverError> {
+        Ok(None)
+    }
 }
 
 /// Validates that `raw` is a syntactically valid public HTTP(S) URL (blocks private IPs,
@@ -219,30 +208,71 @@ pub fn build_generation_prompts(
     trigger: FeedTriggerKind,
     allowed_urls: &HashSet<String>,
 ) -> (String, String) {
-    let system_prompt = "\
+    let must_generate = matches!(
+        trigger,
+        FeedTriggerKind::OnDemand | FeedTriggerKind::BriefChanged
+    ) || recent_posts.is_empty();
+
+    let skip_rule = if must_generate {
+        "- IMPORTANT: The user explicitly requested a fresh feed post right now (or the feed is currently empty). You MUST produce ONE genuinely useful, crisp editorial post with non-empty `title` and `body`. Do NOT return `skip_reason`. If external sources are sparse, write a sharp, practical editorial insight or actionable briefing grounded in the user's Brief, memory, goals, or gathered context (leaving `source_links`/`preview_cards` empty when no grounded URLs exist)."
+    } else {
+        "- Do NOT repeat topics already covered in `Previously Published Posts`. If nothing fresh or valuable is available for this scheduled check, return `{\"skip_reason\": \"<brief reason>\"}`."
+    };
+
+    let lang_rule = match external
+        .preferred_language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(lang) if lang.to_ascii_lowercase().starts_with("zh") => {
+            "- Language: Write in clear, natural Simplified Chinese (unless the user explicitly wrote a custom brief/topic in another language)."
+        }
+        Some(lang) => {
+            if lang.to_ascii_lowercase().starts_with("en") {
+                "- Language: Match the language of the user's brief or topic (default to crisp English)."
+            } else {
+                "- Language: Match the user's preferred language and editorial brief."
+            }
+        }
+        None => {
+            "- Language: Match the language of the user's brief or profile (Chinese when Chinese signals dominate, otherwise match brief)."
+        }
+    };
+
+    let system_prompt = format!(
+        "\
 You are Fabushi's personal editorial feed writer (\"动态\").
 Write ONE crisp, high-signal, scannable personal briefing post tailored to the user's brief, distilled taste profile, memory, active goals, and grounded sources.
 Style rules:
 - Clear, direct, calm, and quick to skim (2-4 concise sentences). Never clickbait.
-- Match the language of the user's brief or profile (Chinese when Chinese signals dominate, otherwise match brief).
+{lang_rule}
 - STRICT URL GROUNDING: Every URL in `source_links`, `preview_cards`, `image_url`, or `body` MUST appear verbatim in the `Grounded Source URLs` allowlist below. NEVER invent, guess, or alter a URL. If no grounded URL applies, return empty arrays `[]`.
-- Do NOT repeat topics already covered in `Previously Published Posts`. If nothing fresh or valuable is available, return `{\"skip_reason\": \"<brief reason>\"}`.
-- Output ONLY a single valid JSON object (no surrounding commentary) with fields:
+{skip_rule}
+- Output ONLY a single raw valid JSON object (no markdown commentary before/after) with fields:
   `title` (string, concise headline),
   `body` (string, 2-4 crisp sentences),
   `icon` (single emoji matching topic, e.g. \"🧭\", \"⚡\", \"📰\", \"💡\"),
   `category` (short 1-2 word topic tag),
   `why_shown` (1 short sentence explaining relevance to user's brief/goals/taste),
-  `source_links` ([{\"label\": \"...\", \"url\": \"<exact grounded url>\"}]),
-  `preview_cards` ([{\"title\": \"...\", \"excerpt\": \"...\", \"url\": \"<exact grounded url>\", \"site_name\": \"...\", \"image_url\": null}]),
+  `source_links` ([{{\"label\": \"...\", \"url\": \"<exact grounded url>\"}}]),
+  `preview_cards` ([{{\"title\": \"...\", \"excerpt\": \"...\", \"url\": \"<exact grounded url>\", \"site_name\": \"...\", \"image_url\": null}}]),
   `action_kind` (\"discuss\" or \"start_now\"),
   `action_label` (e.g. \"讨论\" or \"立即开始\"),
   `action_prompt` (optional concrete prompt to execute/discuss in main chat),
   `deadline_at_ms` (optional Unix epoch milliseconds if a real upcoming deadline exists, else null)."
-        .to_string();
+    );
 
     let mut sections = Vec::new();
     sections.push(format!("## Trigger\n{}", trigger.as_str()));
+    if let Some(lang) = external
+        .preferred_language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sections.push(format!("## Preferred UI Language\n{lang}"));
+    }
     sections.push(format!("## User Editorial Brief\n{}", brief.brief_text));
 
     if let Some(topic) = topic_instruction.map(str::trim).filter(|s| !s.is_empty()) {
@@ -385,17 +415,18 @@ Style rules:
     (system_prompt, sections.join("\n\n"))
 }
 
-/// Parses raw LLM output (including markdown ```json code blocks) into [`GeneratedPostDraft`].
-pub(crate) fn parse_llm_post_payload(raw: &str) -> Result<GeneratedPostDraft, FeedDriverError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(FeedDriverError::Failed(
-            "LLM returned empty editorial post payload".to_string(),
-        ));
-    }
-    let json_slice = extract_json_object(trimmed).unwrap_or(trimmed);
-    serde_json::from_str::<GeneratedPostDraft>(json_slice)
-        .map_err(|e| FeedDriverError::Failed(format!("Failed to parse editorial post JSON: {e}")))
+/// Builds a concise single-shot repair prompt when an explicit user generation received
+/// malformed JSON or an unwanted `skip_reason`.
+pub(crate) fn build_repair_user_prompt(
+    original_user_prompt: &str,
+    issue: &str,
+) -> String {
+    format!(
+        "{original_user_prompt}\n\n\
+## Correction Required\n\
+Your previous response could not be used ({issue}). \
+Return ONLY one valid JSON object with non-empty `title` and `body` fields (no `skip_reason`, no markdown explanation, and no ungrounded URLs)."
+    )
 }
 
 /// Converts a parsed [`GeneratedPostDraft`] into a grounded [`FeedPost`], strictly stripping
@@ -662,12 +693,6 @@ fn extract_raw_urls_from_text(text: &str) -> Vec<String> {
         }
     }
     out
-}
-
-fn extract_json_object(raw: &str) -> Option<&str> {
-    let start = raw.find('{')?;
-    let end = raw.rfind('}')?;
-    (end >= start).then_some(&raw[start..=end])
 }
 
 fn normalize_compare_text(raw: &str) -> String {

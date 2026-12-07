@@ -20,15 +20,16 @@ use std::time::Duration;
 
 use fabushi_harness::feed::{
     DEFAULT_FEED_BRIEF, FEED_TOOL_NAMES, FeedContextGatherRequest, FeedDriverError,
-    FeedExternalContext, FeedExternalSnippet, FeedGenerationDriver, execute_feed_tool,
-    extract_url_domain, fabushi_feed_tool_specs, is_feed_tool, validate_and_normalize_public_url,
+    FeedExternalContext, FeedExternalSnippet, FeedGenerationDriver, FeedTriggerKind,
+    execute_feed_tool, extract_url_domain, fabushi_feed_tool_specs, is_feed_tool,
+    validate_and_normalize_public_url,
 };
 use serde_json::{Value, json};
 
 use crate::hermes::HermesEngine;
 use crate::hermes::memory::MemoryTarget;
 use crate::hermes::providers::{
-    ProviderChatMessage, ProviderError, ProviderRequest, SystemPromptTier,
+    ProviderChatMessage, ProviderError, ProviderRequest, ProviderRouter, SystemPromptTier,
 };
 use crate::hermes::tools_file::TodoStatus;
 use crate::hermes::tools_web_media::{WebSearchResult, execute_web_media_tool};
@@ -39,8 +40,10 @@ use crate::mcp::ToolRiskLevel;
 pub const PERSONAL_FEED_TOOL_NAMES: &[&str] = FEED_TOOL_NAMES;
 
 const MAX_WEB_SEARCH_QUERIES: usize = 2;
-const WEB_SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
-const MCP_READ_TIMEOUT: Duration = Duration::from_secs(4);
+const WEB_SEARCH_TIMEOUT: Duration = Duration::from_secs(6);
+const MCP_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const CONTEXT_GATHER_TIMEOUT: Duration = Duration::from_secs(10);
+const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(55);
 const MAX_MCP_SNIPPET_TOOLS: usize = 3;
 const MAX_SNIPPET_CHARS: usize = 520;
 
@@ -110,6 +113,7 @@ pub struct FabushiFeedDriverImpl {
     engine: Arc<HermesEngine>,
     user_id: Option<String>,
     model_override: Option<String>,
+    preferred_language: Option<String>,
     enable_web_search: bool,
 }
 
@@ -118,6 +122,7 @@ impl std::fmt::Debug for FabushiFeedDriverImpl {
         f.debug_struct("FabushiFeedDriverImpl")
             .field("user_id", &self.user_id)
             .field("model_override", &self.model_override)
+            .field("preferred_language", &self.preferred_language)
             .field("enable_web_search", &self.enable_web_search)
             .finish()
     }
@@ -129,6 +134,7 @@ impl FabushiFeedDriverImpl {
             engine,
             user_id: None,
             model_override: None,
+            preferred_language: None,
             enable_web_search: true,
         }
     }
@@ -149,6 +155,14 @@ impl FabushiFeedDriverImpl {
         self
     }
 
+    pub fn with_preferred_language(mut self, language: impl Into<String>) -> Self {
+        let trimmed = language.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.preferred_language = Some(trimmed);
+        }
+        self
+    }
+
     pub fn with_web_search(mut self, enabled: bool) -> Self {
         self.enable_web_search = enabled;
         self
@@ -158,11 +172,58 @@ impl FabushiFeedDriverImpl {
         Arc::new(self)
     }
 
+    /// Returns `true` if either the user-scoped or base local `ProviderRouter` has a usable
+    /// non-placeholder AI provider or subscription ready right now.
+    pub fn has_usable_local_provider(&self) -> bool {
+        self.resolve_usable_router().is_some()
+    }
+
+    fn try_usable_router(router: ProviderRouter) -> Option<(ProviderRouter, String)> {
+        let snap = router.snapshot();
+        if snap.active_provider_id != "local_hermes"
+            && !router.provider_availability(&snap.active_provider_id).usable
+        {
+            router.reconcile_active_provider();
+        }
+        let snap = router.snapshot();
+        if router.needs_provider_selection()
+            || snap.active_provider_id == "local_hermes"
+            || !router.provider_availability(&snap.active_provider_id).usable
+        {
+            if let Some(sub_id) = router.find_best_available_subscription() {
+                let _ = router.activate_subscription(&sub_id, None);
+            }
+        }
+        let snap = router.snapshot();
+        let active_usable = !router.needs_provider_selection()
+            && snap.active_provider_id != "local_hermes"
+            && router.provider_availability(&snap.active_provider_id).usable;
+        active_usable.then_some((router, snap.active_model))
+    }
+
+    fn resolve_usable_router(&self) -> Option<(ProviderRouter, String)> {
+        if let Some(uid) = self.user_id.as_deref() {
+            let user_router = self.engine.resolve_providers(Some(uid));
+            let is_multi_tenant = user_router.is_multi_tenant_server_mode()
+                || self.engine.providers().is_multi_tenant_server_mode();
+            if let Some(found) = Self::try_usable_router(user_router) {
+                return Some(found);
+            }
+            if is_multi_tenant {
+                return None;
+            }
+        }
+        Self::try_usable_router(self.engine.resolve_providers(None))
+    }
+
     async fn gather_context_inner(
         &self,
         req: &FeedContextGatherRequest,
     ) -> Result<FeedExternalContext, FeedDriverError> {
-        let mut out = FeedExternalContext::default();
+        let mut out = FeedExternalContext {
+            preferred_language: self.preferred_language.clone(),
+            ..Default::default()
+        };
         let mut allowed_url_set = HashSet::new();
 
         // Extract any explicit public HTTP(S) URLs from brief or topic instruction.
@@ -180,14 +241,42 @@ impl FabushiFeedDriverImpl {
         // 3. Active cron_jobs, kanban_cards, and todos
         self.collect_active_work(&mut out, &mut allowed_url_set);
 
-        // 4. Connected read-only MCP sources
-        self.collect_mcp_readonly_sources(&mut out, &mut allowed_url_set)
-            .await;
+        // 4 & 5. Run connected read-only MCP sources and live SSRF-safe web search concurrently
+        // under a tight total budget so slow external endpoints never stall feed generation.
+        let mut mcp_out = FeedExternalContext::default();
+        let mut mcp_urls = HashSet::new();
+        let mut web_out = FeedExternalContext {
+            user_profile_summary: out.user_profile_summary.clone(),
+            memory_highlights: out.memory_highlights.clone(),
+            active_goals: out.active_goals.clone(),
+            active_tasks: out.active_tasks.clone(),
+            preferred_language: out.preferred_language.clone(),
+            ..Default::default()
+        };
+        let mut web_urls = HashSet::new();
+        let enable_web = self.enable_web_search;
+        let _ = tokio::time::timeout(CONTEXT_GATHER_TIMEOUT, async {
+            tokio::join!(
+                self.collect_mcp_readonly_sources(&mut mcp_out, &mut mcp_urls),
+                async {
+                    if enable_web {
+                        self.collect_web_search_snippets(req, &mut web_out, &mut web_urls)
+                            .await;
+                    }
+                }
+            );
+        })
+        .await;
 
-        // 5. Live SSRF-safe web search derived from brief + taste + active goals
-        if self.enable_web_search {
-            self.collect_web_search_snippets(req, &mut out, &mut allowed_url_set)
-                .await;
+        out.connected_services.extend(mcp_out.connected_services);
+        out.mcp_snippets.extend(mcp_out.mcp_snippets);
+        out.web_snippets.extend(web_out.web_snippets);
+        for url in mcp_out
+            .allowed_urls
+            .into_iter()
+            .chain(web_out.allowed_urls.into_iter())
+        {
+            push_allowed_url(&mut out.allowed_urls, &mut allowed_url_set, url);
         }
 
         Ok(out)
@@ -578,45 +667,39 @@ impl FabushiFeedDriverImpl {
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<String, FeedDriverError> {
-        let router = self.engine.resolve_providers(self.user_id.as_deref());
-
-        let snap = router.snapshot();
-        if router.needs_provider_selection() || snap.active_provider_id == "local_hermes" {
-            if let Some(sub_id) = router.find_best_available_subscription() {
-                let _ = router.activate_subscription(&sub_id, None);
-            }
-        }
-
-        // Strict fail-closed check: never fall back to `local_hermes` stub or fabricate text.
-        let snap = router.snapshot();
-        if router.needs_provider_selection() || snap.active_provider_id == "local_hermes" {
+        // Strict fail-closed check: inspect both per-user and base routers, and never fall back
+        // to the `local_hermes` stub or fabricate text.
+        let Some((router, active_model)) = self.resolve_usable_router() else {
             return Err(FeedDriverError::Unavailable(
                 "未检测到已配置的 AI 订阅或模型供应商，无法生成动态。请在「设置 → AI 订阅与模型供应商」配置真实供应商或订阅后重试。 / No configured AI provider or subscription available for Fabushi Feed."
                     .to_string(),
             ));
-        }
+        };
 
         let model = self
             .model_override
             .clone()
             .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| snap.active_model.clone());
+            .unwrap_or(active_model);
 
         let mut req = ProviderRequest::new(model, vec![ProviderChatMessage::user(user_prompt)]);
         req.system_tiers = vec![SystemPromptTier::stable(
             "fabushi_feed_editorial",
             system_prompt,
         )];
-        req.temperature = Some(0.6);
-        req.max_tokens = Some(1400);
+        req.temperature = Some(0.5);
+        req.max_tokens = Some(3072);
+        // Keep reasoning effort lightweight for single-card editorial synthesis so thinking models
+        // respond quickly and do not starve the JSON output budget.
+        req.thinking_budget_tokens = Some(256);
         req.stream = false;
         req.metadata = json!({
             "source": "fabushi_feed",
             "autonomous_editorial": true,
         });
 
-        match router.complete(req, None).await {
-            Ok(resp) => {
+        match tokio::time::timeout(SYNTHESIS_TIMEOUT, router.complete(req, None)).await {
+            Ok(Ok(resp)) => {
                 let trimmed = resp.content.trim().to_string();
                 if trimmed.is_empty() {
                     Err(FeedDriverError::Failed(
@@ -626,10 +709,15 @@ impl FabushiFeedDriverImpl {
                     Ok(trimmed)
                 }
             }
-            Err(ProviderError::Configuration(msg)) | Err(ProviderError::Authentication(msg)) => {
+            Ok(Err(ProviderError::Configuration(msg)))
+            | Ok(Err(ProviderError::Authentication(msg))) => {
                 Err(FeedDriverError::Unavailable(msg))
             }
-            Err(err) => Err(FeedDriverError::Failed(err.to_string())),
+            Ok(Err(err)) => Err(FeedDriverError::Failed(err.to_string())),
+            Err(_) => Err(FeedDriverError::Failed(
+                "AI 模型响应超时（超过 55 秒），请检查网络连接或切换模型后重试。 / AI model timed out after 55s; check your connection or switch models and retry."
+                    .to_string(),
+            )),
         }
     }
 }
@@ -667,24 +755,9 @@ impl FeedGenerationDriver for FabushiFeedDriverImpl {
 }
 
 fn select_web_search_provider() -> &'static str {
-    if std::env::var("TAVILY_API_KEY")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        "tavily"
-    } else if std::env::var("BRAVE_API_KEY")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        "brave"
-    } else if std::env::var("SEARXNG_URL")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        "searxng"
-    } else {
-        "duckduckgo"
-    }
+    // Delegate to Fabushi's zero-config multi-engine cascade (configured API keys ->
+    // DuckDuckGo HTML/Lite -> Bing HTML -> Wikimedia -> DuckDuckGo Instant).
+    "auto"
 }
 
 fn push_unique_query(queries: &mut Vec<String>, raw: &str) {
@@ -736,6 +809,31 @@ fn derive_web_search_queries(
             push_unique_query(&mut queries, goal);
         } else if let Some(task) = local_ctx.active_tasks.first() {
             push_unique_query(&mut queries, task);
+        } else if let Some(mem) = local_ctx.memory_highlights.first() {
+            let cleaned_mem = mem
+                .split_once(']')
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or(mem.trim());
+            push_unique_query(&mut queries, cleaned_mem);
+        }
+    }
+
+    // For a fresh user clicking "Generate first post" with default brief and no local history yet,
+    // run one lightweight timely query so the very first post can include real grounded links.
+    if queries.is_empty()
+        && matches!(
+            req.trigger,
+            FeedTriggerKind::OnDemand | FeedTriggerKind::BriefChanged
+        )
+    {
+        let prefer_zh = local_ctx
+            .preferred_language
+            .as_deref()
+            .is_some_and(|l| l.to_ascii_lowercase().starts_with("zh"));
+        if prefer_zh {
+            push_unique_query(&mut queries, "AI 科技 开发者 今日热点");
+        } else {
+            push_unique_query(&mut queries, "AI technology developer news today");
         }
     }
 
@@ -1123,5 +1221,44 @@ mod tests {
         )
         .await;
         assert!(deleted.success);
+    }
+
+    #[test]
+    fn default_brief_on_demand_seeds_language_aware_query_and_uses_auto_search() {
+        assert_eq!(select_web_search_provider(), "auto");
+
+        let req = FeedContextGatherRequest {
+            brief: fabushi_harness::feed::DEFAULT_FEED_BRIEF.into(),
+            taste_summary: String::new(),
+            preferred_topics: Vec::new(),
+            avoid_topics: Vec::new(),
+            topic_instruction: None,
+            recent_post_titles: Vec::new(),
+            trigger: FeedTriggerKind::OnDemand,
+        };
+
+        let mut zh_ctx = FeedExternalContext::default();
+        zh_ctx.preferred_language = Some("zh-CN".into());
+        let zh_queries = derive_web_search_queries(&req, &zh_ctx);
+        assert_eq!(zh_queries.len(), 1);
+        assert!(zh_queries[0].contains("科技"));
+
+        let mut en_ctx = FeedExternalContext::default();
+        en_ctx.preferred_language = Some("en".into());
+        let en_queries = derive_web_search_queries(&req, &en_ctx);
+        assert_eq!(en_queries.len(), 1);
+        assert!(en_queries[0].to_lowercase().contains("tech"));
+
+        // Scheduled runs without personalized signals should stay quiet and not spam searches.
+        let sched_req = FeedContextGatherRequest {
+            trigger: FeedTriggerKind::ScheduledMorning,
+            ..req
+        };
+        assert!(derive_web_search_queries(&sched_req, &en_ctx).is_empty());
+
+        // Fresh engine without keys reports no usable local provider.
+        let engine = Arc::new(HermesEngine::in_memory().expect("in-memory engine"));
+        let driver = FabushiFeedDriverImpl::new(engine).with_preferred_language("zh-CN");
+        assert!(!driver.has_usable_local_provider());
     }
 }

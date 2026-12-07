@@ -2024,18 +2024,23 @@ fn ensure_user_feed_driver(
     state: &Arc<AppState>,
     user_id: UserId,
     feed: &Arc<FabushiFeedService>,
+    preferred_language: Option<&str>,
 ) -> Result<(), Response> {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         feed.set_runtime_handle(handle);
     }
     let engine = state.try_harness_agent_for_user(user_id)?;
     engine.set_feed_service(Arc::clone(feed));
-    if !feed.has_driver() {
-        feed.set_driver(
-            gpui_telegram_agent::FabushiFeedDriverImpl::new(engine)
-                .with_user_id(user_id.0.to_string())
-                .into_arc(),
-        );
+    let lang_override = preferred_language
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if !feed.has_driver() || lang_override.is_some() {
+        let mut driver = gpui_telegram_agent::FabushiFeedDriverImpl::new(engine)
+            .with_user_id(user_id.0.to_string());
+        if let Some(lang) = lang_override {
+            driver = driver.with_preferred_language(lang);
+        }
+        feed.set_driver(driver.into_arc());
     }
     Ok(())
 }
@@ -2085,8 +2090,24 @@ async fn feed_generate_post(
         Ok(ws) => ws,
         Err(r) => return r,
     };
-    if let Err(r) = ensure_user_feed_driver(&state, auth.user_id, &ws.feed) {
+    if let Err(r) = ensure_user_feed_driver(
+        &state,
+        auth.user_id,
+        &ws.feed,
+        req.preferred_language.as_deref(),
+    ) {
         return r;
+    }
+    if let Some(brief_text) = req
+        .brief_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = ws
+            .feed
+            .store()
+            .save_brief(brief_text, "desktop_sync", chrono::Utc::now().timestamp_millis());
     }
     let topic = req
         .topic_instruction
@@ -2322,7 +2343,7 @@ async fn feed_brief_put(
         Ok(ws) => ws,
         Err(r) => return r,
     };
-    let _ = ensure_user_feed_driver(&state, auth.user_id, &ws.feed);
+    let _ = ensure_user_feed_driver(&state, auth.user_id, &ws.feed, None);
     match ws.feed.update_brief(&req.brief_text, "user") {
         Ok(result) => ok_json(FabushiFeedUpdateBriefResponse {
             brief: feed_brief_to_dto(result.brief),

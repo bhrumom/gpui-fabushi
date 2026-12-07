@@ -154,9 +154,9 @@ pub use feed::{
     FabushiFeedService, FeedActionKind, FeedBrief, FeedBriefUpdateResult,
     FeedContextGatherRequest, FeedDriverError, FeedEngagement, FeedEngagementKind, FeedError,
     FeedEvent, FeedExternalContext, FeedExternalSnippet, FeedGenerationDriver,
-    FeedGenerationOutcome, FeedMainChatTurn, FeedPost, FeedPreviewCard, FeedRankedItem,
-    FeedScheduleState, FeedSnapshot, FeedSourceLink, FeedTasteProfile, FeedToolSpec,
-    FeedTriggerKind, RECENT_WINDOW_MS, UpdateFeedPostPatch, execute_feed_tool,
+    FeedGenerationOutcome, FeedGenerationStage, FeedMainChatTurn, FeedPost, FeedPreviewCard,
+    FeedRankedItem, FeedScheduleState, FeedSnapshot, FeedSourceLink, FeedTasteProfile,
+    FeedToolSpec, FeedTriggerKind, RECENT_WINDOW_MS, UpdateFeedPostPatch, execute_feed_tool,
     fabushi_feed_tool_specs, is_feed_tool, register_feed_tools_into_catalog,
 };
 pub use mcp::{

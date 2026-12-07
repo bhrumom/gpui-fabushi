@@ -102,6 +102,21 @@ impl HttpClient {
         token: Option<&str>,
         body: Option<&B>,
     ) -> Result<R, HttpClientError> {
+        self.request_json_with_timeout(method, path, token, body, None)
+            .await
+    }
+
+    pub(crate) async fn request_json_with_timeout<
+        B: Serialize + ?Sized,
+        R: DeserializeOwned + Send + 'static,
+    >(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&B>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<R, HttpClientError> {
         let client = self.client.clone();
         let url = self.endpoint_url(path);
         let bearer = token.map(|t| t.to_string());
@@ -111,6 +126,9 @@ impl HttpClient {
         };
         self.run_on_tokio(async move {
             let mut req = client.request(method, &url);
+            if let Some(t) = timeout {
+                req = req.timeout(t);
+            }
             if let Some(ref t) = bearer {
                 req = req.bearer_auth(t);
             }

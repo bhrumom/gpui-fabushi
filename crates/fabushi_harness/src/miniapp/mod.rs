@@ -10,6 +10,7 @@ pub mod file_attachment;
 mod file_attachment_policy;
 #[cfg(test)]
 mod file_attachment_tests;
+pub mod file_lease;
 mod intent;
 pub mod manifest;
 pub mod origin;
@@ -22,7 +23,12 @@ pub use file_attachment::{
     DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES, DEFAULT_REMOTE_MAX_INLINE_FILE_BYTES,
     MAX_TEXT_PREVIEW_BYTES, ResolvedWebMcpFileArgs, WEBMCP_FILES_ARG_KEY, WebMcpFileAttachment,
     WebMcpFileResolutionPolicy, has_resolved_webmcp_files, resolve_webmcp_file_arguments,
-    strip_oversized_inline_content,
+    resolve_webmcp_file_arguments_staged, strip_oversized_inline_content,
+};
+pub use file_lease::{
+    DEFAULT_HEADLESS_MAX_FILE_BYTES, HOST_FILE_LEASE_TTL_SECS, HostFileLeaseRegistry,
+    MAX_ACTIVE_HOST_FILE_LEASES, StagedHostFile, StagedWebMcpFileArgs,
+    WEBMCP_HOST_FILE_LEASES_ARG_KEY, global_host_file_lease_registry,
 };
 pub use intent::{
     MatchedMiniApp, MatchedMiniAppTool, MiniAppIntentMatch, match_bound_miniapps_for_turn,

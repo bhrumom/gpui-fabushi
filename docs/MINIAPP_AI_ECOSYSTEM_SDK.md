@@ -896,7 +896,7 @@ curl -fsS "https://miniapp.cloudbrew.example.com/.well-known/fabushi-miniapp.jso
 | **WASM 前端 Bridge v3 & 离线 `.fapp` 集成** | `crates/fabushi_miniapp_wasm/host_shell.html`<br>`crates/fabushi_miniapp/assets/hosted_bundle.html`<br>`crates/fabushi_miniapp_wasm/src/bridge_v1.rs`<br>`crates/fabushi_miniapp/fapp/manifest.json` | 在线与离线 `.fapp`（`split_flagship_web_entry` 零 `'unsafe-inline'` CSP）字节一致：演示异步 WASM 实例化、文件直发（`_fabushi_files` + 内联文本/Base64/元数据，二进制文件免预览、文本 <= 64 KiB 预览）、`dedicate_merit`/`fabushi_send_dharma` 双入口与 `host.aiToolInvoke` 兼容。 |
 | **TypeScript SDK（`@fabushi/app-sdk`）** | `sdk/typescript/src/bridge.ts`<br>`sdk/typescript/src/index.ts` | 提供 `WebMcpFileAttachment`、`attachmentToFile`、`extractWebMcpFiles`、`attachFilesToInput` 以及 `FabushiHostClient.ai` 自动镜像至 `window.FabushiMiniApp` / `navigator.modelContext`。 |
 | **自动化发布脚本** | `crates/fabushi_miniapp/src/bin/publish_fabushi_miniapp.rs` | 演示如何通过 `POST /api/v1/bots`、`POST /bot{token}/publishMiniApp`（同时携带 `capability_manifest` 与 `manifest_url`）及 `setChatMenuButton` 一键完成小程序与 AI 能力的上线配置。 |
-| **平台 Layer 1 协议内核** | `crates/fabushi_harness/src/miniapp/{manifest,file_attachment,projection,policy,sdk_js}.rs` | 可直接查阅 Fabushi 宿主侧的清单净化规则、宿主文件安全解析器、零硬编码意图匹配算法、`fabushi-app://` 原点校验策略与 Bridge v3 权威 JS 源码。 |
+| **平台 Layer 1 协议内核** | `crates/fabushi_harness/src/miniapp/{manifest,file_attachment,file_lease,projection,policy,sdk_js}.rs` | 可直接查阅 Fabushi 宿主侧的清单净化规则、宿主文件安全解析器、零拷贝文件句柄租约、零硬编码意图匹配算法、`fabushi-app://` 原点校验策略与 Bridge v3 权威 JS 源码。 |
 
 ---
 
@@ -1257,3 +1257,46 @@ app.post('/webhooks/fabushi-payments', express.raw({ type: 'application/json', l
 - [ ] **双轨合规策略**：针对 `ios` / `android` 的 `digital` 商品默认使用 `currency: "XTR"` 与 `stars` 支付轨，并在遇到 `-32014 COMPLIANCE_BLOCKED` 时优雅引导。
 - [ ] **权威后端计价与幂等履约**：预下单金额完全由商户后端计算并带 `idempotency_key`；Webhook 端点完成常量时间 `X-Fabushi-Signature` 验签、时间窗检查与 `event_id` 幂等去重，且指向公网 `https://` 地址。
 
+---
+
+## 10. 双通道执行：无头 WASM 优先 + 实时 WebMCP 自动回退（`.fapp` 进阶指南）
+
+对于已安装的 `.fapp` 小程序（包含 `logic/plugin.wasm`），Fabushi 宿主实行**三层无感路由（Tiered Execution）**，兼顾零弹窗高速自动化与前台实时视觉互动：
+
+1. **Tier 1 — 无头 WASM 沙箱（默认优先，`wasmi` 零 JIT）**：当工具未声明 `requiresUi: true` 且 `executionMode !== "web_mcp_only"` 时，宿主在 `wasmi` 沙箱中直接执行 `logic/plugin.wasm`（燃料上限 50,000,000、线性内存上限 64 MiB、10s 超时），**不启动也不抢占桌面 WebView**。
+2. **Tier 2 — 实时 WebMCP WebView（自动回退）**：当工具声明 `requiresUi: true` / `executionMode: "web_mcp_only"`，或无头 WASM 在运行时按入参动态返回 `{"ok": false, "requiresUi": true, "code": "REQUIRES_UI", "error": "..."}`（例如 `fabushi_read_sutra(open_reader=true)` 或 `open_zen_room(startSession=true)`），宿主自动无缝拉起前台 WebMCP WebView 执行。
+3. **Tier 3 — 无头 `server_action`**：适用于无本地 `.fapp` 的纯在线 `hybrid` / `server_action` 小程序。
+
+### 10.1 `fabushi_host` WASM 宿主导入表（6 个标准 C-ABI 导入）
+
+所有 `.fapp` 的 `logic/plugin.wasm` 可直接通过 `#[link(wasm_import_module = "fabushi_host")]`（或 Rust SDK `fabushi_app_sdk::wasm_abi::host_*` 安全封装）调用以下 6 个宿主能力：
+
+| 导入函数 | C-ABI 签名 | 说明与限额 |
+|---|---|---|
+| `storage_get` | `(ns: i32, key_ptr: i32, key_len: i32, out_ptr: i32, out_cap: i32) -> i32` | 读取共享 SQLite 存储（`ns=0` 为 `local` 64 KiB，`ns=1` 为 `sync` 4 KiB）；`out_cap=0` 返回所需字节数。 |
+| `storage_set` | `(ns: i32, key_ptr: i32, key_len: i32, val_ptr: i32, val_len: i32) -> i32` | 写入共享 SQLite 存储；受 App 权限与单值配额约束。 |
+| `storage_delete` | `(ns: i32, key_ptr: i32, key_len: i32) -> i32` | 删除指定键（超 4096 B 时删除旧 `sync` 副本防止脏读）。 |
+| `file_meta` | `(handle_id: i32, out_ptr: i32, out_cap: i32) -> i32` | 返回 `_fabushi_files[].handle_id` 的权威 JSON 元数据（`handle_id`、`file_name`、`mime_type`、`size_bytes`、`sha256`、`text_preview`）。 |
+| `file_read` | `(handle_id: i32, offset: i64, out_ptr: i32, out_len: i32) -> i32` | **零拷贝大文件流式读取**（突破 4 MiB Base64 上限；单次 ≤ 1 MiB、单次调用累计 ≤ 256 MiB）。 |
+| `emit_event` | `(kind_ptr: i32, kind_len: i32, payload_ptr: i32, payload_len: i32) -> i32` | 发送宿主事件（如 `"state_invalidated"` 通知已打开的 WebView 刷新，或 `"ai.state"` 更新状态摘要；单次调用 ≤ 32 条、单条 ≤ 64 KiB）。 |
+
+错误码统一约定：`>= 0` 成功/长度，`-1` `INVALID_ARGS`，`-2` `NOT_FOUND`，`-3` `PERMISSION_DENIED`，`-4` `BUFFER_TOO_SMALL`，`-5` `QUOTA_EXCEEDED`，`-6` `IO_OR_INTERNAL`，`-7` `LIMIT_EXCEEDED`。在浏览器 WebView 侧实例化同一 `.wasm` 时，传入 `{ fabushi_host: { storage_get: () => -1, storage_set: () => -1, storage_delete: () => -1, file_meta: () => -1, file_read: () => -1, emit_event: () => 0 } }` 即可保持**单份 WASM 二进制通吃无头与前台**。
+
+### 10.2 共享 SQLite 存储一致性与 `host.stateInvalidated`
+
+- **写路径**：无头 WASM 与前台 WebView 读写同一份 App 隔离 SQLite（`storage.local` 64 KiB 为权威源），附单调递增 `updated_at_ms`；若序列化长度 `<= 4096 B` 则同步镜像至 `storage.sync`，超出 `4096 B` 时显式删除 `storage.sync` 中的旧副本。
+- **读路径**：同时读取 `local` 与 `sync`，取 `updated_at_ms` 更大者（相等时优先 `local`），杜绝同步副本覆盖较新本地状态。
+- **实时联动**：无头 WASM 变更状态后调用 `emit_event("state_invalidated", ...)`，桌面宿主广播 `host.stateInvalidated` 至已打开的 WebView；前端经 `@fabushi/app-sdk` 的 `client.onStateInvalidated(...)` 无焦损重新水合（`withFocusRestoreSuppressed`），前台画面即刻同步。
+
+### 10.3 CLI 无头调试与工具直调
+
+```bash
+# 查看已安装 .fapp 声明的全部工具、执行模式（auto/wasm_only/web_mcp_only）与逻辑入口
+fabushi app tools com.fabushi.global-dharma --json
+
+# 离线无头直接调用 .fapp 工具（支持 --file 零拷贝流式注入 >4 MiB 本机文件，不启动 WebView）
+fabushi app call com.fabushi.global-dharma dedicate_merit \
+  --args '{"targetCountry":"JP","looping":true}' \
+  --file ./large_sutra.txt \
+  --json
+```

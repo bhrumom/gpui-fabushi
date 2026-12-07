@@ -38,8 +38,11 @@ mod runtime_types;
 pub mod submission;
 mod submission_scaffold;
 pub mod sync_store;
+pub mod wasm_headless;
+pub mod wasm_host_imports;
 mod wasm_interp;
 pub mod wasm_runtime;
+pub mod wasmi_backend;
 pub mod web_inspect;
 mod web_inspect_html;
 
@@ -51,6 +54,8 @@ mod tests_auth_payments;
 mod tests_ecosystem;
 #[cfg(test)]
 mod tests_security;
+#[cfg(test)]
+mod tests_wasm_headless;
 
 pub use hosted_installer::{
     FabushiHostedAppInstaller, HostedInstalledAppRecord, HostedInstallerError,
@@ -62,10 +67,10 @@ pub use installer::{
     infer_mime_type,
 };
 pub use manifest::{
-    AiToolContribution, AppAuthorSpec, AppCapabilitiesSpec, AppCompatSpec, AppContributions,
-    AppDistributionKind, AppEntrypointsSpec, AppLocalizedStrings, AppNetworkPolicy, AppPlatform,
-    AppReviewBadgeSpec, AppSourceTrack, AppStoreListingSpec, AppTrustTier,
-    CANONICAL_APP_CAPABILITIES, ContextInspectorContribution, FABUSHI_APP_SCHEMA_V1,
+    AiToolContribution, AiToolExecutionMode, AppAuthorSpec, AppCapabilitiesSpec, AppCompatSpec,
+    AppContributions, AppDistributionKind, AppEntrypointsSpec, AppLocalizedStrings,
+    AppNetworkPolicy, AppPlatform, AppReviewBadgeSpec, AppSourceTrack, AppStoreListingSpec,
+    AppTrustTier, CANONICAL_APP_CAPABILITIES, ContextInspectorContribution, FABUSHI_APP_SCHEMA_V1,
     FABUSHI_APP_URI_SCHEME, FABUSHI_FAPP_MIME_TYPE, FABUSHI_HOST_API_VERSION,
     FABUSHI_HOST_PROTOCOL_V1, FabushiAppManifestV1, FappSignatureEnvelope, FloatingPipContribution,
     HIGH_RISK_CAPABILITIES, HookContribution, HostedWebAppSpec, HostedWebBridgeMode,
@@ -128,12 +133,26 @@ pub use sync_store::{
     SYNC_STORAGE_MAX_TOTAL_BYTES, SYNC_STORAGE_MAX_VALUE_BYTES, StorageNamespace, SyncMergeReport,
     SyncStoreError,
 };
+pub use wasm_headless::{
+    HeadlessWasmEmittedEvent, HeadlessWasmExecutionResult, HeadlessWasmFallbackReason,
+    HeadlessWasmOp, HeadlessWasmOutcome, HeadlessWasmToolRequest,
+};
+pub use wasm_host_imports::{
+    ALLOWED_HEADLESS_HOST_IMPORTS, HOST_CALL_BASE_FUEL, HOST_ERR_BUFFER_TOO_SMALL,
+    HOST_ERR_INVALID_ARGS, HOST_ERR_IO_OR_INTERNAL, HOST_ERR_LIMIT_EXCEEDED, HOST_ERR_NOT_FOUND,
+    HOST_ERR_PERMISSION_DENIED, HOST_ERR_QUOTA_EXCEEDED, HOST_OK, HeadlessImportRejection,
+    HostFileHandleTable, MAX_HOST_EMITTED_EVENTS, MAX_HOST_EVENT_KIND_BYTES,
+    MAX_HOST_EVENT_PAYLOAD_BYTES, MAX_HOST_FILE_READ_CHUNK_BYTES, MAX_HOST_FILE_TOTAL_READ_BYTES,
+    WasmHostState, link_fabushi_host_imports, verify_headless_imports,
+};
 pub use wasm_runtime::{
-    ALLOWED_WASM_IMPORT_MODULES, DEFAULT_WASM_DEFAULT_FUEL, DEFAULT_WASM_MAX_CALL_DEPTH,
+    ALLOWED_WASM_IMPORT_MODULES, DEFAULT_HEADLESS_WASM_FUEL, DEFAULT_HEADLESS_WASM_MAX_CALL_DEPTH,
+    DEFAULT_HEADLESS_WASM_MAX_MEMORY_PAGES, DEFAULT_WASM_DEFAULT_FUEL, DEFAULT_WASM_MAX_CALL_DEPTH,
     DEFAULT_WASM_MAX_EXPORTS, DEFAULT_WASM_MAX_FUNCTIONS, DEFAULT_WASM_MAX_MEMORY_PAGES,
-    DEFAULT_WASM_MAX_MODULE_BYTES, DeterministicWasmInterpreter, ValidatedWasmModule, WasmError,
-    WasmExecutionResult, WasmExport, WasmFuncType, WasmImport, WasmLogicRuntime,
-    WasmSandboxBackend, WasmSandboxLimits, WasmVal, WasmValType, validate_wasm_module,
+    DEFAULT_WASM_MAX_MODULE_BYTES, DEFAULT_WASMI_MODULE_CACHE_CAP, DeterministicWasmInterpreter,
+    MAX_WASM_RESULT_BYTES, ValidatedWasmModule, WasmError, WasmExecutionResult, WasmExport,
+    WasmFuncType, WasmImport, WasmLogicRuntime, WasmSandboxBackend, WasmSandboxLimits, WasmVal,
+    WasmValType, WasmiModuleCache, WasmiSandboxBackend, validate_wasm_module,
 };
 pub use web_inspect::{
     NormalizedWebsiteUrl, ParsedHtmlMetadata, WEB_INSPECT_MAX_HTML_BYTES,

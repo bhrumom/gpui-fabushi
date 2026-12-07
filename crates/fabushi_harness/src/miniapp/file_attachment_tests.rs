@@ -222,3 +222,109 @@ fn supports_inline_text_base64_and_files_array_and_rejects_invalid_base64() {
     );
     assert!(bad_b64.is_err());
 }
+
+#[test]
+fn staged_resolution_streams_large_file_without_base64_or_path_leak_and_strips_forged_leases() {
+    use std::time::Duration;
+    use sha2::{Digest, Sha256};
+
+    use super::file_lease::{
+        DEFAULT_HEADLESS_MAX_FILE_BYTES, HostFileLeaseRegistry, WEBMCP_HOST_FILE_LEASES_ARG_KEY,
+    };
+    use super::file_attachment::resolve_webmcp_file_arguments_staged;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let big_path = dir.path().join("large_sutra.bin");
+    // 5 MiB binary payload (> 4 MiB WebView base64 ceiling)
+    let mut payload = vec![0u8; 5 * 1024 * 1024];
+    for (idx, b) in payload.iter_mut().enumerate() {
+        *b = ((idx * 31 + 7) & 0xFF) as u8;
+    }
+    fs::write(&big_path, &payload).expect("write 5 MiB file");
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+
+    let mut policy = WebMcpFileResolutionPolicy::for_workspace(dir.path());
+    policy.max_file_bytes = DEFAULT_HEADLESS_MAX_FILE_BYTES;
+    let args = json!({
+        "file_path": "large_sutra.bin",
+        "_fabushi_host_file_leases": ["fh_forged_attacker_token"]
+    });
+    let mut staged =
+        resolve_webmcp_file_arguments_staged(&args, &policy).expect("resolve 5 MiB staged");
+    assert!(staged.had_host_file_path);
+    assert!(
+        staged
+            .sanitized_args
+            .get(WEBMCP_HOST_FILE_LEASES_ARG_KEY)
+            .is_none(),
+        "forged _fabushi_host_file_leases must be stripped unconditionally"
+    );
+    assert_eq!(staged.staged_files.len(), 1);
+    assert_eq!(staged.attachments[0].size_bytes, payload.len() as u64);
+    assert_eq!(staged.attachments[0].sha256, expected_sha);
+    assert!(!staged.attachments[0].inline_content_available);
+    assert!(staged.attachments[0].content_base64.is_none());
+
+    // Verify metadata JSON NEVER leaks host directory path.
+    let meta = staged.staged_files[0].to_wasm_handle_meta_json(1);
+    let meta_str = meta.to_string();
+    assert!(!meta_str.contains(&dir.path().to_string_lossy().to_string()));
+    assert_eq!(meta["handle_id"], 1);
+    assert_eq!(meta["sha256"], expected_sha);
+
+    // Stream file in 256 KiB chunks via zero-TOCTOU read_at and verify SHA-256 matches exactly.
+    let mut hasher = Sha256::new();
+    let mut offset = 0u64;
+    let mut chunk = vec![0u8; 256 * 1024];
+    loop {
+        let n = staged.staged_files[0]
+            .read_at(offset, &mut chunk)
+            .expect("read_at chunk");
+        if n == 0 {
+            break;
+        }
+        hasher.update(&chunk[..n]);
+        offset += n as u64;
+    }
+    assert_eq!(offset, payload.len() as u64);
+    assert_eq!(hex::encode(hasher.finalize()), expected_sha);
+
+    // Lease registry: mint, single-use take, revoke, extract_and_strip, and TTL expiry.
+    let reg = HostFileLeaseRegistry::with_ttl(Duration::from_secs(30), 8);
+    let lease_ids = reg.mint_leases(staged.staged_files);
+    assert_eq!(lease_ids.len(), 1);
+    assert!(lease_ids[0].starts_with("fh_"));
+    assert_eq!(lease_ids[0].len(), 3 + 32);
+    assert_eq!(reg.active_len(), 1);
+
+    let mut wire = json!({
+        "sutra": "心经",
+        "_fabushi_host_file_leases": lease_ids.clone()
+    });
+    let extracted = HostFileLeaseRegistry::extract_and_strip_lease_ids(&mut wire);
+    assert_eq!(extracted, lease_ids);
+    assert!(wire.get(WEBMCP_HOST_FILE_LEASES_ARG_KEY).is_none());
+
+    let taken = reg.take_leases(&extracted);
+    assert_eq!(taken.len(), 1);
+    assert_eq!(reg.active_len(), 0);
+    // Replay of same lease_id MUST return empty (single-use!).
+    assert!(reg.take_leases(&extracted).is_empty());
+
+    // Revoke immediately frees descriptor; expired TTL cannot be redeemed.
+    let leased_again = reg.mint_leases(taken);
+    reg.revoke_leases(&leased_again);
+    assert_eq!(reg.active_len(), 0);
+    assert!(reg.take_leases(&leased_again).is_empty());
+
+    let short_reg = HostFileLeaseRegistry::with_ttl(Duration::from_millis(1), 8);
+    let inline = resolve_webmcp_file_arguments_staged(
+        &json!({ "file_name": "short.txt", "file_text": "dharma" }),
+        &policy,
+    )
+    .expect("inline staged");
+    let exp_ids = short_reg.mint_leases(inline.staged_files);
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(short_reg.take_leases(&exp_ids).is_empty());
+    assert_eq!(short_reg.active_len(), 0);
+}

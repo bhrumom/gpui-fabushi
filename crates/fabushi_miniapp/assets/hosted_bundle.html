@@ -250,9 +250,28 @@
     return onlineUrl;
   }
 
-  // --- Local-First Storage (`storage.sync` -> `storage.local` -> `Telegram.CloudStorage` -> `localStorage`) ---
+  // --- Local-First Storage (`storage.local` authoritative 64 KiB + `storage.sync` <=4 KiB mirror -> `localStorage`) ---
+  const SYNC_STORAGE_MAX_BYTES = 4096;
+  const utf8ByteLen = s => {
+    const str = String(s || '');
+    return typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(str).byteLength : str.length;
+  };
+  function parseUpdatedAtMs(raw) {
+    if (typeof raw !== 'string' || !raw) return -1;
+    try {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === 'object' && typeof obj.updated_at_ms === 'number' && Number.isFinite(obj.updated_at_ms)) {
+        return obj.updated_at_ms;
+      }
+      return 0;
+    } catch (_) {
+      return -1;
+    }
+  }
+
   function defaultLocalStore() {
     return {
+      schema_version: 1,
       profile: {
         user_id: 1,
         username: 'dharma_practitioner',
@@ -276,11 +295,22 @@
       locked_practice: null,
       practice_records: [],
       unlocked_achievement_ids: [],
+      country_list: ['ALL'],
+      is_looping: false,
+      is_field_energy_mode: false,
+      is_local_loopback_enabled: false,
       next_record_id: 1,
+      updated_at_ms: 0,
+      chant_count: 0,
+      is_in_session: false,
+      active_transfer: null,
     };
   }
 
   let localStore = defaultLocalStore();
+  let lastAppliedTransferId = null;
+  let isReconcilingPersistedState = false;
+  let skipInitialTransferCreditTxId = null;
 
   function computePracticeStats(records) {
     const today = new Date().toISOString().slice(0, 10);
@@ -315,15 +345,30 @@
     };
   }
 
-  async function storageReadKey(key) {
+  async function storageReadKey(key, opts = {}) {
+    const preferLocal = Boolean(opts && opts.preferLocal) || isOfflineFappMode();
     if (hostBridge.isAvailable()) {
-      for (const method of ['storage.sync.get', 'storage.local.get']) {
-        try {
-          const res = await hostBridge.call(method, { keys: [key] }, 800);
-          const val = res?.items?.[key] ?? res?.[key];
-          if (typeof val === 'string' && val.length > 0) return val;
-        } catch (_) {}
+      let localVal = null;
+      let syncVal = null;
+      try {
+        const res = await hostBridge.call('storage.local.get', { keys: [key] }, 800);
+        const v = res?.items?.[key] ?? res?.[key];
+        if (typeof v === 'string' && v.length > 0) localVal = v;
+      } catch (_) {}
+      try {
+        const res = await hostBridge.call('storage.sync.get', { keys: [key] }, 800);
+        const v = res?.items?.[key] ?? res?.[key];
+        if (typeof v === 'string' && v.length > 0) syncVal = v;
+      } catch (_) {}
+      if (localVal !== null && syncVal !== null) {
+        const localTs = parseUpdatedAtMs(localVal);
+        const syncTs = parseUpdatedAtMs(syncVal);
+        if (syncTs > localTs) return syncVal;
+        if (localTs > syncTs) return localVal;
+        return preferLocal ? localVal : syncVal;
       }
+      if (localVal !== null) return localVal;
+      if (syncVal !== null) return syncVal;
     }
     try { return window.localStorage.getItem(key); } catch (_) { return null; }
   }
@@ -358,14 +403,20 @@
     lastStorageWritten.set(key, value);
     perfStats.storageWriteCount += 1;
     try { window.localStorage.setItem(key, value); } catch (_) {}
+    const byteLen = utf8ByteLen(value);
     if (hostBridge.isAvailable()) {
       const items = { [key]: value };
-      hostBridge.call('storage.sync.set', { items }, 1000).catch(() =>
-        hostBridge.call('storage.local.set', { items }, 1000).catch(() => {})
-      );
+      hostBridge.call('storage.local.set', { items }, 1000).catch(() => {});
+      if (byteLen <= SYNC_STORAGE_MAX_BYTES) {
+        hostBridge.call('storage.sync.set', { items }, 1000).catch(() => {
+          hostBridge.call('storage.sync.remove', { keys: [key] }, 800).catch(() => {});
+        });
+      } else {
+        hostBridge.call('storage.sync.remove', { keys: [key] }, 800).catch(() => {});
+      }
     }
     const tg = getTg();
-    if (tg && tg.CloudStorage && typeof tg.CloudStorage.setItem === 'function') {
+    if (byteLen <= SYNC_STORAGE_MAX_BYTES && tg && tg.CloudStorage && typeof tg.CloudStorage.setItem === 'function') {
       try { tg.CloudStorage.setItem(key, value); } catch (_) {}
     }
   }
@@ -399,19 +450,35 @@
     }
   }
 
-  async function loadLocalStore() {
-    const raw = await storageReadKey(LOCAL_STATE_KEY);
+  async function loadLocalStore(opts = {}) {
+    const raw = await storageReadKey(LOCAL_STATE_KEY, opts);
     if (raw) {
       lastStorageWritten.set(LOCAL_STATE_KEY, raw);
       try {
         const parsed = JSON.parse(raw);
-        if (parsed && parsed.profile) localStore = Object.assign(defaultLocalStore(), parsed);
+        if (parsed && typeof parsed === 'object') {
+          const defaults = defaultLocalStore();
+          const mergedProfile = Object.assign({}, defaults.profile, (parsed.profile && typeof parsed.profile === 'object') ? parsed.profile : {});
+          localStore = Object.assign(defaults, parsed, { profile: mergedProfile });
+        }
       } catch (_) {}
     }
     return localStore;
   }
 
   function persistLocalStore(immediate = false) {
+    if (isReconcilingPersistedState) return;
+    if (lastVm) {
+      if (Array.isArray(lastVm.country_list) && lastVm.country_list.length > 0) {
+        localStore.country_list = lastVm.country_list.slice();
+      }
+      localStore.is_looping = !!lastVm.is_looping;
+      localStore.is_field_energy_mode = !!lastVm.is_field_energy_mode;
+      localStore.is_local_loopback_enabled = !!lastVm.is_local_loopback_enabled;
+      localStore.chant_count = Number(lastVm.chant_count) || 0;
+      localStore.is_in_session = !!lastVm.is_in_session;
+    }
+    localStore.updated_at_ms = Math.max(Date.now(), (Number(localStore.updated_at_ms) || 0) + 1);
     storageWriteKey(LOCAL_STATE_KEY, JSON.stringify(localStore), immediate);
   }
 
@@ -454,6 +521,27 @@
       };
     }
     if (ef.response_type === 'transfer_recorded') {
+      if (isReconcilingPersistedState) {
+        return {
+          response_type: 'transfer_recorded',
+          ok: true,
+          payload: {
+            total_transfer_bytes: localStore.profile.total_transfer_bytes,
+            total_transfer_count: localStore.profile.total_transfer_count,
+          },
+        };
+      }
+      if (skipInitialTransferCreditTxId !== null && skipInitialTransferCreditTxId === lastAppliedTransferId) {
+        skipInitialTransferCreditTxId = null;
+        return {
+          response_type: 'transfer_recorded',
+          ok: true,
+          payload: {
+            total_transfer_bytes: localStore.profile.total_transfer_bytes,
+            total_transfer_count: localStore.profile.total_transfer_count,
+          },
+        };
+      }
       localStore.profile.total_transfer_bytes += Number(body.bytes_sent) || 0;
       localStore.profile.total_transfer_count += Number(body.beam_count) || 1;
       persistLocalStore();
@@ -2387,6 +2475,33 @@
     }
 
     const resolvedTarget = targetCodes.join(',');
+    skipInitialTransferCreditTxId = null;
+    if (isOfflineFappMode()) {
+      const txId = `web_${Date.now()}`;
+      lastAppliedTransferId = txId;
+      localStore.active_transfer = {
+        transfer_id: txId,
+        active: true,
+        content_title: contentLabel,
+        content_kind: contentKind,
+        sutra: matchedSutra ? matchedSutra.title : null,
+        dharma_package: matchedPkg ? matchedPkg.key : null,
+        file_name: resolvedFile ? resolvedFile.name : null,
+        file_mime_type: resolvedFile ? resolvedFile.mime_type : null,
+        file_size_bytes: resolvedFile ? resolvedFile.size_bytes : null,
+        file_sha256: resolvedFile ? resolvedFile.sha256 : null,
+        preview_text: resolvedFile
+          ? (typeof resolvedFile.preview_text === 'string' ? resolvedFile.preview_text.slice(0, 4096) : null)
+          : (cleanCustom ? cleanCustom.slice(0, 4096) : null),
+        target_countries: targetCodes.slice(),
+        is_looping: !!lastVm.is_looping,
+        max_rounds: activeLoopMaxRounds,
+        interval_secs: activeLoopIntervalSecs,
+        started_at_ms: Date.now(),
+        credited_initial_round: false,
+      };
+      persistLocalStore(true);
+    }
     const loopLabel = lastVm.is_looping
       ? (activeLoopMaxRounds > 0 ? `（循环模式 · 上限 ${activeLoopMaxRounds} 轮）` : '（持续循环模式）')
       : '';
@@ -2434,7 +2549,25 @@
     const prevRounds = lastVm.loop_count || 0;
     activeLoopMaxRounds = 0;
     activeLoopIntervalSecs = 0;
+    skipInitialTransferCreditTxId = null;
     dispatch({ type: 'stop_transfer' });
+    if (isOfflineFappMode()) {
+      const stopId = `stop_${Date.now()}`;
+      lastAppliedTransferId = stopId;
+      localStore.active_transfer = {
+        transfer_id: stopId,
+        active: false,
+        content_title: prevScripture,
+        content_kind: '',
+        target_countries: (lastVm && Array.isArray(lastVm.country_list) && lastVm.country_list.length) ? lastVm.country_list.slice() : ['ALL'],
+        is_looping: false,
+        max_rounds: 0,
+        interval_secs: 0,
+        started_at_ms: Date.now(),
+        credited_initial_round: false,
+      };
+      persistLocalStore(true);
+    }
     const snap = snapshotSummary();
     const summary = wasTransferring
       ? `已停止《${prevScripture || '经典'}》的全球法布施传输${prevRounds > 0 ? `（已完成 ${prevRounds} 轮）` : ''}。`
@@ -3060,10 +3193,114 @@
     if (payload?.bgColor) document.documentElement.style.setProperty('--bg', payload.bgColor);
     if (payload?.textColor) document.documentElement.style.setProperty('--text', payload.textColor);
   });
+  async function reconcilePersistedStateIntoWasm() {
+    if (!wasm || !lastVm) return;
+    await withFocusRestoreSuppressed(async () => {
+      isReconcilingPersistedState = true;
+      try {
+        const stats = computePracticeStats(localStore.practice_records || []);
+        const snapPayload = {
+          schema_version: 1,
+          profile: localStore.profile,
+          locked_practice: localStore.locked_practice || null,
+          practice_records: localStore.practice_records || [],
+          practice_stats: stats,
+          country_list: Array.isArray(localStore.country_list) && localStore.country_list.length ? localStore.country_list : ['ALL'],
+          is_looping: !!localStore.is_looping,
+          is_field_energy_mode: !!localStore.is_field_energy_mode,
+          is_local_loopback_enabled: !!localStore.is_local_loopback_enabled,
+          unlocked_achievement_ids: Array.isArray(localStore.unlocked_achievement_ids) ? localStore.unlocked_achievement_ids : [],
+          next_record_id: Number(localStore.next_record_id) || 1,
+          updated_at_ms: Number(localStore.updated_at_ms) || 0,
+          chant_count: Number(localStore.chant_count) || 0,
+          is_in_session: !!localStore.is_in_session,
+          active_transfer: null,
+        };
+        if (typeof wasm.fabushi_wasm_hydrate_storage_state === 'function') {
+          applyResult(callStr('fabushi_wasm_hydrate_storage_state', JSON.stringify(snapPayload)));
+        } else {
+          applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify(handleOfflineEffect({ response_type: 'bootstrap' }))));
+        }
+
+        const at = localStore.active_transfer;
+        if (at && at.active === true) {
+          const txId = String(at.transfer_id || `tx_${at.started_at_ms || 0}`);
+          if (txId !== lastAppliedTransferId) {
+            lastAppliedTransferId = txId;
+            skipInitialTransferCreditTxId = at.credited_initial_round === true ? txId : null;
+            const targetCodes = Array.isArray(at.target_countries) && at.target_countries.length
+              ? at.target_countries.slice()
+              : (Array.isArray(localStore.country_list) && localStore.country_list.length ? localStore.country_list.slice() : ['ALL']);
+            dispatch({ type: 'select_tab', tab: 'home' });
+            dispatch({ type: 'activate_dharma_mode' });
+            dispatch({ type: 'set_composer_text', text: '' });
+            dispatch({ type: 'clear_selected_content' });
+            if (at.file_name) {
+              dispatch({
+                type: 'attach_custom_file',
+                name: String(at.file_name),
+                size_bytes: Math.max(Number(at.file_size_bytes) || 0, 0),
+                preview_text: typeof at.preview_text === 'string' && at.preview_text.length > 0 ? at.preview_text : null,
+              });
+            } else if (at.dharma_package) {
+              const matchedPkg = matchDharmaPackage(at.dharma_package);
+              dispatch({ type: 'select_dharma_package', key: matchedPkg ? matchedPkg.key : String(at.dharma_package) });
+            } else if (at.sutra) {
+              const matchedSutra = matchSutra(at.sutra);
+              dispatch({ type: 'select_dharma_sutra', title: matchedSutra ? matchedSutra.title : String(at.sutra) });
+            } else if (at.content_title) {
+              dispatch({
+                type: 'attach_custom_file',
+                name: String(at.content_title),
+                size_bytes: Math.max(Number(at.file_size_bytes) || (typeof at.preview_text === 'string' ? utf8ByteLen(at.preview_text) : 256), 256),
+                preview_text: typeof at.preview_text === 'string' && at.preview_text.length > 0 ? at.preview_text : null,
+              });
+            }
+            dispatch({
+              type: 'apply_region_selection',
+              country_codes: targetCodes,
+              field_energy: !!localStore.is_field_energy_mode,
+              local_loopback: !!localStore.is_local_loopback_enabled,
+            });
+            const wantLoop = !!at.is_looping;
+            if (lastVm && !!lastVm.is_looping !== wantLoop) {
+              dispatch({ type: 'toggle_looping' });
+            }
+            activeLoopMaxRounds = (wantLoop && Number(at.max_rounds) > 0) ? Math.min(100000, Math.round(Number(at.max_rounds))) : 0;
+            activeLoopIntervalSecs = (wantLoop && Number(at.interval_secs) > 0) ? Math.max(5, Math.min(86400, Math.round(Number(at.interval_secs)))) : 0;
+            dispatch({ type: 'submit_composer' });
+          }
+        } else if (at && at.active === false) {
+          if (at.transfer_id) lastAppliedTransferId = String(at.transfer_id);
+          skipInitialTransferCreditTxId = null;
+          if (lastVm && lastVm.is_transferring) {
+            activeLoopMaxRounds = 0;
+            activeLoopIntervalSecs = 0;
+            dispatch({ type: 'stop_transfer' });
+          }
+        }
+        rescheduleTick(true);
+        const mc = getModelContext();
+        if (mc && typeof mc.reportStatus === 'function') {
+          const snap = snapshotSummary();
+          if (snap) mc.reportStatus(snap);
+        }
+      } finally {
+        isReconcilingPersistedState = false;
+      }
+    });
+  }
+
+  hostBridge.on('host.stateInvalidated', async () => {
+    await loadLocalStore({ preferLocal: true });
+    if (wasm && lastVm) {
+      await reconcilePersistedStateIntoWasm();
+    }
+  });
   hostBridge.on('host.syncUpdated', async () => {
-    await loadLocalStore();
+    await loadLocalStore({ preferLocal: isOfflineFappMode() });
     if (wasm && lastVm && isOfflineFappMode()) {
-      applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify(handleOfflineEffect({ response_type: 'bootstrap' }))));
+      await reconcilePersistedStateIntoWasm();
     }
   });
 
@@ -3397,15 +3634,28 @@
       hostBridge.call('ui.setChrome', { title: '全球法布施 / 禅房', headerColor: '#0B0E14', backgroundColor: '#0B0E14' }, 500).catch(() => {});
       registerFabushiWebMcpTools();
     }
-    await loadLocalStore();
+    await loadLocalStore({ preferLocal: isOfflineFappMode() });
     const buf = await fetchWasmBytes();
-    const mod = await WebAssembly.instantiate(buf, {});
+    const wasmHostImports = {
+      fabushi_host: {
+        storage_get: () => -1,
+        storage_set: () => -1,
+        storage_delete: () => -1,
+        file_meta: () => -1,
+        file_read: () => -1,
+        emit_event: () => 0,
+      },
+    };
+    const mod = await WebAssembly.instantiate(buf, wasmHostImports);
     wasm = mod.instance.exports;
     syncViewportDims();
     const tab = new URLSearchParams(window.location.search).get('tab');
     let res = readResult(wasm.fabushi_wasm_init(Date.now(), -new Date().getTimezoneOffset(), safeCanvasWidth(), safeCanvasHeight()));
     if (tab) res = callStr('fabushi_wasm_set_initial_tab', tab);
     applyResult(res);
+    if (isOfflineFappMode() || (Number(localStore.updated_at_ms) || 0) > 0) {
+      await reconcilePersistedStateIntoWasm();
+    }
     bootSettled = true;
     resolveBootReady();
     registerFabushiWebMcpTools();

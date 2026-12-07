@@ -2119,8 +2119,38 @@ impl AppShell {
                 }
                 cx.notify();
             }
-            UpdateEvent::MiniAppWebMcpCommand(cmd) => {
-                self.launch_miniapp_for_webmcp(cmd, cx);
+            UpdateEvent::MiniAppWebMcpCommand(mut cmd) => {
+                let leaked_leases =
+                    crate::views::app_shell::local_miniapp_bridge::strip_host_file_leases_recursive(
+                        &mut cmd.arguments,
+                    );
+                if !leaked_leases.is_empty() {
+                    fabushi_harness::miniapp::global_host_file_lease_registry()
+                        .revoke_leases(&leaked_leases);
+                }
+                if !self.try_handle_server_webmcp_command_headlessly(&cmd, cx) {
+                    if let Err(size_err) =
+                        crate::views::app_shell::local_miniapp_bridge::enforce_tier2_webmcp_file_size_limit(
+                            &cmd.arguments,
+                        )
+                    {
+                        let _ = self.client.send_webmcp_result(
+                            gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpResponse {
+                                request_id: cmd.request_id,
+                                ok: false,
+                                error: Some(size_err),
+                                control_mode: MiniAppControlMode::Idle,
+                                ..Default::default()
+                            },
+                        );
+                    } else {
+                        cmd.arguments = fabushi_harness::miniapp::strip_oversized_inline_content(
+                            &cmd.arguments,
+                            fabushi_harness::miniapp::DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES,
+                        );
+                        self.launch_miniapp_for_webmcp(cmd, cx);
+                    }
+                }
             }
             UpdateEvent::CodingHostCommand(cmd) => {
                 self.handle_coding_host_command(cmd, cx);

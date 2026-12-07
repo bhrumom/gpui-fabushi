@@ -15,6 +15,11 @@ use super::file_attachment_policy::{
     cap_utf8_bytes, extract_bounded_utf8_preview, is_text_like_file, resolve_mime_type,
     sanitize_webmcp_filename, validate_and_canonicalize_host_file,
 };
+pub use super::file_lease::{
+    DEFAULT_HEADLESS_MAX_FILE_BYTES, HOST_FILE_LEASE_TTL_SECS, HostFileLeaseRegistry,
+    MAX_ACTIVE_HOST_FILE_LEASES, StagedHostFile, StagedWebMcpFileArgs,
+    WEBMCP_HOST_FILE_LEASES_ARG_KEY, global_host_file_lease_registry,
+};
 
 /// Reserved argument key populated exclusively by the trusted host after file resolution.
 pub const WEBMCP_FILES_ARG_KEY: &str = "_fabushi_files";
@@ -140,7 +145,7 @@ pub(crate) fn has_host_file_path_arg(args: &Value) -> bool {
 /// normalized, bounded [`WebMcpFileAttachment`] entries under `_fabushi_files`.
 ///
 /// Security invariants:
-/// - Always strips any LLM-supplied `_fabushi_files` first (prevents attachment spoofing).
+/// - Always strips any LLM-supplied `_fabushi_files` and `_fabushi_host_file_leases` first.
 /// - Fails closed on UNC/device/autofs paths, symlinks, non-regular files, workspace escapes,
 ///   explicit `denied_paths`, OS credential paths, and unconditional secret-file denylist items.
 /// - Strips all raw host paths (`file_path`, `filePath`, `files[].path`, etc.) from outgoing args.
@@ -148,20 +153,36 @@ pub fn resolve_webmcp_file_arguments(
     args: &Value,
     policy: &WebMcpFileResolutionPolicy,
 ) -> Result<ResolvedWebMcpFileArgs, String> {
+    let staged = resolve_webmcp_file_arguments_staged(args, policy)?;
+    Ok(ResolvedWebMcpFileArgs {
+        sanitized_args: staged.sanitized_args,
+        attachments: staged.attachments,
+        had_host_file_path: staged.had_host_file_path,
+    })
+}
+
+/// Zero-TOCTOU variant of [`resolve_webmcp_file_arguments`] that retains already-opened
+/// [`StagedHostFile`] handles for zero-copy streaming into headless `.fapp` WASM instances.
+pub fn resolve_webmcp_file_arguments_staged(
+    args: &Value,
+    policy: &WebMcpFileResolutionPolicy,
+) -> Result<StagedWebMcpFileArgs, String> {
     let mut sanitized = args.clone();
     let Some(map) = sanitized.as_object_mut() else {
-        return Ok(ResolvedWebMcpFileArgs {
+        return Ok(StagedWebMcpFileArgs {
             sanitized_args: sanitized,
             attachments: Vec::new(),
             had_host_file_path: false,
+            staged_files: Vec::new(),
         });
     };
 
-    // Never accept forged host-resolved attachments from untrusted LLM input.
+    // Never accept forged host-resolved attachments or host file leases from untrusted input.
     map.remove(WEBMCP_FILES_ARG_KEY);
+    map.remove(WEBMCP_HOST_FILE_LEASES_ARG_KEY);
 
     let max_files = policy.max_files.max(1);
-    let mut attachments: Vec<WebMcpFileAttachment> = Vec::new();
+    let mut staged_files: Vec<StagedHostFile> = Vec::new();
     let mut had_host_file_path = false;
 
     let top_file_path = take_optional_path_field(map, "file_path")?
@@ -175,33 +196,33 @@ pub fn resolve_webmcp_file_arguments(
         .or(take_optional_string_field(map, "fileBase64")?);
 
     if let Some(raw_path) = top_file_path {
-        ensure_file_count_budget(attachments.len() + 1, max_files)?;
-        let att = resolve_host_file_to_attachment(
+        ensure_file_count_budget(staged_files.len() + 1, max_files)?;
+        let staged = resolve_host_file_to_staged(
             &raw_path,
             top_name_override.as_deref(),
             top_mime_override.as_deref(),
             policy,
         )?;
         had_host_file_path = true;
-        attachments.push(att);
+        staged_files.push(staged);
     } else if top_inline_b64.is_some() || top_inline_text.is_some() {
-        ensure_file_count_budget(attachments.len() + 1, max_files)?;
-        let att = build_inline_attachment(
+        ensure_file_count_budget(staged_files.len() + 1, max_files)?;
+        let staged = build_inline_staged(
             top_name_override.as_deref(),
             top_mime_override.as_deref(),
             top_inline_b64.as_deref(),
             top_inline_text.as_deref(),
             policy,
         )?;
-        attachments.push(att);
+        staged_files.push(staged);
     }
 
     if let Some(file_val) = map.remove("file") {
         if !file_val.is_null() {
-            ensure_file_count_budget(attachments.len() + 1, max_files)?;
-            let (att, is_host) = resolve_file_spec_value(&file_val, "file", policy)?;
+            ensure_file_count_budget(staged_files.len() + 1, max_files)?;
+            let (staged, is_host) = resolve_file_spec_value(&file_val, "file", policy)?;
             had_host_file_path |= is_host;
-            attachments.push(att);
+            staged_files.push(staged);
         }
     }
 
@@ -210,15 +231,20 @@ pub fn resolve_webmcp_file_arguments(
             let arr = files_val
                 .as_array()
                 .ok_or_else(|| "WebMCP 'files' argument must be an array".to_string())?;
-            ensure_file_count_budget(attachments.len().saturating_add(arr.len()), max_files)?;
+            ensure_file_count_budget(staged_files.len().saturating_add(arr.len()), max_files)?;
             for (idx, item) in arr.iter().enumerate() {
-                let (att, is_host) =
+                let (staged, is_host) =
                     resolve_file_spec_value(item, &format!("files[{idx}]"), policy)?;
                 had_host_file_path |= is_host;
-                attachments.push(att);
+                staged_files.push(staged);
             }
         }
     }
+
+    let attachments: Vec<WebMcpFileAttachment> = staged_files
+        .iter()
+        .map(|s| s.attachment.clone())
+        .collect();
 
     if !attachments.is_empty() {
         if let Some(first) = attachments.first() {
@@ -234,10 +260,11 @@ pub fn resolve_webmcp_file_arguments(
         map.insert(WEBMCP_FILES_ARG_KEY.to_string(), encoded);
     }
 
-    Ok(ResolvedWebMcpFileArgs {
+    Ok(StagedWebMcpFileArgs {
         sanitized_args: sanitized,
         attachments,
         had_host_file_path,
+        staged_files,
     })
 }
 
@@ -360,13 +387,13 @@ fn resolve_file_spec_value(
     item: &Value,
     label: &str,
     policy: &WebMcpFileResolutionPolicy,
-) -> Result<(WebMcpFileAttachment, bool), String> {
+) -> Result<(StagedHostFile, bool), String> {
     if let Some(raw_path) = item.as_str() {
         if raw_path.contains('\0') || raw_path.trim().is_empty() {
             return Err(format!("WebMCP {label} must be a non-empty valid file path"));
         }
-        let att = resolve_host_file_to_attachment(raw_path.trim(), None, None, policy)?;
-        return Ok((att, true));
+        let staged = resolve_host_file_to_staged(raw_path.trim(), None, None, policy)?;
+        return Ok((staged, true));
     }
     let Some(obj) = item.as_object() else {
         return Err(format!("WebMCP {label} must be a path string or file object"));
@@ -376,13 +403,13 @@ fn resolve_file_spec_value(
     let mime_opt =
         peek_non_empty_str(obj, &["file_mime_type", "fileMimeType", "mime_type", "mimeType"]);
     if let Some(raw_path) = path_opt {
-        let att = resolve_host_file_to_attachment(
+        let staged = resolve_host_file_to_staged(
             &raw_path,
             name_opt.as_deref(),
             mime_opt.as_deref(),
             policy,
         )?;
-        return Ok((att, true));
+        return Ok((staged, true));
     }
     let b64_opt = peek_non_empty_str(
         obj,
@@ -400,22 +427,22 @@ fn resolve_file_spec_value(
             "WebMCP {label} must specify 'path'/'file_path' or inline 'file_text'/'file_base64'"
         ));
     }
-    let att = build_inline_attachment(
+    let staged = build_inline_staged(
         name_opt.as_deref(),
         mime_opt.as_deref(),
         b64_opt.as_deref(),
         text_opt,
         policy,
     )?;
-    Ok((att, false))
+    Ok((staged, false))
 }
 
-fn resolve_host_file_to_attachment(
+fn resolve_host_file_to_staged(
     raw_path: &str,
     name_override: Option<&str>,
     mime_override: Option<&str>,
     policy: &WebMcpFileResolutionPolicy,
-) -> Result<WebMcpFileAttachment, String> {
+) -> Result<StagedHostFile, String> {
     let canon = validate_and_canonicalize_host_file(raw_path, policy)?;
 
     let mut file = File::open(&canon)
@@ -498,7 +525,7 @@ fn resolve_host_file_to_attachment(
         ("metadata_only".to_string(), None, false)
     };
 
-    Ok(WebMcpFileAttachment {
+    let attachment = WebMcpFileAttachment {
         file_name,
         mime_type,
         size_bytes: total_read,
@@ -507,16 +534,17 @@ fn resolve_host_file_to_attachment(
         content_base64,
         text_preview,
         inline_content_available,
-    })
+    };
+    Ok(StagedHostFile::from_opened_file(attachment, file))
 }
 
-fn build_inline_attachment(
+fn build_inline_staged(
     name_override: Option<&str>,
     mime_override: Option<&str>,
     b64_opt: Option<&str>,
     text_opt: Option<&str>,
     policy: &WebMcpFileResolutionPolicy,
-) -> Result<WebMcpFileAttachment, String> {
+) -> Result<StagedHostFile, String> {
     let (bytes, default_name, explicit_text) = if let Some(b64_raw) = b64_opt {
         let compact: String = b64_raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         if compact.is_empty() {
@@ -564,7 +592,7 @@ fn build_inline_attachment(
         None
     };
 
-    Ok(WebMcpFileAttachment {
+    let attachment = WebMcpFileAttachment {
         file_name,
         mime_type,
         size_bytes: bytes.len() as u64,
@@ -573,5 +601,6 @@ fn build_inline_attachment(
         content_base64: Some(B64_STD.encode(&bytes)),
         text_preview,
         inline_content_available: true,
-    })
+    };
+    Ok(StagedHostFile::from_inline(attachment, bytes))
 }

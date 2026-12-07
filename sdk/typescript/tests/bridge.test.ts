@@ -972,4 +972,54 @@ describe('fabushi.host.v1 bridge RPC round-trip & capability degradation', () =>
 
     legacyClient.dispose();
   });
+
+  it('subscribes to host.stateInvalidated via onStateInvalidated() and preserves host_handle metadata', async () => {
+    const sdk = await import('../src/index.ts');
+    const host = createMockHost();
+    const client = new FabushiHostClient({
+      appId: 'com.fabushi.global-dharma',
+      transport: host.mem.transport,
+    });
+
+    const received: Array<Record<string, unknown>> = [];
+    const unsub = client.onStateInvalidated((payload) => {
+      received.push(payload);
+    });
+
+    host.mem.emitEvent(sdk.HOST_EVENT_STATE_INVALIDATED, {
+      appId: 'com.fabushi.global-dharma',
+      tool: 'dedicate_merit',
+      mutatedKeys: ['fabushi:global-dharma:state:v1'],
+      updatedAtMs: 1_796_601_600_000,
+    });
+
+    assert.equal(received.length, 1);
+    assert.equal(received[0]?.tool, 'dedicate_merit');
+    assert.deepEqual(received[0]?.mutatedKeys, ['fabushi:global-dharma:state:v1']);
+
+    unsub();
+    host.mem.emitEvent(sdk.HOST_EVENT_STATE_INVALIDATED, { tool: 'stop_dharma' });
+    assert.equal(received.length, 1);
+
+    const handleAtts = sdk.extractWebMcpFiles({
+      _fabushi_files: [
+        {
+          handle_id: 42,
+          file_name: 'large_sutra.txt',
+          mime_type: 'text/plain; charset=utf-8',
+          size_bytes: 8 * 1024 * 1024,
+          sha256: 'feedbeef',
+          encoding: 'host_handle',
+          inline_content_available: false,
+          streaming_handle_available: true,
+        },
+      ],
+    });
+    assert.equal(handleAtts.length, 1);
+    assert.equal(handleAtts[0]?.encoding, 'host_handle');
+    assert.equal(handleAtts[0]?.handle_id, 42);
+    assert.equal(handleAtts[0]?.streaming_handle_available, true);
+
+    client.dispose();
+  });
 });

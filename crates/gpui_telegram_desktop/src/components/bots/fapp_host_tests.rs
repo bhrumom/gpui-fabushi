@@ -1506,6 +1506,8 @@ fn installed_fapp_entries_hydrate_flagship_and_generic_famap_manifests() {
             output_schema: json!({ "type": "object" }),
             risk_level: "low".to_string(),
             requires_approval: false,
+            requires_ui: None,
+            execution_mode: None,
         },
         AiToolContribution {
             name: "charge_wallet".to_string(),
@@ -1518,6 +1520,8 @@ fn installed_fapp_entries_hydrate_flagship_and_generic_famap_manifests() {
             output_schema: json!({ "type": "object" }),
             risk_level: "high".to_string(),
             requires_approval: true,
+            requires_ui: None,
+            execution_mode: None,
         },
     ];
     let pkg_tools = build_signed_demo_fapp(&sk_hex, generic_with_tools);
@@ -3693,5 +3697,165 @@ fn local_miniapp_bridge_sanitizes_llm_privileged_args_and_blocks_direct_checkout
     assert!(args.get("__TG_AUTH_TOKEN__").is_none());
     assert!(args["nested"].get("userControlled").is_none());
     assert!(args["nested"].get("allowedRoots").is_none());
+}
+
+#[test]
+fn synthesize_fapp_capability_manifest_projects_headless_wasm_hybrid_and_webmcp_surfaces() {
+    use fabushi_harness::apps::{AiToolContribution, AiToolExecutionMode, AppCompatSpec};
+    use gpui_telegram_proto::miniapp_contracts::{MiniAppExecutionSurface, MiniAppUiMode};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let host = DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open");
+    let (sk, vk) = generate_ed25519_keypair().expect("generate keypair");
+    let pub_hex = bytes_to_hex(vk.as_bytes());
+    host.add_trusted_public_key("test-key-1", &pub_hex)
+        .expect("register key");
+
+    // 1. Dual-mode `.fapp` with both `logic/plugin.wasm` and `ui/web/index.html`
+    let mut dual = make_demo_manifest(
+        "1.0.0",
+        vec!["ai.tools", "storage.local"],
+        vec![],
+        vec![],
+        AppTrustTier::Verified,
+    );
+    dual.id = "com.example.dual-wasm".to_string();
+    dual.slug = "dual-wasm".to_string();
+    dual.name = "Dual WASM App".to_string();
+    dual.entry.logic_wasm = Some("logic/plugin.wasm".to_string());
+    dual.compat = Some(AppCompatSpec {
+        bot_username: Some("dual_bot".to_string()),
+        short_name: Some("dual".to_string()),
+        peer_types: vec!["users".to_string()],
+    });
+    dual.contributions.ai_tools = vec![
+        AiToolContribution {
+            name: "get_balance".to_string(),
+            description: "Read balance headlessly".to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            output_schema: json!({ "type": "object" }),
+            risk_level: "low".to_string(),
+            requires_approval: false,
+            requires_ui: Some(false),
+            execution_mode: Some(AiToolExecutionMode::Auto),
+        },
+        AiToolContribution {
+            name: "compute_hash".to_string(),
+            description: "Pure WASM-only computation".to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            output_schema: json!({ "type": "object" }),
+            risk_level: "low".to_string(),
+            requires_approval: false,
+            requires_ui: None,
+            execution_mode: Some(AiToolExecutionMode::WasmOnly),
+        },
+        AiToolContribution {
+            name: "open_editor".to_string(),
+            description: "Interactive UI modal".to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            output_schema: json!({ "type": "object" }),
+            risk_level: "low".to_string(),
+            requires_approval: false,
+            requires_ui: Some(true),
+            execution_mode: None,
+        },
+    ];
+    let mut builder = FappPackageBuilder::new(dual).expect("builder");
+    builder
+        .add_file(
+            "ui/web/index.html",
+            b"<!doctype html><html><body>Dual</body></html>".to_vec(),
+        )
+        .expect("add index");
+    builder
+        .add_file("ui/schema.json", br#"{"title":"Dual","widgets":[]}"#.to_vec())
+        .expect("add schema");
+    builder
+        .add_file("logic/plugin.wasm", b"\0asm\x01\0\0\0".to_vec())
+        .expect("add minimal wasm");
+    let dual_pkg = builder
+        .build_signed(&sk, "test-key-1")
+        .expect("sign dual");
+    host.install_package_with_gate(&dual_pkg, false)
+        .expect("install dual");
+
+    let entries = host.installed_as_miniapp_entries();
+    let dual_entry = entries
+        .iter()
+        .find(|e| e.app_id == "com.example.dual-wasm")
+        .expect("dual entry");
+    let manifest = dual_entry
+        .capability_manifest
+        .as_ref()
+        .expect("capability manifest");
+    let get_balance = manifest
+        .tools
+        .iter()
+        .find(|t| t.name == "get_balance")
+        .unwrap();
+    assert_eq!(get_balance.execution_surface, MiniAppExecutionSurface::Hybrid);
+    assert_eq!(get_balance.ui_mode, MiniAppUiMode::Silent);
+
+    let compute_hash = manifest
+        .tools
+        .iter()
+        .find(|t| t.name == "compute_hash")
+        .unwrap();
+    assert_eq!(
+        compute_hash.execution_surface,
+        MiniAppExecutionSurface::HeadlessWasm
+    );
+    assert_eq!(compute_hash.ui_mode, MiniAppUiMode::Silent);
+
+    let open_editor = manifest
+        .tools
+        .iter()
+        .find(|t| t.name == "open_editor")
+        .unwrap();
+    assert_eq!(open_editor.execution_surface, MiniAppExecutionSurface::WebMcp);
+    assert_eq!(open_editor.ui_mode, MiniAppUiMode::Pip);
+
+    // `can_invoke_headless_wasm` honors `requires_ui: true` fail-closed.
+    assert!(host.can_invoke_headless_wasm("com.example.dual-wasm", "get_balance"));
+    assert!(host.can_invoke_headless_wasm("com.example.dual-wasm", "compute_hash"));
+    assert!(!host.can_invoke_headless_wasm("com.example.dual-wasm", "open_editor"));
+}
+
+#[test]
+fn bot_attach_webview_notify_fapp_state_invalidated_only_targets_offline_fapp_views() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = Arc::new(
+        DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open"),
+    );
+    host.ensure_flagship_installed().expect("install flagship");
+
+    // 1. Online (non-offline) view ignores offline state invalidations.
+    let mut online_view = BotAttachWebView::new();
+    let payload = json!({
+        "appId": "com.fabushi.global-dharma",
+        "source": "headless_wasm",
+        "tool": "dedicate_merit",
+        "mutatedKeys": ["fabushi:global-dharma:state:v1"],
+        "revision": 1,
+    });
+    assert!(!online_view.notify_fapp_state_invalidated(&payload, None));
+    assert!(online_view.last_state_invalidation_payload.is_none());
+
+    // 2. Loaded offline `.fapp` view accepts `host.stateInvalidated` without stealing focus.
+    let mut offline_view = BotAttachWebView::new();
+    offline_view
+        .load_fapp_offline(Arc::clone(&host), "com.fabushi.global-dharma")
+        .expect("load offline flagship");
+    let summary = json!({ "isTransferring": true, "currentSendingScripture": "金刚经" });
+    assert!(offline_view.notify_fapp_state_invalidated(&payload, Some(&summary)));
+    assert_eq!(
+        offline_view.last_state_invalidation_payload.as_ref(),
+        Some(&payload)
+    );
+    assert_eq!(
+        offline_view.last_webmcp_state_summary.as_ref(),
+        Some(&summary)
+    );
+    assert!(!offline_view.native_keyboard_focused);
 }
 

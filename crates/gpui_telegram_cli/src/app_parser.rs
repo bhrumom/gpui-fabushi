@@ -11,7 +11,7 @@ use crate::cli_parser::{
 use crate::error::CliError;
 use crate::unified_parser::{AppOp, UnifiedCommand, UnifiedParseOutcome};
 
-const ALL_APP_SUBS: &str = "open|permissions|init|pack|sign|verify|install|list|info|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish";
+const ALL_APP_SUBS: &str = "open|permissions|init|pack|sign|verify|install|list|info|tools|call|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FappCliOp {
@@ -59,6 +59,17 @@ pub enum FappCliOp {
     },
     Info {
         app_id: String,
+        apps_dir: Option<String>,
+    },
+    Tools {
+        app_id: String,
+        apps_dir: Option<String>,
+    },
+    Call {
+        app_id: String,
+        tool: String,
+        args_json: Option<String>,
+        files: Vec<String>,
         apps_dir: Option<String>,
     },
     Rollback {
@@ -205,6 +216,8 @@ pub fn parse_app_command(
         "install" => parse_install(args, idx, opts, help),
         "list" => parse_list(args, idx, opts, help),
         "info" => parse_target_id_cmd("info", args, idx, opts, help),
+        "tools" => parse_target_id_cmd("tools", args, idx, opts, help),
+        "call" => parse_call(args, idx, opts, help),
         "rollback" => parse_target_id_cmd("rollback", args, idx, opts, help),
         "uninstall" => parse_uninstall(args, idx, opts, help),
         "pack-flagship" => parse_pack_flagship(args, idx, opts, help),
@@ -619,13 +632,77 @@ fn parse_target_id_cmd(
         return Ok(UnifiedParseOutcome::Help("app".into()));
     }
     let app_id = app_id.ok_or_else(|| CliError::Usage(format!("'app {sub}' requires <APP_ID>")))?;
-    let fapp_op = if sub == "info" {
-        FappCliOp::Info { app_id, apps_dir }
-    } else {
-        FappCliOp::Rollback { app_id, apps_dir }
+    let fapp_op = match sub {
+        "info" => FappCliOp::Info { app_id, apps_dir },
+        "tools" => FappCliOp::Tools { app_id, apps_dir },
+        _ => FappCliOp::Rollback { app_id, apps_dir },
     };
     Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
         op: AppOp::Fapp(fapp_op),
+    }))
+}
+
+fn parse_call(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut app_id = None;
+    let mut tool = None;
+    let mut args_json = None;
+    let mut files = Vec::new();
+    let mut apps_dir = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            match flag {
+                "--args" | "--params" => args_json = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--file" => files.push(take_flag_val(args, &mut idx, flag, eq)?),
+                "--apps-dir" => apps_dir = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app call'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if app_id.is_none() {
+            app_id = Some(args[idx].clone());
+            idx += 1;
+        } else if tool.is_none() {
+            tool = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app call'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let app_id = app_id
+        .ok_or_else(|| CliError::Usage("'app call' requires <APP_ID> <TOOL>".to_string()))?;
+    let tool = tool
+        .ok_or_else(|| CliError::Usage("'app call' requires <APP_ID> <TOOL>".to_string()))?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Call {
+            app_id,
+            tool,
+            args_json,
+            files,
+            apps_dir,
+        }),
     }))
 }
 

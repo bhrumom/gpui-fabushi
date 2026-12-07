@@ -3562,3 +3562,44 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).
+
+---
+
+### 2026-12-07 — Fabushi v2.17.0: Dual-Channel Headless WASM Offline `.fapp` Execution, Zero-Copy Streaming File Handles & Live WebView State Sync (Append-Only)
+
+- **Scope & Architectural Milestones Delivered (rebased cleanly atop `v2.16.0` `52a2514f`, preserving `v2.12.0` per-chat isolation, `v2.12.1` host lifecycle/power modes, `v2.12.2` Editorial Feed, `v2.13.0` WebMCP Direct File Sending & host-authoritative origins, `v2.13.1` WebSocket keepalive & auto-launch fixes, `v2.13.2` WebMCP bridgeless `WKWebView` attach/parked tab sync/iframe relay/WS liveness, `v2.14.0` minimalist Twitter-style Bot feed cards, `v2.15.0` 266+ connectors MCP OAuth 2.1/HTTP/SSE/local Vault/Figma bridge, and `v2.16.0` MiniApp Login OpenID/UnionID/ES256/PKCE & Dual-Rail Payments)**:
+  1. **Layer 1 Headless WASM Engine & Zero-Copy Streaming File Handles (`fabushi_harness::apps::{wasmi_backend, wasm_headless, wasm_host_imports, mobile_ffi, runtime, runtime_types, manifest, manifest_validation}`, `fabushi_harness::miniapp::{file_lease, file_attachment, manifest, policy}`)**:
+     - Added zero-JIT `wasmi` `2.0.5` interpreter backend (Apple App Store 3.3.2 compliant) with deterministic fuel metering, Contract `#6` `fabushi_app_invoke` fast-path with `now_ms` injection across `ai_tool`/`read_resource`/`list_tools`/`slash_command`, and automatic `FallbackToWebMcp` routing for `requiresUi` tools and pure-HTML `.fapp` packages.
+     - Added zero-copy chunked `HostFileLease` streaming up to `100 MiB` for local headless `.fapp` invocations (bypassing the `4 MiB` JS base64 ceiling) while enforcing secret-file denylist, traversal/symlink guards, single-use automatic lease revocation, and 3P `sha256` value-bound `ConfirmOnce` approval.
+     - Hardened Mobile UniFFI headless execution (`mobile_ffi.rs`, `sdk/mobile/uniffi/fabushi_app_core.udl`): unconditionally strips forged top-level/nested `_fabushi_files` and `_fabushi_host_file_leases` (depth-capped at 64), explicitly denies cross-app `apps_root` and `app_storage.{db,sqlite3}` reads, and distinguishes `HOST_ERR_INVALID_ARGS (-1)` from `HOST_ERR_QUOTA_EXCEEDED (-5)` in `storage_set`.
+  2. **Desktop, Agent & Server Dual-Channel Routing & Live WebView Sync (`gpui_telegram_desktop`, `gpui_telegram_agent`, `gpui_telegram_server`, `gpui_telegram_proto`)**:
+     - Wired Tier-1 headless WASM execution (`<50ms`, zero WebView launch, zero focus steal) with automatic Tier-2 WebMCP fallback across `local_miniapp_bridge.rs`, `fapp_host.rs`, `fapp_host_projections.rs`, `shell_miniapp_catalog.rs`, `shell_fapp_host.rs`, `shell_pts_updates.rs`, `bot_attach_web_view.rs`, `hermes/toolsets.rs`, `hermes/context.rs`, `miniapp_famap.rs`, and `hermes_im_bridge.rs`.
+     - Enforced `v2.12.0` per-chat authorization (`is_server_webmcp_fapp_authorized_for_chat`) prior to headless or fallback execution on server-dispatched commands, recursive lease stripping & revocation at ingress (including prior to `v2.16.0` reserved auth/payment tool rejection), and strict `25 MiB` Tier-2/remote file ceiling + `4 MiB` inline cap enforcement.
+     - Broadcasts zero-focus-steal `host.stateInvalidated` notifications to live offline `.fapp` WebViews on SQLite state mutation.
+  3. **Flagship Global Dharma Zero-Render Fast Path, CLI & Rust/TypeScript SDKs (`fabushi_miniapp`, `fabushi_miniapp_wasm`, `gpui_telegram_cli`, `sdk/rust`, `sdk/typescript`, `docs/MINIAPP_AI_ECOSYSTEM_SDK.md`)**:
+     - Refactored flagship `FabushiClientState` (`dispatch_logic_only`, `apply_http_effect_logic_only`, `start_headless_dharma_transfer`, `country_name_zh_fast`, O(1) achievement counters) to eliminate `snapshot()`/`render_scene()`/`concap.csv` parsing on headless WASM calls (>100x fuel reduction), added `updated_at_ms` SQLite precedence and `isReconcilingPersistedState` + `credited_initial_round` zero-echo/zero-double-count live reconciliation in byte-identical `hosted_bundle.html == host_shell.html` (`1` `<script>` block, `node --check` PASS), and rebuilt `crates/fabushi_miniapp/assets/fabushi_miniapp.wasm` (`1,136,801` B).
+     - Added `fabushi app tools` and `fabushi app call` CLI commands (`app_commands.rs`, `app_parser.rs`), Rust SDK `host_ffi.rs` & dual-channel manifest/bridge codecs, and TypeScript SDK `onStateInvalidated()` / `requiresUi` / `executionMode` / `host_handle` support alongside `v2.16.0` Auth & Dual-Rail Payments SDK surfaces.
+- **Automated Verification Results (`254 / 254 PASS`, `0` failures; full suite verified + affected conflict/harness/desktop/TS SDK suites & 3-binary `--locked` build re-verified at `v2.17.0` atop `v2.16.0` `52a2514f`, serialized `CARGO_BUILD_JOBS=2 --offline -- --test-threads=2`, single root `target/`)**:
+  - `gpui_telegram_proto miniapp`: **13 / 13 PASS**.
+  - `fabushi_harness --lib miniapp`: **23 / 23 PASS**.
+  - `fabushi_harness --lib apps` (re-verified at `v2.17.0` atop `52a2514f`): **34 / 34 PASS** (incl. all `v2.16.0` `tests_auth_payments` & `v2.17.0` `tests_wasm_headless`).
+  - `fabushi_miniapp_wasm`: **11 / 11 PASS** (`hosted_bundle.html == host_shell.html` empty diff & `node --check` PASS; zero nested `target/`).
+  - `fabushi_miniapp --all-features`: **33 / 33 PASS** (32 lib + 1 `publish_fabushi_miniapp` bin).
+  - `gpui_telegram_cli --test fapp_cli_tests`: **8 / 8 PASS**.
+  - `gpui_telegram_agent --test miniapp_famap_tests`: **15 / 15 PASS**.
+  - `gpui_telegram_server --test miniapp_famap_server_tests`: **11 / 11 PASS**.
+  - `gpui_telegram_server --test hermes_gateway_and_bot_bugfix_tests`: **12 / 12 PASS**.
+  - `gpui_telegram_desktop --lib fapp_host` (re-verified at `v2.17.0` atop `52a2514f`): **29 / 29 PASS** (incl. all `v2.16.0` auth/payment/invoice/sanitization & `v2.17.0` headless WASM/state-invalidation tests).
+  - `gpui_telegram_desktop --lib local_miniapp_bridge` (re-verified at `v2.17.0` atop `52a2514f`): **12 / 12 PASS**.
+  - `gpui_telegram_desktop --lib` D1/D4 (`v2.13.2` regression tests): **2 / 2 PASS**.
+  - `gpui_telegram_desktop --test hermes_desktop_bugfix_tests`: **10 / 10 PASS**.
+  - `sdk/typescript` (`npm test`, re-verified at `v2.17.0` atop `52a2514f`): **30 / 30 PASS** (6 suites).
+  - `sdk/rust` (`cargo test`): **6 / 6 PASS** (1 lib + 5 integration; `sdk/rust/Cargo.lock` untouched).
+  - `gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS**.
+  - 3-binary release check (`cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli` at `v2.17.0`): **PASS** (0 errors).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.17.0` across `Cargo.toml`, `Cargo.lock` (28/28 workspace crates + `wasmi 2.0.5` preserved; `browser-policy`, flagship `.fapp` `"1.4.0"`, and `inherited/*` untouched), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (bilingual JSON validated, `2.17.0` at index `0`, `2.16.0` at index `1`, `2.15.0` at index `2`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).

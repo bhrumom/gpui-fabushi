@@ -9,14 +9,15 @@ use crate::opencode::tool_io::{ToolInputRepair, ToolOutputSpiller, format_tool_r
 use crate::talk::TalkCoordinator;
 use fabushi_harness::group_coord::GroupWorkspaceBridge;
 use fabushi_harness::miniapp::{
-    BoundMiniAppContext, DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES, MiniAppApprovalMode,
-    MiniAppApprovalPolicy, MiniAppExecutionSurface, MiniAppHostFactsInput, MiniAppToolAnnotations,
-    MiniAppToolPolicyDecision, MiniAppToolPolicyRequest, MiniAppToolRiskLevel,
-    ProjectedMiniAppTool, WebMcpFileResolutionPolicy, evaluate_miniapp_tool_call,
-    extract_canonical_fapp_origin, format_miniapp_host_facts, is_valid_resource_uri,
-    match_bound_miniapps_for_turn, merge_capabilities, miniapp_approval_ledger_key,
-    project_bound_miniapp_tools, resolve_projected_tool, resolve_webmcp_file_arguments,
-    validate_miniapp_origin_with_fapp,
+    BoundMiniAppContext, DEFAULT_HEADLESS_MAX_FILE_BYTES, DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES,
+    HostFileLeaseRegistry, MiniAppApprovalMode, MiniAppApprovalPolicy, MiniAppExecutionSurface,
+    MiniAppHostFactsInput, MiniAppToolAnnotations, MiniAppToolPolicyDecision,
+    MiniAppToolPolicyRequest, MiniAppToolRiskLevel, ProjectedMiniAppTool,
+    WEBMCP_HOST_FILE_LEASES_ARG_KEY, WebMcpFileResolutionPolicy, evaluate_miniapp_tool_call,
+    extract_canonical_fapp_origin, format_miniapp_host_facts, global_host_file_lease_registry,
+    is_valid_resource_uri, match_bound_miniapps_for_turn, merge_capabilities,
+    miniapp_approval_ledger_key, project_bound_miniapp_tools, resolve_projected_tool,
+    resolve_webmcp_file_arguments_staged, validate_miniapp_origin_with_fapp,
 };
 use fabushi_harness::sanitize_tool_arguments;
 use fabushi_harness::tools::catalog::{
@@ -5232,8 +5233,71 @@ fn consume_single_use_exact_grant(
     consumed
 }
 
+fn is_fabushi_app_uri(url: &str) -> bool {
+    extract_canonical_fapp_origin(url).is_some()
+}
+
+fn bound_app_is_fapp_capable(app: &BoundMiniAppContext) -> bool {
+    app.fapp_app_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|id| !id.is_empty())
+        || is_fabushi_app_uri(&app.web_url)
+}
+
+/// Strips any LLM-supplied `_fabushi_host_file_leases` recursively across outer and inner tool
+/// arguments (defense-in-depth against lease forgery or probing of process-local handles).
+fn strip_forged_host_file_leases(value: &mut Value) {
+    let _ = HostFileLeaseRegistry::extract_and_strip_lease_ids(value);
+    strip_forged_host_file_leases_nested(value);
+}
+
+fn strip_forged_host_file_leases_nested(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove(WEBMCP_HOST_FILE_LEASES_ARG_KEY);
+            for v in map.values_mut() {
+                strip_forged_host_file_leases_nested(v);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                strip_forged_host_file_leases_nested(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// RAII cleanup guard that revokes any unconsumed host file leases if bridge dispatch returns
+/// early, errors, is cancelled, or runs against a non-consuming bridge.
+struct HostFileLeaseGuard {
+    lease_ids: Vec<String>,
+}
+
+impl HostFileLeaseGuard {
+    fn empty() -> Self {
+        Self {
+            lease_ids: Vec::new(),
+        }
+    }
+
+    fn new(lease_ids: Vec<String>) -> Self {
+        Self { lease_ids }
+    }
+}
+
+impl Drop for HostFileLeaseGuard {
+    fn drop(&mut self) {
+        if !self.lease_ids.is_empty() {
+            global_host_file_lease_registry().revoke_leases(&self.lease_ids);
+        }
+    }
+}
+
 fn build_webmcp_file_resolution_policy(
     ctx: &HermesToolContext,
+    is_fapp_capable: bool,
 ) -> Result<WebMcpFileResolutionPolicy, String> {
     let sec = ctx
         .security
@@ -5252,12 +5316,17 @@ fn build_webmcp_file_resolution_policy(
     );
     denied_paths.extend(tir.blocked_system_paths.iter().cloned());
     denied_paths.extend(tir.denied_paths.iter().cloned());
+    let max_file_bytes = if is_fapp_capable {
+        DEFAULT_HEADLESS_MAX_FILE_BYTES
+    } else {
+        browser_policy::MAX_UPLOAD_FILE_BYTES
+    };
     Ok(WebMcpFileResolutionPolicy {
         workspace_root,
         allow_external_paths: tir.allow_external_paths,
         denied_paths,
         max_inline_bytes: DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES,
-        max_file_bytes: browser_policy::MAX_UPLOAD_FILE_BYTES,
+        max_file_bytes,
         max_files: browser_policy::MAX_UPLOAD_FILES_PER_CALL,
     })
 }
@@ -5382,11 +5451,19 @@ fn find_matching_bound_miniapp<'a>(
         .flatten()
 }
 
+struct ResolvedWebMcpCallMeta {
+    bot_username: String,
+    short_name: String,
+    annotations: MiniAppToolAnnotations,
+    is_verified_first_party: bool,
+    is_fapp_capable: bool,
+}
+
 fn resolve_webmcp_call_policy_meta(
     args: &Value,
     raw_tool_name: &str,
     bound: &[BoundMiniAppContext],
-) -> Result<(String, String, MiniAppToolAnnotations, bool), String> {
+) -> Result<ResolvedWebMcpCallMeta, String> {
     let req_bot = args.get("bot_username").and_then(Value::as_str);
     let req_short = args.get("short_name").and_then(Value::as_str);
     let req_app_id = args.get("app_id").and_then(Value::as_str);
@@ -5402,12 +5479,13 @@ fn resolve_webmcp_call_policy_meta(
             .find(|t| t.spec.name == raw_tool_name)
             .map(|t| t.spec.annotations.clone())
             .unwrap_or_else(|| default_unknown_webmcp_annotations(raw_tool_name));
-        return Ok((
-            app.bot_username.clone(),
-            app.short_name.clone(),
+        return Ok(ResolvedWebMcpCallMeta {
+            bot_username: app.bot_username.clone(),
+            short_name: app.short_name.clone(),
             annotations,
-            app.is_verified_first_party,
-        ));
+            is_verified_first_party: app.is_verified_first_party,
+            is_fapp_capable: bound_app_is_fapp_capable(app),
+        });
     }
     let bot = req_bot
         .map(|s| s.trim().trim_start_matches('@'))
@@ -5420,12 +5498,13 @@ fn resolve_webmcp_call_policy_meta(
         .filter(|s| !s.is_empty())
         .unwrap_or("unknown")
         .to_string();
-    Ok((
-        bot,
-        short,
-        default_unknown_webmcp_annotations(raw_tool_name),
-        false,
-    ))
+    Ok(ResolvedWebMcpCallMeta {
+        bot_username: bot,
+        short_name: short,
+        annotations: default_unknown_webmcp_annotations(raw_tool_name),
+        is_verified_first_party: false,
+        is_fapp_capable: false,
+    })
 }
 
 fn default_unknown_webmcp_annotations(raw_tool_name: &str) -> MiniAppToolAnnotations {
@@ -5457,18 +5536,22 @@ async fn evaluate_and_gate_miniapp_tool_call(
     raw_arguments: &Value,
     annotations: &MiniAppToolAnnotations,
     is_verified_first_party: bool,
+    is_fapp_capable: bool,
     ctx: &HermesToolContext,
-) -> Result<Value, HermesToolResult> {
-    // 1. Strip untrusted LLM trust-claim fields first (`allowedRoots`, `approveNode`, etc.)
-    //    so LLM arguments can never widen file resolution or approval policy.
-    let clean_args = sanitize_tool_arguments(raw_arguments).value;
+) -> Result<(Value, HostFileLeaseGuard), HermesToolResult> {
+    // 1. Strip untrusted LLM trust-claim fields (`allowedRoots`, `approveNode`, etc.) and any
+    //    forged `_fabushi_host_file_leases` first so LLM arguments can never widen file resolution,
+    //    approval policy, or probe process-local host file leases.
+    let mut clean_args = sanitize_tool_arguments(raw_arguments).value;
+    strip_forged_host_file_leases(&mut clean_args);
 
-    // 2. Resolve and validate any host file paths / inline files BEFORE approval evaluation so
-    //    invalid, symlink, traversal, or secret paths fail closed immediately and approval binds
-    //    cryptographically to the verified `file_name` + `size_bytes` + `sha256` in `_fabushi_files`.
-    let file_policy = build_webmcp_file_resolution_policy(ctx)
+    // 2. Resolve, validate, and open host file paths / inline files ONCE (zero TOCTOU) BEFORE
+    //    approval evaluation so invalid, symlink, traversal, or secret paths fail closed
+    //    immediately and approval binds cryptographically to the verified `file_name` +
+    //    `size_bytes` + `sha256` in `_fabushi_files` (NO host paths, NO ephemeral lease IDs).
+    let file_policy = build_webmcp_file_resolution_policy(ctx, is_fapp_capable)
         .map_err(|err| HermesToolResult::err(display_tool_name, err))?;
-    let resolved_files = resolve_webmcp_file_arguments(&clean_args, &file_policy)
+    let staged_files = resolve_webmcp_file_arguments_staged(&clean_args, &file_policy)
         .map_err(|err| HermesToolResult::err(display_tool_name, err))?;
 
     let approval_mode = ctx
@@ -5481,17 +5564,17 @@ async fn evaluate_and_gate_miniapp_tool_call(
         bot_username: bot_username.to_string(),
         short_name: short_name.to_string(),
         tool_name: raw_tool_name.to_string(),
-        arguments: resolved_files.sanitized_args,
+        arguments: staged_files.sanitized_args,
         annotations: annotations.clone(),
         is_verified_first_party,
         approval_mode: map_approval_mode_to_miniapp(approval_mode),
         already_approved: false,
     };
 
-    match evaluate_miniapp_tool_call(&policy_req) {
-        MiniAppToolPolicyDecision::Allow { sanitized_args, .. } => Ok(sanitized_args),
+    let mut approved_args = match evaluate_miniapp_tool_call(&policy_req) {
+        MiniAppToolPolicyDecision::Allow { sanitized_args, .. } => sanitized_args,
         MiniAppToolPolicyDecision::Deny { reason, .. } => {
-            Err(HermesToolResult::err(display_tool_name, reason))
+            return Err(HermesToolResult::err(display_tool_name, reason));
         }
         MiniAppToolPolicyDecision::RequireApproval {
             reason,
@@ -5500,10 +5583,10 @@ async fn evaluate_and_gate_miniapp_tool_call(
             risk_level,
             ..
         } => {
-            let effective_reason = if resolved_files.attachments.is_empty() {
+            let effective_reason = if staged_files.attachments.is_empty() {
                 reason
             } else {
-                let files_summary = resolved_files
+                let files_summary = staged_files
                     .attachments
                     .iter()
                     .map(|f| format!("{} ({} bytes, sha256:{})", f.file_name, f.size_bytes, f.sha256))
@@ -5636,9 +5719,27 @@ async fn evaluate_and_gate_miniapp_tool_call(
                 .with_inline_buttons(buttons));
             }
 
-            Ok(sanitized_args)
+            sanitized_args
         }
-    }
+    };
+
+    // 3. ONLY AFTER Allow/Approval: mint short-TTL, single-use opaque host file leases for
+    //    `.fapp`-capable targets so Tier-1 Headless WASM can stream >4 MiB files zero-copy
+    //    without ever exposing host paths. The RAII guard revokes unconsumed leases on exit.
+    let lease_guard =
+        if is_fapp_capable && !staged_files.staged_files.is_empty() && approved_args.is_object() {
+            let lease_ids = global_host_file_lease_registry().mint_leases(staged_files.staged_files);
+            if !lease_ids.is_empty() {
+                if let Some(obj) = approved_args.as_object_mut() {
+                    obj.insert(WEBMCP_HOST_FILE_LEASES_ARG_KEY.to_string(), json!(lease_ids));
+                }
+            }
+            HostFileLeaseGuard::new(lease_ids)
+        } else {
+            HostFileLeaseGuard::empty()
+        };
+
+    Ok((approved_args, lease_guard))
 }
 
 fn parse_execution_surface(
@@ -5646,6 +5747,7 @@ fn parse_execution_surface(
     fallback: MiniAppExecutionSurface,
 ) -> MiniAppExecutionSurface {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("headless_wasm" | "wasm_headless" | "wasm") => MiniAppExecutionSurface::HeadlessWasm,
         Some("server_action") => MiniAppExecutionSurface::ServerAction,
         Some("hybrid") => MiniAppExecutionSurface::Hybrid,
         Some("web_mcp" | "webmcp" | "live_webmcp") => MiniAppExecutionSurface::WebMcp,
@@ -5770,10 +5872,22 @@ fn build_miniapp_host_facts(
         response_val
             .and_then(|v| {
                 v.get("execution_surface")
-                    .or_else(|| v.get("mode"))
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        v.get("mode")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
             })
-            .or_else(|| args.get("execution_surface").and_then(Value::as_str)),
+            .or_else(|| {
+                args.get("execution_surface")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            }),
         fallback_surface,
     );
     let takeover_triggered = response_val
@@ -5846,7 +5960,14 @@ async fn execute_projected_miniapp_tool(
     args: Value,
     ctx: &HermesToolContext,
 ) -> HermesToolResult {
-    let sanitized_args = match evaluate_and_gate_miniapp_tool_call(
+    let matched_app = find_matching_bound_miniapp(
+        &ctx.bound_miniapps,
+        Some(&projected.bot_username),
+        Some(&projected.short_name),
+        None,
+    );
+    let is_fapp_capable = matched_app.is_some_and(bound_app_is_fapp_capable);
+    let (sanitized_args, lease_guard) = match evaluate_and_gate_miniapp_tool_call(
         &projected.projected_name,
         &projected.bot_username,
         &projected.short_name,
@@ -5854,11 +5975,12 @@ async fn execute_projected_miniapp_tool(
         &args,
         &projected.annotations,
         projected.is_verified_first_party,
+        is_fapp_capable,
         ctx,
     )
     .await
     {
-        Ok(sanitized) => sanitized,
+        Ok(res) => res,
         Err(blocked) => return blocked,
     };
 
@@ -5878,15 +6000,10 @@ async fn execute_projected_miniapp_tool(
         "ui_mode": projected.ui_mode,
         "status_message": format!("{} · {}", projected.app_title, projected.title),
     });
-    if let Some(fapp_id) = find_matching_bound_miniapp(
-        &ctx.bound_miniapps,
-        Some(&projected.bot_username),
-        Some(&projected.short_name),
-        None,
-    )
-    .and_then(|app| app.fapp_app_id.as_deref())
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
+    if let Some(fapp_id) = matched_app
+        .and_then(|app| app.fapp_app_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         if let Some(obj) = call_payload.as_object_mut() {
             obj.insert("app_id".to_string(), json!(fapp_id));
@@ -5906,10 +6023,12 @@ async fn execute_projected_miniapp_tool(
         session_id: ctx.session_id.clone(),
     };
 
-    match bridge
+    let bridge_res = bridge
         .execute_im_tool("webmcp_call_tool", &call_payload, caller)
-        .await
-    {
+        .await;
+    drop(lease_guard);
+
+    match bridge_res {
         Ok(mut val) => {
             if let Some(obj) = val.as_object_mut() {
                 obj.entry("projected_tool_name".to_string())
@@ -6006,9 +6125,11 @@ async fn execute_platform_im_tool(
         return HermesToolResult::err(spec_name, reason);
     }
 
+    let mut lease_guard = HostFileLeaseGuard::empty();
     let is_miniapp_tool = is_miniapp_platform_tool(spec_name);
     if is_miniapp_tool {
         args = sanitize_tool_arguments(&args).value;
+        strip_forged_host_file_leases(&mut args);
         if matches!(
             spec_name,
             "webmcp_discover"
@@ -6041,8 +6162,10 @@ async fn execute_platform_im_tool(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             if let Some(outer_obj) = args.as_object_mut() {
-                // Never allow forged `_fabushi_files` or raw host file paths on outer args.
+                // Never allow forged `_fabushi_files`, `_fabushi_host_file_leases`, or raw host
+                // file paths on outer args.
                 outer_obj.remove(fabushi_harness::miniapp::WEBMCP_FILES_ARG_KEY);
+                outer_obj.remove(WEBMCP_HOST_FILE_LEASES_ARG_KEY);
                 for stray_key in ["file_path", "filePath"] {
                     if let Some(stray_val) = outer_obj.remove(stray_key) {
                         if let Some(nested_obj) = nested_args.as_object_mut() {
@@ -6051,26 +6174,28 @@ async fn execute_platform_im_tool(
                     }
                 }
             }
-            let (bot_username, short_name, annotations, is_verified_first_party) =
+            let call_meta =
                 match resolve_webmcp_call_policy_meta(&args, &raw_tool_name, &ctx.bound_miniapps) {
                     Ok(meta) => meta,
                     Err(conflict) => return HermesToolResult::err(spec_name, conflict),
                 };
-            let sanitized_nested = match evaluate_and_gate_miniapp_tool_call(
+            let (sanitized_nested, minted_guard) = match evaluate_and_gate_miniapp_tool_call(
                 spec_name,
-                &bot_username,
-                &short_name,
+                &call_meta.bot_username,
+                &call_meta.short_name,
                 &raw_tool_name,
                 &nested_args,
-                &annotations,
-                is_verified_first_party,
+                &call_meta.annotations,
+                call_meta.is_verified_first_party,
+                call_meta.is_fapp_capable,
                 ctx,
             )
             .await
             {
-                Ok(sanitized) => sanitized,
+                Ok(res) => res,
                 Err(blocked) => return blocked,
             };
+            lease_guard = minted_guard;
             if let Some(obj) = args.as_object_mut() {
                 obj.insert("arguments".to_string(), sanitized_nested);
             }
@@ -6112,7 +6237,10 @@ async fn execute_platform_im_tool(
         session_id: ctx.session_id.clone(),
     };
 
-    match bridge.execute_im_tool(spec_name, &args, caller).await {
+    let bridge_res = bridge.execute_im_tool(spec_name, &args, caller).await;
+    drop(lease_guard);
+
+    match bridge_res {
         Ok(val) => {
             let compact = serde_json::to_string(&val).unwrap_or_default();
             let host_facts = is_miniapp_tool

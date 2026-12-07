@@ -39,6 +39,7 @@ pub fn proto_surface_to_harness(s: proto::MiniAppExecutionSurface) -> hm::MiniAp
         proto::MiniAppExecutionSurface::WebMcp => hm::MiniAppExecutionSurface::WebMcp,
         proto::MiniAppExecutionSurface::ServerAction => hm::MiniAppExecutionSurface::ServerAction,
         proto::MiniAppExecutionSurface::Hybrid => hm::MiniAppExecutionSurface::Hybrid,
+        proto::MiniAppExecutionSurface::HeadlessWasm => hm::MiniAppExecutionSurface::HeadlessWasm,
     }
 }
 
@@ -47,6 +48,7 @@ pub fn harness_surface_to_proto(s: hm::MiniAppExecutionSurface) -> proto::MiniAp
         hm::MiniAppExecutionSurface::WebMcp => proto::MiniAppExecutionSurface::WebMcp,
         hm::MiniAppExecutionSurface::ServerAction => proto::MiniAppExecutionSurface::ServerAction,
         hm::MiniAppExecutionSurface::Hybrid => proto::MiniAppExecutionSurface::Hybrid,
+        hm::MiniAppExecutionSurface::HeadlessWasm => proto::MiniAppExecutionSurface::HeadlessWasm,
     }
 }
 
@@ -1112,11 +1114,49 @@ pub fn sign_server_action_init_data(
     raw_init_data
 }
 
+/// Defensively strips and revokes any process-local `_fabushi_host_file_leases` recursively so
+/// host file descriptors can never leave this process over remote WebSocket or HTTP `ServerAction`.
+pub(crate) fn strip_and_revoke_host_file_leases(value: &mut Value) {
+    let mut lease_ids = hm::HostFileLeaseRegistry::extract_and_strip_lease_ids(value);
+    collect_and_strip_nested_host_file_leases(value, &mut lease_ids);
+    if !lease_ids.is_empty() {
+        hm::global_host_file_lease_registry().revoke_leases(&lease_ids);
+    }
+}
+
+fn collect_and_strip_nested_host_file_leases(value: &mut Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(removed) = map.remove(hm::WEBMCP_HOST_FILE_LEASES_ARG_KEY) {
+                if let Some(arr) = removed.as_array() {
+                    for item in arr {
+                        if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            out.push(id.to_string());
+                        }
+                    }
+                } else if let Some(id) = removed.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push(id.to_string());
+                }
+            }
+            for v in map.values_mut() {
+                collect_and_strip_nested_host_file_leases(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                collect_and_strip_nested_host_file_leases(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Builds the bounded JSON body sent to a headless Mini-App `ServerAction` HTTP endpoint.
 ///
-/// Enforces `DEFAULT_REMOTE_MAX_INLINE_FILE_BYTES` (1 MiB) on `_fabushi_files` entries so remote
-/// ServerAction calls never blow Axum/proxy body limits while preserving verified `file_name`,
-/// `mime_type`, `size_bytes`, `sha256`, and bounded `text_preview`.
+/// Enforces `DEFAULT_REMOTE_MAX_INLINE_FILE_BYTES` (1 MiB) on `_fabushi_files` entries and strips
+/// any process-local `_fabushi_host_file_leases` so remote ServerAction calls never leak local
+/// handles or blow Axum/proxy body limits while preserving verified `file_name`, `mime_type`,
+/// `size_bytes`, `sha256`, and bounded `text_preview`.
 pub fn build_server_action_request_body(
     tool_name: &str,
     arguments: &Value,
@@ -1124,8 +1164,9 @@ pub fn build_server_action_request_body(
     caller_uid: UserId,
     chat_id: i64,
 ) -> Value {
-    let bounded_arguments =
+    let mut bounded_arguments =
         hm::strip_oversized_inline_content(arguments, hm::DEFAULT_REMOTE_MAX_INLINE_FILE_BYTES);
+    strip_and_revoke_host_file_leases(&mut bounded_arguments);
     json!({
         "tool_name": tool_name,
         "arguments": bounded_arguments,

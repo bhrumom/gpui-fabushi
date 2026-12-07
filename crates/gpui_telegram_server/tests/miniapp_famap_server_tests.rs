@@ -1656,3 +1656,771 @@ async fn untrusted_community_fapp_compat_cannot_hijack_pairing_and_conflicting_a
         valid_paired_res.error
     );
 }
+
+fn mint_server_test_lease(name: &str, bytes: &[u8]) -> String {
+    use fabushi_harness::miniapp::{
+        StagedHostFile, WebMcpFileAttachment, global_host_file_lease_registry,
+    };
+    let att = WebMcpFileAttachment {
+        file_name: name.to_string(),
+        mime_type: "application/octet-stream".to_string(),
+        size_bytes: bytes.len() as u64,
+        sha256: "2222222222222222222222222222222222222222222222222222222222222222".to_string(),
+        encoding: "metadata_only".to_string(),
+        content_base64: None,
+        text_preview: None,
+        inline_content_available: false,
+    };
+    global_host_file_lease_registry()
+        .mint_leases(vec![StagedHostFile::from_inline(att, bytes.to_vec())])
+        .into_iter()
+        .next()
+        .expect("mint lease id")
+}
+
+#[tokio::test]
+async fn hermes_im_bridge_strips_and_revokes_host_file_leases_before_ws_and_server_action() {
+    use fabushi_harness::miniapp::{
+        WEBMCP_HOST_FILE_LEASES_ARG_KEY, global_host_file_lease_registry,
+    };
+    use gpui_telegram_agent::hermes::toolsets::PlatformImCaller;
+    use gpui_telegram_proto::miniapp_contracts::{MiniAppControlMode, MiniAppWebMcpResponse};
+    use gpui_telegram_proto::sync::UpdateEvent;
+    use gpui_telegram_proto::ws::WsServerFrame;
+
+    // 1. Direct `build_server_action_request_body` strips & revokes top-level and nested leases.
+    let body_top_lease = mint_server_test_lease("body_top.bin", b"server-action-top");
+    let body_nested_lease = mint_server_test_lease("body_nested.bin", b"server-action-nested");
+    let body = build_server_action_request_body(
+        "upload_file",
+        &json!({
+            "memo": "hello",
+            WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&body_top_lease],
+            "nested": { WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&body_nested_lease] }
+        }),
+        None,
+        UserId(42),
+        100,
+    );
+    assert!(body["arguments"].get(WEBMCP_HOST_FILE_LEASES_ARG_KEY).is_none());
+    assert!(!body.to_string().contains(&body_top_lease));
+    assert!(!body.to_string().contains(&body_nested_lease));
+    assert!(
+        global_host_file_lease_registry()
+            .take_leases(&[body_top_lease, body_nested_lease])
+            .is_empty(),
+        "build_server_action_request_body must revoke any process-local host file leases"
+    );
+
+    // 2. `HermesImBridge::execute_im_tool("webmcp_call_tool", ...)` strips & revokes leases BEFORE
+    //    sending `MiniAppWebMcpCommand` over remote WebSocket!
+    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let app = build_router_with_state(Arc::clone(&state));
+    let (uid, _) = register_user(&app, "lease_strip_ws_user").await;
+    let bot = state
+        .db
+        .create_registered_bot(
+            uid as i64,
+            "lease_strip_bot",
+            "Lease Strip Bot",
+            "Test bot",
+            "About",
+            "Persona",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create bot");
+    let miniapp = state
+        .db
+        .create_or_upsert_mini_app(
+            bot.bot_user_id,
+            &bot.username,
+            "docs",
+            "Docs MiniApp",
+            "Remote WS & ServerAction test",
+            "tools",
+            "📄",
+            Some("https://docs.example.com/app"),
+            "{}",
+            true,
+            true,
+            false,
+        )
+        .expect("create miniapp");
+    let (chat_id, _) = state
+        .db
+        .ensure_companion_bot_chat_record(UserId(uid), UserId(bot.bot_user_id as u64))
+        .expect("chat");
+
+    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+    state.gateway_hub.register(UserId(uid), ws_tx);
+
+    let ws_outer_lease = mint_server_test_lease("ws_outer.bin", b"ws-outer");
+    let ws_inner_lease = mint_server_test_lease("ws_inner.bin", b"ws-inner");
+    let ws_nested_lease = mint_server_test_lease("ws_nested.bin", b"ws-nested");
+    let ws_lease_ids = vec![
+        ws_outer_lease.clone(),
+        ws_inner_lease.clone(),
+        ws_nested_lease.clone(),
+    ];
+
+    let captured_ws_args = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let leases_already_revoked_in_flight = Arc::new(AtomicBool::new(false));
+    let captured_bg = Arc::clone(&captured_ws_args);
+    let revoked_bg = Arc::clone(&leases_already_revoked_in_flight);
+    let lease_ids_bg = ws_lease_ids.clone();
+    let state_bg = Arc::clone(&state);
+    let responder = tokio::spawn(async move {
+        while let Some(frame) = ws_rx.recv().await {
+            if let WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)) = frame {
+                *captured_bg.lock().unwrap() = Some(cmd.arguments.clone());
+                let remaining = global_host_file_lease_registry().take_leases(&lease_ids_bg);
+                revoked_bg.store(remaining.is_empty(), std::sync::atomic::Ordering::SeqCst);
+                state_bg.webmcp_broker.resolve_rpc_response(
+                    UserId(uid),
+                    MiniAppWebMcpResponse {
+                        request_id: cmd.request_id,
+                        ok: true,
+                        result: json!({ "ok": true }),
+                        control_mode: MiniAppControlMode::AiControlling,
+                        observed_origin: Some("https://docs.example.com".to_string()),
+                        execution_surface: Some(MiniAppExecutionSurface::HeadlessWasm),
+                        ..Default::default()
+                    },
+                );
+                break;
+            }
+        }
+    });
+
+    let uid_str = uid.to_string();
+    let ctx = state.fabushi_core().build_tool_context_with_user(
+        "sess_ws_lease_strip",
+        Some(chat_id.0),
+        None,
+        Some(&uid_str),
+        1,
+        Some(ToolsetPreset::Full),
+        0,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let bridge = ctx
+        .platform_im_bridge
+        .as_ref()
+        .expect("server HermesImBridge attached");
+    let caller = PlatformImCaller {
+        user_id: Some(uid),
+        chat_id: Some(chat_id.0),
+        bot_id: Some(bot.bot_user_id),
+        bound_agent_id: None,
+        session_id: "sess_ws_lease_strip".to_string(),
+    };
+
+    let ws_resp = bridge
+        .execute_im_tool(
+            "webmcp_call_tool",
+            &json!({
+                "bot_username": "lease_strip_bot",
+                "short_name": "docs",
+                "tool_name": "import_doc",
+                WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&ws_outer_lease],
+                "arguments": {
+                    "note": "keep_me",
+                    WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&ws_inner_lease],
+                    "meta": { WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&ws_nested_lease] }
+                }
+            }),
+            caller.clone(),
+        )
+        .await
+        .expect("WS webmcp_call_tool should succeed");
+    let _ = responder.await;
+
+    let sent_ws_args = captured_ws_args
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("WS client must receive command");
+    assert_eq!(sent_ws_args["note"], "keep_me");
+    assert!(
+        sent_ws_args.get(WEBMCP_HOST_FILE_LEASES_ARG_KEY).is_none(),
+        "remote WS command must not contain _fabushi_host_file_leases: {sent_ws_args}"
+    );
+    for id in &ws_lease_ids {
+        assert!(
+            !sent_ws_args.to_string().contains(id),
+            "lease id {id} must never cross remote WS boundary"
+        );
+    }
+    assert!(
+        leases_already_revoked_in_flight.load(std::sync::atomic::Ordering::SeqCst),
+        "HermesImBridge must revoke process-local leases BEFORE dispatching over remote WS"
+    );
+    assert_eq!(ws_resp["execution_surface"], "headless_wasm");
+    assert_eq!(ws_resp["mode"], "headless_wasm");
+
+    // 3. `server_action` path (no WS client connected): leases are stripped & revoked BEFORE
+    //    `invoke_miniapp_server_action` runs (even when SSRF rejects the loopback endpoint).
+    let sa_manifest = json!({
+        "schema_version": 1,
+        "routing_policy": "primary_domain_surface",
+        "server_action_url": "http://127.0.0.1:9999/api/v1/agent-action",
+        "tools": [
+            {
+                "name": "import_doc",
+                "title": "Import Doc",
+                "description": "Import document via server action",
+                "execution_surface": "server_action"
+            }
+        ]
+    });
+    let _ = state
+        .db
+        .update_mini_app_manifest(&miniapp.app_id, &sa_manifest.to_string(), "", 1_765_000_005)
+        .expect("update manifest");
+
+    let sa_outer_lease = mint_server_test_lease("sa_outer.bin", b"sa-outer");
+    let sa_inner_lease = mint_server_test_lease("sa_inner.bin", b"sa-inner");
+    let sa_err = bridge
+        .execute_im_tool(
+            "webmcp_call_tool",
+            &json!({
+                "bot_username": "lease_strip_bot",
+                "short_name": "docs",
+                "tool_name": "import_doc",
+                WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&sa_outer_lease],
+                "arguments": {
+                    "note": "sa_payload",
+                    WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&sa_inner_lease]
+                }
+            }),
+            caller,
+        )
+        .await
+        .expect_err("loopback server_action endpoint must fail closed by SSRF policy");
+    assert!(
+        sa_err.to_ascii_lowercase().contains("ssrf")
+            || sa_err.to_ascii_lowercase().contains("public")
+            || sa_err.to_ascii_lowercase().contains("blocked"),
+        "expected SSRF error, got: {sa_err}"
+    );
+    assert!(
+        global_host_file_lease_registry()
+            .take_leases(&[sa_outer_lease, sa_inner_lease])
+            .is_empty(),
+        "HermesImBridge must strip & revoke leases before HTTP server_action dispatch"
+    );
+}
+
+#[tokio::test]
+async fn hermes_im_bridge_propagates_headless_wasm_execution_surface_from_desktop_ws_response() {
+    use fabushi_harness::miniapp::MiniAppExecutionSurface as HarnessSurface;
+    use gpui_telegram_proto::miniapp_contracts::{MiniAppControlMode, MiniAppWebMcpResponse};
+    use gpui_telegram_proto::miniapp_package_contracts::{
+        AppCompatSpec, AppTrustTier, FabushiAppManifestV1,
+    };
+    use gpui_telegram_proto::sync::UpdateEvent;
+    use gpui_telegram_proto::ws::WsServerFrame;
+    use gpui_telegram_server::db::fapp_store::NewFappPackage;
+    use gpui_telegram_server::miniapp_famap::{
+        harness_surface_to_proto, proto_surface_to_harness,
+    };
+
+    // Verify lossless Proto <-> Harness HeadlessWasm conversion.
+    assert_eq!(
+        proto_surface_to_harness(MiniAppExecutionSurface::HeadlessWasm),
+        HarnessSurface::HeadlessWasm
+    );
+    assert_eq!(
+        harness_surface_to_proto(HarnessSurface::HeadlessWasm),
+        MiniAppExecutionSurface::HeadlessWasm
+    );
+
+    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let app = build_router_with_state(Arc::clone(&state));
+    let (uid, _) = register_user(&app, "headless_surface_user").await;
+    let bot = state
+        .db
+        .create_registered_bot(
+            uid as i64,
+            "owner_ws_bot",
+            "Owner WS Bot",
+            "WS Headless test",
+            "About",
+            "Persona",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create bot");
+    let miniapp = state
+        .db
+        .create_or_upsert_mini_app(
+            bot.bot_user_id,
+            &bot.username,
+            "notes",
+            "Owner Notes",
+            "Dual-channel notes app",
+            "productivity",
+            "📝",
+            Some("https://notes.owner.example/app"),
+            "{}",
+            true,
+            true,
+            false,
+        )
+        .expect("create miniapp");
+
+    // Register legitimate owner-published paired `.fapp` (`com.owner.notes`) so both
+    // `verify_sync_origin` and Channel-B `[BROWSER_HOST_FACTS]` authorize `fabushi-app://com.owner.notes`.
+    let owner_fapp_manifest = serde_json::to_string(&FabushiAppManifestV1 {
+        id: "com.owner.notes".to_string(),
+        slug: "notes".to_string(),
+        name: "Owner Notes Offline".to_string(),
+        version: "1.0.0".to_string(),
+        trust_tier: AppTrustTier::Community,
+        compat: Some(AppCompatSpec {
+            bot_username: Some("owner_ws_bot".to_string()),
+            short_name: Some("notes".to_string()),
+            peer_types: Vec::new(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    state
+        .db
+        .insert_fapp_package(
+            &NewFappPackage {
+                app_id: "com.owner.notes",
+                version: "1.0.0",
+                slug: "notes",
+                title: "Owner Notes Offline",
+                description: "Owner paired .fapp",
+                category: "productivity",
+                trust_tier: AppTrustTier::Community,
+                sha256: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                manifest_json: &owner_fapp_manifest,
+                package_bytes: b"owner-fapp",
+                publisher_user_id: uid as i64,
+                published_at_ms: 1_765_000_010,
+            },
+            false,
+        )
+        .expect("insert owner fapp");
+
+    let (chat_id, _) = state
+        .db
+        .ensure_companion_bot_chat_record(UserId(uid), UserId(bot.bot_user_id as u64))
+        .expect("chat");
+
+    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+    state.gateway_hub.register(UserId(uid), ws_tx);
+
+    let state_bg = Arc::clone(&state);
+    let responder = tokio::spawn(async move {
+        let mut handled = 0usize;
+        while let Some(frame) = ws_rx.recv().await {
+            if let WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)) = frame {
+                handled += 1;
+                let resp = if handled <= 3 {
+                    MiniAppWebMcpResponse {
+                        request_id: cmd.request_id,
+                        ok: true,
+                        result: json!({ "op": cmd.operation, "engine": "wasmi" }),
+                        tools: vec![WebMcpToolDescriptor::basic(
+                            "create_note",
+                            "Create note",
+                            json!({ "type": "object", "properties": {} }),
+                            false,
+                        )],
+                        state_summary: Some(json!({ "notes_count": handled })),
+                        control_mode: MiniAppControlMode::AiControlling,
+                        observed_origin: Some("fabushi-app://com.owner.notes".to_string()),
+                        iframe_origin: Some("fabushi-app://com.owner.notes".to_string()),
+                        app_ready: true,
+                        execution_surface: Some(MiniAppExecutionSurface::HeadlessWasm),
+                        ..Default::default()
+                    }
+                } else {
+                    // Legacy Desktop WS response omitting `execution_surface` -> defaults to `web_mcp`.
+                    MiniAppWebMcpResponse {
+                        request_id: cmd.request_id,
+                        ok: true,
+                        result: json!({ "op": cmd.operation, "engine": "webview" }),
+                        control_mode: MiniAppControlMode::AiControlling,
+                        observed_origin: Some("https://notes.owner.example".to_string()),
+                        iframe_origin: Some("https://notes.owner.example".to_string()),
+                        app_ready: true,
+                        execution_surface: None,
+                        ..Default::default()
+                    }
+                };
+                state_bg
+                    .webmcp_broker
+                    .resolve_rpc_response(UserId(uid), resp);
+                if handled >= 4 {
+                    break;
+                }
+            }
+        }
+    });
+
+    if let Ok(mut sec) = state.fabushi_core().security().write() {
+        sec.approvals.set_session_mode(
+            "sess_ws_headless_surface".to_string(),
+            gpui_telegram_agent::hermes::security::ApprovalMode::Yolo,
+        );
+    }
+    let uid_str = uid.to_string();
+    let bound = build_bound_miniapp_contexts(&state, uid as i64, Some(&bot), &[miniapp]);
+    assert_eq!(bound[0].fapp_app_id.as_deref(), Some("com.owner.notes"));
+    let mut ctx = state
+        .fabushi_core()
+        .build_tool_context_with_user(
+            "sess_ws_headless_surface",
+            Some(chat_id.0),
+            None,
+            Some(&uid_str),
+            1,
+            Some(ToolsetPreset::Full),
+            0,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .with_bound_miniapps(bound);
+    ctx.bot_id = Some(bot.bot_user_id);
+
+    // 1. `webmcp_call_tool` -> propagates `headless_wasm` into payload & `[BROWSER_HOST_FACTS]`.
+    let call_res = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "bot_username": "owner_ws_bot",
+            "short_name": "notes",
+            "tool_name": "create_note",
+            "arguments": { "title": "hello" }
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(call_res.success, "call_tool failed: {:?}", call_res.error);
+    let call_v: Value = serde_json::from_str(&call_res.output).unwrap();
+    assert_eq!(call_v["execution_surface"], "headless_wasm");
+    assert_eq!(call_v["mode"], "headless_wasm");
+    let call_facts = call_res
+        .trusted_host_facts
+        .as_deref()
+        .expect("host facts required");
+    assert!(call_facts.contains("execution_surface: headless_wasm"));
+    assert!(call_facts.contains("origin_verified: true"));
+    assert!(!call_facts.contains("blocked_reasons:"));
+
+    // 2. `webmcp_read_resource` -> propagates `headless_wasm`.
+    let read_res = HermesToolExecutor::execute(
+        "webmcp_read_resource",
+        json!({
+            "bot_username": "owner_ws_bot",
+            "short_name": "notes",
+            "resource_uri": "miniapp://notes/items"
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(read_res.success, "read_resource failed: {:?}", read_res.error);
+    let read_v: Value = serde_json::from_str(&read_res.output).unwrap();
+    assert_eq!(read_v["execution_surface"], "headless_wasm");
+    assert_eq!(read_v["mode"], "headless_wasm");
+    let read_facts = read_res
+        .trusted_host_facts
+        .as_deref()
+        .expect("host facts required");
+    assert!(read_facts.contains("execution_surface: headless_wasm"));
+    assert!(read_facts.contains("origin_verified: true"));
+    assert!(!read_facts.contains("blocked_reasons:"));
+
+    // 3. `webmcp_discover` -> propagates `headless_wasm`.
+    let disc_res = HermesToolExecutor::execute(
+        "webmcp_discover",
+        json!({
+            "bot_username": "owner_ws_bot",
+            "short_name": "notes"
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(disc_res.success, "discover failed: {:?}", disc_res.error);
+    let disc_v: Value = serde_json::from_str(&disc_res.output).unwrap();
+    assert_eq!(disc_v["execution_surface"], "headless_wasm");
+    assert_eq!(disc_v["mode"], "headless_wasm");
+    let disc_facts = disc_res
+        .trusted_host_facts
+        .as_deref()
+        .expect("host facts required");
+    assert!(disc_facts.contains("execution_surface: headless_wasm"));
+    assert!(disc_facts.contains("origin_verified: true"));
+    assert!(!disc_facts.contains("blocked_reasons:"));
+
+    // 4. Legacy response (`execution_surface: None`) preserves `"web_mcp"` + `"live_webmcp"`.
+    let legacy_res = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "bot_username": "owner_ws_bot",
+            "short_name": "notes",
+            "tool_name": "create_note",
+            "arguments": { "title": "legacy" }
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(legacy_res.success, "legacy call failed: {:?}", legacy_res.error);
+    let legacy_v: Value = serde_json::from_str(&legacy_res.output).unwrap();
+    assert_eq!(legacy_v["execution_surface"], "web_mcp");
+    assert_eq!(legacy_v["mode"], "live_webmcp");
+    let legacy_facts = legacy_res
+        .trusted_host_facts
+        .as_deref()
+        .expect("host facts required");
+    assert!(legacy_facts.contains("execution_surface: web_mcp"));
+    assert!(legacy_facts.contains("origin_verified: true"));
+
+    let _ = responder.await;
+}
+
+#[tokio::test]
+async fn hermes_im_bridge_rejects_over_25mib_fabushi_files_and_revokes_leases() {
+    use fabushi_harness::browser_policy::MAX_UPLOAD_FILE_BYTES;
+    use fabushi_harness::miniapp::{
+        WEBMCP_FILES_ARG_KEY, WEBMCP_HOST_FILE_LEASES_ARG_KEY, global_host_file_lease_registry,
+    };
+    use gpui_telegram_agent::hermes::toolsets::PlatformImCaller;
+    use gpui_telegram_proto::miniapp_contracts::{MiniAppControlMode, MiniAppWebMcpResponse};
+    use gpui_telegram_proto::sync::UpdateEvent;
+    use gpui_telegram_proto::ws::WsServerFrame;
+
+    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let app = build_router_with_state(Arc::clone(&state));
+    let (uid, _) = register_user(&app, "over_25mib_server_user").await;
+    let bot = state
+        .db
+        .create_registered_bot(
+            uid as i64,
+            "bigfile_bot",
+            "Big File Bot",
+            "25 MiB cap test",
+            "About",
+            "Persona",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create bot");
+    let miniapp = state
+        .db
+        .create_or_upsert_mini_app(
+            bot.bot_user_id,
+            &bot.username,
+            "docs",
+            "Docs App",
+            "25 MiB remote upload cap",
+            "tools",
+            "📄",
+            Some("https://docs.example.com/app"),
+            "{}",
+            true,
+            true,
+            false,
+        )
+        .expect("create miniapp");
+    let manifest = json!({
+        "schema_version": 1,
+        "routing_policy": "primary_domain_surface",
+        "server_action_url": "http://127.0.0.1:9999/api/v1/agent-action",
+        "tools": [
+            {
+                "name": "import_doc",
+                "title": "Import Doc",
+                "description": "Import document via WebMCP or ServerAction",
+                "execution_surface": "hybrid"
+            },
+            {
+                "name": "import_server_only",
+                "title": "Import Server Only",
+                "description": "Import document via ServerAction only",
+                "execution_surface": "server_action"
+            }
+        ]
+    });
+    let _ = state
+        .db
+        .update_mini_app_manifest(&miniapp.app_id, &manifest.to_string(), "", 1_765_000_020)
+        .expect("update manifest");
+
+    let (chat_id, _) = state
+        .db
+        .ensure_companion_bot_chat_record(UserId(uid), UserId(bot.bot_user_id as u64))
+        .expect("chat");
+
+    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+    state.gateway_hub.register(UserId(uid), ws_tx);
+
+    let uid_str = uid.to_string();
+    let ctx = state.fabushi_core().build_tool_context_with_user(
+        "sess_over_25mib_cap",
+        Some(chat_id.0),
+        None,
+        Some(&uid_str),
+        1,
+        Some(ToolsetPreset::Full),
+        0,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let bridge = ctx
+        .platform_im_bridge
+        .as_ref()
+        .expect("server HermesImBridge attached");
+    let caller = PlatformImCaller {
+        user_id: Some(uid),
+        chat_id: Some(chat_id.0),
+        bot_id: Some(bot.bot_user_id),
+        bound_agent_id: None,
+        session_id: "sess_over_25mib_cap".to_string(),
+    };
+
+    let thirty_mib: u64 = 30 * 1024 * 1024;
+    assert!(thirty_mib > MAX_UPLOAD_FILE_BYTES);
+    let oversized_files = json!([{
+        "file_name": "huge_sutra.bin",
+        "mime_type": "application/octet-stream",
+        "size_bytes": thirty_mib,
+        "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "encoding": "metadata_only",
+        "inline_content_available": false
+    }]);
+
+    // 1. Remote WS path: 30 MiB `_fabushi_files` fails closed BEFORE sending any WS command,
+    //    and both outer & inner host file leases are immediately revoked!
+    let ws_outer_lease = mint_server_test_lease("huge_ws_outer.bin", b"ws-30mib-outer");
+    let ws_inner_lease = mint_server_test_lease("huge_ws_inner.bin", b"ws-30mib-inner");
+    let ws_err = bridge
+        .execute_im_tool(
+            "webmcp_call_tool",
+            &json!({
+                "bot_username": "bigfile_bot",
+                "short_name": "docs",
+                "tool_name": "import_doc",
+                WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&ws_outer_lease],
+                "arguments": {
+                    WEBMCP_FILES_ARG_KEY: oversized_files.clone(),
+                    WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&ws_inner_lease]
+                }
+            }),
+            caller.clone(),
+        )
+        .await
+        .expect_err("30 MiB _fabushi_files entry must fail closed before remote WS dispatch");
+    assert!(
+        ws_err.contains("huge_sutra.bin") && ws_err.contains(&MAX_UPLOAD_FILE_BYTES.to_string()),
+        "expected explicit 25 MiB limit error, got: {ws_err}"
+    );
+    assert!(
+        ws_rx.try_recv().is_err(),
+        "no MiniAppWebMcpCommand may be dispatched over WS when >25 MiB file is rejected"
+    );
+    assert!(
+        global_host_file_lease_registry()
+            .take_leases(&[ws_outer_lease, ws_inner_lease])
+            .is_empty(),
+        "host file leases must still be revoked when >25 MiB file fails closed"
+    );
+
+    // 2. HTTP `server_action` path: 30 MiB `_fabushi_files` fails closed BEFORE reaching
+    //    `invoke_miniapp_server_action` (returns size-limit error, not SSRF error) and revokes lease!
+    let sa_lease = mint_server_test_lease("huge_sa.bin", b"sa-30mib");
+    let sa_err = bridge
+        .execute_im_tool(
+            "webmcp_call_tool",
+            &json!({
+                "bot_username": "bigfile_bot",
+                "short_name": "docs",
+                "tool_name": "import_server_only",
+                "arguments": {
+                    WEBMCP_FILES_ARG_KEY: oversized_files,
+                    WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&sa_lease]
+                }
+            }),
+            caller.clone(),
+        )
+        .await
+        .expect_err("30 MiB _fabushi_files entry must fail closed before HTTP server_action");
+    assert!(
+        sa_err.contains("huge_sutra.bin") && sa_err.contains(&MAX_UPLOAD_FILE_BYTES.to_string()),
+        "expected explicit 25 MiB limit error before SSRF/HTTP, got: {sa_err}"
+    );
+    assert!(
+        global_host_file_lease_registry()
+            .take_leases(&[sa_lease])
+            .is_empty(),
+        "server_action lease must be revoked when >25 MiB file fails closed"
+    );
+
+    // 3. Exact 25 MiB boundary (`size_bytes == MAX_UPLOAD_FILE_BYTES`) is still accepted over WS
+    //    (with host file leases stripped/revoked).
+    let state_bg = Arc::clone(&state);
+    let responder = tokio::spawn(async move {
+        while let Some(frame) = ws_rx.recv().await {
+            if let WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)) = frame {
+                assert!(cmd.arguments.get(WEBMCP_HOST_FILE_LEASES_ARG_KEY).is_none());
+                state_bg.webmcp_broker.resolve_rpc_response(
+                    UserId(uid),
+                    MiniAppWebMcpResponse {
+                        request_id: cmd.request_id,
+                        ok: true,
+                        result: json!({ "accepted": true }),
+                        control_mode: MiniAppControlMode::AiControlling,
+                        observed_origin: Some("https://docs.example.com".to_string()),
+                        ..Default::default()
+                    },
+                );
+                break;
+            }
+        }
+    });
+    let boundary_lease = mint_server_test_lease("exact_25mib.bin", b"exact-25mib");
+    let ok_res = bridge
+        .execute_im_tool(
+            "webmcp_call_tool",
+            &json!({
+                "bot_username": "bigfile_bot",
+                "short_name": "docs",
+                "tool_name": "import_doc",
+                "arguments": {
+                    WEBMCP_FILES_ARG_KEY: [{
+                        "file_name": "exact_25mib.bin",
+                        "mime_type": "application/octet-stream",
+                        "size_bytes": MAX_UPLOAD_FILE_BYTES,
+                        "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+                        "encoding": "metadata_only",
+                        "inline_content_available": false
+                    }],
+                    WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&boundary_lease]
+                }
+            }),
+            caller,
+        )
+        .await
+        .expect("exact 25 MiB metadata_only entry should be accepted");
+    let _ = responder.await;
+    assert_eq!(ok_res["success"], true);
+    assert!(
+        global_host_file_lease_registry()
+            .take_leases(&[boundary_lease])
+            .is_empty()
+    );
+}
+
+

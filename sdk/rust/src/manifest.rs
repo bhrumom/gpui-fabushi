@@ -184,6 +184,17 @@ pub struct FloatingPipConfig {
     pub default_height: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiToolExecutionMode {
+    #[default]
+    Auto,
+    #[serde(alias = "wasmOnly")]
+    WasmOnly,
+    #[serde(alias = "webMcpOnly")]
+    WebMcpOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiToolSpec {
@@ -193,6 +204,10 @@ pub struct AiToolSpec {
     pub output_schema: Value,
     pub risk_level: String,
     pub requires_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_ui: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<AiToolExecutionMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -694,6 +709,16 @@ pub fn validate_manifest(m: &FabushiAppManifest) -> Result<(), Vec<String>> {
             errs.push(format!(
                 "invalid slashCommand '{}' (expected optional '/' followed by [a-z0-9_-])",
                 cmd.command
+            ));
+        }
+    }
+    for tool in &m.contributions.ai_tools {
+        if tool.requires_ui == Some(true)
+            && tool.execution_mode == Some(AiToolExecutionMode::WasmOnly)
+        {
+            errs.push(format!(
+                "aiTool '{}' cannot combine requiresUi=true with executionMode='wasm_only'",
+                tool.name
             ));
         }
     }

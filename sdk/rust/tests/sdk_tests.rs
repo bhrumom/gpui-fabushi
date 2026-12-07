@@ -437,3 +437,151 @@ fn auth_and_payments_bridge_rpc_builders_error_codes_and_codecs_roundtrip() {
     .unwrap();
     assert_eq!(scope_evt.revoked_scopes, vec!["email"]);
 }
+
+#[derive(Default)]
+struct HeadlessDemoApp;
+
+impl FabushiWasmApp for HeadlessDemoApp {
+    fn app_id(&self) -> &'static str {
+        "com.example.headless-demo"
+    }
+
+    fn list_tools(&self) -> Vec<WasmToolDescriptor> {
+        vec![WasmToolDescriptor {
+            name: "open_canvas".to_string(),
+            description: "Opens interactive canvas UI".to_string(),
+            input_schema: json!({ "type": "object" }),
+        }]
+    }
+
+    fn handle_tool(&mut self, call: WasmToolCall) -> Result<Value, String> {
+        match call.tool.as_str() {
+            "open_canvas" => Err(requires_ui_error("canvas requires interactive WebView")),
+            "save_and_stream" => {
+                host_storage_set(HostStorageNamespace::Local, "k1", "v1")
+                    .map_err(|e| e.to_string())?;
+                host_storage_set(HostStorageNamespace::Sync, "k1", "v1")
+                    .map_err(|e| e.to_string())?;
+                let meta = host_file_meta(7).map_err(|e| e.to_string())?;
+                let mut buf = vec![0u8; 64];
+                let n = host_file_read(7, 0, &mut buf).map_err(|e| e.to_string())?;
+                buf.truncate(n);
+                host_emit_event(
+                    "state_invalidated",
+                    &json!({ "appId": self.app_id(), "mutatedKeys": ["k1"] }),
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "file": meta.file_name,
+                    "readBytes": n,
+                    "snippet": String::from_utf8_lossy(&buf),
+                }))
+            }
+            other => Err(format!("unknown tool '{other}'")),
+        }
+    }
+
+    fn handle_slash(&mut self, _call: WasmSlashCall) -> Result<Value, String> {
+        Ok(json!({ "ok": true }))
+    }
+
+    fn render_ui(&self, _surface: &str) -> UiSchema {
+        UiSchemaBuilder::new("Headless Demo").build()
+    }
+
+    fn read_resource(&self, uri: &str) -> Result<Value, String> {
+        if uri == "miniapp://demo/status" {
+            Ok(json!({ "uri": uri, "ready": true }))
+        } else {
+            Err(format!("unknown resource '{uri}'"))
+        }
+    }
+}
+
+#[test]
+fn sdk_supports_execution_mode_state_invalidated_requires_ui_and_host_imports() {
+    let manifest = ManifestBuilder::new("com.example.headless-demo", "headless-demo", "Demo", "1.0.0")
+        .description("Dual-channel Mini-App")
+        .ai_tool(AiToolSpec {
+            name: "save_and_stream".to_string(),
+            description: "Headless streaming tool".to_string(),
+            input_schema: json!({ "type": "object" }),
+            output_schema: json!({ "type": "object" }),
+            risk_level: "low".to_string(),
+            requires_approval: false,
+            requires_ui: Some(false),
+            execution_mode: Some(AiToolExecutionMode::Auto),
+        })
+        .ai_tool(AiToolSpec {
+            name: "open_canvas".to_string(),
+            description: "UI-only canvas".to_string(),
+            input_schema: json!({ "type": "object" }),
+            output_schema: json!({ "type": "object" }),
+            risk_level: "low".to_string(),
+            requires_approval: false,
+            requires_ui: Some(true),
+            execution_mode: Some(AiToolExecutionMode::WebMcpOnly),
+        })
+        .build_validated()
+        .expect("valid manifest");
+    let wire = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(wire["contributions"]["aiTools"][0]["requiresUi"], false);
+    assert_eq!(wire["contributions"]["aiTools"][0]["executionMode"], "auto");
+    assert_eq!(wire["contributions"]["aiTools"][1]["requiresUi"], true);
+    assert_eq!(wire["contributions"]["aiTools"][1]["executionMode"], "web_mcp_only");
+
+    let ev = HostEvent::state_invalidated(StateInvalidatedPayload {
+        app_id: "com.example.headless-demo".to_string(),
+        mutated_keys: vec!["k1".to_string()],
+        tool: Some("save_and_stream".to_string()),
+        updated_at_ms: Some(1_796_601_600_000),
+    });
+    assert_eq!(ev.event, HOST_EVENT_STATE_INVALIDATED);
+    assert_eq!(ev.payload["mutatedKeys"][0], "k1");
+
+    let mock = MockHostContext::new();
+    mock.register_file(
+        7,
+        MockHostFile {
+            file_name: "sutra.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            size_bytes: 12,
+            sha256: "abc".to_string(),
+            text_preview: Some("hello dharma".to_string()),
+            bytes: b"hello dharma".to_vec(),
+        },
+    );
+
+    let mut router = WasmAppRouter::new(HeadlessDemoApp);
+    let ui_req: Value = serde_json::from_str(
+        &router.dispatch_invoke_json(r#"{"op":"ai_tool","tool":"open_canvas","args":{}}"#),
+    )
+    .unwrap();
+    assert_eq!(ui_req["ok"], false);
+    assert_eq!(ui_req["requiresUi"], true);
+    assert_eq!(ui_req["code"], REQUIRES_UI_CODE);
+
+    let streamed: Value = serde_json::from_str(
+        &router.dispatch_invoke_json(r#"{"op":"ai_tool","tool":"save_and_stream","args":{}}"#),
+    )
+    .unwrap();
+    assert_eq!(streamed["ok"], true);
+    assert_eq!(streamed["result"]["file"], "sutra.txt");
+    assert_eq!(streamed["result"]["readBytes"], 12);
+    assert_eq!(streamed["result"]["snippet"], "hello dharma");
+    assert_eq!(
+        host_storage_get(HostStorageNamespace::Local, "k1").unwrap().as_deref(),
+        Some("v1")
+    );
+    host_storage_delete(HostStorageNamespace::Sync, "k1").unwrap();
+    assert_eq!(host_storage_get(HostStorageNamespace::Sync, "k1").unwrap(), None);
+    assert_eq!(mock.events().len(), 1);
+    assert_eq!(mock.events()[0].0, "state_invalidated");
+
+    let res: Value = serde_json::from_str(
+        &router.dispatch_invoke_json(r#"{"op":"read_resource","uri":"miniapp://demo/status"}"#),
+    )
+    .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["result"]["ready"], true);
+}

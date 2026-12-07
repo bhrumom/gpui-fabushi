@@ -7,17 +7,23 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fabushi_harness::apps::manifest::FabushiAppManifestV1;
 use fabushi_harness::apps::{
     AppAuthorSpec, AppCapabilitiesSpec, AppContributions, AppDistributionKind, AppEntrypointsSpec,
-    AppNetworkPolicy, AppPlatform, AppTrustTier, FABUSHI_APP_SCHEMA_V1, FABUSHI_HOST_API_VERSION,
-    FabushiAppInstaller, FappPackageBuilder, FappVerificationPolicy, INTEGRITY_PATH,
-    InstallOptions, InstallerError, MANIFEST_PATH, MAX_FAPP_COMPRESSED_BYTES, MAX_FAPP_FILES,
+    AppNetworkPolicy, AppPlatform, AppStorageStore, AppTrustTier, FABUSHI_APP_SCHEMA_V1,
+    FABUSHI_HOST_API_VERSION, FabushiAppInstaller, FappPackageBuilder, FappVerificationPolicy,
+    HeadlessWasmOutcome, HostBridgeDispatcher, INTEGRITY_PATH, InstallOptions, InstalledAppStatus,
+    InstallerError, MANIFEST_PATH, MAX_FAPP_COMPRESSED_BYTES, MAX_FAPP_FILES,
     MAX_FAPP_SINGLE_FILE_BYTES, MAX_FAPP_UNCOMPRESSED_BYTES, PackageError, SIGNATURE_PATH,
     SlashCommandContribution, generate_ed25519_keypair, inspect_and_verify_fapp, sha256_hex,
     signing_key_from_hex, validate_manifest, validate_safe_archive_rel_path,
     verify_bytes_sha256_ct, verifying_key_from_hex,
+};
+use fabushi_harness::miniapp::{
+    DEFAULT_HEADLESS_MAX_FILE_BYTES, WebMcpFileResolutionPolicy,
+    resolve_webmcp_file_arguments_staged,
 };
 use fabushi_miniapp::flagship_fapp::{
     FLAGSHIP_APP_ID, FLAGSHIP_APP_VERSION, FLAGSHIP_BUILTIN_KEY_ID, FLAGSHIP_DEFAULT_SIGNED_AT,
@@ -608,6 +614,164 @@ pub async fn execute_fapp_op(
                 opts,
                 serde_json::to_value(&rec).map_err(|e| CliError::Execution(e.to_string()))?,
             )
+        }
+        FappCliOp::Tools { app_id, apps_dir } => {
+            let installer = Arc::new(open_installer(apps_dir.as_deref())?);
+            let rec = installer.get_installed(&app_id).ok_or_else(|| {
+                CliError::UnknownCommand(format!("Installed app '{app_id}' not found"))
+            })?;
+            let storage_path = installer.apps_root().join("app_storage.sqlite3");
+            let storage = Arc::new(
+                AppStorageStore::open(&storage_path, "fabushi-cli")
+                    .map_err(|e| CliError::Execution(format!("open app storage: {e}")))?,
+            );
+            let dispatcher = HostBridgeDispatcher::new(
+                Arc::clone(&installer),
+                storage,
+                AppPlatform::Desktop,
+            );
+            let declared_tools: Vec<Value> = rec
+                .manifest
+                .contributions
+                .ai_tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "riskLevel": t.risk_level,
+                        "requiresApproval": t.requires_approval,
+                        "requiresUi": t.requires_ui,
+                        "executionMode": t.effective_execution_mode().as_str(),
+                        "headlessEligible": dispatcher.can_invoke_tool_headlessly(&app_id, &t.name),
+                        "inputSchema": t.input_schema,
+                    })
+                })
+                .collect();
+
+            let wasm_reported = if rec.manifest.entry.logic_wasm.is_some()
+                && rec.status == InstalledAppStatus::Active
+            {
+                match dispatcher.list_headless_tools(&app_id) {
+                    HeadlessWasmOutcome::Executed(exec) => Some(exec.result),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            render(
+                opts,
+                json!({
+                    "appId": rec.app_id,
+                    "version": rec.version,
+                    "status": rec.status,
+                    "hasLogicWasm": rec.manifest.entry.logic_wasm.is_some(),
+                    "logicWasm": rec.manifest.entry.logic_wasm,
+                    "count": declared_tools.len(),
+                    "tools": declared_tools,
+                    "wasmReportedTools": wasm_reported,
+                }),
+            )
+        }
+        FappCliOp::Call {
+            app_id,
+            tool,
+            args_json,
+            files,
+            apps_dir,
+        } => {
+            let mut raw_args: Value = match args_json.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
+                    .map_err(|e| CliError::Validation(format!("Invalid --args JSON: {e}")))?,
+                _ => json!({}),
+            };
+            let Some(arg_map) = raw_args.as_object_mut() else {
+                return Err(CliError::Validation(
+                    "--args must decode to a JSON object".into(),
+                ));
+            };
+            if !files.is_empty() {
+                if files.len() == 1
+                    && !arg_map.contains_key("file_path")
+                    && !arg_map.contains_key("filePath")
+                    && !arg_map.contains_key("files")
+                {
+                    arg_map.insert("file_path".to_string(), Value::String(files[0].clone()));
+                } else {
+                    let existing = arg_map
+                        .entry("files".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    let Some(arr) = existing.as_array_mut() else {
+                        return Err(CliError::Validation(
+                            "--args field 'files' must be an array when combined with --file".into(),
+                        ));
+                    };
+                    for path in &files {
+                        arr.push(Value::String(path.clone()));
+                    }
+                }
+            }
+
+            let installer = Arc::new(open_installer(apps_dir.as_deref())?);
+            if installer.get_installed(&app_id).is_none() {
+                return Err(CliError::UnknownCommand(format!(
+                    "Installed app '{app_id}' not found"
+                )));
+            }
+            let storage_path = installer.apps_root().join("app_storage.sqlite3");
+            let storage = Arc::new(
+                AppStorageStore::open(&storage_path, "fabushi-cli")
+                    .map_err(|e| CliError::Execution(format!("open app storage: {e}")))?,
+            );
+            let dispatcher = HostBridgeDispatcher::new(
+                Arc::clone(&installer),
+                storage,
+                AppPlatform::Desktop,
+            );
+
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let mut file_policy = WebMcpFileResolutionPolicy::for_workspace(cwd);
+            file_policy.allow_external_paths = true;
+            file_policy.max_file_bytes = DEFAULT_HEADLESS_MAX_FILE_BYTES;
+
+            let staged = resolve_webmcp_file_arguments_staged(&raw_args, &file_policy)
+                .map_err(CliError::Validation)?;
+
+            match dispatcher.invoke_headless_tool(
+                &app_id,
+                &tool,
+                staged.sanitized_args,
+                staged.staged_files,
+            ) {
+                HeadlessWasmOutcome::Executed(exec) => render(
+                    opts,
+                    json!({
+                        "executed": true,
+                        "mode": "headless_wasm",
+                        "appId": app_id,
+                        "tool": tool,
+                        "result": exec.result,
+                        "stateMutated": exec.state_mutated,
+                        "mutatedKeys": exec.mutated_keys,
+                        "emittedEvents": exec.emitted_events,
+                        "fuelConsumed": exec.fuel_consumed,
+                        "bytesReadFromFiles": exec.bytes_read_from_files,
+                        "stateSummary": exec.state_summary,
+                    }),
+                ),
+                HeadlessWasmOutcome::FallbackToWebMcp { reason, detail } => {
+                    Err(CliError::Execution(format!(
+                        "Tool '{tool}' on '{app_id}' cannot run headlessly ({reason:?}): {detail}"
+                    )))
+                }
+                HeadlessWasmOutcome::ToolError(err) => Err(CliError::Execution(format!(
+                    "Tool '{tool}' on '{app_id}' returned error: {err}"
+                ))),
+                HeadlessWasmOutcome::SandboxFault(fault) => Err(CliError::Execution(format!(
+                    "WASM sandbox fault running '{tool}' on '{app_id}': {fault}"
+                ))),
+            }
         }
         FappCliOp::Rollback { app_id, apps_dir } => {
             let installer = open_installer(apps_dir.as_deref())?;

@@ -22,7 +22,7 @@ pub use super::runtime_auth_payments::{
 use super::runtime_handlers::require_cap;
 pub use super::runtime_types::*;
 use super::sync_store::{AppStorageStore, StorageNamespace};
-use super::wasm_runtime::WasmLogicRuntime;
+use super::wasm_runtime::{WasmLogicRuntime, WasmiModuleCache};
 use crate::security::approval::{ApprovalLedger, sanitize_tool_arguments};
 use crate::security::capability::{CapabilityError, CapabilityToken, SubagentCapabilityRequest};
 use crate::security::http_client::SafeHttpClient;
@@ -65,6 +65,7 @@ pub struct HostBridgeDispatcher {
     pub(super) auth_payment_delegate: RwLock<Option<Arc<dyn HostAuthPaymentDelegate>>>,
     pub(super) http_client: Option<SafeHttpClient>,
     pub(super) wasm_runtime: WasmLogicRuntime,
+    pub(super) wasmi_cache: Arc<WasmiModuleCache>,
     pub(super) app_states: Mutex<BTreeMap<String, Value>>,
     pub(super) shell_actions: Mutex<Vec<HostShellAction>>,
 }
@@ -93,6 +94,7 @@ impl HostBridgeDispatcher {
             auth_payment_delegate: RwLock::new(None),
             http_client: SafeHttpClient::default_pooled().ok().cloned(),
             wasm_runtime: WasmLogicRuntime::default(),
+            wasmi_cache: Arc::new(WasmiModuleCache::new()),
             app_states: Mutex::new(BTreeMap::new()),
             shell_actions: Mutex::new(Vec::new()),
         }

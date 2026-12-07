@@ -956,3 +956,156 @@ async fn cli_publish_preflight_consent_review_and_store_management_e2e() {
     llm_handle.abort();
     store_handle.abort();
 }
+
+#[test]
+fn cli_headless_app_tools_and_call_with_streaming_large_file_and_requires_ui() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fapp_path = tmp.path().join("global-dharma.fapp");
+    let apps_dir = tmp.path().join("apps");
+
+    // 1. Pack & install flagship .fapp into isolated apps-dir
+    let packed = parse_ok_data(&run_cli(&[
+        "app",
+        "pack-flagship",
+        "--out",
+        fapp_path.to_str().unwrap(),
+    ]));
+    assert_eq!(packed["appId"], "com.fabushi.global-dharma");
+
+    let installed = parse_ok_data(&run_cli(&[
+        "app",
+        "install",
+        fapp_path.to_str().unwrap(),
+        "--apps-dir",
+        apps_dir.to_str().unwrap(),
+    ]));
+    assert_eq!(installed["record"]["appId"], "com.fabushi.global-dharma");
+
+    // 2. `fabushi app tools` lists declared tools, headless eligibility, and WASM-reported tools
+    let tools_data = parse_ok_data(&run_cli(&[
+        "app",
+        "tools",
+        "com.fabushi.global-dharma",
+        "--apps-dir",
+        apps_dir.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(tools_data["appId"], "com.fabushi.global-dharma");
+    assert_eq!(tools_data["hasLogicWasm"], true);
+    let tools = tools_data["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 5);
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "dedicate_merit" && t["headlessEligible"] == true && t["executionMode"] == "auto")
+    );
+    assert!(tools_data["wasmReportedTools"].is_object());
+
+    // 3. Create a 5 MiB (>4 MiB) UTF-8 text file and stream it headlessly via `fabushi app call --file`
+    let large_file = tmp.path().join("large_sutra.txt");
+    let mut big_bytes = Vec::with_capacity(5 * 1024 * 1024);
+    big_bytes.extend_from_slice("如是我闻。一时佛在舍卫国祇树给孤独园。\n".as_bytes());
+    big_bytes.resize(5 * 1024 * 1024, b'A');
+    fs::write(&large_file, &big_bytes).expect("write 5 MiB temp file");
+
+    let call_send = parse_ok_data(&run_cli(&[
+        "app",
+        "call",
+        "com.fabushi.global-dharma",
+        "dedicate_merit",
+        "--args",
+        r#"{"targetCountry":"JP","looping":true}"#,
+        "--file",
+        large_file.to_str().unwrap(),
+        "--apps-dir",
+        apps_dir.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(call_send["executed"], true);
+    assert_eq!(call_send["mode"], "headless_wasm");
+    assert_eq!(call_send["result"]["dispatched"], true);
+    assert_eq!(call_send["result"]["streamingHandle"], true);
+    assert_eq!(call_send["result"]["fileSizeBytes"], 5 * 1024 * 1024);
+    assert_eq!(call_send["bytesReadFromFiles"], 65_536);
+    assert_eq!(call_send["stateMutated"], true);
+
+    // 4. Separate CLI invocation reads persisted SQLite state via `get_offering_summary`
+    let call_summary = parse_ok_data(&run_cli(&[
+        "app",
+        "call",
+        "com.fabushi.global-dharma",
+        "get_offering_summary",
+        "--apps-dir",
+        apps_dir.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(call_summary["executed"], true);
+    assert_eq!(call_summary["result"]["isTransferring"], true);
+    assert_eq!(call_summary["result"]["total_transfer_bytes"], 5 * 1024 * 1024);
+    assert_eq!(call_summary["result"]["countryList"][0], "JP");
+
+    // 5. `stop_dharma` stops active transfer in shared SQLite
+    let call_stop = parse_ok_data(&run_cli(&[
+        "app",
+        "call",
+        "com.fabushi.global-dharma",
+        "stop_dharma",
+        "--apps-dir",
+        apps_dir.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(call_stop["result"]["stopped"], true);
+
+    let after_stop = parse_ok_data(&run_cli(&[
+        "app",
+        "call",
+        "com.fabushi.global-dharma",
+        "get_offering_summary",
+        "--apps-dir",
+        apps_dir.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(after_stop["result"]["isTransferring"], false);
+
+    // 6. UI-only tool (`open_zen_room` with `startSession=true`) fails cleanly with REQUIRES_UI fallback error
+    let ui_out = run_cli(&[
+        "app",
+        "call",
+        "com.fabushi.global-dharma",
+        "open_zen_room",
+        "--args",
+        r#"{"startSession":true}"#,
+        "--apps-dir",
+        apps_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!ui_out.status.success(), "UI-only call must exit non-zero in headless CLI");
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&ui_out.stdout),
+        String::from_utf8_lossy(&ui_out.stderr)
+    );
+    assert!(
+        combined.contains("WasmRequestedUi") || combined.contains("REQUIRES_UI"),
+        "expected WasmRequestedUi/REQUIRES_UI detail, got: {combined}"
+    );
+
+    // 7. Secret file `.env` is unconditionally rejected fail-closed by Layer-1 file policy
+    let secret_env = tmp.path().join(".env");
+    fs::write(&secret_env, "API_KEY=super_secret").expect("write .env");
+    let secret_out = run_cli(&[
+        "app",
+        "call",
+        "com.fabushi.global-dharma",
+        "dedicate_merit",
+        "--file",
+        secret_env.to_str().unwrap(),
+        "--apps-dir",
+        apps_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        !secret_out.status.success(),
+        "secret .env file must be blocked fail-closed"
+    );
+}

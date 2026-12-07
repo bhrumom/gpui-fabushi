@@ -56,6 +56,7 @@ impl AppShell {
                 existing.attach_auth_payment_client(None);
             }
             set_active_desktop_fapp_host(Some(Arc::clone(existing)));
+            self.miniapps.local_bridge_state.write().fapp_host = Some(Arc::clone(existing));
             return Arc::clone(existing);
         }
 
@@ -85,6 +86,7 @@ impl AppShell {
         }
         set_active_desktop_fapp_host(Some(Arc::clone(&host_arc)));
         self.miniapps.fapp_host = Some(Arc::clone(&host_arc));
+        self.miniapps.local_bridge_state.write().fapp_host = Some(Arc::clone(&host_arc));
         host_arc
     }
 
@@ -899,6 +901,94 @@ impl AppShell {
                 self.close_miniapp_entity(&ov, cx);
             }
         }
+    }
+
+    /// Pushes a lightweight `host.stateInvalidated` event ONLY to already-open offline
+    /// `BotAttachWebView` instances matching `evt.app_id` (active side panel, parked side panels,
+    /// floating windows, and legacy modal — deduplicated by entity ID) after Tier-1 Headless WASM
+    /// mutates shared SQLite `AppStorageStore` state.
+    ///
+    /// Strictly zero-focus-steal and never launches a WebView when none is open.
+    pub fn notify_open_offline_fapp_state_invalidated(
+        &mut self,
+        evt: crate::views::app_shell::shell_state::LocalFappStateInvalidation,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        if let Some(ref summary) = evt.state_summary {
+            let key = crate::views::app_shell::shell_state::miniapp_cache_key(
+                &evt.bot_username,
+                &evt.short_name,
+            );
+            if !key.trim().is_empty() && key != "/" {
+                self.miniapps
+                    .live_state_summaries
+                    .insert(key.clone(), summary.clone());
+                self.miniapps
+                    .local_bridge_state
+                    .write()
+                    .live_state_summaries
+                    .insert(key, summary.clone());
+            }
+        }
+
+        let payload = serde_json::json!({
+            "appId": evt.app_id,
+            "source": "headless_wasm",
+            "tool": evt.tool_name,
+            "mutatedKeys": evt.mutated_keys,
+            "revision": evt.revision,
+            "timestampMs": chrono::Utc::now().timestamp_millis(),
+        });
+
+        let mut targets = Vec::new();
+        {
+            let mut seen_entities = std::collections::HashSet::new();
+            let mut maybe_collect =
+                |ov: &gpui::Entity<crate::components::bots::bot_attach_web_view::BotAttachWebView>,
+                 tab_app_id: Option<&str>| {
+                    if !seen_entities.insert(ov.entity_id()) {
+                        return;
+                    }
+                    let r = ov.read(cx);
+                    if r.fapp_offline_mode
+                        && !r.hosted_url_mode
+                        && (r.active_fapp_id.as_deref() == Some(evt.app_id.as_str())
+                            || tab_app_id == Some(evt.app_id.as_str()))
+                    {
+                        targets.push(ov.clone());
+                    }
+                };
+
+            for tab in &self.bot_fusion.side_panel.miniapp_tabs {
+                maybe_collect(&tab.webview, tab.app_id.as_deref());
+            }
+            for tab in self.bot_fusion.parked_side_panel_miniapp_tabs() {
+                maybe_collect(&tab.webview, tab.app_id.as_deref());
+            }
+            for fw in &self.floating_tabs.windows {
+                if let FloatingTabContent::MiniApp(ref tab) = fw.content {
+                    maybe_collect(&tab.webview, tab.app_id.as_deref());
+                }
+            }
+            if let Some(ref ov) = self.miniapps.miniapp_overlay {
+                maybe_collect(ov, None);
+            }
+        }
+
+        let mut notified = 0usize;
+        for ov in targets {
+            let delivered = ov.update(cx, |w, wcx| {
+                let ok = w.notify_fapp_state_invalidated(&payload, evt.state_summary.as_ref());
+                if ok {
+                    wcx.notify();
+                }
+                ok
+            });
+            if delivered {
+                notified += 1;
+            }
+        }
+        notified
     }
 
     /// Executes a Desktop `.fapp` management action (Launch Offline/Online, A/B Rollback, Re-enable, Uninstall, Gate).

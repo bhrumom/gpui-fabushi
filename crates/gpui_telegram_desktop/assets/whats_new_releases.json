@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.17.0",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.17.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "推出离线 `.fapp` 小程序「双通道无头 WASM（Dual-Channel Headless WASM）」直执引擎：内置零 JIT 的 `wasmi` 纯解释器运行时（天然符合 Apple App Store 3.3.2 规范），已安装含 `wasm` 模块的离线 `.fapp` 小程序现在可在无头模式下直接执行 AI 工具与资源读取，耗时 `<50ms`、零 WebView 冷启动、零窗口焦点抢占；对标记 `requiresUi` 的纯界面工具及纯 HTML `.fapp` 自动无缝回退至 Tier-2 WebMCP 通道。",
+            "上线零拷贝流式宿主文件句柄（Zero-Copy Streaming Host File Handles）：本地无头 `.fapp` 现支持高达 `100 MiB` 的超大文件直传与分块流式读取（彻底突破浏览器 JS base64 `4 MiB` 天花板），同时完整继承敏感机密路径黑名单、路径穿越与符号链接拦截、以及第三方小程序绑定文件 `sha256` 的一次性值绑定审批（`ConfirmOnce`），未消费或异常路径自动吊销租约。",
+            "打通全端共享状态与开发者生态：统一宿主 SQLite 状态时间戳优先策略（`updated_at_ms`）并新增零抢焦点 `host.stateInvalidated` 实时同步事件，让无头执行与已打开 WebView 零回写、零重复计数地即时一致；同步新增 `fabushi app tools` / `fabushi app call` CLI 命令、移动端 UniFFI 无头调用接口，以及 Rust（`fabushi_app_sdk`）与 TypeScript（`@fabushi/app-sdk`）SDK 的双通道声明与流式文件句柄支持。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "强化多端双通道安全隔离与资源计量：移动端与桌面端无头调用无条件递归剥离并吊销不可信入参中的 `_fabushi_files` / `_fabushi_host_file_leases` 伪造字段，显式封锁跨应用 `app_storage` 数据库访问；服务端下发 WebMCP 指令在进入无头引擎前严格执行 `v2.12.0` 按会话授权校验与 25 MiB 远端文件上限拦截；旗舰「全球法布施」WASM 内核升级零渲染逻辑快路径，无头调用燃料消耗下降超 100 倍。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced Dual-Channel Headless WASM execution for installed offline `.fapp` Mini-Apps: powered by a zero-JIT `wasmi` interpreter (fully compliant with Apple App Store 3.3.2), `.fapp` packages shipping a WASM module now execute AI tools and resource reads headlessly in `<50ms` with zero WebView launch and zero focus steal, while automatically falling back to Tier-2 WebMCP for `requiresUi` tools and pure-HTML `.fapp` packages.",
+            "Added Zero-Copy Streaming Host File Handles: local headless `.fapp` tools can now stream host files up to `100 MiB` via chunked single-use leases—bypassing the `4 MiB` JS base64 ceiling—while preserving the secret-file denylist, traversal/symlink guards, automatic lease revocation, and third-party `sha256` value-bound `ConfirmOnce` approval.",
+            "Unified cross-surface state synchronization and developer tooling: added `updated_at_ms` shared SQLite state precedence with zero-focus-steal `host.stateInvalidated` live WebView reconciliation (zero echo writes, zero double-counting), new `fabushi app tools` and `fabushi app call` CLI commands, Mobile UniFFI headless invocation, and Rust (`fabushi_app_sdk`) + TypeScript (`@fabushi/app-sdk`) SDK updates."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Hardened dual-channel trust boundaries and performance across Desktop, Server, and Mobile FFI: unconditionally strips and revokes untrusted `_fabushi_files` / `_fabushi_host_file_leases` inputs, blocks cross-app `app_storage` database reads, enforces `v2.12.0` per-chat authorization and the `25 MiB` Tier-2/remote file ceiling before headless or fallback dispatch, and refactors the flagship Global Dharma WASM kernel onto a zero-render logic-only fast path (>100x fuel reduction)."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.16.0",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.16.0",

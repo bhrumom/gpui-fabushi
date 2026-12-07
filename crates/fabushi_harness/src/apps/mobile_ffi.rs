@@ -387,6 +387,151 @@ impl FabushiMobileAppCore {
         let decision = self.installer.record_crash(&app_id, &reason, now_ms)?;
         serde_json::to_string(&decision).map_err(|e| MobileCoreError::RuntimeError(e.to_string()))
     }
+
+    /// Invokes a `.fapp` AI tool headlessly inside zero-JIT `wasmi` (App Store 3.3.2 compliant)
+    /// with optional verified streaming host file handles scoped to the app's sandbox container.
+    pub fn invoke_headless_tool(
+        &self,
+        app_id: String,
+        tool_name: String,
+        args_json: String,
+        file_paths: Vec<String>,
+    ) -> Result<String, MobileCoreError> {
+        use super::wasm_headless::{HeadlessWasmOp, HeadlessWasmOutcome, HeadlessWasmToolRequest};
+        use crate::miniapp::file_attachment::{
+            WebMcpFileResolutionPolicy, resolve_webmcp_file_arguments_staged,
+        };
+        use crate::miniapp::file_lease::DEFAULT_HEADLESS_MAX_FILE_BYTES;
+
+        let trimmed_tool = tool_name.trim();
+        if trimmed_tool.is_empty() {
+            return Err(MobileCoreError::InvalidArgument(
+                "tool_name cannot be empty".to_string(),
+            ));
+        }
+        let mut args_val: Value = if args_json.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&args_json)
+                .map_err(|e| MobileCoreError::InvalidArgument(format!("invalid args JSON: {e}")))?
+        };
+        if !args_val.is_object() {
+            return Err(MobileCoreError::InvalidArgument(
+                "args_json must be a JSON object".to_string(),
+            ));
+        }
+        strip_untrusted_mobile_file_args(&mut args_val);
+        let mut staged_files = Vec::new();
+        if !file_paths.is_empty() {
+            if let Some(obj) = args_val.as_object_mut() {
+                obj.insert(
+                    "files".to_string(),
+                    Value::Array(file_paths.into_iter().map(Value::String).collect()),
+                );
+            }
+            let sandbox_root = self
+                .installer
+                .apps_root()
+                .parent()
+                .unwrap_or_else(|| self.installer.apps_root());
+            let canon_root = std::fs::canonicalize(sandbox_root)
+                .unwrap_or_else(|_| sandbox_root.to_path_buf());
+            let mut policy = WebMcpFileResolutionPolicy::for_workspace(&canon_root);
+            policy.max_file_bytes = DEFAULT_HEADLESS_MAX_FILE_BYTES;
+            policy.denied_paths = vec![
+                self.installer.apps_root().to_path_buf(),
+                canon_root.join("apps"),
+                canon_root.join("app_storage.db"),
+                canon_root.join("app_storage.db-wal"),
+                canon_root.join("app_storage.db-shm"),
+                canon_root.join("app_storage.sqlite3"),
+                canon_root.join("app_storage.sqlite3-wal"),
+                canon_root.join("app_storage.sqlite3-shm"),
+            ];
+            let staged = resolve_webmcp_file_arguments_staged(&args_val, &policy)
+                .map_err(MobileCoreError::InvalidArgument)?;
+            args_val = staged.sanitized_args;
+            staged_files = staged.staged_files;
+        }
+
+        let outcome = self.bridge.invoke_headless_request(HeadlessWasmToolRequest {
+            app_id,
+            op: HeadlessWasmOp::AiTool,
+            tool_name: trimmed_tool.to_string(),
+            args: args_val,
+            staged_files,
+            limits: None,
+        });
+        let payload = match outcome {
+            HeadlessWasmOutcome::Executed(exec) => json!({
+                "status": "executed",
+                "ok": true,
+                "requiresUi": false,
+                "result": exec.result,
+                "stateMutated": exec.state_mutated,
+                "mutatedKeys": exec.mutated_keys,
+                "emittedEvents": exec.emitted_events,
+                "fuelConsumed": exec.fuel_consumed,
+                "bytesReadFromFiles": exec.bytes_read_from_files,
+                "stateSummary": exec.state_summary,
+            }),
+            HeadlessWasmOutcome::FallbackToWebMcp { reason, detail } => json!({
+                "status": "fallback_to_webmcp",
+                "ok": false,
+                "requiresUi": true,
+                "fallbackReason": reason,
+                "error": detail,
+            }),
+            HeadlessWasmOutcome::ToolError(msg) => json!({
+                "status": "tool_error",
+                "ok": false,
+                "requiresUi": false,
+                "error": msg,
+            }),
+            HeadlessWasmOutcome::SandboxFault(msg) => {
+                return Err(MobileCoreError::RuntimeError(msg));
+            }
+        };
+        serde_json::to_string(&payload).map_err(|e| MobileCoreError::RuntimeError(e.to_string()))
+    }
+
+    /// Lists tools exported by an installed `.fapp`'s headless `logic/plugin.wasm`.
+    pub fn list_headless_tools(&self, app_id: String) -> Result<String, MobileCoreError> {
+        let outcome = self.bridge.list_headless_tools(&app_id);
+        serde_json::to_string(&outcome).map_err(|e| MobileCoreError::RuntimeError(e.to_string()))
+    }
+}
+
+fn strip_untrusted_mobile_file_args(value: &mut Value) {
+    use crate::miniapp::file_attachment::WEBMCP_FILES_ARG_KEY;
+    use crate::miniapp::file_lease::WEBMCP_HOST_FILE_LEASES_ARG_KEY;
+
+    if let Some(obj) = value.as_object_mut() {
+        for key in ["file_path", "filePath", "file", "files"] {
+            obj.remove(key);
+        }
+    }
+    fn strip_reserved_recursive(val: &mut Value, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        match val {
+            Value::Object(map) => {
+                map.remove(WEBMCP_FILES_ARG_KEY);
+                map.remove(WEBMCP_HOST_FILE_LEASES_ARG_KEY);
+                for child in map.values_mut() {
+                    strip_reserved_recursive(child, depth + 1);
+                }
+            }
+            Value::Array(items) => {
+                for child in items.iter_mut() {
+                    strip_reserved_recursive(child, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    strip_reserved_recursive(value, 0);
 }
 
 fn block_on_ffi<F, T>(fut: F) -> Result<T, MobileCoreError>
@@ -410,5 +555,123 @@ where
             .build()
             .map_err(|e| MobileCoreError::RuntimeError(e.to_string()))?;
         Ok(rt.block_on(fut))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::apps::package::{FappPackageBuilder, generate_ed25519_keypair};
+    use crate::apps::tests_wasm_headless::{build_abi_wasm, minimal_manifest, push_i32_const};
+
+    fn echo_invoke_wasm() -> Vec<u8> {
+        let prefix = br#"{"ok":true,"result":"#; // 20 bytes at offset 1024..1044
+        let mut instrs = Vec::new();
+        // memory.copy(dst=1044, src=local 0, len=local 1)
+        push_i32_const(&mut instrs, 1044);
+        instrs.extend_from_slice(&[0x20, 0x00, 0x20, 0x01, 0xFC, 0x0A, 0x00, 0x00]);
+        // store '}' (0x7D) at 1044 + local 1
+        push_i32_const(&mut instrs, 1044);
+        instrs.extend_from_slice(&[0x20, 0x01, 0x6A]);
+        push_i32_const(&mut instrs, 0x7D);
+        instrs.extend_from_slice(&[0x3A, 0x00, 0x00]);
+        // global 1 (result_len) = 21 + local 1
+        push_i32_const(&mut instrs, 21);
+        instrs.extend_from_slice(&[0x20, 0x01, 0x6A, 0x24, 0x01]);
+        // return 1024
+        push_i32_const(&mut instrs, 1024);
+        build_abi_wasm(&[], &[], &[], &instrs, &[(1024, prefix)], 1, 4)
+    }
+
+    #[test]
+    fn mobile_ffi_headless_blocks_shared_db_sibling_apps_forged_args_and_passes_now_ms() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("mobile_sandbox");
+        let mobile =
+            FabushiMobileAppCore::new(root.to_string_lossy().into_owned(), "ios".to_string())
+                .unwrap();
+        let (sk, vk) = generate_ed25519_keypair().unwrap();
+        mobile
+            .add_trusted_public_key("k-iso".to_string(), hex::encode(vk.to_bytes()))
+            .unwrap();
+
+        let mut b =
+            FappPackageBuilder::new(minimal_manifest("com.fabushi.echo", "echo", true)).unwrap();
+        b.add_file("ui/web/index.html", b"<html></html>".to_vec())
+            .unwrap();
+        b.add_file("logic/plugin.wasm", echo_invoke_wasm()).unwrap();
+        let pkg = b.build_signed(&sk, "k-iso").unwrap();
+        mobile.install_package(pkg, false).unwrap();
+
+        let sibling_secret = root.join("apps/com.fabushi.sibling/data/secret.txt");
+        fs::create_dir_all(sibling_secret.parent().unwrap()).unwrap();
+        fs::write(&sibling_secret, b"sibling-private").unwrap();
+        let user_upload = root.join("uploads/note.txt");
+        fs::create_dir_all(user_upload.parent().unwrap()).unwrap();
+        fs::write(&user_upload, b"hello-user-note").unwrap();
+
+        for blocked in ["app_storage.db", "apps/com.fabushi.sibling/data/secret.txt"] {
+            assert!(
+                mobile
+                    .invoke_headless_tool(
+                        "com.fabushi.echo".to_string(),
+                        "summarize_day".to_string(),
+                        "{}".to_string(),
+                        vec![blocked.to_string()],
+                    )
+                    .is_err(),
+                "mobile FFI must reject internal path `{blocked}`"
+            );
+        }
+
+        let out_raw = mobile
+            .invoke_headless_tool(
+                "com.fabushi.echo".to_string(),
+                "summarize_day".to_string(),
+                json!({
+                    "safe": "ok",
+                    "file_path": "app_storage.db",
+                    "filePath": "apps/com.fabushi.sibling/data/secret.txt",
+                    "_fabushi_files": [{"file_name": "spoof.txt"}],
+                    "_fabushi_host_file_leases": ["fh_spoof"],
+                    "nested": { "_fabushi_files": [{"file_name": "nested_spoof"}] }
+                })
+                .to_string(),
+                vec![],
+            )
+            .expect("forged args stripped cleanly");
+        let out: Value = serde_json::from_str(&out_raw).unwrap();
+        let env = &out["result"];
+        assert!(
+            env["now_ms"].as_i64().unwrap_or(0) > 0,
+            "Contract #6 must pass now_ms"
+        );
+        assert_eq!(env["args"]["safe"], "ok");
+        assert!(env["args"].get("file_path").is_none());
+        assert!(env["args"].get("filePath").is_none());
+        assert!(env["args"].get("_fabushi_files").is_none());
+        assert!(env["args"].get("_fabushi_host_file_leases").is_none());
+        assert!(env["args"]["nested"].get("_fabushi_files").is_none());
+
+        let ok_raw = mobile
+            .invoke_headless_tool(
+                "com.fabushi.echo".to_string(),
+                "summarize_day".to_string(),
+                r#"{"note":"ok"}"#.to_string(),
+                vec!["uploads/note.txt".to_string()],
+            )
+            .expect("legitimate upload allowed");
+        let ok_val: Value = serde_json::from_str(&ok_raw).unwrap();
+        assert_eq!(
+            ok_val["result"]["args"]["_fabushi_files"][0]["handle_id"],
+            1
+        );
+        assert_eq!(
+            ok_val["result"]["args"]["_fabushi_files"][0]["file_name"],
+            "note.txt"
+        );
     }
 }

@@ -469,6 +469,24 @@ pub type LocalTakeoverDispatchTx = tokio::sync::mpsc::UnboundedSender<(
     tokio::sync::oneshot::Sender<gpui_telegram_proto::miniapp_contracts::MiniAppTakeoverEvent>,
 )>;
 
+/// Lightweight state-invalidation notification emitted after a Tier-1 Headless WASM tool call
+/// mutates shared `.fapp` SQLite state (`AppStorageStore`), enabling `AppShell` to push
+/// `host.stateInvalidated` ONLY to already-open offline `BotAttachWebView` instances.
+#[derive(Debug, Clone)]
+pub struct LocalFappStateInvalidation {
+    pub app_id: String,
+    pub bot_username: String,
+    pub short_name: String,
+    pub tool_name: String,
+    pub mutated_keys: Vec<String>,
+    pub revision: u64,
+    pub state_summary: Option<serde_json::Value>,
+}
+
+/// Notification channel from `LocalDesktopMiniAppBridge` to `AppShell` for live offline `.fapp` UI sync.
+pub type LocalFappStateInvalidatedTx =
+    tokio::sync::mpsc::UnboundedSender<LocalFappStateInvalidation>;
+
 /// Thread-safe snapshot + dispatch channels shared with [`LocalDesktopMiniAppBridge`].
 #[derive(Default)]
 pub struct LocalMiniAppBridgeState {
@@ -490,8 +508,11 @@ pub struct LocalMiniAppBridgeState {
     pub open_offline_fapp_ids: HashMap<String, String>,
     /// Active installed offline `.fapp` packages mapped from `miniapp_cache_key` -> reverse-DNS `app_id`.
     pub installed_fapp_ids: HashMap<String, String>,
+    /// Shared Desktop `.fapp` host enabling Tier-1 Headless WASM direct invocation without WebView launch.
+    pub fapp_host: Option<Arc<crate::components::bots::fapp_host::DesktopFappHost>>,
     pub webmcp_tx: Option<LocalWebMcpDispatchTx>,
     pub takeover_tx: Option<LocalTakeoverDispatchTx>,
+    pub state_invalidated_tx: Option<LocalFappStateInvalidatedTx>,
 }
 
 /// Active Mini App WebView sheets, NL bot creator modal, and catalog/bot registry caches.

@@ -76,10 +76,18 @@ export type HostedWebBridgeMode = (typeof HOSTED_WEB_BRIDGE_MODES)[number];
 export const APP_SOURCE_TRACKS = ['thirdPartyUrl', 'botCoCreated', 'sdkUploaded'] as const;
 export type AppSourceTrack = (typeof APP_SOURCE_TRACKS)[number];
 
+export const AI_TOOL_EXECUTION_MODES = ['auto', 'wasm_only', 'web_mcp_only'] as const;
+export type AiToolExecutionMode = (typeof AI_TOOL_EXECUTION_MODES)[number] | 'wasmOnly' | 'webMcpOnly';
+
 const CAPABILITY_SET: ReadonlySet<string> = new Set(CANONICAL_CAPABILITIES);
 const PLATFORM_SET: ReadonlySet<string> = new Set(FABUSHI_PLATFORMS);
 const TRUST_TIER_SET: ReadonlySet<string> = new Set(TRUST_TIERS);
 const RISK_LEVEL_SET: ReadonlySet<string> = new Set(['low', 'medium', 'high', 'critical']);
+const EXECUTION_MODE_SET: ReadonlySet<string> = new Set([
+  ...AI_TOOL_EXECUTION_MODES,
+  'wasmOnly',
+  'webMcpOnly',
+]);
 const DISTRIBUTION_KIND_SET: ReadonlySet<string> = new Set(APP_DISTRIBUTION_KINDS);
 const OWNERSHIP_MODE_SET: ReadonlySet<string> = new Set(HOSTED_WEB_OWNERSHIP_MODES);
 const BRIDGE_MODE_SET: ReadonlySet<string> = new Set(HOSTED_WEB_BRIDGE_MODES);
@@ -161,6 +169,8 @@ export interface AiToolContribution {
   outputSchema: Record<string, unknown>;
   riskLevel: 'low' | 'medium' | 'high' | 'critical';
   requiresApproval: boolean;
+  requiresUi?: boolean;
+  executionMode?: AiToolExecutionMode;
 }
 
 export interface SkillContribution {
@@ -817,6 +827,27 @@ export function validateManifest(input: unknown): ManifestValidationResult {
             typeof tool.requiresApproval !== 'boolean'
           ) {
             pushErr(`contributions.aiTools[${idx}]`, 'Invalid aiTool declaration');
+          } else {
+            if (tool.requiresUi !== undefined && typeof tool.requiresUi !== 'boolean') {
+              pushErr(`contributions.aiTools[${idx}].requiresUi`, 'requiresUi must be a boolean');
+            }
+            if (
+              tool.executionMode !== undefined &&
+              (typeof tool.executionMode !== 'string' || !EXECUTION_MODE_SET.has(tool.executionMode))
+            ) {
+              pushErr(
+                `contributions.aiTools[${idx}].executionMode`,
+                `executionMode must be one of: ${AI_TOOL_EXECUTION_MODES.join(', ')}`,
+              );
+            } else if (
+              tool.requiresUi === true &&
+              (tool.executionMode === 'wasm_only' || tool.executionMode === 'wasmOnly')
+            ) {
+              pushErr(
+                `contributions.aiTools[${idx}].executionMode`,
+                'requiresUi=true cannot be combined with executionMode="wasm_only"',
+              );
+            }
           }
         });
         if (c.aiTools.length > 0 && !declaredCaps.has('ai.tools')) {

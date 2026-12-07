@@ -1,5 +1,8 @@
 use crate::achievements::{Achievement, AchievementSystem};
-use crate::countries::{all_countries, country_by_code, country_name_zh, search_countries, CountryNode};
+use crate::countries::{
+    all_countries, country_by_code, country_name_zh, country_name_zh_fast, search_countries,
+    CountryNode,
+};
 use crate::scene_math::{
     render_home_frame_lite, render_home_scene, render_zen_frame_lite, render_zen_scene,
     CanvasDrawCmd, GlobeSceneState, HomeFrameLite, ZenFrameLite, ZenSceneState,
@@ -910,7 +913,7 @@ impl FabushiClientState {
                 let names: Vec<String> = self
                     .country_list
                     .iter()
-                    .filter_map(|code| country_by_code(code).map(|c| c.name_zh.clone()))
+                    .filter_map(|code| country_name_zh_fast(code).map(ToString::to_string))
                     .collect();
                 if names.len() <= 2 && !names.is_empty() {
                     labels.push(names.join("、"));
@@ -932,7 +935,54 @@ impl FabushiClientState {
         }
     }
 
-    pub fn dispatch(&mut self, cmd: UiCommand) -> DispatchResult {
+    /// Resets transient per-session transfer accumulators without altering durable profile totals.
+    /// Called during storage hydration so reconciling state never emits stale `RecordTransfer` effects.
+    pub fn clear_transfer_session_counters(&mut self) {
+        self.session_pending_bytes = 0;
+        self.session_pending_beams = 0;
+        self.session_total_bytes = 0;
+        self.session_total_beams = 0;
+    }
+
+    /// Lightweight headless transfer activation avoiding `concap.csv` parsing and 3D globe beam
+    /// generation while enforcing identical preconditions to `UiCommand::SubmitComposer`.
+    pub fn start_headless_dharma_transfer(&mut self) -> bool {
+        let Some(content) = self.selected_content.clone() else {
+            return false;
+        };
+        let has_region = (self.is_global_send_enabled && !self.country_list.is_empty())
+            || self.is_field_energy_mode
+            || self.is_local_loopback_enabled;
+        if !has_region {
+            self.toast_message = Some("请至少选择一个发送地区或模式".to_string());
+            return false;
+        }
+        self.is_preparing_send = false;
+        self.is_transferring = true;
+        self.current_sending_scripture = content.title.clone();
+        self.current_sending_country =
+            if !self.is_global_send_enabled || self.country_list.is_empty() {
+                "本地法界".to_string()
+            } else if self.country_list.iter().any(|c| c == "ALL") {
+                "中国".to_string()
+            } else {
+                self.country_list
+                    .first()
+                    .and_then(|c| country_name_zh_fast(c).map(ToString::to_string))
+                    .unwrap_or_else(|| self.country_list.join(","))
+            };
+        self.is_current_material_completed = false;
+        self.current_country_progress = 0.0;
+        self.session_content_title = content.title;
+        self.session_content_kind = content.kind;
+        self.session_target_countries = self.country_list.clone();
+        self.clear_transfer_session_counters();
+        true
+    }
+
+    /// Executes a `UiCommand` state transition without building a full `ViewModelSnapshot`
+    /// or `Vec<CanvasDrawCmd>` (fast path for headless WASM tool execution).
+    pub fn dispatch_logic_only(&mut self, cmd: UiCommand) -> Vec<HttpActionEffect> {
         let mut effects = Vec::new();
         match cmd {
             UiCommand::InitBootstrap => {
@@ -1135,7 +1185,7 @@ impl FabushiClientState {
                 self.country_list.retain(|c| c != "ALL");
                 if let Some(pos) = self.country_list.iter().position(|c| c == &norm) {
                     self.country_list.remove(pos);
-                } else if country_by_code(&norm).is_some() {
+                } else if country_name_zh_fast(&norm).is_some() {
                     self.country_list.push(norm);
                 }
                 self.is_global_send_enabled = !self.country_list.is_empty();
@@ -1167,7 +1217,7 @@ impl FabushiClientState {
                     country_codes
                         .into_iter()
                         .map(|c| c.trim().to_ascii_uppercase())
-                        .filter(|c| country_by_code(c).is_some())
+                        .filter(|c| country_name_zh_fast(c).is_some())
                         .collect()
                 };
                 self.country_list = valid_codes;
@@ -1516,6 +1566,11 @@ impl FabushiClientState {
             }
         }
 
+        effects
+    }
+
+    pub fn dispatch(&mut self, cmd: UiCommand) -> DispatchResult {
+        let effects = self.dispatch_logic_only(cmd);
         self.render_result(effects)
     }
 
@@ -1666,7 +1721,12 @@ impl FabushiClientState {
         }
     }
 
-    pub fn apply_http_effect(&mut self, payload: HttpResponsePayload) -> DispatchResult {
+    /// Applies an HTTP/offline bootstrap response without building a full `ViewModelSnapshot`
+    /// or `Vec<CanvasDrawCmd>` (fast path for headless WASM storage hydration).
+    pub fn apply_http_effect_logic_only(
+        &mut self,
+        payload: HttpResponsePayload,
+    ) -> Vec<HttpActionEffect> {
         let mut effects = Vec::new();
         match payload {
             HttpResponsePayload::Bootstrap {
@@ -1805,6 +1865,11 @@ impl FabushiClientState {
             }
         }
 
+        effects
+    }
+
+    pub fn apply_http_effect(&mut self, payload: HttpResponsePayload) -> DispatchResult {
+        let effects = self.apply_http_effect_logic_only(payload);
         self.render_result(effects)
     }
 
@@ -2327,7 +2392,7 @@ impl FabushiClientState {
         }
     }
 
-    fn render_result(&self, effects: Vec<HttpActionEffect>) -> DispatchResult {
+    pub fn render_result(&self, effects: Vec<HttpActionEffect>) -> DispatchResult {
         DispatchResult {
             snapshot: self.snapshot(),
             draw_commands: self.render_scene(self.last_viewport_w, self.last_viewport_h),

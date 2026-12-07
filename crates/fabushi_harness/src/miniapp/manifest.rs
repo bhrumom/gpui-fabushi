@@ -55,6 +55,8 @@ pub enum MiniAppExecutionSurface {
     WebMcp,
     ServerAction,
     Hybrid,
+    #[serde(rename = "headless_wasm", alias = "wasm_headless", alias = "wasm")]
+    HeadlessWasm,
 }
 
 impl MiniAppExecutionSurface {
@@ -63,6 +65,7 @@ impl MiniAppExecutionSurface {
             Self::WebMcp => "web_mcp",
             Self::ServerAction => "server_action",
             Self::Hybrid => "hybrid",
+            Self::HeadlessWasm => "headless_wasm",
         }
     }
 }

@@ -2113,12 +2113,15 @@ impl AppShell {
     }
 
     /// Starts (idempotently) the GPUI foreground listener draining in-process Local Fabushi Bot
-    /// WebMCP & human takeover requests into `AppShell::launch_miniapp_for_webmcp`.
+    /// WebMCP, human takeover, and headless WASM state-invalidation events into `AppShell`.
     pub fn ensure_local_webmcp_bridge_listener(&mut self, cx: &mut Context<Self>) {
+        let fapp_host = self.ensure_fapp_host();
         let already_wired = {
-            let guard = self.miniapps.local_bridge_state.read();
+            let mut guard = self.miniapps.local_bridge_state.write();
+            guard.fapp_host = Some(Arc::clone(&fapp_host));
             guard.webmcp_tx.is_some()
                 && guard.takeover_tx.is_some()
+                && guard.state_invalidated_tx.is_some()
                 && self.miniapps.local_webmcp_listener_generation > 0
         };
         if already_wired {
@@ -2143,10 +2146,15 @@ impl AppShell {
                 gpui_telegram_proto::miniapp_contracts::MiniAppTakeoverEvent,
             >,
         )>();
+        let (state_inv_tx, mut state_inv_rx) = tokio::sync::mpsc::unbounded_channel::<
+            crate::views::app_shell::shell_state::LocalFappStateInvalidation,
+        >();
         {
             let mut guard = self.miniapps.local_bridge_state.write();
+            guard.fapp_host = Some(fapp_host);
             guard.webmcp_tx = Some(webmcp_tx);
             guard.takeover_tx = Some(takeover_tx);
+            guard.state_invalidated_tx = Some(state_inv_tx);
         }
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -2189,6 +2197,24 @@ impl AppShell {
                         let key = miniapp_cache_key(&cmd.bot_username, &cmd.short_name);
                         shell.miniapps.local_takeover_waiters.insert(key, resp_tx);
                         shell.launch_miniapp_for_webmcp(cmd, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            while let Some(evt) = state_inv_rx.recv().await {
+                let keep_going = weak
+                    .update(app, |shell, cx| {
+                        if shell.miniapps.local_webmcp_listener_generation != expected_gen {
+                            return false;
+                        }
+                        let _ = shell.notify_open_offline_fapp_state_invalidated(evt, cx);
                         true
                     })
                     .unwrap_or(false);

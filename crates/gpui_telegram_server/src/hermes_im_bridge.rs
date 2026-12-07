@@ -33,14 +33,73 @@ use gpui_telegram_proto::creations::{
 };
 use gpui_telegram_proto::message::{MessageContent, MessageItem, ReplyHeader};
 use gpui_telegram_proto::miniapp_contracts::{
-    MiniAppActionRequest, MiniAppManifestDto, MiniAppResourceSpec, MiniAppUiSchema,
-    MiniAppWebMcpCommand, WebMcpToolDescriptor,
+    MiniAppActionRequest, MiniAppExecutionSurface, MiniAppManifestDto, MiniAppResourceSpec,
+    MiniAppUiSchema, MiniAppWebMcpCommand, WebMcpToolDescriptor,
 };
 use gpui_telegram_proto::sync::{PtsUpdate, ReactionEvent, UpdateEvent};
 use gpui_telegram_proto::ws::WsServerFrame;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock, Weak};
 use uuid::Uuid;
+
+fn proto_execution_surface_str(surface: MiniAppExecutionSurface) -> &'static str {
+    match surface {
+        MiniAppExecutionSurface::WebMcp => "web_mcp",
+        MiniAppExecutionSurface::ServerAction => "server_action",
+        MiniAppExecutionSurface::Hybrid => "hybrid",
+        MiniAppExecutionSurface::HeadlessWasm => "headless_wasm",
+    }
+}
+
+fn desktop_ws_surface_and_mode(
+    surface: Option<MiniAppExecutionSurface>,
+) -> (&'static str, &'static str) {
+    let surface_str = surface.map(proto_execution_surface_str).unwrap_or("web_mcp");
+    let mode_str = if surface == Some(MiniAppExecutionSurface::HeadlessWasm) {
+        "headless_wasm"
+    } else {
+        "live_webmcp"
+    };
+    (surface_str, mode_str)
+}
+
+fn revoke_outer_host_file_leases(args: &Value) {
+    let key = fabushi_harness::miniapp::WEBMCP_HOST_FILE_LEASES_ARG_KEY;
+    if let Some(outer_leases) = args.get(key) {
+        let mut map = serde_json::Map::new();
+        map.insert(key.to_string(), outer_leases.clone());
+        let mut probe = Value::Object(map);
+        crate::miniapp_famap::strip_and_revoke_host_file_leases(&mut probe);
+    }
+}
+
+/// Fails closed when any `_fabushi_files` attachment exceeds the 25 MiB WebMCP browser/remote
+/// upload cap (`browser_policy::MAX_UPLOAD_FILE_BYTES`), since files >25 MiB are only permitted
+/// for local Desktop Headless WASM streaming via process-local file leases.
+fn enforce_remote_file_size_limit(tool_args: &Value) -> Result<(), String> {
+    let max_bytes = fabushi_harness::browser_policy::MAX_UPLOAD_FILE_BYTES;
+    let Some(files) = tool_args
+        .get(fabushi_harness::miniapp::WEBMCP_FILES_ARG_KEY)
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    for item in files {
+        let size = item.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+        if size > max_bytes {
+            let name = item
+                .get("file_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("attachment");
+            return Err(format!(
+                "WebMCP file '{name}' size ({size} bytes) exceeds remote WebMCP / ServerAction upload limit ({max_bytes} bytes); files >25 MiB require local Desktop Headless WASM streaming"
+            ));
+        }
+    }
+    Ok(())
+}
 
 fn extract_webmcp_page_error(summary: Option<&Value>) -> Option<String> {
     let obj = summary?.as_object()?;
@@ -2370,6 +2429,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     )
                 }
                 "launch_miniapp" => {
+                    revoke_outer_host_file_leases(args);
                     let (app, target_chat) =
                         self.resolve_target_miniapp(args, &caller, caller_uid)?;
                     let chat_id = target_chat.map(|c| c.0).unwrap_or(0);
@@ -2455,12 +2515,14 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                 &resp,
                             );
                             if resp.ok {
+                                let (surface_str, _mode_str) =
+                                    desktop_ws_surface_and_mode(resp.execution_surface);
                                 let page_error =
                                     extract_webmcp_page_error(resp.state_summary.as_ref());
                                 let mut payload = json!({
                                     "success": true,
                                     "mode": "live_webmcp",
-                                    "execution_surface": "web_mcp",
+                                    "execution_surface": surface_str,
                                     "webview_opened": true,
                                     "webview_connected": true,
                                     "observed_origin": resp.observed_origin,
@@ -2624,6 +2686,13 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             action_params.insert(k.clone(), v.clone());
                         }
                     }
+                    revoke_outer_host_file_leases(args);
+                    let mut action_params_val = Value::Object(action_params);
+                    crate::miniapp_famap::strip_and_revoke_host_file_leases(&mut action_params_val);
+                    let action_params = match action_params_val {
+                        Value::Object(m) => m,
+                        _ => serde_json::Map::new(),
+                    };
                     let approved = args
                         .get("approved")
                         .and_then(|v| v.as_bool())
@@ -2661,12 +2730,14 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     for (k, v) in action_params {
                         headless_args.entry(k).or_insert(v);
                     }
+                    let mut headless_args_val = Value::Object(headless_args);
+                    crate::miniapp_famap::strip_and_revoke_host_file_leases(&mut headless_args_val);
                     let reduced = self.execute_headless_webmcp_tool(
                         &app,
                         caller_uid,
                         target_chat.unwrap_or(0),
                         &mapped_action.0,
-                        &Value::Object(headless_args),
+                        &headless_args_val,
                     )?;
 
                     let mut next_state = reduced.get("state").cloned().unwrap_or_else(|| json!({}));
@@ -2755,6 +2826,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     )
                 }
                 "webmcp_discover" => {
+                    revoke_outer_host_file_leases(args);
                     let (app, target_chat) =
                         self.resolve_target_miniapp(args, &caller, caller_uid)?;
                     let chat_id = target_chat.map(|c| c.0).unwrap_or(0);
@@ -2799,12 +2871,14 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                 &resp,
                             );
                             if resp.ok {
+                                let (surface_str, mode_str) =
+                                    desktop_ws_surface_and_mode(resp.execution_surface);
                                 let page_error =
                                     extract_webmcp_page_error(resp.state_summary.as_ref());
                                 let mut payload = json!({
                                     "success": true,
-                                    "mode": "live_webmcp",
-                                    "execution_surface": "web_mcp",
+                                    "mode": mode_str,
+                                    "execution_surface": surface_str,
                                     "webview_connected": true,
                                     "observed_origin": resp.observed_origin,
                                     "iframe_origin": resp.iframe_origin,
@@ -2883,14 +2957,18 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     }))
                 }
                 "webmcp_call_tool" => {
+                    // Process-local host file leases MUST NEVER leave this host over WS or HTTP.
+                    revoke_outer_host_file_leases(args);
+                    let mut raw_tool_args =
+                        args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    crate::miniapp_famap::strip_and_revoke_host_file_leases(&mut raw_tool_args);
+                    enforce_remote_file_size_limit(&raw_tool_args)?;
                     let tool = args
                         .get("tool_name")
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| "'tool_name' is required".to_string())?;
-                    let raw_tool_args =
-                        args.get("arguments").cloned().unwrap_or_else(|| json!({}));
                     let tool_args = fabushi_harness::miniapp::strip_oversized_inline_content(
                         &raw_tool_args,
                         fabushi_harness::miniapp::DEFAULT_REMOTE_MAX_INLINE_FILE_BYTES,
@@ -3009,10 +3087,12 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                             return Err(err_msg);
                                         }
                                     } else {
+                                        let (surface_str, mode_str) =
+                                            desktop_ws_surface_and_mode(resp.execution_surface);
                                         let mut payload = json!({
                                             "success": true,
-                                            "mode": "live_webmcp",
-                                            "execution_surface": "web_mcp",
+                                            "mode": mode_str,
+                                            "execution_surface": surface_str,
                                             "observed_origin": resp.observed_origin,
                                             "iframe_origin": resp.iframe_origin,
                                             "registered_web_url": app.web_url,
@@ -3155,6 +3235,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     }))
                 }
                 "webmcp_read_resource" => {
+                    revoke_outer_host_file_leases(args);
                     let resource_uri = args
                         .get("resource_uri")
                         .or_else(|| args.get("uri"))
@@ -3205,10 +3286,12 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                     &resp,
                                 );
                                 if resp.ok {
+                                    let (surface_str, mode_str) =
+                                        desktop_ws_surface_and_mode(resp.execution_surface);
                                     return Ok(json!({
                                         "success": true,
-                                        "mode": "live_webmcp",
-                                        "execution_surface": "web_mcp",
+                                        "mode": mode_str,
+                                        "execution_surface": surface_str,
                                         "observed_origin": resp.observed_origin,
                                         "iframe_origin": resp.iframe_origin,
                                         "registered_web_url": app.web_url,

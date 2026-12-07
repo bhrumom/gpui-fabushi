@@ -452,11 +452,22 @@ pub fn search_countries(query: &str) -> Vec<&'static CountryNode> {
         .collect()
 }
 
+/// Fast zero-allocation lookup of a country's Chinese display name directly from
+/// the static `COUNTRY_NAMES` table without parsing `concap.csv`.
+pub fn country_name_zh_fast(code: &str) -> Option<&'static str> {
+    let trimmed = code.trim();
+    if trimmed.eq_ignore_ascii_case("KO") {
+        return Some("科索沃");
+    }
+    COUNTRY_NAMES
+        .iter()
+        .find(|(c, _)| c.eq_ignore_ascii_case(trimmed))
+        .map(|(_, zh)| *zh)
+}
+
 /// Resolves a country code to its Chinese display name, falling back to the code itself.
 pub fn country_name_zh(code: &str) -> &str {
-    country_by_code(code)
-        .map(|c| c.name_zh.as_str())
-        .unwrap_or(code)
+    country_name_zh_fast(code).unwrap_or(code)
 }
 
 #[cfg(test)]

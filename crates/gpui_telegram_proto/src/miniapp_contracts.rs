@@ -1655,6 +1655,8 @@ pub enum MiniAppExecutionSurface {
     WebMcp,
     ServerAction,
     Hybrid,
+    #[serde(rename = "headless_wasm", alias = "wasm_headless", alias = "wasm")]
+    HeadlessWasm,
 }
 
 /// Preferred client UI presentation mode when an AI agent invokes a Mini App tool.
@@ -2015,6 +2017,8 @@ pub struct MiniAppWebMcpResponse {
     pub iframe_origin: Option<String>,
     #[serde(default, alias = "appReady")]
     pub app_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "executionSurface")]
+    pub execution_surface: Option<MiniAppExecutionSurface>,
 }
 
 /// Human takeover / handback lifecycle event emitted by the desktop client for a Mini App.
@@ -2080,6 +2084,7 @@ mod tests {
             (MiniAppExecutionSurface::WebMcp, "\"web_mcp\""),
             (MiniAppExecutionSurface::ServerAction, "\"server_action\""),
             (MiniAppExecutionSurface::Hybrid, "\"hybrid\""),
+            (MiniAppExecutionSurface::HeadlessWasm, "\"headless_wasm\""),
         ];
         for (variant, expected_json) in surfaces {
             assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
@@ -2091,6 +2096,14 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<MiniAppExecutionSurface>("\"webmcp\"").unwrap(),
             MiniAppExecutionSurface::WebMcp
+        );
+        assert_eq!(
+            serde_json::from_str::<MiniAppExecutionSurface>("\"wasm_headless\"").unwrap(),
+            MiniAppExecutionSurface::HeadlessWasm
+        );
+        assert_eq!(
+            serde_json::from_str::<MiniAppExecutionSurface>("\"wasm\"").unwrap(),
+            MiniAppExecutionSurface::HeadlessWasm
         );
 
         let ui_modes = [
@@ -2343,6 +2356,7 @@ mod tests {
         assert_eq!(resp.observed_origin, None);
         assert_eq!(resp.iframe_origin, None);
         assert!(!resp.app_ready);
+        assert_eq!(resp.execution_surface, None);
 
         // Full FAMAP v1 MiniAppWebMcpResponse roundtrip.
         let famap_resp = MiniAppWebMcpResponse {
@@ -2369,6 +2383,7 @@ mod tests {
             observed_origin: Some("https://fabushi.example.com".to_string()),
             iframe_origin: Some("https://fabushi.example.com".to_string()),
             app_ready: true,
+            execution_surface: Some(MiniAppExecutionSurface::HeadlessWasm),
         };
         let encoded_resp = serde_json::to_string(&famap_resp).unwrap();
         assert_eq!(

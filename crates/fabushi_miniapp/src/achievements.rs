@@ -249,6 +249,14 @@ impl AchievementSystem {
         self.unlocked_ids.iter().cloned().collect()
     }
 
+    pub fn unlocked_count(&self) -> usize {
+        self.unlocked_ids.len()
+    }
+
+    pub const fn catalog_len() -> usize {
+        CATALOG.len()
+    }
+
     /// Returns the full achievement catalog annotated with current unlock state.
     pub fn catalog_snapshot(&self) -> Vec<Achievement> {
         CATALOG

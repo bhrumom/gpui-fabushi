@@ -35,6 +35,39 @@ use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::side_panel::BROWSER_SIDE_PANEL_DEFAULT;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 
+/// Evaluates `v2.12.0` per-chat authorization for a server-driven `MiniAppWebMcpCommand`
+/// targeting an installed `.fapp` in `chat_id`.
+///
+/// Enforces fail-closed isolation matching `LocalDesktopMiniAppBridge::is_miniapp_visible_to_caller`:
+/// - Explicit drag-to-share (`is_floated_in_chat == true`) authorizes any bot in `chat_id`.
+/// - A companion bot owning the target `.fapp` (`caller_peer_bot_id == Some(owner)` with `owner > 0`)
+///   is authorized in its own companion DM chat.
+/// - A standalone unbound `.fapp` (`target_owner_bot_id.is_none()`) is authorized ONLY for the
+///   first-party assistant (`OFFICIAL_DEFAULT_BOT_USER_ID`), unless explicitly dragged into `chat_id`.
+/// - All other combinations (3P bot in Chat `cid` invoking an unshared `.fapp`, or group/unknown
+///   chat without drag-to-share) fail closed.
+pub(crate) fn is_server_webmcp_fapp_authorized_for_chat(
+    chat_id: Option<u64>,
+    caller_peer_bot_id: Option<u64>,
+    target_owner_bot_id: Option<u64>,
+    is_floated_in_chat: bool,
+) -> bool {
+    let first_party_bot = gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID as u64;
+    if is_floated_in_chat {
+        return true;
+    }
+    let Some(_cid) = chat_id else {
+        return target_owner_bot_id == Some(first_party_bot);
+    };
+    let Some(peer_uid) = caller_peer_bot_id.filter(|&id| id > 0) else {
+        return false;
+    };
+    match target_owner_bot_id.filter(|&id| id > 0) {
+        Some(owner_uid) => peer_uid == owner_uid,
+        None => peer_uid == first_party_bot,
+    }
+}
+
 fn preserve_cached_miniapp_capabilities(incoming: &mut [MiniAppEntry], existing: &[MiniAppEntry]) {
     if existing.is_empty() || incoming.is_empty() {
         return;
@@ -2014,6 +2047,9 @@ impl AppShell {
         guard.open_overlay_keys = open_overlay_keys;
         guard.open_offline_fapp_ids = open_offline_fapp_ids;
         guard.installed_fapp_ids = installed_fapp_ids;
+        if let Some(ref host) = self.miniapps.fapp_host {
+            guard.fapp_host = Some(std::sync::Arc::clone(host));
+        }
     }
 
     /// Fails any in-process Local Fabushi Bot WebMCP waiters AND notifies the server WebMCP broker
@@ -2195,6 +2231,352 @@ impl AppShell {
             .is_some();
         let is_offline_only = !has_online_url && !has_fallback_online;
         Some((rec.app_id.clone(), is_offline_only))
+    }
+
+    /// Resolves the direct Fabushi Bot user ID for a given `chat_id` (returns `None` for groups,
+    /// channels, or non-bot chats).
+    fn resolve_chat_peer_bot_id(&self, chat_id: u64) -> Option<u64> {
+        if let Some(rc) = self.session_sync.rich_chats_by_id.get(&chat_id) {
+            if rc.is_group || rc.is_channel || matches!(rc.chat_type, 1 | 2 | 3) {
+                return None;
+            }
+            if rc.is_bot {
+                if let Some(pid) = rc.peer_user_id.filter(|&p| p > 0) {
+                    return Some(pid);
+                }
+            }
+        }
+        if let Some(fb) = self
+            .miniapps
+            .fabushi_bots
+            .iter()
+            .find(|b| b.companion_chat_id == Some(chat_id as i64))
+        {
+            if fb.bot_user_id > 0 {
+                return Some(fb.bot_user_id as u64);
+            }
+        }
+        self.session_sync
+            .chat_peer_user_ids
+            .get(&chat_id)
+            .copied()
+            .filter(|&p| p > 0)
+    }
+
+    /// Attempts Tier-1 Headless WASM execution for a server-originated `MiniAppWebMcpCommand`
+    /// (`call_tool` or `read_resource` without `open_in_ui: true`) targeting an active installed
+    /// `.fapp` with `logic/plugin.wasm`.
+    ///
+    /// Security invariants (Audit P1 #2):
+    /// - Enforces `v2.12.0` per-chat authorization BEFORE headless execution or fallback; an
+    ///   unauthorized server bot in `cmd.chat_id` fails closed immediately via `send_webmcp_result`
+    ///   and returns `true` so it can NEVER execute headlessly or fall through to `launch_miniapp_for_webmcp`.
+    /// - Recursively strips & revokes any `_fabushi_host_file_leases` from `cmd.arguments`.
+    /// - Enforces `browser_policy::MAX_UPLOAD_FILE_BYTES` (25 MiB) and inline caps before any
+    ///   `FallbackToWebMcp` transition to `launch_miniapp_for_webmcp`.
+    pub fn try_handle_server_webmcp_command_headlessly(
+        &mut self,
+        cmd: &gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if cmd.operation != "call_tool" && cmd.operation != "read_resource" {
+            return false;
+        }
+        let Some((fapp_id, _is_offline_only)) = self
+            .resolve_installed_fapp_for_webmcp(&cmd.bot_username, &cmd.short_name)
+            .or_else(|| {
+                cmd.app_id
+                    .as_deref()
+                    .and_then(|aid| self.resolve_installed_fapp_for_webmcp(aid, aid))
+            })
+        else {
+            return false;
+        };
+        let Some(host) = self.miniapps.fapp_host.clone() else {
+            return false;
+        };
+        let Some(rec) = host.get_installed(&fapp_id) else {
+            return false;
+        };
+
+        // Audit P1 #2: enforce `v2.12.0` per-chat visibility BEFORE any headless execution or
+        // Tier-2 launch. Server commands targeting an unshared `.fapp` from a 3P bot chat fail
+        // closed immediately so they neither mutate SQLite headlessly nor pop open a WebView.
+        let preferred_chat = (cmd.chat_id > 0).then_some(cmd.chat_id as u64);
+        let caller_peer_bot_id = preferred_chat.and_then(|cid| self.resolve_chat_peer_bot_id(cid));
+        let target_owner_bot_id: Option<u64> =
+            if crate::components::bots::fapp_host::is_official_flagship_record(&rec) {
+                Some(gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID as u64)
+            } else {
+                self.miniapps
+                    .installed_miniapps
+                    .iter()
+                    .chain(self.miniapps.catalog_miniapps.iter())
+                    .find(|e| {
+                        e.bot_user_id > 0
+                            && (e.app_id.eq_ignore_ascii_case(&fapp_id)
+                                || fapp_record_matches_miniapp(&rec, &e.bot_username, &e.short_name))
+                    })
+                    .map(|e| e.bot_user_id as u64)
+            };
+        let is_floated_in_chat = preferred_chat.is_some_and(|cid| {
+            let floated_window = self
+                .floating_tabs
+                .windows_for_chat(cid)
+                .into_iter()
+                .any(|fw| match &fw.content {
+                    FloatingTabContent::MiniApp(tab) => {
+                        tab.app_id.as_deref() == Some(fapp_id.as_str())
+                            || tab.webview.read(cx).active_fapp_id.as_deref()
+                                == Some(fapp_id.as_str())
+                            || fapp_record_matches_miniapp(
+                                &rec,
+                                &tab.bot_username,
+                                &tab.short_name,
+                            )
+                    }
+                    _ => false,
+                });
+            if floated_window {
+                return true;
+            }
+            let (sanitized_bot, sanitized_short) =
+                crate::components::bots::fapp_host::sanitized_fapp_compat_bot_and_short(&rec);
+            let cmd_key = miniapp_cache_key(&cmd.bot_username, &cmd.short_name);
+            let rec_key = miniapp_cache_key(&sanitized_bot, &sanitized_short);
+            let guard = self.miniapps.local_bridge_state.read();
+            guard
+                .floating_miniapps_by_chat
+                .get(&cid)
+                .is_some_and(|set| set.contains(&cmd_key) || set.contains(&rec_key))
+        });
+
+        if !is_server_webmcp_fapp_authorized_for_chat(
+            preferred_chat,
+            caller_peer_bot_id,
+            target_owner_bot_id,
+            is_floated_in_chat,
+        ) {
+            let _ = self.client.send_webmcp_result(MiniAppWebMcpResponse {
+                request_id: cmd.request_id.clone(),
+                ok: false,
+                error: Some(
+                    "该小程序未拖入当前对话，当前助手无权访问。请先将右侧栏中的小程序标签页拖入当前对话窗口后再操作。"
+                        .to_string(),
+                ),
+                control_mode: MiniAppControlMode::Idle,
+                ..Default::default()
+            });
+            return true;
+        }
+
+        if cmd
+            .arguments
+            .get("open_in_ui")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            return false;
+        }
+        if let Some(ov) = self.find_miniapp_entity_for_target(
+            preferred_chat,
+            &cmd.bot_username,
+            &cmd.short_name,
+            cx,
+        ) {
+            if !ov.read(cx).fapp_offline_mode {
+                return false;
+            }
+        }
+
+        let mut cmd_owned = cmd.clone();
+        let leaked_leases =
+            crate::views::app_shell::local_miniapp_bridge::strip_host_file_leases_recursive(
+                &mut cmd_owned.arguments,
+            );
+        if !leaked_leases.is_empty() {
+            fabushi_harness::miniapp::global_host_file_lease_registry()
+                .revoke_leases(&leaked_leases);
+        }
+
+        let request = if cmd_owned.operation == "call_tool" {
+            let Some(tool_name) = cmd_owned
+                .tool_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return false;
+            };
+            if fabushi_harness::miniapp::BUILTIN_DOM_FALLBACK_TOOLS
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(tool_name))
+            {
+                return false;
+            }
+            let manifest_requires_webmcp = self
+                .miniapps
+                .installed_miniapps
+                .iter()
+                .chain(self.miniapps.catalog_miniapps.iter())
+                .find(|e| {
+                    e.app_id.eq_ignore_ascii_case(&fapp_id)
+                        || (e
+                            .bot_username
+                            .trim()
+                            .trim_start_matches('@')
+                            .eq_ignore_ascii_case(
+                                cmd_owned.bot_username.trim().trim_start_matches('@'),
+                            )
+                            && e.short_name
+                                .trim()
+                                .eq_ignore_ascii_case(cmd_owned.short_name.trim()))
+                })
+                .and_then(|e| e.capability_manifest.as_ref())
+                .and_then(|m| m.tools.iter().find(|t| t.name == tool_name))
+                .is_some_and(|t| {
+                    t.execution_surface
+                        == gpui_telegram_proto::miniapp_contracts::MiniAppExecutionSurface::WebMcp
+                });
+            if manifest_requires_webmcp || !host.can_invoke_headless_wasm(&fapp_id, tool_name) {
+                return false;
+            }
+            fabushi_harness::apps::HeadlessWasmToolRequest {
+                app_id: fapp_id.clone(),
+                op: fabushi_harness::apps::HeadlessWasmOp::AiTool,
+                tool_name: tool_name.to_string(),
+                args: cmd_owned.arguments.clone(),
+                staged_files: Vec::new(),
+                limits: None,
+            }
+        } else {
+            let Some(uri) = cmd_owned
+                .resource_uri
+                .as_deref()
+                .or_else(|| {
+                    cmd_owned
+                        .arguments
+                        .get("resource_uri")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return false;
+            };
+            let has_logic_wasm = rec.status == fabushi_harness::apps::InstalledAppStatus::Active
+                && rec
+                    .manifest
+                    .entry
+                    .logic_wasm
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty());
+            if !has_logic_wasm {
+                return false;
+            }
+            fabushi_harness::apps::HeadlessWasmToolRequest {
+                app_id: fapp_id.clone(),
+                op: fabushi_harness::apps::HeadlessWasmOp::ReadResource {
+                    uri: uri.to_string(),
+                },
+                tool_name: String::new(),
+                args: serde_json::json!({ "resource_uri": uri }),
+                staged_files: Vec::new(),
+                limits: None,
+            }
+        };
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let (outcome, rev) = app
+                .background_executor()
+                .spawn(async move {
+                    let out = host.try_invoke_headless_wasm(request);
+                    let rev = host.current_state_revision();
+                    (out, rev)
+                })
+                .await;
+            let _ = weak.update(app, |shell, cx| {
+                match outcome {
+                    fabushi_harness::apps::HeadlessWasmOutcome::Executed(exec) => {
+                        let origin = format!("fabushi-app://{fapp_id}");
+                        let should_notify = exec.state_mutated
+                            || exec
+                                .emitted_events
+                                .iter()
+                                .any(|e| e.kind == "state_invalidated" || e.kind == "ai.state");
+                        let summary_clone = exec.state_summary.clone();
+                        let _ = shell.client.send_webmcp_result(MiniAppWebMcpResponse {
+                            request_id: cmd_owned.request_id.clone(),
+                            ok: true,
+                            result: exec.result,
+                            error: None,
+                            tools: Vec::new(),
+                            state_summary: exec.state_summary,
+                            control_mode: MiniAppControlMode::Idle,
+                            resources: None,
+                            observed_origin: Some(origin.clone()),
+                            iframe_origin: Some(origin),
+                            app_ready: true,
+                            execution_surface: Some(
+                                gpui_telegram_proto::miniapp_contracts::MiniAppExecutionSurface::HeadlessWasm,
+                            ),
+                        });
+                        if should_notify {
+                            let _ = shell.notify_open_offline_fapp_state_invalidated(
+                                crate::views::app_shell::shell_state::LocalFappStateInvalidation {
+                                    app_id: fapp_id,
+                                    bot_username: cmd_owned.bot_username,
+                                    short_name: cmd_owned.short_name,
+                                    tool_name: cmd_owned
+                                        .tool_name
+                                        .unwrap_or_else(|| cmd_owned.operation.clone()),
+                                    mutated_keys: exec.mutated_keys,
+                                    revision: rev,
+                                    state_summary: summary_clone,
+                                },
+                                cx,
+                            );
+                        }
+                    }
+                    fabushi_harness::apps::HeadlessWasmOutcome::ToolError(err)
+                    | fabushi_harness::apps::HeadlessWasmOutcome::SandboxFault(err) => {
+                        let _ = shell.client.send_webmcp_result(MiniAppWebMcpResponse {
+                            request_id: cmd_owned.request_id,
+                            ok: false,
+                            error: Some(err),
+                            control_mode: MiniAppControlMode::Idle,
+                            execution_surface: Some(
+                                gpui_telegram_proto::miniapp_contracts::MiniAppExecutionSurface::HeadlessWasm,
+                            ),
+                            ..Default::default()
+                        });
+                    }
+                    fabushi_harness::apps::HeadlessWasmOutcome::FallbackToWebMcp { .. } => {
+                        if let Err(size_err) =
+                            crate::views::app_shell::local_miniapp_bridge::enforce_tier2_webmcp_file_size_limit(
+                                &cmd_owned.arguments,
+                            )
+                        {
+                            let _ = shell.client.send_webmcp_result(MiniAppWebMcpResponse {
+                                request_id: cmd_owned.request_id,
+                                ok: false,
+                                error: Some(size_err),
+                                control_mode: MiniAppControlMode::Idle,
+                                ..Default::default()
+                            });
+                            return;
+                        }
+                        cmd_owned.arguments = fabushi_harness::miniapp::strip_oversized_inline_content(
+                            &cmd_owned.arguments,
+                            fabushi_harness::miniapp::DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES,
+                        );
+                        shell.launch_miniapp_for_webmcp(cmd_owned, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+        true
     }
 
     pub fn launch_miniapp_for_webmcp(

@@ -7,9 +7,9 @@ use std::collections::BTreeSet;
 
 use chrono::Utc;
 use fabushi_harness::apps::{
-    AiToolContribution, AppTrustTier, FABUSHI_APP_URI_SCHEME, FABUSHI_HOST_PROTOCOL_V1,
-    FabushiAppManifestV1, HostBridgeRequest, InstalledAppRecord, InstalledAppStatus,
-    InstallerError, parse_fabushi_app_uri,
+    AiToolContribution, AiToolExecutionMode, AppTrustTier, FABUSHI_APP_URI_SCHEME,
+    FABUSHI_HOST_PROTOCOL_V1, FabushiAppManifestV1, HostBridgeRequest, InstalledAppRecord,
+    InstalledAppStatus, InstallerError, parse_fabushi_app_uri,
 };
 use fabushi_harness::miniapp::{
     extract_canonical_origin, is_valid_tool_name, sanitize_untrusted_text,
@@ -773,6 +773,18 @@ fn synthesize_fapp_capability_manifest(
     if rec.manifest.contributions.ai_tools.is_empty() {
         return None;
     }
+    let has_logic_wasm = rec
+        .manifest
+        .entry
+        .logic_wasm
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_web_index = rec
+        .manifest
+        .entry
+        .web_index
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     let mut tools = Vec::with_capacity(rec.manifest.contributions.ai_tools.len());
     for ai_tool in &rec.manifest.contributions.ai_tools {
         let name = ai_tool.name.trim();
@@ -793,6 +805,27 @@ fn synthesize_fapp_capability_manifest(
             MiniAppApprovalPolicy::ConfirmOnce
         } else {
             MiniAppApprovalPolicy::Never
+        };
+        let requires_ui = ai_tool.requires_ui.unwrap_or(false);
+        let exec_mode = ai_tool
+            .execution_mode
+            .unwrap_or(AiToolExecutionMode::Auto);
+        let execution_surface = if !has_logic_wasm
+            || requires_ui
+            || exec_mode == AiToolExecutionMode::WebMcpOnly
+        {
+            MiniAppExecutionSurface::WebMcp
+        } else if !has_web_index || exec_mode == AiToolExecutionMode::WasmOnly {
+            MiniAppExecutionSurface::HeadlessWasm
+        } else {
+            MiniAppExecutionSurface::Hybrid
+        };
+        let ui_mode = if execution_surface == MiniAppExecutionSurface::HeadlessWasm
+            || (execution_surface == MiniAppExecutionSurface::Hybrid && read_only)
+        {
+            MiniAppUiMode::Silent
+        } else {
+            MiniAppUiMode::Pip
         };
         let input_schema = if ai_tool.input_schema.is_object() {
             ai_tool.input_schema.clone()
@@ -817,8 +850,8 @@ fn synthesize_fapp_capability_manifest(
                 open_world: false,
                 requires_approval,
             },
-            execution_surface: MiniAppExecutionSurface::WebMcp,
-            ui_mode: MiniAppUiMode::Pip,
+            execution_surface,
+            ui_mode,
             intents: Vec::new(),
             examples: Vec::new(),
             server_action_path: None,

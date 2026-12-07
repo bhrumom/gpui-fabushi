@@ -13,6 +13,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub use super::wasm_interp::DeterministicWasmInterpreter;
+pub use super::wasmi_backend::{
+    DEFAULT_WASMI_MODULE_CACHE_CAP, MAX_WASM_RESULT_BYTES, WasmiModuleCache, WasmiSandboxBackend,
+};
 
 /// Default hard resource bounds for `.fapp` WASM modules.
 pub const DEFAULT_WASM_MAX_MODULE_BYTES: usize = 16 * 1024 * 1024;
@@ -22,6 +25,12 @@ pub const DEFAULT_WASM_MAX_EXPORTS: usize = 4_096;
 pub const DEFAULT_WASM_DEFAULT_FUEL: u64 = 100_000;
 pub const DEFAULT_WASM_MAX_CALL_DEPTH: usize = 64;
 pub const WASM_PAGE_BYTES: usize = 65_536;
+
+/// Resource bounds tuned for full Rust `wasm32-unknown-unknown` headless `.fapp` tool invocations
+/// (e.g. `serde_json` + streaming file handles under zero-JIT `wasmi`).
+pub const DEFAULT_HEADLESS_WASM_FUEL: u64 = 50_000_000;
+pub const DEFAULT_HEADLESS_WASM_MAX_CALL_DEPTH: usize = 512;
+pub const DEFAULT_HEADLESS_WASM_MAX_MEMORY_PAGES: u32 = 512; // 32 MiB linear memory
 
 /// Allowed WASM import module namespaces for portable `.fapp` logic plugins.
 pub const ALLOWED_WASM_IMPORT_MODULES: &[&str] = &["fabushi_host", "env", "wbg", "__wbindgen_placeholder__"];
@@ -91,6 +100,25 @@ impl Default for WasmSandboxLimits {
     }
 }
 
+impl WasmSandboxLimits {
+    /// Preset sized for full Rust `wasm32-unknown-unknown` headless `.fapp` tool invocations
+    /// (50M fuel, 512 call depth, 32 MiB linear memory, `"fabushi_host"` import namespace).
+    pub fn for_headless_tool() -> Self {
+        Self {
+            max_module_bytes: DEFAULT_WASM_MAX_MODULE_BYTES,
+            max_memory_pages: DEFAULT_HEADLESS_WASM_MAX_MEMORY_PAGES,
+            max_functions: DEFAULT_WASM_MAX_FUNCTIONS,
+            max_exports: DEFAULT_WASM_MAX_EXPORTS,
+            fuel_budget: DEFAULT_HEADLESS_WASM_FUEL,
+            max_call_depth: DEFAULT_HEADLESS_WASM_MAX_CALL_DEPTH,
+            allowed_import_modules: ALLOWED_WASM_IMPORT_MODULES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WasmValType {
@@ -152,6 +180,8 @@ pub struct ValidatedWasmModule {
     pub max_memory_pages: Option<u32>,
     #[serde(skip)]
     pub(super) code_bodies: Vec<ParsedCodeBody>,
+    #[serde(skip)]
+    pub(super) raw_bytes: Arc<Vec<u8>>,
 }
 
 impl ValidatedWasmModule {
@@ -199,6 +229,17 @@ impl Default for WasmLogicRuntime {
 
 impl WasmLogicRuntime {
     pub fn new(limits: WasmSandboxLimits) -> Self {
+        Self::with_wasmi(limits)
+    }
+
+    pub fn with_wasmi(limits: WasmSandboxLimits) -> Self {
+        Self {
+            limits,
+            backend: Arc::new(WasmiSandboxBackend::default()),
+        }
+    }
+
+    pub fn with_deterministic_interpreter(limits: WasmSandboxLimits) -> Self {
         Self {
             limits,
             backend: Arc::new(DeterministicWasmInterpreter),
@@ -452,6 +493,7 @@ pub fn validate_wasm_module(
         initial_memory_pages,
         max_memory_pages,
         code_bodies,
+        raw_bytes: Arc::new(bytes.to_vec()),
     })
 }
 

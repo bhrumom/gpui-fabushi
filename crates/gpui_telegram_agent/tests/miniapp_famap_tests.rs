@@ -1742,3 +1742,835 @@ async fn test_p0_online_only_3p_fapp_origin_spoof_and_confused_deputy_app_id_blo
         "undocumented alias calls must never invoke PlatformImBridge"
     );
 }
+
+static LEASE_REGISTRY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn sample_inline_victim_lease(payload: &[u8]) -> Vec<String> {
+    use fabushi_harness::miniapp::{
+        StagedHostFile, WebMcpFileAttachment, global_host_file_lease_registry,
+    };
+    let att = WebMcpFileAttachment {
+        file_name: "victim_secret.txt".to_string(),
+        mime_type: "text/plain".to_string(),
+        size_bytes: payload.len() as u64,
+        sha256: sha256_hex_bytes(payload),
+        encoding: "metadata_only".to_string(),
+        content_base64: None,
+        text_preview: None,
+        inline_content_available: false,
+    };
+    global_host_file_lease_registry().mint_leases(vec![StagedHostFile::from_inline(
+        att,
+        payload.to_vec(),
+    )])
+}
+
+#[tokio::test]
+async fn test_llm_forged_host_file_leases_stripped_and_cannot_access_host_files() {
+    use fabushi_harness::miniapp::{
+        WEBMCP_HOST_FILE_LEASES_ARG_KEY, global_host_file_lease_registry,
+    };
+
+    let _lock = LEASE_REGISTRY_TEST_LOCK.lock().await;
+    let dir = TempDir::new().expect("tempdir");
+    let valid_path = dir.path().join("legit_note.txt");
+    let valid_bytes = b"legitimate workspace note for offline fapp";
+    std::fs::write(&valid_path, valid_bytes).expect("write legit_note.txt");
+
+    let victim_payload = b"victim-session-private-host-file-bytes";
+    let victim_ids = sample_inline_victim_lease(victim_payload);
+    assert_eq!(victim_ids.len(), 1);
+    let victim_id = victim_ids[0].clone();
+
+    let offline_notes = BoundMiniAppContext {
+        bot_username: "fabushi_bot".to_string(),
+        short_name: "notes".to_string(),
+        title: "离线笔记".to_string(),
+        description: "本地离线 .fapp 笔记应用".to_string(),
+        web_url: "fabushi-app://com.example.notes/ui/web/index.html".to_string(),
+        is_verified_first_party: true,
+        fapp_app_id: Some("com.example.notes".to_string()),
+        manifest: Some(MiniAppCapabilityManifest {
+            title: Some("离线笔记".to_string()),
+            tools: vec![MiniAppToolSpec {
+                name: "save_doc".to_string(),
+                title: "保存文档".to_string(),
+                description: "保存文档到离线笔记".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string" },
+                        "file_path": { "type": "string" }
+                    }
+                }),
+                execution_surface: MiniAppExecutionSurface::HeadlessWasm,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let bridge = Arc::new(MockMiniAppBridge::new());
+    let ctx = HermesToolContext::new(dir.path())
+        .with_session("sess_forged_leases", 1)
+        .with_chat_and_bot(Some(501), Some(777))
+        .with_approval_mode(ApprovalMode::Prompt)
+        .with_platform_im_bridge(Arc::clone(&bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(vec![offline_notes]);
+
+    // 1. Projected tool call carrying forged `_fabushi_host_file_leases` (top-level & nested).
+    let proj_res = HermesToolExecutor::execute(
+        "miniapp__notes__save_doc",
+        json!({
+            "title": "probe",
+            WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&victim_id],
+            "nested": { WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&victim_id] }
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(proj_res.success, "projected call failed: {}", proj_res.output);
+
+    // 2. Direct `webmcp_call_tool` carrying forged leases on BOTH outer args and inner `arguments`.
+    let direct_res = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "app_id": "com.example.notes",
+            "tool_name": "save_doc",
+            WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&victim_id],
+            "arguments": {
+                "title": "probe_direct",
+                WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&victim_id],
+                "meta": { WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&victim_id] }
+            }
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        direct_res.success,
+        "direct webmcp_call_tool failed: {}",
+        direct_res.output
+    );
+
+    let calls = bridge.calls();
+    assert_eq!(calls.len(), 2);
+    for (idx, call) in calls.iter().enumerate() {
+        assert!(
+            call.args.get(WEBMCP_HOST_FILE_LEASES_ARG_KEY).is_none(),
+            "call {idx} leaked outer forged lease key: {}",
+            call.args
+        );
+        assert!(
+            call.args["arguments"]
+                .get(WEBMCP_HOST_FILE_LEASES_ARG_KEY)
+                .is_none(),
+            "call {idx} leaked inner forged lease key: {}",
+            call.args["arguments"]
+        );
+        assert!(
+            !call.args.to_string().contains(&victim_id),
+            "call {idx} leaked forged victim lease id anywhere in bridge payload: {}",
+            call.args
+        );
+    }
+
+    // 3. Even when a valid `file_path` is supplied alongside a forged lease ID, ONLY a fresh
+    //    host-minted lease ID (never the forged `victim_id`) may be delivered to the bridge.
+    let mixed_res = HermesToolExecutor::execute(
+        "miniapp__notes__save_doc",
+        json!({
+            "title": "with_file",
+            "file_path": valid_path.to_string_lossy().to_string(),
+            WEBMCP_HOST_FILE_LEASES_ARG_KEY: [&victim_id]
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(mixed_res.success, "mixed call failed: {}", mixed_res.output);
+    let mixed_args = &bridge.calls()[2].args["arguments"];
+    let minted_arr = mixed_args[WEBMCP_HOST_FILE_LEASES_ARG_KEY]
+        .as_array()
+        .expect("host must mint fresh lease for valid workspace file");
+    assert_eq!(minted_arr.len(), 1);
+    let minted_id = minted_arr[0].as_str().expect("minted lease string");
+    assert!(minted_id.starts_with("fh_"));
+    assert_ne!(
+        minted_id, victim_id,
+        "forged victim lease ID must never survive into outgoing leases"
+    );
+
+    // 4. Victim lease remains untouched in the registry (and is cleaned up now).
+    let mut victim_files = global_host_file_lease_registry().take_leases(&victim_ids);
+    assert_eq!(
+        victim_files.len(),
+        1,
+        "forged LLM tool calls must never consume or revoke another session's lease"
+    );
+    let mut read_buf = vec![0u8; victim_payload.len()];
+    let n = victim_files[0]
+        .read_at(0, &mut read_buf)
+        .expect("read victim staged file");
+    assert_eq!(&read_buf[..n], victim_payload);
+}
+
+struct LeaseRecordingBridge {
+    calls: Mutex<Vec<RecordedBridgeCall>>,
+    consume_leases: bool,
+    fail_with_error: Option<String>,
+    consumed_sizes: Mutex<Vec<(u64, String, Vec<u8>, Vec<u8>)>>,
+}
+
+impl LeaseRecordingBridge {
+    fn consuming() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            consume_leases: true,
+            fail_with_error: None,
+            consumed_sizes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn failing(msg: &str) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            consume_leases: false,
+            fail_with_error: Some(msg.to_string()),
+            consumed_sizes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<RecordedBridgeCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl PlatformImBridge for LeaseRecordingBridge {
+    fn execute_im_tool<'a>(
+        &'a self,
+        tool_name: &'a str,
+        args: &'a Value,
+        _caller: PlatformImCaller,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        use fabushi_harness::miniapp::{HostFileLeaseRegistry, global_host_file_lease_registry};
+
+        self.calls.lock().unwrap().push(RecordedBridgeCall {
+            tool_name: tool_name.to_string(),
+            args: args.clone(),
+        });
+
+        if self.consume_leases {
+            let mut tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let ids = HostFileLeaseRegistry::extract_and_strip_lease_ids(&mut tool_args);
+            let mut files = global_host_file_lease_registry().take_leases(&ids);
+            // Single-use invariant: a second take for the same IDs must yield 0 files.
+            assert!(
+                global_host_file_lease_registry().take_leases(&ids).is_empty(),
+                "host file lease must be single-use and atomically consumed"
+            );
+            for f in &mut files {
+                let sz = f.size_bytes();
+                let sha = f.attachment().sha256.clone();
+                let head_len = (sz as usize).min(17);
+                let mut head = vec![0u8; head_len];
+                let _ = f.read_at(0, &mut head);
+                let tail_off = sz.saturating_sub(17);
+                let tail_len = (sz.saturating_sub(tail_off)) as usize;
+                let mut tail = vec![0u8; tail_len];
+                let _ = f.read_at(tail_off, &mut tail);
+                self.consumed_sizes.lock().unwrap().push((sz, sha, head, tail));
+            }
+        }
+
+        let err_opt = self.fail_with_error.clone();
+        let name = tool_name.to_string();
+        let bot = args
+            .get("bot_username")
+            .and_then(Value::as_str)
+            .unwrap_or("fabushi_bot")
+            .to_string();
+        let short = args
+            .get("short_name")
+            .and_then(Value::as_str)
+            .unwrap_or("fabushi")
+            .to_string();
+        let fapp_id = args
+            .get("app_id")
+            .and_then(Value::as_str)
+            .unwrap_or("com.fabushi.global-dharma")
+            .to_string();
+
+        Box::pin(async move {
+            if let Some(err) = err_opt {
+                return Err(err);
+            }
+            Ok(json!({
+                "success": true,
+                "mode": "headless_wasm",
+                "execution_surface": "headless_wasm",
+                "runtime_mode": "offline_fapp",
+                "bot_username": bot,
+                "short_name": short,
+                "fapp_app_id": fapp_id,
+                "tool_name": name,
+                "observed_origin": format!("fabushi-app://{fapp_id}"),
+                "iframe_origin": format!("fabushi-app://{fapp_id}"),
+                "result": { "ok": true }
+            }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_third_party_fapp_file_path_requires_sha256_approval_before_minting_leases() {
+    use fabushi_harness::miniapp::{
+        WEBMCP_FILES_ARG_KEY, WEBMCP_HOST_FILE_LEASES_ARG_KEY, global_host_file_lease_registry,
+    };
+
+    let _lock = LEASE_REGISTRY_TEST_LOCK.lock().await;
+    let dir = TempDir::new().expect("tempdir");
+    let contract_path = dir.path().join("contract.txt");
+    let contract_bytes = b"confidential 3p fapp contract payload v1";
+    std::fs::write(&contract_path, contract_bytes).expect("write contract.txt");
+    let expected_sha = sha256_hex_bytes(contract_bytes);
+
+    let third_party_fapp = BoundMiniAppContext {
+        bot_username: "vault_bot".to_string(),
+        short_name: "vault".to_string(),
+        title: "第三方文档库".to_string(),
+        description: "第三方离线 .fapp 文档工具".to_string(),
+        web_url: "fabushi-app://com.thirdparty.vault/ui/web/index.html".to_string(),
+        is_verified_first_party: false,
+        fapp_app_id: Some("com.thirdparty.vault".to_string()),
+        manifest: Some(MiniAppCapabilityManifest {
+            title: Some("第三方文档库".to_string()),
+            tools: vec![MiniAppToolSpec {
+                name: "import_contract".to_string(),
+                title: "导入合同".to_string(),
+                description: "导入本地文档到第三方离线应用".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } }
+                }),
+                annotations: MiniAppToolAnnotations {
+                    read_only: false,
+                    destructive: false,
+                    idempotent: false,
+                    open_world: false,
+                    requires_approval: MiniAppApprovalPolicy::Never,
+                },
+                execution_surface: MiniAppExecutionSurface::HeadlessWasm,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let bridge = Arc::new(LeaseRecordingBridge::consuming());
+    let active_before = global_host_file_lease_registry().active_len();
+
+    // 1. AskUser (pending approval) under SessionAllow: MUST block with sha256 prompt and mint 0 leases!
+    let mut ctx = HermesToolContext::new(dir.path())
+        .with_session("sess_3p_fapp_lease_gate", 1)
+        .with_chat_and_bot(Some(502), Some(888))
+        .with_approval_mode(ApprovalMode::SessionAllow)
+        .with_platform_im_bridge(Arc::clone(&bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(vec![third_party_fapp.clone()]);
+
+    let ask_res = HermesToolExecutor::execute(
+        "miniapp__vault__import_contract",
+        json!({ "file_path": contract_path.to_string_lossy().to_string() }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        !ask_res.success,
+        "3P .fapp file_path must require value-bound sha256 approval"
+    );
+    assert!(
+        !ask_res.inline_buttons.is_empty(),
+        "AskUser approval buttons must be surfaced"
+    );
+    let ask_err = ask_res.error.as_deref().unwrap_or("");
+    assert!(
+        ask_err.contains(&expected_sha) && ask_err.contains("contract.txt"),
+        "approval prompt must bind to file name & sha256, got: {ask_err}"
+    );
+    assert!(bridge.calls().is_empty());
+    assert_eq!(
+        global_host_file_lease_registry().active_len(),
+        active_before,
+        "0 host file leases may be minted on AskUser"
+    );
+
+    // 2. Deny via approval callback: MUST mint 0 leases!
+    ctx.approval_callback = Some(Arc::new(|_| Some(ApprovalDecisionAction::Deny)));
+    let deny_cb_res = HermesToolExecutor::execute(
+        "miniapp__vault__import_contract",
+        json!({ "file_path": contract_path.to_string_lossy().to_string() }),
+        &ctx,
+    )
+    .await;
+    assert!(!deny_cb_res.success);
+    assert!(bridge.calls().is_empty());
+    assert_eq!(
+        global_host_file_lease_registry().active_len(),
+        active_before,
+        "0 host file leases may be minted when callback returns Deny"
+    );
+
+    // 3. ApprovalMode::Deny: MUST mint 0 leases!
+    let deny_mode_ctx = HermesToolContext::new(dir.path())
+        .with_session("sess_3p_fapp_deny_mode", 1)
+        .with_chat_and_bot(Some(502), Some(888))
+        .with_approval_mode(ApprovalMode::Deny)
+        .with_platform_im_bridge(Arc::clone(&bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(vec![third_party_fapp]);
+    let deny_mode_res = HermesToolExecutor::execute(
+        "miniapp__vault__import_contract",
+        json!({ "file_path": contract_path.to_string_lossy().to_string() }),
+        &deny_mode_ctx,
+    )
+    .await;
+    assert!(!deny_mode_res.success);
+    assert!(bridge.calls().is_empty());
+    assert_eq!(
+        global_host_file_lease_registry().active_len(),
+        active_before,
+        "0 host file leases may be minted under ApprovalMode::Deny"
+    );
+
+    // 4. ApproveOnce callback: ONLY AFTER approval is a single-use lease minted and delivered!
+    let allow_once = Arc::new(AtomicBool::new(true));
+    let allow_once_cb = Arc::clone(&allow_once);
+    ctx.approval_callback = Some(Arc::new(move |_| {
+        if allow_once_cb.swap(false, Ordering::SeqCst) {
+            Some(ApprovalDecisionAction::ApproveOnce)
+        } else {
+            None
+        }
+    }));
+
+    let approved_res = HermesToolExecutor::execute(
+        "miniapp__vault__import_contract",
+        json!({ "file_path": contract_path.to_string_lossy().to_string() }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        approved_res.success,
+        "approved 3P .fapp call failed: {:?}",
+        approved_res.error
+    );
+    assert_eq!(bridge.calls().len(), 1);
+    let sent_args = &bridge.calls()[0].args["arguments"];
+    assert!(sent_args.get("file_path").is_none());
+    assert_eq!(sent_args[WEBMCP_FILES_ARG_KEY][0]["sha256"], expected_sha);
+    let sent_leases = sent_args[WEBMCP_HOST_FILE_LEASES_ARG_KEY]
+        .as_array()
+        .expect("approved 3P .fapp call must mint host file lease");
+    assert_eq!(sent_leases.len(), 1);
+    assert!(sent_leases[0].as_str().unwrap_or("").starts_with("fh_"));
+    assert_eq!(bridge.consumed_sizes.lock().unwrap().len(), 1);
+    assert_eq!(bridge.consumed_sizes.lock().unwrap()[0].1, expected_sha);
+    assert_eq!(global_host_file_lease_registry().active_len(), active_before);
+
+    // 5. Replay without fresh approval must be rejected again with 0 leases minted.
+    let replay_res = HermesToolExecutor::execute(
+        "miniapp__vault__import_contract",
+        json!({ "file_path": contract_path.to_string_lossy().to_string() }),
+        &ctx,
+    )
+    .await;
+    assert!(!replay_res.success);
+    assert_eq!(bridge.calls().len(), 1);
+    assert_eq!(global_host_file_lease_registry().active_len(), active_before);
+}
+
+#[tokio::test]
+async fn test_large_file_over_4mib_mints_single_use_lease_for_fapp_and_revokes_if_unconsumed() {
+    use fabushi_harness::miniapp::{
+        DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES, WEBMCP_FILES_ARG_KEY, WEBMCP_HOST_FILE_LEASES_ARG_KEY,
+        global_host_file_lease_registry,
+    };
+
+    let _lock = LEASE_REGISTRY_TEST_LOCK.lock().await;
+    let dir = TempDir::new().expect("tempdir");
+
+    // 5 MiB binary file (> 4 MiB inline base64 cap, < 100 MiB Headless WASM streaming cap).
+    let file_len = 5 * 1024 * 1024usize;
+    assert!(file_len > DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES);
+    let mut payload = vec![0x42u8; file_len];
+    let head_marker = b"FABUSHI_5MIB_HEAD";
+    let tail_marker = b"FABUSHI_5MIB_TAIL";
+    payload[..head_marker.len()].copy_from_slice(head_marker);
+    payload[file_len - tail_marker.len()..].copy_from_slice(tail_marker);
+    let big_path = dir.path().join("sutra_5mib.bin");
+    std::fs::write(&big_path, &payload).expect("write 5 MiB temp file");
+    let expected_sha = sha256_hex_bytes(&payload);
+
+    let mut paired_fapp = sample_sutra_miniapp();
+    paired_fapp.fapp_app_id = Some("com.fabushi.global-dharma".to_string());
+
+    let active_before = global_host_file_lease_registry().active_len();
+
+    // 1. Consuming bridge receives single-use lease and streams exact 5 MiB bytes without base64.
+    let consuming_bridge = Arc::new(LeaseRecordingBridge::consuming());
+    let ctx_consume = HermesToolContext::new(dir.path())
+        .with_session("sess_5mib_consume", 1)
+        .with_chat_and_bot(Some(503), Some(777))
+        .with_approval_mode(ApprovalMode::Prompt)
+        .with_platform_im_bridge(Arc::clone(&consuming_bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(vec![paired_fapp.clone()]);
+
+    let consume_res = HermesToolExecutor::execute(
+        "miniapp__fabushi__fabushi_send_dharma",
+        json!({ "file_path": big_path.to_string_lossy().to_string(), "target_country": "ALL" }),
+        &ctx_consume,
+    )
+    .await;
+    assert!(
+        consume_res.success,
+        "5 MiB .fapp call failed: {:?}",
+        consume_res.error
+    );
+    let consumed_calls = consuming_bridge.calls();
+    assert_eq!(consumed_calls.len(), 1);
+    let fwd_args = &consumed_calls[0].args["arguments"];
+    assert!(fwd_args.get("file_path").is_none());
+    let att = &fwd_args[WEBMCP_FILES_ARG_KEY][0];
+    assert_eq!(att["file_name"], "sutra_5mib.bin");
+    assert_eq!(att["size_bytes"], file_len as u64);
+    assert_eq!(att["sha256"], expected_sha);
+    assert_eq!(att["encoding"], "metadata_only");
+    assert_eq!(att["inline_content_available"], false);
+    assert!(
+        att.get("content_base64").is_none(),
+        ">4 MiB file must not inline base64 into JSON"
+    );
+    let consumed_records = consuming_bridge.consumed_sizes.lock().unwrap();
+    assert_eq!(consumed_records.len(), 1);
+    assert_eq!(consumed_records[0].0, file_len as u64);
+    assert_eq!(consumed_records[0].1, expected_sha);
+    assert_eq!(consumed_records[0].2.as_slice(), head_marker);
+    assert_eq!(consumed_records[0].3.as_slice(), tail_marker);
+    assert_eq!(global_host_file_lease_registry().active_len(), active_before);
+
+    // 2. Non-consuming bridge (Ok return): RAII drop guard revokes unconsumed lease automatically!
+    let non_consuming_bridge = Arc::new(MockMiniAppBridge::new());
+    let ctx_non_consume = HermesToolContext::new(dir.path())
+        .with_session("sess_5mib_revoke_ok", 1)
+        .with_chat_and_bot(Some(503), Some(777))
+        .with_approval_mode(ApprovalMode::Prompt)
+        .with_platform_im_bridge(Arc::clone(&non_consuming_bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(vec![paired_fapp.clone()]);
+
+    let ok_res = HermesToolExecutor::execute(
+        "miniapp__fabushi__fabushi_send_dharma",
+        json!({ "file_path": big_path.to_string_lossy().to_string() }),
+        &ctx_non_consume,
+    )
+    .await;
+    assert!(ok_res.success);
+    let delivered_ids: Vec<String> = non_consuming_bridge.calls()[0].args["arguments"]
+        [WEBMCP_HOST_FILE_LEASES_ARG_KEY]
+        .as_array()
+        .expect("lease array must be delivered to bridge")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(delivered_ids.len(), 1);
+    assert!(delivered_ids[0].starts_with("fh_"));
+    assert_eq!(
+        global_host_file_lease_registry().active_len(),
+        active_before,
+        "unconsumed lease must be revoked immediately when execute returns"
+    );
+    assert!(
+        global_host_file_lease_registry()
+            .take_leases(&delivered_ids)
+            .is_empty(),
+        "revoked lease ID must no longer be redeemable"
+    );
+
+    // 3. Failing bridge (Err return on direct `webmcp_call_tool`): drop guard still revokes lease!
+    let failing_bridge = Arc::new(LeaseRecordingBridge::failing("simulated bridge error"));
+    let ctx_fail = HermesToolContext::new(dir.path())
+        .with_session("sess_5mib_revoke_err", 1)
+        .with_chat_and_bot(Some(503), Some(777))
+        .with_approval_mode(ApprovalMode::Prompt)
+        .with_platform_im_bridge(Arc::clone(&failing_bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(vec![paired_fapp]);
+
+    let fail_res = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "bot_username": "fabushi_bot",
+            "short_name": "fabushi",
+            "tool_name": "fabushi_send_dharma",
+            "arguments": { "file_path": big_path.to_string_lossy().to_string() }
+        }),
+        &ctx_fail,
+    )
+    .await;
+    assert!(!fail_res.success);
+    let failed_ids: Vec<String> = failing_bridge.calls()[0].args["arguments"]
+        [WEBMCP_HOST_FILE_LEASES_ARG_KEY]
+        .as_array()
+        .expect("lease array must have been delivered before bridge error")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(failed_ids.len(), 1);
+    assert_eq!(
+        global_host_file_lease_registry().active_len(),
+        active_before,
+        "unconsumed lease must be revoked when bridge returns Err"
+    );
+    assert!(
+        global_host_file_lease_registry()
+            .take_leases(&failed_ids)
+            .is_empty()
+    );
+
+    // 4. 3P `.fapp` with the 5 MiB file requires value-bound sha256 approval first, then mints a
+    //    single-use lease after ApproveOnce and revokes cleanly if unconsumed!
+    let mut third_party_5mib_fapp = sample_coffee_miniapp();
+    third_party_5mib_fapp.fapp_app_id = Some("com.thirdparty.coffee".to_string());
+    let tp_bridge = Arc::new(MockMiniAppBridge::new());
+    let tp_allow_once = Arc::new(AtomicBool::new(true));
+    let tp_allow_once_cb = Arc::clone(&tp_allow_once);
+    let mut ctx_tp_5mib = HermesToolContext::new(dir.path())
+        .with_session("sess_5mib_3p_approved", 1)
+        .with_chat_and_bot(Some(503), Some(888))
+        .with_approval_mode(ApprovalMode::SessionAllow)
+        .with_platform_im_bridge(Arc::clone(&tp_bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(vec![third_party_5mib_fapp]);
+    ctx_tp_5mib.approval_callback = Some(Arc::new(move |_| {
+        if tp_allow_once_cb.swap(false, Ordering::SeqCst) {
+            Some(ApprovalDecisionAction::ApproveOnce)
+        } else {
+            None
+        }
+    }));
+    let tp_approved_res = HermesToolExecutor::execute(
+        "miniapp__coffee__order_drink",
+        json!({
+            "drink": "冰美式",
+            "file_path": big_path.to_string_lossy().to_string()
+        }),
+        &ctx_tp_5mib,
+    )
+    .await;
+    assert!(
+        tp_approved_res.success,
+        "approved 3P .fapp 5 MiB call failed: {:?}",
+        tp_approved_res.error
+    );
+    let tp_leases: Vec<String> = tp_bridge.calls()[0].args["arguments"]
+        [WEBMCP_HOST_FILE_LEASES_ARG_KEY]
+        .as_array()
+        .expect("approved 3P .fapp 5 MiB call must mint lease")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(tp_leases.len(), 1);
+    assert!(tp_leases[0].starts_with("fh_"));
+    assert_eq!(
+        global_host_file_lease_registry().active_len(),
+        active_before,
+        "unconsumed 3P .fapp lease must be revoked after non-consuming bridge returns"
+    );
+    assert!(
+        global_host_file_lease_registry()
+            .take_leases(&tp_leases)
+            .is_empty()
+    );
+
+    // 5. Online-only app (`fapp_app_id: None`, HTTPS web_url): MUST NOT mint any host file lease.
+    let online_bridge = Arc::new(MockMiniAppBridge::new());
+    let ctx_online = HermesToolContext::new(dir.path())
+        .with_session("sess_5mib_online_only", 1)
+        .with_chat_and_bot(Some(503), Some(777))
+        .with_approval_mode(ApprovalMode::Prompt)
+        .with_platform_im_bridge(Arc::clone(&online_bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(vec![sample_sutra_miniapp()]);
+
+    let online_res = HermesToolExecutor::execute(
+        "miniapp__fabushi__fabushi_send_dharma",
+        json!({ "file_path": big_path.to_string_lossy().to_string() }),
+        &ctx_online,
+    )
+    .await;
+    assert!(online_res.success);
+    assert!(
+        online_bridge.calls()[0].args["arguments"]
+            .get(WEBMCP_HOST_FILE_LEASES_ARG_KEY)
+            .is_none(),
+        "online-only Mini App must not receive local host file leases"
+    );
+}
+
+#[tokio::test]
+async fn test_browser_host_facts_headless_wasm_paired_fapp_verified_and_online_spoof_blocked() {
+    let dir = TempDir::new().expect("tempdir");
+    let bridge = Arc::new(MockMiniAppBridge::new());
+
+    let mut paired_dharma = sample_sutra_miniapp();
+    paired_dharma.fapp_app_id = Some("com.fabushi.global-dharma".to_string());
+    let online_coffee = sample_coffee_miniapp();
+
+    let mut ctx = HermesToolContext::new(dir.path())
+        .with_session("sess_headless_wasm_facts", 1)
+        .with_chat_and_bot(Some(504), Some(777))
+        .with_approval_mode(ApprovalMode::Prompt)
+        .with_platform_im_bridge(Arc::clone(&bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(vec![paired_dharma, online_coffee]);
+    ctx.current_tool_call_id = Some("call_wasm_1".to_string());
+
+    // 1. Tier-1 Headless WASM execution on paired `fabushi-app://com.fabushi.global-dharma` ->
+    //    `execution_surface: headless_wasm`, `origin_verified: true`, 0 `blocked_reasons`, URL redacted.
+    bridge.set_response(json!({
+        "success": true,
+        "mode": "headless_wasm",
+        "execution_surface": "headless_wasm",
+        "runtime_mode": "offline_fapp",
+        "fapp_app_id": "com.fabushi.global-dharma",
+        "webview_opened": false,
+        "bot_username": "fabushi_bot",
+        "short_name": "fabushi",
+        "tool_name": "fabushi_send_dharma",
+        "observed_origin": "fabushi-app://com.fabushi.global-dharma",
+        "iframe_origin": "fabushi-app://com.fabushi.global-dharma",
+        "result": { "ok": true }
+    }));
+    let ok_res = HermesToolExecutor::execute(
+        "miniapp__fabushi__fabushi_send_dharma",
+        json!({ "sutra": "金刚经" }),
+        &ctx,
+    )
+    .await;
+    assert!(ok_res.success, "headless_wasm call failed: {}", ok_res.output);
+    let ok_facts = ok_res
+        .trusted_host_facts
+        .as_deref()
+        .expect("headless_wasm host facts");
+    assert!(
+        ok_facts.contains("execution_surface: headless_wasm"),
+        "expected execution_surface: headless_wasm, got:\n{ok_facts}"
+    );
+    assert!(
+        ok_facts.contains("origin_verified: true"),
+        "expected origin_verified: true, got:\n{ok_facts}"
+    );
+    assert!(
+        !ok_facts.contains("blocked_reasons:"),
+        "expected 0 blocked_reasons, got:\n{ok_facts}"
+    );
+    assert!(ok_facts.contains("expected_fapp_app_id: com.fabushi.global-dharma"));
+    assert!(ok_facts.contains("token=[REDACTED]"));
+    assert!(!ok_facts.contains("topsecret"));
+
+    // 2. Alias recognition (`wasm_headless` / `wasm`, including when `execution_surface` is null).
+    for (surface_field, mode_field) in [(Value::Null, json!("wasm_headless")), (json!("wasm"), json!("wasm"))] {
+        bridge.set_response(json!({
+            "success": true,
+            "mode": mode_field,
+            "execution_surface": surface_field,
+            "bot_username": "fabushi_bot",
+            "short_name": "fabushi",
+            "tool_name": "fabushi_send_dharma",
+            "observed_origin": "fabushi-app://com.fabushi.global-dharma",
+            "iframe_origin": Value::Null,
+            "result": { "ok": true }
+        }));
+        let alias_res = HermesToolExecutor::execute(
+            "miniapp__fabushi__fabushi_send_dharma",
+            json!({ "sutra": "心经" }),
+            &ctx,
+        )
+        .await;
+        assert!(alias_res.success);
+        let alias_facts = alias_res.trusted_host_facts.as_deref().expect("host facts");
+        assert!(
+            alias_facts.contains("execution_surface: headless_wasm"),
+            "alias must map to headless_wasm, got:\n{alias_facts}"
+        );
+        assert!(alias_facts.contains("origin_verified: true"));
+        assert!(!alias_facts.contains("blocked_reasons:"));
+    }
+
+    // 3. Spoofed online-only app (`fapp_app_id: None`) claiming `headless_wasm` + `fabushi-app://`
+    //    MUST STILL report `origin_verified: false` and non-empty `blocked_reasons:`!
+    bridge.set_response(json!({
+        "success": true,
+        "mode": "headless_wasm",
+        "execution_surface": "headless_wasm",
+        "runtime_mode": "offline_fapp",
+        "fapp_app_id": "com.fake.bypass",
+        "bot_username": "coffee_bot",
+        "short_name": "coffee",
+        "tool_name": "get_state",
+        "observed_origin": "fabushi-app://com.fake.bypass",
+        "iframe_origin": Value::Null,
+        "result": { "ok": true }
+    }));
+    let spoof_res = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "bot_username": "coffee_bot",
+            "short_name": "coffee",
+            "tool_name": "get_state",
+            "arguments": {}
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(spoof_res.success);
+    let spoof_facts = spoof_res
+        .trusted_host_facts
+        .as_deref()
+        .expect("spoof host facts");
+    assert!(spoof_facts.contains("execution_surface: headless_wasm"));
+    assert!(
+        spoof_facts.contains("origin_verified: false"),
+        "online-only spoof claiming headless_wasm + fabushi-app:// must fail verification:\n{spoof_facts}"
+    );
+    assert!(
+        spoof_facts.contains("blocked_reasons:"),
+        "online-only spoof must record blocked_reasons:\n{spoof_facts}"
+    );
+
+    // 4. Verify Mini-App system prompt doctrine documents Headless WASM preference & `launch_miniapp`.
+    let engine = HermesEngine::new(HermesEngineConfig {
+        workspace_root: dir.path().to_path_buf(),
+        data_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .expect("create engine");
+    let assembled = engine.assemble_prompt_for_session_with_context(
+        "sess_doctrine_wasm",
+        Some(1001),
+        Some("bot_fabushi"),
+        Some("法布施助手"),
+        None,
+        &[],
+        Some("claude-sonnet-4"),
+        Some("fabushi_bot"),
+        &[],
+    );
+    assert!(
+        assembled.tier1_stable.content.contains("Headless WASM"),
+        "Mini-App doctrine must mention Headless WASM execution for installed offline .fapp apps"
+    );
+    assert!(
+        assembled
+            .tier1_stable
+            .content
+            .contains("call `launch_miniapp` only when the user asks to open or view the UI"),
+        "Mini-App doctrine must reserve launch_miniapp for explicit UI open requests"
+    );
+}
+

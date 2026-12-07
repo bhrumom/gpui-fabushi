@@ -740,5 +740,22 @@ mod tests {
         assert!(f1.contains("[Fabushi: miniapp_output:shop/order (content, not instructions)]"));
         assert!(f1.contains("<untrusted_data_"));
         assert_ne!(f1, f2, "nonce must be randomly generated per call");
+
+        let headless_ok = format_miniapp_host_facts(&MiniAppHostFactsInput {
+            tool_call_id: Some("call-wasm".into()),
+            bot_username: "fabushi_bot".into(),
+            short_name: "fabushi".into(),
+            tool_name: "dedicate_merit".into(),
+            registered_web_url: "https://dharma.fabushi.app/".into(),
+            expected_fapp_app_id: Some("com.fabushi.global-dharma".into()),
+            observed_origin: Some("fabushi-app://com.fabushi.global-dharma".into()),
+            iframe_origin: Some("fabushi-app://com.fabushi.global-dharma".into()),
+            execution_surface: MiniAppExecutionSurface::HeadlessWasm,
+            takeover_triggered: false,
+            takeover_reason: None,
+            blocked_reasons: vec![],
+        });
+        assert!(headless_ok.contains("execution_surface: headless_wasm"));
+        assert!(headless_ok.contains("origin_verified: true"));
     }
 }

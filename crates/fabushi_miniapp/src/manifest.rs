@@ -186,7 +186,9 @@ pub fn resolve_country_targets(raw: &str) -> Result<Vec<String>, String> {
             return Ok(vec!["ALL".to_string()]);
         }
 
-        let matched_code = if let Some(c) = country_by_code(&upper) {
+        let matched_code = if crate::countries::country_name_zh_fast(&upper).is_some() {
+            Some(upper)
+        } else if let Some(c) = country_by_code(&upper) {
             Some(c.code.clone())
         } else {
             let seg_lower = seg.to_ascii_lowercase();
@@ -891,20 +893,24 @@ mod tests {
 
         let tools = manifest["tools"].as_array().expect("tools array");
         assert_eq!(tools.len(), 9);
-        for required_tool in [
-            "fabushi_send_dharma",
-            "fabushi_stop_dharma",
-            "fabushi_get_status",
-            "fabushi_list_sutras",
-            "fabushi_read_sutra",
-            "fabushi_start_zen_practice",
-            "fabushi_record_practice",
-            "fabushi_switch_tab",
-            "fabushi_open_sheet",
+        for (required_tool, expected_surface) in [
+            ("fabushi_send_dharma", "hybrid"),
+            ("fabushi_stop_dharma", "hybrid"),
+            ("fabushi_get_status", "hybrid"),
+            ("fabushi_list_sutras", "hybrid"),
+            ("fabushi_read_sutra", "hybrid"),
+            ("fabushi_start_zen_practice", "web_mcp"),
+            ("fabushi_record_practice", "hybrid"),
+            ("fabushi_switch_tab", "web_mcp"),
+            ("fabushi_open_sheet", "web_mcp"),
         ] {
-            assert!(
-                tools.iter().any(|t| t["name"] == required_tool),
-                "missing tool {required_tool}"
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == required_tool)
+                .unwrap_or_else(|| panic!("missing tool {required_tool}"));
+            assert_eq!(
+                tool["execution_surface"], expected_surface,
+                "execution_surface mismatch for {required_tool}"
             );
         }
 

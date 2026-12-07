@@ -14,6 +14,10 @@ REQUIRED_EXPORTS = (
     "memory",
     "wasm_alloc",
     "wasm_dealloc",
+    "fabushi_app_alloc",
+    "fabushi_app_dealloc",
+    "fabushi_app_result_len",
+    "fabushi_app_invoke",
     "fabushi_wasm_init",
     "fabushi_wasm_tick",
     "fabushi_wasm_tick_frame",
@@ -26,6 +30,12 @@ REQUIRED_EXPORTS = (
     "fabushi_wasm_result_len",
     "fabushi_wasm_globe_slices_ptr",
     "fabushi_wasm_set_initial_tab",
+    "fabushi_wasm_list_tools",
+    "fabushi_wasm_invoke_tool",
+    "fabushi_wasm_handle_slash",
+    "fabushi_wasm_export_ui_schema",
+    "fabushi_wasm_export_storage_state",
+    "fabushi_wasm_hydrate_storage_state",
 )
 
 
@@ -112,7 +122,14 @@ def main() -> int:
 
     with open(shell_src, "r", encoding="utf-8") as f:
         html_text = f.read()
-    for token in ("<html", "Telegram.WebApp", "__FABUSHI_TEST_HOOK__", "/api/v1/fabushi-miniapp/app.wasm"):
+    for token in (
+        "<html",
+        "Telegram.WebApp",
+        "__FABUSHI_TEST_HOOK__",
+        "/api/v1/fabushi-miniapp/app.wasm",
+        "fabushi_host",
+        "host.stateInvalidated",
+    ):
         if token not in html_text:
             raise RuntimeError(f"host_shell.html missing required token: {token}")
 

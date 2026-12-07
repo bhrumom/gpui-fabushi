@@ -12,18 +12,20 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
 use fabushi_harness::apps::{
     AiToolContribution, AppDistributionKind, AppPlatform, AppStorageStore, AppSyncDeltaBatch,
     AppTrustTier, CrashDecision, FABUSHI_HOST_API_VERSION, FabushiAppInstaller,
     FabushiAppManifestV1, FabushiHostedAppInstaller, FappVerificationPolicy,
-    FloatingPipContribution, HostAuthPaymentDelegate, HostBridgeDispatcher, HostBridgeRequest,
-    HostBridgeResponse, HostShellAction, HostedInstalledAppRecord, HostedInstallerError,
-    HostedWebBridgeMode, HostedWebOwnershipMode, InstallOptions, InstallOutcome,
-    InstalledAppDesiredState, InstalledAppRecord, InstalledAppStatus, InstallerError,
-    PackageInspectionReport, PermissionDiffReport, RPC_ERR_INVALID_REQUEST, SyncMergeReport,
-    SyncStoreError, VerifiedAsset, validate_manifest, verifying_key_from_hex,
+    FloatingPipContribution, HeadlessWasmOp, HeadlessWasmOutcome, HeadlessWasmToolRequest,
+    HostAuthPaymentDelegate, HostBridgeDispatcher, HostBridgeRequest, HostBridgeResponse,
+    HostShellAction, HostedInstalledAppRecord, HostedInstallerError, HostedWebBridgeMode,
+    HostedWebOwnershipMode, InstallOptions, InstallOutcome, InstalledAppDesiredState,
+    InstalledAppRecord, InstalledAppStatus, InstallerError, PackageInspectionReport,
+    PermissionDiffReport, RPC_ERR_INVALID_REQUEST, SyncMergeReport, SyncStoreError, VerifiedAsset,
+    validate_manifest, verifying_key_from_hex,
 };
 use fabushi_harness::brand::BrandConfigPaths;
 use fabushi_harness::tools::catalog::FabushiToolCatalog;
@@ -179,6 +181,7 @@ pub struct DesktopFappHost {
     pending_auth_scope_consent: Mutex<Option<PendingAuthScopeConsentModal>>,
     pending_native_payment_sheet: Mutex<Option<PendingNativePaymentSheet>>,
     device_id: String,
+    state_revision: AtomicU64,
 }
 
 impl std::fmt::Debug for DesktopFappHost {
@@ -277,6 +280,7 @@ impl DesktopFappHost {
             pending_auth_scope_consent: Mutex::new(None),
             pending_native_payment_sheet: Mutex::new(None),
             device_id: dev_id,
+            state_revision: AtomicU64::new(0),
         };
         let _ = host.sync_contributions_to_tool_catalog();
         Ok(host)
@@ -984,6 +988,61 @@ impl DesktopFappHost {
     /// Drains host-shell UI/chat/workflow actions emitted by `.fapp` RPC calls.
     pub fn drain_shell_actions(&self) -> Vec<HostShellAction> {
         self.dispatcher.drain_shell_actions()
+    }
+
+    /// Returns the monotonic revision counter incremented whenever a Tier-1 Headless WASM call
+    /// mutates shared `.fapp` SQLite state or emits `state_invalidated` / `ai.state`.
+    pub fn current_state_revision(&self) -> u64 {
+        self.state_revision.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when `app_id` is an active installed `.fapp` whose `logic/plugin.wasm`
+    /// is eligible to run `tool_name` headlessly without launching a WebView.
+    pub fn can_invoke_headless_wasm(&self, app_id: &str, tool_name: &str) -> bool {
+        self.dispatcher.can_invoke_tool_headlessly(app_id, tool_name)
+    }
+
+    /// Executes a Tier-1 Headless WASM request (`ai_tool`, `list_tools`, `read_resource`, `slash_command`)
+    /// directly inside Layer-1 `HostBridgeDispatcher`, bumping `state_revision` on state mutations.
+    pub fn try_invoke_headless_wasm(&self, req: HeadlessWasmToolRequest) -> HeadlessWasmOutcome {
+        let outcome = self.dispatcher.invoke_headless_request(req);
+        if let HeadlessWasmOutcome::Executed(ref exec) = outcome {
+            let mutated = exec.state_mutated
+                || exec
+                    .emitted_events
+                    .iter()
+                    .any(|e| e.kind == "state_invalidated" || e.kind == "ai.state");
+            if mutated {
+                self.state_revision.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        outcome
+    }
+
+    /// Lists tools exposed headlessly by an installed `.fapp`'s `logic/plugin.wasm`.
+    pub fn list_headless_tools(&self, app_id: &str) -> HeadlessWasmOutcome {
+        self.dispatcher.invoke_headless_request(HeadlessWasmToolRequest {
+            app_id: app_id.to_string(),
+            op: HeadlessWasmOp::ListTools,
+            tool_name: String::new(),
+            args: serde_json::json!({}),
+            staged_files: Vec::new(),
+            limits: None,
+        })
+    }
+
+    /// Reads a Mini-App resource URI (`miniapp://...`) headlessly through `logic/plugin.wasm`.
+    pub fn read_headless_resource(&self, app_id: &str, uri: &str) -> HeadlessWasmOutcome {
+        self.dispatcher.invoke_headless_request(HeadlessWasmToolRequest {
+            app_id: app_id.to_string(),
+            op: HeadlessWasmOp::ReadResource {
+                uri: uri.to_string(),
+            },
+            tool_name: String::new(),
+            args: serde_json::json!({ "resource_uri": uri }),
+            staged_files: Vec::new(),
+            limits: None,
+        })
     }
 
     /// Synchronizes all active installed apps' AI tools into the shared `FabushiToolCatalog`.

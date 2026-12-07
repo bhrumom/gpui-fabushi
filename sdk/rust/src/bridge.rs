@@ -191,6 +191,22 @@ impl HostBridgeResponse {
     }
 }
 
+/// Canonical event emitted by the host when headless WASM execution mutates shared app storage.
+pub const HOST_EVENT_STATE_INVALIDATED: &str = "host.stateInvalidated";
+
+/// Payload delivered with [`HOST_EVENT_STATE_INVALIDATED`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StateInvalidatedPayload {
+    pub app_id: String,
+    #[serde(default)]
+    pub mutated_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostEvent {
@@ -207,6 +223,13 @@ impl HostEvent {
             event: event.into(),
             payload,
         }
+    }
+
+    pub fn state_invalidated(payload: StateInvalidatedPayload) -> Self {
+        Self::new(
+            HOST_EVENT_STATE_INVALIDATED,
+            serde_json::to_value(payload).unwrap_or_else(|_| json!({})),
+        )
     }
 }
 

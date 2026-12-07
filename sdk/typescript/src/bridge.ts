@@ -80,15 +80,26 @@ export type HostBridgeMethod =
   | 'payments.getOrderStatus'
   | 'payments.requestSubscription';
 
+export const HOST_EVENT_STATE_INVALIDATED = 'host.stateInvalidated' as const;
+
 export type HostEventName =
   | 'host.themeChanged'
   | 'host.viewportChanged'
   | 'host.visibilityChanged'
   | 'host.takeoverChanged'
   | 'host.syncUpdated'
+  | 'host.stateInvalidated'
   | 'host.aiToolInvoke'
   | 'host.invoiceClosed'
   | 'host.authScopeChanged';
+
+export interface StateInvalidatedEventPayload {
+  appId?: string;
+  mutatedKeys?: string[];
+  tool?: string;
+  updatedAtMs?: number;
+  [key: string]: unknown;
+}
 
 export interface HostBridgeRequest<TParams = Record<string, unknown>> {
   protocol: typeof FABUSHI_HOST_PROTOCOL_V1;
@@ -383,10 +394,12 @@ export interface WebMcpFileAttachment {
   mime_type: string;
   size_bytes: number;
   sha256?: string;
-  encoding: 'base64' | 'utf8' | 'metadata_only';
+  encoding: 'base64' | 'utf8' | 'metadata_only' | 'host_handle';
   content_base64?: string | null;
   text_preview?: string | null;
   inline_content_available: boolean;
+  handle_id?: number;
+  streaming_handle_available?: boolean;
 }
 
 export interface WebMcpToolDescriptor {
@@ -509,19 +522,31 @@ function normalizeRawAttachment(raw: Record<string, unknown>): WebMcpFileAttachm
         : textPreview !== null && !contentBase64
           ? 'text/plain; charset=utf-8'
           : 'application/octet-stream';
+  const rawHandleId =
+    typeof raw.handle_id === 'number' && Number.isInteger(raw.handle_id) && raw.handle_id > 0
+      ? raw.handle_id
+      : typeof raw.handleId === 'number' && Number.isInteger(raw.handleId) && raw.handleId > 0
+        ? raw.handleId
+        : undefined;
   const rawEnc = typeof raw.encoding === 'string' ? raw.encoding : '';
-  const encoding: 'base64' | 'utf8' | 'metadata_only' =
-    rawEnc === 'base64' || rawEnc === 'utf8' || rawEnc === 'metadata_only'
+  const encoding: 'base64' | 'utf8' | 'metadata_only' | 'host_handle' =
+    rawEnc === 'base64' || rawEnc === 'utf8' || rawEnc === 'metadata_only' || rawEnc === 'host_handle'
       ? rawEnc
-      : contentBase64
-        ? 'base64'
-        : textPreview !== null
-          ? 'utf8'
-          : 'metadata_only';
+      : rawHandleId !== undefined
+        ? 'host_handle'
+        : contentBase64
+          ? 'base64'
+          : textPreview !== null
+            ? 'utf8'
+            : 'metadata_only';
   const inlineAvailable =
     typeof raw.inline_content_available === 'boolean'
       ? raw.inline_content_available
-      : encoding !== 'metadata_only' && (Boolean(contentBase64) || textPreview !== null);
+      : encoding !== 'metadata_only' && encoding !== 'host_handle' && (Boolean(contentBase64) || textPreview !== null);
+  const streamingHandleAvailable =
+    typeof raw.streaming_handle_available === 'boolean'
+      ? raw.streaming_handle_available
+      : rawHandleId !== undefined;
   const explicitSize =
     typeof raw.size_bytes === 'number' && Number.isFinite(raw.size_bytes) && raw.size_bytes >= 0
       ? Math.round(raw.size_bytes)
@@ -546,6 +571,7 @@ function normalizeRawAttachment(raw: Record<string, unknown>): WebMcpFileAttachm
     content_base64: contentBase64,
     text_preview: textPreview,
     inline_content_available: inlineAvailable,
+    ...(rawHandleId !== undefined ? { handle_id: rawHandleId, streaming_handle_available: streamingHandleAvailable } : {}),
   };
 }
 
@@ -1516,6 +1542,16 @@ export class FabushiHostClient {
 
   off(event: HostEventName | string, listener: EventListener): void {
     this.eventListeners.get(event)?.delete(listener);
+  }
+
+  /**
+   * Subscribes to `host.stateInvalidated` emitted whenever headless WASM execution
+   * mutates shared app storage, so a live WebView can re-hydrate without losing focus.
+   */
+  onStateInvalidated(listener: (payload: StateInvalidatedEventPayload) => void): () => void {
+    return this.on(HOST_EVENT_STATE_INVALIDATED, (payload) => {
+      listener(payload as StateInvalidatedEventPayload);
+    });
   }
 
   private handleIncoming(raw: unknown): void {

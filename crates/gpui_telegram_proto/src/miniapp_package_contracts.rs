@@ -433,6 +433,18 @@ pub struct FloatingPipContribution {
     pub default_height: Option<u32>,
 }
 
+/// Preferred execution mode for an installed `.fapp` AI tool contribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiToolExecutionMode {
+    #[default]
+    Auto,
+    #[serde(alias = "wasmOnly")]
+    WasmOnly,
+    #[serde(alias = "webMcpOnly")]
+    WebMcpOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AiToolContribution {
@@ -446,6 +458,10 @@ pub struct AiToolContribution {
     pub risk_level: String,
     #[serde(default)]
     pub requires_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_ui: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<AiToolExecutionMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -723,6 +739,8 @@ impl FabushiAppManifestV1 {
                 output_schema: a.output_schema,
                 risk_level: a.risk_level,
                 requires_approval: a.requires_approval,
+                requires_ui: None,
+                execution_mode: None,
             })
             .collect();
 
@@ -838,6 +856,8 @@ impl FabushiAppManifestV1 {
                     output_schema: action.output_schema.clone(),
                     risk_level: action.risk_level.clone(),
                     requires_approval: action.requires_approval,
+                    requires_ui: None,
+                    execution_mode: None,
                 });
             }
         }
@@ -1330,6 +1350,8 @@ mod tests {
             output_schema: serde_json::json!({ "type": "object" }),
             risk_level: "low".to_string(),
             requires_approval: false,
+            requires_ui: None,
+            execution_mode: None,
         });
 
         let json = serde_json::to_string(&manifest).expect("serialize manifest");

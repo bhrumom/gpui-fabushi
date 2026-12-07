@@ -156,6 +156,70 @@ describe('fabushi.app/v1 manifest validation', () => {
       description: m.description,
     });
   });
+
+  it('validates optional requiresUi and executionMode on aiTools', () => {
+    const ok = makeValidManifest({
+      contributions: {
+        aiTools: [
+          {
+            name: 'dedicate_merit',
+            description: 'Headless-first offering',
+            inputSchema: { type: 'object' },
+            outputSchema: { type: 'object' },
+            riskLevel: 'low',
+            requiresApproval: false,
+            requiresUi: false,
+            executionMode: 'auto',
+          },
+          {
+            name: 'open_canvas',
+            description: 'Interactive canvas',
+            inputSchema: { type: 'object' },
+            outputSchema: { type: 'object' },
+            riskLevel: 'low',
+            requiresApproval: false,
+            requiresUi: true,
+            executionMode: 'web_mcp_only',
+          },
+        ],
+      },
+    });
+    const okRes = validateManifest(ok);
+    assert.equal(okRes.valid, true, JSON.stringify(okRes.errors));
+
+    const bad = makeValidManifest({
+      contributions: {
+        aiTools: [
+          {
+            name: 'broken_tool',
+            description: 'Invalid execution mode',
+            inputSchema: { type: 'object' },
+            outputSchema: { type: 'object' },
+            riskLevel: 'low',
+            requiresApproval: false,
+            requiresUi: 'yes' as unknown as boolean,
+            executionMode: 'magic' as unknown as 'auto',
+          },
+          {
+            name: 'contradictory_tool',
+            description: 'Requires UI and wasm_only',
+            inputSchema: { type: 'object' },
+            outputSchema: { type: 'object' },
+            riskLevel: 'low',
+            requiresApproval: false,
+            requiresUi: true,
+            executionMode: 'wasm_only',
+          },
+        ],
+      },
+    });
+    const badRes = validateManifest(bad);
+    assert.equal(badRes.valid, false);
+    const paths = badRes.errors.map((e) => e.path);
+    assert.ok(paths.includes('contributions.aiTools[0].requiresUi'));
+    assert.ok(paths.includes('contributions.aiTools[0].executionMode'));
+    assert.ok(paths.includes('contributions.aiTools[1].executionMode'));
+  });
 });
 
 describe('Permission Diff Gate', () => {

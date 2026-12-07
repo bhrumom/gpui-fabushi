@@ -261,12 +261,9 @@ pub fn validate_manifest(manifest: &FabushiAppManifestV1) -> Result<(), Manifest
         }
     }
     for tool in &manifest.contributions.ai_tools {
-        if tool.name.trim().is_empty()
-            || !tool
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
-        {
+        let valid_name = !tool.name.trim().is_empty()
+            && tool.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        if !valid_name {
             return Err(ManifestError::InvalidContribution {
                 field: "contributions.aiTools".to_string(),
                 reason: format!("invalid AI tool name `{}`", tool.name),
@@ -276,6 +273,14 @@ pub fn validate_manifest(manifest: &FabushiAppManifestV1) -> Result<(), Manifest
             return Err(ManifestError::InvalidContribution {
                 field: "contributions.aiTools".to_string(),
                 reason: format!("AI tool `{}` inputSchema must be a JSON object", tool.name),
+            });
+        }
+        if tool.requires_ui == Some(true)
+            && tool.execution_mode == Some(super::manifest::AiToolExecutionMode::WasmOnly)
+        {
+            return Err(ManifestError::InvalidContribution {
+                field: "contributions.aiTools".to_string(),
+                reason: format!("AI tool `{}` cannot combine requiresUi=true with executionMode=wasm_only", tool.name),
             });
         }
     }
@@ -641,46 +646,17 @@ pub fn compute_permission_diff(
     previous: &FabushiAppManifestV1,
     next: &FabushiAppManifestV1,
 ) -> PermissionDiffReport {
-    let old_req: BTreeSet<&str> = previous
-        .capabilities
-        .required
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let old_opt: BTreeSet<&str> = previous
-        .capabilities
-        .optional
-        .iter()
-        .map(String::as_str)
-        .collect();
+    let old_req: BTreeSet<&str> = previous.capabilities.required.iter().map(String::as_str).collect();
+    let old_opt: BTreeSet<&str> = previous.capabilities.optional.iter().map(String::as_str).collect();
     let old_all: BTreeSet<&str> = old_req.union(&old_opt).copied().collect();
 
-    let new_req: BTreeSet<&str> = next
-        .capabilities
-        .required
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let new_opt: BTreeSet<&str> = next
-        .capabilities
-        .optional
-        .iter()
-        .map(String::as_str)
-        .collect();
+    let new_req: BTreeSet<&str> = next.capabilities.required.iter().map(String::as_str).collect();
+    let new_opt: BTreeSet<&str> = next.capabilities.optional.iter().map(String::as_str).collect();
     let new_all: BTreeSet<&str> = new_req.union(&new_opt).copied().collect();
 
-    let added_required: Vec<String> = new_req
-        .difference(&old_req)
-        .map(|s| (*s).to_string())
-        .collect();
-    let added_optional: Vec<String> = new_opt
-        .difference(&old_all)
-        .map(|s| (*s).to_string())
-        .collect();
-    let removed_capabilities: Vec<String> = old_all
-        .difference(&new_all)
-        .map(|s| (*s).to_string())
-        .collect();
+    let added_required: Vec<String> = new_req.difference(&old_req).map(|s| (*s).to_string()).collect();
+    let added_optional: Vec<String> = new_opt.difference(&old_all).map(|s| (*s).to_string()).collect();
+    let removed_capabilities: Vec<String> = old_all.difference(&new_all).map(|s| (*s).to_string()).collect();
 
     let old_hosts: BTreeSet<String> = previous
         .network

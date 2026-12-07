@@ -205,10 +205,12 @@
                   "mime_type": { "type": "string" },
                   "size_bytes": { "type": "integer", "minimum": 0 },
                   "sha256": { "type": "string" },
-                  "encoding": { "type": "string", "enum": ["base64", "utf8", "metadata_only"] },
+                  "encoding": { "type": "string", "enum": ["base64", "utf8", "metadata_only", "host_handle"] },
                   "content_base64": { "type": ["string", "null"] },
                   "text_preview": { "type": ["string", "null"] },
-                  "inline_content_available": { "type": "boolean" }
+                  "inline_content_available": { "type": "boolean" },
+                  "handle_id": { "type": "integer", "minimum": 1 },
+                  "streaming_handle_available": { "type": "boolean" }
                 },
                 "additionalProperties": false
               }
@@ -275,7 +277,9 @@
           }
         },
         "riskLevel": "low",
-        "requiresApproval": false
+        "requiresApproval": false,
+        "requiresUi": false,
+        "executionMode": "auto"
       },
       {
         "name": "stop_dharma",
@@ -295,7 +299,9 @@
           }
         },
         "riskLevel": "low",
-        "requiresApproval": false
+        "requiresApproval": false,
+        "requiresUi": false,
+        "executionMode": "auto"
       },
       {
         "name": "select_country",
@@ -331,7 +337,9 @@
           }
         },
         "riskLevel": "low",
-        "requiresApproval": false
+        "requiresApproval": false,
+        "requiresUi": false,
+        "executionMode": "auto"
       },
       {
         "name": "open_zen_room",
@@ -356,6 +364,10 @@
               "minimum": 0,
               "maximum": 1080,
               "description": "可选记录的念诵遍数增量"
+            },
+            "headless": {
+              "type": "boolean",
+              "description": "是否在无头 WASM 模式下静默执行（默认 false；未指定念诵增量且打开实时禅室时自动回退至 WebMCP 窗口）"
             }
           },
           "additionalProperties": false
@@ -371,7 +383,9 @@
           }
         },
         "riskLevel": "low",
-        "requiresApproval": false
+        "requiresApproval": false,
+        "requiresUi": false,
+        "executionMode": "auto"
       },
       {
         "name": "get_offering_summary",
@@ -401,7 +415,9 @@
           }
         },
         "riskLevel": "low",
-        "requiresApproval": false
+        "requiresApproval": false,
+        "requiresUi": false,
+        "executionMode": "auto"
       }
     ],
     "skills": [

@@ -77,4 +77,15 @@ interface FabushiMobileAppCore {
 
   [Throws=MobileCoreError]
   string record_app_crash(string app_id, string reason);
+
+  [Throws=MobileCoreError]
+  string invoke_headless_tool(
+    string app_id,
+    string tool_name,
+    string args_json,
+    sequence<string> file_paths
+  );
+
+  [Throws=MobileCoreError]
+  string list_headless_tools(string app_id);
 };

@@ -8,13 +8,19 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fabushi_harness::apps::{
+    HeadlessWasmExecutionResult, HeadlessWasmOp, HeadlessWasmOutcome, HeadlessWasmToolRequest,
+    InstalledAppStatus,
+};
 use fabushi_harness::miniapp::{
-    BoundMiniAppContext, MiniAppApprovalPolicy as HarnessApprovalPolicy,
+    BUILTIN_DOM_FALLBACK_TOOLS, BoundMiniAppContext, DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES,
+    HostFileLeaseRegistry, MiniAppApprovalPolicy as HarnessApprovalPolicy,
     MiniAppCapabilityManifest as HarnessCapabilityManifest,
     MiniAppExecutionSurface as HarnessExecutionSurface, MiniAppResourceSpec as HarnessResourceSpec,
     MiniAppRoutingPolicy as HarnessRoutingPolicy,
     MiniAppToolAnnotations as HarnessToolAnnotations, MiniAppToolSpec as HarnessToolSpec,
-    MiniAppUiMode as HarnessUiMode, sanitize_manifest,
+    MiniAppUiMode as HarnessUiMode, WEBMCP_FILES_ARG_KEY, WEBMCP_HOST_FILE_LEASES_ARG_KEY,
+    global_host_file_lease_registry, sanitize_manifest, strip_oversized_inline_content,
 };
 use gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
 use gpui_telegram_agent::hermes::toolsets::{BoxFuture, PlatformImBridge, PlatformImCaller};
@@ -32,9 +38,12 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::components::bots::fapp_host::{
-    fabushi_app_entry_uri, fapp_matches_miniapp, is_fabushi_app_uri, parse_desktop_fapp_uri,
+    DesktopFappHost, fabushi_app_entry_uri, fapp_matches_miniapp, is_fabushi_app_uri,
+    parse_desktop_fapp_uri,
 };
-use crate::views::app_shell::shell_state::{LocalMiniAppBridgeState, miniapp_cache_key};
+use crate::views::app_shell::shell_state::{
+    LocalFappStateInvalidation, LocalMiniAppBridgeState, miniapp_cache_key,
+};
 
 /// Timeout for in-process Local Fabushi Bot WebMCP RPCs (`discover`, `call_tool`, `read_resource`).
 pub const LOCAL_WEBMCP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -58,6 +67,7 @@ fn proto_surface_to_harness(s: ProtoExecutionSurface) -> HarnessExecutionSurface
         ProtoExecutionSurface::WebMcp => HarnessExecutionSurface::WebMcp,
         ProtoExecutionSurface::ServerAction => HarnessExecutionSurface::ServerAction,
         ProtoExecutionSurface::Hybrid => HarnessExecutionSurface::Hybrid,
+        ProtoExecutionSurface::HeadlessWasm => HarnessExecutionSurface::HeadlessWasm,
     }
 }
 
@@ -636,6 +646,73 @@ pub fn strip_privileged_host_fields_from_webmcp_args(val: &mut Value) {
     }
 }
 
+/// Recursively strips `_fabushi_host_file_leases` at any nesting depth inside JSON objects or
+/// arrays, returning all extracted non-empty lease IDs so callers can revoke them immediately.
+pub(crate) fn strip_host_file_leases_recursive(val: &mut Value) -> Vec<String> {
+    fn walk(node: &mut Value, out: &mut Vec<String>) {
+        match node {
+            Value::Object(map) => {
+                if let Some(removed) = map.remove(WEBMCP_HOST_FILE_LEASES_ARG_KEY) {
+                    match removed {
+                        Value::Array(arr) => {
+                            for item in arr {
+                                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                                {
+                                    if !out.iter().any(|existing| existing == s) {
+                                        out.push(s.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed)
+                            {
+                                out.push(trimmed.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for child in map.values_mut() {
+                    walk(child, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items.iter_mut() {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut extracted = Vec::new();
+    walk(val, &mut extracted);
+    extracted
+}
+
+/// Fails closed if any `_fabushi_files` attachment exceeds `browser_policy::MAX_UPLOAD_FILE_BYTES`
+/// (25 MiB) before dispatching over Tier-2 WebMCP WebView.
+pub(crate) fn enforce_tier2_webmcp_file_size_limit(tool_args: &Value) -> Result<(), String> {
+    let Some(files) = tool_args.get(WEBMCP_FILES_ARG_KEY).and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for item in files {
+        let size = item.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+        if size > browser_policy::MAX_UPLOAD_FILE_BYTES {
+            let name = item
+                .get("file_name")
+                .and_then(Value::as_str)
+                .unwrap_or("attachment");
+            return Err(format!(
+                "文件「{name}」大小 ({size} bytes) 超过 WebMCP 浏览器传输上限 ({} bytes)，且当前小程序不支持无头 WASM 流式文件句柄",
+                browser_policy::MAX_UPLOAD_FILE_BYTES
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// In-process `PlatformImBridge` wired into `FabushiBotHost` on Desktop so local Fabushi bots
 /// execute WebMCP tools, read resources, and request human takeover through `AppShell`'s live
 /// PiP `BotAttachWebView` without requiring server-side bot execution.
@@ -1157,6 +1234,166 @@ impl LocalDesktopMiniAppBridge {
         )
     }
 
+    fn is_builtin_dom_fallback_tool(tool_name: &str) -> bool {
+        let clean = tool_name.trim();
+        BUILTIN_DOM_FALLBACK_TOOLS
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(clean))
+    }
+
+    fn tool_explicitly_requires_ui(
+        app: &MiniAppEntry,
+        tool_name: &str,
+        tool_args: &Value,
+        outer_args: &Value,
+    ) -> bool {
+        if outer_args.get("open_in_ui").and_then(Value::as_bool) == Some(true)
+            || tool_args.get("open_in_ui").and_then(Value::as_bool) == Some(true)
+        {
+            return true;
+        }
+        if Self::is_builtin_dom_fallback_tool(tool_name) {
+            return true;
+        }
+        if let Some(manifest) = app.capability_manifest.as_ref() {
+            if let Some(spec) = manifest.tools.iter().find(|t| t.name == tool_name) {
+                if spec.execution_surface == ProtoExecutionSurface::WebMcp {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn extract_all_lease_ids(outer_args: &Value, tool_args: &mut Value) -> Vec<String> {
+        let mut lease_ids = HostFileLeaseRegistry::extract_and_strip_lease_ids(tool_args);
+        // Defense-in-depth (Audit P2): recursively strip any deeply nested `_fabushi_host_file_leases`
+        // keys inside sub-objects/arrays and revoke them immediately without granting file handles.
+        let nested_forged = strip_host_file_leases_recursive(tool_args);
+        if !nested_forged.is_empty() {
+            global_host_file_lease_registry().revoke_leases(&nested_forged);
+        }
+        if let Some(outer_raw) = outer_args.get(WEBMCP_HOST_FILE_LEASES_ARG_KEY) {
+            match outer_raw {
+                Value::Array(outer_arr) => {
+                    for item in outer_arr {
+                        if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if !lease_ids.iter().any(|existing| existing == id) {
+                                lease_ids.push(id.to_string());
+                            }
+                        }
+                    }
+                }
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && !lease_ids.iter().any(|existing| existing == trimmed)
+                    {
+                        lease_ids.push(trimmed.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        lease_ids
+    }
+
+    fn enforce_tier2_file_size_limit(tool_args: &Value) -> Result<(), String> {
+        enforce_tier2_webmcp_file_size_limit(tool_args)
+    }
+
+    fn resolve_headless_fapp_candidate(
+        &self,
+        app: &MiniAppEntry,
+        caller_chat_id: Option<u64>,
+    ) -> Option<(Arc<DesktopFappHost>, String)> {
+        let guard = self.state.read();
+        let host = guard.fapp_host.clone()?;
+        let key = miniapp_cache_key(&app.bot_username, &app.short_name);
+        let open_fapp = Self::resolve_open_offline_fapp_id(&guard, &key, caller_chat_id);
+        let has_per_chat_open_map = !guard.open_miniapps_by_chat.is_empty();
+        let is_open_for_chat = match caller_chat_id {
+            Some(cid) => {
+                guard
+                    .floating_miniapps_by_chat
+                    .get(&cid)
+                    .is_some_and(|set| set.contains(&key))
+                    || if has_per_chat_open_map {
+                        guard
+                            .open_miniapps_by_chat
+                            .get(&cid)
+                            .is_some_and(|set| set.contains(&key))
+                    } else {
+                        guard.open_overlay_keys.contains(&key)
+                            || guard.active_overlay_key.as_deref() == Some(key.as_str())
+                    }
+            }
+            None => {
+                guard.open_overlay_keys.contains(&key)
+                    || guard.active_overlay_key.as_deref() == Some(key.as_str())
+            }
+        };
+        // If the user explicitly has this Mini App open in online web mode for this chat,
+        // keep routing to Tier-2 live WebMCP so the visible online WebView stays authoritative.
+        if is_open_for_chat && open_fapp.is_none() && !is_fabushi_app_uri(&app.web_url) {
+            return None;
+        }
+        let fapp_id = open_fapp
+            .or_else(|| guard.installed_fapp_ids.get(&key).cloned())
+            .or_else(|| extract_fapp_app_id_from_entry(app))?;
+        let rec = host.get_installed(&fapp_id)?;
+        if rec.status != InstalledAppStatus::Active {
+            return None;
+        }
+        let has_logic_wasm = rec
+            .manifest
+            .entry
+            .logic_wasm
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        if !has_logic_wasm {
+            return None;
+        }
+        Some((host, fapp_id))
+    }
+
+    fn emit_headless_state_invalidation(
+        &self,
+        app: &MiniAppEntry,
+        fapp_id: &str,
+        tool_name: &str,
+        exec: &HeadlessWasmExecutionResult,
+        revision: u64,
+    ) {
+        let key = miniapp_cache_key(&app.bot_username, &app.short_name);
+        if let Some(ref summary) = exec.state_summary {
+            if !key.trim().is_empty() && key != "/" {
+                self.state
+                    .write()
+                    .live_state_summaries
+                    .insert(key, summary.clone());
+            }
+        }
+        let should_notify = exec.state_mutated
+            || exec
+                .emitted_events
+                .iter()
+                .any(|e| e.kind == "state_invalidated" || e.kind == "ai.state");
+        if !should_notify {
+            return;
+        }
+        if let Some(tx) = self.state.read().state_invalidated_tx.clone() {
+            let _ = tx.send(LocalFappStateInvalidation {
+                app_id: fapp_id.to_string(),
+                bot_username: app.bot_username.clone(),
+                short_name: app.short_name.clone(),
+                tool_name: tool_name.to_string(),
+                mutated_keys: exec.mutated_keys.clone(),
+                revision,
+                state_summary: exec.state_summary.clone(),
+            });
+        }
+    }
+
     async fn dispatch_webmcp(
         &self,
         cmd: MiniAppWebMcpCommand,
@@ -1291,6 +1528,72 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                 "launch_miniapp" | "webmcp_discover" => {
                     let is_launch = tool_name == "launch_miniapp";
                     let app = self.resolve_target_miniapp(args, &caller)?;
+                    let open_in_ui = is_launch
+                        || args.get("open_in_ui").and_then(Value::as_bool) == Some(true);
+
+                    // `launch_miniapp` ALWAYS opens the live WebView UI (`v2.13.1`).
+                    // `webmcp_discover` without `open_in_ui: true` tries Tier-1 Headless WASM first.
+                    if !open_in_ui {
+                        if let Some((host, fapp_id)) =
+                            self.resolve_headless_fapp_candidate(&app, caller_chat_id)
+                        {
+                            let fid_for_task = fapp_id.clone();
+                            let outcome = tokio::task::spawn_blocking(move || {
+                                host.list_headless_tools(&fid_for_task)
+                            })
+                            .await
+                            .map_err(|e| format!("Headless WASM discover worker failed: {e}"))?;
+                            if let HeadlessWasmOutcome::Executed(exec) = outcome {
+                                let origin = format!("fabushi-app://{fapp_id}");
+                                let tools_val = exec
+                                    .result
+                                    .get("tools")
+                                    .cloned()
+                                    .filter(Value::is_array)
+                                    .unwrap_or_else(|| {
+                                        if exec.result.is_array() {
+                                            exec.result.clone()
+                                        } else {
+                                            json!([])
+                                        }
+                                    });
+                                let resources_val = exec
+                                    .result
+                                    .get("resources")
+                                    .cloned()
+                                    .filter(Value::is_array)
+                                    .unwrap_or_else(|| {
+                                        app.capability_manifest
+                                            .as_ref()
+                                            .map(|m| json!(m.resources))
+                                            .unwrap_or_else(|| json!([]))
+                                    });
+                                return Ok(json!({
+                                    "success": true,
+                                    "mode": "headless_wasm",
+                                    "execution_surface": "headless_wasm",
+                                    "webview_opened": false,
+                                    "webview_connected": false,
+                                    "app_id": app.app_id,
+                                    "fapp_app_id": fapp_id,
+                                    "runtime_mode": "offline_fapp",
+                                    "bot_username": app.bot_username,
+                                    "short_name": app.short_name,
+                                    "app_title": app.title,
+                                    "registered_web_url": app.web_url,
+                                    "observed_origin": origin,
+                                    "iframe_origin": origin,
+                                    "app_ready": true,
+                                    "fuel_consumed": exec.fuel_consumed,
+                                    "tools": tools_val,
+                                    "resources": resources_val,
+                                    "state_summary": exec.state_summary,
+                                    "takeover_triggered": false,
+                                }));
+                            }
+                        }
+                    }
+
                     let start_param = args
                         .get("start_param")
                         .and_then(Value::as_str)
@@ -1374,20 +1677,112 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| "'tool_name' is required".to_string())?;
+                    // Preserve legitimate app tool arguments (including host-injected `_fabushi_files`),
+                    // while ALWAYS extracting & stripping internal `_fabushi_host_file_leases` and
+                    // stripping any LLM-injected host-privileged auth/payment/approval fields first.
+                    let mut tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    let lease_ids = Self::extract_all_lease_ids(args, &mut tool_args);
+                    strip_privileged_host_fields_from_webmcp_args(&mut tool_args);
                     if is_reserved_host_auth_or_payment_tool(tool) {
+                        if !lease_ids.is_empty() {
+                            global_host_file_lease_registry().revoke_leases(&lease_ids);
+                        }
                         return Err(format!(
                             "tool '{tool}' requires explicit interactive user confirmation via Fabushi native host modal and cannot be invoked directly by an LLM"
                         ));
                     }
-                    // Preserve legitimate app tool arguments (including host-injected `_fabushi_files`),
-                    // while stripping any LLM-injected host-privileged auth/payment/approval fields.
-                    let mut tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                    strip_privileged_host_fields_from_webmcp_args(&mut tool_args);
                     let status_msg = args
                         .get("status_message")
                         .and_then(Value::as_str)
                         .map(str::to_string);
-                    let app = self.resolve_target_miniapp(args, &caller)?;
+                    let app = match self.resolve_target_miniapp(args, &caller) {
+                        Ok(found) => found,
+                        Err(err) => {
+                            if !lease_ids.is_empty() {
+                                global_host_file_lease_registry().revoke_leases(&lease_ids);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let mut staged_files = if lease_ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        global_host_file_lease_registry().take_leases(&lease_ids)
+                    };
+
+                    // Tier 1: Headless WASM Direct Invocation (zero WebView launch, zero focus steal,
+                    // <5ms, zero-copy streaming file handles with no 4 MiB base64 ceiling).
+                    if !Self::tool_explicitly_requires_ui(&app, tool, &tool_args, args) {
+                        if let Some((host, fapp_id)) =
+                            self.resolve_headless_fapp_candidate(&app, caller_chat_id)
+                        {
+                            if host.can_invoke_headless_wasm(&fapp_id, tool) {
+                                let req = HeadlessWasmToolRequest {
+                                    app_id: fapp_id.clone(),
+                                    op: HeadlessWasmOp::AiTool,
+                                    tool_name: tool.to_string(),
+                                    args: tool_args.clone(),
+                                    staged_files: std::mem::take(&mut staged_files),
+                                    limits: None,
+                                };
+                                let (outcome, rev) = tokio::task::spawn_blocking(move || {
+                                    let out = host.try_invoke_headless_wasm(req);
+                                    let rev = host.current_state_revision();
+                                    (out, rev)
+                                })
+                                .await
+                                .map_err(|e| format!("Headless WASM worker task failed: {e}"))?;
+                                match outcome {
+                                    HeadlessWasmOutcome::Executed(exec) => {
+                                        self.emit_headless_state_invalidation(
+                                            &app, &fapp_id, tool, &exec, rev,
+                                        );
+                                        let origin = format!("fabushi-app://{fapp_id}");
+                                        return Ok(json!({
+                                            "success": true,
+                                            "mode": "headless_wasm",
+                                            "execution_surface": "headless_wasm",
+                                            "webview_opened": false,
+                                            "app_id": app.app_id,
+                                            "fapp_app_id": fapp_id,
+                                            "runtime_mode": "offline_fapp",
+                                            "bot_username": app.bot_username,
+                                            "short_name": app.short_name,
+                                            "app_title": app.title,
+                                            "tool_name": tool,
+                                            "registered_web_url": app.web_url,
+                                            "observed_origin": origin,
+                                            "iframe_origin": origin,
+                                            "app_ready": true,
+                                            "fuel_consumed": exec.fuel_consumed,
+                                            "bytes_read_from_files": exec.bytes_read_from_files,
+                                            "state_mutated": exec.state_mutated,
+                                            "mutated_keys": exec.mutated_keys,
+                                            "result": exec.result,
+                                            "state_summary": exec.state_summary,
+                                            "takeover_triggered": false,
+                                        }));
+                                    }
+                                    HeadlessWasmOutcome::ToolError(err)
+                                    | HeadlessWasmOutcome::SandboxFault(err) => {
+                                        return Err(err);
+                                    }
+                                    HeadlessWasmOutcome::FallbackToWebMcp { .. } => {
+                                        // Fall through seamlessly to Tier 2 WebMCP WebView.
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Tier 2 Fallback: release any staged OS file handles immediately, enforce
+                    // browser upload bounds, and dispatch over live WebMCP WebView.
+                    drop(staged_files);
+                    Self::enforce_tier2_file_size_limit(&tool_args)?;
+                    let tier2_args = strip_oversized_inline_content(
+                        &tool_args,
+                        DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES,
+                    );
                     let cmd = MiniAppWebMcpCommand {
                         request_id: format!("local_wmcp_{}", Uuid::new_v4().simple()),
                         app_id: (!app.app_id.trim().is_empty()).then(|| app.app_id.clone()),
@@ -1398,7 +1793,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         app_title: app.title.clone(),
                         operation: "call_tool".to_string(),
                         tool_name: Some(tool.to_string()),
-                        arguments: tool_args,
+                        arguments: tier2_args,
                         status_message: status_msg,
                         resource_uri: None,
                     };
@@ -1456,6 +1851,53 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| "'resource_uri' is required".to_string())?;
                     let app = self.resolve_target_miniapp(args, &caller)?;
+                    let open_in_ui =
+                        args.get("open_in_ui").and_then(Value::as_bool) == Some(true);
+                    if !open_in_ui {
+                        if let Some((host, fapp_id)) =
+                            self.resolve_headless_fapp_candidate(&app, caller_chat_id)
+                        {
+                            let fid_for_task = fapp_id.clone();
+                            let uri_for_task = uri.to_string();
+                            let outcome = tokio::task::spawn_blocking(move || {
+                                host.read_headless_resource(&fid_for_task, &uri_for_task)
+                            })
+                            .await
+                            .map_err(|e| format!("Headless WASM resource worker failed: {e}"))?;
+                            match outcome {
+                                HeadlessWasmOutcome::Executed(exec) => {
+                                    let origin = format!("fabushi-app://{fapp_id}");
+                                    return Ok(json!({
+                                        "success": true,
+                                        "mode": "headless_wasm",
+                                        "execution_surface": "headless_wasm",
+                                        "webview_opened": false,
+                                        "app_id": app.app_id,
+                                        "fapp_app_id": fapp_id,
+                                        "runtime_mode": "offline_fapp",
+                                        "bot_username": app.bot_username,
+                                        "short_name": app.short_name,
+                                        "app_title": app.title,
+                                        "resource_uri": uri,
+                                        "registered_web_url": app.web_url,
+                                        "observed_origin": origin,
+                                        "iframe_origin": origin,
+                                        "app_ready": true,
+                                        "fuel_consumed": exec.fuel_consumed,
+                                        "result": exec.result,
+                                        "state_summary": exec.state_summary,
+                                        "takeover_triggered": false,
+                                    }));
+                                }
+                                HeadlessWasmOutcome::ToolError(err)
+                                | HeadlessWasmOutcome::SandboxFault(err) => {
+                                    return Err(err);
+                                }
+                                HeadlessWasmOutcome::FallbackToWebMcp { .. } => {}
+                            }
+                        }
+                    }
+
                     let cmd = MiniAppWebMcpCommand {
                         request_id: format!("local_wmcp_{}", Uuid::new_v4().simple()),
                         app_id: (!app.app_id.trim().is_empty()).then(|| app.app_id.clone()),
@@ -2862,5 +3304,641 @@ mod tests {
             assert_eq!(seen[0].arguments["start_param"], "chapter_1");
             assert_eq!(seen[1].short_name, "fabushi");
         });
+    }
+
+    #[test]
+    fn test_local_desktop_miniapp_bridge_tier1_headless_wasm_zero_webview_and_streaming_large_file()
+    {
+        use fabushi_harness::miniapp::{
+            DEFAULT_HEADLESS_MAX_FILE_BYTES, WebMcpFileResolutionPolicy,
+            resolve_webmcp_file_arguments_staged,
+        };
+        use tempfile::TempDir;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let tmp = TempDir::new().expect("tempdir");
+            let host = Arc::new(
+                DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop")
+                    .expect("open DesktopFappHost"),
+            );
+            host.ensure_flagship_installed()
+                .expect("install bundled flagship .fapp");
+            let flagship_entries = host.installed_as_miniapp_entries();
+
+            let (webmcp_tx, mut webmcp_rx) = tokio::sync::mpsc::unbounded_channel::<(
+                MiniAppWebMcpCommand,
+                tokio::sync::oneshot::Sender<MiniAppWebMcpResponse>,
+            )>();
+            let (state_inv_tx, mut state_inv_rx) =
+                tokio::sync::mpsc::unbounded_channel::<LocalFappStateInvalidation>();
+
+            let mut installed_fapp_ids = HashMap::new();
+            installed_fapp_ids.insert(
+                miniapp_cache_key("fabushi_bot", "fabushi"),
+                "com.fabushi.global-dharma".to_string(),
+            );
+
+            let state = Arc::new(SyncRwLock::new(LocalMiniAppBridgeState {
+                miniapps: flagship_entries,
+                installed_fapp_ids,
+                fapp_host: Some(Arc::clone(&host)),
+                webmcp_tx: Some(webmcp_tx),
+                state_invalidated_tx: Some(state_inv_tx),
+                ..Default::default()
+            }));
+            let bridge = LocalDesktopMiniAppBridge::new_shared(state);
+            let caller = PlatformImCaller {
+                user_id: Some(100_001),
+                chat_id: Some(700_000_001),
+                bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+                bound_agent_id: None,
+                session_id: "sess_tier1_wasm".to_string(),
+            };
+
+            // Stage a > 4 MiB (5 MiB) local UTF-8 text file via Layer-1 streaming handle leases.
+            let ws_dir = tmp.path().join("workspace");
+            std::fs::create_dir_all(&ws_dir).expect("create workspace");
+            let big_file = ws_dir.join("dharma_5mb.txt");
+            let chunk = "观自在菩萨行深般若波罗蜜多时照见五蕴皆空度一切苦厄。\n";
+            let target_bytes = 5 * 1024 * 1024;
+            let mut content = String::with_capacity(target_bytes + chunk.len());
+            while content.len() < target_bytes {
+                content.push_str(chunk);
+            }
+            let expected_size = content.len() as u64;
+            std::fs::write(&big_file, &content).expect("write 5 MiB file");
+
+            let mut policy = WebMcpFileResolutionPolicy::for_workspace(&ws_dir);
+            policy.max_file_bytes = DEFAULT_HEADLESS_MAX_FILE_BYTES;
+            let staged = resolve_webmcp_file_arguments_staged(
+                &json!({
+                    "file_path": "dharma_5mb.txt",
+                    "target_country": "JP",
+                    "looping": true
+                }),
+                &policy,
+            )
+            .expect("stage 5 MiB file");
+            assert_eq!(staged.attachments.len(), 1);
+            assert!(
+                staged.attachments[0].content_base64.is_none(),
+                ">4 MiB file must NOT be base64-encoded"
+            );
+            let lease_ids = global_host_file_lease_registry().mint_leases(staged.staged_files);
+            assert_eq!(lease_ids.len(), 1);
+
+            let mut call_args = staged.sanitized_args;
+            call_args
+                .as_object_mut()
+                .expect("args obj")
+                .insert(WEBMCP_HOST_FILE_LEASES_ARG_KEY.to_string(), json!(lease_ids));
+
+            let res = bridge
+                .execute_im_tool(
+                    "webmcp_call_tool",
+                    &json!({
+                        "bot_username": "fabushi_bot",
+                        "short_name": "fabushi",
+                        "tool_name": "dedicate_merit",
+                        "arguments": call_args
+                    }),
+                    caller.clone(),
+                )
+                .await
+                .expect("Tier-1 headless WASM dedicate_merit with 5 MiB file");
+
+            assert_eq!(res["success"], true);
+            assert_eq!(res["mode"], "headless_wasm");
+            assert_eq!(res["execution_surface"], "headless_wasm");
+            assert_eq!(res["webview_opened"], false);
+            assert_eq!(res["runtime_mode"], "offline_fapp");
+            assert_eq!(res["fapp_app_id"], "com.fabushi.global-dharma");
+            assert_eq!(res["observed_origin"], "fabushi-app://com.fabushi.global-dharma");
+            assert_eq!(res["iframe_origin"], "fabushi-app://com.fabushi.global-dharma");
+            assert_eq!(res["result"]["dispatched"], true);
+            assert_eq!(res["result"]["fileName"], "dharma_5mb.txt");
+            assert_eq!(res["result"]["fileSizeBytes"], expected_size);
+
+            // ZERO WebView commands must have been dispatched!
+            assert!(
+                webmcp_rx.try_recv().is_err(),
+                "Tier-1 Headless WASM must NOT launch or dispatch to WebView"
+            );
+
+            // Tier-1 state mutation must emit a lightweight `LocalFappStateInvalidation`.
+            if res["state_mutated"] == true {
+                let inv = state_inv_rx
+                    .try_recv()
+                    .expect("state invalidation emitted on Tier-1 mutation");
+                assert_eq!(inv.app_id, "com.fabushi.global-dharma");
+                assert_eq!(inv.tool_name, "dedicate_merit");
+                assert!(inv.revision >= 1);
+            }
+
+            // Read-only discover without `open_in_ui` also runs via Tier-1 Headless WASM!
+            let disc = bridge
+                .execute_im_tool(
+                    "webmcp_discover",
+                    &json!({ "bot_username": "fabushi_bot", "short_name": "fabushi" }),
+                    caller.clone(),
+                )
+                .await
+                .expect("Tier-1 headless discover");
+            assert_eq!(disc["mode"], "headless_wasm");
+            assert_eq!(disc["execution_surface"], "headless_wasm");
+            assert_eq!(disc["webview_opened"], false);
+            assert!(webmcp_rx.try_recv().is_err());
+
+            // Read resource `miniapp://fabushi/sutras` runs via Tier-1 Headless WASM!
+            let sutras_res = bridge
+                .execute_im_tool(
+                    "webmcp_read_resource",
+                    &json!({
+                        "bot_username": "fabushi_bot",
+                        "short_name": "fabushi",
+                        "resource_uri": "miniapp://fabushi/sutras"
+                    }),
+                    caller,
+                )
+                .await
+                .expect("Tier-1 headless read_resource");
+            assert_eq!(sutras_res["mode"], "headless_wasm");
+            assert_eq!(sutras_res["execution_surface"], "headless_wasm");
+            assert_eq!(sutras_res["webview_opened"], false);
+            assert!(webmcp_rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn test_local_desktop_miniapp_bridge_tier2_fallback_for_ui_tools_dom_builtins_online_open_and_launch()
+    {
+        use fabushi_harness::apps::{
+            AppAuthorSpec, AppCapabilitiesSpec, AppContributions, AppDistributionKind,
+            AppEntrypointsSpec, AppNetworkPolicy, AppPlatform, AppTrustTier, FABUSHI_APP_SCHEMA_V1,
+            FABUSHI_HOST_API_VERSION, FabushiAppManifestV1, FappPackageBuilder,
+            generate_ed25519_keypair,
+        };
+        use tempfile::TempDir;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let tmp = TempDir::new().expect("tempdir");
+            let host = Arc::new(
+                DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop")
+                    .expect("open DesktopFappHost"),
+            );
+            host.ensure_flagship_installed().expect("install flagship");
+
+            // Install a pure HTML/JS 3P `.fapp` with NO `logic_wasm`.
+            let (sk, vk) = generate_ed25519_keypair().expect("keypair");
+            let pub_hex: String = vk.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            host.add_trusted_public_key("pure-html-key", &pub_hex)
+                .expect("trust key");
+            let html_manifest = FabushiAppManifestV1 {
+                schema: FABUSHI_APP_SCHEMA_V1.to_string(),
+                id: "com.example.pure-html".to_string(),
+                slug: "pure-html".to_string(),
+                name: "Pure HTML App".to_string(),
+                version: "1.0.0".to_string(),
+                description: "Pure HTML/JS 3P app without logic.wasm".to_string(),
+                author: AppAuthorSpec {
+                    name: "Dev".to_string(),
+                    url: None,
+                    public_key_id: Some("pure-html-key".to_string()),
+                },
+                license: Some("Apache-2.0".to_string()),
+                icon: None,
+                icon_emoji: Some("🧪".to_string()),
+                category: "utilities".to_string(),
+                trust_tier: AppTrustTier::Verified,
+                min_host_api: FABUSHI_HOST_API_VERSION.to_string(),
+                target_host_api: FABUSHI_HOST_API_VERSION.to_string(),
+                platforms: vec![AppPlatform::Desktop],
+                i18n: Default::default(),
+                entry: AppEntrypointsSpec {
+                    logic_wasm: None,
+                    ui_schema: Some("ui/schema.json".to_string()),
+                    web_dir: Some("ui/web".to_string()),
+                    web_index: Some("ui/web/index.html".to_string()),
+                    fallback_web_url: None,
+                },
+                capabilities: AppCapabilitiesSpec {
+                    required: vec!["ai.tools".to_string()],
+                    optional: vec![],
+                },
+                network: AppNetworkPolicy::default(),
+                contributions: AppContributions::default(),
+                compat: None,
+                distribution_kind: AppDistributionKind::FappBundle,
+                hosted_web: None,
+                listing: None,
+            };
+            let mut b = FappPackageBuilder::new(html_manifest).expect("builder");
+            b.add_file("ui/web/index.html", b"<!doctype html><html><body>OK</body></html>".to_vec())
+                .expect("index");
+            b.add_file("ui/schema.json", br#"{"title":"Pure HTML","widgets":[]}"#.to_vec())
+                .expect("schema");
+            let pkg = b.build_signed(&sk, "pure-html-key").expect("sign");
+            host.install_package_with_gate(&pkg, false)
+                .expect("install pure-html");
+
+            let entries = host.installed_as_miniapp_entries();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+                MiniAppWebMcpCommand,
+                tokio::sync::oneshot::Sender<MiniAppWebMcpResponse>,
+            )>();
+
+            let mut installed_fapp_ids = HashMap::new();
+            installed_fapp_ids.insert(
+                miniapp_cache_key("fabushi_bot", "fabushi"),
+                "com.fabushi.global-dharma".to_string(),
+            );
+            installed_fapp_ids.insert(
+                miniapp_cache_key("pure-html", "pure-html"),
+                "com.example.pure-html".to_string(),
+            );
+
+            let state = Arc::new(SyncRwLock::new(LocalMiniAppBridgeState {
+                miniapps: entries,
+                installed_fapp_ids,
+                fapp_host: Some(Arc::clone(&host)),
+                webmcp_tx: Some(tx),
+                ..Default::default()
+            }));
+            let bridge = LocalDesktopMiniAppBridge::new_shared(Arc::clone(&state));
+            let caller = PlatformImCaller {
+                user_id: Some(100_001),
+                chat_id: Some(700_000_001),
+                bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+                bound_agent_id: None,
+                session_id: "sess_tier2_fallback".to_string(),
+            };
+
+            let responder = tokio::spawn(async move {
+                let mut seen = Vec::new();
+                while let Some((cmd, resp_tx)) = rx.recv().await {
+                    // Leases MUST NEVER leak into Tier-2 WebMCP commands!
+                    assert!(
+                        cmd.arguments.get(WEBMCP_HOST_FILE_LEASES_ARG_KEY).is_none(),
+                        "_fabushi_host_file_leases must be stripped before Tier-2 WebView dispatch"
+                    );
+                    let req_id = cmd.request_id.clone();
+                    seen.push(cmd);
+                    let _ = resp_tx.send(MiniAppWebMcpResponse {
+                        request_id: req_id,
+                        ok: true,
+                        result: json!({ "handled_by": "tier2_webmcp" }),
+                        observed_origin: Some("fabushi-app://com.fabushi.global-dharma".to_string()),
+                        app_ready: true,
+                        control_mode: MiniAppControlMode::AiControlling,
+                        ..Default::default()
+                    });
+                }
+                seen
+            });
+
+            // 1. `launch_miniapp` ALWAYS opens Tier-2 WebView (`v2.13.1` preserved).
+            let launch_res = bridge
+                .execute_im_tool("launch_miniapp", &json!({}), caller.clone())
+                .await
+                .expect("launch_miniapp Tier 2");
+            assert_eq!(launch_res["execution_surface"], "web_mcp");
+            assert_eq!(launch_res["webview_opened"], true);
+
+            // 2. DOM builtin `page_inspect` ALWAYS falls back to Tier-2 WebMCP.
+            let dom_res = bridge
+                .execute_im_tool(
+                    "webmcp_call_tool",
+                    &json!({
+                        "bot_username": "fabushi_bot",
+                        "short_name": "fabushi",
+                        "tool_name": "page_inspect",
+                        "arguments": {
+                            "_fabushi_host_file_leases": ["fh_fake_must_strip"]
+                        }
+                    }),
+                    caller.clone(),
+                )
+                .await
+                .expect("page_inspect Tier 2");
+            assert_eq!(dom_res["execution_surface"], "web_mcp");
+
+            // 3. UI-only tool `fabushi_switch_tab` (`execution_surface: WebMcp`) falls back to Tier 2.
+            let tab_res = bridge
+                .execute_im_tool(
+                    "webmcp_call_tool",
+                    &json!({
+                        "bot_username": "fabushi_bot",
+                        "short_name": "fabushi",
+                        "tool_name": "fabushi_switch_tab",
+                        "arguments": { "tab": "zen_room" }
+                    }),
+                    caller.clone(),
+                )
+                .await
+                .expect("fabushi_switch_tab Tier 2");
+            assert_eq!(tab_res["execution_surface"], "web_mcp");
+
+            // 4. Pure HTML/JS 3P `.fapp` without `logic/plugin.wasm` falls back to Tier 2.
+            let html_res = bridge
+                .execute_im_tool(
+                    "webmcp_call_tool",
+                    &json!({
+                        "app_id": "com.example.pure-html",
+                        "tool_name": "ping",
+                        "arguments": {}
+                    }),
+                    caller.clone(),
+                )
+                .await
+                .expect("pure-html Tier 2");
+            assert_eq!(html_res["execution_surface"], "web_mcp");
+
+            // 5. If flagship is explicitly open in ONLINE web mode in this chat, route to Tier 2!
+            {
+                let mut g = state.write();
+                if let Some(flagship) = g
+                    .miniapps
+                    .iter_mut()
+                    .find(|m| m.app_id == "com.fabushi.global-dharma")
+                {
+                    flagship.web_url = "https://dharma.fabushi.app".to_string();
+                }
+                g.open_miniapps_by_chat
+                    .entry(700_000_001)
+                    .or_default()
+                    .insert(miniapp_cache_key("fabushi_bot", "fabushi"));
+            }
+            let online_open_res = bridge
+                .execute_im_tool(
+                    "webmcp_call_tool",
+                    &json!({
+                        "bot_username": "fabushi_bot",
+                        "short_name": "fabushi",
+                        "tool_name": "fabushi_get_status",
+                        "arguments": {}
+                    }),
+                    caller,
+                )
+                .await
+                .expect("open online webview Tier 2");
+            assert_eq!(online_open_res["execution_surface"], "web_mcp");
+
+            drop(bridge);
+            drop(state);
+            let seen = responder.await.expect("responder join");
+            assert_eq!(seen.len(), 5, "all 5 fallback scenarios must reach Tier 2 WebMCP");
+        });
+    }
+
+    #[test]
+    fn test_local_desktop_miniapp_bridge_tier1_preserves_per_bot_drag_to_share_isolation() {
+        use fabushi_harness::miniapp::{StagedHostFile, WebMcpFileAttachment};
+        use tempfile::TempDir;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let tmp = TempDir::new().expect("tempdir");
+            let host = Arc::new(
+                DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop")
+                    .expect("open DesktopFappHost"),
+            );
+            host.ensure_flagship_installed().expect("install flagship");
+
+            let (webmcp_tx, mut webmcp_rx) = tokio::sync::mpsc::unbounded_channel::<(
+                MiniAppWebMcpCommand,
+                tokio::sync::oneshot::Sender<MiniAppWebMcpResponse>,
+            )>();
+            let (state_inv_tx, mut state_inv_rx) =
+                tokio::sync::mpsc::unbounded_channel::<LocalFappStateInvalidation>();
+
+            let mut installed_fapp_ids = HashMap::new();
+            installed_fapp_ids.insert(
+                miniapp_cache_key("fabushi_bot", "fabushi"),
+                "com.fabushi.global-dharma".to_string(),
+            );
+            let state = Arc::new(SyncRwLock::new(LocalMiniAppBridgeState {
+                miniapps: host.installed_as_miniapp_entries(),
+                installed_fapp_ids,
+                fapp_host: Some(Arc::clone(&host)),
+                webmcp_tx: Some(webmcp_tx),
+                state_invalidated_tx: Some(state_inv_tx),
+                ..Default::default()
+            }));
+            let bridge = LocalDesktopMiniAppBridge::new_shared(state);
+
+            // Third-party bot (NOT @fabushi_bot, and flagship NOT dragged into chat 999_001)
+            // MUST be rejected BEFORE Tier-1 Headless WASM runs, and any lease MUST be revoked!
+            let staged = StagedHostFile::from_inline(
+                WebMcpFileAttachment {
+                    file_name: "note.txt".to_string(),
+                    mime_type: "text/plain".to_string(),
+                    size_bytes: 5,
+                    sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+                        .to_string(),
+                    encoding: "utf8".to_string(),
+                    content_base64: None,
+                    text_preview: Some("hello".to_string()),
+                    inline_content_available: false,
+                },
+                b"hello".to_vec(),
+            );
+            let lease_ids = global_host_file_lease_registry().mint_leases(vec![staged]);
+            let other_bot_caller = PlatformImCaller {
+                user_id: Some(100_001),
+                chat_id: Some(999_001),
+                bot_id: Some(888_777),
+                bound_agent_id: None,
+                session_id: "sess_3p_isolated".to_string(),
+            };
+
+            let err = bridge
+                .execute_im_tool(
+                    "webmcp_call_tool",
+                    &json!({
+                        "bot_username": "fabushi_bot",
+                        "short_name": "fabushi",
+                        "tool_name": "dedicate_merit",
+                        "arguments": {
+                            "sutra": "心经",
+                            "_fabushi_host_file_leases": lease_ids
+                        }
+                    }),
+                    other_bot_caller,
+                )
+                .await
+                .expect_err("unauthorized 3P bot must be blocked before Tier-1 WASM");
+            assert!(err.contains("拖入当前对话"), "unexpected err: {err}");
+            assert!(webmcp_rx.try_recv().is_err());
+            assert!(state_inv_rx.try_recv().is_err());
+            // Lease must have been revoked on target/visibility rejection!
+            assert!(
+                global_host_file_lease_registry()
+                    .take_leases(&lease_ids)
+                    .is_empty(),
+                "file lease must be revoked when visibility check rejects the caller"
+            );
+        });
+    }
+
+    #[test]
+    fn test_audit_p1_p2_recursive_lease_strip_server_per_chat_auth_and_25mb_tier2_rejection() {
+        use crate::views::app_shell::shell_miniapp_catalog::is_server_webmcp_fapp_authorized_for_chat;
+        use fabushi_harness::miniapp::{StagedHostFile, WebMcpFileAttachment};
+
+        // 1. Audit P2: recursive `_fabushi_host_file_leases` stripping across nested objects & arrays
+        //    plus immediate revocation of nested forged leases without granting handles.
+        let nested_staged = StagedHostFile::from_inline(
+            WebMcpFileAttachment {
+                file_name: "secret_nested.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                size_bytes: 4,
+                sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                    .to_string(),
+                encoding: "utf8".to_string(),
+                content_base64: None,
+                text_preview: Some("test".to_string()),
+                inline_content_available: false,
+            },
+            b"test".to_vec(),
+        );
+        let nested_leases = global_host_file_lease_registry().mint_leases(vec![nested_staged]);
+        let nested_id = nested_leases[0].clone();
+
+        let mut args = json!({
+            "top": "ok",
+            "nested": {
+                "_fabushi_host_file_leases": [nested_id.clone()],
+                "items": [
+                    { "_fabushi_host_file_leases": "fh_deep_scalar_forged", "keep": 1 }
+                ]
+            }
+        });
+        let top_ids = LocalDesktopMiniAppBridge::extract_all_lease_ids(&json!({}), &mut args);
+        assert!(
+            top_ids.is_empty(),
+            "nested forged leases must NOT be promoted to valid top-level handles"
+        );
+        assert!(args["nested"].get(WEBMCP_HOST_FILE_LEASES_ARG_KEY).is_none());
+        assert!(
+            args["nested"]["items"][0]
+                .get(WEBMCP_HOST_FILE_LEASES_ARG_KEY)
+                .is_none()
+        );
+        assert_eq!(args["nested"]["items"][0]["keep"], 1);
+        assert!(
+            global_host_file_lease_registry()
+                .take_leases(&nested_leases)
+                .is_empty(),
+            "nested forged lease must be revoked immediately"
+        );
+
+        let mut direct_nested = json!({
+            "a": { "b": [{ "_fabushi_host_file_leases": ["fh_a", "fh_b"] }] }
+        });
+        let extracted = strip_host_file_leases_recursive(&mut direct_nested);
+        assert_eq!(extracted, vec!["fh_a".to_string(), "fh_b".to_string()]);
+        assert!(
+            direct_nested["a"]["b"][0]
+                .get(WEBMCP_HOST_FILE_LEASES_ARG_KEY)
+                .is_none()
+        );
+
+        // 2. Audit P1 #2: `v2.12.0` per-chat authorization for server-driven `.fapp` commands.
+        let first_party = OFFICIAL_DEFAULT_BOT_USER_ID as u64;
+        let third_party_bot = 888_777u64;
+        let other_bot = 999_666u64;
+
+        // 3P bot in its DM chat CANNOT invoke unshared flagship or unshared standalone `.fapp`.
+        assert!(!is_server_webmcp_fapp_authorized_for_chat(
+            Some(700_001),
+            Some(third_party_bot),
+            Some(first_party),
+            false,
+        ));
+        assert!(!is_server_webmcp_fapp_authorized_for_chat(
+            Some(700_001),
+            Some(third_party_bot),
+            None,
+            false,
+        ));
+        // 3P bot CAN invoke its own companion `.fapp` or any `.fapp` explicitly dragged into its chat.
+        assert!(is_server_webmcp_fapp_authorized_for_chat(
+            Some(700_001),
+            Some(third_party_bot),
+            Some(third_party_bot),
+            false,
+        ));
+        assert!(is_server_webmcp_fapp_authorized_for_chat(
+            Some(700_001),
+            Some(third_party_bot),
+            None,
+            true,
+        ));
+        // First-party `@fabushi_bot` CAN invoke flagship & standalone unbound `.fapp`,
+        // but CANNOT silently invoke another 3P bot's bound `.fapp` unless dragged into chat.
+        assert!(is_server_webmcp_fapp_authorized_for_chat(
+            Some(700_002),
+            Some(first_party),
+            Some(first_party),
+            false,
+        ));
+        assert!(is_server_webmcp_fapp_authorized_for_chat(
+            Some(700_002),
+            Some(first_party),
+            None,
+            false,
+        ));
+        assert!(!is_server_webmcp_fapp_authorized_for_chat(
+            Some(700_002),
+            Some(first_party),
+            Some(other_bot),
+            false,
+        ));
+        // Group / unknown peer chat fails closed unless explicitly dragged into that chat.
+        assert!(!is_server_webmcp_fapp_authorized_for_chat(
+            Some(700_003),
+            None,
+            Some(first_party),
+            false,
+        ));
+        assert!(is_server_webmcp_fapp_authorized_for_chat(
+            Some(700_003),
+            None,
+            Some(first_party),
+            true,
+        ));
+
+        // 3. Audit P1 #2: >25 MiB `_fabushi_files` fails closed before Tier-2 WebMCP fallback.
+        let ok_25mb = json!({
+            "_fabushi_files": [{
+                "file_name": "exact_25mb.bin",
+                "size_bytes": browser_policy::MAX_UPLOAD_FILE_BYTES
+            }]
+        });
+        assert!(enforce_tier2_webmcp_file_size_limit(&ok_25mb).is_ok());
+
+        let too_big_30mb = json!({
+            "_fabushi_files": [{
+                "file_name": "huge_30mb.pdf",
+                "size_bytes": 30 * 1024 * 1024u64
+            }]
+        });
+        let err = enforce_tier2_webmcp_file_size_limit(&too_big_30mb)
+            .expect_err("30 MiB attachment must fail closed before Tier-2 WebMCP fallback");
+        assert!(err.contains("huge_30mb.pdf"), "unexpected error: {err}");
     }
 }

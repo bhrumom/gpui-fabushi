@@ -549,6 +549,8 @@ pub struct BotAttachWebView {
     pub last_invoice_closed_event: Option<serde_json::Value>,
     /// Bounded ring buffer of recent `fabushi.host.v1` host events emitted back to this WebView.
     pub last_fapp_host_events: VecDeque<(String, serde_json::Value)>,
+    /// Latest `host.stateInvalidated` payload pushed from a Tier-1 Headless WASM mutation.
+    pub last_state_invalidation_payload: Option<serde_json::Value>,
     /// Set when the embedded native `WKWebView` claims macOS `firstResponder` via click/focus so
     /// `AppShell` cleanly blurs GPUI inline text inputs (composer/search) without stealing focus back.
     pub pending_native_focus_claim: bool,
@@ -696,6 +698,7 @@ impl BotAttachWebView {
             last_fapp_rpc_response: None,
             last_invoice_closed_event: None,
             last_fapp_host_events: VecDeque::new(),
+            last_state_invalidation_payload: None,
             pending_native_focus_claim: false,
             hosted_url_mode: false,
             bridge_injection: HostedWebBridgeMode::None,
@@ -764,6 +767,29 @@ impl BotAttachWebView {
                 wv.dispatch_fabushi_host_event("host.themeChanged", &theme_val);
             }
         }
+    }
+
+    /// Pushes a lightweight `host.stateInvalidated` event to an ALREADY-OPEN offline `.fapp`
+    /// WebView after Tier-1 Headless WASM mutates shared `AppStorageStore` state.
+    ///
+    /// Strictly zero-focus-steal: never activates, shows, foregrounds, or focuses the WebView.
+    pub fn notify_fapp_state_invalidated(
+        &mut self,
+        payload: &serde_json::Value,
+        state_summary: Option<&serde_json::Value>,
+    ) -> bool {
+        if !self.fapp_offline_mode || self.hosted_url_mode {
+            return false;
+        }
+        if let Some(summary) = state_summary {
+            self.last_webmcp_state_summary = Some(summary.clone());
+        }
+        self.last_state_invalidation_payload = Some(payload.clone());
+        #[cfg(target_os = "macos")]
+        if let Some(ref wv) = self.macos_webview {
+            wv.dispatch_fabushi_host_event("host.stateInvalidated", payload);
+        }
+        true
     }
 
     pub fn set_language(&mut self, lang_id: impl Into<String>) {
@@ -3034,6 +3060,7 @@ impl BotAttachWebView {
                         observed_origin: self.observed_origin.clone(),
                         iframe_origin: self.iframe_origin.clone(),
                         app_ready: self.webmcp_app_ready,
+                        execution_surface: None,
                     },
                 ));
             return;
@@ -3140,6 +3167,7 @@ impl BotAttachWebView {
                             observed_origin: auth_origin.clone(),
                             iframe_origin: iframe_origin.clone(),
                             app_ready: self.webmcp_app_ready,
+                            execution_surface: None,
                         },
                     ));
             }
@@ -4479,6 +4507,7 @@ impl BotAttachWebView {
                                                     .filter(|s| !is_reserved_fapp_scheme_origin(s))
                                             },
                                             app_ready: self.webmcp_app_ready,
+                                            execution_surface: None,
                                         },
                                     ),
                                 );

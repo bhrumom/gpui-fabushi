@@ -405,6 +405,8 @@ pub struct FloatingPipContribution {
     pub default_height: Option<u32>,
 }
 
+pub use super::runtime_types::AiToolExecutionMode;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AiToolContribution {
@@ -418,6 +420,10 @@ pub struct AiToolContribution {
     pub risk_level: String,
     #[serde(default)]
     pub requires_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_ui: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<AiToolExecutionMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -110,6 +110,8 @@ pub(super) fn sample_manifest(id: &str, slug: &str, version: &str) -> FabushiApp
                 output_schema: json!({ "type": "object" }),
                 risk_level: "low".to_string(),
                 requires_approval: false,
+                requires_ui: None,
+                execution_mode: None,
             }],
             skills: vec![SkillContribution {
                 slug: "guide".to_string(),

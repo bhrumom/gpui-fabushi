@@ -138,3 +138,40 @@ pub struct AppActivationSummary {
     pub scanned_skills: BTreeMap<String, SkillScanReport>,
 }
 
+/// Preferred execution mode for an installed `.fapp` AI tool contribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiToolExecutionMode {
+    /// Try Tier-1 Headless WASM first when `entry.logicWasm` is declared and `!requires_ui`,
+    /// automatically falling back to Tier-2 WebMCP WebView when needed.
+    #[default]
+    Auto,
+    /// Strictly execute via Headless WASM (never launch WebView on unavailability).
+    #[serde(alias = "wasmOnly")]
+    WasmOnly,
+    /// Always route to Tier-2 live WebView WebMCP (equivalent to `requiresUi: true`).
+    #[serde(alias = "webMcpOnly")]
+    WebMcpOnly,
+}
+
+impl AiToolExecutionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::WasmOnly => "wasm_only",
+            Self::WebMcpOnly => "web_mcp_only",
+        }
+    }
+}
+
+impl super::manifest::AiToolContribution {
+    /// Resolves the effective execution mode, giving `requires_ui == Some(true)` safety precedence.
+    pub fn effective_execution_mode(&self) -> AiToolExecutionMode {
+        if self.requires_ui == Some(true) {
+            AiToolExecutionMode::WebMcpOnly
+        } else {
+            self.execution_mode.unwrap_or(AiToolExecutionMode::Auto)
+        }
+    }
+}
+

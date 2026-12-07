@@ -8,13 +8,425 @@ mod bridge_v1;
 mod effects;
 mod globe;
 
+pub(crate) mod fabushi_host_ffi {
+    pub const HOST_ERR_INVALID_ARGS: i32 = -1;
+    pub const HOST_ERR_NOT_FOUND: i32 = -2;
+    pub const HOST_ERR_QUOTA_EXCEEDED: i32 = -5;
+    pub const HOST_ERR_IO_OR_INTERNAL: i32 = -6;
+    pub const HOST_ERR_LIMIT_EXCEEDED: i32 = -7;
+
+    pub const STORAGE_NS_LOCAL: i32 = 0;
+    pub const STORAGE_NS_SYNC: i32 = 1;
+    pub const SYNC_STORAGE_MAX_VALUE_BYTES: usize = 4096;
+    pub const LOCAL_STORAGE_MAX_VALUE_BYTES: usize = 65_536;
+    const MAX_FILE_READ_PER_CALL: usize = 1024 * 1024;
+    const MAX_STORAGE_READ_BYTES: usize = 1024 * 1024;
+    const MAX_FILE_META_BYTES: usize = 256 * 1024;
+
+    #[cfg(target_arch = "wasm32")]
+    #[link(wasm_import_module = "fabushi_host")]
+    unsafe extern "C" {
+        fn storage_get(ns: i32, key_ptr: i32, key_len: i32, out_ptr: i32, out_cap: i32) -> i32;
+        fn storage_set(ns: i32, key_ptr: i32, key_len: i32, val_ptr: i32, val_len: i32) -> i32;
+        fn storage_delete(ns: i32, key_ptr: i32, key_len: i32) -> i32;
+        fn file_meta(handle_id: i32, out_ptr: i32, out_cap: i32) -> i32;
+        fn file_read(handle_id: i32, offset: i64, out_ptr: i32, out_len: i32) -> i32;
+        fn emit_event(kind_ptr: i32, kind_len: i32, payload_ptr: i32, payload_len: i32) -> i32;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod mock_host {
+        use super::*;
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+
+        const MAX_FILE_BYTES_PER_INVOCATION: u64 = 256 * 1024 * 1024;
+
+        #[derive(Debug, Clone)]
+        pub struct MockFileEntry {
+            pub file_name: String,
+            pub mime_type: String,
+            pub size_bytes: u64,
+            pub sha256: String,
+            pub text_preview: Option<String>,
+            pub bytes: Vec<u8>,
+        }
+
+        #[derive(Default)]
+        pub struct MockHostState {
+            pub enabled: bool,
+            pub local: BTreeMap<String, String>,
+            pub sync: BTreeMap<String, String>,
+            pub files: BTreeMap<i32, MockFileEntry>,
+            pub events: Vec<(String, serde_json::Value)>,
+            pub bytes_read_total: u64,
+        }
+
+        thread_local! {
+            pub static MOCK_HOST: RefCell<MockHostState> = RefCell::new(MockHostState::default());
+        }
+
+        pub fn raw_storage_get(ns: i32, key: &str) -> Result<Option<String>, i32> {
+            MOCK_HOST.with(|cell| {
+                let host = cell.borrow();
+                if !host.enabled {
+                    return Err(HOST_ERR_INVALID_ARGS);
+                }
+                let map = match ns {
+                    STORAGE_NS_LOCAL => &host.local,
+                    STORAGE_NS_SYNC => &host.sync,
+                    _ => return Err(HOST_ERR_INVALID_ARGS),
+                };
+                Ok(map.get(key).cloned())
+            })
+        }
+
+        pub fn raw_storage_set(ns: i32, key: &str, value: &str) -> Result<(), i32> {
+            MOCK_HOST.with(|cell| {
+                let mut host = cell.borrow_mut();
+                if !host.enabled {
+                    return Err(HOST_ERR_INVALID_ARGS);
+                }
+                match ns {
+                    STORAGE_NS_LOCAL => {
+                        if value.len() > LOCAL_STORAGE_MAX_VALUE_BYTES {
+                            return Err(HOST_ERR_QUOTA_EXCEEDED);
+                        }
+                        host.local.insert(key.to_string(), value.to_string());
+                        Ok(())
+                    }
+                    STORAGE_NS_SYNC => {
+                        if value.len() > SYNC_STORAGE_MAX_VALUE_BYTES {
+                            return Err(HOST_ERR_QUOTA_EXCEEDED);
+                        }
+                        host.sync.insert(key.to_string(), value.to_string());
+                        Ok(())
+                    }
+                    _ => Err(HOST_ERR_INVALID_ARGS),
+                }
+            })
+        }
+
+        pub fn raw_storage_delete(ns: i32, key: &str) -> Result<(), i32> {
+            MOCK_HOST.with(|cell| {
+                let mut host = cell.borrow_mut();
+                if !host.enabled {
+                    return Err(HOST_ERR_INVALID_ARGS);
+                }
+                let map = match ns {
+                    STORAGE_NS_LOCAL => &mut host.local,
+                    STORAGE_NS_SYNC => &mut host.sync,
+                    _ => return Err(HOST_ERR_INVALID_ARGS),
+                };
+                map.remove(key);
+                Ok(())
+            })
+        }
+
+        pub fn raw_file_meta(handle_id: i32) -> Result<String, i32> {
+            MOCK_HOST.with(|cell| {
+                let host = cell.borrow();
+                if !host.enabled {
+                    return Err(HOST_ERR_INVALID_ARGS);
+                }
+                let Some(entry) = host.files.get(&handle_id) else {
+                    return Err(HOST_ERR_NOT_FOUND);
+                };
+                let val = serde_json::json!({
+                    "handle_id": handle_id,
+                    "file_name": entry.file_name,
+                    "mime_type": entry.mime_type,
+                    "size_bytes": entry.size_bytes,
+                    "sha256": entry.sha256,
+                    "text_preview": entry.text_preview,
+                });
+                serde_json::to_string(&val).map_err(|_| HOST_ERR_IO_OR_INTERNAL)
+            })
+        }
+
+        pub fn raw_file_read(handle_id: i32, offset: i64, buf: &mut [u8]) -> Result<usize, i32> {
+            if offset < 0 {
+                return Err(HOST_ERR_INVALID_ARGS);
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            MOCK_HOST.with(|cell| {
+                let mut host = cell.borrow_mut();
+                if !host.enabled {
+                    return Err(HOST_ERR_INVALID_ARGS);
+                }
+                let Some(entry) = host.files.get(&handle_id) else {
+                    return Err(HOST_ERR_NOT_FOUND);
+                };
+                let off = offset as usize;
+                if off >= entry.bytes.len() {
+                    return Ok(0);
+                }
+                let req = buf.len().min(MAX_FILE_READ_PER_CALL);
+                let avail = entry.bytes.len() - off;
+                let n = req.min(avail);
+                let next_total = host.bytes_read_total.saturating_add(n as u64);
+                if next_total > MAX_FILE_BYTES_PER_INVOCATION {
+                    return Err(HOST_ERR_LIMIT_EXCEEDED);
+                }
+                buf[..n].copy_from_slice(&entry.bytes[off..off + n]);
+                host.bytes_read_total = next_total;
+                Ok(n)
+            })
+        }
+
+        pub fn raw_emit_event(kind: &str, payload_json: &str) -> Result<(), i32> {
+            MOCK_HOST.with(|cell| {
+                let mut host = cell.borrow_mut();
+                if !host.enabled {
+                    return Ok(());
+                }
+                let val: serde_json::Value =
+                    serde_json::from_str(payload_json).unwrap_or(serde_json::Value::Null);
+                host.events.push((kind.to_string(), val));
+                Ok(())
+            })
+        }
+
+        #[cfg(test)]
+        pub mod test_support {
+            use super::*;
+
+            pub struct MockHostGuard;
+
+            impl MockHostGuard {
+                pub fn new() -> Self {
+                    MOCK_HOST.with(|cell| {
+                        let mut host = cell.borrow_mut();
+                        *host = MockHostState {
+                            enabled: true,
+                            ..MockHostState::default()
+                        };
+                    });
+                    Self
+                }
+
+                pub fn put_local(&self, key: &str, value: &str) {
+                    MOCK_HOST.with(|cell| {
+                        cell.borrow_mut()
+                            .local
+                            .insert(key.to_string(), value.to_string());
+                    });
+                }
+
+                pub fn put_sync(&self, key: &str, value: &str) {
+                    MOCK_HOST.with(|cell| {
+                        cell.borrow_mut()
+                            .sync
+                            .insert(key.to_string(), value.to_string());
+                    });
+                }
+
+                pub fn get_local(&self, key: &str) -> Option<String> {
+                    MOCK_HOST.with(|cell| cell.borrow().local.get(key).cloned())
+                }
+
+                pub fn get_sync(&self, key: &str) -> Option<String> {
+                    MOCK_HOST.with(|cell| cell.borrow().sync.get(key).cloned())
+                }
+
+                pub fn register_file(&self, handle_id: i32, entry: MockFileEntry) {
+                    MOCK_HOST.with(|cell| {
+                        cell.borrow_mut().files.insert(handle_id, entry);
+                    });
+                }
+
+                pub fn events(&self) -> Vec<(String, serde_json::Value)> {
+                    MOCK_HOST.with(|cell| cell.borrow().events.clone())
+                }
+
+                pub fn clear_events(&self) {
+                    MOCK_HOST.with(|cell| cell.borrow_mut().events.clear());
+                }
+
+                pub fn bytes_read_total(&self) -> u64 {
+                    MOCK_HOST.with(|cell| cell.borrow().bytes_read_total)
+                }
+            }
+
+            impl Drop for MockHostGuard {
+                fn drop(&mut self) {
+                    MOCK_HOST.with(|cell| {
+                        *cell.borrow_mut() = MockHostState::default();
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub use mock_host::{MockFileEntry, test_support::MockHostGuard};
+
+    pub fn host_storage_get(ns: i32, key: &str) -> Result<Option<String>, i32> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let key_bytes = key.as_bytes();
+            let needed = unsafe {
+                storage_get(
+                    ns,
+                    key_bytes.as_ptr() as i32,
+                    key_bytes.len() as i32,
+                    0,
+                    0,
+                )
+            };
+            if needed == HOST_ERR_NOT_FOUND {
+                return Ok(None);
+            }
+            if needed < 0 {
+                return Err(needed);
+            }
+            if needed == 0 {
+                return Ok(Some(String::new()));
+            }
+            let needed_usize = needed as usize;
+            if needed_usize > MAX_STORAGE_READ_BYTES {
+                return Err(HOST_ERR_LIMIT_EXCEEDED);
+            }
+            let mut buf = vec![0u8; needed_usize];
+            let written = unsafe {
+                storage_get(
+                    ns,
+                    key_bytes.as_ptr() as i32,
+                    key_bytes.len() as i32,
+                    buf.as_mut_ptr() as i32,
+                    buf.len() as i32,
+                )
+            };
+            if written < 0 {
+                return Err(written);
+            }
+            buf.truncate((written as usize).min(buf.len()));
+            String::from_utf8(buf)
+                .map(Some)
+                .map_err(|_| HOST_ERR_IO_OR_INTERNAL)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (MAX_STORAGE_READ_BYTES, MAX_FILE_META_BYTES);
+            mock_host::raw_storage_get(ns, key)
+        }
+    }
+
+    pub fn host_storage_set(ns: i32, key: &str, value: &str) -> Result<(), i32> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let kb = key.as_bytes();
+            let vb = value.as_bytes();
+            let rc = unsafe {
+                storage_set(
+                    ns,
+                    kb.as_ptr() as i32,
+                    kb.len() as i32,
+                    vb.as_ptr() as i32,
+                    vb.len() as i32,
+                )
+            };
+            if rc < 0 { Err(rc) } else { Ok(()) }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            mock_host::raw_storage_set(ns, key, value)
+        }
+    }
+
+    pub fn host_storage_delete(ns: i32, key: &str) -> Result<(), i32> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let kb = key.as_bytes();
+            let rc = unsafe { storage_delete(ns, kb.as_ptr() as i32, kb.len() as i32) };
+            if rc < 0 && rc != HOST_ERR_NOT_FOUND {
+                Err(rc)
+            } else {
+                Ok(())
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            mock_host::raw_storage_delete(ns, key)
+        }
+    }
+
+    pub fn host_file_meta(handle_id: i32) -> Result<String, i32> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let needed = unsafe { file_meta(handle_id, 0, 0) };
+            if needed < 0 {
+                return Err(needed);
+            }
+            let needed_usize = needed as usize;
+            if needed_usize == 0 || needed_usize > MAX_FILE_META_BYTES {
+                return Err(HOST_ERR_LIMIT_EXCEEDED);
+            }
+            let mut buf = vec![0u8; needed_usize];
+            let written = unsafe { file_meta(handle_id, buf.as_mut_ptr() as i32, buf.len() as i32) };
+            if written < 0 {
+                return Err(written);
+            }
+            buf.truncate((written as usize).min(buf.len()));
+            String::from_utf8(buf).map_err(|_| HOST_ERR_IO_OR_INTERNAL)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            mock_host::raw_file_meta(handle_id)
+        }
+    }
+
+    pub fn host_file_read(handle_id: i32, offset: i64, buf: &mut [u8]) -> Result<usize, i32> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let req = buf.len().min(MAX_FILE_READ_PER_CALL) as i32;
+            let n = unsafe { file_read(handle_id, offset, buf.as_mut_ptr() as i32, req) };
+            if n < 0 {
+                Err(n)
+            } else {
+                Ok((n as usize).min(buf.len()))
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            mock_host::raw_file_read(handle_id, offset, buf)
+        }
+    }
+
+    pub fn host_emit_event(kind: &str, payload_json: &str) -> Result<(), i32> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let kb = kind.as_bytes();
+            let pb = payload_json.as_bytes();
+            let rc = unsafe {
+                emit_event(
+                    kb.as_ptr() as i32,
+                    kb.len() as i32,
+                    pb.as_ptr() as i32,
+                    pb.len() as i32,
+                )
+            };
+            if rc < 0 { Err(rc) } else { Ok(()) }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            mock_host::raw_emit_event(kind, payload_json)
+        }
+    }
+}
+
 use crate::bridge_v1::{
-    export_storage_state, export_ui_schema, handle_slash_command, hydrate_storage_state,
-    invoke_tool, list_flagship_tools_json, OfflineStorageSnapshot, SlashCommandRequest,
-    ToolInvocationRequest, UiSchemaRequest,
+    dispatch_app_invoke, export_storage_state, export_ui_schema, handle_slash_command,
+    hydrate_storage_state, invoke_tool_outcome, list_flagship_tools_json, OfflineStorageSnapshot,
+    SlashCommandRequest, ToolExecutionOutcome, ToolInvocationRequest, UiSchemaRequest,
 };
 use crate::effects::{decode_http_payload, translate_effect, WasmEffect};
-use crate::globe::{compute_globe_2d_slices, compute_globe_slices, GLOBE_COLS, GLOBE_ROWS};
+use crate::globe::{compute_globe_2d_slices, compute_globe_slices};
 use fabushi_miniapp::scene_math::{
     shortest_longitude_delta, CanvasDrawCmd, HomeFrameLite, ZenFrameLite,
 };
@@ -141,7 +553,7 @@ impl WasmRuntime {
             last_now_ms: 0.0,
             ui_revision: 1,
             last_result_len: 0,
-            globe_slices: Vec::with_capacity(GLOBE_COLS * GLOBE_ROWS * 8),
+            globe_slices: Vec::new(),
             globe_cache: GlobeSliceCache::default(),
             last_transferring: false,
             last_toast: None,
@@ -676,6 +1088,44 @@ pub extern "C" fn fabushi_wasm_apply_http(ptr: *const u8, len: usize) -> *mut u8
     })
 }
 
+/// Contract `#6` allocator alias for portable headless WASM runtimes.
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_app_alloc(size: usize) -> *mut u8 {
+    wasm_alloc(size)
+}
+
+/// Contract `#6` deallocator alias for portable headless WASM runtimes.
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_app_dealloc(ptr: *mut u8, size: usize) {
+    wasm_dealloc(ptr, size)
+}
+
+/// Contract `#6` result-length alias for portable headless WASM runtimes.
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_app_result_len() -> usize {
+    fabushi_wasm_result_len()
+}
+
+/// Unified Contract `#6` headless dispatcher supporting `op`:
+/// `"ai_tool"`, `"read_resource"`, `"list_tools"`, `"slash_command"`, `"render_ui"`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_app_invoke(ptr: *const u8, len: usize) -> *mut u8 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let out = match read_utf8(ptr, len) {
+            Ok(raw) => {
+                let (changed, val) = dispatch_app_invoke(&mut rt.state, raw);
+                if changed {
+                    rt.ui_revision = rt.ui_revision.wrapping_add(1);
+                }
+                val
+            }
+            Err(err) => serde_json::json!({ "ok": false, "error": err }),
+        };
+        alloc_json_value(&mut rt, &out)
+    })
+}
+
 /// Lists declared flagship AI/WebMCP tools (`fabushi.host.v1`).
 #[unsafe(no_mangle)]
 pub extern "C" fn fabushi_wasm_list_tools() -> *mut u8 {
@@ -687,19 +1137,30 @@ pub extern "C" fn fabushi_wasm_list_tools() -> *mut u8 {
 }
 
 /// Executes a `fabushi.host.v1` / WebMCP tool directly inside WASM (`dedicate_merit`,
-/// `select_country`, `open_zen_room`, `get_offering_summary`, plus legacy `fabushi_*` tools).
+/// `stop_dharma`, `select_country`, `open_zen_room`, `get_offering_summary`, plus `fabushi_*` tools).
 #[unsafe(no_mangle)]
 pub extern "C" fn fabushi_wasm_invoke_tool(ptr: *const u8, len: usize) -> *mut u8 {
     RUNTIME.with(|cell| {
         let mut rt = cell.borrow_mut();
         let out = match read_utf8(ptr, len)
             .and_then(|s| serde_json::from_str::<ToolInvocationRequest>(s).map_err(|e| e.to_string()))
-            .and_then(|req| invoke_tool(&mut rt.state, req))
         {
-            Ok(result) => {
-                rt.ui_revision = rt.ui_revision.wrapping_add(1);
-                serde_json::json!({ "ok": true, "result": result })
-            }
+            Ok(req) => match invoke_tool_outcome(&mut rt.state, req) {
+                ToolExecutionOutcome::Ok(result) => {
+                    rt.ui_revision = rt.ui_revision.wrapping_add(1);
+                    serde_json::json!({ "ok": true, "result": result })
+                }
+                ToolExecutionOutcome::RequiresUi { tool, reason } => serde_json::json!({
+                    "ok": false,
+                    "requiresUi": true,
+                    "code": "REQUIRES_UI",
+                    "tool": tool,
+                    "error": reason
+                }),
+                ToolExecutionOutcome::Error(err) => {
+                    serde_json::json!({ "ok": false, "error": err })
+                }
+            },
             Err(err) => serde_json::json!({ "ok": false, "error": err }),
         };
         alloc_json_value(&mut rt, &out)
@@ -1064,5 +1525,37 @@ mod tests {
         let drag_val: serde_json::Value = serde_json::from_str(&drag_json).unwrap();
         assert_eq!(drag_val["ui_revision"].as_u64().unwrap(), rev0);
         assert!(drag_val["home_frame"].is_object());
+    }
+
+    #[test]
+    fn contract_6_fabushi_app_exports_route_tools_resources_and_requires_ui() {
+        let init_ptr = fabushi_wasm_init(1_796_601_600_000.0, 480, 420.0, 780.0);
+        let _ = unsafe { take_result(init_ptr) };
+
+        let invoke_app = |payload: &str| -> serde_json::Value {
+            let p = fabushi_app_alloc(payload.len());
+            unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), p, payload.len()) };
+            let out = fabushi_app_invoke(p, payload.len());
+            fabushi_app_dealloc(p, payload.len());
+            let len = fabushi_app_result_len();
+            assert!(!out.is_null() && len > 0);
+            let bytes = unsafe { std::slice::from_raw_parts(out, len) };
+            let s = std::str::from_utf8(bytes).expect("utf8").to_string();
+            fabushi_app_dealloc(out, len);
+            serde_json::from_str(&s).expect("json")
+        };
+
+        let listed = invoke_app(r#"{"op":"list_tools"}"#);
+        assert_eq!(listed["ok"], true);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 5);
+
+        let res = invoke_app(r#"{"op":"read_resource","uri":"miniapp://fabushi/sutras"}"#);
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["result"]["total"], 8);
+
+        let ui_only = invoke_app(r#"{"op":"ai_tool","tool":"fabushi_switch_tab","args":{"tab":"zen_room"}}"#);
+        assert_eq!(ui_only["ok"], false);
+        assert_eq!(ui_only["requiresUi"], true);
+        assert_eq!(ui_only["code"], "REQUIRES_UI");
     }
 }

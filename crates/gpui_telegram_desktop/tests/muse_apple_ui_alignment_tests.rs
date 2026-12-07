@@ -502,3 +502,132 @@ fn all_apple_messages_reveal_hover_time_dock_and_voice_populates_timestamp() {
         "optimistic voice messages must populate authoritative timestamp instead of empty string"
     );
 }
+
+#[test]
+fn bot_identity_edit_modal_name_pill_has_full_width_centered_input_and_ime_anchor() {
+    let src = include_str!("../src/views/app_shell/shell_overlays_render.rs");
+    let start = src
+        .find(".id(\"dot-bot-edit-name-pill\")")
+        .expect("dot-bot-edit-name-pill must exist");
+    let end = src[start..]
+        .find(".id(\"dot-bot-edit-title-input\")")
+        .expect("dot-bot-edit-title-input must follow name pill");
+    let block = &src[start..start + end];
+
+    assert!(
+        block.contains(".w_full()") && block.contains(".flex_1()") && block.contains(".min_w(px(0.0))"),
+        "bot name pill inner wrapper must set w_full/flex_1/min_w(0) so SingleLineInputElement never collapses to 0px width: {block}"
+    );
+    assert!(
+        block.contains("render_unified_centered_single_line_input("),
+        "bot name pill must use render_unified_centered_single_line_input so the bot name displays centered at headline size: {block}"
+    );
+    assert!(
+        block.contains("ImeAnchorKey::InspectorBot"),
+        "bot name pill must use ImeAnchorKey::InspectorBot for accurate CJK IME candidate anchoring: {block}"
+    );
+}
+
+#[test]
+fn bot_identity_edit_modal_occludes_miniapp_and_browser_native_webviews() {
+    let overlays_src = include_str!("../src/views/app_shell/shell_overlays_render.rs");
+    let ctx_start = overlays_src
+        .find("pub fn build_native_occlusion_context(")
+        .expect("build_native_occlusion_context must exist");
+    let ctx_end = overlays_src[ctx_start..]
+        .find("pub fn has_miniapp_top_modal(")
+        .expect("has_miniapp_top_modal must follow build_native_occlusion_context");
+    let ctx_fn = &overlays_src[ctx_start..ctx_start + ctx_end];
+    assert!(
+        ctx_fn.contains("self.is_bot_identity_edit_modal_active(cx)"),
+        "build_native_occlusion_context must include is_bot_identity_edit_modal_active so native Mini App WKWebViews yield cleanly behind the modal"
+    );
+
+    let render_start = overlays_src
+        .find("pub fn render_miniapp_overlays_with_layout(")
+        .expect("render_miniapp_overlays_with_layout must exist");
+    let render_end = overlays_src[render_start..]
+        .find("// 3. Legacy ModalSheet")
+        .expect("render_miniapp_overlays_with_layout must sync docked and floating tabs");
+    let miniapp_sync_block = &overlays_src[render_start..render_start + render_end];
+    assert!(
+        miniapp_sync_block.contains("wcx.notify()"),
+        "render_miniapp_overlays_with_layout must notify child BotAttachWebView entities on occlusion transitions so freeze-frames paint immediately and live WKWebViews restore on close"
+    );
+
+    let ime_src = include_str!("../src/views/app_shell/shell_input_ime.rs");
+    let browser_occ_start = ime_src
+        .find("pub fn has_browser_visual_occlusion_overlay(")
+        .expect("has_browser_visual_occlusion_overlay must exist");
+    let browser_occ_end = ime_src[browser_occ_start..]
+        .find("pub fn has_browser_shell_blocker(")
+        .expect("has_browser_shell_blocker must follow");
+    let browser_occ_fn = &ime_src[browser_occ_start..browser_occ_start + browser_occ_end];
+    assert!(
+        browser_occ_fn.contains("self.is_bot_identity_edit_modal_active(cx)"),
+        "has_browser_visual_occlusion_overlay must include is_bot_identity_edit_modal_active so Browser WKWebViews hide behind the modal"
+    );
+
+    let shell_src = include_str!("../src/views/shell.rs");
+    let blocking_start = shell_src
+        .find("pub fn has_blocking_overlay(")
+        .expect("has_blocking_overlay must exist");
+    let blocking_end = shell_src[blocking_start..]
+        .find("pub fn is_chat_visible_for_toast(")
+        .expect("is_chat_visible_for_toast must follow");
+    let blocking_fn = &shell_src[blocking_start..blocking_start + blocking_end];
+    assert!(
+        blocking_fn.contains("self.is_bot_identity_edit_modal_active(cx)"),
+        "has_blocking_overlay must include is_bot_identity_edit_modal_active"
+    );
+}
+
+#[test]
+fn bot_identity_edit_modal_bounds_fit_full_content_and_clamp_responsively() {
+    use gpui_telegram_desktop::views::AppShell;
+
+    // Standard desktop windows give >= 680px so all 3 shape rows, 2 expression rows,
+    // 2 color swatch rows, and the Save footer fit cleanly with zero cut-off.
+    let (w_desk, h_desk) = AppShell::compute_bot_identity_modal_max_bounds(1440.0, 900.0);
+    assert_eq!(w_desk, 444.0);
+    assert_eq!(h_desk, 720.0);
+
+    let (w_laptop, h_laptop) = AppShell::compute_bot_identity_modal_max_bounds(1280.0, 800.0);
+    assert_eq!(w_laptop, 444.0);
+    assert_eq!(h_laptop, 720.0);
+
+    // Compact windows clamp strictly within viewport margins.
+    let (w_small, h_small) = AppShell::compute_bot_identity_modal_max_bounds(420.0, 600.0);
+    assert_eq!(w_small, 388.0);
+    assert_eq!(h_small, 560.0);
+
+    // Invalid/zero viewport sizes fall back safely.
+    let (w_zero, h_zero) = AppShell::compute_bot_identity_modal_max_bounds(0.0, f32::NAN);
+    assert_eq!(w_zero, 444.0);
+    assert_eq!(h_zero, 720.0);
+}
+
+#[test]
+fn centered_single_line_input_layout_centers_bot_name_and_scrolls_overflow() {
+    use gpui_telegram_desktop::components::ui::{
+        compute_empty_single_line_positions, compute_single_line_horizontal_layout,
+    };
+
+    // Short CJK bot name centers cleanly inside 236px pill inner width.
+    let (origin_x, scroll_x) =
+        compute_single_line_horizontal_layout(100.0, 236.0, 116.0, true, true);
+    assert!((origin_x - 160.0).abs() < 0.01);
+    assert!((scroll_x - 0.0).abs() < 0.01);
+
+    // Long bot name tail-scrolls when focused so typed characters remain visible.
+    let (overflow_x, overflow_scroll) =
+        compute_single_line_horizontal_layout(100.0, 236.0, 280.0, true, true);
+    assert!((overflow_scroll - 47.0).abs() < 0.01);
+    assert!((overflow_x - 53.0).abs() < 0.01);
+
+    // Empty focused pill centers caret + placeholder together.
+    let (caret_x, ph_x) = compute_empty_single_line_positions(100.0, 236.0, 96.0, true, true);
+    assert!((caret_x - 168.25).abs() < 0.01);
+    assert!((ph_x - 171.75).abs() < 0.01);
+}
+

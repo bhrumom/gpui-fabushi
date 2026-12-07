@@ -629,6 +629,7 @@ struct SingleLineInputElement {
     placeholder: String,
     focused: bool,
     selected_all: bool,
+    centered: bool,
     font_size_px: f32,
     text_color: Rgba,
     placeholder_color: Rgba,
@@ -637,6 +638,56 @@ struct SingleLineInputElement {
     preedit_underline_color: Rgba,
     selection_bg: Rgba,
     anchor_key: ImeAnchorKey,
+}
+
+/// Computes `(caret_x, placeholder_x)` for an empty single-line text input.
+/// When `centered` is `true`, centers the placeholder (and leading caret if focused)
+/// within `[bounds_left, bounds_left + bounds_width]`, clamping to `bounds_left` on overflow.
+pub fn compute_empty_single_line_positions(
+    bounds_left: f32,
+    bounds_width: f32,
+    placeholder_width: f32,
+    focused: bool,
+    centered: bool,
+) -> (f32, f32) {
+    let caret_gap = if focused && placeholder_width > 0.0 {
+        3.5
+    } else {
+        0.0
+    };
+    if !centered {
+        return (
+            bounds_left,
+            bounds_left + if focused { 3.5 } else { 0.0 },
+        );
+    }
+    let total_w = placeholder_width.max(0.0) + caret_gap;
+    let start_x = bounds_left + ((bounds_width - total_w) * 0.5).max(0.0);
+    (start_x, start_x + caret_gap)
+}
+
+/// Computes `(text_origin_x, scroll_x)` for a non-empty single-line text input.
+/// When `centered` is `true` and the shaped text fits inside `bounds_width`, centers
+/// the text horizontally; once the text overflows `bounds_width`, falls back smoothly
+/// to standard left-aligned / focused tail-scrolling behavior.
+pub fn compute_single_line_horizontal_layout(
+    bounds_left: f32,
+    bounds_width: f32,
+    text_width: f32,
+    focused: bool,
+    centered: bool,
+) -> (f32, f32) {
+    let max_vis_w = bounds_width.max(1.0);
+    if centered && text_width + 3.0 <= max_vis_w {
+        let align_x = (max_vis_w - text_width) * 0.5;
+        return (bounds_left + align_x, 0.0);
+    }
+    let scroll_x = if focused && text_width + 3.0 > max_vis_w {
+        text_width + 3.0 - max_vis_w
+    } else {
+        0.0
+    };
+    (bounds_left - scroll_x, scroll_x)
 }
 
 impl Element for SingleLineInputElement {
@@ -704,12 +755,36 @@ impl Element for SingleLineInputElement {
         let is_empty = self.committed.is_empty() && !has_preedit;
 
         if is_empty {
-            let caret_x = bounds.left();
+            let ph_text = sanitize_single_line_text(&self.placeholder);
+            let shaped_ph = (!ph_text.is_empty()).then(|| {
+                let run = TextRun {
+                    len: ph_text.len(),
+                    font: font.clone(),
+                    color: Hsla::from(self.placeholder_color),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                window.text_system().shape_line(
+                    SharedString::from(ph_text),
+                    font_size,
+                    &[run],
+                    None,
+                )
+            });
+            let ph_w = shaped_ph.as_ref().map_or(0.0, |s| f32::from(s.width));
+            let (caret_x_f, ph_x_f) = compute_empty_single_line_positions(
+                f32::from(bounds.left()),
+                f32::from(bounds.size.width),
+                ph_w,
+                self.focused,
+                self.centered,
+            );
+            let caret_x = px(caret_x_f);
             if self.focused {
                 let caret_anchor = Bounds::new(point(caret_x, caret_y), size(px(2.0), caret_h));
                 record_ime_caret_anchor(window, self.anchor_key, caret_anchor, None);
             }
-            let ph_text = sanitize_single_line_text(&self.placeholder);
             let show_caret = self.focused && evaluate_and_schedule_caret_blink(window, cx, false);
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 if show_caret {
@@ -721,25 +796,8 @@ impl Element for SingleLineInputElement {
                         .corner_radii(px(1.0)),
                     );
                 }
-                if !ph_text.is_empty() {
-                    let run = TextRun {
-                        len: ph_text.len(),
-                        font: font.clone(),
-                        color: Hsla::from(self.placeholder_color),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let shaped = window.text_system().shape_line(
-                        SharedString::from(ph_text),
-                        font_size,
-                        &[run],
-                        None,
-                    );
-                    let ph_origin = point(
-                        bounds.origin.x + px(if self.focused { 3.5 } else { 0.0 }),
-                        bounds.origin.y,
-                    );
+                if let Some(shaped) = shaped_ph {
+                    let ph_origin = point(px(ph_x_f), bounds.origin.y);
                     let _ = shaped.paint(ph_origin, line_h, window, cx);
                 }
             });
@@ -792,21 +850,22 @@ impl Element for SingleLineInputElement {
                 .shape_line(SharedString::from(full_text), font_size, &runs, None);
         let preedit_start_x = shaped.x_for_index(committed_len);
         let caret_raw_x = shaped.width;
-        let max_vis_w = bounds.size.width.max(px(1.0));
-        let scroll_x = if self.focused && caret_raw_x + px(3.0) > max_vis_w {
-            caret_raw_x + px(3.0) - max_vis_w
-        } else {
-            px(0.0)
-        };
-
-        let text_origin = point(bounds.origin.x - scroll_x, bounds.origin.y);
-        let caret_x = (bounds.origin.x + caret_raw_x - scroll_x)
+        let (text_origin_x_f, _scroll_x_f) = compute_single_line_horizontal_layout(
+            f32::from(bounds.origin.x),
+            f32::from(bounds.size.width),
+            f32::from(caret_raw_x),
+            self.focused,
+            self.centered,
+        );
+        let text_origin_x = px(text_origin_x_f);
+        let text_origin = point(text_origin_x, bounds.origin.y);
+        let caret_x = (text_origin_x + caret_raw_x)
             .clamp(bounds.left(), (bounds.right() - px(2.0)).max(bounds.left()));
 
         if self.focused {
             let caret_anchor = Bounds::new(point(caret_x, caret_y), size(px(2.0), caret_h));
             let preedit_anchor = if !preedit_clean.is_empty() {
-                let pre_left = (bounds.origin.x + preedit_start_x - scroll_x).max(bounds.left());
+                let pre_left = (text_origin_x + preedit_start_x).max(bounds.left());
                 let pre_w = (caret_x - pre_left).max(px(2.0));
                 Some(Bounds::new(point(pre_left, caret_y), size(pre_w, caret_h)))
             } else {
@@ -845,9 +904,10 @@ impl IntoElement for SingleLineInputElement {
     }
 }
 
-/// Renders a unified single-line input text display element with blinking caret, baseline-underlined
-/// IME preedit, automatic horizontal overflow scrolling, and exact IME candidate anchor tracking.
-pub fn render_single_line_input_text(props: SingleLineInputProps<'_>) -> AnyElement {
+fn render_single_line_input_text_impl(
+    props: SingleLineInputProps<'_>,
+    centered: bool,
+) -> AnyElement {
     let committed = if props.masked {
         "•".repeat(props.text.chars().count())
     } else {
@@ -869,6 +929,7 @@ pub fn render_single_line_input_text(props: SingleLineInputProps<'_>) -> AnyElem
         placeholder: props.placeholder.to_string(),
         focused: props.focused,
         selected_all: props.selected_all,
+        centered,
         font_size_px: props.font_size_px,
         text_color: props.text_color,
         placeholder_color: props.placeholder_color,
@@ -879,6 +940,12 @@ pub fn render_single_line_input_text(props: SingleLineInputProps<'_>) -> AnyElem
         anchor_key: props.anchor_key,
     }
     .into_any_element()
+}
+
+/// Renders a unified single-line input text display element with blinking caret, baseline-underlined
+/// IME preedit, automatic horizontal overflow scrolling, and exact IME candidate anchor tracking.
+pub fn render_single_line_input_text(props: SingleLineInputProps<'_>) -> AnyElement {
+    render_single_line_input_text_impl(props, false)
 }
 
 /// Convenience wrapper rendering a unified single-line text input using the active theme palette.
@@ -895,22 +962,61 @@ pub fn render_unified_single_line_input(
     palette: &TdesktopThemePalette,
 ) -> AnyElement {
     let colors = unified_input_colors(palette);
-    render_single_line_input_text(SingleLineInputProps {
-        text,
-        preedit,
-        placeholder,
-        focused,
-        masked,
-        selected_all,
-        font_size_px,
-        text_color: colors.text,
-        placeholder_color: colors.placeholder,
-        caret_color: colors.caret,
-        preedit_color: colors.preedit_text,
-        preedit_underline_color: colors.preedit_underline,
-        selection_bg: colors.selection_bg,
-        anchor_key,
-    })
+    render_single_line_input_text_impl(
+        SingleLineInputProps {
+            text,
+            preedit,
+            placeholder,
+            focused,
+            masked,
+            selected_all,
+            font_size_px,
+            text_color: colors.text,
+            placeholder_color: colors.placeholder,
+            caret_color: colors.caret,
+            preedit_color: colors.preedit_text,
+            preedit_underline_color: colors.preedit_underline,
+            selection_bg: colors.selection_bg,
+            anchor_key,
+        },
+        false,
+    )
+}
+
+/// Convenience wrapper rendering a horizontally centered single-line text input (e.g. Dot-style
+/// centered Bot Name pill) that automatically falls back to tail-scrolling when text overflows.
+#[allow(clippy::too_many_arguments)]
+pub fn render_unified_centered_single_line_input(
+    text: &str,
+    preedit: Option<&str>,
+    placeholder: &str,
+    focused: bool,
+    masked: bool,
+    selected_all: bool,
+    font_size_px: f32,
+    anchor_key: ImeAnchorKey,
+    palette: &TdesktopThemePalette,
+) -> AnyElement {
+    let colors = unified_input_colors(palette);
+    render_single_line_input_text_impl(
+        SingleLineInputProps {
+            text,
+            preedit,
+            placeholder,
+            focused,
+            masked,
+            selected_all,
+            font_size_px,
+            text_color: colors.text,
+            placeholder_color: colors.placeholder,
+            caret_color: colors.caret,
+            preedit_color: colors.preedit_text,
+            preedit_underline_color: colors.preedit_underline,
+            selection_bg: colors.selection_bg,
+            anchor_key,
+        },
+        true,
+    )
 }
 
 /// Renders a unified multi-line text input body (with wrapping, caret before placeholder when empty,
@@ -1024,5 +1130,55 @@ mod caret_blink_scheduler_tests {
         assert!(!consume_caret_blink_tick(&mut ticks, &1, gen2));
         assert!(consume_caret_blink_tick(&mut ticks, &1, gen3));
         assert!(ticks.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn centered_non_empty_text_centers_when_fitting_and_tail_scrolls_on_overflow() {
+        let (origin_x, scroll_x) = compute_single_line_horizontal_layout(100.0, 240.0, 120.0, true, true);
+        assert!((origin_x - 160.0).abs() < 0.01);
+        assert!((scroll_x - 0.0).abs() < 0.01);
+
+        let (overflow_x, overflow_scroll) =
+            compute_single_line_horizontal_layout(100.0, 240.0, 300.0, true, true);
+        assert!((overflow_scroll - 63.0).abs() < 0.01);
+        assert!((overflow_x - 37.0).abs() < 0.01);
+
+        let (unfocused_overflow_x, unfocused_scroll) =
+            compute_single_line_horizontal_layout(100.0, 240.0, 300.0, false, true);
+        assert!((unfocused_scroll - 0.0).abs() < 0.01);
+        assert!((unfocused_overflow_x - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn left_aligned_layout_preserves_legacy_origin_and_tail_scroll() {
+        let (origin_x, scroll_x) =
+            compute_single_line_horizontal_layout(40.0, 200.0, 80.0, false, false);
+        assert!((origin_x - 40.0).abs() < 0.01);
+        assert!((scroll_x - 0.0).abs() < 0.01);
+
+        let (overflow_x, overflow_scroll) =
+            compute_single_line_horizontal_layout(40.0, 200.0, 260.0, true, false);
+        assert!((overflow_scroll - 63.0).abs() < 0.01);
+        assert!((overflow_x - (-23.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn centered_empty_input_centers_caret_and_placeholder() {
+        let (caret_x, ph_x) = compute_empty_single_line_positions(100.0, 240.0, 90.0, true, true);
+        assert!((caret_x - 173.25).abs() < 0.01);
+        assert!((ph_x - 176.75).abs() < 0.01);
+
+        let (caret_only_x, _) = compute_empty_single_line_positions(100.0, 240.0, 0.0, true, true);
+        assert!((caret_only_x - 220.0).abs() < 0.01);
+
+        let (left_caret_x, left_ph_x) =
+            compute_empty_single_line_positions(100.0, 240.0, 90.0, true, false);
+        assert!((left_caret_x - 100.0).abs() < 0.01);
+        assert!((left_ph_x - 103.5).abs() < 0.01);
     }
 }

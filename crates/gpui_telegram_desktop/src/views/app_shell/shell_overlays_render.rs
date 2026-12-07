@@ -293,14 +293,7 @@ impl AppShell {
                 rail.compute_layout(effective_vp_h).more_menu_left_px,
             )
         };
-        let bot_identity_edit_modal_open = {
-            let insp = self.inspector.read(cx);
-            insp.is_open
-                && insp.avatar_editor_open
-                && insp.profile.is_bot
-                && insp.profile.is_viewer_owner
-                && insp.active_fabushi_bot.is_some()
-        };
+        let bot_identity_edit_modal_open = self.is_bot_identity_edit_modal_active(cx);
         let chat_floating_profile_open = !is_apple_compose_mode
             && self.stage.read(cx).profile_popover_open
             && {
@@ -464,12 +457,11 @@ impl AppShell {
                     .as_deref()
                     == Some(tab.instance_id.as_str());
             let should_hide = !is_active_tab;
-            if cur_occ != decision.visually_occluded
-                || cur_pass != decision.popover_dismiss_passthrough
-                || (should_hide && cur_vis)
-                || (should_hide && ai_ctrl)
-            {
-                tab.webview.update(cx, |w, w_cx| {
+            let occlusion_changed = cur_occ != decision.visually_occluded
+                || cur_pass != decision.popover_dismiss_passthrough;
+            let visibility_needs_hide = should_hide && cur_vis;
+            if occlusion_changed || visibility_needs_hide || (should_hide && ai_ctrl) {
+                tab.webview.update(cx, |w, wcx| {
                     w.set_occlusion_decision(decision);
                     if should_hide {
                         if ai_ctrl && disc_ok {
@@ -478,10 +470,8 @@ impl AppShell {
                             w.hide_native_webview();
                         }
                     }
-                    if cur_occ != decision.visually_occluded
-                        || cur_pass != decision.popover_dismiss_passthrough
-                    {
-                        w_cx.notify();
+                    if occlusion_changed || visibility_needs_hide {
+                        wcx.notify();
                     }
                 });
             }
@@ -515,12 +505,11 @@ impl AppShell {
                     && !fw.collapsed
                     && !decision.visually_occluded;
                 let should_hide = !is_visible_here;
-                if cur_occ != decision.visually_occluded
-                    || cur_pass != decision.popover_dismiss_passthrough
-                    || (should_hide && cur_vis)
-                    || (should_hide && ai_ctrl)
-                {
-                    tab.webview.update(cx, |w, w_cx| {
+                let occlusion_changed = cur_occ != decision.visually_occluded
+                    || cur_pass != decision.popover_dismiss_passthrough;
+                let visibility_needs_hide = should_hide && cur_vis;
+                if occlusion_changed || visibility_needs_hide || (should_hide && ai_ctrl) {
+                    tab.webview.update(cx, |w, wcx| {
                         w.set_occlusion_decision(decision);
                         if should_hide {
                             if ai_ctrl && disc_ok {
@@ -529,10 +518,8 @@ impl AppShell {
                                 w.hide_native_webview();
                             }
                         }
-                        if cur_occ != decision.visually_occluded
-                            || cur_pass != decision.popover_dismiss_passthrough
-                        {
-                            w_cx.notify();
+                        if occlusion_changed || visibility_needs_hide {
+                            wcx.notify();
                         }
                     });
                 }
@@ -571,7 +558,7 @@ impl AppShell {
                 || (should_hide_native && ov_read.is_native_webview_visible());
             let _ = ov_read;
             if needs_sync || needs_park_pip || is_live_pip {
-                ov.update(cx, |w, _| {
+                ov.update(cx, |w, wcx| {
                     w.set_occlusion_decision(decision);
                     if should_hide_native {
                         w.hide_native_webview();
@@ -579,6 +566,9 @@ impl AppShell {
                         w.park_native_webview_for_pip();
                     } else if is_live_pip {
                         w.set_native_webview_allow_focus(false);
+                    }
+                    if needs_sync {
+                        wcx.notify();
                     }
                 });
             }
@@ -5452,18 +5442,42 @@ impl AppShell {
             .into_any_element()
     }
 
+    /// Computes `(card_width_px, card_max_height_px)` for the centered Bot Identity & Avatar
+    /// edit modal so all avatar shapes, expressions, and color swatches fit cleanly on desktop
+    /// viewports while clamping smoothly within smaller windows.
+    pub fn compute_bot_identity_modal_max_bounds(vp_w: f32, vp_h: f32) -> (f32, f32) {
+        let safe_w = if vp_w.is_finite() && vp_w > 0.0 {
+            vp_w
+        } else {
+            1280.0
+        };
+        let safe_h = if vp_h.is_finite() && vp_h > 0.0 {
+            vp_h
+        } else {
+            800.0
+        };
+        let card_w = (safe_w - 32.0).clamp(320.0, 444.0);
+        let card_max_h = (safe_h - 40.0).clamp(440.0, 720.0);
+        (card_w, card_max_h)
+    }
+
     /// Renders the centered Dot-style Bot Avatar & Name Edit Modal (`image_3.png`), triggered
     /// by clicking the hover pencil badge on the bot profile hero avatar (or the Tab 3 Edit button).
     /// Supports full CJK IME Name / Title / Description editing plus OpenBot Plush/Flat style,
     /// all 13 silhouettes, 16 eye expressions, 18 colors, shuffle, reset, and custom photo upload.
     pub fn render_bot_identity_avatar_edit_modal_overlay(
         &self,
+        viewport_w: f32,
+        viewport_h: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use crate::components::avatar::parse_fabushi_avatar_spec;
         use crate::components::bloub_avatar::{AgentAvatarProps, render_agent_avatar};
+        use crate::components::ui::{
+            ImeAnchorKey, notify_caret_activity, render_unified_centered_single_line_input,
+            render_unified_single_line_input,
+        };
         use crate::theme::openbot_palette::parse_css_color_to_rgba;
-        use crate::views::computer_workbench::render_ime_text_preview;
         use crate::views::drawer::inspector_tabs::{InspectorAction, OpenBotInspectorTextField};
         use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
         use fabushi_ui_specs::contracts::avatar::{
@@ -5604,24 +5618,24 @@ impl AppShell {
             render_agent_avatar(&props, None, 0.0)
         };
 
-        // Top centered 88px live preview avatar (Dot `image_3.png`)
+        // Top centered 76px live preview avatar (Dot `image_3.png`)
         let hero_preview: AnyElement = if let Some(ref photo) = custom_photo {
             div()
-                .w(px(88.0))
-                .h(px(88.0))
+                .w(px(76.0))
+                .h(px(76.0))
                 .rounded_full()
                 .overflow_hidden()
                 .border_1()
                 .border_color(border_soft)
                 .child(
                     img(photo.clone())
-                        .w(px(88.0))
-                        .h(px(88.0))
+                        .w(px(76.0))
+                        .h(px(76.0))
                         .object_fit(ObjectFit::Cover),
                 )
                 .into_any_element()
         } else {
-            make_preview(cur_shape, cur_expr, 88.0).into_any_element()
+            make_preview(cur_shape, cur_expr, 76.0).into_any_element()
         };
 
         // Dot-style pill Name input with crisp blue focus ring (`image_3.png`)
@@ -5632,10 +5646,11 @@ impl AppShell {
         let name_pill_input = div()
             .id("dot-bot-edit-name-pill")
             .cursor_text()
-            .w(px(236.0))
-            .min_h(px(46.0))
+            .w(px(276.0))
+            .max_w_full()
+            .min_h(px(42.0))
             .px(px(18.0))
-            .py(px(8.0))
+            .py(px(6.0))
             .rounded_full()
             .bg(pill_bg)
             .border_2()
@@ -5651,6 +5666,7 @@ impl AppShell {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
+                    notify_caret_activity();
                     this.inspector.update(cx, |insp, icx| {
                         insp.focus_openbot_text_field(OpenBotInspectorTextField::BotName, icx);
                     });
@@ -5659,10 +5675,11 @@ impl AppShell {
             )
             .child(
                 div()
-                    .text_size(px(18.0))
+                    .w_full()
+                    .flex_1()
+                    .min_w(px(0.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_center()
-                    .child(render_ime_text_preview(
+                    .child(render_unified_centered_single_line_input(
                         &name_val,
                         if name_focused {
                             preedit.as_deref()
@@ -5672,8 +5689,10 @@ impl AppShell {
                         tr_str(lang, "输入助手名称", "Assistant name"),
                         name_focused,
                         false,
-                        pal.text_primary,
-                        pal,
+                        false,
+                        16.5,
+                        ImeAnchorKey::InspectorBot,
+                        &pal,
                     )),
             );
 
@@ -5682,15 +5701,15 @@ impl AppShell {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(5.0))
             .child(
                 div()
                     .id("dot-bot-edit-title-input")
                     .cursor_text()
                     .w_full()
-                    .min_h(px(34.0))
+                    .min_h(px(32.0))
                     .px(px(12.0))
-                    .py(px(6.0))
+                    .py(px(5.0))
                     .rounded(px(10.0))
                     .bg(pill_bg)
                     .border_1()
@@ -5706,6 +5725,7 @@ impl AppShell {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
+                            notify_caret_activity();
                             this.inspector.update(cx, |insp, icx| {
                                 insp.focus_openbot_text_field(
                                     OpenBotInspectorTextField::BotTitle,
@@ -5723,7 +5743,7 @@ impl AppShell {
                             .child(tr_str(lang, "称号", "Title")),
                     )
                     .child(div().flex_1().min_w(px(0.0)).text_size(px(12.5)).child(
-                        render_ime_text_preview(
+                        render_unified_single_line_input(
                             &title_val,
                             if title_focused {
                                 preedit.as_deref()
@@ -5733,8 +5753,10 @@ impl AppShell {
                             tr_str(lang, "描述你的助手做什么（可选）", "Role title (optional)"),
                             title_focused,
                             false,
-                            pal.text_primary,
-                            pal,
+                            false,
+                            12.5,
+                            ImeAnchorKey::InspectorBot,
+                            &pal,
                         ),
                     )),
             )
@@ -5743,9 +5765,9 @@ impl AppShell {
                     .id("dot-bot-edit-desc-input")
                     .cursor_text()
                     .w_full()
-                    .min_h(px(40.0))
+                    .min_h(px(32.0))
                     .px(px(12.0))
-                    .py(px(7.0))
+                    .py(px(5.0))
                     .rounded(px(10.0))
                     .bg(pill_bg)
                     .border_1()
@@ -5755,12 +5777,13 @@ impl AppShell {
                         border_soft
                     })
                     .flex()
-                    .items_start()
+                    .items_center()
                     .gap(px(8.0))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
+                            notify_caret_activity();
                             this.inspector.update(cx, |insp, icx| {
                                 insp.focus_openbot_text_field(
                                     OpenBotInspectorTextField::BotDescription,
@@ -5774,12 +5797,11 @@ impl AppShell {
                         div()
                             .text_size(px(11.5))
                             .text_color(ob.text_muted())
-                            .pt(px(1.0))
                             .flex_shrink_0()
                             .child(tr_str(lang, "简介", "About")),
                     )
                     .child(div().flex_1().min_w(px(0.0)).text_size(px(12.5)).child(
-                        render_ime_text_preview(
+                        render_unified_single_line_input(
                             &desc_val,
                             if desc_focused {
                                 preedit.as_deref()
@@ -5789,8 +5811,10 @@ impl AppShell {
                             tr_str(lang, "简短介绍这个助手…", "Short assistant bio…"),
                             desc_focused,
                             false,
-                            pal.text_primary,
-                            pal,
+                            false,
+                            12.5,
+                            ImeAnchorKey::InspectorBot,
+                            &pal,
                         ),
                     )),
             );
@@ -6017,9 +6041,9 @@ impl AppShell {
             div()
                 .id("dot-bot-avatar-upload-tile")
                 .flex_1()
-                .h(px(58.0))
+                .h(px(50.0))
                 .cursor_pointer()
-                .rounded(px(14.0))
+                .rounded(px(12.0))
                 .bg(tile_bg)
                 .border_1()
                 .border_color(if has_custom_photo {
@@ -6043,7 +6067,7 @@ impl AppShell {
                 )
                 .child(openbot_stage_icon(
                     OpenBotStageIcon::Upload,
-                    16.0,
+                    15.0,
                     ob.text_secondary(),
                 ))
                 .child(
@@ -6063,9 +6087,9 @@ impl AppShell {
                     .id(SharedString::from(format!("dot-bot-shape-tile-{idx}")))
                     .relative()
                     .flex_1()
-                    .h(px(58.0))
+                    .h(px(50.0))
                     .cursor_pointer()
-                    .rounded(px(14.0))
+                    .rounded(px(12.0))
                     .bg(tile_bg)
                     .when(selected, |el| el.border_2().border_color(selected_ring))
                     .when(!selected, |el| el.border_1().border_color(border_soft))
@@ -6085,15 +6109,15 @@ impl AppShell {
                             cx.notify();
                         }),
                     )
-                    .child(make_preview(shape, cur_expr, 38.0))
+                    .child(make_preview(shape, cur_expr, 34.0))
                     .when(selected, |el| {
                         el.child(
                             div()
                                 .absolute()
                                 .right(px(4.0))
                                 .bottom(px(4.0))
-                                .w(px(16.0))
-                                .h(px(16.0))
+                                .w(px(15.0))
+                                .h(px(15.0))
                                 .rounded_full()
                                 .bg(modal_bg)
                                 .border_1()
@@ -6103,7 +6127,7 @@ impl AppShell {
                                 .justify_center()
                                 .child(openbot_stage_icon(
                                     OpenBotStageIcon::Edit,
-                                    9.0,
+                                    8.5,
                                     ob.text_primary(),
                                 )),
                         )
@@ -6112,7 +6136,7 @@ impl AppShell {
             );
         }
 
-        let mut shape_grid = div().w_full().flex().flex_col().gap(px(6.0));
+        let mut shape_grid = div().w_full().flex().flex_col().gap(px(5.0));
         let mut iter = shape_tiles.into_iter();
         loop {
             let chunk: Vec<AnyElement> = iter.by_ref().take(5).collect();
@@ -6120,12 +6144,12 @@ impl AppShell {
                 break;
             }
             let missing = 5usize.saturating_sub(chunk.len());
-            let mut row = div().w_full().flex().items_center().gap(px(6.0));
+            let mut row = div().w_full().flex().items_center().gap(px(5.0));
             for tile in chunk {
                 row = row.child(tile);
             }
             for _ in 0..missing {
-                row = row.child(div().flex_1().h(px(58.0)));
+                row = row.child(div().flex_1().h(px(50.0)));
             }
             shape_grid = shape_grid.child(row);
         }
@@ -6141,9 +6165,9 @@ impl AppShell {
                     div()
                         .id(SharedString::from(format!("dot-bot-eye-tile-{idx}")))
                         .flex_1()
-                        .h(px(36.0))
+                        .h(px(32.0))
                         .cursor_pointer()
-                        .rounded(px(9.0))
+                        .rounded(px(8.0))
                         .bg(tile_bg)
                         .when(selected, |el| el.border_1().border_color(selected_ring))
                         .when(!selected, |el| el.border_1().border_color(border_soft))
@@ -6162,7 +6186,7 @@ impl AppShell {
                                 cx.notify();
                             }),
                         )
-                        .child(make_preview(cur_shape, expr, 26.0)),
+                        .child(make_preview(cur_shape, expr, 23.0)),
                 );
             }
             eyes_grid = eyes_grid.child(row);
@@ -6175,9 +6199,9 @@ impl AppShell {
             div()
                 .id("dot-bot-color-auto")
                 .flex_1()
-                .h(px(28.0))
+                .h(px(24.0))
                 .cursor_pointer()
-                .rounded(px(7.0))
+                .rounded(px(6.0))
                 .hover(move |s| s.bg(tile_hover))
                 .flex()
                 .items_center()
@@ -6195,8 +6219,8 @@ impl AppShell {
                 )
                 .child(
                     div()
-                        .w(px(18.0))
-                        .h(px(18.0))
+                        .w(px(17.0))
+                        .h(px(17.0))
                         .rounded_full()
                         .border_1()
                         .border_color(if auto_selected {
@@ -6207,7 +6231,7 @@ impl AppShell {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(9.5))
+                        .text_size(px(9.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ob.text_secondary())
                         .child("A"),
@@ -6226,9 +6250,9 @@ impl AppShell {
                 div()
                     .id(SharedString::from(format!("dot-bot-color-{idx}")))
                     .flex_1()
-                    .h(px(28.0))
+                    .h(px(24.0))
                     .cursor_pointer()
-                    .rounded(px(7.0))
+                    .rounded(px(6.0))
                     .hover(move |s| s.bg(tile_hover))
                     .flex()
                     .items_center()
@@ -6246,8 +6270,8 @@ impl AppShell {
                     )
                     .child(
                         div()
-                            .w(px(18.0))
-                            .h(px(18.0))
+                            .w(px(17.0))
+                            .h(px(17.0))
                             .rounded_full()
                             .bg(swatch_rgba)
                             .when(is_selected, |d| d.border_2().border_color(selected_ring))
@@ -6266,11 +6290,12 @@ impl AppShell {
             }
         }
 
+        let (modal_w, modal_max_h) = Self::compute_bot_identity_modal_max_bounds(viewport_w, viewport_h);
         let modal_card = div()
             .id("dot-bot-identity-avatar-modal")
             .relative()
-            .w(px(444.0))
-            .max_h(px(660.0))
+            .w(px(modal_w))
+            .max_h(px(modal_max_h))
             .rounded(px(22.0))
             .bg(modal_bg)
             .border_1()
@@ -6320,13 +6345,13 @@ impl AppShell {
                     .flex_1()
                     .min_h(px(0.0))
                     .px(px(22.0))
-                    .pt(px(22.0))
-                    .pb(px(14.0))
+                    .pt(px(18.0))
+                    .pb(px(12.0))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(14.0))
+                    .gap(px(10.0))
                     .child(hero_preview)
                     .child(name_pill_input)
                     .when_some(save_error, |col, err| {
@@ -6340,7 +6365,7 @@ impl AppShell {
                             .w_full()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .child(
                                 div()
                                     .text_size(px(11.5))
@@ -6357,14 +6382,16 @@ impl AppShell {
                 div()
                     .flex_shrink_0()
                     .px(px(22.0))
-                    .pt(px(6.0))
-                    .pb(px(18.0))
+                    .pt(px(10.0))
+                    .pb(px(14.0))
+                    .border_t_1()
+                    .border_color(border_soft)
                     .child(
                         div()
                             .id("dot-bot-edit-modal-save")
                             .cursor_pointer()
                             .w_full()
-                            .h(px(40.0))
+                            .h(px(38.0))
                             .rounded_full()
                             .bg(save_btn_bg)
                             .hover(|s| s.opacity(0.90))
@@ -6401,6 +6428,7 @@ impl AppShell {
             .id("dot-bot-identity-avatar-backdrop")
             .absolute()
             .inset_0()
+            .p(px(16.0))
             .bg(Rgba {
                 r: 0.0,
                 g: 0.0,

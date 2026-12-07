@@ -3155,3 +3155,31 @@ Verified on **2026-12-07** after cleanly rebasing **FAMAP v1 (Fabushi AI-Native 
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations).
+
+
+---
+
+## Fabushi v2.8.2 Bot Identity Edit Modal Name Display, Non-Occluding Layout & WebView Repaint Verification (Append-Only)
+
+- **Date**: 2026-12-07
+- **Scope**:
+  1. **Bot Name Pill Input Zero-Width Fix & Centered Single-Line Rendering (`text_input_display.rs`, `components/ui/mod.rs`, `shell_overlays_render.rs`, `context_inspector.rs`)**:
+     - Fixed the root cause of invisible bot names inside `#dot-bot-edit-name-pill`: the inner `div()` wrapper lacked explicit `.w_full().flex_1().min_w(px(0.0))` inside a `.flex().justify_center()` container, causing `SingleLineInputElement` (`width: 100%; min-width: 0`) to collapse to `0px` width and get fully clipped by `ContentMask`.
+     - Added horizontal centering support (`compute_empty_single_line_positions`, `compute_single_line_horizontal_layout`, `render_unified_centered_single_line_input`) aligned with `v2.8.1`'s crisp `2pt` caret width so short/medium CJK bot names render centered at `16.5px` semibold and smoothly tail-scroll when overflowing while typing; wired `ImeAnchorKey::InspectorBot` + `notify_caret_activity()` across Name, Title, and About fields and added `Tab` field cycling.
+  2. **Modal Bottom-Clipping Fix & Unified Native `WKWebView` Occlusion Repaint (`shell_overlays_render.rs`, `shell.rs`, `shell_input_ime.rs`)**:
+     - Added viewport-responsive modal sizing (`AppShell::compute_bot_identity_modal_max_bounds`) and balanced silhouette/expression/color grid spacing with a hairline footer divider so all 13 silhouettes, 16 expressions, and 18 color swatches fit cleanly on desktop viewports without being sliced behind `#dot-bot-edit-modal-save`.
+     - Unified `AppShell::is_bot_identity_edit_modal_active` across `build_native_occlusion_context`, `has_browser_visual_occlusion_overlay`, `has_blocking_overlay`, and Z #13.5 `resolve_input_target`, and added immediate `wcx.notify()` repaint notifications on `BotAttachWebView` occlusion/hide transitions so BGRA8 freeze-frames appear immediately on modal open and live `WKWebView` surfaces restore immediately on close.
+- **Automated Verification Results**:
+  - `crates/gpui_telegram_desktop --lib text_input_display`: **4 / 4 PASS** (`centered_non_empty_text_centers_when_fitting_and_tail_scrolls_on_overflow`, `left_aligned_layout_preserves_legacy_origin_and_tail_scroll`, `centered_empty_input_centers_caret_and_placeholder`, `register_caret_blink_tick_coalesces_future_and_replaces_stale_past_entries`).
+  - `crates/gpui_telegram_desktop --lib webview_occlusion`: **7 / 7 PASS**.
+  - `crates/gpui_telegram_desktop --test muse_apple_ui_alignment_tests`: **14 / 14 PASS** (including `bot_identity_edit_modal_name_pill_has_full_width_centered_input_and_ime_anchor`, `bot_identity_edit_modal_occludes_miniapp_and_browser_native_webviews`, `bot_identity_edit_modal_bounds_fit_full_content_and_clamp_responsively`, `centered_single_line_input_layout_centers_bot_name_and_scrolls_overflow`).
+  - `crates/gpui_telegram_desktop --test floating_tabs_miniapp_tests`: **9 / 9 PASS**.
+  - `crates/gpui_telegram_desktop --test desktop_text_input_ime_tests`: **7 / 7 PASS**.
+  - `crates/gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS**.
+  - `crates/fabushi_app` (`cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`): **PASS** (0 errors).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.8.2` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy` `0.0.1` untouched per Redline #6; 4 `inherited/*` untouched per Redline #1), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json`.
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations).

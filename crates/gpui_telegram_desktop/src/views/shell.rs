@@ -4496,11 +4496,23 @@ impl AppShell {
         });
     }
 
+    /// Returns `true` when the centered Dot-style Bot Identity & Avatar edit modal is open.
+    pub fn is_bot_identity_edit_modal_active(&self, cx: &gpui::App) -> bool {
+        let insp = self.inspector.read(cx);
+        insp.is_open
+            && insp.avatar_editor_open
+            && insp.profile.is_bot
+            && insp.profile.is_viewer_owner
+            && insp.active_fabushi_bot.is_some()
+    }
+
     pub fn has_blocking_overlay(&self, cx: &gpui::App) -> bool {
         let sb = self.sidebar.read(cx);
         sb.is_contacts_modal_open
             || sb.active_creation_modal.is_some()
             || self.modal_container.read(cx).is_modal_active()
+            || self.downloads_manager.read(cx).is_open
+            || self.is_bot_identity_edit_modal_active(cx)
             || self
                 .miniapps
                 .create_bot_box
@@ -4517,6 +4529,7 @@ impl AppShell {
             || self.overlays.is_passcode_locked
             || self.overlays.whats_new.open
             || self.usage_dialog.is_some()
+            || self.command_palette.is_some()
             || self.rtc_talk.talk_mode_overlay.is_some()
             || self.overlays.media_viewer_overlay.is_some()
             || self.overlays.iv_viewer_overlay.is_some()
@@ -5551,10 +5564,7 @@ impl Render for AppShell {
             });
         }
         let publish_review_modal_open = self.is_publish_review_modal_active(cx);
-        let bot_identity_edit_modal_open = {
-            let insp = self.inspector.read(cx);
-            insp.is_open && insp.avatar_editor_open && insp.active_fabushi_bot.is_some()
-        };
+        let bot_identity_edit_modal_open = self.is_bot_identity_edit_modal_active(cx);
         let has_blocking_overlay = contacts_open
             || creation_modal.is_some()
             || self.modal_container.read(cx).is_modal_active()
@@ -5749,14 +5759,7 @@ impl Render for AppShell {
             && self.stage.read(cx).profile_popover_open
             && self.inspector.read(cx).floating_card_mode
             && self.inspector.read(cx).is_open;
-        let show_bot_identity_edit_modal = {
-            let insp = self.inspector.read(cx);
-            insp.is_open
-                && insp.avatar_editor_open
-                && insp.profile.is_bot
-                && insp.profile.is_viewer_owner
-                && insp.active_fabushi_bot.is_some()
-        };
+        let show_bot_identity_edit_modal = bot_identity_edit_modal_open;
         let chat_col_w = if full_view_showing_bot {
             workspace_avail_px
         } else if shell_frame.stage_column_rect.width > 0.0 {
@@ -7091,7 +7094,11 @@ impl Render for AppShell {
             .when(account_popover_open, |el| el.child(self.render_account_popover_overlay(cx)))
             .child(self.modal_container.clone())
             .when(show_bot_identity_edit_modal, |el| {
-                el.child(self.render_bot_identity_avatar_edit_modal_overlay(cx))
+                el.child(self.render_bot_identity_avatar_edit_modal_overlay(
+                    effective_vp_w,
+                    effective_vp_h,
+                    cx,
+                ))
             })
             .when(publish_review_modal_open, |el| {
                 el.child(self.render_publish_review_modal_overlay(cx))

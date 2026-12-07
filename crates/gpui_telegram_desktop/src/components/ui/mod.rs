@@ -53,11 +53,13 @@ pub mod text_input_display;
 pub use text_input_display::{
     active_shell_ime_preedit_for, blinking_caret, blinking_caret_preserving_preedit,
     clamp_ime_bounds_to_viewport, clear_active_shell_ime_preedit, compute_caret_blink_phase,
+    compute_empty_single_line_positions, compute_single_line_horizontal_layout,
     effective_ime_container_bounds, evaluate_and_schedule_caret_blink, notify_caret_activity,
     record_ime_caret_anchor, record_ime_preedit_anchor, render_single_line_input_text,
-    render_unified_multiline_input, render_unified_single_line_input,
-    resolve_ime_bounds_for_window, set_active_shell_ime_preedit, unified_input_colors,
-    ImeAnchorKey, SingleLineInputProps, UnifiedInputColors, CARET_BLINK_HALF_PERIOD_MS,
+    render_unified_centered_single_line_input, render_unified_multiline_input,
+    render_unified_single_line_input, resolve_ime_bounds_for_window, set_active_shell_ime_preedit,
+    unified_input_colors, ImeAnchorKey, SingleLineInputProps, UnifiedInputColors,
+    CARET_BLINK_HALF_PERIOD_MS,
 };
 pub mod top_background_gradient;
 pub use top_background_gradient::TopBackgroundGradient;

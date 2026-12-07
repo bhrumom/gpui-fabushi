@@ -128,6 +128,14 @@ impl AppShell {
         if self.is_publish_review_modal_active(cx) {
             return ShellInputTarget::PublishReviewModal;
         }
+        // Z #13.5: Bot Identity & Avatar Edit Modal
+        if self.is_bot_identity_edit_modal_active(cx) {
+            return if self.inspector.read(cx).is_bot_input_active() {
+                ShellInputTarget::InspectorBot
+            } else {
+                ShellInputTarget::Absorbed
+            };
+        }
         // Z #13: ModalContainer
         if self.modal_container.read(cx).is_modal_active() {
             return ShellInputTarget::ModalContainer;
@@ -443,9 +451,12 @@ impl AppShell {
             || self.main_menu_drawer.read(cx).is_open
             || self.downloads_manager.read(cx).is_open
             || self.modal_container.read(cx).is_modal_active()
+            || self.is_bot_identity_edit_modal_active(cx)
             || self.is_publish_review_modal_active(cx)
             || self.overlays.is_passcode_locked
             || self.overlays.whats_new.open
+            || self.usage_dialog.is_some()
+            || self.command_palette.is_some()
             || self.rtc_talk.talk_mode_overlay.is_some()
             || self.overlays.media_viewer_overlay.is_some()
             || self.overlays.iv_viewer_overlay.is_some()

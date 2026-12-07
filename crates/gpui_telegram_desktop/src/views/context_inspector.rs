@@ -2181,6 +2181,19 @@ impl ContextInspector {
                 true
             }
             "tab" => {
+                if self.avatar_editor_open {
+                    let next = match self.openbot_text_focus {
+                        Some(OpenBotInspectorTextField::BotName) => {
+                            OpenBotInspectorTextField::BotTitle
+                        }
+                        Some(OpenBotInspectorTextField::BotTitle) => {
+                            OpenBotInspectorTextField::BotDescription
+                        }
+                        _ => OpenBotInspectorTextField::BotName,
+                    };
+                    self.focus_openbot_text_field(next, cx);
+                    return true;
+                }
                 self.bot_config_focus = match self.bot_config_focus {
                     BotConfigFocusField::Persona => BotConfigFocusField::Model,
                     BotConfigFocusField::Model => BotConfigFocusField::Persona,

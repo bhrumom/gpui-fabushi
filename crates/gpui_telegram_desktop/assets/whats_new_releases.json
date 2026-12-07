@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.8.2",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.8.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复助手头像与身份编辑弹窗顶部 Bot 名称输入框文本不可见的问题：修复单行输入框在居中胶囊容器内的零宽度折叠问题，新增居中单行标题输入渲染（短名称居中展示、超长输入自动横向跟随滚动）、接入 `InspectorBot` 中文 IME 光标锚定，并支持按 `Tab` 在名称、称号与简介栏位间快捷切换。",
+            "修复助手编辑弹窗底部「表情与颜色」及 18 色色板被「保存」按钮区域截断遮挡的问题：改为视口自适应弹窗尺寸与紧凑均衡网格布局，并在底部操作区增加细分割线，确保所有形态、表情与配色在常规桌面窗口中完整可见且小窗可平滑滚动。",
+            "增强原生 `WKWebView` 遮挡与隐藏状态切换时的子视图即时重绘通知（`wcx.notify()`），并统一 `is_bot_identity_edit_modal_active` 至输入目标 Z 序路由与浏览器/小程序遮挡守卫，确保打开助手编辑弹窗时无原生视图穿透遮挡、关闭后立即恢复实时画面。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the invisible bot name inside the Bot Identity & Avatar Edit Modal by resolving the zero-width flexbox collapse on the pill name input, adding centered single-line headline rendering (`render_unified_centered_single_line_input`) with automatic overflow tail-scrolling, `InspectorBot` CJK IME caret anchoring, and `Tab` field cycling across Name, Title, and About.",
+            "Fixed bottom occlusion of the Expression & Color rows and 18-color palette behind the Save footer in the Bot Identity & Avatar Edit Modal with viewport-responsive bounds (`compute_bot_identity_modal_max_bounds`), balanced tile spacing, and a subtle footer divider so all silhouettes, expressions, and colors fit cleanly without clipping.",
+            "Unified `is_bot_identity_edit_modal_active` across native occlusion, input Z-order routing, and blocking-overlay checks, and added immediate `BotAttachWebView` repaint notifications (`wcx.notify()`) on occlusion/hide transitions so BGRA8 freeze-frames appear immediately on modal open and live `WKWebView` surfaces restore immediately on close."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.8.1",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.8.1",

@@ -406,6 +406,44 @@ pub async fn search_unified(
                 .map(|i| extract_message_content_text(&i.content))
                 .unwrap_or_else(|| c.about.clone().unwrap_or_default());
 
+            let effective_chat_title = if is_bot
+                && matches!(c.chat_type, 0 | 4)
+                && !is_welcome_bot_chat(c.chat_id)
+            {
+                members
+                    .iter()
+                    .copied()
+                    .find(|&m| m != auth.user_id)
+                    .and_then(|peer_uid| {
+                        state
+                            .fabushi_bots
+                            .get_by_user_id(peer_uid.0 as i64)
+                            .map(|inst| inst.profile().name)
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                state
+                                    .db
+                                    .get_bot_by_user_id(peer_uid.0 as i64)
+                                    .ok()
+                                    .flatten()
+                                    .map(|b| b.display_name)
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                            .or_else(|| {
+                                state
+                                    .db
+                                    .get_user(peer_uid)
+                                    .ok()
+                                    .flatten()
+                                    .map(|u| u.first_name)
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                    })
+                    .unwrap_or_else(|| c.title.clone())
+            } else {
+                c.title.clone()
+            };
+
             if matches!(
                 category.as_str(),
                 "chats" | "channels" | "apps" | "bots" | "all" | ""
@@ -425,14 +463,14 @@ pub async fn search_unified(
                     true
                 };
                 let q_ok = q_lower.is_empty()
-                    || c.title.to_lowercase().contains(&q_lower)
+                    || effective_chat_title.to_lowercase().contains(&q_lower)
                     || preview.to_lowercase().contains(&q_lower)
                     || c.username
                         .as_deref()
                         .is_some_and(|u| u.to_lowercase().contains(q_clean));
                 if cat_ok && q_ok && !has_message_filters && !is_hashtag_query {
                     results.push(json!({
-                        "chat_id": c.chat_id.0, "title": c.title, "subtitle": preview,
+                        "chat_id": c.chat_id.0, "title": effective_chat_title, "subtitle": preview,
                         "chat_type": ctype, "is_bot": is_bot, "kind": "chat",
                     }));
                 }
@@ -480,7 +518,7 @@ pub async fn search_unified(
                                 snippet_html: txt.clone(),
                                 media_type: r.media_type.clone(),
                             });
-                            results.push(json!({ "chat_id": c.chat_id.0, "message_id": r.message_id.0, "title": c.title, "subtitle": txt, "kind": category }));
+                            results.push(json!({ "chat_id": c.chat_id.0, "message_id": r.message_id.0, "title": effective_chat_title, "subtitle": txt, "kind": category }));
                         }
                     }
                 }

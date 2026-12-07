@@ -456,7 +456,7 @@ impl AppShell {
         None
     }
 
-    /// Propagates cached Fabushi Bot geometric visuals and active Stage/Inspector metadata.
+    /// Propagates cached Fabushi Bot geometric visuals, canonical display names, and active Stage/Inspector metadata.
     pub fn sync_fabushi_bots_to_views(&mut self, cx: &mut Context<Self>) {
         self.sync_desktop_platform_im_identities(cx);
         let mut visuals: std::collections::HashMap<u64, (String, u32)> =
@@ -465,10 +465,12 @@ impl AppShell {
             u64,
             crate::views::chat_sidebar::BotGrokAvatarVisual,
         > = std::collections::HashMap::new();
+        let mut bot_names: std::collections::HashMap<u64, (String, String, Option<u32>)> =
+            std::collections::HashMap::new();
         let mut companion_cids: Vec<u64> = Vec::new();
         for fb in &self.miniapps.fabushi_bots {
-            let color = crate::components::avatar::parse_fabushi_hex_color(&fb.avatar_color)
-                .unwrap_or(self.theme_state.palette.accent);
+            let color_opt = crate::components::avatar::parse_fabushi_hex_color(&fb.avatar_color);
+            let color = color_opt.unwrap_or(self.theme_state.palette.accent);
             let pair = (fb.avatar_shape.clone(), color);
             let grok = crate::views::chat_sidebar::BotGrokAvatarVisual {
                 agent_id: fb.agent_id.clone(),
@@ -476,11 +478,19 @@ impl AppShell {
                 color: fb.avatar_color.clone(),
                 execution_state: fb.execution_state.clone(),
             };
+            let trimmed_name = fb.display_name.trim();
+            let name_tuple = (!trimmed_name.is_empty()).then(|| {
+                let derived = derive_initials(trimmed_name);
+                let init = if derived.is_empty() {
+                    "AI".to_string()
+                } else {
+                    derived
+                };
+                (trimmed_name.to_string(), init, color_opt)
+            });
+            let mut matched_cids: Vec<u64> = Vec::new();
             if let Some(cid) = fb.companion_chat_id.filter(|&c| c > 0) {
-                let cid_u64 = cid as u64;
-                visuals.insert(cid_u64, pair.clone());
-                grok_visuals.insert(cid_u64, grok.clone());
-                companion_cids.push(cid_u64);
+                matched_cids.push(cid as u64);
             }
             if fb.bot_user_id > 0 {
                 let bot_uid = fb.bot_user_id as u64;
@@ -491,21 +501,60 @@ impl AppShell {
                             .rich_chats_by_id
                             .get(&cid)
                             .map(|rc| {
-                                !rc.is_group && !rc.is_channel && !matches!(rc.chat_type, 1 | 2 | 3)
+                                !rc.is_group
+                                    && !rc.is_channel
+                                    && !matches!(rc.chat_type, 1 | 2 | 3 | 5)
                             })
                             .unwrap_or(true);
-                        if is_direct {
-                            visuals.insert(cid, pair.clone());
-                            grok_visuals.insert(cid, grok.clone());
-                            companion_cids.push(cid);
+                        if is_direct && !matched_cids.contains(&cid) {
+                            matched_cids.push(cid);
                         }
                     }
                 }
+                let fb_un = fb.username.trim().trim_start_matches('@');
                 for (&cid, rc) in &self.session_sync.rich_chats_by_id {
-                    if rc.is_bot && rc.peer_user_id == Some(bot_uid) {
-                        visuals.insert(cid, pair.clone());
-                        grok_visuals.insert(cid, grok.clone());
-                        companion_cids.push(cid);
+                    let is_direct_bot = rc.is_bot
+                        && !rc.is_group
+                        && !rc.is_channel
+                        && !matches!(rc.chat_type, 1 | 2 | 3 | 5);
+                    let matches_uid = rc.peer_user_id == Some(bot_uid);
+                    let matches_un = !fb_un.is_empty()
+                        && rc
+                            .peer_username
+                            .as_deref()
+                            .or(rc.username.as_deref())
+                            .map(|u| u.trim().trim_start_matches('@'))
+                            .is_some_and(|u| u.eq_ignore_ascii_case(fb_un));
+                    if is_direct_bot && (matches_uid || matches_un) && !matched_cids.contains(&cid)
+                    {
+                        matched_cids.push(cid);
+                    }
+                }
+            }
+            for cid in matched_cids {
+                visuals.insert(cid, pair.clone());
+                grok_visuals.insert(cid, grok.clone());
+                companion_cids.push(cid);
+                if let Some(ref nt) = name_tuple {
+                    bot_names.insert(cid, nt.clone());
+                }
+            }
+        }
+        for (&cid, (name, _, _)) in &bot_names {
+            if let Some(rc) = self.session_sync.rich_chats_by_id.get_mut(&cid) {
+                if let Some(canonical) = Self::resolve_canonical_bot_chat_title(
+                    cid,
+                    &rc.title,
+                    rc.peer_display_name.as_deref(),
+                    Some(name.as_str()),
+                ) {
+                    if rc.title != canonical || rc.peer_display_name.as_deref() != Some(canonical.as_str()) {
+                        rc.title = canonical.clone();
+                        rc.peer_display_name = Some(canonical.clone());
+                        self.client.local_store.upsert_cached_rich_chat(rc.clone());
+                        self.client
+                            .local_store
+                            .update_cached_dialog_title(cid, canonical);
                     }
                 }
             }
@@ -519,6 +568,24 @@ impl AppShell {
             }
             for cid in companion_cids {
                 sb.bot_ids.insert(cid);
+            }
+            for dlg in &mut sb.dialogs {
+                if let Some((name, init, color_opt)) = bot_names.get(&dlg.id) {
+                    if let Some(canonical) = Self::resolve_canonical_bot_chat_title(
+                        dlg.id,
+                        &dlg.peer_name,
+                        None,
+                        Some(name.as_str()),
+                    ) {
+                        if dlg.peer_name != canonical {
+                            dlg.peer_name = canonical;
+                            dlg.avatar_initials = init.clone();
+                        }
+                        if let Some(rgb) = color_opt {
+                            dlg.avatar_color = *rgb;
+                        }
+                    }
+                }
             }
             sb_cx.notify();
         });

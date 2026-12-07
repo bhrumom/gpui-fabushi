@@ -1459,3 +1459,179 @@ async fn test_miniapp_sdk_preserves_early_webmcp_shim_and_bridges_webview_events
     );
 }
 
+#[tokio::test]
+async fn test_bot_rename_propagates_to_chats_list_detail_contacts_members_and_search() {
+    let dir = TempDirGuard::new("bot_rename_propagation");
+    let (state, app) = open_durable(&dir);
+    let (_uid, tok) = reg(&app, "rename_owner").await;
+
+    // 1. Create a Fabushi bot with initial name "全球法布施 cli"
+    let (st, created) = api(
+        &app,
+        Method::POST,
+        "/api/v1/fabushi-bots",
+        Some(&tok),
+        Some(json!({
+            "display_name": "全球法布施 cli",
+            "username": "cli_bot",
+            "description": "CLI coding agent"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create bot response: {created}");
+    let bot_uid = created["bot"]["bot_user_id"]
+        .as_i64()
+        .expect("bot.bot_user_id");
+    let companion_cid = created["companion_chat_id"]
+        .as_i64()
+        .expect("companion_chat_id");
+    assert_eq!(created["bot"]["display_name"], "全球法布施 cli");
+
+    // 2. Rename the bot via PATCH /api/v1/fabushi-bots/{bot_uid} -> "宝典"
+    let (st, patched) = api(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/fabushi-bots/{bot_uid}"),
+        Some(&tok),
+        Some(json!({
+            "display_name": "宝典",
+            "title": "Fabushi Agent",
+            "description": "Updated CLI coding agent"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "patch bot response: {patched}");
+    assert_eq!(patched["display_name"], "宝典");
+
+    // 3. GET /api/v1/chats must report BOTH title == "宝典" AND peer_display_name == "宝典"
+    let (st, chats_list) = api(&app, Method::GET, "/api/v1/chats", Some(&tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let chat_row = chats_list["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["chat_id"].as_i64() == Some(companion_cid))
+        .expect("bot companion chat in list");
+    assert_eq!(chat_row["title"], "宝典");
+    assert_eq!(chat_row["peer_display_name"], "宝典");
+
+    // Verify welcome chat title is NOT clobbered while unrenamed
+    if let Some(welcome) = chats_list["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["chat_id"].as_i64().is_some_and(|id| (700_000_000..750_000_000).contains(&id)))
+    {
+        assert_eq!(welcome["title"], "Telegram Official Bot");
+    }
+
+    // 4. GET /api/v1/chats/{companion_cid} must also report title == "宝典" & peer_display_name == "宝典"
+    let (st, detail) = api(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chats/{companion_cid}"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail["title"], "宝典");
+    assert_eq!(detail["peer_display_name"], "宝典");
+
+    // 5. GET /api/v1/chats/{companion_cid}/members & GET /api/v1/contacts reflect "宝典"
+    let (st, members_resp) = api(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chats/{companion_cid}/members"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bot_member = members_resp["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["user_id"].as_i64() == Some(bot_uid))
+        .expect("bot member present");
+    assert_eq!(bot_member["first_name"], "宝典");
+    assert!(bot_member["last_name"].is_null());
+
+    let (st, contacts_resp) = api(&app, Method::GET, "/api/v1/contacts", Some(&tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let bot_contact = contacts_resp["contacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["user_id"].as_i64() == Some(bot_uid))
+        .expect("bot contact present");
+    assert_eq!(bot_contact["first_name"], "宝典");
+
+    // 6. Search finds the chat under the new name "宝典"
+    let (st, search_resp) = api(
+        &app,
+        Method::GET,
+        "/api/v1/search?q=%E5%AE%9D%E5%85%B8&category=chats",
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        search_resp["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["chat_id"].as_i64() == Some(companion_cid) && r["title"] == "宝典"),
+        "search results must include renamed bot chat: {search_resp}"
+    );
+
+    // 7. Self-healing for pre-fix legacy DB rows where chats.title was left stale while bot was renamed
+    state
+        .db
+        .pool()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE chats SET title = '全球法布施 cli' WHERE chat_id = ?1",
+                rusqlite::params![companion_cid],
+            )
+            .unwrap();
+            Ok::<_, gpui_telegram_core::error::TelegramError>(())
+        })
+        .unwrap();
+    let (st, healed_list) = api(&app, Method::GET, "/api/v1/chats", Some(&tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let healed_row = healed_list["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["chat_id"].as_i64() == Some(companion_cid))
+        .unwrap();
+    assert_eq!(healed_row["title"], "宝典");
+    assert_eq!(healed_row["peer_display_name"], "宝典");
+
+    let (st, healed_detail) = api(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chats/{companion_cid}"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(healed_detail["title"], "宝典");
+    assert_eq!(healed_detail["peer_display_name"], "宝典");
+
+    // 8. update_bot_name (BotFather /setname / Bot API setMyName) also updates chats.title & contacts
+    let updated_via_name = state
+        .db
+        .update_bot_name(bot_uid, "法布施宝典 Pro")
+        .expect("update_bot_name");
+    assert_eq!(updated_via_name.display_name, "法布施宝典 Pro");
+    let raw_chat = state
+        .db
+        .get_chat(gpui_telegram_core::types::ChatId(companion_cid))
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw_chat.title, "法布施宝典 Pro");
+}

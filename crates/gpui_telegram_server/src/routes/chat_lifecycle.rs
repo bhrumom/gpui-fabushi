@@ -166,6 +166,58 @@ fn resolve_direct_peer_and_bot(
     (peer, is_bot)
 }
 
+fn resolve_live_bot_display_name(
+    state: &AppState,
+    peer: Option<&UserRecord>,
+    peer_display_name: Option<&str>,
+    is_bot: bool,
+) -> Option<String> {
+    if !is_bot {
+        return peer_display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+    }
+    if let Some(u) = peer {
+        let buid = u.user_id.0 as i64;
+        if let Some(inst) = state.fabushi_bots.get_by_user_id(buid) {
+            let name = inst.profile().name;
+            if !name.trim().is_empty() {
+                return Some(name.trim().to_string());
+            }
+        }
+        if let Ok(Some(bot)) = state.db.get_bot_by_user_id(buid) {
+            if !bot.display_name.trim().is_empty() {
+                return Some(bot.display_name.trim().to_string());
+            }
+        }
+    }
+    peer_display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn resolve_effective_chat_title(
+    chat: &ChatRecord,
+    is_bot: bool,
+    live_peer_name: Option<&str>,
+) -> String {
+    if is_bot && (matches!(chat.chat_type, 0 | 4) || is_welcome_bot_chat(chat.chat_id)) {
+        if let Some(name) = live_peer_name.map(str::trim).filter(|s| !s.is_empty()) {
+            // Preserve the default welcome chat title until the official bot is explicitly renamed.
+            if is_welcome_bot_chat(chat.chat_id)
+                && chat.title == "Telegram Official Bot"
+                && name == "Fabushi AI"
+            {
+                return chat.title.clone();
+            }
+            return name.to_string();
+        }
+    }
+    chat.title.clone()
+}
+
 fn resolve_bot_cloud_avatar(
     state: &AppState,
     peer: Option<&UserRecord>,
@@ -600,7 +652,15 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
             let latest_msg = batch.latest_msg_by_chat.get(&c.chat_id.0).cloned();
             let peer_user_id = peer.as_ref().map(|u| u.user_id.0);
             let peer_username = peer.as_ref().and_then(|u| u.username.clone());
-            let peer_display_name = peer.as_ref().map(format_peer_display_name);
+            let raw_peer_display_name = peer.as_ref().map(format_peer_display_name);
+            let peer_display_name = resolve_live_bot_display_name(
+                &state,
+                peer.as_ref(),
+                raw_peer_display_name.as_deref(),
+                is_bot_chat,
+            );
+            let effective_title =
+                resolve_effective_chat_title(&c, is_bot_chat, peer_display_name.as_deref());
             let peer_phone = peer.as_ref().and_then(|u| {
                 if u.is_bot
                     || crate::routes::privacy::evaluate_privacy_rule(
@@ -648,7 +708,7 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
             let mut obj = Map::new();
             obj.insert("chat_id".into(), json!(c.chat_id.0));
             obj.insert("id".into(), json!(c.chat_id.0));
-            obj.insert("title".into(), json!(c.title));
+            obj.insert("title".into(), json!(effective_title));
             obj.insert("about".into(), json!(c.about));
             obj.insert("username".into(), json!(exposed_chat_username(&c)));
             obj.insert("chat_type".into(), json!(c.chat_type));
@@ -1221,7 +1281,15 @@ pub(crate) fn chat_detail_json(state: &AppState, user_id: UserId, chat: &ChatRec
     let draft = state.db.get_draft(user_id, chat.chat_id, 0).ok().flatten();
     let peer_user_id = peer.as_ref().map(|u| u.user_id.0);
     let peer_username = peer.as_ref().and_then(|u| u.username.clone());
-    let peer_display_name = peer.as_ref().map(format_peer_display_name);
+    let raw_peer_display_name = peer.as_ref().map(format_peer_display_name);
+    let peer_display_name = resolve_live_bot_display_name(
+        state,
+        peer.as_ref(),
+        raw_peer_display_name.as_deref(),
+        is_bot,
+    );
+    let effective_title =
+        resolve_effective_chat_title(chat, is_bot, peer_display_name.as_deref());
     let peer_phone = peer.as_ref().and_then(|u| {
         if u.is_bot
             || crate::routes::privacy::evaluate_privacy_rule(
@@ -1273,7 +1341,7 @@ pub(crate) fn chat_detail_json(state: &AppState, user_id: UserId, chat: &ChatRec
     let mut obj = Map::new();
     obj.insert("chat_id".into(), json!(chat.chat_id.0));
     obj.insert("id".into(), json!(chat.chat_id.0));
-    obj.insert("title".into(), json!(chat.title));
+    obj.insert("title".into(), json!(effective_title));
     obj.insert("about".into(), json!(chat.about));
     obj.insert("username".into(), json!(exposed_chat_username(chat)));
     obj.insert("chat_type".into(), json!(chat.chat_type));

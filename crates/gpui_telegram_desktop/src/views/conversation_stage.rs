@@ -4005,6 +4005,21 @@ impl ConversationStage {
     ) {
         if let Some(ref b) = bot {
             self.is_bot_chat = true;
+            if !self.is_group_chat {
+                let dn = b.display_name.trim();
+                let preserve_default_welcome = self
+                    .active_chat_id
+                    .is_some_and(|cid| (700_000_000..750_000_000).contains(&cid))
+                    && self.chat_title == "Telegram Official Bot"
+                    && dn == "Fabushi AI";
+                if !dn.is_empty() && !preserve_default_welcome {
+                    self.chat_title = dn.to_string();
+                    let init = crate::views::app_shell::shell_truth::derive_initials(dn);
+                    if !init.is_empty() {
+                        self.chat_avatar_initials = init;
+                    }
+                }
+            }
             let pm = b.preferred_model.trim();
             if !pm.is_empty()
                 && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(pm)

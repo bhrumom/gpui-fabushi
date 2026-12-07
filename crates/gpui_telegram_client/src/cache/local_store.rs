@@ -250,6 +250,21 @@ impl IndexedDialogSummaries {
         return_clone.then(|| summary.clone())
     }
 
+    fn set_title(
+        &mut self,
+        chat_id: u64,
+        title: String,
+        return_clone: bool,
+    ) -> Option<ChatSummary> {
+        let &idx = self.chat_to_slot.get(&chat_id)?;
+        let summary = self.slots[idx].summary.as_mut()?;
+        if summary.title == title {
+            return None;
+        }
+        summary.title = title;
+        return_clone.then(|| summary.clone())
+    }
+
     fn update_preview_move_to_front(
         &mut self,
         chat_id: u64,
@@ -1579,6 +1594,45 @@ impl LocalStore {
         }
     }
 
+    /// Updates a cached dialog's title in-place in O(1) (both in memory and SQLite) without
+    /// reordering the dialog list, so bot/group renames survive immediate app restarts.
+    pub fn update_cached_dialog_title(&self, chat_id: u64, title: String) {
+        let trimmed = title.trim();
+        if chat_id == 0 || trimmed.is_empty() {
+            return;
+        }
+        let next_title = trimmed.to_string();
+        let need_clone = self.sqlite.is_some();
+        let (chat_opt, updated_summary) = {
+            let mut guard = self.state.write();
+            let chat_opt = guard
+                .chats
+                .get_mut(&ChatId(chat_id as i64))
+                .and_then(|c| {
+                    if c.title == next_title {
+                        None
+                    } else {
+                        c.title = next_title.clone();
+                        Some(c.clone())
+                    }
+                });
+            let updated_summary = guard.cached_dialog_summaries.set_title(
+                chat_id,
+                next_title,
+                need_clone,
+            );
+            (chat_opt, updated_summary)
+        };
+        if let Some(db) = &self.sqlite {
+            if let Some(c) = chat_opt {
+                db.upsert_chat(&c);
+            }
+            if let Some(summary) = updated_summary {
+                db.update_cached_dialog_summary_in_place(&summary);
+            }
+        }
+    }
+
     pub fn replace_cached_rich_chats(&self, chats: &[HermesRichChatDto]) {
         {
             let mut guard = self.state.write();
@@ -2599,6 +2653,40 @@ mod tests {
         assert!(
             insert_speedup >= 15.0,
             "Expected strong O(M log M) vs O(M^2) insert speedup on M={BACKFILL_MSGS}, got {insert_speedup:.1}x (fast={fast_insert:?}, legacy={legacy_insert:?})"
+        );
+    }
+
+    #[test]
+    fn test_update_cached_dialog_title_persists_in_place_without_reordering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LocalStore::open_with_dir(dir.path()).expect("open sqlite store");
+        let summaries = vec![
+            make_summary(101, "Alpha"),
+            make_summary(102, "全球法布施 cli"),
+            make_summary(103, "Gamma"),
+        ];
+        store.replace_cached_dialog_summaries(&summaries);
+
+        store.update_cached_dialog_title(102, "宝典".to_string());
+
+        let updated = store.get_cached_dialog_summaries();
+        assert_eq!(
+            updated
+                .iter()
+                .map(|c| (c.chat_id, c.title.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(101, "Alpha"), (102, "宝典"), (103, "Gamma")]
+        );
+        drop(store);
+
+        let reopened = LocalStore::open_with_dir(dir.path()).expect("reopen sqlite store");
+        let persisted = reopened.get_cached_dialog_summaries();
+        assert_eq!(
+            persisted
+                .iter()
+                .map(|c| (c.chat_id, c.title.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(101, "Alpha"), (102, "宝典"), (103, "Gamma")]
         );
     }
 }

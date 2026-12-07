@@ -8655,7 +8655,10 @@ pub async fn bots_localized_info_put(
         .map(str::trim);
     if lang.is_empty() {
         if let Some(n) = name.filter(|s| !s.is_empty()) {
-            let _ = state.db.update_bot_name(bot.bot_user_id, n);
+            if let Ok(updated) = state.db.update_bot_name(bot.bot_user_id, n) {
+                let _ =
+                    provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &updated);
+            }
         }
         if let Some(d) = description {
             let _ = state.db.update_bot_description(bot.bot_user_id, d);

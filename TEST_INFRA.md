@@ -3277,3 +3277,33 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict; 183 files, max 799 lines <= 800; H5 zero CLI->Desktop dependency).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 CAP/wrapper source violations; macOS/Windows/Linux release packaging verified in GitHub Actions release pipeline).
+
+
+---
+
+## Fabushi v2.11.1 Full-Stack Bot & Chat Rename Propagation Verification (Append-Only)
+
+- **Date**: 2026-12-07
+- **Scope**:
+  1. **Server Persistence, API Self-Healing & Host Sync (`gpui_telegram_server`)**:
+     - Added transactional `sync_bot_display_name_to_chats_and_contacts_in_tx` in `crates/gpui_telegram_server/src/db/miniapp_store.rs`, invoked from both `update_bot_name` and `update_bot_fabushi_fields` (clearing stale `users.last_name` and syncing `chats.title` for 1:1/companion bot chats `chat_type IN (0, 4)` and `contacts.first_name`).
+     - Added `resolve_live_bot_display_name` & `resolve_effective_chat_title` in `crates/gpui_telegram_server/src/routes/chat_lifecycle.rs` (`GET /api/v1/chats` and `GET /api/v1/chats/{chat_id}`) and live effective title resolution in `crates/gpui_telegram_server/src/routes/analytics_wallet.rs` (`GET /api/v1/search`), self-healing pre-fix legacy DB rows while preserving the unrenamed `"Telegram Official Bot"` welcome chat title.
+     - Synced `FabushiBotHost` in-memory instances via `provision_fabushi_bot_with_host` after `update_bot_name` in `routes/telegram_bot_api.rs` (`handle_set_my_name`) and `routes/bots_miniapps.rs` (`bot_localized_info_put`).
+  2. **Client Backward Compatibility & Persistent Cache (`gpui_telegram_client`)**:
+     - Updated `HttpClient::get_chats` (`crates/gpui_telegram_client/src/net/http_client.rs`) to capture wire `peer_display_name` and reconcile stale 1:1 bot chat titles automatically when talking to older servers, keeping `ChatSummary` / `ChatsListResponse` API-compatible.
+     - Added O(1) in-place `LocalStore::update_cached_dialog_title` (`crates/gpui_telegram_client/src/cache/local_store.rs`) so renames persist immediately to SQLite without reordering dialogs.
+  3. **Desktop Full-Surface Propagation & Race Fencing (`gpui_telegram_desktop`)**:
+     - Added `display_name` fencing to `InFlightBotAvatarPatch` (`shell_state.rs`) and `AppShell::resolve_canonical_bot_chat_title` (`shell_panels_sync.rs`), reconciled bot names in `sync_fabushi_bots_to_views` (`shell_miniapp_catalog.rs`), `refresh_chats` (`shell_dialogs_fetch.rs`), `sync_selected_chat_inspector_and_stage` (`shell_stage_actions.rs`), cold-start cache hydration (`shell.rs`), `ConversationStage::set_active_fabushi_bot`, `ContextInspector::set_active_fabushi_bot`, `FusionAgentStore::update_agent_identity` (`bot_fusion_runtime.rs`), and optimistic group/peer rename handlers (`shell_bot_fusion.rs`, `shell_modals.rs`).
+     - Expanded `apply_fabushi_bot_identity_to_views` to propagate renamed bot identities across sidebar dialogs & initials, floating stage header pill, live & cached message sender labels across DM & group histories, group member lists & composer `@` mentions, contacts, mini-app catalog/installed/recent lists, pending prestart/profile boxes, call overlay, global search modal, local mini-app bridge snapshot, community identities, and SQLite caches.
+- **Automated Verification Results (`v2.11.1`, rebased atop `v2.11.0`, `--offline --locked`, `CARGO_BUILD_JOBS=2`, `--test-threads=2`)**:
+  - `crates/gpui_telegram_client` (`--lib`): **43 / 43 PASS** (incl. `test_update_cached_dialog_title_persists_in_place_without_reordering` & `bot_rename_wire_tests::test_get_chats_resolves_bot_peer_display_name_over_stale_legacy_title`).
+  - `crates/gpui_telegram_server` (`hermes_gateway_and_bot_bugfix_tests` 7/7 PASS, incl. `test_bot_rename_propagates_to_chats_list_detail_contacts_members_and_search`; `server_routes_auth_tests -- test_welcome` 1/1 PASS): **8 / 8 PASS**.
+  - `crates/gpui_telegram_desktop`: **34 / 34 PASS** (`native_bot_fusion_tests` 7/7 PASS incl. headless `AppShell` E2E `test_bot_rename_propagates_across_all_desktop_views_and_caches`, `desktop_autoupdate_e2e_tests` 5/5 PASS, `hermes_desktop_bugfix_tests` 8/8 PASS, `muse_apple_ui_alignment_tests` 14/14 PASS).
+  - `crates/fabushi_app` (`cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop`): **PASS** (0 errors).
+  - **Total Automated Tests Verified**: **85 / 85 PASS**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.11.1` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy` `0.0.1` untouched per Redline #6; 4 `inherited/*` untouched per Redline #1), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (JSON validated).
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.

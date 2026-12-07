@@ -367,11 +367,12 @@ pub struct BotAvatarLocalOverride {
     pub server_color_at_save: Option<String>,
 }
 
-/// Monotonically fenced in-flight avatar patch preventing concurrent catalog refreshes or
+/// Monotonically fenced in-flight identity/avatar patch preventing concurrent catalog refreshes or
 /// out-of-order HTTP responses from reverting an in-progress save.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InFlightBotAvatarPatch {
     pub generation: u64,
+    pub display_name: Option<String>,
     pub avatar_shape: Option<String>,
     pub avatar_color: Option<String>,
 }

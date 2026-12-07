@@ -992,6 +992,46 @@ impl AppShell {
                     .modal_container
                     .update(cx, |m, _| m.dialog.pending_peer_avatar_path.take());
                 if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
+                    let trimmed_title = title.trim();
+                    if !trimmed_title.is_empty() {
+                        let next_title = trimmed_title.to_string();
+                        let init =
+                            crate::views::app_shell::shell_truth::derive_initials(&next_title);
+                        if let Some(rc) = self.session_sync.rich_chats_by_id.get_mut(&cid) {
+                            rc.title = next_title.clone();
+                            rc.about = Some(bio.clone());
+                            self.client.local_store.upsert_cached_rich_chat(rc.clone());
+                        }
+                        self.client
+                            .local_store
+                            .update_cached_dialog_title(cid, next_title.clone());
+                        self.sidebar.update(cx, |sb, sbcx| {
+                            if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == cid) {
+                                d.peer_name = next_title.clone();
+                                if !init.is_empty() {
+                                    d.avatar_initials = init.clone();
+                                }
+                                sbcx.notify();
+                            }
+                        });
+                        self.stage.update(cx, |st, stcx| {
+                            if st.active_chat_id == Some(cid) {
+                                st.chat_title = next_title.clone();
+                                if !init.is_empty() {
+                                    st.chat_avatar_initials = init.clone();
+                                }
+                                stcx.notify();
+                            }
+                        });
+                        self.inspector.update(cx, |insp, icx| {
+                            insp.profile.name = next_title.clone();
+                            if !init.is_empty() {
+                                insp.profile.avatar_initials = init.clone();
+                            }
+                            insp.profile.bio = bio.clone();
+                            icx.notify();
+                        });
+                    }
                     let uname_opt = (!username.trim().is_empty()).then(|| username.clone());
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                         if !fence.preflight_ui(&weak, app).await {

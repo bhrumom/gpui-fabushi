@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.11.1",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.11.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复修改机器人或会话名称后仅悬浮资料页更新、其余界面仍显示旧名称的问题：桌面端在保存更名及同步机器人列表时，实时联动更新左侧会话列表、顶部悬浮标题胶囊、消息发送者名称与历史缓存、群成员与 `@` 提及候选、联系人、小程序目录、全局搜索、通话浮层、社区身份及本地 SQLite 对话缓存（含冷启动缓存自愈）。",
+            "修复服务端更名持久化与接口标题不一致问题：`PATCH /api/v1/fabushi-bots/{id}`、`update_bot_name` 与 BotFather `/setname` 事务同步更新 `chats.title` 与 `contacts.first_name`（清空历史 `last_name`），`GET /api/v1/chats`、`GET /api/v1/chats/{id}` 与 `/api/v1/search` 统一解析并自愈历史陈旧标题；同时客户端 `HttpClient::get_chats` 兼容旧版服务端，自动优先采用最新 `peer_display_name`。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed bot and chat renames only appearing in the floating profile popover while leaving stale names elsewhere: desktop now propagates renames across the sidebar dialog list, floating stage header pill, live & cached message sender labels, group members & `@` mention candidates, contacts, mini-app catalog, global search, call overlay, community identities, and local SQLite dialog caches (including cold-start hydration).",
+            "Fixed server rename persistence and API title drift: `PATCH /api/v1/fabushi-bots/{id}`, `update_bot_name`, and BotFather `/setname` now transactionally update `chats.title` and `contacts.first_name` (clearing stale `last_name`), while `GET /api/v1/chats`, `GET /api/v1/chats/{id}`, and `/api/v1/search` resolve and self-heal stale titles; `HttpClient::get_chats` also reconciles `peer_display_name` automatically for backward compatibility with older servers."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.11.0",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.11.0",

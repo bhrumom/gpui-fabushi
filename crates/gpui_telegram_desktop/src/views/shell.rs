@@ -862,7 +862,7 @@ impl AppShell {
                 .ensure_next_local_msg_id_above(max_local_id);
         }
 
-        let cached_dialogs = self.client.local_store.get_cached_dialog_summaries();
+        let mut cached_dialogs = self.client.local_store.get_cached_dialog_summaries();
         if cached_dialogs.is_empty() {
             return (false, None);
         }
@@ -877,6 +877,25 @@ impl AppShell {
             .into_iter()
             .filter_map(|rc| (rc.chat_id > 0).then(|| (rc.chat_id as u64, rc)))
             .collect();
+        for dlg in &mut cached_dialogs {
+            if let Some(rc) = cached_rich_map.get(&dlg.chat_id) {
+                let is_direct_bot = rc.is_bot
+                    && !rc.is_group
+                    && !rc.is_channel
+                    && !matches!(rc.chat_type, 1 | 2 | 3 | 5);
+                if is_direct_bot {
+                    let rc_title_opt = (!rc.title.trim().is_empty()).then_some(rc.title.as_str());
+                    if let Some(canonical) = Self::resolve_canonical_bot_chat_title(
+                        dlg.chat_id,
+                        &dlg.title,
+                        rc.peer_display_name.as_deref().or(rc_title_opt),
+                        None,
+                    ) {
+                        dlg.title = canonical;
+                    }
+                }
+            }
+        }
         let mut cached_histories = self.client.local_store.list_cached_chat_histories();
         let all_persisted_locals = self.client.local_store.list_all_local_chat_messages();
         let mut decoded_locals_by_chat: std::collections::HashMap<

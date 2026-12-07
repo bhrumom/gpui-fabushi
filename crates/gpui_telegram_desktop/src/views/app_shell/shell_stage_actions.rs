@@ -1978,7 +1978,78 @@ impl AppShell {
                         shell.miniapps.bot_profiles_cache.insert(key, prof.clone());
                     }
                 }
-                if let Some(ref rc) = rich_chat {
+                let mut rich_chat = rich_chat;
+                if let Some(ref mut rc) = rich_chat {
+                    let mut single = [rc.clone()];
+                    shell.apply_bot_avatar_overrides_to_rich_chats(&mut single);
+                    *rc = single[0].clone();
+                    let is_direct_bot = rc.is_bot
+                        && !rc.is_group
+                        && !rc.is_channel
+                        && !matches!(rc.chat_type, 1 | 2 | 3 | 5);
+                    if is_direct_bot {
+                        let fab_name = rc
+                            .peer_user_id
+                            .filter(|&p| p > 0)
+                            .and_then(|bid| {
+                                shell
+                                    .miniapps
+                                    .in_flight_bot_avatar_patches
+                                    .get(&bid)
+                                    .and_then(|p| p.display_name.as_deref())
+                                    .or_else(|| {
+                                        shell
+                                            .miniapps
+                                            .fabushi_bots
+                                            .iter()
+                                            .find(|fb| fb.bot_user_id > 0 && fb.bot_user_id as u64 == bid)
+                                            .map(|fb| fb.display_name.as_str())
+                                    })
+                            })
+                            .or_else(|| {
+                                bot_profile
+                                    .as_ref()
+                                    .map(|p| p.bot.display_name.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                            });
+                        if let Some(canonical) = Self::resolve_canonical_bot_chat_title(
+                            chat_id,
+                            &rc.title,
+                            rc.peer_display_name.as_deref(),
+                            fab_name,
+                        ) {
+                            rc.title = canonical.clone();
+                            rc.peer_display_name = Some(canonical.clone());
+                            let init = derive_initials(&canonical);
+                            shell
+                                .client
+                                .local_store
+                                .update_cached_dialog_title(chat_id, canonical.clone());
+                            shell.sidebar.update(cx, |sb, sb_cx| {
+                                if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                                    if d.peer_name != canonical {
+                                        d.peer_name = canonical.clone();
+                                        if !init.is_empty() {
+                                            d.avatar_initials = init.clone();
+                                        }
+                                        sb_cx.notify();
+                                    }
+                                }
+                            });
+                            shell.stage.update(cx, |st, st_cx| {
+                                if st.active_chat_id == Some(chat_id)
+                                    && !st.is_group_chat
+                                    && st.chat_title != canonical
+                                {
+                                    st.chat_title = canonical.clone();
+                                    if !init.is_empty() {
+                                        st.chat_avatar_initials = init.clone();
+                                    }
+                                    st_cx.notify();
+                                }
+                            });
+                        }
+                    }
                     shell.client.local_store.upsert_cached_rich_chat(rc.clone());
                     shell.session_sync.rich_chats_by_id.insert(chat_id, rc.clone());
                     if let Some(pid) = rc.peer_user_id.filter(|&pid| pid > 0) {
@@ -2074,19 +2145,38 @@ impl AppShell {
                         .map(|mems| {
                             mems.iter()
                                 .map(|m| {
-                                    let lbl = contacts
+                                    let lbl = shell
+                                        .miniapps
+                                        .fabushi_bots
                                         .iter()
-                                        .find(|c| c.user_id == m.user_id)
-                                        .map(|c| {
-                                            format!(
+                                        .find(|fb| fb.bot_user_id > 0 && fb.bot_user_id as u64 == m.user_id)
+                                        .map(|fb| fb.display_name.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| {
+                                            let full = format!(
                                                 "{} {}",
-                                                c.first_name,
-                                                c.last_name.as_deref().unwrap_or("")
+                                                m.first_name.as_deref().unwrap_or(""),
+                                                m.last_name.as_deref().unwrap_or("")
                                             )
                                             .trim()
-                                            .to_string()
+                                            .to_string();
+                                            (!full.is_empty()).then_some(full)
                                         })
-                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| {
+                                            contacts
+                                                .iter()
+                                                .find(|c| c.user_id == m.user_id)
+                                                .map(|c| {
+                                                    format!(
+                                                        "{} {}",
+                                                        c.first_name,
+                                                        c.last_name.as_deref().unwrap_or("")
+                                                    )
+                                                    .trim()
+                                                    .to_string()
+                                                })
+                                                .filter(|s| !s.is_empty())
+                                        })
                                         .or_else(|| m.username.clone().filter(|s| !s.trim().is_empty()))
                                         .unwrap_or_else(|| format!("User #{}", m.user_id));
                                     (m.user_id, lbl)

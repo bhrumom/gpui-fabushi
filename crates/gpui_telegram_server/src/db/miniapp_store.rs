@@ -1198,6 +1198,37 @@ impl ServerDatabase {
         })
     }
 
+    fn sync_bot_display_name_to_chats_and_contacts_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        bot_user_id: i64,
+        display_name: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        let clean = display_name.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        tx.execute(
+            r#"UPDATE chats
+               SET title = ?1, updated_at_ms = ?2
+               WHERE chat_type IN (0, 4)
+                 AND (creator_id = ?3 OR EXISTS (
+                     SELECT 1 FROM chat_members cm
+                     WHERE cm.chat_id = chats.chat_id AND cm.user_id = ?3
+                 ))"#,
+            params![clean, now_ms, bot_user_id],
+        )
+        .map_db()?;
+        tx.execute(
+            r#"UPDATE contacts
+               SET first_name = ?1, last_name = NULL, updated_at_ms = ?2
+               WHERE contact_user_id = ?3"#,
+            params![clean, now_ms, bot_user_id],
+        )
+        .map_db()?;
+        Ok(())
+    }
+
     pub fn update_bot_name(
         &self,
         bot_user_id: i64,
@@ -1207,13 +1238,14 @@ impl ServerDatabase {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             tx.execute(
-                "UPDATE users SET first_name = ?1, updated_at_ms = ?2 WHERE user_id = ?3",
+                "UPDATE users SET first_name = ?1, last_name = NULL, updated_at_ms = ?2 WHERE user_id = ?3",
                 params![name, now_ms, bot_user_id],
             ).map_db()?;
             tx.execute(
                 "UPDATE bots_registry SET display_name = ?1, updated_at = ?2 WHERE bot_user_id = ?3",
                 params![name, now_ms, bot_user_id],
             ).map_db()?;
+            Self::sync_bot_display_name_to_chats_and_contacts_in_tx(tx, bot_user_id, name, now_ms)?;
             tx.query_row(
                 &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
                 params![bot_user_id],
@@ -1513,11 +1545,28 @@ impl ServerDatabase {
             } else {
                 next_about.as_str()
             };
-            tx.execute(
-                "UPDATE users SET first_name = ?1, bio = ?2, updated_at_ms = ?3 WHERE user_id = ?4",
-                params![next_name, bio_text, now_ms, bot_user_id],
-            )
-            .map_db()?;
+            let explicit_rename = display_name
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if explicit_rename {
+                tx.execute(
+                    "UPDATE users SET first_name = ?1, last_name = NULL, bio = ?2, updated_at_ms = ?3 WHERE user_id = ?4",
+                    params![next_name, bio_text, now_ms, bot_user_id],
+                )
+                .map_db()?;
+                Self::sync_bot_display_name_to_chats_and_contacts_in_tx(
+                    tx,
+                    bot_user_id,
+                    &next_name,
+                    now_ms,
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE users SET first_name = ?1, bio = ?2, updated_at_ms = ?3 WHERE user_id = ?4",
+                    params![next_name, bio_text, now_ms, bot_user_id],
+                )
+                .map_db()?;
+            }
 
             tx.query_row(
                 &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),

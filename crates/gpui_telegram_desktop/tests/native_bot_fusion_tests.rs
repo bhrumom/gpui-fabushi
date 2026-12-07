@@ -229,6 +229,9 @@ fn dispatch_native_fusion_headless(target: &str) -> ! {
                         "test_antigravity_queue_tray_multiline_workflow_reorder_and_clear_on_app_shell" => {
                             body_antigravity_queue_tray_multiline_workflow_reorder_and_clear_on_app_shell(cx);
                         }
+                        "test_bot_rename_propagates_across_all_desktop_views_and_caches" => {
+                            body_bot_rename_propagates_across_all_desktop_views_and_caches(cx);
+                        }
                         other => panic!("unknown native bot fusion headless target: {other}"),
                     }
                 }));
@@ -656,3 +659,235 @@ fn body_antigravity_queue_tray_multiline_workflow_reorder_and_clear_on_app_shell
         assert!(s.bot_fusion.expanded_queue_delivery_id.is_none());
     });
 }
+
+#[test]
+fn test_bot_rename_propagates_across_all_desktop_views_and_caches() {
+    run_native_fusion_headless_subprocess(
+        "test_bot_rename_propagates_across_all_desktop_views_and_caches",
+    );
+}
+
+fn body_bot_rename_propagates_across_all_desktop_views_and_caches(cx: &mut App) {
+    use gpui_telegram_client::ChatSummary;
+    use gpui_telegram_client::net::hermes_client::HermesRichChatDto;
+    use gpui_telegram_desktop::views::chat_sidebar::{DialogDeliveryStatus, DialogItemModel};
+    use gpui_telegram_desktop::views::stage::cards::{
+        DeliveryStatus, MessageContent, MessageDirection, MessageItemModel,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let openbot_prefs_dir = tmp.path().to_path_buf();
+    let client = Arc::new(TelegramClient::new(ClientConfig::default()));
+    let shell = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client, cx);
+        s.preferences_dir = openbot_prefs_dir.clone();
+        s.is_authenticated = true;
+        s.session_sync.user_id = Some(42);
+        s
+    });
+
+    let mut bot = sample_fabushi_bot();
+    bot.username = "cli_bot".to_string();
+    bot.display_name = "全球法布施 cli".to_string();
+    bot.companion_chat_id = Some(777);
+
+    shell.update(cx, |s, scx| {
+        // Seed initial state with old bot name "全球法布施 cli" across every desktop store & view
+        s.miniapps.fabushi_bots.push(bot.clone());
+        s.session_sync.chat_peer_user_ids.insert(777, 9001);
+        let initial_rc = HermesRichChatDto {
+            chat_id: 777,
+            title: "全球法布施 cli".to_string(),
+            chat_type: 4,
+            is_bot: true,
+            peer_user_id: Some(9001),
+            peer_username: Some("cli_bot".to_string()),
+            peer_display_name: Some("全球法布施 cli".to_string()),
+            ..Default::default()
+        };
+        s.session_sync
+            .rich_chats_by_id
+            .insert(777, initial_rc.clone());
+        s.client
+            .local_store
+            .upsert_cached_rich_chat(initial_rc);
+        s.client
+            .local_store
+            .replace_cached_dialog_summaries(&[ChatSummary {
+                chat_id: 777,
+                title: "全球法布施 cli".to_string(),
+                chat_type: 4,
+                unread_count: 0,
+                last_message: Some("Ready".to_string()),
+                is_group: Some(false),
+                is_bot: Some(true),
+                avatar_color: Some(0x7B5CE6),
+                updated_at: Some(1_700_000_000_000),
+            }]);
+        s.sidebar.update(scx, |sb, _| {
+            sb.bot_ids.insert(777);
+            sb.dialogs.push(DialogItemModel {
+                id: 777,
+                peer_name: "全球法布施 cli".to_string(),
+                avatar_initials: "全".to_string(),
+                avatar_color: 0x7B5CE6,
+                last_message: "Ready".to_string(),
+                timestamp: "14:34".to_string(),
+                unread_count: 0,
+                is_muted: false,
+                is_pinned: false,
+                is_online: true,
+                typing_indicator: None,
+                delivery_status: DialogDeliveryStatus::Read,
+                folder: "Bots".to_string(),
+            });
+            sb.select_dialog(777);
+        });
+        let bot_msg = MessageItemModel {
+            id: 501,
+            sender_id: 9001,
+            sender_name: "全球法布施 cli".to_string(),
+            avatar_initials: "全".to_string(),
+            avatar_color: 0x7B5CE6,
+            direction: MessageDirection::Incoming,
+            timestamp: "14:34".to_string(),
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::Text {
+                text: "2026年12月7日上午新闻速览".to_string(),
+                is_edited: false,
+            },
+            bot_keyboard: None,
+            is_pinned: false,
+        };
+        s.stage.update(scx, |st, _| {
+            st.set_chat(777, "全球法布施 cli", "在线", "全", 0x7B5CE6);
+            st.is_bot_chat = true;
+            st.set_active_fabushi_bot(Some(bot.clone()));
+            st.messages = vec![bot_msg.clone()];
+            st.chat_histories.insert(777, vec![bot_msg.clone()]);
+            st.chat_histories.insert(888, vec![bot_msg]);
+            st.search_sender_candidates = vec![(9001, "全球法布施 cli".to_string())];
+        });
+        s.inspector.update(scx, |insp, _| {
+            insp.is_open = true;
+            insp.profile.is_bot = true;
+            insp.profile.bot_id = 9001;
+            insp.profile.name = "全球法布施 cli".to_string();
+            insp.set_active_fabushi_bot(Some(bot.clone()));
+        });
+        let ob_id = s
+            .provision_openbot_agent_for_fabushi(&bot, &[])
+            .expect("provision fusion agent");
+
+        // 1. Rename bot to "宝典" and apply across views
+        let mut renamed = bot.clone();
+        renamed.display_name = "宝典".to_string();
+        s.miniapps.fabushi_bots[0] = renamed.clone();
+        s.apply_fabushi_bot_identity_to_views(&renamed, scx);
+
+        // Sidebar, stage header, messages (DM + group), inspector, rich_chats, LocalStore, global search, and fusion runtime ALL show "宝典"
+        assert_eq!(s.sidebar.read(scx).dialogs[0].peer_name, "宝典");
+        assert_eq!(s.sidebar.read(scx).dialogs[0].avatar_initials, "宝");
+        assert_eq!(s.stage.read(scx).chat_title, "宝典");
+        assert_eq!(s.stage.read(scx).chat_avatar_initials, "宝");
+        assert_eq!(s.stage.read(scx).messages[0].sender_name, "宝典");
+        assert_eq!(
+            s.stage.read(scx).chat_histories.get(&888).unwrap()[0].sender_name,
+            "宝典"
+        );
+        assert_eq!(
+            s.stage.read(scx).search_sender_candidates[0],
+            (9001, "宝典".to_string())
+        );
+        assert_eq!(s.inspector.read(scx).profile.name, "宝典");
+        assert_eq!(s.inspector.read(scx).bot_draft_name, "宝典");
+        assert_eq!(s.bot_fusion.snapshot.bot_display_name, "宝典");
+        assert_eq!(
+            s.session_sync.rich_chats_by_id.get(&777).unwrap().title,
+            "宝典"
+        );
+        assert_eq!(
+            s.session_sync
+                .rich_chats_by_id
+                .get(&777)
+                .unwrap()
+                .peer_display_name
+                .as_deref(),
+            Some("宝典")
+        );
+        let cached_summaries = s.client.local_store.get_cached_dialog_summaries();
+        assert_eq!(cached_summaries[0].title, "宝典");
+        let search_items = s.collect_global_search_items(scx);
+        assert!(
+            search_items.iter().any(|i| i.id.starts_with("chat:777:") && i.title == "宝典"),
+            "GlobalSearch must immediately reflect renamed bot title"
+        );
+        let fusion_agent = s
+            .bot_fusion
+            .runtime
+            .as_ref()
+            .unwrap()
+            .agents()
+            .get_agent(&ob_id)
+            .expect("fusion agent");
+        assert_eq!(fusion_agent.name, "宝典");
+
+        // 2. Stale backend compatibility: simulate sidebar/stage/rich_chat being reverted to stale
+        //    chats.title = "全球法布施 cli" while fabushi_bots/peer_display_name has "宝典"
+        s.sidebar.update(scx, |sb, _| {
+            sb.dialogs[0].peer_name = "全球法布施 cli".to_string();
+        });
+        s.stage.update(scx, |st, _| {
+            st.chat_title = "全球法布施 cli".to_string();
+        });
+        let mut stale_rich = vec![HermesRichChatDto {
+            chat_id: 777,
+            title: "全球法布施 cli".to_string(),
+            chat_type: 4,
+            is_bot: true,
+            peer_user_id: Some(9001),
+            peer_username: Some("cli_bot".to_string()),
+            peer_display_name: Some("宝典".to_string()),
+            ..Default::default()
+        }];
+        s.apply_bot_avatar_overrides_to_rich_chats(&mut stale_rich);
+        assert_eq!(stale_rich[0].title, "宝典");
+
+        s.sync_fabushi_bots_to_views(scx);
+        assert_eq!(
+            s.sidebar.read(scx).dialogs[0].peer_name,
+            "宝典",
+            "sync_fabushi_bots_to_views must heal stale sidebar dialog name"
+        );
+        assert_eq!(
+            s.stage.read(scx).chat_title,
+            "宝典",
+            "sync_fabushi_bots_to_views must heal stale stage header pill title"
+        );
+        assert_eq!(s.inspector.read(scx).profile.name, "宝典");
+
+        // 3. Default welcome bot title preservation vs explicit rename
+        assert_eq!(
+            AppShell::resolve_canonical_bot_chat_title(
+                700_000_042,
+                "Telegram Official Bot",
+                Some("Fabushi AI"),
+                Some("Fabushi AI"),
+            ),
+            None
+        );
+        assert_eq!(
+            AppShell::resolve_canonical_bot_chat_title(
+                700_000_042,
+                "Telegram Official Bot",
+                Some("我的官方助手"),
+                Some("我的官方助手"),
+            )
+            .as_deref(),
+            Some("我的官方助手")
+        );
+    });
+}
+

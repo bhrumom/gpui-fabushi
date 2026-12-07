@@ -1502,6 +1502,14 @@ impl ContextInspector {
             self.bot_avatar_style_flat = parsed_avatar.style_flat;
             self.bot_avatar_expression =
                 parsed_avatar.expression.unwrap_or(BloubExpression::Neutre);
+            if !b.display_name.trim().is_empty() {
+                let canonical = b.display_name.trim();
+                self.profile.name = canonical.to_string();
+                let init = crate::views::app_shell::shell_truth::derive_initials(canonical);
+                if !init.is_empty() {
+                    self.profile.avatar_initials = init;
+                }
+            }
             if !same_modal_bot {
                 if self.openbot_text_focus != Some(OpenBotInspectorTextField::BotName) {
                     self.bot_draft_name = next_name;

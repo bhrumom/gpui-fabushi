@@ -2001,6 +2001,76 @@ impl HttpClient {
 
     /// Fetches the user's active chats via GET /api/v1/chats
     pub async fn get_chats(&self, token: &str) -> Result<Vec<ChatSummary>, HttpClientError> {
+        #[derive(Debug, Deserialize)]
+        struct WireChatSummary {
+            chat_id: u64,
+            title: String,
+            #[serde(default)]
+            chat_type: u8,
+            #[serde(default)]
+            unread_count: u32,
+            #[serde(default)]
+            last_message: Option<String>,
+            #[serde(default)]
+            is_group: Option<bool>,
+            #[serde(default)]
+            is_bot: Option<bool>,
+            #[serde(default)]
+            avatar_color: Option<u32>,
+            #[serde(default, deserialize_with = "deserialize_flexible_date")]
+            updated_at: Option<i64>,
+            #[serde(default)]
+            peer_display_name: Option<String>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(untagged)]
+        enum WireChatsListResponse {
+            Wrapped { chats: Vec<WireChatSummary> },
+            List(Vec<WireChatSummary>),
+        }
+
+        impl WireChatSummary {
+            fn into_summary(self) -> ChatSummary {
+                let is_bot_direct = (self.is_bot.unwrap_or(false) || self.chat_type == 4)
+                    && !self.is_group.unwrap_or(false)
+                    && !matches!(self.chat_type, 1 | 2 | 3 | 5);
+                let title = if is_bot_direct {
+                    if let Some(peer_name) = self
+                        .peer_display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let is_default_welcome = (700_000_000..750_000_000)
+                            .contains(&self.chat_id)
+                            && self.title == "Telegram Official Bot"
+                            && peer_name == "Fabushi AI";
+                        if is_default_welcome {
+                            self.title
+                        } else {
+                            peer_name.to_string()
+                        }
+                    } else {
+                        self.title
+                    }
+                } else {
+                    self.title
+                };
+                ChatSummary {
+                    chat_id: self.chat_id,
+                    title,
+                    chat_type: self.chat_type,
+                    unread_count: self.unread_count,
+                    last_message: self.last_message,
+                    is_group: self.is_group,
+                    is_bot: self.is_bot,
+                    avatar_color: self.avatar_color,
+                    updated_at: self.updated_at,
+                }
+            }
+        }
+
         let client = self.client.clone();
         let url = format!("{}/api/v1/chats", self.base_url);
         let token_owned = token.to_string();
@@ -2009,8 +2079,12 @@ impl HttpClient {
             let resp = client.get(&url).bearer_auth(&token_owned).send().await?;
             let status = resp.status();
             if status == StatusCode::OK {
-                let data = resp.json::<ChatsListResponse>().await?;
-                Ok(data.into_chats())
+                let data = resp.json::<WireChatsListResponse>().await?;
+                let raw = match data {
+                    WireChatsListResponse::Wrapped { chats } => chats,
+                    WireChatsListResponse::List(chats) => chats,
+                };
+                Ok(raw.into_iter().map(WireChatSummary::into_summary).collect())
             } else if status == StatusCode::UNAUTHORIZED {
                 Err(HttpClientError::Unauthorized(
                     resp.text().await.unwrap_or_default(),
@@ -2996,3 +3070,79 @@ impl HttpClient {
         .await
     }
 }
+
+#[cfg(test)]
+mod bot_rename_wire_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_get_chats_resolves_bot_peer_display_name_over_stale_legacy_title() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let (addr, server_handle) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local_addr");
+            let body = serde_json::json!({
+                "chats": [
+                    {
+                        "chat_id": 777,
+                        "title": "全球法布施 cli",
+                        "peer_display_name": "宝典",
+                        "chat_type": 4,
+                        "is_bot": true,
+                        "is_group": false,
+                        "unread_count": 0
+                    },
+                    {
+                        "chat_id": 700_000_042,
+                        "title": "Telegram Official Bot",
+                        "peer_display_name": "Fabushi AI",
+                        "chat_type": 0,
+                        "is_bot": true,
+                        "is_group": false,
+                        "unread_count": 0
+                    },
+                    {
+                        "chat_id": 888,
+                        "title": "Core Group",
+                        "peer_display_name": "宝典",
+                        "chat_type": 1,
+                        "is_bot": false,
+                        "is_group": true,
+                        "unread_count": 0
+                    }
+                ],
+                "total": 3
+            })
+            .to_string();
+            let handle = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            });
+            (addr, handle)
+        });
+
+        let client = HttpClient::new(format!("http://{addr}"));
+        let chats = rt
+            .block_on(client.get_chats("test-token"))
+            .expect("get_chats ok");
+        rt.block_on(server_handle).expect("server join");
+
+        assert_eq!(chats.len(), 3);
+        let bot_chat = chats.iter().find(|c| c.chat_id == 777).unwrap();
+        assert_eq!(bot_chat.title, "宝典");
+        let welcome_chat = chats.iter().find(|c| c.chat_id == 700_000_042).unwrap();
+        assert_eq!(welcome_chat.title, "Telegram Official Bot");
+        let group_chat = chats.iter().find(|c| c.chat_id == 888).unwrap();
+        assert_eq!(group_chat.title, "Core Group");
+    }
+}
+

@@ -4171,7 +4171,14 @@ fn handle_set_my_name(
         .db
         .upsert_bot_localized_info(bot.bot_user_id, "", Some(name), None, None);
     match state.db.update_bot_name(bot.bot_user_id, name) {
-        Ok(_) => bot_ok(json!(true)),
+        Ok(updated) => {
+            let _ = crate::routes::bots_miniapps::provision_fabushi_bot_with_host(
+                &state.db,
+                &state.fabushi_bots,
+                &updated,
+            );
+            bot_ok(json!(true))
+        }
         Err(e) => bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()),
     }
 }

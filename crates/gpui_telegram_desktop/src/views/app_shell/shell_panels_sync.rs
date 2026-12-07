@@ -1697,7 +1697,29 @@ impl AppShell {
         self.save_bot_avatar_overrides(&overrides);
     }
 
-    /// Applies persisted and in-flight bot avatar overrides onto incoming `FabushiBotSummaryDto` rows.
+    /// Resolves the canonical display title for a 1:1 bot chat from live bot metadata,
+    /// preserving the default `"Telegram Official Bot"` title until the official bot is renamed.
+    pub fn resolve_canonical_bot_chat_title(
+        chat_id: u64,
+        current_title: &str,
+        peer_display_name: Option<&str>,
+        fab_display_name: Option<&str>,
+    ) -> Option<String> {
+        let candidate = fab_display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| peer_display_name.map(str::trim).filter(|s| !s.is_empty()))?;
+        let is_default_welcome = (700_000_000..750_000_000).contains(&chat_id)
+            && current_title == "Telegram Official Bot"
+            && candidate == "Fabushi AI";
+        if is_default_welcome {
+            None
+        } else {
+            Some(candidate.to_string())
+        }
+    }
+
+    /// Applies persisted and in-flight bot identity/avatar overrides onto incoming `FabushiBotSummaryDto` rows.
     pub fn apply_bot_avatar_overrides_to_fabushi_bots(
         &self,
         bots: &mut [gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto],
@@ -1719,6 +1741,11 @@ impl AppShell {
                 );
             }
             if let Some(inflight) = self.miniapps.in_flight_bot_avatar_patches.get(&bid) {
+                if let Some(ref name) = inflight.display_name {
+                    if !name.trim().is_empty() {
+                        bot.display_name = name.trim().to_string();
+                    }
+                }
                 if let Some(ref sh) = inflight.avatar_shape {
                     bot.avatar_shape = sh.clone();
                 }
@@ -1729,20 +1756,50 @@ impl AppShell {
         }
     }
 
-    /// Applies persisted and in-flight bot avatar overrides onto incoming `HermesRichChatDto` rows.
+    /// Applies persisted and in-flight bot identity/avatar overrides onto incoming `HermesRichChatDto` rows.
     pub fn apply_bot_avatar_overrides_to_rich_chats(
         &self,
         rich_chats: &mut [gpui_telegram_client::net::hermes_client::HermesRichChatDto],
     ) {
         let overrides = self.load_bot_avatar_overrides();
-        if overrides.is_empty() && self.miniapps.in_flight_bot_avatar_patches.is_empty() {
-            return;
-        }
+        let has_overrides_or_inflight =
+            !overrides.is_empty() || !self.miniapps.in_flight_bot_avatar_patches.is_empty();
         for rc in rich_chats {
-            if !rc.is_bot {
+            if !rc.is_bot || rc.is_group || rc.is_channel || matches!(rc.chat_type, 1 | 2 | 3 | 5) {
                 continue;
             }
-            let Some(bid) = rc.peer_user_id.filter(|&p| p > 0) else {
+            let cid = rc.chat_id.max(0) as u64;
+            let bid_opt = rc.peer_user_id.filter(|&p| p > 0);
+            let fab_name = bid_opt
+                .and_then(|bid| {
+                    self.miniapps
+                        .fabushi_bots
+                        .iter()
+                        .find(|fb| fb.bot_user_id > 0 && fb.bot_user_id as u64 == bid)
+                })
+                .or_else(|| {
+                    self.miniapps
+                        .fabushi_bots
+                        .iter()
+                        .find(|fb| cid > 0 && fb.companion_chat_id == Some(cid as i64))
+                })
+                .map(|fb| fb.display_name.as_str());
+            let inflight_name = bid_opt
+                .and_then(|bid| self.miniapps.in_flight_bot_avatar_patches.get(&bid))
+                .and_then(|p| p.display_name.as_deref());
+            if let Some(canonical_title) = Self::resolve_canonical_bot_chat_title(
+                cid,
+                &rc.title,
+                rc.peer_display_name.as_deref(),
+                inflight_name.or(fab_name),
+            ) {
+                rc.title = canonical_title.clone();
+                rc.peer_display_name = Some(canonical_title);
+            }
+            if !has_overrides_or_inflight {
+                continue;
+            }
+            let Some(bid) = bid_opt else {
                 continue;
             };
             let ov_opt = overrides.get(&bid);
@@ -1769,8 +1826,9 @@ impl AppShell {
     }
 
     /// Propagates a bot's updated display name, title, description, and avatar visuals
-    /// immediately to cached `rich_chats_by_id`, `ChatSidebar` dialog rows, active `ConversationStage`,
-    /// and `ContextInspector` so closing the profile card animates with the newly saved avatar/name.
+    /// immediately to cached `rich_chats_by_id`, `LocalStore` dialog summaries, `ChatSidebar`
+    /// dialog rows, active `ConversationStage`, message histories, group members, contacts,
+    /// Mini App caches, mention candidates, `GlobalSearch`, and `ContextInspector`.
     pub fn apply_fabushi_bot_identity_to_views(
         &mut self,
         bot: &gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto,
@@ -1778,6 +1836,7 @@ impl AppShell {
     ) {
         let bot_uid = bot.bot_user_id.max(0) as u64;
         let display_name = bot.display_name.trim();
+        let bot_username_clean = bot.username.trim().trim_start_matches('@');
         let mut affected_cids: Vec<u64> = Vec::new();
         if let Some(cid) = bot.companion_chat_id.filter(|&c| c > 0) {
             affected_cids.push(cid as u64);
@@ -1790,7 +1849,9 @@ impl AppShell {
                         .rich_chats_by_id
                         .get(&cid)
                         .map(|rc| {
-                            !rc.is_group && !rc.is_channel && !matches!(rc.chat_type, 1 | 2 | 3)
+                            !rc.is_group
+                                && !rc.is_channel
+                                && !matches!(rc.chat_type, 1 | 2 | 3 | 5)
                         })
                         .unwrap_or(true);
                     if is_direct && !affected_cids.contains(&cid) {
@@ -1799,48 +1860,157 @@ impl AppShell {
                 }
             }
             for (&cid, rc) in &self.session_sync.rich_chats_by_id {
-                if rc.is_bot && rc.peer_user_id == Some(bot_uid) && !affected_cids.contains(&cid) {
+                let is_direct_bot = rc.is_bot
+                    && !rc.is_group
+                    && !rc.is_channel
+                    && !matches!(rc.chat_type, 1 | 2 | 3 | 5);
+                let matches_uid = rc.peer_user_id == Some(bot_uid);
+                let matches_username = !bot_username_clean.is_empty()
+                    && rc
+                        .peer_username
+                        .as_deref()
+                        .or(rc.username.as_deref())
+                        .map(|u| u.trim().trim_start_matches('@'))
+                        .is_some_and(|u| u.eq_ignore_ascii_case(bot_username_clean));
+                if is_direct_bot && (matches_uid || matches_username) && !affected_cids.contains(&cid)
+                {
                     affected_cids.push(cid);
                 }
             }
         }
+        let active_stage_bot_cid = {
+            let st = self.stage.read(cx);
+            let insp = self.inspector.read(cx);
+            let matches_active = st
+                .active_fabushi_bot
+                .as_ref()
+                .is_some_and(|b| b.bot_user_id == bot.bot_user_id)
+                || insp
+                    .active_fabushi_bot
+                    .as_ref()
+                    .is_some_and(|b| b.bot_user_id == bot.bot_user_id);
+            if matches_active && !st.is_group_chat && !st.is_channel_chat && !st.is_saved_messages {
+                st.active_chat_id
+            } else {
+                None
+            }
+        };
+        if let Some(cid) = active_stage_bot_cid {
+            if !affected_cids.contains(&cid) {
+                affected_cids.push(cid);
+            }
+        }
+
         for &cid in &affected_cids {
             if let Some(rc) = self.session_sync.rich_chats_by_id.get_mut(&cid) {
                 if !display_name.is_empty() {
                     rc.title = display_name.to_string();
+                    rc.peer_display_name = Some(display_name.to_string());
                 }
                 rc.peer_avatar_shape = Some(bot.avatar_shape.clone());
                 rc.peer_avatar_color = Some(bot.avatar_color.clone());
                 self.client.local_store.upsert_cached_rich_chat(rc.clone());
             }
+            if !display_name.is_empty() {
+                self.client
+                    .local_store
+                    .update_cached_dialog_title(cid, display_name.to_string());
+                if let Some(det) = self.session_sync.chat_details_by_id.get_mut(&cid) {
+                    det.title = display_name.to_string();
+                }
+            }
         }
+
         let avatar_rgb = crate::components::avatar::parse_fabushi_hex_color(&bot.avatar_color);
-        if !display_name.is_empty() {
-            let init: String = display_name
-                .split_whitespace()
-                .filter_map(|w| w.chars().next())
-                .take(2)
-                .collect::<String>()
-                .to_uppercase();
-            let avatar_initials = if init.is_empty() {
-                display_name
-                    .chars()
-                    .take(2)
-                    .collect::<String>()
-                    .to_uppercase()
-            } else {
-                init
-            };
-            let avatar_initials = if avatar_initials.is_empty() {
+        let avatar_initials = if !display_name.is_empty() {
+            let derived = derive_initials(display_name);
+            if derived.is_empty() {
                 "AI".to_string()
             } else {
-                avatar_initials
-            };
+                derived
+            }
+        } else {
+            String::new()
+        };
+
+        if !display_name.is_empty() {
+            let next_name = display_name.to_string();
+            // 1. Update cached bot registries, miniapps, contacts, and group member rosters.
+            for mb in self
+                .miniapps
+                .my_bots
+                .iter_mut()
+                .chain(self.miniapps.attach_menu_bots.iter_mut())
+            {
+                if mb.bot_user_id == bot.bot_user_id {
+                    mb.display_name = next_name.clone();
+                    mb.avatar_shape = bot.avatar_shape.clone();
+                    mb.avatar_color = bot.avatar_color.clone();
+                }
+            }
+            for app in self
+                .miniapps
+                .catalog_miniapps
+                .iter_mut()
+                .chain(self.miniapps.installed_miniapps.iter_mut())
+                .chain(self.miniapps.recent_mini_apps.iter_mut())
+            {
+                if app.bot_user_id == bot.bot_user_id {
+                    app.bot_display_name = next_name.clone();
+                }
+            }
+            if let Some(ref mut pre) = self.miniapps.pending_prestart_bot {
+                if pre.bot_id == bot_uid {
+                    pre.display_name = next_name.clone();
+                    if !bot.description.trim().is_empty() {
+                        pre.description = bot.description.clone();
+                    }
+                }
+            }
+            if let Some(ref box_ent) = self.miniapps.bot_profile_box {
+                box_ent.update(cx, |bx, bx_cx| {
+                    if bx.profile.bot.bot_user_id == bot.bot_user_id {
+                        bx.profile.bot.display_name = next_name.clone();
+                        bx.profile.bot.description = bot.description.clone();
+                        bx.profile.bot.about = bot.title.clone();
+                        bx.profile.bot.avatar_shape = bot.avatar_shape.clone();
+                        bx.profile.bot.avatar_color = bot.avatar_color.clone();
+                        bx_cx.notify();
+                    }
+                });
+            }
+            if bot_uid > 0 {
+                let mut contacts_changed = false;
+                for c in &mut self.session_sync.contacts_list {
+                    if c.user_id == bot_uid {
+                        c.first_name = next_name.clone();
+                        c.last_name = None;
+                        contacts_changed = true;
+                    }
+                }
+                if contacts_changed {
+                    let rows = contacts_to_modal_rows(&self.session_sync.contacts_list);
+                    self.modal_container
+                        .update(cx, |m, _| m.dialog.sync_contacts(rows));
+                }
+                for members in self.session_sync.chat_members_by_chat.values_mut() {
+                    for m in members.iter_mut() {
+                        if m.user_id == bot_uid {
+                            m.first_name = Some(next_name.clone());
+                            m.last_name = None;
+                            m.avatar_shape = Some(bot.avatar_shape.clone());
+                            m.avatar_color = Some(bot.avatar_color.clone());
+                        }
+                    }
+                }
+            }
+
+            // 2. Update sidebar dialogs immediately.
             self.sidebar.update(cx, |sb, sbcx| {
                 let mut changed = false;
                 for dlg in &mut sb.dialogs {
                     if affected_cids.contains(&dlg.id) {
-                        dlg.peer_name = display_name.to_string();
+                        dlg.peer_name = next_name.clone();
                         dlg.avatar_initials = avatar_initials.clone();
                         if let Some(rgb) = avatar_rgb {
                             dlg.avatar_color = rgb;
@@ -1852,6 +2022,8 @@ impl AppShell {
                     sbcx.notify();
                 }
             });
+
+            // 3. Update Stage title, initials, message sender labels, and sender search filters.
             let active_chat_matches = self
                 .stage
                 .read(cx)
@@ -1863,11 +2035,110 @@ impl AppShell {
                     .active_fabushi_bot
                     .as_ref()
                     .is_some_and(|b| b.bot_user_id == bot.bot_user_id);
-            if active_chat_matches {
-                self.stage.update(cx, |st, stcx| {
-                    st.chat_title = display_name.to_string();
+            self.stage.update(cx, |st, stcx| {
+                let mut changed = false;
+                if active_chat_matches && !st.is_group_chat {
+                    st.chat_title = next_name.clone();
+                    st.chat_avatar_initials = avatar_initials.clone();
+                    changed = true;
+                }
+                for (uid, lbl) in &mut st.search_sender_candidates {
+                    if bot_uid > 0 && *uid == bot_uid && *lbl != next_name {
+                        *lbl = next_name.clone();
+                        changed = true;
+                    }
+                }
+                let active_is_affected = st
+                    .active_chat_id
+                    .is_some_and(|cid| affected_cids.contains(&cid));
+                for m in &mut st.messages {
+                    let is_target_bot_msg = (bot_uid > 0 && m.sender_id == bot_uid)
+                        || (active_is_affected && !m.is_outgoing());
+                    if is_target_bot_msg && m.sender_name != next_name {
+                        m.sender_name = next_name.clone();
+                        m.avatar_initials = avatar_initials.clone();
+                        changed = true;
+                    }
+                }
+                for (&cid, hist) in &mut st.chat_histories {
+                    let cid_is_affected = affected_cids.contains(&cid);
+                    for m in hist.iter_mut() {
+                        let is_target_bot_msg = (bot_uid > 0 && m.sender_id == bot_uid)
+                            || (cid_is_affected && !m.is_outgoing());
+                        if is_target_bot_msg && m.sender_name != next_name {
+                            m.sender_name = next_name.clone();
+                            m.avatar_initials = avatar_initials.clone();
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
                     stcx.notify();
-                });
+                }
+            });
+
+            // 4. Update Inspector profile + group member roster if visible.
+            self.inspector.update(cx, |insp, icx| {
+                let mut changed = false;
+                let matches_inspected_bot = insp
+                    .active_fabushi_bot
+                    .as_ref()
+                    .is_some_and(|b| b.bot_user_id == bot.bot_user_id)
+                    || (bot_uid > 0 && insp.profile.bot_id == bot_uid);
+                if matches_inspected_bot {
+                    insp.profile.name = next_name.clone();
+                    insp.profile.avatar_initials = avatar_initials.clone();
+                    changed = true;
+                }
+                if bot_uid > 0 {
+                    for mem in &mut insp.members.members {
+                        if mem.id == bot_uid {
+                            mem.name = next_name.clone();
+                            mem.initials = avatar_initials.clone();
+                            mem.avatar_shape = Some(bot.avatar_shape.clone());
+                            mem.avatar_color = Some(bot.avatar_color.clone());
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    icx.notify();
+                }
+            });
+
+            // 5. Update active call overlay if currently calling this bot.
+            if let Some(ref call_ent) = self.rtc_talk.talk_mode_overlay {
+                if self
+                    .rtc_talk
+                    .active_call_peer_id
+                    .is_some_and(|pid| (bot_uid > 0 && pid == bot_uid) || affected_cids.contains(&pid))
+                {
+                    call_ent.update(cx, |co, cocx| {
+                        if co.peer_name != next_name {
+                            co.peer_name = next_name.clone();
+                            cocx.notify();
+                        }
+                    });
+                }
+            }
+
+            // 6. Sync local OpenBot fusion runtime agent name if already provisioned.
+            if let Some(ref rt) = self.bot_fusion.runtime {
+                let foreign_title = if !bot.agent_id.trim().is_empty() {
+                    format!("fabushi:{}", bot.agent_id.trim())
+                } else {
+                    format!("fabushi:bot-{}", bot.bot_user_id)
+                };
+                if let Some(agent) = rt
+                    .agents()
+                    .list_agents()
+                    .into_iter()
+                    .find(|a| a.title == foreign_title)
+                {
+                    let _ = rt
+                        .agents()
+                        .update_agent_identity(&agent.id, &next_name, &bot.description);
+                }
             }
         } else if let Some(rgb) = avatar_rgb {
             self.sidebar.update(cx, |sb, sbcx| {
@@ -1884,6 +2155,31 @@ impl AppShell {
             });
         }
         self.sync_fabushi_bots_to_views(cx);
+        if let Some(active_cid) = self.stage.read(cx).active_chat_id {
+            let active_has_bot = affected_cids.contains(&active_cid)
+                || (bot_uid > 0
+                    && self
+                        .session_sync
+                        .chat_members_by_chat
+                        .get(&active_cid)
+                        .is_some_and(|mems| mems.iter().any(|m| m.user_id == bot_uid)));
+            if active_has_bot && !self.composer.read(cx).is_compose_isolated {
+                self.sync_composer_mention_candidates(active_cid, None, cx);
+            }
+        }
+        if let Some(ref gs) = self.global_search_modal.clone() {
+            let items = self.collect_global_search_items(cx);
+            gs.update(cx, |m, mcx| {
+                m.set_items(items);
+                mcx.notify();
+            });
+        }
+        self.sync_local_miniapp_bridge_snapshot(cx);
+        if self.community_workspace.is_some() {
+            self.sync_community_identities(cx);
+        } else {
+            self.background_sync_community_identities_for_bots(cx);
+        }
     }
 
     /// Patches a Fabushi Bot's live backend configuration (model, thinking effort, persona, etc.)
@@ -1908,17 +2204,34 @@ impl AppShell {
                     .clone()
                     .filter(|b| b.bot_user_id.max(0) as u64 == bot_id)
             });
+        let normalized_display_name = req
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let has_avatar_change = req.avatar_shape.is_some() || req.avatar_color.is_some();
-        let patch_gen = if has_avatar_change && bot_id > 0 {
+        let has_fenced_identity_patch = has_avatar_change || normalized_display_name.is_some();
+        let patch_gen = if has_fenced_identity_patch && bot_id > 0 {
             self.miniapps.bot_avatar_patch_gen =
                 self.miniapps.bot_avatar_patch_gen.wrapping_add(1).max(1);
             let gen_id = self.miniapps.bot_avatar_patch_gen;
+            let prev_inflight = self.miniapps.in_flight_bot_avatar_patches.get(&bot_id);
             self.miniapps.in_flight_bot_avatar_patches.insert(
                 bot_id,
                 crate::views::app_shell::shell_state::InFlightBotAvatarPatch {
                     generation: gen_id,
-                    avatar_shape: req.avatar_shape.clone(),
-                    avatar_color: req.avatar_color.clone(),
+                    display_name: normalized_display_name
+                        .clone()
+                        .or_else(|| prev_inflight.and_then(|p| p.display_name.clone())),
+                    avatar_shape: req
+                        .avatar_shape
+                        .clone()
+                        .or_else(|| prev_inflight.and_then(|p| p.avatar_shape.clone())),
+                    avatar_color: req
+                        .avatar_color
+                        .clone()
+                        .or_else(|| prev_inflight.and_then(|p| p.avatar_color.clone())),
                 },
             );
             Some(gen_id)
@@ -1929,7 +2242,7 @@ impl AppShell {
         let mut optimistic_bot: Option<
             gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto,
         > = None;
-        let has_identity_change = req.display_name.is_some()
+        let has_identity_change = normalized_display_name.is_some()
             || req.title.is_some()
             || req.description.is_some()
             || has_avatar_change;
@@ -1940,10 +2253,8 @@ impl AppShell {
                 .iter_mut()
                 .find(|b| b.bot_user_id.max(0) as u64 == bot_id)
             {
-                if let Some(ref name) = req.display_name {
-                    if !name.trim().is_empty() {
-                        slot.display_name = name.trim().to_string();
-                    }
+                if let Some(ref name) = normalized_display_name {
+                    slot.display_name = name.clone();
                 }
                 if let Some(ref title) = req.title {
                     slot.title = title.clone();
@@ -1957,13 +2268,24 @@ impl AppShell {
                 if let Some(ref color) = req.avatar_color {
                     slot.avatar_color = color.clone();
                 }
+                if slot.companion_chat_id.is_none() {
+                    if let Some(cid) = target_cid {
+                        let is_direct = self
+                            .session_sync
+                            .rich_chats_by_id
+                            .get(&cid)
+                            .map(|rc| !rc.is_group && !rc.is_channel && !matches!(rc.chat_type, 1 | 2 | 3 | 5))
+                            .unwrap_or(true);
+                        if is_direct {
+                            slot.companion_chat_id = Some(cid as i64);
+                        }
+                    }
+                }
                 optimistic_bot = Some(slot.clone());
             } else if let Some(mut cur) = self.inspector.read(cx).active_fabushi_bot.clone() {
                 if cur.bot_user_id.max(0) as u64 == bot_id {
-                    if let Some(ref name) = req.display_name {
-                        if !name.trim().is_empty() {
-                            cur.display_name = name.trim().to_string();
-                        }
+                    if let Some(ref name) = normalized_display_name {
+                        cur.display_name = name.clone();
                     }
                     if let Some(ref title) = req.title {
                         cur.title = title.clone();
@@ -1976,6 +2298,19 @@ impl AppShell {
                     }
                     if let Some(ref color) = req.avatar_color {
                         cur.avatar_color = color.clone();
+                    }
+                    if cur.companion_chat_id.is_none() {
+                        if let Some(cid) = target_cid {
+                            let is_direct = self
+                                .session_sync
+                                .rich_chats_by_id
+                                .get(&cid)
+                                .map(|rc| !rc.is_group && !rc.is_channel && !matches!(rc.chat_type, 1 | 2 | 3 | 5))
+                                .unwrap_or(true);
+                            if is_direct {
+                                cur.companion_chat_id = Some(cid as i64);
+                            }
+                        }
                     }
                     self.miniapps.fabushi_bots.push(cur.clone());
                     optimistic_bot = Some(cur);
@@ -2044,6 +2379,11 @@ impl AppShell {
                             if let Some(newer) =
                                 shell.miniapps.in_flight_bot_avatar_patches.get(&bot_id)
                             {
+                                if let Some(ref nm) = newer.display_name {
+                                    if !nm.trim().is_empty() {
+                                        updated.display_name = nm.trim().to_string();
+                                    }
+                                }
                                 if let Some(ref sh) = newer.avatar_shape {
                                     updated.avatar_shape = sh.clone();
                                 }
@@ -2071,6 +2411,11 @@ impl AppShell {
                                 if let Some(inflight) =
                                     shell.miniapps.in_flight_bot_avatar_patches.get(&bot_id)
                                 {
+                                    if let Some(ref nm) = inflight.display_name {
+                                        if !nm.trim().is_empty() {
+                                            updated.display_name = nm.trim().to_string();
+                                        }
+                                    }
                                     if let Some(ref sh) = inflight.avatar_shape {
                                         updated.avatar_shape = sh.clone();
                                     }

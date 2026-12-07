@@ -681,7 +681,80 @@ impl AppShell {
                     shell.apply_bot_avatar_overrides_to_rich_chats(rich_list);
                 }
                 match res {
-                    Ok(chats) => {
+                    Ok(mut chats) => {
+                        let rich_by_cid: std::collections::HashMap<
+                            u64,
+                            &gpui_telegram_client::net::hermes_client::HermesRichChatDto,
+                        > = rich_chats
+                            .as_ref()
+                            .map(|list| {
+                                list.iter()
+                                    .filter(|rc| rc.chat_id > 0)
+                                    .map(|rc| (rc.chat_id as u64, rc))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for chat in &mut chats {
+                            let rc_opt = rich_by_cid.get(&chat.chat_id).copied();
+                            let is_direct_bot = (chat.is_bot.unwrap_or(false)
+                                || chat.chat_type == 4
+                                || rc_opt.is_some_and(|rc| rc.is_bot))
+                                && !chat.is_group.unwrap_or(false)
+                                && !matches!(chat.chat_type, 1 | 2 | 3 | 5)
+                                && rc_opt.map_or(true, |rc| {
+                                    !rc.is_group
+                                        && !rc.is_channel
+                                        && !matches!(rc.chat_type, 1 | 2 | 3 | 5)
+                                });
+                            if !is_direct_bot {
+                                continue;
+                            }
+                            let peer_uid = rc_opt
+                                .and_then(|rc| rc.peer_user_id)
+                                .or_else(|| {
+                                    shell
+                                        .session_sync
+                                        .chat_peer_user_ids
+                                        .get(&chat.chat_id)
+                                        .copied()
+                                })
+                                .filter(|&p| p > 0);
+                            let fab_name = peer_uid
+                                .and_then(|bid| {
+                                    shell
+                                        .miniapps
+                                        .in_flight_bot_avatar_patches
+                                        .get(&bid)
+                                        .and_then(|p| p.display_name.as_deref())
+                                        .or_else(|| {
+                                            shell
+                                                .miniapps
+                                                .fabushi_bots
+                                                .iter()
+                                                .find(|fb| {
+                                                    fb.bot_user_id > 0
+                                                        && fb.bot_user_id as u64 == bid
+                                                })
+                                                .map(|fb| fb.display_name.as_str())
+                                        })
+                                })
+                                .or_else(|| {
+                                    shell
+                                        .miniapps
+                                        .fabushi_bots
+                                        .iter()
+                                        .find(|fb| fb.companion_chat_id == Some(chat.chat_id as i64))
+                                        .map(|fb| fb.display_name.as_str())
+                                });
+                            if let Some(canonical) = Self::resolve_canonical_bot_chat_title(
+                                chat.chat_id,
+                                &chat.title,
+                                rc_opt.and_then(|rc| rc.peer_display_name.as_deref()),
+                                fab_name,
+                            ) {
+                                chat.title = canonical;
+                            }
+                        }
                         let applied = shell.sidebar.update(cx, |sb, sb_cx| {
                             let ok = shell.stage.update(sb_cx, |st, st_cx| {
                                 let applied = shell.inspector.update(st_cx, |insp, insp_cx| {

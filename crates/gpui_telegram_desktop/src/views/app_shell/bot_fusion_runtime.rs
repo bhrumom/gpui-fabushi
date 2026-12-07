@@ -684,6 +684,34 @@ impl FabushiBotFusionRuntime {
         Ok(rec)
     }
 
+    pub fn update_agent_identity(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<bool, String> {
+        let next_name = name.trim();
+        let next_desc = description.trim();
+        let mut changed = false;
+        {
+            let mut st = self.state.write();
+            if let Some(agent) = st.agents.iter_mut().find(|a| a.id == id) {
+                if !next_name.is_empty() && agent.name != next_name {
+                    agent.name = next_name.to_string();
+                    changed = true;
+                }
+                if agent.description != next_desc {
+                    agent.description = next_desc.to_string();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.persist()?;
+        }
+        Ok(changed)
+    }
+
     // --- Memories ---
     pub fn list(&self, agent_id: &str) -> Result<Vec<FusionMemoryRecord>, String> {
         Ok(self

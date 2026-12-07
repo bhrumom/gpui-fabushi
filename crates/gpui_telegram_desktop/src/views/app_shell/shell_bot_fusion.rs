@@ -2110,15 +2110,20 @@ impl AppShell {
         fab: &FabushiBotSummaryDto,
         foreign_title: &str,
     ) -> Option<String> {
-        let agents = rt.agents().list_agents();
-        if let Some(found) = agents.iter().find(|a| a.title == foreign_title) {
-            return Some(found.id.clone());
-        }
         let display = if fab.display_name.trim().is_empty() {
             fab.agent_id.clone()
         } else {
             fab.display_name.trim().to_string()
         };
+        let agents = rt.agents().list_agents();
+        if let Some(found) = agents.iter().find(|a| a.title == foreign_title) {
+            if found.name != display || found.description != fab.description.trim() {
+                let _ = rt
+                    .agents()
+                    .update_agent_identity(&found.id, &display, &fab.description);
+            }
+            return Some(found.id.clone());
+        }
         let (shape, hue, color_hex) =
             normalize_fabushi_plush_spec(&fab.avatar_shape, &fab.avatar_color);
         let avatar_seed = shape.map(|s| format!("plush:{}", s.as_str())).or_else(|| {
@@ -8298,18 +8303,58 @@ impl AppShell {
             }
             OpenBotInspectorAction::UpdateChatInfo { title, about } => {
                 if let Some(cid) = active_chat {
+                    let trimmed_title = title.trim();
                     self.bot_browser
                         .group_orchestrator
                         .configs
                         .entry(cid)
                         .or_default()
                         .instructions = about.clone();
-                    self.stage.update(cx, |st, scx| {
-                        if st.active_chat_id == Some(cid) {
-                            st.chat_title = title.clone();
-                            scx.notify();
+                    if !trimmed_title.is_empty() {
+                        let next_title = trimmed_title.to_string();
+                        let init = crate::views::app_shell::shell_truth::derive_initials(&next_title);
+                        if let Some(rc) = self.session_sync.rich_chats_by_id.get_mut(&cid) {
+                            rc.title = next_title.clone();
+                            rc.about = Some(about.clone());
+                            self.client.local_store.upsert_cached_rich_chat(rc.clone());
                         }
-                    });
+                        self.client
+                            .local_store
+                            .update_cached_dialog_title(cid, next_title.clone());
+                        self.sidebar.update(cx, |sb, sbcx| {
+                            if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == cid) {
+                                d.peer_name = next_title.clone();
+                                if !init.is_empty() {
+                                    d.avatar_initials = init.clone();
+                                }
+                                sbcx.notify();
+                            }
+                        });
+                        self.stage.update(cx, |st, scx| {
+                            if st.active_chat_id == Some(cid) {
+                                st.chat_title = next_title.clone();
+                                if !init.is_empty() {
+                                    st.chat_avatar_initials = init.clone();
+                                }
+                                scx.notify();
+                            }
+                        });
+                        self.inspector.update(cx, |insp, icx| {
+                            insp.profile.name = next_title.clone();
+                            if !init.is_empty() {
+                                insp.profile.avatar_initials = init.clone();
+                            }
+                            insp.profile.bio = about.clone();
+                            icx.notify();
+                        });
+                    } else {
+                        self.stage.update(cx, |st, scx| {
+                            if st.active_chat_id == Some(cid) {
+                                st.chat_title = title.clone();
+                                scx.notify();
+                            }
+                        });
+                    }
                     if let Some(fence) = self.capture_client_fence() {
                         let lang_owned = lang.clone();
                         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {

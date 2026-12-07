@@ -394,24 +394,53 @@ fn enforce_sync_quota_conn(
 
 impl ServerDatabase {
     /// Deterministically seeds the official flagship `.fapp` (`com.fabushi.global-dharma` v1.4.0)
-    /// into `fapp_packages` if absent. Safe to invoke on startup or lazily before catalog queries.
+    /// into `fapp_packages` if absent, and refreshes built-in seeded (`publisher_user_id = 0`)
+    /// rows when the embedded flagship package digest changes.
     pub fn seed_flagship_fapp_if_absent(&self) -> Result<bool, FappStoreError> {
-        let already_exists = self
+        let seed = cached_flagship_seed()?;
+        let existing: Option<(String, i64)> = self
             .pool
             .with_reader(|conn| {
                 conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM fapp_packages WHERE app_id = ?1 AND version = ?2)",
+                    "SELECT sha256, publisher_user_id FROM fapp_packages WHERE app_id = ?1 AND version = ?2",
                     params![FLAGSHIP_APP_ID, FLAGSHIP_APP_VERSION],
-                    |row| row.get::<_, i64>(0),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
                 )
+                .optional()
                 .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
             })
             .map_err(|e| FappStoreError::Database(e.to_string()))?;
-        if already_exists != 0 {
-            return Ok(false);
+
+        if let Some((existing_sha, publisher_uid)) = existing {
+            if existing_sha == seed.sha256 || publisher_uid != 0 {
+                return Ok(false);
+            }
+            let updated = self
+                .pool
+                .with_conn(|conn| {
+                    let rows = conn
+                        .execute(
+                            "UPDATE fapp_packages
+                             SET sha256 = ?1, size_bytes = ?2, manifest_json = ?3, package_bytes = ?4
+                             WHERE app_id = ?5 AND version = ?6 AND publisher_user_id = 0",
+                            params![
+                                &seed.sha256,
+                                seed.package_bytes.len() as i64,
+                                &seed.manifest_json,
+                                seed.package_bytes.as_slice(),
+                                FLAGSHIP_APP_ID,
+                                FLAGSHIP_APP_VERSION,
+                            ],
+                        )
+                        .map_err(|e| {
+                            gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                        })?;
+                    Ok(rows > 0)
+                })
+                .map_err(|e| FappStoreError::Database(e.to_string()))?;
+            return Ok(updated);
         }
 
-        let seed = cached_flagship_seed()?;
         let inserted = self
             .pool
             .with_conn(|conn| {

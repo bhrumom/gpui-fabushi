@@ -322,8 +322,11 @@ impl AppShell {
             || self.overlays.iv_viewer_overlay.is_some()
             || self.overlays.computer_overlay.is_some()
             || self.miniapps.pending_miniapp_confirm.is_some()
+            || self.miniapps.pending_launch_mode_choice.is_some()
             || self.miniapps.pending_fapp_permission_diff.is_some()
             || self.miniapps.miniapp_tos_modal_open
+            || cx.has_active_drag()
+            || self.floating_tabs.resizing_window.is_some()
             || self
                 .miniapps
                 .bot_profile_box
@@ -422,7 +425,8 @@ impl AppShell {
         // 1. Sync docked right-sidebar MiniApp tabs with per-surface spatial occlusion:
         //    disjoint popovers (e.g. bottom-left Account Popover) keep the live WKWebView visible
         //    with click-to-dismiss passthrough instead of black-screening; full-window modals
-        //    (e.g. Settings) hide the native WKWebView while GPUI paints its BGRA8 freeze-frame.
+        //    (e.g. Settings) and active tab drags hide the native WKWebView while GPUI paints
+        //    its BGRA8 freeze-frame underneath drop-zone highlights and drag previews.
         for tab in &self.bot_fusion.side_panel.miniapp_tabs {
             let (cur_occ, cur_pass, cur_vis, ai_ctrl, disc_ok, last_bounds) = {
                 let r = tab.webview.read(cx);
@@ -454,7 +458,7 @@ impl AppShell {
                 || (should_hide && cur_vis)
                 || (should_hide && ai_ctrl)
             {
-                tab.webview.update(cx, |w, _| {
+                tab.webview.update(cx, |w, w_cx| {
                     w.set_occlusion_decision(decision);
                     if should_hide {
                         if ai_ctrl && disc_ok {
@@ -463,12 +467,17 @@ impl AppShell {
                             w.hide_native_webview();
                         }
                     }
+                    if cur_occ != decision.visually_occluded
+                        || cur_pass != decision.popover_dismiss_passthrough
+                    {
+                        w_cx.notify();
+                    }
                 });
             }
         }
 
         // 2. Sync chat-bound floating MiniApp windows: strictly visible ONLY in `bound_chat_id`
-        //    and evaluated spatially against open popovers/modals.
+        //    and evaluated spatially against open popovers/modals/drags.
         for fw in &self.floating_tabs.windows {
             if let FloatingTabContent::MiniApp(ref tab) = fw.content {
                 let (cur_occ, cur_pass, cur_vis, ai_ctrl, disc_ok, last_bounds) = {
@@ -500,7 +509,7 @@ impl AppShell {
                     || (should_hide && cur_vis)
                     || (should_hide && ai_ctrl)
                 {
-                    tab.webview.update(cx, |w, _| {
+                    tab.webview.update(cx, |w, w_cx| {
                         w.set_occlusion_decision(decision);
                         if should_hide {
                             if ai_ctrl && disc_ok {
@@ -508,6 +517,11 @@ impl AppShell {
                             } else {
                                 w.hide_native_webview();
                             }
+                        }
+                        if cur_occ != decision.visually_occluded
+                            || cur_pass != decision.popover_dismiss_passthrough
+                        {
+                            w_cx.notify();
                         }
                     });
                 }
@@ -1407,6 +1421,282 @@ impl AppShell {
                     |this, cx| this.reject_fapp_permission_diff(cx),
                     cx,
                 ),
+            );
+        }
+        if let Some(choice) = self.miniapps.pending_launch_mode_choice.clone() {
+            let fapp_id_open = choice.fapp_app_id.clone();
+            let fapp_id_install = choice.fapp_app_id.clone();
+            let fapp_ver_install = choice.fapp_version.clone();
+            let fapp_id_uninstall = choice.fapp_app_id.clone();
+            let bot_un_online = choice.bot_username.clone();
+            let short_online = choice.short_name.clone();
+            let chat_online = choice.source_chat_id;
+            let mode_online = choice.launch_mode;
+            let start_online = choice.start_param.clone();
+            let url_online = choice.online_url.clone();
+            let is_installed = choice.fapp_installed;
+            let status_hint = if is_installed {
+                tr_str(
+                    lang,
+                    "此应用同时支持离线本地包 (.fapp) 与在线 Web 版本，请选择打开方式：",
+                    "This app supports both an installed offline package (.fapp) and an online web version. Choose how to open it:",
+                )
+            } else {
+                tr_str(
+                    lang,
+                    "此应用支持离线安装 (.fapp) 与在线直接打开。您可以安装离线版本获得本地极速体验，或直接打开在线版本：",
+                    "This app supports offline installation (.fapp) and instant online web launch. Install the offline package or open online:",
+                )
+            };
+            layers.push(
+                modal_backdrop_shell(
+                    "miniapp-launch-mode-choice-backdrop",
+                    macos_modal_backdrop_rgba(pal),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.miniapps.pending_launch_mode_choice = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    macos_modal_card("miniapp-launch-mode-choice-modal", pal)
+                        .w(px(420.0))
+                        .p(px(20.0))
+                        .gap(px(12.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(pal.text_primary))
+                                        .child(choice.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded(px(999.0))
+                                        .bg(if is_installed {
+                                            rgba(0x22C55E22)
+                                        } else {
+                                            rgba(0x3B82F622)
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_installed {
+                                            rgb(0x22C55E)
+                                        } else {
+                                            rgb(pal.accent)
+                                        })
+                                        .child(if is_installed {
+                                            tr_str(lang, "已安装离线版", "Offline Installed")
+                                        } else {
+                                            tr_str(lang, "支持离线 / 在线", "Offline & Online")
+                                        }),
+                                ),
+                        )
+                        .when(!choice.description.trim().is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(choice.description.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(rgb(pal.text_primary))
+                                .child(status_hint),
+                        )
+                        .child(
+                            div()
+                                .pt(px(4.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("miniapp-choice-offline-btn")
+                                        .cursor_pointer()
+                                        .w_full()
+                                        .px(px(14.0))
+                                        .py(px(10.0))
+                                        .rounded(px(10.0))
+                                        .bg(rgb(pal.accent))
+                                        .hover(|s| s.opacity(0.92))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.miniapps.pending_launch_mode_choice = None;
+                                                if is_installed {
+                                                    let _ = this.launch_installed_fapp_offline(
+                                                        &fapp_id_open,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.download_and_install_remote_fapp_with_launch(
+                                                        fapp_id_install.clone(),
+                                                        fapp_ver_install.clone(),
+                                                        true,
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .child(if is_installed {
+                                                    tr_str(
+                                                        lang,
+                                                        "离线打开 (.fapp)",
+                                                        "Open Offline (.fapp)",
+                                                    )
+                                                } else {
+                                                    tr_str(
+                                                        lang,
+                                                        "安装离线版并打开 (.fapp)",
+                                                        "Install Offline (.fapp) & Open",
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(rgba(0xFFFFFFCC))
+                                                .child(format!("v{}", choice.fapp_version)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("miniapp-choice-online-btn")
+                                        .cursor_pointer()
+                                        .w_full()
+                                        .px(px(14.0))
+                                        .py(px(10.0))
+                                        .rounded(px(10.0))
+                                        .bg(rgb(pal.card_bg))
+                                        .border_1()
+                                        .border_color(rgb(pal.border_fg))
+                                        .hover(|s| s.bg(rgb(pal.hover_bg)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.launch_miniapp_online_explicit(
+                                                    &bot_un_online,
+                                                    &short_online,
+                                                    chat_online,
+                                                    mode_online,
+                                                    start_online.clone(),
+                                                    url_online.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(pal.text_primary))
+                                                .child(tr_str(
+                                                    lang,
+                                                    "打开在线版本 (Web)",
+                                                    "Open Online (Web)",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(pal.text_secondary))
+                                                .child(tr_str(lang, "无需安装", "No install")),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pt(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div().when(is_installed, |el| {
+                                        el.child(
+                                            div()
+                                                .id("miniapp-choice-uninstall-btn")
+                                                .cursor_pointer()
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(7.0))
+                                                .hover(|s| s.bg(rgba(0xEF444422)))
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(pal.danger))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.miniapps.pending_launch_mode_choice =
+                                                            None;
+                                                        this.handle_fapp_manage_action(
+                                                            crate::components::bots::fapp_host_ui::FappManageAction::Uninstall {
+                                                                app_id: fapp_id_uninstall.clone(),
+                                                                purge_data: false,
+                                                            },
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(tr_str(
+                                                    lang,
+                                                    "卸载离线版",
+                                                    "Uninstall Offline",
+                                                )),
+                                        )
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .id("miniapp-choice-cancel-btn")
+                                        .cursor_pointer()
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgb(pal.card_bg))
+                                        .hover(|s| s.bg(rgb(pal.hover_bg)))
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(pal.text_secondary))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.miniapps.pending_launch_mode_choice = None;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "取消", "Cancel")),
+                                ),
+                        ),
+                )
+                .into_any_element(),
             );
         }
         if let Some(box_ent) = self

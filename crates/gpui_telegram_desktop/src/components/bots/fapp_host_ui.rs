@@ -19,13 +19,30 @@ use crate::theme::TdesktopThemePalette;
 /// Actions emitted by Desktop `.fapp` management and Context Inspector UI surfaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FappManageAction {
-    LaunchOffline { app_id: String },
-    Rollback { app_id: String },
-    Reenable { app_id: String },
-    Uninstall { app_id: String, purge_data: bool },
+    LaunchOffline {
+        app_id: String,
+    },
+    LaunchOnline {
+        bot_username: String,
+        short_name: String,
+        web_url: Option<String>,
+    },
+    Rollback {
+        app_id: String,
+    },
+    Reenable {
+        app_id: String,
+    },
+    Uninstall {
+        app_id: String,
+        purge_data: bool,
+    },
     ApprovePermissionDiff,
     RejectPermissionDiff,
-    TriggerInspectorAction { app_id: String, action_id: String },
+    TriggerInspectorAction {
+        app_id: String,
+        action_id: String,
+    },
 }
 
 /// Localized label and accent color for an app's trust tier badge.
@@ -296,6 +313,8 @@ pub fn render_installed_fapp_row<T: 'static>(
         || rec.status == InstalledAppStatus::SafeDisabled;
     let is_active = rec.status == InstalledAppStatus::Active;
 
+    let online_target = super::fapp_host::fapp_record_online_target(rec);
+
     let app_id_launch = rec.app_id.clone();
     let app_id_rollback = rec.app_id.clone();
     let app_id_reenable = rec.app_id.clone();
@@ -303,6 +322,7 @@ pub fn render_installed_fapp_row<T: 'static>(
     let app_id_purge = rec.app_id.clone();
 
     let cb_launch = Arc::clone(&cb);
+    let cb_online = Arc::clone(&cb);
     let cb_rollback = Arc::clone(&cb);
     let cb_reenable = Arc::clone(&cb);
     let cb_uninstall = Arc::clone(&cb);
@@ -383,6 +403,27 @@ pub fn render_installed_fapp_row<T: 'static>(
                                 this,
                                 FappManageAction::LaunchOffline {
                                     app_id: app_id_launch.clone(),
+                                },
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                })
+                .when_some(online_target, |row, (bot_un, short_name, web_url)| {
+                    row.child(action_chip(
+                        format!("fapp-launch-online-{}", rec.slug),
+                        tr_str(lang, "在线打开", "Open Online"),
+                        pal.accent,
+                        false,
+                        pal,
+                        move |this, cx| {
+                            cb_online(
+                                this,
+                                FappManageAction::LaunchOnline {
+                                    bot_username: bot_un.clone(),
+                                    short_name: short_name.clone(),
+                                    web_url: web_url.clone(),
                                 },
                                 cx,
                             );

@@ -217,8 +217,21 @@ pub enum ContentHubEvent {
         short_name: String,
         web_url: Option<String>,
     },
+    LaunchMiniAppOnline {
+        bot_username: String,
+        short_name: String,
+        web_url: Option<String>,
+    },
+    UninstallOnlineMiniApp {
+        bot_username: String,
+        short_name: String,
+    },
     FappManage(crate::components::bots::fapp_host_ui::FappManageAction),
     InstallRemoteFapp {
+        app_id: String,
+        version: String,
+    },
+    InstallFappAndLaunch {
         app_id: String,
         version: String,
     },
@@ -362,8 +375,10 @@ pub struct ContentHubWorkspace {
     pub games_catalog: Vec<PublicCatalogItemDto>,
     pub appstore_catalog: AppStoreCatalogResponse,
     pub local_miniapps_fallback: Vec<AppStoreMiniAppEntry>,
+    pub installed_miniapps: Vec<AppStoreMiniAppEntry>,
     pub installed_fapp_records: Vec<fabushi_harness::apps::InstalledAppRecord>,
     pub remote_fapp_catalog: Vec<gpui_telegram_proto::miniapp_package_contracts::AppCatalogItemDto>,
+    pub selected_your_miniapp_key: Option<String>,
     pub selected_creation_id: Option<String>,
     pub selected_catalog_item: Option<PublicCatalogItemDto>,
     pub selected_detail_creation: Option<UserCreationDto>,
@@ -420,8 +435,10 @@ impl ContentHubWorkspace {
             games_catalog: Vec::new(),
             appstore_catalog: AppStoreCatalogResponse::default(),
             local_miniapps_fallback: Vec::new(),
+            installed_miniapps: Vec::new(),
             installed_fapp_records: Vec::new(),
             remote_fapp_catalog: Vec::new(),
+            selected_your_miniapp_key: None,
             selected_creation_id: None,
             selected_catalog_item: None,
             selected_detail_creation: None,
@@ -448,6 +465,14 @@ impl ContentHubWorkspace {
             palette,
             language_id,
         }
+    }
+
+    /// Returns all available installable `.fapp` packages (remote server catalog merged with
+    /// the built-in official flagship `.fapp` so uninstall/reinstall always works even offline).
+    pub fn available_fapp_catalog(
+        &self,
+    ) -> Vec<gpui_telegram_proto::miniapp_package_contracts::AppCatalogItemDto> {
+        crate::components::bots::fapp_host::merge_available_fapp_catalog(&self.remote_fapp_catalog)
     }
 
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) {

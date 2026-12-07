@@ -71,6 +71,26 @@ pub fn flagship_builtin_public_key_hex() -> String {
     hex::encode(key.verifying_key().to_bytes())
 }
 
+/// Splits the standalone single-file `hosted_bundle.html` into a strict-CSP compliant
+/// `ui/web/index.html` + external `ui/web/app.js` pair (no inline `<script>` body) so
+/// sandboxed offline WebViews (`script-src 'self' fabushi-app: ... 'wasm-unsafe-eval'`)
+/// boot cleanly without ever relaxing CSP to `'unsafe-inline'`.
+#[cfg(feature = "fapp")]
+pub fn split_flagship_web_entry(html: &str) -> (Vec<u8>, Option<Vec<u8>>) {
+    if let (Some(open_idx), Some(close_idx)) = (html.find("<script>"), html.rfind("</script>")) {
+        let js_start = open_idx + "<script>".len();
+        if close_idx > js_start {
+            let js_body = html[js_start..close_idx].trim();
+            let mut external_html = String::with_capacity(html.len() - (close_idx - js_start) + 48);
+            external_html.push_str(&html[..open_idx]);
+            external_html.push_str("<script src=\"/ui/web/app.js\"></script>");
+            external_html.push_str(&html[close_idx + "</script>".len()..]);
+            return (external_html.into_bytes(), Some(js_body.as_bytes().to_vec()));
+        }
+    }
+    (html.as_bytes().to_vec(), None)
+}
+
 /// Collects all deterministic payload files (excluding `integrity.sha256` and `signature.ed25519`)
 /// for the flagship "全球法布施 / 禅房" `.fapp` archive.
 #[cfg(feature = "fapp")]
@@ -96,10 +116,12 @@ pub fn flagship_payload_files() -> BTreeMap<String, Vec<u8>> {
         "ui/context_inspector.json".to_string(),
         flagship_context_inspector_schema_json().as_bytes().to_vec(),
     );
-    files.insert(
-        "ui/web/index.html".to_string(),
-        include_str!("../assets/hosted_bundle.html").as_bytes().to_vec(),
-    );
+    let (index_html_bytes, app_js_opt) =
+        split_flagship_web_entry(include_str!("../assets/hosted_bundle.html"));
+    files.insert("ui/web/index.html".to_string(), index_html_bytes);
+    if let Some(app_js_bytes) = app_js_opt {
+        files.insert("ui/web/app.js".to_string(), app_js_bytes);
+    }
     files.insert(
         "skills/SKILL.md".to_string(),
         flagship_skill_md().as_bytes().to_vec(),
@@ -400,8 +422,22 @@ mod tests {
         assert!(files.contains_key("logic/plugin.wasm"));
         assert!(files.contains_key("ui/schema.json"));
         assert!(files.contains_key("ui/web/index.html"));
+        assert!(files.contains_key("ui/web/app.js"));
         assert!(files.contains_key("skills/SKILL.md"));
         assert!(files.contains_key("workflows/daily_merit_dedication.json"));
+
+        let index_html = std::str::from_utf8(&files["ui/web/index.html"]).expect("utf8 index");
+        assert!(
+            index_html.contains("<script src=\"/ui/web/app.js\"></script>"),
+            "offline ui/web/index.html must reference external /ui/web/app.js under strict CSP"
+        );
+        assert!(
+            !index_html.contains("<script>"),
+            "offline ui/web/index.html must not contain inline <script> blocked by strict CSP"
+        );
+        let app_js = std::str::from_utf8(&files["ui/web/app.js"]).expect("utf8 app.js");
+        assert!(app_js.contains("fetchWasmBytes"));
+        assert!(app_js.contains("xhrArrayBuffer"));
 
         let integrity = compute_integrity_manifest(&files);
         assert_eq!(integrity.lines().count(), files.len());

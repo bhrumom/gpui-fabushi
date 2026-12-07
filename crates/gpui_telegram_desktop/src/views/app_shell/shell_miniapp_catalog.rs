@@ -13,11 +13,18 @@ use gpui_telegram_proto::miniapp_contracts::{
 use crate::components::bots::bot_attach_web_view::{
     MiniAppPresentationMode, peer_types, peer_types_mask_from_strings,
 };
+use crate::components::bots::fapp_host::{
+    fapp_catalog_item_matches_miniapp, fapp_catalog_item_online_target,
+    fapp_record_matches_miniapp, fapp_record_online_target, is_fabushi_app_uri,
+    merge_available_fapp_catalog,
+};
 use crate::i18n::tr_str;
 use crate::views::app_shell::peer_avatar_color;
 use crate::views::app_shell::shell_actions::resolve_active_target_chat_id;
 use crate::views::app_shell::shell_floating_tabs::{FloatingTabContent, SidePanelMiniAppTab};
-use crate::views::app_shell::shell_state::{PendingMiniAppConfirm, ShellMiniAppState};
+use crate::views::app_shell::shell_state::{
+    PendingMiniAppConfirm, PendingMiniAppLaunchChoice, ShellMiniAppState,
+};
 use crate::views::app_shell::shell_truth::{ClientCallFence, derive_initials};
 use crate::views::canonical_composer::BotSlashCommandItem;
 use crate::views::chat_sidebar::{DialogDeliveryStatus, DialogItemModel, SidebarCatalogAppItem};
@@ -1908,6 +1915,136 @@ impl AppShell {
         });
     }
 
+    /// Resolves whether `(bot_username, short_name)` supports BOTH online Web and offline `.fapp`
+    /// modes, returning a [`PendingMiniAppLaunchChoice`] describing its installed status, version,
+    /// and paired online URL.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_dual_mode_fapp_for_miniapp(
+        &self,
+        bot_username: &str,
+        short_name: &str,
+        source_chat_id: Option<u64>,
+        launch_mode: MiniAppLaunchMode,
+        start_param: Option<String>,
+        custom_url: Option<String>,
+        cx: &gpui::App,
+    ) -> Option<PendingMiniAppLaunchChoice> {
+        let bot_un = bot_username.trim().trim_start_matches('@');
+        let short = short_name.trim();
+        if bot_un.is_empty() && short.is_empty() {
+            return None;
+        }
+        let installed_rec = self
+            .miniapps
+            .fapp_installed_records
+            .iter()
+            .find(|r| fapp_record_matches_miniapp(r, bot_un, short));
+        let catalog_items =
+            merge_available_fapp_catalog(&self.content_hub.read(cx).remote_fapp_catalog);
+        let catalog_item = catalog_items
+            .iter()
+            .find(|item| fapp_catalog_item_matches_miniapp(item, bot_un, short));
+
+        let (fapp_app_id, fapp_version, fapp_installed, title, description, fallback_online) =
+            if let Some(rec) = installed_rec {
+                let online_fallback = fapp_record_online_target(rec).and_then(|(_, _, url)| url);
+                (
+                    rec.app_id.clone(),
+                    rec.version.clone(),
+                    true,
+                    rec.name.clone(),
+                    rec.manifest.description.clone(),
+                    online_fallback,
+                )
+            } else if let Some(item) = catalog_item {
+                let online_fallback =
+                    fapp_catalog_item_online_target(item).and_then(|(_, _, url)| url);
+                (
+                    item.id.clone(),
+                    item.version.clone(),
+                    false,
+                    item.name.clone(),
+                    item.description.clone(),
+                    online_fallback,
+                )
+            } else {
+                return None;
+            };
+
+        let catalog_online_url = self
+            .miniapps
+            .catalog_miniapps
+            .iter()
+            .chain(self.miniapps.installed_miniapps.iter())
+            .find(|a| {
+                a.bot_username.eq_ignore_ascii_case(bot_un)
+                    && a.short_name.eq_ignore_ascii_case(short)
+                    && !a.web_url.trim().is_empty()
+                    && !is_fabushi_app_uri(&a.web_url)
+            })
+            .map(|a| a.web_url.clone());
+        let online_url = custom_url
+            .filter(|u| !u.trim().is_empty() && !is_fabushi_app_uri(u))
+            .or(catalog_online_url)
+            .or(fallback_online);
+
+        let catalog_title = self
+            .miniapps
+            .catalog_miniapps
+            .iter()
+            .chain(self.miniapps.installed_miniapps.iter())
+            .find(|a| {
+                a.bot_username.eq_ignore_ascii_case(bot_un)
+                    && a.short_name.eq_ignore_ascii_case(short)
+            })
+            .map(|a| a.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(title);
+
+        Some(PendingMiniAppLaunchChoice {
+            title: catalog_title,
+            description,
+            bot_username: bot_un.to_string(),
+            short_name: short.to_string(),
+            source_chat_id,
+            launch_mode,
+            start_param,
+            online_url,
+            fapp_app_id,
+            fapp_version,
+            fapp_installed,
+        })
+    }
+
+    /// Launches a Mini-App explicitly in ONLINE Web mode (bypassing the dual-mode launch picker
+    /// and never redirecting to `fabushi-app://`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_miniapp_online_explicit(
+        &mut self,
+        bot_username: &str,
+        short_name: &str,
+        source_chat_id: Option<u64>,
+        launch_mode: MiniAppLaunchMode,
+        start_param: Option<String>,
+        custom_url: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.miniapps.pending_launch_mode_choice = None;
+        let online_only_url =
+            custom_url.filter(|u| !u.trim().is_empty() && !is_fabushi_app_uri(u));
+        self.launch_miniapp_with_url_inner(
+            bot_username,
+            short_name,
+            source_chat_id,
+            launch_mode,
+            start_param,
+            online_only_url,
+            false,
+            false,
+            cx,
+        );
+    }
+
     pub fn launch_miniapp_with_url(
         &mut self,
         bot_username: &str,
@@ -1918,6 +2055,25 @@ impl AppShell {
         custom_url: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if custom_url
+            .as_deref()
+            .is_some_and(|u| self.try_launch_fapp_uri(u, cx))
+        {
+            return;
+        }
+        if let Some(choice) = self.resolve_dual_mode_fapp_for_miniapp(
+            bot_username,
+            short_name,
+            source_chat_id,
+            launch_mode,
+            start_param.clone(),
+            custom_url.clone(),
+            cx,
+        ) {
+            self.miniapps.pending_launch_mode_choice = Some(choice);
+            cx.notify();
+            return;
+        }
         self.launch_miniapp_with_url_inner(
             bot_username,
             short_name,
@@ -2025,6 +2181,17 @@ impl AppShell {
         self.cancel_floating_profile_card_immediately(cx);
 
         let server_base = self.client.http_client.base_url.clone();
+        let paired_fapp_info = self
+            .resolve_dual_mode_fapp_for_miniapp(
+                &bot_un,
+                &short,
+                source_chat_id,
+                launch_mode,
+                None,
+                clean_custom_url.clone(),
+                cx,
+            )
+            .map(|c| (c.fapp_app_id, c.fapp_version, c.fapp_installed));
         let title_hint = self
             .miniapps
             .catalog_miniapps
@@ -2097,6 +2264,11 @@ impl AppShell {
             w.launching_short_name = short.clone();
             w.source_chat_id = source_chat_id.map(|id| id as i64);
             w.ui_schema.title = title_hint;
+            if let Some((aid, ver, inst)) = paired_fapp_info {
+                w.paired_fapp_app_id = Some(aid);
+                w.paired_fapp_version = Some(ver);
+                w.paired_fapp_installed = inst;
+            }
             if let Some(ref cu) = clean_custom_url {
                 w.url = cu.clone();
             }

@@ -2047,6 +2047,8 @@ extern "C" fn fabushi_scheme_start_task(
                 set_header("Content-Type", &asset.mime_type);
                 set_header("Content-Security-Policy", &asset.csp_header);
                 set_header("X-Content-Type-Options", "nosniff");
+                set_header("Cross-Origin-Resource-Policy", "same-origin");
+                set_header("Access-Control-Allow-Origin", "*");
                 set_header("Cache-Control", "no-store");
                 set_header("Content-Length", &asset.bytes.len().to_string());
 

@@ -9891,6 +9891,8 @@ impl AppShell {
             .with_priority(95)
         });
 
+        let tab_drop_border = rgb(pal.accent);
+        let tab_drop_tint = TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.16);
         let mut slot = div()
             .id("openbot-right-panel-top-slot")
             .relative()
@@ -9899,7 +9901,21 @@ impl AppShell {
             .px(px(8.0))
             .flex()
             .items_center()
-            .gap(px(4.0));
+            .gap(px(4.0))
+            .drag_over::<TabDragPayload>(move |style, payload: &TabDragPayload, _, _| {
+                if matches!(payload.source, TabDragSource::FloatingWindow { .. }) {
+                    style
+                        .rounded(px(8.0))
+                        .bg(tab_drop_tint)
+                        .border_2()
+                        .border_color(tab_drop_border)
+                } else {
+                    style
+                }
+            })
+            .on_drop::<TabDragPayload>(cx.listener(|this, payload: &TabDragPayload, _, cx| {
+                this.handle_drop_tab_to_side_panel(payload.clone(), cx);
+            }));
 
         if maximized {
             slot = slot.flex_1().min_w(px(0.0));
@@ -10494,6 +10510,8 @@ impl AppShell {
         let floating_bot_dock =
             maximized.then(|| self.render_full_view_floating_bot_dock(pal, &lang, cx));
 
+        let side_drop_border = rgb(pal.accent);
+        let side_drop_tint = TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.08);
         let mut panel = div()
             .id("app-shell-unified-openbot-sidepanel")
             .relative()
@@ -10507,7 +10525,10 @@ impl AppShell {
             .overflow_hidden()
             .drag_over::<TabDragPayload>(move |style, payload: &TabDragPayload, _, _| {
                 if matches!(payload.source, TabDragSource::FloatingWindow { .. }) {
-                    style.border_l_2().border_color(rgb(0x4C8DFF))
+                    style
+                        .border_2()
+                        .border_color(side_drop_border)
+                        .bg(side_drop_tint)
                 } else {
                     style
                 }
@@ -12931,6 +12952,8 @@ impl AppShell {
                             || self.bot_fusion.side_panel.add_menu_open
                             || self.bot_fusion.side_panel.more_menu_open
                             || side_panel_occluded
+                            || cx.has_active_drag()
+                            || self.floating_tabs.resizing_window.is_some()
                             || (maximized
                                 && self.bot_fusion.side_panel.full_view_bot_dock_mode
                                     == FullViewBotDockMode::ExpandedChat);

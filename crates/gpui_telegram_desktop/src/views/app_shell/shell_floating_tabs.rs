@@ -268,6 +268,8 @@ pub struct ShellFloatingTabsState {
     pub next_z: u64,
     /// Most recent cursor position & chat-column bounds recorded during `on_drag_move::<TabDragPayload>`.
     pub last_chat_drop_local_pos: Option<(f32, f32, f32, f32)>,
+    /// Most recent live chat-column viewport dimensions `(width, height)` observed during render.
+    pub last_chat_column_size: Option<(f32, f32)>,
     /// Active bottom-right resize interaction, if any.
     pub resizing_window: Option<FloatingWindowResizeState>,
     /// Floating window ID currently focused for custom Page/Presentation keyboard input.
@@ -335,6 +337,46 @@ impl ShellFloatingTabsState {
             .collect()
     }
 
+    /// Clamps a single floating window's size and origin strictly inside the live chat column
+    /// bounds so neither its GPUI header controls nor its native `WKWebView` ever clip past
+    /// the chat column edge or bleed into adjacent panels.
+    fn clamp_single_window(w: &mut ChatFloatingWindow, chat_w: f32, chat_h: f32) {
+        if !chat_w.is_finite() || !chat_h.is_finite() || chat_w < 120.0 || chat_h < 120.0 {
+            return;
+        }
+        let margin_x = 12.0_f32;
+        let margin_top = 12.0_f32;
+        let margin_bottom = 16.0_f32;
+        let max_w = (chat_w - margin_x * 2.0).max(200.0);
+        let min_w = FLOATING_WINDOW_MIN_W.min(max_w);
+        let max_h = (chat_h - margin_top - margin_bottom).max(160.0);
+        let min_h = FLOATING_WINDOW_MIN_H.min(max_h);
+
+        w.width = w.width.clamp(min_w, max_w);
+        w.height = w.height.clamp(min_h, max_h);
+        let eff_h = if w.collapsed {
+            FLOATING_WINDOW_COLLAPSED_H
+        } else {
+            w.height
+        };
+        let max_x = (chat_w - w.width - margin_x).max(margin_x);
+        let max_y = (chat_h - eff_h - margin_bottom).max(margin_top);
+        w.pos_x = w.pos_x.clamp(margin_x, max_x);
+        w.pos_y = w.pos_y.clamp(margin_top, max_y);
+    }
+
+    /// Records the live chat-column viewport dimensions and clamps all floating windows strictly
+    /// inside `(chat_w, chat_h)` (e.g. when the window resizes or the right sidebar opens/closes).
+    pub fn clamp_windows_to_viewport(&mut self, chat_w: f32, chat_h: f32) {
+        if !chat_w.is_finite() || !chat_h.is_finite() || chat_w < 120.0 || chat_h < 120.0 {
+            return;
+        }
+        self.last_chat_column_size = Some((chat_w, chat_h));
+        for w in &mut self.windows {
+            Self::clamp_single_window(w, chat_w, chat_h);
+        }
+    }
+
     /// Adds a new floating window bound to `bound_chat_id`, cascading neatly when multiple
     /// floating windows exist in the same chat and clamping within available chat bounds.
     pub fn add_window(
@@ -350,20 +392,24 @@ impl ShellFloatingTabsState {
             .count();
         let (default_w, default_h) = content.default_size();
         let (chat_w, chat_h) = drop_hint
-            .map(|(_, _, cw, ch)| (cw.max(360.0), ch.max(320.0)))
-            .unwrap_or((720.0, 680.0));
-        let width = default_w
-            .min((chat_w - 28.0).max(FLOATING_WINDOW_MIN_W))
-            .max(FLOATING_WINDOW_MIN_W);
-        let height = default_h
-            .min((chat_h - 110.0).max(FLOATING_WINDOW_MIN_H))
-            .max(FLOATING_WINDOW_MIN_H);
+            .map(|(_, _, cw, ch)| (cw.max(240.0), ch.max(240.0)))
+            .or_else(|| {
+                self.last_chat_column_size
+                    .filter(|(cw, ch)| cw.is_finite() && ch.is_finite() && *cw >= 160.0 && *ch >= 160.0)
+            })
+            .unwrap_or((480.0, 580.0));
+        let max_w = (chat_w - 24.0).max(200.0);
+        let min_w = FLOATING_WINDOW_MIN_W.min(max_w);
+        let max_h = (chat_h - 96.0).max(180.0);
+        let min_h = FLOATING_WINDOW_MIN_H.min(max_h);
+        let width = default_w.clamp(min_w, max_w);
+        let height = default_h.clamp(min_h, max_h);
 
         let (raw_x, raw_y) = if let Some((lx, ly, _, _)) = drop_hint {
             (lx - width * 0.5, ly - 18.0)
         } else {
             let cascade = (existing_in_chat % 6) as f32 * FLOATING_WINDOW_CASCADE_PX;
-            ((chat_w - width - 20.0).max(16.0) - cascade, 16.0 + cascade)
+            ((chat_w - width - 16.0).max(12.0) - cascade, 14.0 + cascade)
         };
         let max_x = (chat_w - width - 12.0).max(12.0);
         let max_y = (chat_h - height - 86.0).max(12.0);
@@ -408,30 +454,34 @@ impl ShellFloatingTabsState {
         let Some(w) = self.windows.iter_mut().find(|w| w.id == window_id) else {
             return false;
         };
-        let eff_h = if w.collapsed {
-            FLOATING_WINDOW_COLLAPSED_H
-        } else {
-            w.height
-        };
-        let max_x = (chat_w - w.width - 12.0).max(12.0);
-        let max_y = (chat_h - eff_h - 16.0).max(12.0);
-        w.pos_x = (drop_local_x - w.width * 0.5).clamp(12.0, max_x);
-        w.pos_y = (drop_local_y - 16.0).clamp(12.0, max_y);
+        w.pos_x = drop_local_x - w.width * 0.5;
+        w.pos_y = drop_local_y - 16.0;
+        Self::clamp_single_window(w, chat_w, chat_h);
         w.z_order = next_z;
         true
     }
 
     pub fn resize_window(&mut self, window_id: &str, new_w: f32, new_h: f32) -> bool {
+        let viewport = self.last_chat_column_size;
         let Some(w) = self.windows.iter_mut().find(|w| w.id == window_id) else {
             return false;
         };
-        w.width = new_w.clamp(FLOATING_WINDOW_MIN_W, 960.0);
-        w.height = new_h.clamp(FLOATING_WINDOW_MIN_H, 860.0);
+        let (max_w, max_h) = viewport
+            .map(|(cw, ch)| ((cw - 24.0).max(200.0), (ch - 28.0).max(160.0)))
+            .unwrap_or((960.0, 860.0));
+        let min_w = FLOATING_WINDOW_MIN_W.min(max_w);
+        let min_h = FLOATING_WINDOW_MIN_H.min(max_h);
+        w.width = new_w.clamp(min_w, max_w.min(960.0));
+        w.height = new_h.clamp(min_h, max_h.min(860.0));
+        if let Some((cw, ch)) = viewport {
+            Self::clamp_single_window(w, cw, ch);
+        }
         true
     }
 
     /// Rebinds a floating window from its current chat to `target_chat_id` (e.g. dropped on another bot/contact).
     pub fn move_window_to_chat(&mut self, window_id: &str, target_chat_id: u64) -> bool {
+        let viewport = self.last_chat_column_size;
         let existing_in_target = self
             .windows
             .iter()
@@ -444,8 +494,11 @@ impl ShellFloatingTabsState {
         if w.bound_chat_id != target_chat_id {
             let cascade = (existing_in_target % 6) as f32 * FLOATING_WINDOW_CASCADE_PX;
             w.bound_chat_id = target_chat_id;
-            w.pos_x = (w.pos_x.max(16.0) + cascade).min(360.0);
+            w.pos_x = (w.pos_x.max(12.0) + cascade).min(360.0);
             w.pos_y = (16.0 + cascade).min(240.0);
+            if let Some((cw, ch)) = viewport {
+                Self::clamp_single_window(w, cw, ch);
+            }
         }
         w.z_order = next_z;
         true
@@ -477,6 +530,7 @@ impl ShellFloatingTabsState {
     pub fn reset(&mut self) {
         self.windows.clear();
         self.last_chat_drop_local_pos = None;
+        self.last_chat_column_size = None;
         self.resizing_window = None;
         self.focused_custom_tab_window_id = None;
     }
@@ -1537,6 +1591,47 @@ mod tests {
         let removed = state.remove_window(&w1).expect("window should exist");
         assert_eq!(removed.bound_chat_id, 77);
         assert_eq!(state.windows_for_chat(77).len(), 1);
+    }
+
+    #[std::prelude::v1::test]
+    fn floating_window_clamps_strictly_inside_narrow_chat_column_viewport() {
+        let mut state = ShellFloatingTabsState::new();
+        // Simulate a narrow chat column (e.g. 420x640 when the right sidebar is open).
+        state.clamp_windows_to_viewport(420.0, 640.0);
+
+        // Clicking "Float" passes drop_hint = None; window must fit cleanly inside 420px without clipping.
+        let win_id = state.add_window(
+            99,
+            FloatingTabContent::CustomTab(sample_page("p-narrow", "App", "Body")),
+            None,
+        );
+        let w = state.windows.iter().find(|w| w.id == win_id).unwrap();
+        assert!(w.pos_x >= 12.0, "pos_x={} must have left margin", w.pos_x);
+        assert!(
+            w.pos_x + w.width <= 420.0 - 12.0 + 0.01,
+            "pos_x({}) + width({}) must stay inside 420px chat column",
+            w.pos_x,
+            w.width
+        );
+        assert!(
+            w.pos_y + w.height <= 640.0,
+            "pos_y({}) + height({}) must stay inside 640px chat column",
+            w.pos_y,
+            w.height
+        );
+
+        // Attempting to resize wider than the chat column clamps strictly inside bounds.
+        assert!(state.resize_window(&win_id, 700.0, 900.0));
+        let w = state.windows.iter().find(|w| w.id == win_id).unwrap();
+        assert!(w.pos_x + w.width <= 420.0 - 12.0 + 0.01);
+        assert!(w.pos_y + w.height <= 640.0 - 16.0 + 0.01);
+
+        // Shrinking the viewport further (e.g. user widens the right sidebar) re-clamps live windows.
+        state.clamp_windows_to_viewport(320.0, 480.0);
+        let w = state.windows.iter().find(|w| w.id == win_id).unwrap();
+        assert!(w.pos_x >= 12.0);
+        assert!(w.pos_x + w.width <= 320.0 - 12.0 + 0.01);
+        assert!(w.pos_y + w.height <= 480.0 - 16.0 + 0.01);
     }
 
     #[std::prelude::v1::test]

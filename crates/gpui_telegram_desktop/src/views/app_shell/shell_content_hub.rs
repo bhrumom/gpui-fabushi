@@ -1136,7 +1136,13 @@ impl AppShell {
     /// Handles events emitted by `ContentHubWorkspace`.
     pub fn handle_content_hub_event(&mut self, ev: &ContentHubEvent, cx: &mut Context<Self>) {
         if self.overlays.is_passcode_locked
-            || (!self.is_authenticated && !matches!(ev, ContentHubEvent::FappManage(_)))
+            || (!self.is_authenticated
+                && !matches!(
+                    ev,
+                    ContentHubEvent::FappManage(_)
+                        | ContentHubEvent::InstallRemoteFapp { .. }
+                        | ContentHubEvent::InstallFappAndLaunch { .. }
+                ))
         {
             return;
         }
@@ -1310,12 +1316,101 @@ impl AppShell {
                     );
                 }
             }
+            ContentHubEvent::LaunchMiniAppOnline {
+                bot_username,
+                short_name,
+                web_url,
+            } => {
+                if web_url
+                    .as_deref()
+                    .is_some_and(|u| self.try_handle_or_swallow_apple_deep_link(u, false, cx))
+                {
+                    return;
+                }
+                self.clear_ime_and_blur_content_hub_for_transition(true, cx);
+                let online_url = web_url
+                    .as_deref()
+                    .filter(|u| {
+                        !u.trim().is_empty()
+                            && !crate::components::bots::fapp_host::is_fabushi_app_uri(u)
+                    })
+                    .map(ToString::to_string);
+                self.launch_miniapp_online_explicit(
+                    bot_username,
+                    short_name,
+                    None,
+                    MiniAppLaunchMode::DirectLink,
+                    None,
+                    online_url,
+                    cx,
+                );
+            }
+            ContentHubEvent::UninstallOnlineMiniApp {
+                bot_username,
+                short_name,
+            } => {
+                let Some(fence) = self.capture_client_fence() else {
+                    return;
+                };
+                let bot_un = bot_username.clone();
+                let short = short_name.clone();
+                let lang_c = self.active_lang_id().to_string();
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let res = fence
+                        .client
+                        .uninstall_mini_app_with_token(
+                            &fence.token,
+                            fence.client_epoch,
+                            &bot_un,
+                            &short,
+                        )
+                        .await;
+                    let _ = weak.update(app, |shell, cx| {
+                        if !fence.is_valid(shell) {
+                            return;
+                        }
+                        match res {
+                            Ok(r) => {
+                                shell.miniapps.installed_miniapps.retain(|m| {
+                                    !(m.bot_username.eq_ignore_ascii_case(&bot_un)
+                                        && m.short_name.eq_ignore_ascii_case(&short))
+                                });
+                                let msg = r.toast.unwrap_or_else(|| {
+                                    tr_str(&lang_c, "已卸载小程序", "Uninstalled Mini App")
+                                        .to_string()
+                                });
+                                shell.show_toast(msg, 2600, cx);
+                                shell.sync_local_miniapps_to_content_hub(cx);
+                                shell.refresh_miniapps_catalog(None, cx);
+                            }
+                            Err(e) => {
+                                shell.show_toast(format!("卸载失败: {e}"), 3200, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             ContentHubEvent::FappManage(action) => {
                 self.clear_ime_and_blur_content_hub_for_transition(true, cx);
                 self.handle_fapp_manage_action(action.clone(), cx);
             }
             ContentHubEvent::InstallRemoteFapp { app_id, version } => {
                 self.download_and_install_remote_fapp(app_id.clone(), version.clone(), true, cx);
+            }
+            ContentHubEvent::InstallFappAndLaunch { app_id, version } => {
+                self.clear_ime_and_blur_content_hub_for_transition(true, cx);
+                self.download_and_install_remote_fapp_with_launch(
+                    app_id.clone(),
+                    version.clone(),
+                    true,
+                    true,
+                    cx,
+                );
             }
             ContentHubEvent::MarketplaceConnectPlugin {
                 slug,
@@ -1637,8 +1732,27 @@ impl AppShell {
                 deep_link: format!("tg://miniapp/{}/{}", m.bot_username, m.short_name),
             })
             .collect();
-        self.content_hub.update(cx, |h, _| {
+        let installed: Vec<AppStoreMiniAppEntry> = self
+            .miniapps
+            .installed_miniapps
+            .iter()
+            .map(|m| AppStoreMiniAppEntry {
+                bot_user_id: m.bot_user_id,
+                bot_username: m.bot_username.clone(),
+                short_name: m.short_name.clone(),
+                title: m.title.clone(),
+                description: m.description.clone(),
+                web_url: m.web_url.clone(),
+                icon_url: None,
+                deep_link: format!("tg://miniapp/{}/{}", m.bot_username, m.short_name),
+            })
+            .collect();
+        let fapp_records = self.miniapps.fapp_installed_records.clone();
+        self.content_hub.update(cx, |h, hcx| {
             h.local_miniapps_fallback = fallback;
+            h.installed_miniapps = installed;
+            h.installed_fapp_records = fapp_records;
+            hcx.notify();
         });
     }
 

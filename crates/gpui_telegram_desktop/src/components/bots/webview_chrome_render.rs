@@ -1009,6 +1009,29 @@ impl Render for BotAttachWebView {
                 let b_user_rm = self.bot_username.clone();
                 let s_name_rm = short_name.clone();
                 let web_path = browser_target.clone();
+                let switch_online_target = (self.fapp_offline_mode
+                    && (!self.bot_username.trim().is_empty()
+                        || self.online_fallback_url.is_some()))
+                .then(|| {
+                    (
+                        self.bot_username.clone(),
+                        short_name.clone(),
+                        self.online_fallback_url.clone(),
+                    )
+                });
+                let switch_offline_target = (!self.fapp_offline_mode)
+                    .then(|| {
+                        self.paired_fapp_app_id.as_ref().map(|aid| {
+                            (
+                                aid.clone(),
+                                self.paired_fapp_version
+                                    .clone()
+                                    .unwrap_or_else(|| "1.0.0".to_string()),
+                                self.paired_fapp_installed,
+                            )
+                        })
+                    })
+                    .flatten();
                 el.child(
                     div()
                         .id("miniapp-overflow-menu")
@@ -1032,6 +1055,56 @@ impl Render for BotAttachWebView {
                             },
                             cx,
                         ))
+                        .when_some(switch_online_target, |row, (b_un, s_nm, fallback)| {
+                            row.child(overflow_menu_btn(
+                                "miniapp-menu-switch-online",
+                                tr_str(lang, "切换在线版", "Switch to Online"),
+                                pal.accent,
+                                pal,
+                                move |this, _| {
+                                    this.menu_open = false;
+                                    this.pending_actions.push_back(
+                                        BotWebViewPendingAction::SwitchToOnlineMode {
+                                            bot_username: b_un.clone(),
+                                            short_name: s_nm.clone(),
+                                            web_url: fallback.clone(),
+                                        },
+                                    );
+                                },
+                                cx,
+                            ))
+                        })
+                        .when_some(switch_offline_target, |row, (aid, ver, is_inst)| {
+                            let label = if is_inst {
+                                tr_str(lang, "切换离线版 (.fapp)", "Switch to Offline (.fapp)")
+                            } else {
+                                tr_str(lang, "安装离线版 (.fapp)", "Install Offline (.fapp)")
+                            };
+                            row.child(overflow_menu_btn(
+                                "miniapp-menu-switch-offline",
+                                label,
+                                0x22C55E,
+                                pal,
+                                move |this, _| {
+                                    this.menu_open = false;
+                                    if is_inst {
+                                        this.pending_actions.push_back(
+                                            BotWebViewPendingAction::SwitchToOfflineFapp {
+                                                app_id: aid.clone(),
+                                            },
+                                        );
+                                    } else {
+                                        this.pending_actions.push_back(
+                                            BotWebViewPendingAction::InstallAndSwitchOfflineFapp {
+                                                app_id: aid.clone(),
+                                                version: ver.clone(),
+                                            },
+                                        );
+                                    }
+                                },
+                                cx,
+                            ))
+                        })
                         .child(overflow_menu_btn(
                             "miniapp-menu-open-bot",
                             tr_str(lang, "查看机器人", "View Bot"),
@@ -1093,7 +1166,11 @@ impl Render for BotAttachWebView {
                         ))
                         .child(overflow_menu_btn(
                             "miniapp-menu-remove",
-                            tr_str(lang, "移除小程序", "Remove App"),
+                            if self.fapp_offline_mode {
+                                tr_str(lang, "卸载离线应用", "Uninstall Offline App")
+                            } else {
+                                tr_str(lang, "移除小程序", "Remove App")
+                            },
                             pal.danger,
                             pal,
                             move |this, _| {

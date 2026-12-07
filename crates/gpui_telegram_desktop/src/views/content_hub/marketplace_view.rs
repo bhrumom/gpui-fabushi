@@ -5342,8 +5342,27 @@ pub fn render_marketplace_hub_view(
         );
     }
 
-    // 3. Dynamic `你的应用` (`Your apps`) connected apps section (1:1 OpenBot `MarketplaceNav.tsx:L62-93`)
-    if !your_apps.is_empty() {
+    // 3. Dynamic `你的应用` (`Your apps`) section: connected Connector apps + installed `.fapp` & Mini Apps
+    let installed_fapps_sidebar: Vec<_> = ws.installed_fapp_records.clone();
+    let installed_online_miniapps_sidebar: Vec<_> = ws
+        .installed_miniapps
+        .iter()
+        .filter(|m| {
+            !crate::components::bots::fapp_host::is_fabushi_app_uri(&m.web_url)
+                && !installed_fapps_sidebar.iter().any(|rec| {
+                    crate::components::bots::fapp_host::fapp_record_matches_miniapp(
+                        rec,
+                        &m.bot_username,
+                        &m.short_name,
+                    )
+                })
+        })
+        .cloned()
+        .collect();
+    let total_your_apps =
+        your_apps.len() + installed_fapps_sidebar.len() + installed_online_miniapps_sidebar.len();
+
+    if total_your_apps > 0 {
         left_sidebar = left_sidebar
             .child(
                 div()
@@ -5370,15 +5389,16 @@ pub fn render_marketplace_hub_view(
                         div()
                             .text_size(px(11.0))
                             .text_color(ob.text_dim())
-                            .child(format!("{}", your_apps.len())),
+                            .child(format!("{total_your_apps}")),
                     ),
             );
         for app in &your_apps {
             let aid = app.id();
-            let active = matches!(
-                current_route,
-                MarketplaceRoute::AppDetail { ref app_id } if *app_id == aid
-            );
+            let active = active_tab == MarketplaceNavTab::Apps
+                && matches!(
+                    current_route,
+                    MarketplaceRoute::AppDetail { ref app_id } if *app_id == aid
+                );
             let hover_bg = ob.bg_control_hover();
             let active_bg = ob.bg_control_active();
             let aid_click = aid.clone();
@@ -5398,6 +5418,7 @@ pub fn render_marketplace_hub_view(
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
+                            this.selected_your_miniapp_key = None;
                             this.marketplace.active_tab = MarketplaceNavTab::Apps;
                             this.marketplace.open_setup_for_app(&aid_click);
                             this.marketplace.stack = vec![
@@ -5422,6 +5443,159 @@ pub fn render_marketplace_hub_view(
                                 ob.text_secondary()
                             })
                             .child(app.name().to_string()),
+                    ),
+            );
+        }
+        for rec in &installed_fapps_sidebar {
+            let key = format!("fapp:{}", rec.app_id);
+            let active = active_tab == MarketplaceNavTab::MiniApps
+                && ws.active_sub_tab == "installed"
+                && ws.selected_your_miniapp_key.as_deref() == Some(key.as_str());
+            let hover_bg = ob.bg_control_hover();
+            let active_bg = ob.bg_control_active();
+            let key_click = key.clone();
+            let icon_emoji = rec
+                .manifest
+                .icon_emoji
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "📦".to_string());
+            left_sidebar = left_sidebar.child(
+                div()
+                    .id(SharedString::from(format!("mkt-your-fapp-{}", rec.app_id)))
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .rounded(px(8.0))
+                    .when(active, |el| el.bg(active_bg))
+                    .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.selected_your_miniapp_key = Some(key_click.clone());
+                            this.marketplace.active_tab = MarketplaceNavTab::MiniApps;
+                            this.active_sub_tab = "installed".to_string();
+                            this.selected_creation_id = None;
+                            this.selected_catalog_item = None;
+                            this.selected_detail_creation = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(5.0))
+                            .bg(rgba(0x22C55E22))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .child(icon_emoji),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(13.0))
+                            .text_color(if active {
+                                ob.text_primary()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .child(rec.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgba(0x22C55E22))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0x22C55E))
+                            .child(tr_str(&lang, "离线", "Offline")),
+                    ),
+            );
+        }
+        for mapp in &installed_online_miniapps_sidebar {
+            let key = format!("miniapp:{}:{}", mapp.bot_username, mapp.short_name);
+            let active = active_tab == MarketplaceNavTab::MiniApps
+                && ws.active_sub_tab == "installed"
+                && ws.selected_your_miniapp_key.as_deref() == Some(key.as_str());
+            let hover_bg = ob.bg_control_hover();
+            let active_bg = ob.bg_control_active();
+            let key_click = key.clone();
+            left_sidebar = left_sidebar.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "mkt-your-miniapp-{}-{}",
+                        mapp.bot_username, mapp.short_name
+                    )))
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .rounded(px(8.0))
+                    .when(active, |el| el.bg(active_bg))
+                    .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.selected_your_miniapp_key = Some(key_click.clone());
+                            this.marketplace.active_tab = MarketplaceNavTab::MiniApps;
+                            this.active_sub_tab = "installed".to_string();
+                            this.selected_creation_id = None;
+                            this.selected_catalog_item = None;
+                            this.selected_detail_creation = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(5.0))
+                            .bg(rgba(0x3B82F622))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(tg_icon_rgba(IconName::HubAppStore, 12.0, ob.accent())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(13.0))
+                            .text_color(if active {
+                                ob.text_primary()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .child(mapp.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(ob.bg_control())
+                            .text_size(px(9.5))
+                            .text_color(ob.text_muted())
+                            .child(tr_str(&lang, "小程序", "App")),
                     ),
             );
         }

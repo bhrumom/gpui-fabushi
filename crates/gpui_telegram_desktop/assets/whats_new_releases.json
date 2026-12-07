@@ -1,5 +1,54 @@
 [
   {
+    "version": "2.7.4",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.7.4",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "双模应用（同时支持在线网页版与离线 `.fapp` 包）支持自由选择启动方式：打开应用时弹出「选择打开方式」弹窗，未安装离线版时可一键「安装离线版并打开 (.fapp)」或「打开在线版本 (Web)」，已安装时支持「离线打开」「在线打开」与直接「卸载离线版」；内置应用顶部「⋮」菜单与应用市场卡片同步提供在线/离线一键切换。",
+            "应用市场左侧「你的应用（Your apps）」统一汇总展示已连接连接器、已安装离线 `.fapp` 应用与已安装在线小程序，并实时显示合计数量与一键跳转管理视图。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复离线 `.fapp` 应用（含内置「全球法布施」）一直卡在加载中的问题：将旗舰应用内联脚本拆分为独立受严格 CSP 放行的 `/ui/web/app.js`、在严格 CSP 中加入 `fabushi-app:` 源并补齐 `WKURLSchemeHandler` 响应头，同时接通 `BotAttachWebView` 中 `FabushiHostRpc` / `FabushiAppCrashed` 原生桥接事件与离线 WASM 加载回退。",
+            "修复卸载离线 `.fapp` 应用后重新安装不显示「卸载」按钮以及重启被静默复活的问题：持久化 `deleted: true` 卸载墓碑，统一同步已安装记录、工具贡献与侧栏状态，重装后即时恢复完整管理按钮与离线启动能力。",
+            "修复点击「悬浮窗（Float）」后窗口被窄聊天栏裁切及原生 `WKWebView` 溢出遮挡右侧边栏的问题：每帧及创建/拖动/缩放时严格按当前聊天栏可视边界收敛悬浮窗尺寸与坐标。",
+            "修复 macOS 无边框透明标题栏下拖动标签页会连带拖动整个应用窗口的问题：在 `GPUIView` 覆写 `mouseDownCanMoveWindow` 与 `_opaqueRectForWindowMoveWhenInTitlebar`，改为仅在显式 `WindowControlArea::Drag` 空白区域触发 `performWindowDragWithEvent:` 窗口拖动，标签页可直接流畅拖入聊天窗口。",
+            "修复将悬浮窗拖回右侧标签栏/侧边栏时没有高亮放置框的问题：为右侧标签栏与侧边栏补充完整的四边高亮放置区与拖拽落点处理（含侧栏收起时的右侧边缘自动停靠区），并接入统一遮挡与 BGRA8 冻结帧策略避免拖拽期间原生 `WKWebView` 遮挡高亮反馈。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Dual-mode Mini App launch selector (Online Web + Offline `.fapp`): opening an app available in both modes now presents a mode-choice modal offering Install & Open Offline (`.fapp`) or Open Online (Web), plus instant Open Offline / Open Online / Uninstall actions in both Marketplace cards and the Mini App `⋮` menu.",
+            "Unified 'Your apps' section in the Marketplace left sidebar now lists connected Connectors, installed offline `.fapp` packages, and installed online Mini Apps together with an accurate combined count badge."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed offline `.fapp` Mini Apps (including the built-in Global Dharma app) getting stuck indefinitely on the loading screen: extracted the flagship inline script into strict-CSP external `/ui/web/app.js`, added `fabushi-app:` scheme-source and scheme handler CORP/CORS headers, added offline WASM XHR fallback, and wired `FabushiHostRpc` / `FabushiAppCrashed` events in `BotAttachWebView`.",
+            "Fixed uninstalling and reinstalling an offline `.fapp` app losing its Uninstall button or failing to sync: persisted uninstall tombstones (`deleted: true`), synchronized live installed records across App Shell and Marketplace, and restored full install/reinstall/uninstall controls immediately.",
+            "Fixed clicking 'Float' clipping floating Mini App / Browser cards inside narrow chat columns while native `WKWebView` overflowed into the right sidebar by strictly clamping floating window bounds to the live chat column viewport.",
+            "Fixed dragging tabs on macOS transparent titlebars moving the entire application window by overriding `mouseDownCanMoveWindow` and `_opaqueRectForWindowMoveWhenInTitlebar` on `GPUIView` and routing native window drags strictly through `WindowControlArea::Drag` hit-testing.",
+            "Fixed missing drop-zone highlight when dragging floating windows back to the right tab strip / sidebar (plus added a right-edge dock zone when collapsed) and integrated active tab drag/resize into `ShellNativeOcclusionContext` BGRA8 freeze-frames so GPUI drop highlights stay fully visible without black screens."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.7.3",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.7.3",

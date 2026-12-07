@@ -14,7 +14,8 @@ use super::package::{INTEGRITY_PATH, MANIFEST_PATH, VerifiedFappPackage, verify_
 /// Builds a strict Content-Security-Policy header derived solely from `manifest.network.allow_hosts`.
 pub fn build_strict_csp(manifest: &FabushiAppManifestV1) -> String {
     let origin = format!("{FABUSHI_APP_URI_SCHEME}://{}", manifest.id);
-    let mut connect_sources = vec!["'self'".to_string(), origin.clone()];
+    let scheme_src = format!("{FABUSHI_APP_URI_SCHEME}:");
+    let mut connect_sources = vec!["'self'".to_string(), scheme_src.clone(), origin.clone()];
     for host in &manifest.network.allow_hosts {
         let clean = host.trim().to_ascii_lowercase();
         if !clean.is_empty() {
@@ -28,7 +29,7 @@ pub fn build_strict_csp(manifest: &FabushiAppManifestV1) -> String {
         }
     }
     format!(
-        "default-src 'self' {origin}; script-src 'self' {origin} 'wasm-unsafe-eval'; style-src 'self' {origin} 'unsafe-inline'; img-src 'self' {origin} data: blob:; font-src 'self' {origin} data:; connect-src {}; object-src 'none'; base-uri 'none'; frame-ancestors 'none';",
+        "default-src 'self' {scheme_src} {origin}; script-src 'self' {scheme_src} {origin} 'wasm-unsafe-eval'; style-src 'self' {scheme_src} {origin} 'unsafe-inline'; img-src 'self' {scheme_src} {origin} data: blob:; font-src 'self' {scheme_src} {origin} data:; connect-src {}; object-src 'none'; base-uri 'none'; frame-ancestors 'none';",
         connect_sources.join(" ")
     )
 }

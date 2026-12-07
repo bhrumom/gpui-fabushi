@@ -40,7 +40,7 @@ use crate::views::app_shell::account_isolation::AccountStorageLayout;
 use crate::views::app_shell::{
     FabushiLocalHarness, FloatingTabContent, ModalContainer, ShellBotBrowserState,
     ShellBotFusionState, ShellContentHubState, ShellFloatingTabsState, ShellPanelState,
-    ShellThemeTargets, TabDragPayload, build_account_record, compute_shell_palette,
+    ShellThemeTargets, TabDragPayload, TabDragSource, build_account_record, compute_shell_palette,
     local_subscription_bridge::ShellMagpieLocalState, propagate_theme_and_locale,
     resolve_active_target_chat_id, shell_theme::tdesktop_mode_for_window_appearance,
     window_connecting_widget::ConnectionStatus as BannerConnectionStatus,
@@ -5398,6 +5398,8 @@ impl Render for AppShell {
                 .as_ref()
                 .is_some_and(|b| b.read(cx).is_visible)
             || self.miniapps.pending_miniapp_confirm.is_some()
+            || self.miniapps.pending_launch_mode_choice.is_some()
+            || self.miniapps.pending_fapp_permission_diff.is_some()
             || self.miniapps.miniapp_tos_modal_open
             || self
                 .miniapps
@@ -5602,6 +5604,10 @@ impl Render for AppShell {
         } else {
             panel_height_px
         };
+        if show_chat_pane && !is_apple_compose_mode {
+            self.floating_tabs
+                .clamp_windows_to_viewport(chat_col_w, chat_col_h);
+        }
         let profile_motion_frame = self
             .bot_fusion
             .profile_card_motion
@@ -6103,6 +6109,67 @@ impl Render for AppShell {
                     .when(show_side_panel_pane, |r| {
                         r.when_some(unified_side_panel, |r2, panel| r2.child(panel))
                     })
+                    .when(
+                        show_chat_pane
+                            && !show_side_panel_pane
+                            && use_unified_openbot_side_panel
+                            && cx.has_active_drag()
+                            && !self.floating_tabs.windows.is_empty(),
+                        |r| {
+                            let dock_border = rgb(pal.accent);
+                            let dock_tint =
+                                TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.14);
+                            let dock_lang = self.active_lang_id().to_string();
+                            let dock_label = tr_str(&dock_lang, "停靠回标签页", "Dock to tabs");
+                            r.child(
+                                div()
+                                    .id("app-shell-collapsed-sidepanel-dock-zone")
+                                    .w(px(64.0))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .border_l_1()
+                                    .border_color(ob_border)
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.05))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(6.0))
+                                    .px(px(6.0))
+                                    .drag_over::<TabDragPayload>(
+                                        move |style, payload: &TabDragPayload, _, _| {
+                                            if matches!(
+                                                payload.source,
+                                                TabDragSource::FloatingWindow { .. }
+                                            ) {
+                                                style
+                                                    .bg(dock_tint)
+                                                    .border_2()
+                                                    .border_color(dock_border)
+                                            } else {
+                                                style
+                                            }
+                                        },
+                                    )
+                                    .on_drop::<TabDragPayload>(cx.listener(
+                                        |this, payload: &TabDragPayload, _, cx| {
+                                            this.handle_drop_tab_to_side_panel(
+                                                payload.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_center()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(dock_border)
+                                            .child(dock_label),
+                                    ),
+                            )
+                        },
+                    )
                     .when(!use_unified_openbot_side_panel, |r| {
                         r.when_some(bot_companion_panel, |r2, panel| r2.child(panel))
                             .when(!is_apple_compose_mode && !show_floating_profile_card, |el| {

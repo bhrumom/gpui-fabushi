@@ -220,7 +220,9 @@
       return window.__FABUSHI_APP_ASSETS__[relPath];
     }
     if (window.location.protocol === 'fabushi-app:') {
-      return '/' + relPath.replace(/^\/+/, '');
+      const cleanRel = relPath.replace(/^\/+/, '');
+      const host = (window.location.host || APP_ID || '').trim();
+      return host ? `fabushi-app://${host}/${cleanRel}` : '/' + cleanRel;
     }
     return onlineUrl;
   }
@@ -1009,10 +1011,34 @@
 
   registerFabushiWebMcpTools();
 
+  function xhrArrayBuffer(url) {
+    return new Promise((resolve, reject) => {
+      try {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', url, true);
+        xhr.responseType = 'arraybuffer';
+        xhr.onload = () => {
+          if ((xhr.status === 0 || (xhr.status >= 200 && xhr.status < 300)) && xhr.response && xhr.response.byteLength >= 8) {
+            resolve(xhr.response);
+          } else {
+            reject(new Error(`XHR HTTP ${xhr.status} (${url})`));
+          }
+        };
+        xhr.onerror = () => reject(new Error(`XHR network error (${url})`));
+        xhr.ontimeout = () => reject(new Error(`XHR timeout (${url})`));
+        xhr.timeout = 10000;
+        xhr.send();
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
   async function fetchWasmBytes() {
     const candidates = isOfflineFappMode()
       ? [
           resolveAssetUrl('logic/plugin.wasm', '/api/v1/fabushi-miniapp/app.wasm'),
+          '/logic/plugin.wasm',
           resolveAssetUrl('ui/web/fabushi_miniapp.wasm', '/api/v1/fabushi-miniapp/app.wasm'),
           '/api/v1/fabushi-miniapp/app.wasm',
         ]
@@ -1021,12 +1047,23 @@
     for (const url of Array.from(new Set(candidates))) {
       try {
         const resp = await fetch(url);
-        if (!resp.ok) { lastErr = new Error(`HTTP ${resp.status} (${url})`); continue; }
-        const buf = await resp.arrayBuffer();
-        if (buf && buf.byteLength >= 8) return buf;
-        lastErr = new Error(`WASM 响应无效 (${buf ? buf.byteLength : 0} bytes)`);
+        if (resp.ok) {
+          const buf = await resp.arrayBuffer();
+          if (buf && buf.byteLength >= 8) return buf;
+          lastErr = new Error(`WASM 响应无效 (${buf ? buf.byteLength : 0} bytes)`);
+        } else {
+          lastErr = new Error(`HTTP ${resp.status} (${url})`);
+        }
       } catch (err) {
         lastErr = err;
+      }
+      if (isOfflineFappMode()) {
+        try {
+          const buf = await xhrArrayBuffer(url);
+          if (buf && buf.byteLength >= 8) return buf;
+        } catch (xhrErr) {
+          lastErr = xhrErr;
+        }
       }
     }
     throw lastErr || new Error('无法加载 fabushi_miniapp.wasm');

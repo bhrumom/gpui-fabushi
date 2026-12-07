@@ -130,6 +130,7 @@ pub struct DesktopFappLaunchSpec {
     pub ai_tools: Vec<AiToolContribution>,
     pub compat_bot_username: String,
     pub compat_short_name: String,
+    pub fallback_web_url: Option<String>,
 }
 
 /// Canonical Desktop `.fapp` host coordinating installation, offline asset serving,
@@ -368,13 +369,31 @@ impl DesktopFappHost {
         self.pending_permission_diff.lock().take()
     }
 
+    /// Returns `true` when the user explicitly uninstalled `app_id` (tombstone recorded in local desired state).
+    pub fn was_explicitly_uninstalled(&self, app_id: &str) -> bool {
+        self.storage
+            .list_desired_states()
+            .map(|(_, states)| {
+                states
+                    .iter()
+                    .any(|s| s.app_id == app_id && s.deleted)
+            })
+            .unwrap_or(false)
+    }
+
     /// Installs the bundled official flagship `.fapp` (`com.fabushi.global-dharma` v1.4.0) via
-    /// `fabushi_miniapp::build_flagship_fapp_bytes()` if not already installed.
+    /// `fabushi_miniapp::build_flagship_fapp_bytes()` if not already installed, and transparently
+    /// refreshes stale pre-CSP-fix bundled installs that lack external `ui/web/app.js`.
     pub fn ensure_flagship_installed(&self) -> Result<InstalledAppRecord, String> {
         let app_id = fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID;
         if let Some(rec) = self.installer.get_installed(app_id) {
-            let _ = self.dispatcher.activate_app_contributions(app_id);
-            return Ok(rec);
+            let needs_csp_bundle_refresh = rec.version
+                == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION
+                && self.installer.resolve_verified_asset(app_id, "ui/web/app.js").is_err();
+            if !needs_csp_bundle_refresh {
+                let _ = self.dispatcher.activate_app_contributions(app_id);
+                return Ok(rec);
+            }
         }
         match self.install_flagship_package()? {
             DesktopFappInstallResult::Installed(outcome) => Ok(outcome.record),
@@ -460,7 +479,8 @@ impl DesktopFappHost {
                 .unregister_mcp_server(&format!("fapp:{app_id}"));
             if purge_data {
                 let _ = self.storage.purge_app_data(app_id);
-            } else if let Some(rec) = prev {
+            }
+            if let Some(rec) = prev {
                 let tombstone = InstalledAppDesiredState {
                     app_id: rec.app_id,
                     version: rec.version,
@@ -552,6 +572,12 @@ impl DesktopFappHost {
             ai_tools: rec.manifest.contributions.ai_tools.clone(),
             compat_bot_username,
             compat_short_name,
+            fallback_web_url: rec
+                .manifest
+                .entry
+                .fallback_web_url
+                .clone()
+                .filter(|u| !u.trim().is_empty()),
         })
     }
 
@@ -687,6 +713,231 @@ where
             }),
         },
         Err(_) => fallback_tokio_runtime().block_on(fut),
+    }
+}
+
+/// Builds the canonical catalog item for the official bundled flagship `.fapp`
+/// (`com.fabushi.global-dharma`) so users can always inspect, reinstall, or choose
+/// offline vs online mode even when offline or before a remote catalog fetch succeeds.
+pub fn builtin_flagship_catalog_item(
+) -> gpui_telegram_proto::miniapp_package_contracts::AppCatalogItemDto {
+    use gpui_telegram_proto::miniapp_package_contracts::{
+        AppCatalogItemDto, AppPlatform as ProtoAppPlatform, AppTrustTier as ProtoAppTrustTier,
+        FabushiAppManifestV1,
+    };
+
+    let manifest: Option<FabushiAppManifestV1> =
+        serde_json::from_str(fabushi_miniapp::flagship_fapp::flagship_manifest_json()).ok();
+    let name = manifest
+        .as_ref()
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| "全球法布施 / 禅房".to_string());
+    let description = manifest
+        .as_ref()
+        .map(|m| m.description.clone())
+        .unwrap_or_else(|| {
+            "全球法布施与净心禅室 — 离线可用的 2D/3D 地球弘法传递与禅室共修".to_string()
+        });
+    let category = manifest
+        .as_ref()
+        .map(|m| m.category.clone())
+        .unwrap_or_else(|| "lifestyle".to_string());
+    let icon_emoji = manifest
+        .as_ref()
+        .and_then(|m| m.icon_emoji.clone())
+        .or_else(|| Some("🪷".to_string()));
+    let platforms = manifest
+        .as_ref()
+        .map(|m| m.platforms.clone())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                ProtoAppPlatform::Desktop,
+                ProtoAppPlatform::Ios,
+                ProtoAppPlatform::Android,
+                ProtoAppPlatform::Web,
+            ]
+        });
+
+    AppCatalogItemDto {
+        id: fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID.to_string(),
+        slug: fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_SLUG.to_string(),
+        name,
+        version: fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION.to_string(),
+        description,
+        category,
+        icon_emoji,
+        trust_tier: ProtoAppTrustTier::Official,
+        platforms,
+        sha256: String::new(),
+        download_url: format!(
+            "/api/v1/fabushi/apps/{}/download/{}",
+            fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID,
+            fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION
+        ),
+        install_count: 0,
+        manifest,
+        versions: Vec::new(),
+    }
+}
+
+/// Returns the merged list of installable `.fapp` catalog items, guaranteeing the built-in
+/// official flagship `.fapp` is always present for install/reinstall even offline.
+pub fn merge_available_fapp_catalog(
+    remote: &[gpui_telegram_proto::miniapp_package_contracts::AppCatalogItemDto],
+) -> Vec<gpui_telegram_proto::miniapp_package_contracts::AppCatalogItemDto> {
+    let mut items = remote.to_vec();
+    if !items
+        .iter()
+        .any(|i| i.id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID)
+    {
+        items.insert(0, builtin_flagship_catalog_item());
+    }
+    items
+}
+
+/// Canonical dual-mode matcher between a `.fapp` package (`app_id` + optional `compat` bot/short)
+/// and an online Mini App (`bot_username`, `short_name`).
+pub fn fapp_matches_miniapp(
+    app_id: &str,
+    compat_bot_username: Option<&str>,
+    compat_short_name: Option<&str>,
+    bot_username: &str,
+    short_name: &str,
+) -> bool {
+    let want_bot = bot_username.trim().trim_start_matches('@');
+    let want_short = short_name.trim();
+    if let Some(cb) = compat_bot_username
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+    {
+        if !want_bot.is_empty() && cb.eq_ignore_ascii_case(want_bot) {
+            if let Some(cs) = compat_short_name.map(str::trim).filter(|s| !s.is_empty()) {
+                if want_short.is_empty()
+                    || cs.eq_ignore_ascii_case(want_short)
+                    || want_short.eq_ignore_ascii_case("app")
+                {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+    }
+    if app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID
+        && want_bot.eq_ignore_ascii_case("fabushi_bot")
+        && (want_short.is_empty()
+            || want_short.eq_ignore_ascii_case("fabushi")
+            || want_short.eq_ignore_ascii_case("global-dharma")
+            || want_short.eq_ignore_ascii_case("app"))
+    {
+        return true;
+    }
+    !want_short.is_empty() && app_id.eq_ignore_ascii_case(want_short)
+}
+
+/// Returns `true` if installed `.fapp` record `rec` corresponds to `(bot_username, short_name)`.
+pub fn fapp_record_matches_miniapp(
+    rec: &InstalledAppRecord,
+    bot_username: &str,
+    short_name: &str,
+) -> bool {
+    let cb = rec
+        .manifest
+        .compat
+        .as_ref()
+        .and_then(|c| c.bot_username.as_deref());
+    let cs = rec
+        .manifest
+        .compat
+        .as_ref()
+        .and_then(|c| c.short_name.as_deref());
+    fapp_matches_miniapp(&rec.app_id, cb, cs, bot_username, short_name)
+}
+
+/// Returns `true` if `.fapp` catalog item `item` corresponds to `(bot_username, short_name)`.
+pub fn fapp_catalog_item_matches_miniapp(
+    item: &gpui_telegram_proto::miniapp_package_contracts::AppCatalogItemDto,
+    bot_username: &str,
+    short_name: &str,
+) -> bool {
+    let cb = item
+        .manifest
+        .as_ref()
+        .and_then(|m| m.compat.as_ref())
+        .and_then(|c| c.bot_username.as_deref());
+    let cs = item
+        .manifest
+        .as_ref()
+        .and_then(|m| m.compat.as_ref())
+        .and_then(|c| c.short_name.as_deref());
+    fapp_matches_miniapp(&item.id, cb, cs, bot_username, short_name)
+}
+
+/// Resolves the paired online `(bot_username, short_name, fallback_web_url)` for an installed `.fapp`.
+pub fn fapp_record_online_target(rec: &InstalledAppRecord) -> Option<(String, String, Option<String>)> {
+    let fallback = rec
+        .manifest
+        .entry
+        .fallback_web_url
+        .clone()
+        .filter(|u| !u.trim().is_empty() && !is_fabushi_app_uri(u));
+    let compat_bot = rec
+        .manifest
+        .compat
+        .as_ref()
+        .and_then(|c| c.bot_username.clone())
+        .map(|s| s.trim().trim_start_matches('@').to_string())
+        .filter(|s| !s.is_empty());
+    let compat_short = rec
+        .manifest
+        .compat
+        .as_ref()
+        .and_then(|c| c.short_name.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match (compat_bot, compat_short) {
+        (Some(b), Some(s)) => Some((b, s, fallback)),
+        _ if rec.app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID => Some((
+            "fabushi_bot".to_string(),
+            "fabushi".to_string(),
+            fallback.or_else(|| Some("https://dharma.fabushi.app".to_string())),
+        )),
+        _ => None,
+    }
+}
+
+/// Resolves the paired online `(bot_username, short_name, fallback_web_url)` for a `.fapp` catalog item.
+pub fn fapp_catalog_item_online_target(
+    item: &gpui_telegram_proto::miniapp_package_contracts::AppCatalogItemDto,
+) -> Option<(String, String, Option<String>)> {
+    let fallback = item
+        .manifest
+        .as_ref()
+        .and_then(|m| m.entry.fallback_web_url.clone())
+        .filter(|u| !u.trim().is_empty() && !is_fabushi_app_uri(u));
+    let compat_bot = item
+        .manifest
+        .as_ref()
+        .and_then(|m| m.compat.as_ref())
+        .and_then(|c| c.bot_username.clone())
+        .map(|s| s.trim().trim_start_matches('@').to_string())
+        .filter(|s| !s.is_empty());
+    let compat_short = item
+        .manifest
+        .as_ref()
+        .and_then(|m| m.compat.as_ref())
+        .and_then(|c| c.short_name.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match (compat_bot, compat_short) {
+        (Some(b), Some(s)) => Some((b, s, fallback)),
+        _ if item.id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID => Some((
+            "fabushi_bot".to_string(),
+            "fabushi".to_string(),
+            fallback.or_else(|| Some("https://dharma.fabushi.app".to_string())),
+        )),
+        _ => None,
     }
 }
 

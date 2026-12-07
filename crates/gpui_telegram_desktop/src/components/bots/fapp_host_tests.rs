@@ -17,7 +17,8 @@ use tempfile::TempDir;
 
 use super::{
     DesktopFappHost, DesktopFappInstallResult, build_fabushi_host_event_js,
-    build_fabushi_host_receive_js, encode_js_string_literal, is_fabushi_app_uri,
+    build_fabushi_host_receive_js, encode_js_string_literal, fapp_catalog_item_matches_miniapp,
+    fapp_catalog_item_online_target, is_fabushi_app_uri, merge_available_fapp_catalog,
 };
 use crate::components::bots::bot_attach_web_view::{BotAttachWebView, BotWebViewPendingAction};
 use crate::components::bots::fapp_host_sync::{DesktopFappSyncCoordinator, FappServerEndpoints};
@@ -1268,5 +1269,112 @@ fn regression_51_utf8_safety_and_load_context_binding_reset() {
         "remote MiniApp loaded via load_context must not inherit prior .fapp container binding"
     );
 }
+
+#[test]
+fn flagship_fapp_serves_external_script_under_strict_csp_and_supports_uninstall_reinstall_lifecycle() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = Arc::new(
+        DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open"),
+    );
+
+    // 1. Fresh install serves strict-CSP compliant index.html + external ui/web/app.js + wasm.
+    let rec = host.ensure_flagship_installed().expect("install flagship");
+    assert_eq!(rec.app_id, "com.fabushi.global-dharma");
+    assert!(!host.was_explicitly_uninstalled(&rec.app_id));
+
+    let index_asset = host
+        .resolve_fabushi_app_uri("fabushi-app://com.fabushi.global-dharma/ui/web/index.html")
+        .expect("resolve index.html");
+    let index_html = String::from_utf8(index_asset.bytes).expect("utf8 index");
+    assert!(
+        index_html.contains("<script src=\"/ui/web/app.js\"></script>"),
+        "flagship index.html must load external /ui/web/app.js"
+    );
+    assert!(
+        !index_html.contains("<script>"),
+        "flagship index.html must not contain inline <script> blocked by strict CSP"
+    );
+    assert!(
+        index_asset.csp_header.contains("fabushi-app:"),
+        "CSP header must permit fabushi-app: scheme assets"
+    );
+    assert!(
+        !index_asset
+            .csp_header
+            .split(';')
+            .find(|d| d.trim().starts_with("script-src"))
+            .unwrap_or("")
+            .contains("'unsafe-inline'"),
+        "script-src must never relax to 'unsafe-inline'"
+    );
+
+    let js_asset = host
+        .resolve_fabushi_app_uri("fabushi-app://com.fabushi.global-dharma/ui/web/app.js")
+        .expect("resolve app.js");
+    assert!(!js_asset.bytes.is_empty());
+    assert!(js_asset.mime_type.contains("javascript"));
+
+    let wasm_asset = host
+        .resolve_fabushi_app_uri("fabushi-app://com.fabushi.global-dharma/logic/plugin.wasm")
+        .expect("resolve plugin.wasm");
+    assert_eq!(&wasm_asset.bytes[..4], b"\0asm");
+
+    // 2. Uninstall (both soft and purge) records explicit uninstall tombstone.
+    assert!(host.uninstall_app(&rec.app_id, false).expect("soft uninstall"));
+    assert!(host.get_installed(&rec.app_id).is_none());
+    assert!(host.was_explicitly_uninstalled(&rec.app_id));
+
+    // 3. Reinstall clears tombstone and restores active installed record.
+    let DesktopFappInstallResult::Installed(reinstalled) =
+        host.install_flagship_package().expect("reinstall flagship")
+    else {
+        panic!("expected Installed outcome for flagship reinstall");
+    };
+    assert_eq!(reinstalled.record.app_id, "com.fabushi.global-dharma");
+    assert!(host.get_installed(&rec.app_id).is_some());
+    assert!(!host.was_explicitly_uninstalled(&rec.app_id));
+
+    // Purge uninstall also preserves tombstone so startup never silently resurrects it.
+    assert!(host.uninstall_app(&rec.app_id, true).expect("purge uninstall"));
+    assert!(host.get_installed(&rec.app_id).is_none());
+    assert!(host.was_explicitly_uninstalled(&rec.app_id));
+}
+
+#[test]
+fn dual_mode_catalog_merge_and_matcher_pair_flagship_online_and_offline() {
+    let merged = merge_available_fapp_catalog(&[]);
+    assert!(
+        merged.iter().any(|i| i.id == "com.fabushi.global-dharma"),
+        "built-in flagship must remain installable even when remote catalog is empty"
+    );
+    let flagship_item = merged
+        .iter()
+        .find(|i| i.id == "com.fabushi.global-dharma")
+        .unwrap();
+    assert!(fapp_catalog_item_matches_miniapp(
+        flagship_item,
+        "fabushi_bot",
+        "fabushi"
+    ));
+    assert!(fapp_catalog_item_matches_miniapp(
+        flagship_item,
+        "@fabushi_bot",
+        "global-dharma"
+    ));
+    assert!(!fapp_catalog_item_matches_miniapp(
+        flagship_item,
+        "other_bot",
+        "other_app"
+    ));
+    let (bot_un, short_nm, fallback_url) =
+        fapp_catalog_item_online_target(flagship_item).expect("flagship online target");
+    assert_eq!(bot_un, "fabushi_bot");
+    assert_eq!(short_nm, "fabushi");
+    assert_eq!(
+        fallback_url.as_deref(),
+        Some("https://dharma.fabushi.app")
+    );
+}
+
 
 

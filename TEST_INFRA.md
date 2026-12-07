@@ -3061,3 +3061,26 @@ Verified on **2026-12-06** after cleanly integrating the unified Fabushi Interna
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations).
+
+
+---
+
+## Fabushi v2.7.4 Offline `.fapp` Mini App Lifecycle, Floating Bounds, macOS Tab Drag & Dual-Mode Launch Verification (2026-12-07, Append-Only)
+
+Verified on **2026-12-07** on top of `origin/main` (`1d99c5d4` / `v2.7.3`) covering all 7 desktop Mini App / `.fapp` / tab-drag / dual-mode fixes across `fabushi_miniapp`, `fabushi_miniapp_wasm`, `fabushi_harness`, `gpui_telegram_server`, `gpui_telegram_desktop`, and `vendor/gpui-0.2.2`:
+
+- **Serialized Crate Test & Build Matrix at `v2.7.4` (`CARGO_BUILD_JOBS=2`, `--offline`, **75 / 75 PASS**, 0 failed)**:
+  - `crates/fabushi_miniapp --features fapp`: **16 / 16 PASS** (`flagship_fapp::tests::build_flagship_fapp_bytes_is_deterministic_and_verifies_ed25519` & `flagship_manifest_and_bundled_json_parse_cleanly` — external `/ui/web/app.js` split under strict CSP without `'unsafe-inline'`, `/logic/plugin.wasm`, deterministic Ed25519 signing).
+  - `crates/fabushi_harness --lib apps::`: **12 / 12 PASS** (`build_strict_csp` with `fabushi-app:` scheme-source, zero `'unsafe-inline'`, A/B slot upgrade/rollback/uninstall, host bridge & security tests).
+  - `crates/gpui_telegram_server --test fapp_apps_routes_tests`: **6 / 6 PASS** (seeded flagship sha256 auto-refresh, ETag/SHA-256 download verification, multi-device desired-state sync & delete tombstones).
+  - `crates/gpui_telegram_desktop --lib -- fapp_host floating_tabs webview_occlusion`: **27 / 27 PASS** (`fapp_host` 13/13 incl. `flagship_fapp_serves_external_script_under_strict_csp_and_supports_uninstall_reinstall_lifecycle` & `dual_mode_catalog_merge_and_matcher_pair_flagship_online_and_offline`; `floating_tabs` 7/7 incl. `floating_window_clamps_strictly_inside_narrow_chat_column_viewport`; `webview_occlusion` 7/7).
+  - `crates/gpui_telegram_desktop --test floating_tabs_miniapp_tests`: **9 / 9 PASS** (spatial occlusion & BGRA8 freeze-frame parity preserved alongside active drag/resize & dual-mode launch modal occlusion).
+  - `crates/gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS** (`v2.7.4` version parity & updater pipeline).
+  - `cargo check --offline -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli`: **PASS** (0 errors).
+- **Platform Audit, Release Parity & Mandatory Gates**:
+  - Audited macOS-only `vendor/gpui-0.2.2/src/platform/mac/window.rs` (`mouseDownCanMoveWindow -> NO`, `_opaqueRectForWindowMoveWhenInTitlebar -> bounds`, `on_hit_test_window_control` + `performWindowDragWithEvent:` strictly gated to `WindowControlArea::Drag` spacers) and `crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs` (`Cross-Origin-Resource-Policy: same-origin` + `Access-Control-Allow-Origin: *`).
+  - Workspace version synchronized to `2.7.4` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy` `0.0.1` untouched per Redline #6; 4 `inherited/*` untouched per Redline #1), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json`.
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations; packaged binaries verified in GitHub Actions release pipeline).

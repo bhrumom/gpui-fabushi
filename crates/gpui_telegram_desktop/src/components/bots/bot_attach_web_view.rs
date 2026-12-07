@@ -192,6 +192,18 @@ pub enum BotWebViewPendingAction {
     ExpandFromFloatingPip,
     FloatInActiveChat,
     DockToSidePanel,
+    SwitchToOnlineMode {
+        bot_username: String,
+        short_name: String,
+        web_url: Option<String>,
+    },
+    SwitchToOfflineFapp {
+        app_id: String,
+    },
+    InstallAndSwitchOfflineFapp {
+        app_id: String,
+        version: String,
+    },
     WebMcpResponseReady(MiniAppWebMcpResponse),
     FappShellAction(HostShellAction),
 }
@@ -289,6 +301,14 @@ pub struct BotAttachWebView {
     pub active_fapp_id: Option<String>,
     /// `true` when running an installed `.fapp` offline via `fabushi-app://` + `fabushi.host.v1`.
     pub fapp_offline_mode: bool,
+    /// Optional paired online web URL for switching an offline `.fapp` to online mode.
+    pub online_fallback_url: Option<String>,
+    /// Optional paired `.fapp` package ID when an online Mini App also has an offline `.fapp`.
+    pub paired_fapp_app_id: Option<String>,
+    /// Optional paired `.fapp` version string for on-demand installation from an online Mini App.
+    pub paired_fapp_version: Option<String>,
+    /// `true` when `paired_fapp_app_id` is currently installed locally.
+    pub paired_fapp_installed: bool,
     /// Shared Layer-1 `.fapp` host backing verified assets and `fabushi.host.v1` JSON-RPC dispatch.
     pub fapp_host: Option<Arc<DesktopFappHost>>,
     /// Latest `fabushi.host.v1` JSON-RPC response dispatched by this view (inspectable in headless tests).
@@ -383,6 +403,10 @@ impl BotAttachWebView {
             cached_page_url: None,
             active_fapp_id: None,
             fapp_offline_mode: false,
+            online_fallback_url: None,
+            paired_fapp_app_id: None,
+            paired_fapp_version: None,
+            paired_fapp_installed: false,
             fapp_host: None,
             last_fapp_rpc_response: None,
             #[cfg(target_os = "macos")]
@@ -470,6 +494,10 @@ impl BotAttachWebView {
         self.app_id = Some(spec.app_id.clone());
         self.active_fapp_id = Some(spec.app_id.clone());
         self.fapp_offline_mode = true;
+        self.online_fallback_url = spec.fallback_web_url.clone();
+        self.paired_fapp_app_id = Some(spec.app_id.clone());
+        self.paired_fapp_version = Some(spec.version.clone());
+        self.paired_fapp_installed = true;
         self.fapp_host = Some(host);
         self.bot_username = spec.compat_bot_username.clone();
         self.launching_short_name = spec.compat_short_name.clone();
@@ -924,6 +952,10 @@ impl BotAttachWebView {
         self.app_id = None;
         self.active_fapp_id = None;
         self.fapp_offline_mode = false;
+        self.online_fallback_url = None;
+        self.paired_fapp_app_id = None;
+        self.paired_fapp_version = None;
+        self.paired_fapp_installed = false;
         self.last_fapp_rpc_response = None;
         self.launching_short_name.clear();
         self.last_load_error = None;
@@ -946,6 +978,10 @@ impl BotAttachWebView {
         self.app_id = None;
         self.active_fapp_id = None;
         self.fapp_offline_mode = false;
+        self.online_fallback_url = None;
+        self.paired_fapp_app_id = None;
+        self.paired_fapp_version = None;
+        self.paired_fapp_installed = false;
         self.last_fapp_rpc_response = None;
         self.bot_id = 0;
         self.bot_username.clear();
@@ -1940,6 +1976,14 @@ impl BotAttachWebView {
                             self.last_load_error = None;
                             changed = true;
                         }
+                    }
+                    WkWebViewEvent::FabushiHostRpc { request_json } => {
+                        self.handle_fabushi_host_rpc_json(&request_json);
+                        changed = true;
+                    }
+                    WkWebViewEvent::FabushiAppCrashed { reason, .. } => {
+                        self.handle_bridge_event("__fabushi_app_crashed", &reason);
+                        changed = true;
                     }
                     _ => {}
                 }

@@ -246,6 +246,17 @@ unsafe fn build_classes() {
                 );
 
                 decl.add_method(
+                    sel!(mouseDownCanMoveWindow),
+                    no as extern "C" fn(&Object, Sel) -> BOOL,
+                );
+
+                decl.add_method(
+                    sel!(_opaqueRectForWindowMoveWhenInTitlebar),
+                    opaque_rect_for_window_move_when_in_titlebar
+                        as extern "C" fn(&Object, Sel) -> NSRect,
+                );
+
+                decl.add_method(
                     sel!(characterIndexForPoint:),
                     character_index_for_point as extern "C" fn(&Object, Sel, NSPoint) -> u64,
                 );
@@ -418,10 +429,27 @@ struct MacWindowState {
     select_next_tab_callback: Option<Box<dyn FnMut()>>,
     select_previous_tab_callback: Option<Box<dyn FnMut()>>,
     toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
+    hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+    pending_window_drag_event: Option<id>,
+    pending_window_drag_origin: Option<Point<Pixels>>,
     activated_least_once: bool,
 }
 
+impl Drop for MacWindowState {
+    fn drop(&mut self) {
+        self.clear_pending_window_drag();
+    }
+}
+
 impl MacWindowState {
+    fn clear_pending_window_drag(&mut self) {
+        self.pending_window_drag_origin = None;
+        if let Some(ev) = self.pending_window_drag_event.take() {
+            unsafe {
+                let _: () = msg_send![ev, release];
+            }
+        }
+    }
     fn move_traffic_light(&self) {
         if let Some(traffic_light_position) = self.traffic_light_position {
             if self.is_fullscreen() {
@@ -724,6 +752,9 @@ impl MacWindow {
                 select_next_tab_callback: None,
                 select_previous_tab_callback: None,
                 toggle_tab_bar_callback: None,
+                hit_test_window_control_callback: None,
+                pending_window_drag_event: None,
+                pending_window_drag_origin: None,
                 activated_least_once: false,
             })));
 
@@ -1406,7 +1437,11 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().close_callback = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(
+        &self,
+        callback: Box<dyn FnMut() -> Option<WindowControlArea>>,
+    ) {
+        self.0.as_ref().lock().hit_test_window_control_callback = Some(callback);
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
@@ -1498,51 +1533,84 @@ impl PlatformWindow for MacWindow {
             .detach()
     }
 
+    fn start_window_move(&self) {
+        let (native_window, event_to_use) = {
+            let mut lock = self.0.lock();
+            if lock.is_fullscreen() {
+                lock.clear_pending_window_drag();
+                return;
+            }
+            lock.synthetic_drag_counter += 1;
+            let ev = lock.pending_window_drag_event.take();
+            lock.pending_window_drag_origin = None;
+            (lock.native_window, ev)
+        };
+        unsafe {
+            let is_movable: BOOL = msg_send![native_window, isMovable];
+            if is_movable == YES {
+                if let Some(ev) = event_to_use {
+                    let _: () = msg_send![native_window, performWindowDragWithEvent: ev];
+                    let _: () = msg_send![ev, release];
+                    return;
+                }
+                let current_ev: id = msg_send![native_window, currentEvent];
+                if !current_ev.is_null() {
+                    let _: () = msg_send![native_window, performWindowDragWithEvent: current_ev];
+                }
+            } else if let Some(ev) = event_to_use {
+                let _: () = msg_send![ev, release];
+            }
+        }
+    }
+
     fn titlebar_double_click(&self) {
         let this = self.0.lock();
-        let window = this.native_window;
-        this.executor
-            .spawn(async move {
-                unsafe {
-                    let defaults: id = NSUserDefaults::standardUserDefaults();
-                    let domain = NSString::alloc(nil).init_str("NSGlobalDomain");
-                    let key = NSString::alloc(nil).init_str("AppleActionOnDoubleClick");
+        perform_titlebar_double_click(this.native_window, &this.executor);
+    }
+}
 
-                    let dict: id = msg_send![defaults, persistentDomainForName: domain];
-                    let action: id = if !dict.is_null() {
-                        msg_send![dict, objectForKey: key]
-                    } else {
-                        nil
-                    };
+fn perform_titlebar_double_click(window: id, executor: &ForegroundExecutor) {
+    executor
+        .spawn(async move {
+            unsafe {
+                let defaults: id = NSUserDefaults::standardUserDefaults();
+                let domain = NSString::alloc(nil).init_str("NSGlobalDomain");
+                let key = NSString::alloc(nil).init_str("AppleActionOnDoubleClick");
 
-                    let action_str = if !action.is_null() {
-                        CStr::from_ptr(NSString::UTF8String(action)).to_string_lossy()
-                    } else {
-                        "".into()
-                    };
+                let dict: id = msg_send![defaults, persistentDomainForName: domain];
+                let action: id = if !dict.is_null() {
+                    msg_send![dict, objectForKey: key]
+                } else {
+                    nil
+                };
 
-                    match action_str.as_ref() {
-                        "None" => {
-                            // "Do Nothing" selected, so do no action
-                        }
-                        "Minimize" => {
-                            window.miniaturize_(nil);
-                        }
-                        "Maximize" => {
-                            window.zoom_(nil);
-                        }
-                        "Fill" => {
-                            // There is no documented API for "Fill" action, so we'll just zoom the window
-                            window.zoom_(nil);
-                        }
-                        _ => {
-                            window.zoom_(nil);
-                        }
+                let action_str = if !action.is_null() {
+                    CStr::from_ptr(NSString::UTF8String(action)).to_string_lossy()
+                } else {
+                    "".into()
+                };
+
+                match action_str.as_ref() {
+                    "None" => {
+                        // "Do Nothing" selected, so do no action
+                    }
+                    "Minimize" => {
+                        window.miniaturize_(nil);
+                    }
+                    "Maximize" => {
+                        window.zoom_(nil);
+                    }
+                    "Fill" => {
+                        // There is no documented API for "Fill" action, so we'll just zoom the window
+                        window.zoom_(nil);
+                    }
+                    _ => {
+                        window.zoom_(nil);
                     }
                 }
-            })
-            .detach();
-    }
+            }
+        })
+        .detach();
 }
 
 impl rwh::HasWindowHandle for MacWindow {
@@ -1604,6 +1672,20 @@ unsafe fn drop_window_state(object: &Object) {
 
 extern "C" fn yes(_: &Object, _: Sel) -> BOOL {
     YES
+}
+
+extern "C" fn no(_: &Object, _: Sel) -> BOOL {
+    NO
+}
+
+extern "C" fn opaque_rect_for_window_move_when_in_titlebar(this: &Object, _: Sel) -> NSRect {
+    unsafe {
+        let raw: *mut c_void = *this.get_ivar(WINDOW_STATE_IVAR);
+        if !raw.is_null() && get_window_state(this).lock().transparent_titlebar {
+            return msg_send![this, bounds];
+        }
+    }
+    NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.))
 }
 
 extern "C" fn dealloc_window(this: &Object, _: Sel) {
@@ -1896,10 +1978,98 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
             _ => {}
         }
 
-        if let Some(mut callback) = lock.event_callback.take() {
+        let left_down_info = match &event {
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count,
+                modifiers,
+                ..
+            }) => Some((*position, *click_count, modifiers.control)),
+            _ => None,
+        };
+        let left_drag_pos = match &event {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                pressed_button: Some(MouseButton::Left),
+                position,
+                ..
+            }) => Some(*position),
+            _ => None,
+        };
+        let is_mouse_up = matches!(event, PlatformInput::MouseUp(_));
+
+        let dispatch_result = if let Some(mut callback) = lock.event_callback.take() {
             drop(lock);
-            callback(event);
+            let res = callback(event);
             window_state.lock().event_callback = Some(callback);
+            res
+        } else {
+            return;
+        };
+
+        if is_mouse_up {
+            window_state.lock().clear_pending_window_drag();
+            return;
+        }
+
+        if let Some((pos, click_count, has_control)) = left_down_info {
+            let mut lock = window_state.lock();
+            lock.clear_pending_window_drag();
+            if dispatch_result.propagate && !dispatch_result.default_prevented && !has_control {
+                let mut hit_test_cb = lock.hit_test_window_control_callback.take();
+                drop(lock);
+                let control_area = hit_test_cb.as_mut().and_then(|cb| cb());
+                let mut lock = window_state.lock();
+                lock.hit_test_window_control_callback = hit_test_cb;
+                if control_area == Some(WindowControlArea::Drag) {
+                    if click_count == 2 {
+                        perform_titlebar_double_click(lock.native_window, &lock.executor);
+                    } else if click_count == 1 && !lock.is_fullscreen() && !native_event.is_null() {
+                        let retained: id = unsafe { msg_send![native_event, retain] };
+                        lock.pending_window_drag_event = Some(retained);
+                        lock.pending_window_drag_origin = Some(pos);
+                    }
+                }
+            }
+            return;
+        }
+
+        if let Some(pos) = left_drag_pos {
+            let drag_action = {
+                let mut lock = window_state.lock();
+                if !dispatch_result.propagate || dispatch_result.default_prevented {
+                    lock.clear_pending_window_drag();
+                    None
+                } else if let Some(origin) = lock.pending_window_drag_origin {
+                    let moved = (pos.x.0 - origin.x.0).abs() >= 2.0
+                        || (pos.y.0 - origin.y.0).abs() >= 2.0;
+                    if moved && !lock.is_fullscreen() {
+                        lock.pending_window_drag_origin = None;
+                        lock.synthetic_drag_counter += 1;
+                        let ev = lock.pending_window_drag_event.take();
+                        Some((lock.native_window, ev))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((native_window, ev_opt)) = drag_action {
+                unsafe {
+                    let is_movable: BOOL = msg_send![native_window, isMovable];
+                    if is_movable == YES {
+                        let drag_ev = ev_opt.unwrap_or(native_event);
+                        if !drag_ev.is_null() {
+                            let _: () =
+                                msg_send![native_window, performWindowDragWithEvent: drag_ev];
+                        }
+                    }
+                    if let Some(ev) = ev_opt {
+                        let _: () = msg_send![ev, release];
+                    }
+                }
+            }
         }
     }
 }

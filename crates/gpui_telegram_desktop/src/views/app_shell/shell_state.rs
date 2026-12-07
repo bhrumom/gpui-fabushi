@@ -308,6 +308,22 @@ pub struct PendingMiniAppConfirm {
     pub custom_url: Option<String>,
 }
 
+/// Pending dual-mode launch choice modal when a Mini App supports both Online (Web) and Offline (`.fapp`).
+#[derive(Clone, Debug)]
+pub struct PendingMiniAppLaunchChoice {
+    pub title: String,
+    pub description: String,
+    pub bot_username: String,
+    pub short_name: String,
+    pub source_chat_id: Option<u64>,
+    pub launch_mode: MiniAppLaunchMode,
+    pub start_param: Option<String>,
+    pub online_url: Option<String>,
+    pub fapp_app_id: String,
+    pub fapp_version: String,
+    pub fapp_installed: bool,
+}
+
 /// Virtual pre-start bot conversation state before a DB DM chat is created on click of `开始`.
 #[derive(Clone, Debug)]
 pub struct PrestartBotTarget {
@@ -379,6 +395,7 @@ pub struct ShellMiniAppState {
     pub fabushi_bots: Vec<FabushiBotSummaryDto>,
     pub bot_profiles_cache: HashMap<String, BotPublicProfileDto>,
     pub pending_miniapp_confirm: Option<PendingMiniAppConfirm>,
+    pub pending_launch_mode_choice: Option<PendingMiniAppLaunchChoice>,
     pub miniapp_tos_modal_open: bool,
     pub accepted_app_tos_bots: HashSet<u64>,
     pub pending_prestart_bot: Option<PrestartBotTarget>,

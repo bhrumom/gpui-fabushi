@@ -1261,7 +1261,36 @@ impl AppShell {
                     bot_username,
                     short_name,
                 } => {
+                    let active_fapp_id = {
+                        let r = overlay.read(cx);
+                        r.active_fapp_id.clone().or_else(|| {
+                            self.miniapps
+                                .fapp_installed_records
+                                .iter()
+                                .find(|rec| {
+                                    crate::components::bots::fapp_host::fapp_record_matches_miniapp(
+                                        rec,
+                                        &bot_username,
+                                        &short_name,
+                                    )
+                                })
+                                .map(|rec| rec.app_id.clone())
+                        })
+                    };
+                    let was_offline_only = overlay.read(cx).fapp_offline_mode;
                     self.close_miniapp_entity(overlay, cx);
+                    if let Some(fapp_id) = active_fapp_id {
+                        self.handle_fapp_manage_action(
+                            crate::components::bots::fapp_host_ui::FappManageAction::Uninstall {
+                                app_id: fapp_id,
+                                purge_data: false,
+                            },
+                            cx,
+                        );
+                        if was_offline_only {
+                            continue;
+                        }
+                    }
                     let Some(fence) = fence.clone() else {
                         continue;
                     };
@@ -1609,6 +1638,32 @@ impl AppShell {
                     }
                     self.client.send_webmcp_result(resp);
                     cx.notify();
+                }
+                BotWebViewPendingAction::SwitchToOnlineMode {
+                    bot_username,
+                    short_name,
+                    web_url,
+                } => {
+                    self.close_miniapp_entity(overlay, cx);
+                    self.launch_miniapp_online_explicit(
+                        &bot_username,
+                        &short_name,
+                        None,
+                        MiniAppLaunchMode::DirectLink,
+                        None,
+                        web_url,
+                        cx,
+                    );
+                }
+                BotWebViewPendingAction::SwitchToOfflineFapp { app_id } => {
+                    self.close_miniapp_entity(overlay, cx);
+                    let _ = self.launch_installed_fapp_offline(&app_id, cx);
+                }
+                BotWebViewPendingAction::InstallAndSwitchOfflineFapp { app_id, version } => {
+                    self.close_miniapp_entity(overlay, cx);
+                    self.download_and_install_remote_fapp_with_launch(
+                        app_id, version, true, true, cx,
+                    );
                 }
                 BotWebViewPendingAction::FappShellAction(action) => {
                     self.handle_fapp_shell_action(action, cx);

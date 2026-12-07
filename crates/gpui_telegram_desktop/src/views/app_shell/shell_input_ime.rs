@@ -451,6 +451,8 @@ impl AppShell {
             || self.overlays.iv_viewer_overlay.is_some()
             || self.overlays.computer_overlay.is_some()
             || self.miniapps.pending_miniapp_confirm.is_some()
+            || self.miniapps.pending_launch_mode_choice.is_some()
+            || self.miniapps.pending_fapp_permission_diff.is_some()
             || self.miniapps.miniapp_tos_modal_open
             || self
                 .miniapps
@@ -1633,6 +1635,11 @@ impl AppShell {
                 bcx.notify();
             });
             self.miniapps.bot_profile_box = None;
+            return true;
+        }
+        if self.miniapps.pending_launch_mode_choice.is_some() {
+            self.clear_all_ime_preedits(cx);
+            self.miniapps.pending_launch_mode_choice = None;
             return true;
         }
         if self.miniapps.pending_miniapp_confirm.is_some() {

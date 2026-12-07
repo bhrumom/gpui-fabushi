@@ -118,24 +118,13 @@ pub fn builtin_integrations() -> Vec<IntegrationInfo> {
             popular: true,
             methods: vec![
                 ConnectMethod {
-                    id: "device".to_string(),
-                    kind: ConnectMethodKind::OAuth,
-                    label: "Sign in to Fabushi Cloud (Device Code)".to_string(),
-                    description: Some("RFC 8628 device flow with organization workspace scope".to_string()),
-                    mode: Some(OAuthMode::Auto),
+                    id: "session".to_string(),
+                    kind: ConnectMethodKind::External,
+                    label: "Use Current Fabushi Account (Zero-Setup)".to_string(),
+                    description: Some("Automatically binds your signed-in Fabushi session to the hosted AI gateway without separate device sign-in".to_string()),
+                    mode: None,
                     paste: false,
-                    fields: vec![FormField {
-                        id: "server".to_string(),
-                        label: "Server URL".to_string(),
-                        description: None,
-                        field_type: FormFieldType::Text,
-                        required: false,
-                        hidden: true,
-                        default_value: Some(json!("https://connect.ombhrum.com")),
-                        placeholder: None,
-                        options: vec![],
-                        when: None,
-                    }],
+                    fields: vec![],
                     env_vars: vec![],
                     command: vec![],
                 },
@@ -497,6 +486,7 @@ pub fn canonical_integration_id(id: &str) -> &str {
     match id.trim() {
         "openai-chatgpt" => "chatgpt",
         "opencode-console" => "opencode",
+        "fabushi-cloud" => "fabushi",
         other => other,
     }
 }
@@ -515,15 +505,13 @@ pub fn driver_for_integration(id: &str) -> Option<ProviderDriverDescriptor> {
             id: "fabushi".to_string(),
             aliases: vec!["fabushi-cloud".to_string()],
             default_authorize_url: None,
-            default_token_url: Some("https://connect.ombhrum.com/auth/device/token".to_string()),
-            default_device_code_url: Some(
-                "https://connect.ombhrum.com/auth/device/code".to_string(),
-            ),
+            default_token_url: None,
+            default_device_code_url: None,
             default_revoke_url: None,
             default_client_id: Some(FABUSHI_CLI_CLIENT_ID.to_string()),
             uses_dpop: false,
             supports_paste_fallback: false,
-            rotating_refresh_retention: true,
+            rotating_refresh_retention: false,
         },
         "opencode" | "opencode-go" => ProviderDriverDescriptor {
             id: key.clone(),

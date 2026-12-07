@@ -470,6 +470,10 @@ pub struct BillingInvoice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paid_at_ms: Option<i64>,
     pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credited_usd_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_days: Option<u32>,
 }
 
 /// Active or historical subscription state matching V51 `billing_subscriptions`.
@@ -496,7 +500,7 @@ pub struct BillingSubscriptionInfo {
     pub updated_at_ms: i64,
 }
 
-/// Request payload to initiate a subscription or prepaid credit checkout session.
+/// Request payload to initiate a subscription, time-pass, or prepaid credit checkout session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckoutRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -514,6 +518,8 @@ pub struct CheckoutRequest {
     pub cancel_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_days: Option<u32>,
 }
 
 /// Response returned after creating a multi-rail checkout session or payment order.
@@ -535,6 +541,67 @@ pub struct CheckoutResponse {
     pub qr_code_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_string: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoice_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credited_usd_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cny_per_usd_fen: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_url: Option<String>,
+}
+
+/// Runtime availability and capability flags for a server-configured payment rail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentRailAvailability {
+    pub rail: BillingPaymentRail,
+    pub configured: bool,
+    pub supports_subscription: bool,
+    pub supports_credits: bool,
+    pub supports_time_pass: bool,
+    pub default_currency: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Dynamic hosted model catalog entry shared between server inference gateway and clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedModelDescriptor {
+    pub model_id: String,
+    pub vendor: String,
+    pub display_name: String,
+    pub tier: String,
+    #[serde(default)]
+    pub is_free: bool,
+    #[serde(default)]
+    pub included_in_go: bool,
+    #[serde(default)]
+    pub available: bool,
+    pub input_per_million_micros: i64,
+    pub output_per_million_micros: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_monthly_cap_micros: Option<i64>,
+    #[serde(default)]
+    pub context_window: u64,
+}
+
+/// Pollable order & invoice settlement status returned by `GET /api/v1/billing/orders/{order_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderStatusResponse {
+    pub order_id: String,
+    pub invoice_id: String,
+    pub status: String,
+    pub rail: BillingPaymentRail,
+    pub currency: String,
+    pub total_micros: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credited_usd_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<BillingPlanId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<i64>,
 }
@@ -574,6 +641,18 @@ pub struct BillingSummary {
     pub invoices: Vec<BillingInvoice>,
     #[serde(default)]
     pub catalog: Vec<PlanCatalogEntry>,
+    #[serde(default)]
+    pub available_rails: Vec<PaymentRailAvailability>,
+    #[serde(default)]
+    pub cny_per_usd_fen: i64,
+    #[serde(default)]
+    pub hosted_gateway_ready: bool,
+    #[serde(default)]
+    pub hosted_models_count: u32,
+    #[serde(default)]
+    pub free_daily_requests_used: u32,
+    #[serde(default)]
+    pub free_daily_requests_limit: u32,
 }
 
 /// Request payload to redeem a promotional plan-days or credit grant code.

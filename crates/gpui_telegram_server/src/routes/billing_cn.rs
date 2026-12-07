@@ -41,16 +41,12 @@ fn format_micros_decimal_2(micros: i64) -> String {
 
 /// Creates a real RSA2-signed Alipay order & pending `'open'` billing invoice.
 /// Fails closed with `503 alipay_not_configured` if `ALIPAY_PRIVATE_KEY` is missing or malformed.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_alipay_checkout(
     state: &AppState,
     caller: &BillingCaller,
     _req: &CheckoutRequest,
     entry_kind: String,
-    currency: String,
-    subtotal_micros: i64,
-    fee_micros: i64,
-    total_micros: i64,
+    quote: &fabushi_subscription::fx::CheckoutQuote,
 ) -> Response {
     let private_key = match env_non_empty("ALIPAY_PRIVATE_KEY") {
         Some(k) => k,
@@ -68,11 +64,11 @@ pub(crate) async fn create_alipay_checkout(
     let expires_at_ms = now_ms.saturating_add(CHECKOUT_TTL_MS);
     let invoice_id = format!("inv_{}", Uuid::new_v4().simple());
     let order_id = format!("ord_ali_{}", Uuid::new_v4().simple());
-    let amount_str = format_micros_decimal_2(total_micros);
-    let notify_url = format!(
-        "{}/api/v1/billing/webhooks/alipay",
-        state.config.normalized_public_base_url()
-    );
+    let amount_str = format_micros_decimal_2(quote.total_micros);
+    let base_url = state.config.normalized_public_base_url();
+    let notify_url = format!("{base_url}/api/v1/billing/webhooks/alipay");
+    let return_url = format!("{base_url}/billing/success?order_id={order_id}");
+    let poll_url = format!("{base_url}/api/v1/billing/orders/{order_id}");
     let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
     let biz_content = json!({
@@ -90,6 +86,7 @@ pub(crate) async fn create_alipay_checkout(
     params.insert("format".to_string(), "JSON".to_string());
     params.insert("method".to_string(), "alipay.trade.page.pay".to_string());
     params.insert("notify_url".to_string(), notify_url);
+    params.insert("return_url".to_string(), return_url);
     params.insert("sign_type".to_string(), "RSA2".to_string());
     params.insert("timestamp".to_string(), timestamp);
     params.insert("version".to_string(), "1.0".to_string());
@@ -119,16 +116,18 @@ pub(crate) async fn create_alipay_checkout(
         entry_kind,
         rail: BillingPaymentRail::Alipay,
         external_invoice_id: None,
-        currency: currency.clone(),
-        subtotal_micros,
-        fee_micros,
-        total_micros,
+        currency: quote.currency.clone(),
+        subtotal_micros: quote.subtotal_micros,
+        fee_micros: quote.fee_micros,
+        total_micros: quote.total_micros,
         status: "open".to_string(),
         pdf_url: None,
         receipt_url: None,
         due_at_ms: Some(expires_at_ms),
         paid_at_ms: None,
         created_at_ms: now_ms,
+        credited_usd_micros: quote.credited_usd_micros,
+        duration_days: quote.duration_days,
     };
     if let Err(e) = state.db.billing_create_invoice(&invoice) {
         return map_telegram_err(e);
@@ -137,19 +136,23 @@ pub(crate) async fn create_alipay_checkout(
     (
         StatusCode::OK,
         Json(CheckoutResponse {
-            checkout_id: invoice_id,
+            checkout_id: invoice_id.clone(),
             order_id,
             rail: BillingPaymentRail::Alipay,
             status: "open".to_string(),
-            currency,
-            subtotal_micros,
-            fee_micros,
-            total_micros,
-            checkout_url: Some(checkout_url),
+            currency: quote.currency.clone(),
+            subtotal_micros: quote.subtotal_micros,
+            fee_micros: quote.fee_micros,
+            total_micros: quote.total_micros,
+            checkout_url: Some(checkout_url.clone()),
             client_secret: None,
-            qr_code_url: None,
+            qr_code_url: Some(checkout_url),
             order_string: Some(order_string),
             expires_at_ms: Some(expires_at_ms),
+            invoice_id: Some(invoice_id),
+            credited_usd_micros: quote.credited_usd_micros,
+            cny_per_usd_fen: quote.cny_per_usd_fen,
+            poll_url: Some(poll_url),
         }),
     )
         .into_response()
@@ -287,6 +290,13 @@ pub async fn alipay_billing_webhook(
         }
         Err(e) => return map_telegram_err(e),
     };
+    if invoice.rail != BillingPaymentRail::Alipay {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "rail_mismatch",
+            "Invoice was not issued for Alipay checkout",
+        );
+    }
 
     let total_amount = match params
         .get("total_amount")
@@ -361,31 +371,38 @@ pub async fn alipay_billing_webhook(
         BillingPaymentRail::Alipay,
         now_ms,
     ) {
-        Ok((is_fresh, fulfilled)) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "status": "success",
-                "deduplicated": !is_fresh,
-                "invoice_id": fulfilled.invoice_id,
-            })),
-        )
-            .into_response(),
+        Ok((is_fresh, fulfilled)) => {
+            if is_fresh {
+                crate::routes::billing::broadcast_billing_update(
+                    &state,
+                    &fulfilled.workspace_id,
+                    "alipay_paid",
+                    fulfilled.order_id.as_deref(),
+                    Some(&fulfilled.invoice_id),
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "status": "success",
+                    "deduplicated": !is_fresh,
+                    "invoice_id": fulfilled.invoice_id,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => map_telegram_err(e),
     }
 }
 
 /// Creates a WeChat Pay v3 Native checkout order signed with RSA-SHA256 and persists an `'open'` invoice.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_wechat_checkout(
     state: &AppState,
     caller: &BillingCaller,
     _req: &CheckoutRequest,
     entry_kind: String,
-    currency: String,
-    subtotal_micros: i64,
-    fee_micros: i64,
-    total_micros: i64,
+    quote: &fabushi_subscription::fx::CheckoutQuote,
 ) -> Response {
     let mch_id = match env_non_empty("WECHAT_MCH_ID") {
         Some(v) => v,
@@ -415,11 +432,10 @@ pub(crate) async fn create_wechat_checkout(
     let expires_at_ms = now_ms.saturating_add(CHECKOUT_TTL_MS);
     let invoice_id = format!("inv_{}", Uuid::new_v4().simple());
     let order_id = format!("ord_wx_{}", Uuid::new_v4().simple());
-    let total_fen = ((total_micros + 5_000) / 10_000).max(1);
-    let notify_url = format!(
-        "{}/api/v1/billing/webhooks/wechat",
-        state.config.normalized_public_base_url()
-    );
+    let total_fen = ((quote.total_micros + 5_000) / 10_000).max(1);
+    let base_url = state.config.normalized_public_base_url();
+    let notify_url = format!("{base_url}/api/v1/billing/webhooks/wechat");
+    let poll_url = format!("{base_url}/api/v1/billing/orders/{order_id}");
 
     let req_body = json!({
         "appid": app_id,
@@ -427,7 +443,7 @@ pub(crate) async fn create_wechat_checkout(
         "description": format!("Fabushi AI Billing - {entry_kind}"),
         "out_trade_no": order_id,
         "notify_url": notify_url,
-        "amount": { "total": total_fen, "currency": currency, },
+        "amount": { "total": total_fen, "currency": quote.currency, },
     })
     .to_string();
 
@@ -451,7 +467,14 @@ pub(crate) async fn create_wechat_checkout(
     };
 
     let mut qr_code_url = format!("weixin://wxpay/bizpayurl?pr={order_id}");
-    if let Some(api_base) = env_non_empty("WECHAT_API_BASE") {
+    let wechat_api_base = env_non_empty("WECHAT_API_BASE").or_else(|| {
+        if crate::routes::billing::env_bool("WECHAT_USE_LIVE_API") {
+            Some("https://api.mch.weixin.qq.com".to_string())
+        } else {
+            None
+        }
+    });
+    if let Some(api_base) = wechat_api_base {
         let auth_header = format!(
             "WECHATPAY2-SHA256-RSA2048 mchid=\"{mch_id}\",nonce_str=\"{nonce}\",signature=\"{signature}\",timestamp=\"{now_secs}\",serial_no=\"{serial_no}\""
         );
@@ -497,16 +520,18 @@ pub(crate) async fn create_wechat_checkout(
         entry_kind,
         rail: BillingPaymentRail::Wechat,
         external_invoice_id: None,
-        currency: currency.clone(),
-        subtotal_micros,
-        fee_micros,
-        total_micros,
+        currency: quote.currency.clone(),
+        subtotal_micros: quote.subtotal_micros,
+        fee_micros: quote.fee_micros,
+        total_micros: quote.total_micros,
         status: "open".to_string(),
         pdf_url: None,
         receipt_url: None,
         due_at_ms: Some(expires_at_ms),
         paid_at_ms: None,
         created_at_ms: now_ms,
+        credited_usd_micros: quote.credited_usd_micros,
+        duration_days: quote.duration_days,
     };
     if let Err(e) = state.db.billing_create_invoice(&invoice) {
         return map_telegram_err(e);
@@ -515,19 +540,23 @@ pub(crate) async fn create_wechat_checkout(
     (
         StatusCode::OK,
         Json(CheckoutResponse {
-            checkout_id: invoice_id,
+            checkout_id: invoice_id.clone(),
             order_id,
             rail: BillingPaymentRail::Wechat,
             status: "open".to_string(),
-            currency,
-            subtotal_micros,
-            fee_micros,
-            total_micros,
+            currency: quote.currency.clone(),
+            subtotal_micros: quote.subtotal_micros,
+            fee_micros: quote.fee_micros,
+            total_micros: quote.total_micros,
             checkout_url: None,
             client_secret: None,
             qr_code_url: Some(qr_code_url),
             order_string: None,
             expires_at_ms: Some(expires_at_ms),
+            invoice_id: Some(invoice_id),
+            credited_usd_micros: quote.credited_usd_micros,
+            cny_per_usd_fen: quote.cny_per_usd_fen,
+            poll_url: Some(poll_url),
         }),
     )
         .into_response()
@@ -759,6 +788,13 @@ pub async fn wechat_billing_webhook(
         }
         Err(e) => return map_telegram_err(e),
     };
+    if invoice.rail != BillingPaymentRail::Wechat {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "rail_mismatch",
+            "Invoice was not issued for WeChat Pay checkout",
+        );
+    }
     let Some(paid_fen) = tx_json.pointer("/amount/total").and_then(|v| v.as_i64()) else {
         return err_resp(
             StatusCode::BAD_REQUEST,
@@ -766,6 +802,20 @@ pub async fn wechat_billing_webhook(
             "Decrypted WeChat transaction missing required amount.total",
         );
     };
+    if let Some(wx_cur) = tx_json
+        .pointer("/amount/currency")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !wx_cur.eq_ignore_ascii_case(&invoice.currency) {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "currency_mismatch",
+                "WeChat amount.currency does not match invoice currency",
+            );
+        }
+    }
     let expected_fen = invoice.total_micros.saturating_add(5_000) / 10_000;
     if paid_fen != expected_fen {
         return err_resp(
@@ -793,16 +843,27 @@ pub async fn wechat_billing_webhook(
         BillingPaymentRail::Wechat,
         now_ms,
     ) {
-        Ok((is_fresh, fulfilled)) => (
-            StatusCode::OK,
-            Json(json!({
-                "code": "SUCCESS",
-                "message": "OK",
-                "deduplicated": !is_fresh,
-                "invoice_id": fulfilled.invoice_id,
-            })),
-        )
-            .into_response(),
+        Ok((is_fresh, fulfilled)) => {
+            if is_fresh {
+                crate::routes::billing::broadcast_billing_update(
+                    &state,
+                    &fulfilled.workspace_id,
+                    "wechat_paid",
+                    fulfilled.order_id.as_deref(),
+                    Some(&fulfilled.invoice_id),
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "code": "SUCCESS",
+                    "message": "OK",
+                    "deduplicated": !is_fresh,
+                    "invoice_id": fulfilled.invoice_id,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => map_telegram_err(e),
     }
 }
@@ -1040,13 +1101,13 @@ pub async fn iap_verify(
         );
     };
 
-    let (entry_kind, amount_micros) = match fulfillment_kind {
+    let (entry_kind, amount_micros, credited_usd_micros) = match fulfillment_kind {
         IapFulfillmentKind::Subscription(plan, seats) => {
             let price = fabushi_subscription::catalog::subscription_price_usd_micros(plan, seats)
                 .unwrap_or(10 * MICROS_PER_USD);
-            (format!("subscription:{}:{seats}", plan.as_str()), price)
+            (format!("subscription:{}:{seats}", plan.as_str()), price, None)
         }
-        IapFulfillmentKind::Credits(micros) => ("Balance top-up".to_string(), micros),
+        IapFulfillmentKind::Credits(micros) => ("Balance top-up".to_string(), micros, Some(micros)),
     };
 
     let invoice_id = format!("inv_{}", Uuid::new_v4().simple());
@@ -1067,6 +1128,8 @@ pub async fn iap_verify(
         due_at_ms: None,
         paid_at_ms: None,
         created_at_ms: now_ms,
+        credited_usd_micros,
+        duration_days: None,
     };
 
     match state.db.billing_record_iap_and_fulfill_atomic(
@@ -1087,18 +1150,27 @@ pub async fn iap_verify(
             })),
         )
             .into_response(),
-        Ok((true, Some(fulfilled))) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "deduplicated": false,
-                "provider": provider_tag,
-                "transaction_id": tx_id,
-                "product_id": product_id,
-                "invoice": fulfilled,
-            })),
-        )
-            .into_response(),
+        Ok((true, Some(fulfilled))) => {
+            crate::routes::billing::broadcast_billing_update(
+                &state,
+                &fulfilled.workspace_id,
+                "iap_paid",
+                fulfilled.order_id.as_deref(),
+                Some(&fulfilled.invoice_id),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "deduplicated": false,
+                    "provider": provider_tag,
+                    "transaction_id": tx_id,
+                    "product_id": product_id,
+                    "invoice": fulfilled,
+                })),
+            )
+                .into_response()
+        }
         Ok((true, None)) => err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             "iap_fulfillment_error",

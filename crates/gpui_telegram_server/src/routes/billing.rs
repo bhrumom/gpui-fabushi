@@ -12,15 +12,18 @@ use fabushi_subscription::api_keys::{
     API_KEY_PREFIX, check_api_key_access, is_valid_api_key_format,
 };
 use fabushi_subscription::catalog::{
-    MICROS_PER_USD, ModelCostOverride, calculate_topup_fee_micros, model_catalog, plan_catalog,
-    plan_entry, subscription_price_usd_micros,
+    MICROS_PER_USD, ModelCostOverride, model_catalog, plan_catalog, plan_entry,
 };
 use fabushi_subscription::csv_export::format_usage_csv;
+use fabushi_subscription::fx::{CheckoutQuote, cny_per_usd_fen_from_env};
+use fabushi_subscription::payments::wechat::WECHAT_API_V3_KEY_LEN;
+use fabushi_subscription::routing::HostedRoutingPool;
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::{
     ApiKeyAccountKind, ApiKeyPermissionLevel, ApiKeyResourceScope, AutoRechargeRule,
     BillingPaymentRail, BillingPlanId, BudgetAudienceType, BudgetCoverage, BudgetPer, BudgetScope,
-    CheckoutRequest, CheckoutResponse, RedeemCodeRequest, ScopedApiKey,
+    CheckoutRequest, CheckoutResponse, OrderStatusResponse, PaymentRailAvailability,
+    RedeemCodeRequest, ScopedApiKey,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -28,6 +31,7 @@ use serde_json::json;
 use crate::auth::session_store::TokenVerifyOutcome;
 use crate::db::billing_store::{
     CreateApiKeyInput, CreateBudgetPolicyInput, UpdateBudgetPolicyInput, UpsertByokProviderInput,
+    parse_subscription_entry_kind,
 };
 use crate::routes::billing_cn::{
     alipay_billing_webhook, create_alipay_checkout, create_wechat_checkout, iap_verify,
@@ -55,6 +59,65 @@ pub(crate) fn env_non_empty(var: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn env_bool(var: &str) -> bool {
+    env_non_empty(var).is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Broadcasts a lightweight protocol-compatible WebSocket billing update notification to all active
+/// members (including owner) of `workspace_id` using `UpdateEvent::BotActivityChanged` with
+/// `chat_id = ChatId(0)` and `state = "billing_updated:<reason>"`.
+pub(crate) fn broadcast_billing_update(
+    state: &AppState,
+    workspace_id: &str,
+    reason: &str,
+    order_id: Option<&str>,
+    invoice_id: Option<&str>,
+) {
+    let recipients = state
+        .db
+        .billing_workspace_member_user_ids(workspace_id)
+        .unwrap_or_default();
+    if recipients.is_empty() {
+        return;
+    }
+    let ws_opt = state.db.billing_get_workspace(workspace_id).ok().flatten();
+    let plan_tier = ws_opt
+        .as_ref()
+        .map(|w| w.plan_tier.as_str())
+        .unwrap_or("free");
+    let credit_balance_micros = ws_opt
+        .as_ref()
+        .map(|w| w.credit_balance_micros)
+        .unwrap_or(0);
+    let detail_json = json!({
+        "workspace_id": workspace_id,
+        "reason": reason,
+        "plan_tier": plan_tier,
+        "credit_balance_micros": credit_balance_micros,
+        "order_id": order_id,
+        "invoice_id": invoice_id,
+        "timestamp_ms": chrono::Utc::now().timestamp_millis(),
+    })
+    .to_string();
+    let state_tag = format!("billing_updated:{reason}");
+    for uid in recipients {
+        let ev = gpui_telegram_proto::sync::UpdateEvent::BotActivityChanged {
+            chat_id: gpui_telegram_core::types::ChatId(0),
+            bot_user_id: uid,
+            state: state_tag.clone(),
+            detail: Some(detail_json.clone()),
+        };
+        state
+            .gateway_hub
+            .broadcast_to_user(uid, gpui_telegram_proto::ws::WsServerFrame::Update(ev));
+    }
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -258,6 +321,7 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/billing/plans", get(get_plans))
         .route("/api/v1/billing/summary", get(get_summary))
+        .route("/api/v1/billing/orders/{order_id}", get(get_order_status))
         .route(
             "/api/v1/billing/checkout/subscription",
             post(checkout_subscription),
@@ -316,6 +380,122 @@ pub fn router() -> Router<Arc<AppState>> {
         )
 }
 
+/// Computes live server-side payment rail availability & capability descriptors from env config.
+pub(crate) fn compute_available_rails() -> Vec<PaymentRailAvailability> {
+    let stripe_key = env_non_empty("STRIPE_SECRET_KEY");
+    let stripe_wh = env_non_empty("STRIPE_WEBHOOK_SECRET");
+    let stripe_configured = stripe_key.is_some() && stripe_wh.is_some();
+    let stripe_note = if stripe_configured {
+        if stripe_key.as_deref().is_some_and(|k| k.starts_with("sk_live_")) {
+            Some("Live mode (cards, Link; one-time Alipay/WeChat)".to_string())
+        } else {
+            Some("Test mode configured".to_string())
+        }
+    } else {
+        Some("Set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET".to_string())
+    };
+
+    let alipay_configured =
+        env_non_empty("ALIPAY_PRIVATE_KEY").is_some() && env_non_empty("ALIPAY_PUBLIC_KEY").is_some();
+    let alipay_note = if alipay_configured {
+        Some("CNY direct RSA2 checkout & time passes".to_string())
+    } else {
+        Some("Set ALIPAY_PRIVATE_KEY and ALIPAY_PUBLIC_KEY".to_string())
+    };
+
+    let wechat_configured = env_non_empty("WECHAT_MCH_ID").is_some()
+        && env_non_empty("WECHAT_PRIVATE_KEY").is_some()
+        && env_non_empty("WECHAT_API_V3_KEY").is_some_and(|k| k.len() == WECHAT_API_V3_KEY_LEN)
+        && env_non_empty("WECHAT_PLATFORM_PUBLIC_KEY").is_some();
+    let wechat_live = env_non_empty("WECHAT_API_BASE").is_some() || env_bool("WECHAT_USE_LIVE_API");
+    let wechat_note = if wechat_configured {
+        if wechat_live {
+            Some("CNY Native QR live API enabled".to_string())
+        } else {
+            Some("CNY Native QR configured (test/offline QR mode)".to_string())
+        }
+    } else {
+        Some("Set WECHAT_MCH_ID, WECHAT_PRIVATE_KEY, WECHAT_API_V3_KEY, WECHAT_PLATFORM_PUBLIC_KEY".to_string())
+    };
+
+    let apple_iap_configured = env_non_empty("APPLE_IAP_PUBLIC_KEY").is_some();
+    let google_play_configured = env_non_empty("GOOGLE_PLAY_PUBLIC_KEY").is_some();
+
+    vec![
+        PaymentRailAvailability {
+            rail: BillingPaymentRail::Stripe,
+            configured: stripe_configured,
+            supports_subscription: true,
+            supports_credits: true,
+            supports_time_pass: true,
+            default_currency: "USD".to_string(),
+            note: stripe_note,
+        },
+        PaymentRailAvailability {
+            rail: BillingPaymentRail::Alipay,
+            configured: alipay_configured,
+            supports_subscription: false,
+            supports_credits: true,
+            supports_time_pass: true,
+            default_currency: "CNY".to_string(),
+            note: alipay_note,
+        },
+        PaymentRailAvailability {
+            rail: BillingPaymentRail::Wechat,
+            configured: wechat_configured,
+            supports_subscription: false,
+            supports_credits: true,
+            supports_time_pass: true,
+            default_currency: "CNY".to_string(),
+            note: wechat_note,
+        },
+        PaymentRailAvailability {
+            rail: BillingPaymentRail::Credit,
+            configured: true,
+            supports_subscription: true,
+            supports_credits: false,
+            supports_time_pass: true,
+            default_currency: "USD".to_string(),
+            note: Some("Pay subscriptions or 30/90/365d passes from USD credit balance".to_string()),
+        },
+        PaymentRailAvailability {
+            rail: BillingPaymentRail::Redeem,
+            configured: true,
+            supports_subscription: false,
+            supports_credits: true,
+            supports_time_pass: true,
+            default_currency: "USD".to_string(),
+            note: Some("Redeem gift or promo codes for Go passes or USD credits".to_string()),
+        },
+        PaymentRailAvailability {
+            rail: BillingPaymentRail::AppleIap,
+            configured: apple_iap_configured,
+            supports_subscription: true,
+            supports_credits: true,
+            supports_time_pass: false,
+            default_currency: "USD".to_string(),
+            note: if apple_iap_configured {
+                Some("Apple StoreKit 2 JWS verification enabled".to_string())
+            } else {
+                Some("Set APPLE_IAP_PUBLIC_KEY".to_string())
+            },
+        },
+        PaymentRailAvailability {
+            rail: BillingPaymentRail::GooglePlay,
+            configured: google_play_configured,
+            supports_subscription: true,
+            supports_credits: true,
+            supports_time_pass: false,
+            default_currency: "USD".to_string(),
+            note: if google_play_configured {
+                Some("Google Play RSA-SHA256 verification enabled".to_string())
+            } else {
+                Some("Set GOOGLE_PLAY_PUBLIC_KEY".to_string())
+            },
+        },
+    ]
+}
+
 async fn get_plans() -> Response {
     let plans = plan_catalog();
     let models: Vec<_> = model_catalog()
@@ -325,8 +505,10 @@ async fn get_plans() -> Response {
                 "model_id": m.model_id,
                 "vendor": m.vendor,
                 "display_name": m.display_name,
+                "tier": m.tier_label(),
                 "is_free": m.is_free,
                 "included_in_go": m.included_in_go,
+                "context_window": m.context_window,
                 "go_monthly_cap_micros": m.go_monthly_cap_micros,
                 "go_plus_monthly_cap_micros": m.go_plus_monthly_cap_micros,
                 "go_team_monthly_cap_micros": m.go_team_monthly_cap_micros,
@@ -341,9 +523,27 @@ async fn get_plans() -> Response {
         .collect();
     (
         StatusCode::OK,
-        Json(json!({ "plans": plans, "models": models })),
+        Json(json!({
+            "plans": plans,
+            "models": models,
+            "cny_per_usd_fen": cny_per_usd_fen_from_env(),
+            "available_rails": compute_available_rails(),
+        })),
     )
         .into_response()
+}
+
+pub(crate) fn enrich_billing_summary(summary: &mut gpui_telegram_proto::BillingSummary) {
+    let pool = HostedRoutingPool::from_env();
+    let hosted_models_count = pool
+        .hosted_model_descriptors(None)
+        .into_iter()
+        .filter(|m| m.available)
+        .count();
+    summary.available_rails = compute_available_rails();
+    summary.cny_per_usd_fen = cny_per_usd_fen_from_env();
+    summary.hosted_gateway_ready = pool.is_ready();
+    summary.hosted_models_count = u32::try_from(hosted_models_count).unwrap_or(u32::MAX);
 }
 
 async fn get_summary(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
@@ -356,9 +556,75 @@ async fn get_summary(headers: HeaderMap, State(state): State<Arc<AppState>>) -> 
         .db
         .billing_get_summary(&caller.workspace_id, caller.user_id, now_ms)
     {
-        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Ok(mut summary) => {
+            enrich_billing_summary(&mut summary);
+            (StatusCode::OK, Json(summary)).into_response()
+        }
         Err(e) => map_telegram_err(e),
     }
+}
+
+/// `GET /api/v1/billing/orders/{order_id}` — returns pollable payment & fulfillment status scoped
+/// strictly to the authenticated caller's workspace (or admin).
+async fn get_order_status(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Path(order_id): Path<String>,
+) -> Response {
+    let caller = match resolve_billing_caller(&headers, &state, ApiKeyResourceScope::Billing) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let trimmed = order_id.trim();
+    if trimmed.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_order_id",
+            "order_id cannot be empty",
+        );
+    }
+    let mut invoice = match state.db.billing_get_invoice_by_order_id(trimmed) {
+        Ok(Some(inv)) if inv.workspace_id == caller.workspace_id || caller.is_admin => inv,
+        Ok(_) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "order_not_found",
+                "Billing order not found",
+            );
+        }
+        Err(e) => return map_telegram_err(e),
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if invoice.status == "open" && invoice.due_at_ms.is_some_and(|exp| exp <= now_ms) {
+        if invoice.order_id.is_some()
+            && let Ok(false) = state
+                .db
+                .billing_mark_invoice_expired(&invoice.invoice_id, now_ms)
+            && let Ok(Some(fresh)) = state.db.billing_get_invoice_by_order_id(trimmed)
+        {
+            invoice = fresh;
+        }
+        if invoice.status == "open" && invoice.due_at_ms.is_some_and(|exp| exp <= now_ms) {
+            invoice.status = "expired".to_string();
+        }
+    }
+    let plan_id = parse_subscription_entry_kind(&invoice.entry_kind).map(|(p, _, _)| p);
+    let resp = OrderStatusResponse {
+        order_id: invoice
+            .order_id
+            .clone()
+            .unwrap_or_else(|| invoice.invoice_id.clone()),
+        invoice_id: invoice.invoice_id,
+        status: invoice.status,
+        rail: invoice.rail,
+        currency: invoice.currency,
+        total_micros: invoice.total_micros,
+        credited_usd_micros: invoice.credited_usd_micros,
+        plan_id,
+        paid_at_ms: invoice.paid_at_ms,
+        expires_at_ms: invoice.due_at_ms,
+    };
+    (StatusCode::OK, Json(resp)).into_response()
 }
 
 async fn checkout_subscription(
@@ -382,13 +648,68 @@ async fn checkout_subscription(
     };
     let entry = plan_entry(plan_id);
     let seats = req.seat_count.unwrap_or(entry.min_seats);
-    let usd_micros = match subscription_price_usd_micros(plan_id, seats) {
-        Ok(v) => v,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, "invalid_seats", &e.to_string()),
+    let cny_per_usd_fen = cny_per_usd_fen_from_env();
+    let quote = match CheckoutQuote::for_subscription(
+        plan_id,
+        seats,
+        req.duration_days,
+        req.rail,
+        req.currency.as_deref(),
+        cny_per_usd_fen,
+    ) {
+        Ok(q) => q,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, "invalid_checkout", &e.to_string()),
     };
 
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let base_url = state.config.normalized_public_base_url();
     if req.rail == BillingPaymentRail::Credit {
+        if let Some(days) = req.duration_days {
+            return match state.db.billing_purchase_duration_pass_with_credit(
+                &caller.workspace_id,
+                caller.user_id,
+                plan_id,
+                seats,
+                days,
+                quote.total_micros,
+                now_ms,
+            ) {
+                Ok((sub, invoice_id, _new_bal)) => {
+                    broadcast_billing_update(
+                        &state,
+                        &caller.workspace_id,
+                        "credit_time_pass",
+                        Some(&sub.sub_id),
+                        Some(&invoice_id),
+                    );
+                    (
+                        StatusCode::OK,
+                        Json(CheckoutResponse {
+                            checkout_id: sub.sub_id.clone(),
+                            order_id: sub.sub_id,
+                            rail: BillingPaymentRail::Credit,
+                            status: "paid".to_string(),
+                            currency: quote.currency,
+                            subtotal_micros: quote.subtotal_micros,
+                            fee_micros: 0,
+                            total_micros: quote.total_micros,
+                            checkout_url: None,
+                            client_secret: None,
+                            qr_code_url: None,
+                            order_string: None,
+                            expires_at_ms: None,
+                            invoice_id: Some(invoice_id.clone()),
+                            credited_usd_micros: None,
+                            cny_per_usd_fen: None,
+                            poll_url: Some(format!("{base_url}/api/v1/billing/orders/{invoice_id}")),
+                        }),
+                    )
+                        .into_response()
+                }
+                Err(e) => map_pay_with_credit_err(e),
+            };
+        }
+
         return match state.db.billing_pay_subscription_with_credit(
             &caller.workspace_id,
             caller.user_id,
@@ -396,83 +717,67 @@ async fn checkout_subscription(
             seats,
             now_ms,
         ) {
-            Ok((sub, _new_bal)) => (
-                StatusCode::OK,
-                Json(CheckoutResponse {
-                    checkout_id: sub.sub_id.clone(),
-                    order_id: sub.sub_id,
-                    rail: BillingPaymentRail::Credit,
-                    status: "paid".to_string(),
-                    currency: "USD".to_string(),
-                    subtotal_micros: usd_micros,
-                    fee_micros: 0,
-                    total_micros: usd_micros,
-                    checkout_url: None,
-                    client_secret: None,
-                    qr_code_url: None,
-                    order_string: None,
-                    expires_at_ms: None,
-                }),
-            )
-                .into_response(),
+            Ok((sub, _new_bal)) => {
+                broadcast_billing_update(
+                    &state,
+                    &caller.workspace_id,
+                    "pay_with_credit",
+                    Some(&sub.sub_id),
+                    None,
+                );
+                (
+                    StatusCode::OK,
+                    Json(CheckoutResponse {
+                        checkout_id: sub.sub_id.clone(),
+                        order_id: sub.sub_id,
+                        rail: BillingPaymentRail::Credit,
+                        status: "paid".to_string(),
+                        currency: quote.currency,
+                        subtotal_micros: quote.subtotal_micros,
+                        fee_micros: 0,
+                        total_micros: quote.total_micros,
+                        checkout_url: None,
+                        client_secret: None,
+                        qr_code_url: None,
+                        order_string: None,
+                        expires_at_ms: None,
+                        invoice_id: None,
+                        credited_usd_micros: None,
+                        cny_per_usd_fen: None,
+                        poll_url: None,
+                    }),
+                )
+                    .into_response()
+            }
             Err(e) => map_pay_with_credit_err(e),
         };
     }
 
-    let entry_kind = format!("subscription:{}:{seats}", plan_id.as_str());
+    let entry_kind = match req.duration_days {
+        Some(days) => format!("subscription:{}:{seats}:{days}d", plan_id.as_str()),
+        None => format!("subscription:{}:{seats}", plan_id.as_str()),
+    };
     match req.rail {
         BillingPaymentRail::Stripe => {
-            let currency = req.currency.clone().unwrap_or_else(|| "USD".to_string());
+            // Explicit `duration_days` buys a one-time time pass (`mode=payment`, enabling
+            // Alipay/WeChat Pay via Stripe); omitting it starts a recurring monthly subscription
+            // (`mode=subscription`, strictly card & Link only).
+            let is_recurring_subscription = req.duration_days.is_none();
             create_stripe_checkout(
-                &state, &caller, &req, entry_kind, currency, usd_micros, 0, usd_micros, true,
+                &state,
+                &caller,
+                &req,
+                entry_kind,
+                &quote,
+                is_recurring_subscription,
             )
             .await
         }
         BillingPaymentRail::Alipay => {
-            let currency = req.currency.clone().unwrap_or_else(|| "CNY".to_string());
-            let total_micros = if currency.eq_ignore_ascii_case("CNY") {
-                let effective_seats = if entry.per_seat { i64::from(seats) } else { 1 };
-                entry
-                    .monthly_cny_fen
-                    .saturating_mul(effective_seats)
-                    .saturating_mul(10_000)
-            } else {
-                usd_micros
-            };
-            create_alipay_checkout(
-                &state,
-                &caller,
-                &req,
-                entry_kind,
-                currency,
-                total_micros,
-                0,
-                total_micros,
-            )
-            .await
+            create_alipay_checkout(&state, &caller, &req, entry_kind, &quote).await
         }
         BillingPaymentRail::Wechat => {
-            let currency = req.currency.clone().unwrap_or_else(|| "CNY".to_string());
-            let total_micros = if currency.eq_ignore_ascii_case("CNY") {
-                let effective_seats = if entry.per_seat { i64::from(seats) } else { 1 };
-                entry
-                    .monthly_cny_fen
-                    .saturating_mul(effective_seats)
-                    .saturating_mul(10_000)
-            } else {
-                usd_micros
-            };
-            create_wechat_checkout(
-                &state,
-                &caller,
-                &req,
-                entry_kind,
-                currency,
-                total_micros,
-                0,
-                total_micros,
-            )
-            .await
+            create_wechat_checkout(&state, &caller, &req, entry_kind, &quote).await
         }
         other => err_resp(
             StatusCode::BAD_REQUEST,
@@ -501,57 +806,27 @@ async fn checkout_credits(
             );
         }
     };
+    let cny_per_usd_fen = cny_per_usd_fen_from_env();
+    let quote = match CheckoutQuote::for_credits(
+        amount_micros,
+        req.rail,
+        req.currency.as_deref(),
+        cny_per_usd_fen,
+    ) {
+        Ok(q) => q,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, "invalid_checkout", &e.to_string()),
+    };
+
     let entry_kind = "Balance top-up".to_string();
     match req.rail {
         BillingPaymentRail::Stripe => {
-            let fee_micros = match calculate_topup_fee_micros(amount_micros) {
-                Ok(f) => f,
-                Err(e) => {
-                    return err_resp(StatusCode::BAD_REQUEST, "invalid_amount", &e.to_string());
-                }
-            };
-            let total_micros = amount_micros.saturating_add(fee_micros);
-            let currency = req.currency.clone().unwrap_or_else(|| "USD".to_string());
-            create_stripe_checkout(
-                &state,
-                &caller,
-                &req,
-                entry_kind,
-                currency,
-                amount_micros,
-                fee_micros,
-                total_micros,
-                false,
-            )
-            .await
+            create_stripe_checkout(&state, &caller, &req, entry_kind, &quote, false).await
         }
         BillingPaymentRail::Alipay => {
-            let currency = req.currency.clone().unwrap_or_else(|| "USD".to_string());
-            create_alipay_checkout(
-                &state,
-                &caller,
-                &req,
-                entry_kind,
-                currency,
-                amount_micros,
-                0,
-                amount_micros,
-            )
-            .await
+            create_alipay_checkout(&state, &caller, &req, entry_kind, &quote).await
         }
         BillingPaymentRail::Wechat => {
-            let currency = req.currency.clone().unwrap_or_else(|| "USD".to_string());
-            create_wechat_checkout(
-                &state,
-                &caller,
-                &req,
-                entry_kind,
-                currency,
-                amount_micros,
-                0,
-                amount_micros,
-            )
-            .await
+            create_wechat_checkout(&state, &caller, &req, entry_kind, &quote).await
         }
         other => err_resp(
             StatusCode::BAD_REQUEST,
@@ -600,15 +875,24 @@ async fn pay_subscription_with_credit(
         seats,
         now_ms,
     ) {
-        Ok((subscription, credit_balance_micros)) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "subscription": subscription,
-                "credit_balance_micros": credit_balance_micros,
-            })),
-        )
-            .into_response(),
+        Ok((subscription, credit_balance_micros)) => {
+            broadcast_billing_update(
+                &state,
+                &caller.workspace_id,
+                "pay_with_credit",
+                Some(&subscription.sub_id),
+                None,
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "subscription": subscription,
+                    "credit_balance_micros": credit_balance_micros,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => map_pay_with_credit_err(e),
     }
 }
@@ -634,11 +918,20 @@ async fn cancel_subscription(
         .db
         .billing_cancel_subscription(&caller.workspace_id, immediate, now_ms)
     {
-        Ok(Some(sub)) => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "subscription": sub })),
-        )
-            .into_response(),
+        Ok(Some(sub)) => {
+            broadcast_billing_update(
+                &state,
+                &caller.workspace_id,
+                "subscription_canceled",
+                Some(&sub.sub_id),
+                None,
+            );
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "subscription": sub })),
+            )
+                .into_response()
+        }
         Ok(None) => err_resp(
             StatusCode::NOT_FOUND,
             "subscription_not_found",
@@ -734,7 +1027,11 @@ async fn redeem_code(
         .db
         .billing_redeem_code_atomic(caller.user_id, &username, &req.code)
     {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(resp) => {
+            let ws_id = crate::db::billing_store::personal_workspace_id(caller.user_id);
+            broadcast_billing_update(&state, &ws_id, "redeem_code", Some(&resp.code), None);
+            (StatusCode::OK, Json(resp)).into_response()
+        }
         Err(e) => map_telegram_err(e),
     }
 }

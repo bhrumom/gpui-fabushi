@@ -5235,6 +5235,7 @@ impl Render for AppShell {
                     if stage_has_input {
                         this.stage.update(cx, |_, stcx| stcx.notify());
                     }
+                    this.on_window_activated_billing_refresh(cx);
                     if cfg!(target_os = "macos")
                         && !cfg!(test)
                         && std::env::var_os("GPUI_OFFLINE_TEST").is_none()

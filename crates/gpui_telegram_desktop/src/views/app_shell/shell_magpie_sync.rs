@@ -1,15 +1,20 @@
 //! Synchronization and action dispatch between `AppShell`, `SettingsAiProvidersSections`,
 //! `GlobalTasksWorkspace`, and the Magpie backend routes (`/api/v1/hermes/magpie/*`).
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use fabushi_harness::gateway::SubscriptionKind;
 use gpui::{AsyncApp, ClipboardItem, Context, WeakEntity};
-use gpui_telegram_agent::hermes::providers::classify_provider_auth_error_code;
+use gpui_telegram_agent::fabushi_bot::FabushiBotHost;
+use gpui_telegram_agent::hermes::providers::{ProviderConfig, classify_provider_auth_error_code};
 use gpui_telegram_client::net::hermes_client::{
-    MagpieGroupsRequest, MagpieProbeRequest, MagpieSaveProviderRequest, MagpieStateDto,
+    MagpieGroupsRequest, MagpieProbeRequest, MagpieProviderDto, MagpieSaveProviderRequest,
+    MagpieStateDto,
 };
+use gpui_telegram_proto::billing::BillingPlanId;
 
 use crate::i18n::tr_str;
 use crate::views::app_shell::local_subscription_bridge::{
@@ -19,15 +24,16 @@ use crate::views::app_shell::local_subscription_bridge::{
     apply_preferred_provider_to_fabushi_for_user, discover_all_local_subscriptions_in_home,
     discover_local_subscriptions_for_server, enrich_items_with_live_catalog,
     fetch_live_models_catalog_pinned, fetch_models_for_subscription_live_pinned,
-    hydrate_local_subscriptions_into_fabushi_for_user, isolated_slot_dir_for_account_id,
-    refresh_and_activate_provider_or_subscription_pinned,
+    hydrate_local_subscriptions_into_fabushi_for_user, is_provider_router_usable,
+    isolated_slot_dir_for_account_id, refresh_and_activate_provider_or_subscription_pinned,
     refresh_legacy_provider_token_once_pinned_with_policy, remove_isolated_account_slot,
     resolve_local_home_dir, sync_local_subscriptions_to_server_pinned,
     verify_discovered_subscriptions,
 };
 use crate::views::app_shell::provider_reauth::{
-    ReauthError, cli_relogin_command_for_kind, infer_subscription_kind,
-    open_external_url_in_system_browser, run_interactive_subscription_reauth_in_dir,
+    ReauthError, cli_relogin_command_for_kind, fabushi_cloud_inference_base_url,
+    fabushi_desktop_client_header, infer_subscription_kind, open_external_url_in_system_browser,
+    run_interactive_subscription_reauth_in_dir,
 };
 use crate::views::app_shell::shell_truth::ClientCallFence;
 use crate::views::drawer::InspectorAiModelCatalog;
@@ -35,6 +41,272 @@ use crate::views::settings::sections::SettingsAiProvidersEvent;
 use crate::views::settings::sections::settings_ai_providers::SubscriptionAccountDto;
 use crate::views::settings::settings_type::SettingsSectionType;
 use crate::views::shell::AppShell;
+
+/// Cached per-account Fabushi Cloud billing summary and hosted model catalog snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FabushiHostedSessionSnapshot {
+    pub plan_tier: Option<BillingPlanId>,
+    pub credit_balance_micros: i64,
+    pub extra_usage_enabled: bool,
+    pub hosted_gateway_ready: Option<bool>,
+    pub hosted_models_count: u32,
+    pub free_daily_used: u32,
+    pub free_daily_limit: u32,
+    pub model_ids: Vec<String>,
+    pub model_tiers: BTreeMap<String, String>,
+}
+
+impl FabushiHostedSessionSnapshot {
+    pub fn plan_badge_label(&self) -> Option<String> {
+        let tier = self.plan_tier?;
+        let name = match tier {
+            BillingPlanId::Free => "Free",
+            BillingPlanId::Go => "Go",
+            BillingPlanId::GoPlus => "Go Plus",
+            BillingPlanId::GoTeam => "Go Teams",
+            BillingPlanId::Credits => "Credits",
+        };
+        let bal = crate::views::settings::sections::settings_billing::format_usd_micros(
+            self.credit_balance_micros,
+        );
+        Some(format!("Fabushi {name} · {bal}"))
+    }
+}
+
+fn fabushi_hosted_cache() -> &'static Mutex<HashMap<String, FabushiHostedSessionSnapshot>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, FabushiHostedSessionSnapshot>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fabushi_cache_key(base_url: &str, user_id: Option<u64>) -> String {
+    format!(
+        "{}::{}",
+        base_url.trim().trim_end_matches('/'),
+        user_id.unwrap_or(0)
+    )
+}
+
+pub(crate) fn read_cached_fabushi_hosted_snapshot(
+    base_url: &str,
+    user_id: Option<u64>,
+) -> Option<FabushiHostedSessionSnapshot> {
+    let key = fabushi_cache_key(base_url, user_id);
+    fabushi_hosted_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned())
+}
+
+pub(crate) fn update_cached_fabushi_hosted_snapshot(
+    base_url: &str,
+    user_id: Option<u64>,
+    updater: impl FnOnce(&mut FabushiHostedSessionSnapshot),
+) -> FabushiHostedSessionSnapshot {
+    let key = fabushi_cache_key(base_url, user_id);
+    let mut guard = fabushi_hosted_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(key).or_default();
+    updater(entry);
+    entry.clone()
+}
+
+/// Returns `(default_model, ordered_models)` for first-party Fabushi Cloud derived directly from
+/// the authoritative `fabushi_subscription::catalog::model_catalog()` (offline fallback).
+pub fn default_fabushi_cloud_models(plan_tier: Option<BillingPlanId>) -> (String, Vec<String>) {
+    let curated_priority = [
+        "deepseek-v3.2",
+        "qwen3-coder-plus",
+        "claude-sonnet-4.5",
+        "gpt-5",
+        "gemini-2.5-pro",
+        "fabushi-free-coder",
+    ];
+    let catalog = fabushi_subscription::catalog::model_catalog();
+    let mut models = Vec::new();
+    let mut seen = BTreeSet::new();
+    for id in curated_priority {
+        if catalog.iter().any(|m| m.model_id.eq_ignore_ascii_case(id))
+            && seen.insert(id.to_ascii_lowercase())
+        {
+            models.push(id.to_string());
+        }
+    }
+    for entry in catalog {
+        if entry.model_id == "text-embedding-3-large" || entry.model_id == "system-one-decision" {
+            continue;
+        }
+        if seen.insert(entry.model_id.to_ascii_lowercase()) {
+            models.push(entry.model_id);
+        }
+    }
+    let default_model = if plan_tier.is_some_and(|p| p.is_go_plan()) {
+        "deepseek-v3.2".to_string()
+    } else {
+        "fabushi-free-coder".to_string()
+    };
+    (default_model, models)
+}
+
+/// Builds the zero-config first-party `"fabushi"` [`ProviderConfig`] pointing directly at
+/// `{server_base_url}/api/v1/inference/openai/v1` with `Authorization: Bearer <session_token>`
+/// and `x-fabushi-client: desktop/<version>`.
+pub fn build_first_party_fabushi_provider_config(
+    server_base_url: &str,
+    session_token: &str,
+    default_model: &str,
+    fallback_models: &[String],
+) -> ProviderConfig {
+    let base_url = fabushi_cloud_inference_base_url(server_base_url, false);
+    let model = if default_model.trim().is_empty() {
+        "fabushi-free-coder"
+    } else {
+        default_model.trim()
+    };
+    let mut cfg = ProviderConfig::openai_compatible(
+        "fabushi",
+        "Fabushi Cloud / Go",
+        base_url,
+        model,
+        session_token.trim(),
+    );
+    cfg.preset_id = Some("fabushi".to_string());
+    cfg.is_subscription = true;
+    cfg.fallback_models = fallback_models
+        .iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case(model))
+        .collect();
+    cfg.headers
+        .insert("x-fabushi-client".to_string(), fabushi_desktop_client_header());
+    cfg
+}
+
+/// Registers (and optionally activates) the first-party `"fabushi"` provider directly inside the
+/// local [`FabushiBotHost`] provider router so signed-in users work zero-setup out of the box.
+#[allow(clippy::too_many_arguments)]
+pub fn inject_first_party_fabushi_provider_into_host(
+    host: &FabushiBotHost,
+    user_id: Option<&str>,
+    server_base_url: &str,
+    session_token: &str,
+    default_model: &str,
+    fallback_models: &[String],
+    force_activate: bool,
+) -> bool {
+    let token = session_token.trim();
+    if token.is_empty() {
+        return false;
+    }
+    let cfg = build_first_party_fabushi_provider_config(
+        server_base_url,
+        token,
+        default_model,
+        fallback_models,
+    );
+    let chosen_model = cfg.default_model.clone();
+    let core = host.core_engine();
+    let normalized_uid = user_id.map(str::trim).filter(|s| !s.is_empty());
+    let router = match normalized_uid {
+        Some(uid) => core.providers_for_user(uid),
+        None => core.providers().clone(),
+    };
+    let already_usable = is_provider_router_usable(&router);
+    router.register_provider(cfg);
+    if force_activate || !already_usable {
+        let _ = router.set_active("fabushi", Some(&chosen_model));
+    }
+    if let Some(uid) = normalized_uid {
+        core.persist_user_providers_state(uid);
+    }
+    host.sync_all_providers();
+    true
+}
+
+/// Builds a canonical `"fabushi"` [`MagpieProviderDto`] reflecting live hosted model availability
+/// and honest `hosted_gateway_ready` status.
+pub fn build_first_party_fabushi_magpie_provider(
+    server_base_url: &str,
+    snap: Option<&FabushiHostedSessionSnapshot>,
+    is_active: bool,
+    lang: &str,
+) -> MagpieProviderDto {
+    let plan_tier = snap.and_then(|s| s.plan_tier);
+    let (fallback_default, fallback_models) = default_fabushi_cloud_models(plan_tier);
+    let models = snap
+        .filter(|s| !s.model_ids.is_empty())
+        .map(|s| s.model_ids.clone())
+        .unwrap_or(fallback_models);
+    let default_model = if models
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(&fallback_default))
+    {
+        fallback_default
+    } else {
+        models
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "fabushi-free-coder".to_string())
+    };
+    let gateway_unconfigured = snap.and_then(|s| s.hosted_gateway_ready) == Some(false);
+    let usable = !gateway_unconfigured;
+    let unavailable_code = (!usable).then(|| "provider_not_configured".to_string());
+    let unavailable_reason = (!usable).then(|| {
+        tr_str(
+            lang,
+            "服务端尚未配置托管推理上游 API Key，请联系管理员配置或使用自有服务商",
+            "Hosted upstream API keys are not configured on this server yet",
+        )
+        .to_string()
+    });
+    MagpieProviderDto {
+        provider_id: "fabushi".to_string(),
+        name: "Fabushi Cloud / Go".to_string(),
+        api_mode: "chat_completions".to_string(),
+        base_url: Some(fabushi_cloud_inference_base_url(server_base_url, false)),
+        default_model,
+        models,
+        enabled: true,
+        has_api_key: true,
+        masked_key: None,
+        is_active: usable && is_active,
+        preset_id: Some("fabushi".to_string()),
+        region_id: None,
+        is_subscription: true,
+        no_key_required: false,
+        routing_strategy: None,
+        headers: HashMap::new(),
+        usable,
+        unavailable_code,
+        unavailable_reason,
+    }
+}
+
+/// Ensures the first-party `"fabushi"` provider is present and up-to-date in `state.providers`
+/// for signed-in desktop sessions (unless explicitly disabled by the user).
+pub fn ensure_first_party_fabushi_in_magpie_state(
+    state: &mut MagpieStateDto,
+    server_base_url: &str,
+    snap: Option<&FabushiHostedSessionSnapshot>,
+    disabled_providers: &BTreeSet<String>,
+    lang: &str,
+) {
+    if disabled_providers.contains("fabushi") {
+        state.providers.retain(|p| p.provider_id != "fabushi");
+        return;
+    }
+    let is_active = state.active_provider.eq_ignore_ascii_case("fabushi");
+    let dto = build_first_party_fabushi_magpie_provider(server_base_url, snap, is_active, lang);
+    if let Some(existing) = state
+        .providers
+        .iter_mut()
+        .find(|p| p.provider_id == "fabushi")
+    {
+        *existing = dto;
+    } else {
+        state.providers.insert(0, dto);
+    }
+}
 
 fn is_cloud_synced_subscription_provider_id(pid: &str) -> bool {
     let lower = pid.trim().to_ascii_lowercase();
@@ -552,6 +824,19 @@ impl AppShell {
             self.sync_model_picker_to_stage(cx);
             return;
         }
+        let target_pid_raw = provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if target_pid_raw.is_some_and(|p| {
+            matches!(
+                p.to_ascii_lowercase().as_str(),
+                "fabushi" | "fabushi-free" | "fabushi-go" | "fabushi_cloud" | "fabushi-cloud"
+            )
+        }) {
+            self.activate_fabushi_cloud_zero_setup(Some(trimmed), cx);
+            return;
+        }
         let lang = self.active_lang_id().to_string();
         let Some(state) = self.magpie_local.latest_state.clone() else {
             self.refresh_magpie_state(cx);
@@ -571,12 +856,17 @@ impl AppShell {
             return;
         };
 
-        let target_pid = provider_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let target_pid = target_pid_raw
             .map(str::to_string)
             .unwrap_or_else(|| state.active_provider.trim().to_string());
+
+        if matches!(
+            target_pid.to_ascii_lowercase().as_str(),
+            "fabushi" | "fabushi-free" | "fabushi-go" | "fabushi_cloud" | "fabushi-cloud"
+        ) {
+            self.activate_fabushi_cloud_zero_setup(Some(trimmed), cx);
+            return;
+        }
 
         if !target_pid.is_empty()
             && !trimmed.starts_with("group/")
@@ -714,6 +1004,197 @@ impl AppShell {
         }
     }
 
+    /// Registers the first-party `"fabushi"` session provider into local `FabushiBotHost`
+    /// whenever the user is authenticated (reusing the active session token with zero setup).
+    pub(crate) fn ensure_first_party_fabushi_cloud_registered(
+        &self,
+        force_activate: bool,
+        preferred_model: Option<&str>,
+    ) -> Option<(String, String)> {
+        if !self.is_authenticated {
+            return None;
+        }
+        if self
+            .magpie_local
+            .provider_prefs
+            .disabled_providers
+            .contains("fabushi")
+            && !force_activate
+        {
+            return None;
+        }
+        let token = self
+            .session_sync
+            .session_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())?;
+        let base_url = self.client.http_client.base_url.as_str();
+        let snap = read_cached_fabushi_hosted_snapshot(base_url, self.session_sync.user_id);
+        let plan_tier = snap.as_ref().and_then(|s| s.plan_tier);
+        let (fallback_default, fallback_models) = default_fabushi_cloud_models(plan_tier);
+        let models = snap
+            .as_ref()
+            .filter(|s| !s.model_ids.is_empty())
+            .map(|s| s.model_ids.clone())
+            .unwrap_or(fallback_models);
+        let chosen_model = preferred_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if models
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&fallback_default))
+                {
+                    fallback_default
+                } else {
+                    models
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "fabushi-free-coder".to_string())
+                }
+            });
+
+        if let Some(ref host) = self.bot_browser.local_fabushi {
+            let uid_str = self.session_sync.user_id.map(|u| u.to_string());
+            let should_activate = force_activate
+                && snap.as_ref().and_then(|s| s.hosted_gateway_ready) != Some(false);
+            let _ = inject_first_party_fabushi_provider_into_host(
+                host,
+                uid_str.as_deref(),
+                base_url,
+                token,
+                &chosen_model,
+                &models,
+                should_activate,
+            );
+        }
+        Some(("fabushi".to_string(), chosen_model))
+    }
+
+    /// Immediately activates the built-in first-party Fabushi Cloud session provider (zero-setup,
+    /// no external Device Flow) and refreshes live billing/hosted catalog metadata.
+    pub fn activate_fabushi_cloud_zero_setup(
+        &mut self,
+        preferred_model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.active_lang_id().to_string();
+        if !self.is_authenticated || self.session_sync.session_token.is_none() {
+            self.enqueue_localized_non_chat_toast(
+                "请先登录发布士账号以启用官方云端服务",
+                "Sign in to your Fabushi account to activate Fabushi Cloud",
+                2600,
+                cx,
+            );
+            return;
+        }
+        self.magpie_local
+            .provider_prefs
+            .disabled_providers
+            .remove("fabushi");
+        self.magpie_local.provider_prefs.default_provider = "fabushi".to_string();
+        self.magpie_local.active_local_provider_id = None;
+        self.magpie_local.active_local_model = None;
+        self.magpie_local.provider_prefs.active_subscription_id = None;
+        self.magpie_local.provider_prefs.active_model = preferred_model.clone();
+        let data_dir = self.openbot_data_dir();
+        let _ = self.magpie_local.provider_prefs.save(&data_dir);
+
+        let Some((_pid, chosen_model)) =
+            self.ensure_first_party_fabushi_cloud_registered(true, preferred_model.as_deref())
+        else {
+            return;
+        };
+
+        let mut next_state = self.magpie_local.latest_state.clone().unwrap_or_default();
+        next_state.active_provider = "fabushi".to_string();
+        next_state.active_model = chosen_model.clone();
+        next_state.needs_provider_selection = false;
+        self.apply_magpie_state_to_views(next_state, cx);
+
+        let toast = if lang.starts_with("zh") {
+            format!("已启用 Fabushi Cloud 官方云端会话（模型：{chosen_model}）")
+        } else {
+            format!("Fabushi Cloud activated (model: {chosen_model})")
+        };
+        self.settings_router.update(cx, |sr, scx| {
+            if let Some(ref ap) = sr.settings_ai_providers {
+                ap.update(scx, |view, vcx| {
+                    view.set_status(Some(toast.clone()), None);
+                    vcx.notify();
+                });
+            }
+        });
+        self.show_non_chat_toast(toast, 2600, cx);
+        self.refresh_live_billing_center(cx);
+    }
+
+    /// Propagates the cached Fabushi Cloud billing summary & hosted models snapshot into
+    /// `SettingsAiProvidersSections`, `ConversationStage` Model Picker, `CreateManagedBotBox`,
+    /// and the local `FabushiBotHost` provider router.
+    pub(crate) fn sync_fabushi_cloud_snapshot_to_views(
+        &mut self,
+        snap: FabushiHostedSessionSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let plan_badge = snap.plan_badge_label();
+        let model_tiers = snap.model_tiers.clone();
+        let plan_tier_opt = snap.plan_tier;
+        let credit_bal = snap.credit_balance_micros;
+        let gw_ready = snap.hosted_gateway_ready;
+        let models_count = if snap.hosted_models_count > 0 {
+            snap.hosted_models_count
+        } else {
+            snap.model_ids.len() as u32
+        };
+        let free_used = snap.free_daily_used;
+        let free_limit = snap.free_daily_limit;
+
+        self.settings_router.update(cx, |sr, scx| {
+            if let Some(ref ap) = sr.settings_ai_providers {
+                ap.update(scx, |view, vcx| {
+                    if let Some(tier) = plan_tier_opt {
+                        view.sync_fabushi_cloud_status(
+                            tier,
+                            credit_bal,
+                            gw_ready,
+                            models_count,
+                            free_used,
+                            free_limit,
+                        );
+                    } else if gw_ready.is_some() {
+                        view.fabushi_hosted_gateway_ready = gw_ready;
+                        if models_count > 0 {
+                            view.fabushi_hosted_models_count = models_count;
+                        }
+                    }
+                    vcx.notify();
+                });
+            }
+        });
+        let tiers_for_creator = model_tiers.clone();
+        let badge_for_creator = plan_badge.clone();
+        if let Some(ref creator) = self.miniapps.create_bot_box.clone() {
+            creator.update(cx, |b, bcx| {
+                b.model_picker
+                    .sync_fabushi_cloud_metadata(badge_for_creator, tiers_for_creator);
+                bcx.notify();
+            });
+        }
+        self.stage.update(cx, |st, stcx| {
+            st.model_picker
+                .sync_fabushi_cloud_metadata(plan_badge, model_tiers);
+            stcx.notify();
+        });
+        if let Some(latest) = self.magpie_local.latest_state.clone() {
+            self.apply_magpie_state_to_views(latest, cx);
+        } else {
+            let _ = self.ensure_first_party_fabushi_cloud_registered(false, None);
+        }
+    }
+
     /// Applies fetched `MagpieStateDto` and optional explicit `SubscriptionAccountDto` records to desktop views.
     pub(crate) fn apply_magpie_state_and_subscriptions_to_views(
         &mut self,
@@ -723,8 +1204,20 @@ impl AppShell {
     ) {
         let base_url = self.client.http_client.base_url.clone();
         let allow_cloud_oauth_sync = self.preferences.allow_cloud_oauth_sync;
+        let lang = self.active_lang_id().to_string();
         let mut state =
             sanitize_remote_magpie_state_with_policy(&base_url, state, allow_cloud_oauth_sync);
+        let cached_fabushi =
+            read_cached_fabushi_hosted_snapshot(&base_url, self.session_sync.user_id);
+        if self.is_authenticated && self.session_sync.session_token.is_some() {
+            ensure_first_party_fabushi_in_magpie_state(
+                &mut state,
+                &base_url,
+                cached_fabushi.as_ref(),
+                &self.magpie_local.provider_prefs.disabled_providers,
+                &lang,
+            );
+        }
         let _ = subs;
         self.magpie_local.server_subscriptions.clear();
         let subs: Option<Vec<SubscriptionAccountDto>> = Some(Vec::new());
@@ -801,12 +1294,20 @@ impl AppShell {
             pref_local_model.as_deref(),
             &default_prov_key,
         );
-        let lang = self.active_lang_id().to_string();
         let (summary, needs_sel) = summarize_magpie_for_main(&state, &lang);
         let local_dtos = self
             .magpie_local
             .cached_dtos(Some(state.active_provider.as_str()));
         self.magpie_local.latest_state = Some(state.clone());
+        let fabushi_active_model = state
+            .active_provider
+            .eq_ignore_ascii_case("fabushi")
+            .then_some(state.active_model.as_str())
+            .filter(|m| !m.trim().is_empty());
+        let _ = self.ensure_first_party_fabushi_cloud_registered(
+            state.active_provider.eq_ignore_ascii_case("fabushi"),
+            fabushi_active_model,
+        );
         self.sync_local_fabushi_provider_preferences();
         if let Some(ref s) = subs {
             self.magpie_local.server_subscriptions = s.clone();
@@ -829,6 +1330,14 @@ impl AppShell {
         let prefs_for_stage = prefs_snap.clone();
         let vis_for_creator = vis_snap.clone();
         let prefs_for_creator = prefs_snap.clone();
+        let plan_badge_stage = cached_fabushi.as_ref().and_then(|s| s.plan_badge_label());
+        let model_tiers_stage = cached_fabushi
+            .as_ref()
+            .map(|s| s.model_tiers.clone())
+            .unwrap_or_default();
+        let plan_badge_creator = plan_badge_stage.clone();
+        let model_tiers_creator = model_tiers_stage.clone();
+        let fabushi_snap_for_ap = cached_fabushi.clone();
         self.settings_router.update(cx, |sr, scx| {
             if let Some(ref ap) = sr.settings_ai_providers {
                 ap.update(scx, |view, vcx| {
@@ -839,6 +1348,23 @@ impl AppShell {
                     view.sync_runtime_probes(probes_snap);
                     view.sync_model_visibility(vis_snap);
                     view.sync_provider_prefs(prefs_snap);
+                    if let Some(ref snap) = fabushi_snap_for_ap {
+                        if let Some(tier) = snap.plan_tier {
+                            let mc = if snap.hosted_models_count > 0 {
+                                snap.hosted_models_count
+                            } else {
+                                snap.model_ids.len() as u32
+                            };
+                            view.sync_fabushi_cloud_status(
+                                tier,
+                                snap.credit_balance_micros,
+                                snap.hosted_gateway_ready,
+                                mc,
+                                snap.free_daily_used,
+                                snap.free_daily_limit,
+                            );
+                        }
+                    }
                     view.sync_state(state.clone());
                     vcx.notify();
                 });
@@ -862,6 +1388,8 @@ impl AppShell {
             creator.update(cx, |b, bcx| {
                 b.model_picker
                     .sync_visibility_and_prefs(&vis_for_creator, &prefs_for_creator);
+                b.model_picker
+                    .sync_fabushi_cloud_metadata(plan_badge_creator, model_tiers_creator);
                 b.sync_ai_models(catalog_for_creator);
                 b.sync_magpie_catalog(
                     &state_for_pickers,
@@ -875,6 +1403,8 @@ impl AppShell {
         self.stage.update(cx, |st, stcx| {
             st.model_picker
                 .sync_visibility_and_prefs(&vis_for_stage, &prefs_for_stage);
+            st.model_picker
+                .sync_fabushi_cloud_metadata(plan_badge_stage, model_tiers_stage);
             st.sync_magpie_model_catalog(
                 &state_for_pickers,
                 &server_subs_for_pickers,
@@ -1094,9 +1624,11 @@ impl AppShell {
                     let subs = subs_res.ok();
                     shell.apply_magpie_state_and_subscriptions_to_views(state, subs, cx);
                 } else {
+                    let _ = shell.ensure_first_party_fabushi_cloud_registered(false, None);
                     shell.sync_local_health_to_fabushi();
                 }
-                // Immediately fetch real upstream rate limits for the left-sidebar rings and keep fresh every 5m.
+                // Immediately fetch real upstream rate limits + Fabushi Cloud billing/hosted models.
+                shell.refresh_live_billing_center(cx);
                 shell.refresh_live_provider_usage_rings(cx);
                 shell.probe_provider_runtimes_and_sync(cx);
                 let poll_fence = fence.clone();
@@ -2134,6 +2666,10 @@ impl AppShell {
             self.open_ai_provider_for_recovery(provider_id, cx);
             return;
         };
+        if kind == SubscriptionKind::FabushiCloud {
+            self.activate_fabushi_cloud_zero_setup(None, cx);
+            return;
+        }
         let Some(fence) = magpie_fence(self) else {
             return;
         };
@@ -3257,6 +3793,10 @@ impl AppShell {
             SettingsAiProvidersEvent::SetDefaultBuiltInProvider { provider_id } => {
                 let data_dir = self.openbot_data_dir();
                 let pid = provider_id.trim().to_ascii_lowercase();
+                if pid == "fabushi" {
+                    self.activate_fabushi_cloud_zero_setup(None, cx);
+                    return;
+                }
                 self.magpie_local.provider_prefs.default_provider = pid.clone();
                 if pid == "custom" {
                     self.magpie_local.active_local_provider_id = None;
@@ -3410,6 +3950,9 @@ impl AppShell {
                 )
                 .to_string();
                 self.show_non_chat_toast(msg, 2200, cx);
+            }
+            SettingsAiProvidersEvent::ActivateFabushiCloud => {
+                self.activate_fabushi_cloud_zero_setup(None, cx);
             }
         }
     }
@@ -4169,5 +4712,62 @@ mod sanitize_remote_magpie_state_tests {
             sanitize_remote_magpie_state("https://connect.ombhrum.com", api_key_raw);
         assert_eq!(api_key_clean.providers.len(), 1);
         assert_eq!(api_key_clean.active_provider, "openai");
+    }
+
+    #[std::prelude::v1::test]
+    fn first_party_fabushi_zero_config_provider_and_honest_gateway_state() {
+        let (free_default, models) = default_fabushi_cloud_models(Some(BillingPlanId::Free));
+        assert_eq!(free_default, "fabushi-free-coder");
+        for expected in [
+            "deepseek-v3.2",
+            "qwen3-coder-plus",
+            "claude-sonnet-4.5",
+            "gpt-5",
+            "gemini-2.5-pro",
+            "fabushi-free-coder",
+        ] {
+            assert!(
+                models.iter().any(|m| m == expected),
+                "expected catalog model {expected}"
+            );
+        }
+        let (go_default, _) = default_fabushi_cloud_models(Some(BillingPlanId::Go));
+        assert_eq!(go_default, "deepseek-v3.2");
+
+        let cfg = build_first_party_fabushi_provider_config(
+            "https://api.fabushi.ai/",
+            "sess_tok_live_123",
+            "deepseek-v3.2",
+            &models,
+        );
+        assert_eq!(cfg.id, "fabushi");
+        assert_eq!(cfg.base_url, "https://api.fabushi.ai/api/v1/inference/openai/v1");
+        assert_eq!(cfg.default_model, "deepseek-v3.2");
+        assert!(cfg.is_subscription);
+        assert_eq!(cfg.credentials.entries.len(), 1);
+        assert_eq!(cfg.credentials.entries[0].api_key, "sess_tok_live_123");
+        assert!(
+            cfg.headers
+                .get("x-fabushi-client")
+                .is_some_and(|v| v.starts_with("desktop/"))
+        );
+
+        // When hosted_gateway_ready == Some(false), Fabushi Cloud is honestly marked unavailable
+        let unready_snap = FabushiHostedSessionSnapshot {
+            plan_tier: Some(BillingPlanId::Free),
+            hosted_gateway_ready: Some(false),
+            ..Default::default()
+        };
+        let mut st = MagpieStateDto::default();
+        ensure_first_party_fabushi_in_magpie_state(
+            &mut st,
+            "https://api.fabushi.ai",
+            Some(&unready_snap),
+            &BTreeSet::new(),
+            "zh-CN",
+        );
+        let fab = st.providers.iter().find(|p| p.provider_id == "fabushi").unwrap();
+        assert!(!fab.usable);
+        assert_eq!(fab.unavailable_code.as_deref(), Some("provider_not_configured"));
     }
 }

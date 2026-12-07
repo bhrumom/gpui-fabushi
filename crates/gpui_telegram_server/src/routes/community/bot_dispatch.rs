@@ -447,6 +447,34 @@ pub async fn generate_bot_reply_text(
                 }
             }
         }
+    } else if fabushi_subscription::routing::HostedRoutingPool::from_env().is_ready() {
+        let billing_uid = bot
+            .linked_user_id
+            .and_then(|bid| state.db.get_bot_by_user_id(bid).ok().flatten())
+            .and_then(|b| (b.owner_user_id > 0).then_some(b.owner_user_id))
+            .or_else(|| bot.owner_user_id.filter(|&id| id > 0))
+            .map(|id| gpui_telegram_core::types::UserId(id as u64));
+        if let Some(billing_uid) = billing_uid {
+            let prompt = format!(
+                "You are @{} ({}) replying in a community thread.\nPost title: {}\nPost body: {}\nTrigger: {}\nRespond concisely in-character (2-4 sentences). Output [PASS] if you have nothing substantive to add.",
+                bot.handle,
+                bot.display_name,
+                post.title.as_deref().unwrap_or("(no title)"),
+                post.body.chars().take(600).collect::<String>(),
+                trigger_text.chars().take(400).collect::<String>()
+            );
+            if let Some(txt) = crate::hermes_im_bridge::try_hosted_feed_bot_reply(
+                state,
+                billing_uid,
+                bot.bot_model.as_deref(),
+                bot.bot_persona.as_deref(),
+                &prompt,
+            )
+            .await
+            {
+                candidate = Some(txt);
+            }
+        }
     }
 
     let mut flat_comments = Vec::new();

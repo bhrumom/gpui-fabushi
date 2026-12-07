@@ -189,15 +189,52 @@ Schedule daily cron backups (retain 14 days by default via `BACKUP_KEEP_DAYS=14`
 | `MAX_UPLOAD_BYTES` | `52428800` | Maximum HTTP body / media upload limit (50 MiB) |
 | `FABUSHI_MINIAPP_LISTEN` / `FABUSHI_MINIAPP_DB` | `0.0.0.0:18090` / `/data/fabushi_miniapp.db` | Optional MiniApp server bind and SQLite path |
 | `FABUSHI_BOT_TOKEN` / `FABUSHI_BOT_TOKEN_FILE` | Unset / `/data/fabushi_bot.token` | Bot credential required by `fabushi_miniapp_server` |
+| `FABUSHI_HOSTED_UPSTREAMS_JSON` | Unset | Multi-upstream AI routing pool JSON with priority, weight, model mapping & circuit-breaker failover |
+| `OPENROUTER_API_KEY` / `DEEPSEEK_API_KEY` / `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY` / `DASHSCOPE_API_KEY` / `ZHIPU_API_KEY` / `MOONSHOT_API_KEY` / `MINIMAX_API_KEY` / `XAI_API_KEY` | Unset | Auto-discovered hosted AI provider keys for Fabushi Cloud (`Free` / `Go` / `Credits`) |
+| `FABUSHI_BILLING_SECRET_KEY` | Auto-generated `0600` file | 32-byte encryption seed for workspace BYOK secrets at rest (fail-closed if unreadable) |
+| `BILLING_ACTOR_JWT_PRIVATE_KEY` | Ephemeral P-256 | PEM-encoded PKCS#8 ES256 private key for BYOK `x-opencode-actor` JWT & JWKS |
+| `FABUSHI_CNY_PER_USD_FEN` | `720` (¥7.20/\$1) | Locked CNY-to-USD exchange rate in fen for Alipay/WeChat credit top-ups & time passes |
+| `FREE_DAILY_REQUEST_LIMIT` / `FREE_DAILY_TOKEN_LIMIT` | `50` / `200000` | Daily per-user allowance for curated Free models |
+| `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_FORCE_UPSTREAM` | Unset / `false` | Stripe Checkout (cards/Link for recurring subs; cards/Link/Alipay/WeChat for one-time top-ups & passes) |
+| `ALIPAY_APP_ID` / `ALIPAY_PRIVATE_KEY` / `ALIPAY_PUBLIC_KEY` | Unset | Alipay RSA2 direct CNY checkout & webhook verification |
+| `WECHAT_MCH_ID` / `WECHAT_APP_ID` / `WECHAT_SERIAL_NO` / `WECHAT_PRIVATE_KEY` / `WECHAT_API_V3_KEY` / `WECHAT_PLATFORM_PUBLIC_KEY` / `WECHAT_USE_LIVE_API` | Unset / `false` | WeChat Pay v3 Native QR checkout & AEAD-AES-256-GCM callback verification |
+| `APPLE_IAP_PUBLIC_KEY` / `GOOGLE_PLAY_PUBLIC_KEY` | Unset | StoreKit 2 JWS & Google Play RSA-SHA256 mobile IAP receipt verification |
 
 ---
 
-## 9. Post-Deploy Verification Checklist
+## 9. Fabushi Cloud Hosted AI & Multi-Rail Billing Operations
+
+`gpui_telegram_server` ships with an integrated first-party AI gateway (`/api/v1/inference/*`) and multi-rail billing engine (`/api/v1/billing/*`):
+
+1. **Hosted Upstream AI Pool**:
+   - Configure `FABUSHI_HOSTED_UPSTREAMS_JSON` or any combination of direct vendor keys (`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DASHSCOPE_API_KEY`, etc.).
+   - Failed or rate-limited upstreams automatically enter exponential-backoff circuit-breaker cooldown while healthy fallback targets serve traffic seamlessly.
+2. **Encryption-at-Rest Secret**:
+   - Set `FABUSHI_BILLING_SECRET_KEY=$(openssl rand -hex 32)` in `.env`. If omitted, the server generates an owner-only (`0600`) random 32-byte key file alongside your SQLite database (`<db_path>.byok.key`). Include this file in secure backups if you do not manage `FABUSHI_BILLING_SECRET_KEY` externally.
+3. **Payment Webhooks & Browser Return Pages**:
+   - Configure your provider webhooks to point to:
+     - Stripe: `https://<PUBLIC_DOMAIN>/api/v1/billing/webhooks/stripe`
+     - Alipay: `https://<PUBLIC_DOMAIN>/api/v1/billing/webhooks/alipay`
+     - WeChat Pay v3: `https://<PUBLIC_DOMAIN>/api/v1/billing/webhooks/wechat` (set `WECHAT_USE_LIVE_API=true` in production)
+   - Browser return landing pages are served automatically at `/billing/success`, `/billing/cancel`, and `/billing/portal` with `fabushi://` deep links back to the desktop client.
+4. **Background `BillingSweeper` & Admin Ops API**:
+   - A lightweight background daemon automatically expires stale in-flight usage reservations every 60 seconds and processes due credit-funded renewals (`+1d / +3d / +7d` grace retries) and expired subscriptions every 15 minutes.
+   - Support/admin users (`is_support = true`) can monitor margins, pool health, and payment rails or issue grants/redeem codes via:
+     - `GET /api/v1/admin/billing/overview`
+     - `GET /api/v1/admin/billing/workspaces/{workspace_id}`
+     - `POST /api/v1/admin/billing/grant-credits`
+     - `POST /api/v1/admin/billing/redeem-codes`
+
+---
+
+## 10. Post-Deploy Verification Checklist
 
 ```bash
 BASE_URL="https://chat.example.com"
 curl -fsS "${BASE_URL}/health"
 curl -fsS "${BASE_URL}/ready" | jq -e '.status == "ready" and .checks.sqlite_rw == "ok" and .checks.tantivy == "ok"'
 curl -fsS "${BASE_URL}/api/v1/status" | jq '{server, status, version, public_base_url, turn_enabled}'
+curl -fsS "${BASE_URL}/api/v1/billing/plans" | jq '{plans: (.plans | length), models: (.models | length)}'
 curl -fsS http://127.0.0.1:8080/metrics | grep -E 'gpui_telegram_(db_healthy|uptime_seconds|http_requests_total)'
 ```
+

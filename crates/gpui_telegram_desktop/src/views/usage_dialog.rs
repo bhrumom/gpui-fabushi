@@ -157,6 +157,19 @@ impl UsageDialogView {
         self.error_message = None;
     }
 
+    /// Immediately reflects live billing balance and Extra Usage changes emitted by Billing Center
+    /// or WebSocket pushes while a full `/api/v1/billing/usage/limits` refresh runs in background.
+    pub fn apply_billing_summary_snapshot(
+        &mut self,
+        credit_balance_micros: i64,
+        extra_usage_enabled: bool,
+    ) {
+        if let Some(ref mut limits) = self.limits {
+            limits.credit_balance_micros = credit_balance_micros;
+            limits.extra_usage_enabled = extra_usage_enabled;
+        }
+    }
+
     pub fn apply_provider_rings(&mut self, rings: Vec<UsageRingMetric>) {
         self.provider_rings = rings;
     }
@@ -303,7 +316,7 @@ impl UsageDialogView {
         // Fall back to curated free model when paid pools are rate-limited or unavailable
         let free_model = model_catalog().into_iter().find(|m| m.is_free)?;
         Some(ModelRecommendation {
-            provider_id: "fabushi-free".to_string(),
+            provider_id: "fabushi".to_string(),
             model_id: free_model.model_id,
             display_name: free_model.display_name,
             reason: "Zero-cost fallback model available immediately".to_string(),
@@ -666,6 +679,88 @@ impl Render for UsageDialogView {
         }
 
         if let Some(ref limits) = self.limits {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(ob.bg_surface())
+                    .border_1()
+                    .border_color(ob.frame_card_border())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(pal.scaled_px(12.0)))
+                                    .text_color(ob.text_muted())
+                                    .child(tr_str(
+                                        &lang,
+                                        "Fabushi 云端预充额度",
+                                        "Fabushi Cloud Credit Balance",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(pal.scaled_px(15.0)))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ob.text_primary())
+                                    .child(format_usd_micros(limits.credit_balance_micros)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(ob.bg_control())
+                                    .text_size(px(pal.scaled_px(11.0)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if limits.extra_usage_enabled {
+                                        ob.success()
+                                    } else {
+                                        ob.text_muted()
+                                    })
+                                    .child(if limits.extra_usage_enabled {
+                                        tr_str(&lang, "超额用量：已开启", "Extra Usage: On")
+                                    } else {
+                                        tr_str(&lang, "超额用量：已关闭", "Extra Usage: Off")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(ob.bg_control())
+                                    .text_size(px(pal.scaled_px(11.5)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_primary())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| {
+                                            cx.emit(UsageDialogEvent::OpenBillingTopUp);
+                                        }),
+                                    )
+                                    .child(tr_str(&lang, "充值 / 升级", "Top Up / Plans")),
+                            ),
+                    ),
+            );
             if let Some(ref go) = limits.go {
                 body = body.child(self.render_go_windows_section(go, now_ms));
             }

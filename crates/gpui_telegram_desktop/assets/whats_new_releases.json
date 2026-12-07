@@ -1,5 +1,52 @@
 [
   {
+    "version": "2.26.0",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.26.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面推出旗舰级 Fabushi 一方 AI 订阅体系与零配置登录即用体验：登录后自动将当前账号会话绑定至 Fabushi 云端推理网关（移除旧版失效设备码与占位域名），即刻解锁免费档（`fabushi-free-coder` / `fabushi/free-fast` / `deepseek-v4.1-flash-free` 等）、Go（`$10/月` / `¥68/月`）、Go Plus（`$40/月` / `¥268/月`）、Go Teams（`$20/席`）与按量点数钱包，并由统一动态模型目录（支持 `FABUSHI_MODEL_CATALOG_OVERRIDE_JSON` 热覆写与版本别名）实时驱动桌面端、CLI 与服务端托管 Bot。",
+            "构建多上游计量路由网关与故障熔断池（`fabushi_subscription::routing`）：原生支持 11 类上游适配器（OpenAI、Anthropic、Google、OpenRouter、DeepSeek、DashScope、智谱、Moonshot、MiniMax、xAI 与自定义 OpenAI 兼容端点），提供优先级分层路由、模型 ID 映射、多密钥原子轮转、指数退避熔断（`15s → 30s → 60s → 300s`）与跨上游自动故障转移，并在服务端 Bot 对话与社区动态回退路径接入统一原子预扣与计量。",
+            "上线全球 + 中国双轨支付闭环与 30/90/365 天非自动续费时长卡：Stripe 订阅仅传递循环兼容支付方式（零手续费），单次充值支持银行卡/Link/支付宝/微信支付（`4.6% + $0.31` 透明通道费）；支付宝与微信原生支持人民币锁汇充值（全整数微美元/分精算，零隐藏手续费）、30 天 / 90 天（95 折）/ 365 天（85 折）时长卡、桌面端内嵌扫码卡片与订单状态轮询（`GET /api/v1/billing/orders/{order_id}`）及专属 `/billing/{success,cancel,portal}` 回跳落地页。",
+            "新增后台 `BillingSweeper` 守护任务、实时 WebSocket 账单推送与管理员毛利运营台：自动清理超时预扣并执行点数余额续费与宽限重试（`+1d / +3d / +7d`）；账单变更即时通过 WebSocket 刷新桌面端余额与权益；新增管理员专属 `/api/v1/admin/billing/{overview,grant-credits,redeem-codes,workspaces/{id}}` 视图，精细核算收入、上游 COGS、毛利率与实时通道健康状态。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "重塑桌面端「账单与订阅」、模型选择器与输入框 `LimitTray` 体验：模型选择器以「免费 / Go / 按量」徽标清晰区分 Fabushi 云端与外部 BYOK/OAuth 模型；触发 `429` Go 额度上限或 `402` 余额不足时自动弹出 `LimitTray`，提供重置倒计时、一键开启超额用量、一键切换免费模型及直达账单中心。",
+            "全面加固计费防白嫖与密钥安全边界：流式对话自动注入 `stream_options.include_usage = true`，并在上游漏报用量或客户端中途断连时按已输出字节原子结算部分用量（零白嫖、防双重扣费）；BYOK 主密钥移除生产硬编码回退，支持原子 `0600` 密钥文件持久落盘（fail-closed）；托管端点的个人 BYOK 回退严禁误扣 Credits/Go 额度，社区动态 Bot 严格锁定免费源防跨用户盗刷。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched the flagship Fabushi First-Party AI Subscription platform with zero-setup session sign-in: signed-in accounts now automatically bind directly to the Fabushi hosted inference gateway (removing broken device-flow and placeholder URL defaults), instantly unlocking Free (`fabushi-free-coder`, `fabushi/free-fast`, `deepseek-v4.1-flash-free`), Go (`$10/mo` / `¥68/mo`), Go Plus (`$40/mo` / `¥268/mo`), Go Teams (`$20/seat`), and Pay-As-You-Go Credits backed by a harmonized dynamic model catalog (`FABUSHI_MODEL_CATALOG_OVERRIDE_JSON`) across Desktop, CLI, and server-hosted bots.",
+            "Built the multi-upstream metered routing pool and circuit breaker (`fabushi_subscription::routing`): supports 11 upstream adapters (OpenAI, Anthropic, Google, OpenRouter, DeepSeek, DashScope, Zhipu, Moonshot, MiniMax, xAI, and Custom) with tiered priority routing, model-ID translation, atomic multi-key rotation, exponential-backoff circuit breaking (`15s -> 30s -> 60s -> 300s`), automatic failover, and metered hosted fallback for server-side IM bots and community feed bots.",
+            "Shipped global Stripe and China Alipay/WeChat multi-rail billing with 30/90/365-day non-auto-renewing time passes: Stripe subscriptions restrict to recurring-compatible payment methods with zero surcharge while one-time top-ups support Card/Link/Alipay/WeChat Pay (`4.6% + $0.31` transparent pass-through fee); Alipay and WeChat Pay support exact-integer locked-FX CNY credit top-ups (zero hidden surcharge), 30d / 90d (-5%) / 365d (-15%) time passes, inline Desktop QR checkout cards with countdown and order polling (`GET /api/v1/billing/orders/{order_id}`), and self-contained `/billing/{success,cancel,portal}` landing pages.",
+            "Added the background `BillingSweeper` daemon, real-time WebSocket billing updates, and Admin margin operations API: sweeps expired usage reservations, processes pay-with-credit auto-renewals and grace retries (`+1d / +3d / +7d`), pushes instant WS balance/entitlement updates to Desktop, and provides admin-gated `/api/v1/admin/billing/{overview,grant-credits,redeem-codes,workspaces/{id}}` endpoints tracking billed revenue, upstream COGS, gross margin, and live upstream/payment-rail health."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Closed the Desktop UX loop across Billing Center, Model Picker, and Composer `LimitTray`: added clear Free / Go / Credits tier pills distinguishing Fabushi Cloud from BYOK/OAuth providers, plus automatic `LimitTray` reveal on `429` Go limit or `402` insufficient balance with reset countdown, one-click Extra Usage enablement, one-click free-model fallback, and direct Billing Center navigation.",
+            "Hardened metering anti-freeloading and billing security boundaries: streaming chat completions inject `stream_options.include_usage = true` and atomically settle partial emitted tokens on omitted usage or mid-stream client disconnect; BYOK master-key derivation removes hardcoded production fallbacks in favor of fail-closed atomic `0600` key-file creation; personal BYOK fallbacks never charge hosted Credits/Go allowance; and community feed bots strictly enforce `BillingSource::Free` with zero cross-user credit drain."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.25.0",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.25.0",

@@ -257,6 +257,59 @@ pub async fn connect_external(
             &format!("Unknown integration '{id}'"),
         );
     };
+
+    if resolved.info.id.eq_ignore_ascii_case("fabushi") {
+        let req_method = req
+            .method_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let supported = req_method.is_none_or(|m| {
+            m.eq_ignore_ascii_case("session") || m.eq_ignore_ascii_case("device")
+        });
+        if !supported {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "integration_method_not_found",
+                &format!(
+                    "Method '{}' not found for first-party Fabushi Cloud",
+                    req_method.unwrap_or_default()
+                ),
+            );
+        }
+        if let Err(msg) = validate_metadata_urls(&req.metadata, state.config.ssrf_allow_private_nets)
+        {
+            return err_resp(StatusCode::BAD_REQUEST, "unsafe_upstream_url", &msg);
+        }
+        if let Some(raw_base) = req
+            .base_url
+            .as_deref()
+            .or_else(|| req.fields.get("baseUrl").and_then(Value::as_str))
+            .or_else(|| req.fields.get("base_url").and_then(Value::as_str))
+            .or_else(|| req.fields.get("server").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Err(msg) =
+                validate_safe_upstream_url(raw_base, state.config.ssrf_allow_private_nets)
+            {
+                return err_resp(StatusCode::BAD_REQUEST, "unsafe_upstream_url", &msg);
+            }
+        }
+        return match super::oauth_device::bind_first_party_fabushi_session(
+            &state,
+            auth.user_id,
+            req.label,
+            req.activate,
+            req.metadata,
+        )
+        .await
+        {
+            Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
+            Err(resp) => resp,
+        };
+    }
+
     let method = match select_connect_method(
         &resolved.info.methods,
         ConnectMethodKind::External,

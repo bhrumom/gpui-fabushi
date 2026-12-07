@@ -10,9 +10,12 @@ pub mod budgets;
 pub mod catalog;
 pub mod csv_export;
 pub mod error;
+pub mod fx;
 pub mod miniapp_auth;
 pub mod miniapp_payments;
 pub mod payments;
+pub mod routing;
+pub(crate) mod routing_presets;
 pub(crate) mod std_codec;
 
 pub use error::SubscriptionError;

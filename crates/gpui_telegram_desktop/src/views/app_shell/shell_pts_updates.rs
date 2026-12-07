@@ -2042,6 +2042,10 @@ impl AppShell {
                 state,
                 detail,
             } => {
+                if state.starts_with("billing_updated:") {
+                    self.handle_ws_billing_updated_event(&state, detail.as_deref(), cx);
+                    return;
+                }
                 let target_chat_u64 = if ev_chat.0 > 0 {
                     ev_chat.0 as u64
                 } else if chat_id.0 > 0 {
@@ -3850,6 +3854,33 @@ impl AppShell {
     pub fn handle_deep_link(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
         if !self.is_authenticated || self.overlays.is_passcode_locked {
             return false;
+        }
+        let lower_url = url.trim().to_ascii_lowercase();
+        if lower_url.starts_with("fabushi://billing/") {
+            if lower_url.contains("success") {
+                self.open_billing_center(
+                    crate::views::settings::sections::BillingCenterTab::Plans,
+                    cx,
+                );
+                self.enqueue_localized_non_chat_toast(
+                    "支付已完成，正在刷新订阅与额度状态…",
+                    "Checkout completed — refreshing subscription & credits…",
+                    2800,
+                    cx,
+                );
+            } else {
+                self.open_billing_center(
+                    crate::views::settings::sections::BillingCenterTab::Plans,
+                    cx,
+                );
+                self.enqueue_localized_non_chat_toast(
+                    "已返回订阅与账单中心",
+                    "Returned to Billing Center",
+                    2000,
+                    cx,
+                );
+            }
+            return true;
         }
         if self.handle_apple_deep_link(url, cx) {
             return true;

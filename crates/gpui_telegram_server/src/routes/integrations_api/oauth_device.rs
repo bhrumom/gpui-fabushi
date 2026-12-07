@@ -1,6 +1,6 @@
-//! RFC 8628 Device Authorization Grant (`fabushi`, `opencode`, `opencode-go`,
-//! `github-copilot` + Enterprise, `xai` SuperGrok) and Codex headless device flow
-//! (`openai` `chatgpt-headless`) start, cancelable background polling, and persistence.
+//! RFC 8628 Device Authorization Grant (`opencode`, `opencode-go`, `github-copilot` + Enterprise,
+//! `xai` SuperGrok), Codex headless device flow (`openai` `chatgpt-headless`), and instant
+//! zero-config first-party Fabushi Cloud session binding (`fabushi`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use axum::{
 use chrono::Utc;
 use fabushi_harness::gateway::oauth::{
     AttemptState, CredentialValue, DeviceAuthRequest, DeviceTokenPollOutcome, DeviceTokenResponse,
-    FABUSHI_CLI_CLIENT_ID, GITHUB_ACCESS_TOKEN_URL, GITHUB_API_BASE_URL, GITHUB_COPILOT_CLIENT_ID,
+    GITHUB_ACCESS_TOKEN_URL, GITHUB_API_BASE_URL, GITHUB_COPILOT_CLIENT_ID,
     GITHUB_DEVICE_CODE_URL, OAuthAttemptContextSnapshot, OAuthAttemptRegistration, OAuthMode,
     OPENCODE_CLI_CLIENT_ID, OPENCODE_CONSOLE_DEFAULT_URL, ProviderDriverDescriptor,
     XAI_DEVICE_SCOPE, codex_device_poll_delay_ms, poll_codex_device_token_once,
@@ -25,11 +25,14 @@ use parking_lot::RwLock;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::routes::err_resp;
+use crate::routes::{err_resp, map_telegram_err};
 use crate::server::AppState;
 
 use super::oauth_connect::StartOAuthResponse;
-use super::store::{InsertCredentialInput, derive_credential_key, insert_credential};
+use super::store::{
+    CredentialSummary, InsertCredentialInput, activate_credential, derive_credential_key,
+    insert_credential, list_credentials,
+};
 use super::{
     DriverEndpointOverride, OAuthAttemptExtra, validate_and_build_ssrf_http_client,
     validate_safe_upstream_url,
@@ -56,6 +59,197 @@ pub(crate) enum DevicePollStep {
     Terminal,
 }
 
+/// Immediately binds the authenticated user's personal Fabushi Cloud billing workspace as a
+/// zero-config first-party session integration (idempotently reusing an existing `"session"`
+/// credential when present and syncing into the user's Magpie router).
+pub(crate) async fn bind_first_party_fabushi_session(
+    state: &Arc<AppState>,
+    user_id: UserId,
+    label: Option<String>,
+    activate: Option<bool>,
+    mut metadata: BTreeMap<String, Value>,
+) -> Result<CredentialSummary, Response> {
+    let username = state
+        .db
+        .get_user(user_id)
+        .ok()
+        .flatten()
+        .and_then(|u| u.username)
+        .unwrap_or_else(|| format!("user_{}", user_id.0));
+    let ws = state
+        .db
+        .billing_ensure_personal_workspace(user_id, &username)
+        .map_err(map_telegram_err)?;
+
+    let inference_base_url =
+        crate::routes::magpie_api::first_party_fabushi_inference_base_url(state);
+    let default_model = if ws.plan_tier.is_go_plan() || ws.credit_balance_micros > 0 {
+        "deepseek-v3.2"
+    } else {
+        "fabushi-free-coder"
+    };
+
+    let key = derive_credential_key(state).map_err(map_telegram_err)?;
+    let existing =
+        list_credentials(&state.db, &key, user_id, Some("fabushi")).map_err(map_telegram_err)?;
+    if let Some(found) = existing
+        .into_iter()
+        .find(|c| c.method_id.eq_ignore_ascii_case("session"))
+    {
+        let summary = if !found.active && activate.unwrap_or(true) {
+            activate_credential(&state.db, &key, user_id, &found.credential_id)
+                .map_err(map_telegram_err)?
+                .unwrap_or(found)
+        } else {
+            found
+        };
+        super::sync_active_integration_to_magpie(state, user_id, "fabushi").await;
+        return Ok(summary);
+    }
+
+    metadata.insert("first_party".to_string(), json!(true));
+    metadata.insert("workspace_id".to_string(), json!(ws.workspace_id));
+    metadata.insert("plan_tier".to_string(), json!(ws.plan_tier.as_str()));
+    metadata.insert("inference_base_url".to_string(), json!(inference_base_url));
+    metadata
+        .entry("default_model".to_string())
+        .or_insert_with(|| json!(default_model));
+
+    let mut settings = BTreeMap::new();
+    settings.insert("first_party".to_string(), json!(true));
+    settings.insert("workspace_id".to_string(), json!(ws.workspace_id));
+    settings.insert("plan_tier".to_string(), json!(ws.plan_tier.as_str()));
+    settings.insert("default_model".to_string(), json!(default_model));
+
+    let resolved_label = label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| "Fabushi Cloud (Signed-in Account)".to_string());
+
+    let summary = insert_credential(
+        &state.db,
+        &key,
+        InsertCredentialInput {
+            credential_id: None,
+            user_id,
+            integration_id: "fabushi".to_string(),
+            label: resolved_label,
+            method_id: "session".to_string(),
+            value: CredentialValue::External {
+                method_id: "session".to_string(),
+                settings,
+            },
+            metadata,
+            activate: Some(activate.unwrap_or(true)),
+        },
+    )
+    .map_err(map_telegram_err)?;
+
+    super::sync_active_integration_to_magpie(state, user_id, "fabushi").await;
+    Ok(summary)
+}
+
+/// Completes a first-party `"fabushi"` OAuth/device connect call instantaneously using the
+/// caller's existing authenticated Fabushi session without calling nonexistent `/auth/device/code`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn complete_fabushi_first_party_oauth_attempt(
+    state: &Arc<AppState>,
+    user_id: UserId,
+    method_id: &str,
+    label: Option<String>,
+    activate: Option<bool>,
+    metadata: BTreeMap<String, Value>,
+    state_param: String,
+    now_ms: i64,
+) -> Response {
+    let summary =
+        match bind_first_party_fabushi_session(state, user_id, label.clone(), activate, metadata.clone())
+            .await
+        {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+
+    let inference_url = crate::routes::magpie_api::first_party_fabushi_inference_base_url(state);
+    let instructions =
+        "Connected directly using your signed-in Fabushi account (zero-setup).".to_string();
+    let reg = OAuthAttemptRegistration {
+        attempt_id: None,
+        user_id: Some(user_id.0),
+        integration_id: "fabushi".to_string(),
+        method_id: method_id.to_string(),
+        url: inference_url.clone(),
+        instructions: instructions.clone(),
+        user_code: None,
+        mode: OAuthMode::Auto,
+        paste: false,
+        expected_state: state_param.clone(),
+        pkce_verifier: None,
+        redirect_uri: None,
+        metadata,
+        ttl_ms: Some(60_000),
+    };
+    let attempt = state.oauth_attempts.register_oauth_attempt(reg, now_ms, None);
+    let _ = state.oauth_attempts.mark_oauth_attempt_complete(
+        &attempt.attempt_id,
+        Some(summary.credential_id.clone()),
+        Some("Connected to Fabushi Cloud".to_string()),
+        now_ms,
+    );
+
+    let extra = OAuthAttemptExtra {
+        user_id: user_id.0,
+        integration_id: "fabushi".to_string(),
+        method_id: method_id.to_string(),
+        label,
+        activate,
+        authorize_url: inference_url.clone(),
+        verification_uri: None,
+        client_id: None,
+        client_secret: None,
+        token_url: None,
+        jwks_url: None,
+        copilot_api_base_url: None,
+        dpop_key_pkcs8_b64: None,
+        dpop_thumbprint: None,
+        is_device_flow: false,
+        is_codex_device: false,
+        device_code: None,
+        user_code: None,
+        chatgpt_plan: None,
+        saved_credential_id: Arc::new(RwLock::new(Some(summary.credential_id))),
+        finalization_lock: Arc::new(tokio::sync::Mutex::new(())),
+    };
+    state
+        .integrations_runtime
+        .insert_oauth_extra(attempt.attempt_id.clone(), extra);
+
+    (
+        StatusCode::OK,
+        Json(StartOAuthResponse {
+            attempt_id: attempt.attempt_id.clone(),
+            attempt_id_camel: attempt.attempt_id,
+            integration_id: attempt.integration_id,
+            method_id: attempt.method_id,
+            mode: attempt.mode,
+            authorize_url: inference_url.clone(),
+            url: inference_url,
+            verification_uri: None,
+            user_code: None,
+            instructions,
+            paste_supported: false,
+            paste: false,
+            state: state_param,
+            redirect_uri: None,
+            dpop_thumbprint: None,
+            time: attempt.time,
+        }),
+    )
+        .into_response()
+}
+
 pub(crate) async fn start_device_flow_attempt(
     state: &Arc<AppState>,
     params: StartDeviceFlowParams<'_>,
@@ -76,13 +270,27 @@ pub(crate) async fn start_device_flow_attempt(
         now_ms,
     } = params;
 
+    // First-party Fabushi Cloud never performs a broken self-call to `/auth/device/code`.
+    if integration_id.eq_ignore_ascii_case("fabushi") {
+        return complete_fabushi_first_party_oauth_attempt(
+            state,
+            user_id,
+            method_id,
+            label,
+            activate,
+            metadata,
+            state_param,
+            now_ms,
+        )
+        .await;
+    }
+
     let is_codex_device = method_id.eq_ignore_ascii_case("chatgpt-headless");
     let client_id = override_cfg
         .and_then(|o| o.client_id.clone())
         .or(req_client_id)
         .or_else(|| driver.and_then(|d| d.default_client_id.clone()))
         .unwrap_or_else(|| match integration_id {
-            "fabushi" => FABUSHI_CLI_CLIENT_ID.to_string(),
             "opencode" | "opencode-go" => OPENCODE_CLI_CLIENT_ID.to_string(),
             "github-copilot" => GITHUB_COPILOT_CLIENT_ID.to_string(),
             _ => format!("{integration_id}-cli"),
@@ -134,7 +342,7 @@ pub(crate) async fn start_device_flow_attempt(
                     .unwrap_or_else(|| GITHUB_ACCESS_TOKEN_URL.to_string()),
             )
         }
-    } else if matches!(integration_id, "fabushi" | "opencode" | "opencode-go") {
+    } else if matches!(integration_id, "opencode" | "opencode-go") {
         let server_raw = validated_fields
             .get("server")
             .and_then(Value::as_str)
@@ -145,8 +353,6 @@ pub(crate) async fn start_device_flow_attempt(
                 Ok(u) => u.as_str().trim_end_matches('/').to_string(),
                 Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_server_url", &msg),
             }
-        } else if integration_id == "fabushi" {
-            "https://connect.ombhrum.com".to_string()
         } else {
             OPENCODE_CONSOLE_DEFAULT_URL.to_string()
         };
@@ -205,8 +411,7 @@ pub(crate) async fn start_device_flow_attempt(
                 }
             }
         } else {
-            let supports_org_scope =
-                matches!(integration_id, "fabushi" | "opencode" | "opencode-go");
+            let supports_org_scope = matches!(integration_id, "opencode" | "opencode-go");
             let scope = match integration_id {
                 "xai" => Some(XAI_DEVICE_SCOPE.to_string()),
                 "github-copilot" => Some("read:user".to_string()),

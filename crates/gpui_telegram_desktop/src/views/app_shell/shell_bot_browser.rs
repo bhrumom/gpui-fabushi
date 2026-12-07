@@ -9697,6 +9697,7 @@ impl AppShell {
         if self.is_chat_visible_for_toast(chat_id, cx) {
             self.show_chat_toast(chat_id, toast_summary, 3200, cx);
         }
+        let _ = self.intercept_fabushi_quota_error(err, cx);
         let lower_err = err.to_ascii_lowercase();
         if lower_err.contains("provider_error")
             || lower_err.contains("all providers exhausted")

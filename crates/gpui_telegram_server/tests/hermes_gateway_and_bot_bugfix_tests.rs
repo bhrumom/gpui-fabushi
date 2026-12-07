@@ -2482,3 +2482,1568 @@ async fn test_webmcp_s4_s5_hybrid_fallback_on_timeout_and_call_tool_app_id_open_
         "pure WebMCP tool must fail closed directly without ServerAction fallback, got: {pure_err}"
     );
 }
+
+// ============================================================================
+// Fabushi First-Party AI Subscription v2.14.0 Gateway & Bot Fallback E2E Tests
+// ============================================================================
+
+static GATEWAY_ENV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn gateway_env_mutex() -> &'static tokio::sync::Mutex<()> {
+    GATEWAY_ENV_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+struct ScopedGatewayEnv {
+    saved: Vec<(String, Option<String>)>,
+}
+
+impl ScopedGatewayEnv {
+    fn set(pairs: &[(&str, Option<&str>)]) -> Self {
+        let mut saved = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            saved.push(((*k).to_string(), std::env::var(k).ok()));
+            unsafe {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        Self { saved }
+    }
+
+    fn clear_all_hosted() -> Self {
+        Self::set(&[
+            ("FABUSHI_HOSTED_UPSTREAMS_JSON", None),
+            ("FABUSHI_HOSTED_UPSTREAM_BASE_URL", None),
+            ("FABUSHI_HOSTED_UPSTREAM_API_KEY", None),
+            ("FABUSHI_HOSTED_UPSTREAM_KIND", None),
+            ("DEEPSEEK_API_KEY", None),
+            ("OPENAI_API_KEY", None),
+            ("ANTHROPIC_API_KEY", None),
+            ("GEMINI_API_KEY", None),
+            ("GOOGLE_API_KEY", None),
+            ("OPENROUTER_API_KEY", None),
+            ("DASHSCOPE_API_KEY", None),
+            ("QWEN_API_KEY", None),
+            ("ZHIPU_API_KEY", None),
+            ("MOONSHOT_API_KEY", None),
+            ("MINIMAX_API_KEY", None),
+            ("XAI_API_KEY", None),
+            ("FREE_DAILY_REQUEST_LIMIT", None),
+        ])
+    }
+}
+
+impl Drop for ScopedGatewayEnv {
+    fn drop(&mut self) {
+        for (k, prev) in self.saved.iter().rev() {
+            unsafe {
+                match prev {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+}
+
+fn open_durable_with_private_nets(
+    dir: &TempDirGuard,
+    ssrf_allow_private_nets: bool,
+) -> (Arc<gpui_telegram_server::server::AppState>, axum::Router) {
+    let mut cfg = ServerConfig {
+        database_url: dir
+            .0
+            .join("hermes_server.db")
+            .to_string_lossy()
+            .into_owned(),
+        media_storage_path: dir.0.join("cas").to_string_lossy().into_owned(),
+        public_base_url: "https://cloud.fabushi.example".to_string(),
+        ssrf_allow_private_nets,
+        ..ServerConfig::default()
+    };
+    cfg.expose_debug_otp = false;
+    let state = Arc::new(AppState::try_new(cfg).expect("open server"));
+    let app = build_router_with_state(Arc::clone(&state));
+    (state, app)
+}
+
+#[tokio::test]
+async fn test_fabushi_first_party_session_and_legacy_device_connect_without_external_call() {
+    let _env_guard = gateway_env_mutex().lock().await;
+    let _clear = ScopedGatewayEnv::clear_all_hosted();
+
+    let dir = TempDirGuard::new("fabushi_first_party_connect");
+    let (_state, app) = open_durable_with_private_nets(&dir, false);
+    let (_uid, tok) = reg(&app, "alice_first_party").await;
+
+    // 1. Zero-config first-party session connect via POST /api/v1/integrations/fabushi/connect/external
+    let (st_ext, ext_val) = api(
+        &app,
+        Method::POST,
+        "/api/v1/integrations/fabushi/connect/external",
+        Some(&tok),
+        Some(json!({ "method_id": "session" })),
+    )
+    .await;
+    assert_eq!(st_ext, StatusCode::CREATED, "connect/external: {ext_val}");
+    assert_eq!(ext_val["integration_id"], "fabushi");
+    assert_eq!(ext_val["method_id"], "session");
+    assert_eq!(ext_val["active"], true);
+    assert_eq!(ext_val["metadata"]["first_party"], true);
+    assert_eq!(
+        ext_val["metadata"]["inference_base_url"],
+        "https://cloud.fabushi.example/api/v1/inference/openai/v1"
+    );
+    let cred_id = ext_val["credential_id"]
+        .as_str()
+        .expect("credential_id")
+        .to_string();
+
+    // 2. Re-connecting is idempotent (reuses the same session credential without duplicating).
+    let (st_ext2, ext_val2) = api(
+        &app,
+        Method::POST,
+        "/api/v1/integrations/fabushi/connect/external",
+        Some(&tok),
+        Some(json!({ "method_id": "session" })),
+    )
+    .await;
+    assert_eq!(st_ext2, StatusCode::CREATED);
+    assert_eq!(ext_val2["credential_id"].as_str(), Some(cred_id.as_str()));
+
+    // 3. Legacy desktop client calling POST /api/v1/integrations/fabushi/connect/oauth
+    //    with `method_id: "device"` succeeds immediately WITHOUT calling nonexistent /auth/device/code!
+    let (st_oauth, oauth_val) = api(
+        &app,
+        Method::POST,
+        "/api/v1/integrations/fabushi/connect/oauth",
+        Some(&tok),
+        Some(json!({ "method_id": "device" })),
+    )
+    .await;
+    assert_eq!(st_oauth, StatusCode::OK, "legacy device fallback: {oauth_val}");
+    assert_eq!(
+        oauth_val["url"],
+        "https://cloud.fabushi.example/api/v1/inference/openai/v1"
+    );
+    assert!(oauth_val["user_code"].is_null());
+    let attempt_id = oauth_val["attempt_id"].as_str().expect("attempt_id");
+
+    let (st_poll, poll_val) = api(
+        &app,
+        Method::GET,
+        &format!("/api/v1/integrations/fabushi/connect/oauth/{attempt_id}"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_poll, StatusCode::OK, "poll attempt: {poll_val}");
+    assert_eq!(poll_val["status"], "complete");
+    assert_eq!(poll_val["credential_id"].as_str(), Some(cred_id.as_str()));
+
+    // 4. Magpie state synced with real public_base_url inference URL & real catalog model (NEVER api.fabushi.ai or fabushi-go!).
+    let (st_state, magpie_state) = api(
+        &app,
+        Method::GET,
+        "/api/v1/hermes/magpie/state",
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_state, StatusCode::OK);
+    let providers = magpie_state["providers"].as_array().expect("providers");
+    let fabushi_prov = providers
+        .iter()
+        .find(|p| p["provider_id"] == "fabushi")
+        .expect("fabushi provider registered");
+    assert_eq!(
+        fabushi_prov["base_url"],
+        "https://cloud.fabushi.example/api/v1/inference/openai/v1"
+    );
+    assert_ne!(fabushi_prov["default_model"], "fabushi-go");
+    assert!(!magpie_state.to_string().contains("api.fabushi.ai"));
+
+    // 5. Anti-SSRF: untrusted loopback server field is still rejected with 400.
+    let (st_ssrf, _) = api(
+        &app,
+        Method::POST,
+        "/api/v1/integrations/fabushi/connect/oauth",
+        Some(&tok),
+        Some(json!({ "method_id": "device", "fields": { "server": "http://127.0.0.1:9999" } })),
+    )
+    .await;
+    assert_eq!(st_ssrf, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_hosted_gateway_multi_upstream_failover_model_mapping_and_circuit_breaker() {
+    use axum::body::Body;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use gpui_telegram_core::types::UserId;
+    use gpui_telegram_server::db::billing_store::personal_workspace_id;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _env_guard = gateway_env_mutex().lock().await;
+    let _clear = ScopedGatewayEnv::clear_all_hosted();
+
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let primary_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let backup_hits = Arc::new(AtomicUsize::new(0));
+    let backup_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    // Mock primary upstream: returns 503 on non-streaming and 429 on streaming.
+    let p_hits_cl = Arc::clone(&primary_hits);
+    let p_models_cl = Arc::clone(&primary_models);
+    let primary_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let hits = Arc::clone(&p_hits_cl);
+            let models = Arc::clone(&p_models_cl);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                if let Some(m) = body.get("model").and_then(Value::as_str) {
+                    models.lock().unwrap().push(m.to_string());
+                }
+                if body.get("stream").and_then(Value::as_bool).unwrap_or(false) {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        axum::Json(json!({ "error": { "message": "primary rate limited" } })),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(json!({ "error": { "message": "primary overloaded" } })),
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let p_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_addr = p_listener.local_addr().unwrap();
+    let p_task = tokio::spawn(async move {
+        let _ = axum::serve(p_listener, primary_app).await;
+    });
+
+    // Mock backup upstream: succeeds for both JSON and SSE and echoes its mapped model name.
+    let b_hits_cl = Arc::clone(&backup_hits);
+    let b_models_cl = Arc::clone(&backup_models);
+    let backup_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let hits = Arc::clone(&b_hits_cl);
+            let models = Arc::clone(&b_models_cl);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let req_model = body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                models.lock().unwrap().push(req_model.clone());
+                if body.get("stream").and_then(Value::as_bool).unwrap_or(false) {
+                    let sse = concat!(
+                        "data: {\"id\":\"cmpl_bk_sse\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"BACKUP_STREAM_OK\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"cmpl_bk_sse\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500,\"total_tokens\":1500}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    axum::http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                } else {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "id": format!("cmpl_bk_{}", hits.load(Ordering::SeqCst)),
+                            "object": "chat.completion",
+                            "model": req_model,
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "BACKUP_JSON_OK" },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {
+                                "prompt_tokens": 10000,
+                                "completion_tokens": 5000,
+                                "total_tokens": 15000
+                            }
+                        })),
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_addr = b_listener.local_addr().unwrap();
+    let b_task = tokio::spawn(async move {
+        let _ = axum::serve(b_listener, backup_app).await;
+    });
+
+    let upstreams_json = json!([
+        {
+            "id": "primary-ds",
+            "kind": "deepseek",
+            "base_url": format!("http://{p_addr}/v1"),
+            "api_keys": ["sk-primary-1"],
+            "priority": 10,
+            "weight": 100,
+            "enabled": true,
+            "model_map": { "deepseek-v3.2": "ds-primary-model" },
+            "upstream_cost_multiplier_bps": 10000,
+            "supports_all_models": false
+        },
+        {
+            "id": "backup-or",
+            "kind": "openrouter",
+            "base_url": format!("http://{b_addr}/v1"),
+            "api_keys": ["sk-backup-1"],
+            "priority": 20,
+            "weight": 100,
+            "enabled": true,
+            "model_map": { "deepseek-v3.2": "ds-backup-chat" },
+            "upstream_cost_multiplier_bps": 10500,
+            "supports_all_models": false
+        }
+    ])
+    .to_string();
+    let _env = ScopedGatewayEnv::set(&[("FABUSHI_HOSTED_UPSTREAMS_JSON", Some(&upstreams_json))]);
+
+    let dir = TempDirGuard::new("hosted_multi_failover");
+    let (state, app) = open_durable_with_private_nets(&dir, true);
+    let (uid, tok) = reg(&app, "failover_user").await;
+    let ws_id = personal_workspace_id(UserId(uid));
+    state
+        .db
+        .billing_ensure_personal_workspace(UserId(uid), "failover_user")
+        .unwrap();
+    state
+        .db
+        .billing_credit_workspace(
+            &ws_id,
+            UserId(uid),
+            "topup",
+            10_000_000,
+            0,
+            Some("failover_topup"),
+            None,
+            "Credit $10",
+        )
+        .unwrap();
+
+    // 1. Non-stream request: primary fails 503 -> automatic failover to backup -> 200 OK with logical model!
+    let (st1, res1) = api(
+        &app,
+        Method::POST,
+        "/api/v1/inference/openai/v1/chat/completions",
+        Some(&tok),
+        Some(json!({
+            "model": "deepseek-v3.2",
+            "messages": [{ "role": "user", "content": "Hello failover" }]
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "non-stream failover: {res1}");
+    assert_eq!(res1["model"], "deepseek-v3.2");
+    assert_eq!(res1["choices"][0]["message"]["content"], "BACKUP_JSON_OK");
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(backup_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(primary_models.lock().unwrap().as_slice(), &["ds-primary-model"]);
+    assert_eq!(backup_models.lock().unwrap().as_slice(), &["ds-backup-chat"]);
+    assert!(!state
+        .hosted_upstream_health
+        .is_healthy("primary-ds", chrono::Utc::now().timestamp_millis()));
+    assert!(state
+        .hosted_upstream_health
+        .is_healthy("backup-or", chrono::Utc::now().timestamp_millis()));
+
+    // Verify upstream_cost_micros (1.05x) and caller_kind='gateway' were recorded in billing_usage_events.
+    let (list_cost, upstream_cost, caller_kind): (i64, i64, String) = state
+        .db
+        .pool()
+        .with_reader(|conn| {
+            conn.query_row(
+                "SELECT list_cost_micros, upstream_cost_micros, caller_kind FROM billing_usage_events WHERE workspace_id = ?1 ORDER BY created_at_ms DESC LIMIT 1",
+                [&ws_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
+        })
+        .unwrap();
+    assert!(list_cost > 0, "expected positive list cost");
+    assert!(
+        upstream_cost > list_cost,
+        "expected 10500 bps multiplier to yield upstream_cost ({upstream_cost}) > list_cost ({list_cost})"
+    );
+    assert_eq!(caller_kind, "gateway");
+
+    // 2. Immediate second request: primary-ds is in circuit-breaker cooldown, so it MUST be skipped!
+    let (st2, res2) = api(
+        &app,
+        Method::POST,
+        "/api/v1/inference/openai/v1/chat/completions",
+        Some(&tok),
+        Some(json!({
+            "model": "deepseek-v3.2",
+            "messages": [{ "role": "user", "content": "Second call while primary cooled down" }]
+        })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "cooldown routing: {res2}");
+    assert_eq!(
+        primary_hits.load(Ordering::SeqCst),
+        1,
+        "cooled-down primary must NOT be hit again"
+    );
+    assert_eq!(backup_hits.load(Ordering::SeqCst), 2);
+
+    // 3. Pre-first-byte streaming failover: reset breaker, primary returns 429 -> seamless SSE from backup!
+    state.hosted_upstream_health.reset("primary-ds");
+    let (st_sse, sse_body) = api_raw(
+        &app,
+        Method::POST,
+        "/api/v1/inference/openai/v1/chat/completions",
+        Some(&tok),
+        Some("text/event-stream"),
+        Some(json!({
+            "model": "deepseek-v3.2",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Stream failover test" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_sse, StatusCode::OK, "stream failover: {sse_body}");
+    assert!(sse_body.contains("BACKUP_STREAM_OK"), "got: {sse_body}");
+    assert!(sse_body.contains("\"deepseek-v3.2\""), "logical model preserved: {sse_body}");
+    assert!(sse_body.contains("data: [DONE]"));
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(backup_hits.load(Ordering::SeqCst), 3);
+
+    // 4. Unroutable model (no upstream configured for claude-opus-4.5) returns honest 503 and leaks 0 reservations.
+    let (st_unrouted, unrouted_val) = api(
+        &app,
+        Method::POST,
+        "/api/v1/inference/openai/v1/chat/completions",
+        Some(&tok),
+        Some(json!({
+            "model": "claude-opus-4.5",
+            "messages": [{ "role": "user", "content": "No upstream for opus" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_unrouted, StatusCode::SERVICE_UNAVAILABLE, "got: {unrouted_val}");
+    assert_eq!(unrouted_val["error"], "provider_not_configured");
+    let leaked: i64 = state
+        .db
+        .pool()
+        .with_reader(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM billing_usage_reservations WHERE workspace_id = ?1 AND state = 'reserved'",
+                [&ws_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
+        })
+        .unwrap();
+    assert_eq!(leaked, 0, "failed unrouted request must release reservation cleanly");
+
+    p_task.abort();
+    b_task.abort();
+}
+
+#[tokio::test]
+async fn test_partial_streaming_settlement_charges_midstream_disconnect_and_releases_zero_byte_abort() {
+    use axum::body::Body;
+    use axum::routing::post;
+    use futures::StreamExt;
+    use gpui_telegram_core::types::UserId;
+    use gpui_telegram_server::db::billing_store::personal_workspace_id;
+
+    let _env_guard = gateway_env_mutex().lock().await;
+    let _clear = ScopedGatewayEnv::clear_all_hosted();
+
+    // Controlled SSE mock: when prompt contains "STALL_ZERO", emits 0 chunks and stalls;
+    // otherwise emits 2 large text deltas (~180 bytes) and then stalls indefinitely.
+    let mock_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| async move {
+            let prompt = body.to_string();
+            let stall_zero = prompt.contains("STALL_ZERO");
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(8);
+            tokio::spawn(async move {
+                if !stall_zero {
+                    let chunk1 = format!(
+                        "data: {}\n\n",
+                        json!({
+                            "id": "cmpl_partial_1",
+                            "object": "chat.completion.chunk",
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "role": "assistant", "content": "Partial streamed answer chunk one with plenty of characters so estimated output tokens are clearly non-zero. " },
+                                "finish_reason": Value::Null
+                            }]
+                        })
+                    );
+                    let _ = tx.send(Ok(axum::body::Bytes::from(chunk1))).await;
+                    let chunk2 = format!(
+                        "data: {}\n\n",
+                        json!({
+                            "id": "cmpl_partial_1",
+                            "object": "chat.completion.chunk",
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": "Second streamed delta before client aborts connection mid-flight." },
+                                "finish_reason": Value::Null
+                            }]
+                        })
+                    );
+                    let _ = tx.send(Ok(axum::body::Bytes::from(chunk2))).await;
+                }
+                // Hold stream open until the client disconnects / drops the body.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(tx);
+            });
+            let body_stream = futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            axum::http::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(body_stream))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let mock_base = format!("http://{addr}");
+    let _env = ScopedGatewayEnv::set(&[
+        ("FABUSHI_HOSTED_UPSTREAM_BASE_URL", Some(&mock_base)),
+        ("FABUSHI_HOSTED_UPSTREAM_API_KEY", Some("sk-partial-test")),
+    ]);
+
+    let dir = TempDirGuard::new("partial_stream_settlement");
+    let (state, app) = open_durable_with_private_nets(&dir, true);
+    let (uid, tok) = reg(&app, "partial_stream_user").await;
+    let ws_id = personal_workspace_id(UserId(uid));
+    state
+        .db
+        .billing_ensure_personal_workspace(UserId(uid), "partial_stream_user")
+        .unwrap();
+    let initial_balance = 10_000_000i64;
+    state
+        .db
+        .billing_credit_workspace(
+            &ws_id,
+            UserId(uid),
+            "topup",
+            initial_balance,
+            0,
+            Some("partial_topup"),
+            None,
+            "Credit $10",
+        )
+        .unwrap();
+
+    // Case A: Client reads first SSE text chunk, then disconnects mid-stream -> MUST settle partial charge!
+    let req_a = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/inference/openai/v1/chat/completions")
+        .header("authorization", format!("Bearer {tok}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "model": "claude-sonnet-4.5",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "Generate a long explanation that I will abort mid-stream." }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp_a = app.clone().oneshot(req_a).await.unwrap();
+    assert_eq!(resp_a.status(), StatusCode::OK);
+    let mut body_stream_a = resp_a.into_body().into_data_stream();
+    let first_frame = tokio::time::timeout(Duration::from_secs(3), body_stream_a.next())
+        .await
+        .expect("received first chunk")
+        .expect("chunk present")
+        .expect("chunk ok");
+    let first_str = String::from_utf8_lossy(&first_frame);
+    assert!(
+        first_str.contains("Partial streamed answer chunk one"),
+        "unexpected first frame: {first_str}"
+    );
+    // Simulate client disconnecting at 50% completion before [DONE].
+    drop(body_stream_a);
+
+    let ws_after_a = state.db.billing_get_workspace(&ws_id).unwrap().unwrap();
+    assert!(
+        ws_after_a.credit_balance_micros < initial_balance,
+        "mid-stream disconnect after emitted output MUST charge partial usage (balance stayed {})",
+        ws_after_a.credit_balance_micros
+    );
+    let (captured_events, output_tokens, charged_micros): (i64, i64, i64) = state
+        .db
+        .pool()
+        .with_reader(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(charged_micros), 0)
+                 FROM billing_usage_events WHERE workspace_id = ?1",
+                [&ws_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
+        })
+        .unwrap();
+    assert_eq!(captured_events, 1);
+    assert!(output_tokens > 0, "expected estimated partial output tokens > 0");
+    assert!(charged_micros > 0, "expected partial charged_micros > 0");
+
+    // Case B: Upstream emits 0 bytes and client drops connection -> MUST release cleanly with $0 charge!
+    let balance_before_b = ws_after_a.credit_balance_micros;
+    let req_b = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/inference/openai/v1/chat/completions")
+        .header("authorization", format!("Bearer {tok}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "model": "claude-sonnet-4.5",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "STALL_ZERO" }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp_b_fut = app.clone().oneshot(req_b);
+    // First-chunk peek in failover loop will wait for upstream; abort request before any byte arrives!
+    let timed_out = tokio::time::timeout(Duration::from_millis(250), resp_b_fut).await;
+    assert!(timed_out.is_err(), "expected stalled zero-byte upstream to be aborted by client drop");
+
+    let ws_after_b = state.db.billing_get_workspace(&ws_id).unwrap().unwrap();
+    assert_eq!(
+        ws_after_b.credit_balance_micros, balance_before_b,
+        "zero-byte disconnect must charge $0"
+    );
+    let active_res: i64 = state
+        .db
+        .pool()
+        .with_reader(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM billing_usage_reservations WHERE workspace_id = ?1 AND state = 'reserved'",
+                [&ws_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
+        })
+        .unwrap();
+    assert_eq!(active_res, 0, "zero-byte disconnect must release reservation cleanly");
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn test_rich_inference_models_catalog_honest_availability_and_plan_tier() {
+    let _env_guard = gateway_env_mutex().lock().await;
+    let _clear = ScopedGatewayEnv::clear_all_hosted();
+
+    let dir = TempDirGuard::new("rich_inference_models");
+    let (_state, app) = open_durable(&dir);
+    let (_uid, tok) = reg(&app, "catalog_user").await;
+
+    // 1. No hosted upstream configured -> hosted_gateway_ready == false, available == false.
+    let (st1, v1) = api(
+        &app,
+        Method::GET,
+        "/api/v1/inference/models",
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "models unconfigured: {v1}");
+    assert_eq!(v1["object"], "list");
+    assert_eq!(v1["hosted_gateway_ready"], false);
+    assert_eq!(v1["plan_tier"], "free");
+    let data1 = v1["data"].as_array().expect("data array");
+    assert!(!data1.is_empty());
+    let descriptors1: Vec<gpui_telegram_proto::HostedModelDescriptor> =
+        serde_json::from_value(v1["data"].clone()).expect("data deserializes as HostedModelDescriptor");
+    assert!(descriptors1.iter().all(|d| !d.available));
+    assert!(descriptors1.iter().any(|d| d.tier == "free" && d.is_free));
+    assert!(descriptors1.iter().any(|d| d.tier == "go" && d.included_in_go));
+    assert!(descriptors1.iter().any(|d| d.tier == "frontier"));
+    assert!(data1.iter().all(|row| row["id"].is_string() && row["owned_by"].is_string()));
+
+    // 2. Configure ONLY DEEPSEEK_API_KEY -> hosted_gateway_ready == true, DeepSeek & free models available,
+    //    while unconfigured frontier Anthropic models honestly report available == false.
+    let _env_ds = ScopedGatewayEnv::set(&[("DEEPSEEK_API_KEY", Some("sk-deepseek-catalog-test"))]);
+    let (st2, v2) = api(
+        &app,
+        Method::GET,
+        "/api/v1/inference/models",
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "models with deepseek: {v2}");
+    assert_eq!(v2["hosted_gateway_ready"], true);
+    let descriptors2: Vec<gpui_telegram_proto::HostedModelDescriptor> =
+        serde_json::from_value(v2["data"].clone()).expect("deserialize descriptors");
+    let ds = descriptors2
+        .iter()
+        .find(|d| d.model_id == "deepseek-v3.2")
+        .expect("deepseek-v3.2 in catalog");
+    assert!(ds.available, "deepseek-v3.2 should be available with DEEPSEEK_API_KEY");
+    assert!(ds.included_in_go);
+    assert!(ds.go_monthly_cap_micros.is_some());
+    assert!(ds.context_window > 0);
+
+    let free_coder = descriptors2
+        .iter()
+        .find(|d| d.model_id == "fabushi-free-coder")
+        .expect("fabushi-free-coder in catalog");
+    assert!(free_coder.available, "free coder mapped via DeepSeek should be available");
+    assert_eq!(free_coder.tier, "free");
+
+    let opus = descriptors2
+        .iter()
+        .find(|d| d.model_id == "claude-opus-4.5")
+        .expect("claude-opus-4.5 in catalog");
+    assert!(
+        !opus.available,
+        "claude-opus-4.5 must honestly report available=false when only DEEPSEEK_API_KEY is set"
+    );
+    assert_eq!(opus.tier, "frontier");
+
+    // 3. Attested public caller sees ONLY free models.
+    let req_pub = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/inference/models")
+        .header("authorization", "Bearer public")
+        .header("x-fabushi-client", "fabushi-desktop/2.14")
+        .body(Body::empty())
+        .unwrap();
+    let resp_pub = app.clone().oneshot(req_pub).await.unwrap();
+    assert_eq!(resp_pub.status(), StatusCode::OK);
+    let bytes_pub = axum::body::to_bytes(resp_pub.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let v_pub: Value = serde_json::from_slice(&bytes_pub).unwrap();
+    let pub_descs: Vec<gpui_telegram_proto::HostedModelDescriptor> =
+        serde_json::from_value(v_pub["data"].clone()).expect("public descriptors");
+    assert!(!pub_descs.is_empty());
+    assert!(pub_descs.iter().all(|d| d.is_free));
+}
+
+#[tokio::test]
+async fn test_server_hosted_bot_fallback_meters_bot_im_and_handles_quota_exhaustion() {
+    use axum::body::Body;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use gpui_telegram_core::types::UserId;
+    use gpui_telegram_server::db::billing_store::personal_workspace_id;
+
+    let _env_guard = gateway_env_mutex().lock().await;
+    let _clear = ScopedGatewayEnv::clear_all_hosted();
+
+    let mock_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| async move {
+            if body.get("stream").and_then(Value::as_bool).unwrap_or(false) {
+                let sse = concat!(
+                    "data: {\"id\":\"cmpl_bot_im_1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hosted Fabushi Cloud reply: Rust ownership guarantees memory safety.\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"cmpl_bot_im_1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":40,\"total_tokens\":160}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                axum::http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(sse))
+                    .unwrap()
+            } else {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "id": "cmpl_bot_im_json",
+                        "object": "chat.completion",
+                        "model": "fabushi-free-coder",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "Hosted Fabushi Cloud non-stream reply." },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130 }
+                    })),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let mock_base = format!("http://{addr}");
+    let _env = ScopedGatewayEnv::set(&[
+        ("FABUSHI_HOSTED_UPSTREAM_BASE_URL", Some(&mock_base)),
+        ("FABUSHI_HOSTED_UPSTREAM_API_KEY", Some("sk-hosted-bot-im")),
+        ("FREE_DAILY_REQUEST_LIMIT", Some("1")),
+    ]);
+
+    let dir = TempDirGuard::new("hosted_bot_im_fallback");
+    let (state, app) = open_durable_with_private_nets(&dir, true);
+    let (uid, tok) = reg(&app, "bot_fallback_user").await;
+    let ws_id = personal_workspace_id(UserId(uid));
+
+    // Create a custom AI bot while user has NO personal BYOK provider configured.
+    let (st_bot, created_bot) = api(
+        &app,
+        Method::POST,
+        "/api/v1/contacts/add",
+        Some(&tok),
+        Some(json!({
+            "first_name": "Hosted Assistant",
+            "username": "hosted_fallback_bot",
+            "is_bot": true
+        })),
+    )
+    .await;
+    assert_eq!(st_bot, StatusCode::CREATED, "create bot: {created_bot}");
+    let bot_uid = created_bot["user_id"].as_u64().unwrap();
+    let bot_chat_id = created_bot["chat_id"].as_i64().unwrap();
+
+    // 1. First message routes through metered hosted gateway (`caller_kind = "bot_im"`).
+    let (st_m1, _) = api(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chats/{bot_chat_id}/messages"),
+        Some(&tok),
+        Some(json!({ "text": "Explain Rust ownership briefly", "client_nonce": 9001 })),
+    )
+    .await;
+    assert_eq!(st_m1, StatusCode::CREATED);
+    let msgs1 = poll_chat_messages_until(&app, &tok, bot_chat_id, 3).await;
+    let reply1 = msgs1
+        .iter()
+        .filter(|m| m["is_bot_sender"] == true && m["sender_id"].as_u64() == Some(bot_uid))
+        .filter_map(|m| m["text"].as_str())
+        .last()
+        .expect("bot reply 1");
+    assert!(
+        reply1.contains("Hosted Fabushi Cloud reply: Rust ownership guarantees memory safety."),
+        "expected hosted upstream reply, got: {reply1}"
+    );
+
+    let (caller_kind, billing_source): (String, String) = state
+        .db
+        .pool()
+        .with_reader(|conn| {
+            conn.query_row(
+                "SELECT caller_kind, billing_source FROM billing_usage_events WHERE workspace_id = ?1 ORDER BY created_at_ms DESC LIMIT 1",
+                [&ws_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
+        })
+        .unwrap();
+    assert_eq!(caller_kind, "bot_im");
+    assert_eq!(billing_source, "free");
+
+    // 2. Second message exceeds FREE_DAILY_REQUEST_LIMIT=1 -> actionable 429 quota notice + inline buttons!
+    let (st_m2, _) = api(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chats/{bot_chat_id}/messages"),
+        Some(&tok),
+        Some(json!({ "text": "Second question after quota exhausted", "client_nonce": 9002 })),
+    )
+    .await;
+    assert_eq!(st_m2, StatusCode::CREATED);
+    let msgs2 = poll_chat_messages_until(&app, &tok, bot_chat_id, 5).await;
+    let reply2 = msgs2
+        .iter()
+        .filter(|m| m["is_bot_sender"] == true && m["sender_id"].as_u64() == Some(bot_uid))
+        .last()
+        .expect("bot quota reply 2");
+    let reply2_text = reply2["text"].as_str().unwrap_or("");
+    assert!(
+        reply2_text.contains("429") && reply2_text.contains("Fabushi Go"),
+        "expected actionable 429 quota exhaustion message, got: {reply2_text}"
+    );
+    assert!(
+        reply2["inline_keyboard"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "expected actionable upgrade/provider inline buttons on quota exhaustion: {reply2}"
+    );
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn test_streaming_chat_completions_injects_include_usage_and_bills_when_usage_omitted() {
+    use axum::body::Body;
+    use axum::routing::post;
+    use gpui_telegram_core::types::UserId;
+    use gpui_telegram_server::db::billing_store::personal_workspace_id;
+
+    let _env_guard = gateway_env_mutex().lock().await;
+    let _clear = ScopedGatewayEnv::clear_all_hosted();
+
+    let captured_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let bodies_cl = Arc::clone(&captured_bodies);
+    // Mock SSE upstream that records incoming request payloads and intentionally OMITS any
+    // `usage` object from all SSE chunks despite emitting substantive streamed output.
+    let mock_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let bodies = Arc::clone(&bodies_cl);
+            async move {
+                bodies.lock().unwrap().push(body);
+                let sse = concat!(
+                    "data: {\"id\":\"cmpl_no_usage_1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Streamed answer without an upstream usage block so fallback metering must trigger.\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"cmpl_no_usage_1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                axum::http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let mock_base = format!("http://{addr}");
+    let _env = ScopedGatewayEnv::set(&[
+        ("FABUSHI_HOSTED_UPSTREAM_BASE_URL", Some(&mock_base)),
+        ("FABUSHI_HOSTED_UPSTREAM_API_KEY", Some("sk-stream-usage-test")),
+    ]);
+
+    let dir = TempDirGuard::new("stream_include_usage_fallback");
+    let (state, app) = open_durable_with_private_nets(&dir, true);
+    let (uid, tok) = reg(&app, "stream_usage_user").await;
+    let ws_id = personal_workspace_id(UserId(uid));
+    state
+        .db
+        .billing_ensure_personal_workspace(UserId(uid), "stream_usage_user")
+        .unwrap();
+    let initial_balance = 20_000_000i64;
+    state
+        .db
+        .billing_credit_workspace(
+            &ws_id,
+            UserId(uid),
+            "topup",
+            initial_balance,
+            0,
+            Some("stream_usage_topup"),
+            None,
+            "Credit $20",
+        )
+        .unwrap();
+
+    // 1. Streaming paid Balance call with omitted upstream usage: must inject
+    //    stream_options.include_usage = true AND still bill non-zero fallback tokens!
+    let (st_sse, sse_body) = api_raw(
+        &app,
+        Method::POST,
+        "/api/v1/inference/openai/v1/chat/completions",
+        Some(&tok),
+        Some("text/event-stream"),
+        Some(json!({
+            "model": "claude-sonnet-4.5",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Explain why streaming usage must always be metered." }]
+        })),
+    )
+    .await;
+    assert_eq!(st_sse, StatusCode::OK, "stream balance: {sse_body}");
+    assert!(sse_body.contains("Streamed answer without an upstream usage block"));
+    assert!(sse_body.contains("data: [DONE]"));
+
+    {
+        let bodies = captured_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["stream"], json!(true));
+        assert_eq!(
+            bodies[0]["stream_options"]["include_usage"],
+            json!(true),
+            "ChatCompletions streaming request must inject stream_options.include_usage = true: {}",
+            bodies[0]
+        );
+    }
+
+    let ws_after_bal = state.db.billing_get_workspace(&ws_id).unwrap().unwrap();
+    assert!(
+        ws_after_bal.credit_balance_micros < initial_balance,
+        "omitted upstream usage on non-empty stream MUST still debit credits (stayed {})",
+        ws_after_bal.credit_balance_micros
+    );
+    let (in_toks, out_toks, charged): (i64, i64, i64) = state
+        .db
+        .pool()
+        .with_reader(|conn| {
+            conn.query_row(
+                "SELECT input_tokens, output_tokens, charged_micros
+                 FROM billing_usage_events WHERE workspace_id = ?1 ORDER BY created_at_ms DESC LIMIT 1",
+                [&ws_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
+        })
+        .unwrap();
+    assert!(in_toks > 0, "fallback estimated input_tokens must be > 0");
+    assert!(out_toks > 0, "fallback estimated output_tokens must be > 0");
+    assert!(charged > 0, "fallback charged_micros must be > 0");
+
+    // 2. Activate Fabushi Go and verify streaming Go call with omitted upstream usage
+    //    consumes non-zero Go allowance_ppm (never 0 free Go inference!).
+    let (st_sub, sub_val) = api(
+        &app,
+        Method::POST,
+        "/api/v1/billing/subscription/pay-with-credit",
+        Some(&tok),
+        Some(json!({ "plan_id": "go" })),
+    )
+    .await;
+    assert_eq!(st_sub, StatusCode::OK, "activate go: {sub_val}");
+
+    let (st_go_sse, go_sse_body) = api_raw(
+        &app,
+        Method::POST,
+        "/api/v1/inference/go/v1/chat/completions",
+        Some(&tok),
+        Some("text/event-stream"),
+        Some(json!({
+            "model": "deepseek-v3.2",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Go streaming call with omitted usage." }]
+        })),
+    )
+    .await;
+    assert_eq!(st_go_sse, StatusCode::OK, "stream go: {go_sse_body}");
+    let (go_src, go_in, go_out, go_ppm): (String, i64, i64, i64) = state
+        .db
+        .pool()
+        .with_reader(|conn| {
+            conn.query_row(
+                "SELECT billing_source, input_tokens, output_tokens, allowance_ppm
+                 FROM billing_usage_events WHERE workspace_id = ?1 ORDER BY created_at_ms DESC LIMIT 1",
+                [&ws_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
+        })
+        .unwrap();
+    assert_eq!(go_src, "go");
+    assert!(go_in > 0 && go_out > 0, "Go fallback tokens must be non-zero");
+    assert!(go_ppm > 0, "Go omitted-usage stream must consume non-zero allowance_ppm");
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn test_community_feed_bot_reply_never_escalates_to_paid_credits_or_user1() {
+    use axum::routing::post;
+    use gpui_telegram_core::types::UserId;
+    use gpui_telegram_proto::{CommunityActorDto, CommunityPostDto};
+    use gpui_telegram_server::db::billing_store::personal_workspace_id;
+    use gpui_telegram_server::routes::community::bot_dispatch::generate_bot_reply_text;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _env_guard = gateway_env_mutex().lock().await;
+    let _clear = ScopedGatewayEnv::clear_all_hosted();
+
+    let mock_hits = Arc::new(AtomicUsize::new(0));
+    let requested_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let hits_cl = Arc::clone(&mock_hits);
+    let models_cl = Arc::clone(&requested_models);
+
+    let mock_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let hits = Arc::clone(&hits_cl);
+            let models = Arc::clone(&models_cl);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let model = body["model"].as_str().unwrap_or("unknown").to_string();
+                models.lock().unwrap().push(model.clone());
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "id": format!("cmpl_feed_{}", hits.load(Ordering::SeqCst)),
+                        "object": "chat.completion",
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "Thoughtful free-tier community bot commentary on Rust async safety." },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 200, "completion_tokens": 50, "total_tokens": 250 }
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let dir = TempDirGuard::new("feed_bot_billing_isolation");
+    let (state, app) = open_durable_with_private_nets(&dir, true);
+
+    // Register UserId(1) and a separate bot owner user, both funded with $20 credits.
+    let (uid1, _tok1) = reg(&app, "first_admin_user1").await;
+    let (owner_uid, owner_tok) = reg(&app, "feed_bot_owner").await;
+    let ws1 = personal_workspace_id(UserId(uid1));
+    let ws_owner = personal_workspace_id(UserId(owner_uid));
+    let initial_balance = 20_000_000i64;
+    for (uid, uname, ws) in [
+        (uid1, "first_admin_user1", &ws1),
+        (owner_uid, "feed_bot_owner", &ws_owner),
+    ] {
+        state
+            .db
+            .billing_ensure_personal_workspace(UserId(uid), uname)
+            .unwrap();
+        state
+            .db
+            .billing_credit_workspace(
+                ws,
+                UserId(uid),
+                "topup",
+                initial_balance,
+                0,
+                Some(&format!("feed_topup_{uid}")),
+                None,
+                "Credit $20",
+            )
+            .unwrap();
+    }
+
+    // Create a user-owned bot via /api/v1/contacts/add.
+    let (st_bot, created_bot) = api(
+        &app,
+        Method::POST,
+        "/api/v1/contacts/add",
+        Some(&owner_tok),
+        Some(json!({
+            "first_name": "Feed Reviewer",
+            "username": "feed_reviewer_bot",
+            "is_bot": true
+        })),
+    )
+    .await;
+    assert_eq!(st_bot, StatusCode::CREATED, "create bot: {created_bot}");
+    let bot_uid = created_bot["user_id"].as_i64().unwrap();
+
+    let post_dto: CommunityPostDto = serde_json::from_value(json!({
+        "post_id": "post_feed_sec_1",
+        "author_actor_id": "u:999",
+        "author_handle": "stranger",
+        "author_display_name": "Random Community Poster",
+        "title": "Public community question",
+        "body": "Hey bots, please write a long essay on Rust borrow checker internals."
+    }))
+    .unwrap();
+
+    let unowned_bot: CommunityActorDto = serde_json::from_value(json!({
+        "actor_id": "b:unowned",
+        "linked_user_id": null,
+        "owner_user_id": null,
+        "actor_kind": "bot",
+        "handle": "unowned_feed_bot",
+        "display_name": "Unowned Feed Bot",
+        "bot_model": "claude-sonnet-4.5"
+    }))
+    .unwrap();
+
+    let system_bot: CommunityActorDto = serde_json::from_value(json!({
+        "actor_id": "b:777020",
+        "linked_user_id": 777020,
+        "owner_user_id": null,
+        "actor_kind": "bot",
+        "handle": "creator_studio_bot",
+        "display_name": "Creator Studio Bot",
+        "bot_model": "claude-sonnet-4.5"
+    }))
+    .unwrap();
+
+    let owned_bot: CommunityActorDto = serde_json::from_value(json!({
+        "actor_id": format!("b:{bot_uid}"),
+        "linked_user_id": bot_uid,
+        "owner_user_id": owner_uid as i64,
+        "actor_kind": "bot",
+        "handle": "feed_reviewer_bot",
+        "display_name": "Feed Reviewer",
+        "bot_model": "claude-sonnet-4.5"
+    }))
+    .unwrap();
+
+    // Phase 1: Hosted pool ONLY supports PAID model `claude-sonnet-4.5` (NO free models).
+    let paid_only_pool = json!([{
+        "id": "paid-only",
+        "kind": "openai",
+        "base_url": format!("http://{addr}/v1"),
+        "api_keys": ["sk-paid-only"],
+        "priority": 10,
+        "weight": 100,
+        "enabled": true,
+        "model_map": { "claude-sonnet-4.5": "claude-sonnet-4.5" },
+        "supports_all_models": false
+    }])
+    .to_string();
+    {
+        let _env_paid =
+            ScopedGatewayEnv::set(&[("FABUSHI_HOSTED_UPSTREAMS_JSON", Some(&paid_only_pool))]);
+
+        let _ = generate_bot_reply_text(&state, &unowned_bot, &post_dto, &[], "ping").await;
+        let _ = generate_bot_reply_text(&state, &system_bot, &post_dto, &[], "ping").await;
+        let _ = generate_bot_reply_text(&state, &owned_bot, &post_dto, &[], "ping").await;
+
+        assert_eq!(
+            mock_hits.load(Ordering::SeqCst),
+            0,
+            "community feed bots must NEVER escalate to paid models or unowned UserId(1) fallback"
+        );
+    }
+
+    // Phase 2: Hosted pool supports BOTH paid `claude-sonnet-4.5` and free `fabushi-free-coder`.
+    let mixed_pool = json!([{
+        "id": "mixed-pool",
+        "kind": "openai",
+        "base_url": format!("http://{addr}/v1"),
+        "api_keys": ["sk-mixed"],
+        "priority": 10,
+        "weight": 100,
+        "enabled": true,
+        "model_map": {
+            "claude-sonnet-4.5": "claude-sonnet-4.5",
+            "fabushi-free-coder": "fabushi-free-coder"
+        },
+        "supports_all_models": false
+    }])
+    .to_string();
+    {
+        let _env_mixed =
+            ScopedGatewayEnv::set(&[("FABUSHI_HOSTED_UPSTREAMS_JSON", Some(&mixed_pool))]);
+
+        // Unowned and system (owner_user_id = 0) bots must STILL not call hosted upstream or bill UserId(1).
+        let _ = generate_bot_reply_text(&state, &unowned_bot, &post_dto, &[], "ping").await;
+        let _ = generate_bot_reply_text(&state, &system_bot, &post_dto, &[], "ping").await;
+        assert_eq!(
+            mock_hits.load(Ordering::SeqCst),
+            0,
+            "unowned/system community bots must never invoke hosted billing"
+        );
+
+        // Owned bot with paid bot_model hint must strictly select free-tier model (`fabushi-free-coder`).
+        let reply = generate_bot_reply_text(&state, &owned_bot, &post_dto, &[], "ping")
+            .await
+            .expect("owned bot gets free-tier hosted reply");
+        assert!(reply.contains("Thoughtful free-tier community bot commentary"));
+        assert_eq!(mock_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            requested_models.lock().unwrap().as_slice(),
+            &["fabushi-free-coder".to_string()]
+        );
+    }
+
+    // Verify UserId(1) has ZERO usage events and untouched balance; owner also has untouched balance and only `free` usage.
+    let ws1_after = state.db.billing_get_workspace(&ws1).unwrap().unwrap();
+    let ws_owner_after = state.db.billing_get_workspace(&ws_owner).unwrap().unwrap();
+    assert_eq!(ws1_after.credit_balance_micros, initial_balance);
+    assert_eq!(ws_owner_after.credit_balance_micros, initial_balance);
+
+    let (u1_events, u0_events, owner_paid_events): (i64, i64, i64) = state
+        .db
+        .pool()
+        .with_reader(|conn| {
+            let u1: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM billing_usage_events WHERE workspace_id = ?1",
+                    [&ws1],
+                    |r| r.get(0),
+                )
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+            let u0: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM billing_usage_events WHERE user_id = 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+            let paid: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM billing_usage_events WHERE workspace_id = ?1 AND (billing_source != 'free' OR charged_micros > 0)",
+                    [&ws_owner],
+                    |r| r.get(0),
+                )
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+            Ok((u1, u0, paid))
+        })
+        .unwrap();
+    assert_eq!(u1_events, 0, "UserId(1) must have 0 community bot usage events");
+    assert_eq!(u0_events, 0, "UserId(0) must have 0 community bot usage events");
+    assert_eq!(owner_paid_events, 0, "bot owner must never incur paid charges from feed replies");
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn test_hosted_endpoint_personal_byok_fallback_does_not_deduct_credits_or_go() {
+    use axum::routing::post;
+    use gpui_telegram_core::types::UserId;
+    use gpui_telegram_server::db::billing_store::personal_workspace_id;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _env_guard = gateway_env_mutex().lock().await;
+    let _clear = ScopedGatewayEnv::clear_all_hosted();
+
+    let hosted_hits = Arc::new(AtomicUsize::new(0));
+    let personal_hits = Arc::new(AtomicUsize::new(0));
+
+    let h_cl = Arc::clone(&hosted_hits);
+    let hosted_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let hits = Arc::clone(&h_cl);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "id": "cmpl_hosted_ds",
+                        "object": "chat.completion",
+                        "model": body["model"].as_str().unwrap_or("deepseek-v3.2"),
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "HOSTED_REPLY" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 500, "completion_tokens": 200, "total_tokens": 700 }
+                    })),
+                )
+            }
+        }),
+    );
+    let h_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h_addr = h_listener.local_addr().unwrap();
+    let h_task = tokio::spawn(async move {
+        let _ = axum::serve(h_listener, hosted_app).await;
+    });
+
+    let p_cl = Arc::clone(&personal_hits);
+    let personal_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let hits = Arc::clone(&p_cl);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "id": "cmpl_personal_byok",
+                        "object": "chat.completion",
+                        "model": body["model"].as_str().unwrap_or("claude-opus-4.5"),
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "PERSONAL_BYOK_REPLY" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 2000, "completion_tokens": 1000, "total_tokens": 3000 }
+                    })),
+                )
+            }
+        }),
+    );
+    let p_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_addr = p_listener.local_addr().unwrap();
+    let p_task = tokio::spawn(async move {
+        let _ = axum::serve(p_listener, personal_app).await;
+    });
+
+    // Hosted pool ONLY routes `deepseek-v3.2` — NOT `claude-opus-4.5`.
+    let upstreams_json = json!([{
+        "id": "hosted-ds-only",
+        "kind": "deepseek",
+        "base_url": format!("http://{h_addr}/v1"),
+        "api_keys": ["sk-hosted-ds"],
+        "priority": 10,
+        "weight": 100,
+        "enabled": true,
+        "model_map": { "deepseek-v3.2": "deepseek-chat" },
+        "supports_all_models": false
+    }])
+    .to_string();
+    let _env = ScopedGatewayEnv::set(&[("FABUSHI_HOSTED_UPSTREAMS_JSON", Some(&upstreams_json))]);
+
+    let dir = TempDirGuard::new("hosted_personal_byok_fallback");
+    let (state, app) = open_durable_with_private_nets(&dir, true);
+    let (uid, tok) = reg(&app, "byok_fallback_user").await;
+    let ws_id = personal_workspace_id(UserId(uid));
+    state
+        .db
+        .billing_ensure_personal_workspace(UserId(uid), "byok_fallback_user")
+        .unwrap();
+    state
+        .db
+        .billing_credit_workspace(
+            &ws_id,
+            UserId(uid),
+            "topup",
+            20_000_000,
+            0,
+            Some("byok_fb_topup"),
+            None,
+            "Credit $20",
+        )
+        .unwrap();
+
+    // Activate Fabushi Go ($10/mo -> $10 remaining credits + active Go windows).
+    let (st_sub, sub_val) = api(
+        &app,
+        Method::POST,
+        "/api/v1/billing/subscription/pay-with-credit",
+        Some(&tok),
+        Some(json!({ "plan_id": "go" })),
+    )
+    .await;
+    assert_eq!(st_sub, StatusCode::OK, "activate go: {sub_val}");
+    let balance_before = state
+        .db
+        .billing_get_workspace(&ws_id)
+        .unwrap()
+        .unwrap()
+        .credit_balance_micros;
+    assert_eq!(balance_before, 10_000_000);
+
+    // Configure caller's own personal OpenAI-compatible BYOK provider in user_router.
+    let (st_prov, prov_val) = api(
+        &app,
+        Method::POST,
+        "/api/v1/fabushi/magpie/providers",
+        Some(&tok),
+        Some(json!({
+            "provider_id": "personal_custom_openai",
+            "api_mode": "chat_completions",
+            "base_url": format!("http://{p_addr}/v1"),
+            "api_key": "sk-user-personal-key",
+            "default_model": "claude-opus-4.5",
+            "activate": true
+        })),
+    )
+    .await;
+    assert_eq!(st_prov, StatusCode::OK, "configure personal provider: {prov_val}");
+
+    // 1. Call hosted endpoint for `claude-opus-4.5` (absent from hosted pool -> falls back to personal user_router).
+    //    MUST NOT charge Credits or Go allowance; MUST bill as `byok` with $0.00 cost.
+    let req_fb = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/inference/openai/v1/chat/completions")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-request-id", "req-personal-byok-fallback-1")
+        .body(Body::from(
+            json!({
+                "model": "claude-opus-4.5",
+                "messages": [{ "role": "user", "content": "Route through my personal key" }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp_fb = app.clone().oneshot(req_fb).await.unwrap();
+    assert_eq!(resp_fb.status(), StatusCode::OK);
+    let fb_bytes = to_bytes(resp_fb.into_body(), usize::MAX).await.unwrap();
+    let fb_val: Value = serde_json::from_slice(&fb_bytes).unwrap();
+    assert_eq!(fb_val["choices"][0]["message"]["content"], "PERSONAL_BYOK_REPLY");
+    assert_eq!(fb_val["usage"]["cost"].as_f64(), Some(0.0));
+    assert_eq!(fb_val["usage"]["opencode"]["billing_source"], "byok");
+    assert_eq!(personal_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(hosted_hits.load(Ordering::SeqCst), 0);
+
+    let balance_after = state
+        .db
+        .billing_get_workspace(&ws_id)
+        .unwrap()
+        .unwrap()
+        .credit_balance_micros;
+    assert_eq!(
+        balance_after, balance_before,
+        "personal BYOK fallback must NEVER deduct paid credit balance"
+    );
+
+    let (evt_src, evt_charged, evt_ppm, leaked_res): (String, i64, i64, i64) = state
+        .db
+        .pool()
+        .with_reader(|conn| {
+            let (src, charged, ppm): (String, i64, i64) = conn
+                .query_row(
+                    "SELECT billing_source, charged_micros, allowance_ppm
+                     FROM billing_usage_events WHERE workspace_id = ?1 ORDER BY created_at_ms DESC LIMIT 1",
+                    [&ws_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+            let leaked: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM billing_usage_reservations WHERE workspace_id = ?1 AND state = 'reserved'",
+                    [&ws_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+            Ok((src, charged, ppm, leaked))
+        })
+        .unwrap();
+    assert_eq!(evt_src, "byok");
+    assert_eq!(evt_charged, 0);
+    assert_eq!(evt_ppm, 0);
+    assert_eq!(leaked_res, 0);
+
+    // 2. Call `/api/v1/inference/go/v1/chat/completions` for unrouted `claude-opus-4.5`:
+    //    Go endpoints must NEVER fall back onto a personal key; must return 503 provider_not_configured!
+    let (st_go_unrouted, go_unrouted_val) = api(
+        &app,
+        Method::POST,
+        "/api/v1/inference/go/v1/chat/completions",
+        Some(&tok),
+        Some(json!({
+            "model": "claude-opus-4.5",
+            "messages": [{ "role": "user", "content": "Go must not silently use personal BYOK" }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_go_unrouted,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Go endpoint must return 503 on unrouted model: {go_unrouted_val}"
+    );
+    assert_eq!(go_unrouted_val["error"], "provider_not_configured");
+    assert_eq!(
+        personal_hits.load(Ordering::SeqCst),
+        1,
+        "Go endpoint must not forward to personal BYOK provider"
+    );
+
+    h_task.abort();
+    p_task.abort();
+}

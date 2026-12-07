@@ -378,6 +378,8 @@ pub enum SettingsAiProvidersEvent {
     SetAllowCloudOAuthSync(bool),
     /// Sets the preferred credential boundary for cloud-hosted / mobile-fallback bot execution.
     SetCloudHostingCredentialMode(CloudHostingCredentialMode),
+    /// Immediately activates the built-in first-party Fabushi Cloud session provider (zero-setup).
+    ActivateFabushiCloud,
 }
 
 #[derive(Debug, Clone)]
@@ -482,6 +484,14 @@ pub struct SettingsAiProvidersSections {
     pub allow_cloud_oauth_sync: bool,
     pub cloud_hosting_credential_mode: CloudHostingCredentialMode,
     pub is_remote_server: bool,
+
+    // Live Fabushi Cloud subscription & hosted gateway availability telemetry
+    pub fabushi_plan_tier: Option<gpui_telegram_proto::billing::BillingPlanId>,
+    pub fabushi_credit_balance_micros: i64,
+    pub fabushi_hosted_gateway_ready: Option<bool>,
+    pub fabushi_hosted_models_count: u32,
+    pub fabushi_free_daily_used: u32,
+    pub fabushi_free_daily_limit: u32,
 }
 
 impl SettingsAiProvidersSections {
@@ -555,7 +565,36 @@ impl SettingsAiProvidersSections {
             allow_cloud_oauth_sync: false,
             cloud_hosting_credential_mode: CloudHostingCredentialMode::PlatformGateway,
             is_remote_server: true,
+            fabushi_plan_tier: None,
+            fabushi_credit_balance_micros: 0,
+            fabushi_hosted_gateway_ready: None,
+            fabushi_hosted_models_count: 0,
+            fabushi_free_daily_used: 0,
+            fabushi_free_daily_limit: 0,
         }
+    }
+
+    /// Synchronizes live Fabushi Cloud plan, credit balance, and honest hosted-gateway readiness
+    /// into the hero card on the AI Providers page.
+    pub fn sync_fabushi_cloud_status(
+        &mut self,
+        plan_tier: gpui_telegram_proto::billing::BillingPlanId,
+        credit_balance_micros: i64,
+        hosted_gateway_ready: Option<bool>,
+        hosted_models_count: u32,
+        free_daily_used: u32,
+        free_daily_limit: u32,
+    ) {
+        self.fabushi_plan_tier = Some(plan_tier);
+        self.fabushi_credit_balance_micros = credit_balance_micros;
+        if hosted_gateway_ready.is_some() {
+            self.fabushi_hosted_gateway_ready = hosted_gateway_ready;
+        }
+        if hosted_models_count > 0 {
+            self.fabushi_hosted_models_count = hosted_models_count;
+        }
+        self.fabushi_free_daily_used = free_daily_used;
+        self.fabushi_free_daily_limit = free_daily_limit;
     }
 
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) {
@@ -3496,7 +3535,70 @@ impl SettingsAiProvidersSections {
         let fabushi_creds = self.connect_credentials_for_builtin("fabushi");
         let fabushi_connected =
             builtin_provider_def("fabushi").is_some_and(|d| self.is_builtin_connected(d));
-        let fabushi_status_line = if fabushi_creds.len() > 1 {
+        let fabushi_is_active = self
+            .state
+            .as_ref()
+            .is_some_and(|st| st.active_provider.eq_ignore_ascii_case("fabushi") && !st.needs_provider_selection);
+        let gateway_unconfigured = self.fabushi_hosted_gateway_ready == Some(false);
+        let fabushi_plan_badge_text: Option<String> = self.fabushi_plan_tier.map(|tier| {
+            let tier_name = match tier {
+                gpui_telegram_proto::billing::BillingPlanId::Free => "Free",
+                gpui_telegram_proto::billing::BillingPlanId::Go => "Go",
+                gpui_telegram_proto::billing::BillingPlanId::GoPlus => "Go Plus",
+                gpui_telegram_proto::billing::BillingPlanId::GoTeam => "Go Teams",
+                gpui_telegram_proto::billing::BillingPlanId::Credits => "Credits",
+            };
+            let bal = crate::views::settings::sections::settings_billing::format_usd_micros(
+                self.fabushi_credit_balance_micros,
+            );
+            format!("{tier_name} · {bal}")
+        });
+
+        let fabushi_status_line = if gateway_unconfigured {
+            tr_str(
+                lang,
+                "服务端尚未配置托管上游 API Key — 请联系管理员配置，或连接下方个人订阅 / BYOK",
+                "Hosted upstream API keys are not configured on this server yet — contact your admin or connect a provider below",
+            )
+            .to_string()
+        } else if let Some(tier) = self.fabushi_plan_tier {
+            let bal = crate::views::settings::sections::settings_billing::format_usd_micros(
+                self.fabushi_credit_balance_micros,
+            );
+            let models_note = if self.fabushi_hosted_models_count > 0 {
+                if is_zh {
+                    format!(" · {} 款云端模型", self.fabushi_hosted_models_count)
+                } else {
+                    format!(" · {} hosted models", self.fabushi_hosted_models_count)
+                }
+            } else {
+                String::new()
+            };
+            let free_note = if tier == gpui_telegram_proto::billing::BillingPlanId::Free
+                && self.fabushi_free_daily_limit > 0
+            {
+                if is_zh {
+                    format!(
+                        " · 今日免费 {}/{}",
+                        self.fabushi_free_daily_used, self.fabushi_free_daily_limit
+                    )
+                } else {
+                    format!(
+                        " · Free today {}/{}",
+                        self.fabushi_free_daily_used, self.fabushi_free_daily_limit
+                    )
+                }
+            } else {
+                String::new()
+            };
+            if is_zh {
+                format!("已绑定当前登录会话（免配置）· 余额 {bal}{models_note}{free_note}")
+            } else {
+                format!(
+                    "Zero-setup session active · Balance {bal}{models_note}{free_note}"
+                )
+            }
+        } else if fabushi_creds.len() > 1 {
             if is_zh {
                 format!(
                     "已连接 {} 个发布士账号 · 统一计费、多模型路由与云端额度",
@@ -3523,17 +3625,30 @@ impl SettingsAiProvidersSections {
         } else if fabushi_connected {
             tr_str(
                 lang,
-                "官方订阅已就绪 · 直接使用 Fabushi Go 方案与云端额度",
-                "First-Party ready · use your Fabushi Go plan & cloud credits",
+                "官方云端会话已就绪 · 免配置直接使用免费模型、Fabushi Go 与预充额度",
+                "First-Party session ready · zero-setup across Free, Fabushi Go & Credits",
             )
             .to_string()
         } else {
             tr_str(
                 lang,
-                "发布士官方订阅与云端额度，免配置即开即用，支持 GPT / Claude / Gemini / DeepSeek",
-                "First-party Fabushi Cloud & Go subscription — zero setup across GPT, Claude, Gemini & DeepSeek",
+                "发布士官方订阅与云端额度，免配置即开即用，支持 DeepSeek / Qwen / Claude / GPT / Gemini",
+                "First-party Fabushi Cloud & Go subscription — zero setup across DeepSeek, Qwen, Claude, GPT & Gemini",
             )
             .to_string()
+        };
+
+        let fabushi_border_color = if gateway_unconfigured {
+            amber_border
+        } else {
+            TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.42)
+        };
+        let fabushi_primary_btn_label = if gateway_unconfigured {
+            tr_str(lang, "刷新检测", "Refresh")
+        } else if fabushi_is_active {
+            tr_str(lang, "已激活 ✓", "Active ✓")
+        } else {
+            tr_str(lang, "立即激活", "Activate")
         };
 
         let fabushi_hero_card = div()
@@ -3543,7 +3658,7 @@ impl SettingsAiProvidersSections {
             .rounded(px(SETTINGS_CARD_RADIUS_PX))
             .bg(card_bg)
             .border_1()
-            .border_color(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.42))
+            .border_color(fabushi_border_color)
             .flex()
             .items_center()
             .justify_between()
@@ -3600,12 +3715,55 @@ impl SettingsAiProvidersSections {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(pal.accent))
                                             .child(tr_str(lang, "官方订阅", "First-Party")),
+                                    )
+                                    .when(gateway_unconfigured, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(1.5))
+                                                .rounded(px(5.0))
+                                                .bg(amber_bg)
+                                                .border_1()
+                                                .border_color(amber_border)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(amber_fg)
+                                                .child(tr_str(
+                                                    lang,
+                                                    "上游未配置",
+                                                    "Gateway Unconfigured",
+                                                )),
+                                        )
+                                    })
+                                    .when_some(
+                                        (!gateway_unconfigured)
+                                            .then_some(fabushi_plan_badge_text)
+                                            .flatten(),
+                                        |el, badge| {
+                                            el.child(
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(5.0))
+                                                    .bg(bg_control)
+                                                    .border_1()
+                                                    .border_color(border_hairline)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(text_sec)
+                                                    .child(badge),
+                                            )
+                                        },
                                     ),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(text_muted)
+                                    .text_color(if gateway_unconfigured {
+                                        amber_fg
+                                    } else {
+                                        text_muted
+                                    })
                                     .child(fabushi_status_line),
                             ),
                     ),
@@ -3635,26 +3793,17 @@ impl SettingsAiProvidersSections {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    let tab = if this
-                                        .connect_credentials_for_builtin("fabushi")
-                                        .is_empty()
-                                    {
-                                        ConnectModalTab::Providers
+                                    if gateway_unconfigured {
+                                        this.pending_event =
+                                            Some(SettingsAiProvidersEvent::RefreshState);
                                     } else {
-                                        ConnectModalTab::Accounts
-                                    };
-                                    this.open_connect_modal_on_tab(
-                                        Some("fabushi".to_string()),
-                                        tab,
-                                        cx,
-                                    );
+                                        this.pending_event =
+                                            Some(SettingsAiProvidersEvent::ActivateFabushiCloud);
+                                    }
+                                    cx.notify();
                                 }),
                             )
-                            .child(if fabushi_creds.is_empty() {
-                                tr_str(lang, "连接账号", "Connect")
-                            } else {
-                                tr_str(lang, "管理账号", "Manage")
-                            }),
+                            .child(fabushi_primary_btn_label),
                     )
                     .child(
                         div()

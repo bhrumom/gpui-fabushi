@@ -795,6 +795,79 @@ pub struct OpenBotPickerProvider {
     pub models: Vec<OpenBotPickerModelItem>,
 }
 
+/// Billing/quota tier for a model hosted on Fabushi Cloud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FabushiModelTier {
+    /// Free fair-use model (`免费` / `Free`).
+    Free,
+    /// Included in Go / Go Plus / Go Teams allowance (`Go`).
+    Go,
+    /// Frontier pay-as-you-go credit model (`按量` / `Credits`).
+    PayAsYouGo,
+}
+
+/// Resolves the [`FabushiModelTier`] for `model_id`, honoring optional server tier overrides
+/// (`"free"` / `"go"` / `"frontier"`) before falling back to `fabushi_subscription::catalog`.
+pub fn fabushi_model_tier_for(
+    model_id: &str,
+    live_overrides: Option<&std::collections::BTreeMap<String, String>>,
+) -> FabushiModelTier {
+    let key = model_id.trim().to_ascii_lowercase();
+    if let Some(overrides) = live_overrides {
+        if let Some(raw) = overrides.get(&key) {
+            return match raw.trim().to_ascii_lowercase().as_str() {
+                "free" => FabushiModelTier::Free,
+                "go" => FabushiModelTier::Go,
+                _ => FabushiModelTier::PayAsYouGo,
+            };
+        }
+    }
+    if let Some(entry) = fabushi_subscription::catalog::lookup_model(&key) {
+        if entry.is_free {
+            return FabushiModelTier::Free;
+        }
+        if entry.included_in_go {
+            return FabushiModelTier::Go;
+        }
+        return FabushiModelTier::PayAsYouGo;
+    }
+    if key.contains("free") || key == "big-pickle" {
+        FabushiModelTier::Free
+    } else {
+        FabushiModelTier::PayAsYouGo
+    }
+}
+
+/// Returns `(label, accent_hex)` for rendering a Fabushi Cloud model tier pill (`免费` / `Go` / `按量`).
+pub fn fabushi_model_tier_pill(tier: FabushiModelTier, lang: &str) -> (&'static str, u32) {
+    match tier {
+        FabushiModelTier::Free => (tr_str(lang, "免费", "Free"), 0x10B981),
+        FabushiModelTier::Go => ("Go", 0x007CF7),
+        FabushiModelTier::PayAsYouGo => (tr_str(lang, "按量", "Credits"), 0xF59E0B),
+    }
+}
+
+/// Returns `(label, accent_hex)` distinguishing Fabushi Cloud vs personal subscriptions (`ChatGPT`,
+/// `Claude`, etc.) vs `BYOK` custom API keys in the Model Picker header.
+pub fn provider_quota_source_pill(prov: &OpenBotPickerProvider, lang: &str) -> (&'static str, u32) {
+    if prov.icon_key == "fabushi" || prov.id == "fabushi" {
+        return (tr_str(lang, "官方云端", "Fabushi Cloud"), 0x007CF7);
+    }
+    if prov.is_subscription {
+        match prov.icon_key.as_str() {
+            "codex" => ("ChatGPT", 0x10A37F),
+            "claude" => ("Claude", 0xD97757),
+            "gemini" => ("Gemini", 0x8E75B2),
+            "copilot" => ("Copilot", 0x6366F1),
+            "grok" => ("Grok", 0x64748B),
+            "opencode" => ("OpenCode", 0x64748B),
+            _ => (tr_str(lang, "个人订阅", "Personal Sub"), 0x8B5CF6),
+        }
+    } else {
+        ("BYOK", 0x64748B)
+    }
+}
+
 /// Interactive state for OpenBot's two-column `ProviderModelPicker` popover.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenBotModelPickerState {
@@ -809,6 +882,8 @@ pub struct OpenBotModelPickerState {
     pub refreshing_provider_ids: Vec<String>,
     pub hidden_models: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub disabled_providers: std::collections::BTreeSet<String>,
+    pub fabushi_model_tiers: std::collections::BTreeMap<String, String>,
+    pub fabushi_plan_badge: Option<String>,
     pub providers: Vec<OpenBotPickerProvider>,
 }
 
@@ -955,6 +1030,35 @@ pub fn classify_provider_models(
     primary
 }
 
+/// Classifies Fabushi Cloud hosted models so curated Free / Go / Frontier models remain
+/// immediately visible in the primary list (with their tier pills) rather than collapsing after 5.
+pub fn classify_fabushi_cloud_models(
+    raw_models: &[String],
+    default_model: Option<&str>,
+    active_model: Option<&str>,
+) -> Vec<OpenBotPickerModelItem> {
+    let mut items = classify_provider_models(raw_models, default_model, active_model);
+    let mut primary = Vec::new();
+    let mut legacy = Vec::new();
+    for mut item in items.drain(..) {
+        if item.is_default || !is_obviously_legacy_model(&item.id, false, false) {
+            item.is_legacy = false;
+            primary.push(item);
+        } else {
+            item.is_legacy = true;
+            legacy.push(item);
+        }
+    }
+    if primary.is_empty() {
+        for item in &mut legacy {
+            item.is_legacy = false;
+        }
+        primary.append(&mut legacy);
+    }
+    primary.extend(legacy);
+    primary
+}
+
 fn detected_cli_version(
     detected: &[DetectedCodingProvider],
     kind: CodingProviderKind,
@@ -977,6 +1081,20 @@ impl OpenBotModelPickerState {
     ) {
         self.hidden_models = vis.hidden_models.clone();
         self.disabled_providers = prefs.disabled_providers.clone();
+    }
+
+    /// Synchronizes live Fabushi Cloud plan summary badge and per-model tier metadata
+    /// (`"free"` / `"go"` / `"frontier"`) fetched from `/api/v1/billing/summary` and
+    /// `/api/v1/inference/models`.
+    pub fn sync_fabushi_cloud_metadata(
+        &mut self,
+        plan_badge: Option<String>,
+        model_tiers: std::collections::BTreeMap<String, String>,
+    ) {
+        self.fabushi_plan_badge = plan_badge;
+        if !model_tiers.is_empty() {
+            self.fabushi_model_tiers = model_tiers;
+        }
     }
 
     fn is_model_visible_for_key(&self, key: &str, model_id: &str) -> bool {
@@ -1243,7 +1361,11 @@ impl OpenBotModelPickerState {
             } else {
                 sanitize_provider_display_label(&prov.name)
             };
-            let subtitle = if prov.no_key_required {
+            let subtitle = if icon_key == "fabushi" || prov.provider_id == "fabushi" {
+                self.fabushi_plan_badge
+                    .clone()
+                    .unwrap_or_else(|| "Fabushi Cloud · Zero-Setup".to_string())
+            } else if prov.no_key_required {
                 format!("{} · local", prov.api_mode)
             } else if let Some(ref mk) = prov.masked_key {
                 format!("API Key · {mk}")
@@ -1270,8 +1392,15 @@ impl OpenBotModelPickerState {
                     .then_some(prov.default_model.trim())
                     .or_else(|| filtered_raw_models.first().map(String::as_str))
             };
-            let models =
-                classify_provider_models(&filtered_raw_models, default_m, current_selected_model);
+            let models = if icon_key == "fabushi" || prov.provider_id == "fabushi" {
+                classify_fabushi_cloud_models(
+                    &filtered_raw_models,
+                    default_m,
+                    current_selected_model,
+                )
+            } else {
+                classify_provider_models(&filtered_raw_models, default_m, current_selected_model)
+            };
             providers.push(OpenBotPickerProvider {
                 id: prov.provider_id.clone(),
                 kind: prov
@@ -1603,7 +1732,18 @@ pub fn render_openbot_provider_model_picker_card<V: 'static>(
         let total_legacy_count = prov.models.iter().filter(|m| m.is_legacy).count();
         let show_legacy_items = state.legacy_expanded || !q.is_empty();
 
-        // Header: Provider Display Name + CLI/Account Subtitle
+        let is_fabushi_provider = prov.icon_key == "fabushi" || prov.id == "fabushi";
+        let (source_badge_label, source_badge_hex) = provider_quota_source_pill(&prov, lang);
+        let header_subtitle = if is_fabushi_provider {
+            state
+                .fabushi_plan_badge
+                .clone()
+                .unwrap_or_else(|| prov.subtitle.clone())
+        } else {
+            prov.subtitle.clone()
+        };
+
+        // Header: Provider Display Name + Quota Source Pill + CLI/Account Subtitle
         right_panel = right_panel.child(
             div()
                 .px(px(12.0))
@@ -1614,13 +1754,36 @@ pub fn render_openbot_provider_model_picker_card<V: 'static>(
                 .gap(px(1.5))
                 .child(
                     div()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(text_pri)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(prov.display_name.clone()),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_pri)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(prov.display_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(TdesktopThemePalette::rgba_with_alpha(
+                                    source_badge_hex,
+                                    0.15,
+                                ))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(source_badge_hex))
+                                .child(source_badge_label),
+                        ),
                 )
                 .child(
                     div()
@@ -1629,7 +1792,7 @@ pub fn render_openbot_provider_model_picker_card<V: 'static>(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(prov.subtitle.clone()),
+                        .child(header_subtitle),
                 ),
         );
 
@@ -1730,6 +1893,7 @@ pub fn render_openbot_provider_model_picker_card<V: 'static>(
             .flex_col()
             .gap(px(1.5));
 
+        let fabushi_tiers_ref = &state.fabushi_model_tiers;
         let build_model_row =
             |row_id: String, item: &OpenBotPickerModelItem, prov_id: &str, cx: &mut Context<V>| {
                 let is_sel = effective_active_id
@@ -1738,6 +1902,10 @@ pub fn render_openbot_provider_model_picker_card<V: 'static>(
                 let pid_owned = prov_id.to_string();
                 let mid_owned = item.id.clone();
                 let on_pick = on_action.clone();
+                let tier_pill = is_fabushi_provider.then(|| {
+                    let tier = fabushi_model_tier_for(&item.id, Some(fabushi_tiers_ref));
+                    fabushi_model_tier_pill(tier, lang)
+                });
                 div()
                     .id(SharedString::from(row_id))
                     .cursor_pointer()
@@ -1808,6 +1976,20 @@ pub fn render_openbot_provider_model_picker_card<V: 'static>(
                                     .text_color(if is_sel { text_pri } else { text_sec })
                                     .child(item.label.clone()),
                             )
+                            .when_some(tier_pill, |row, (pill_label, pill_hex)| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(TdesktopThemePalette::rgba_with_alpha(pill_hex, 0.16))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pill_hex))
+                                        .child(pill_label),
+                                )
+                            })
                             .when(item.is_default, |row| {
                                 row.child(
                                     div()
@@ -3065,5 +3247,89 @@ mod tests {
             "hidden gpt-4o must be filtered"
         );
         assert!(eff[0].models.iter().any(|m| m.id == "gpt-5.4"));
+    }
+
+    #[std::prelude::v1::test]
+    fn fabushi_cloud_tier_pills_and_quota_source_badges_distinguish_personal_subs() {
+        assert_eq!(
+            fabushi_model_tier_for("fabushi-free-coder", None),
+            FabushiModelTier::Free
+        );
+        assert_eq!(
+            fabushi_model_tier_for("deepseek-v3.2", None),
+            FabushiModelTier::Go
+        );
+        assert_eq!(
+            fabushi_model_tier_for("gpt-5", None),
+            FabushiModelTier::PayAsYouGo
+        );
+        assert_eq!(fabushi_model_tier_pill(FabushiModelTier::Free, "zh-CN").0, "免费");
+        assert_eq!(fabushi_model_tier_pill(FabushiModelTier::Go, "zh-CN").0, "Go");
+        assert_eq!(
+            fabushi_model_tier_pill(FabushiModelTier::PayAsYouGo, "zh-CN").0,
+            "按量"
+        );
+
+        let mut live_tiers = std::collections::BTreeMap::new();
+        live_tiers.insert("custom-promo-model".to_string(), "free".to_string());
+        assert_eq!(
+            fabushi_model_tier_for("custom-promo-model", Some(&live_tiers)),
+            FabushiModelTier::Free
+        );
+
+        let fabushi_prov = OpenBotPickerProvider {
+            id: "fabushi".to_string(),
+            kind: "fabushi".to_string(),
+            icon_key: "fabushi".to_string(),
+            display_name: "Fabushi Cloud / Go".to_string(),
+            subtitle: "Fabushi Go".to_string(),
+            is_default_provider: true,
+            is_subscription: true,
+            usable: true,
+            unavailable_code: None,
+            unavailable_reason: None,
+            models: Vec::new(),
+        };
+        let chatgpt_prov = OpenBotPickerProvider {
+            id: "codex:u1".to_string(),
+            kind: "codex_chatgpt".to_string(),
+            icon_key: "codex".to_string(),
+            display_name: "ChatGPT".to_string(),
+            subtitle: "Plus".to_string(),
+            is_default_provider: false,
+            is_subscription: true,
+            usable: true,
+            unavailable_code: None,
+            unavailable_reason: None,
+            models: Vec::new(),
+        };
+        let byok_prov = OpenBotPickerProvider {
+            id: "custom-openai".to_string(),
+            kind: "openai".to_string(),
+            icon_key: "openai".to_string(),
+            display_name: "OpenAI BYOK".to_string(),
+            subtitle: "API Key".to_string(),
+            is_default_provider: false,
+            is_subscription: false,
+            usable: true,
+            unavailable_code: None,
+            unavailable_reason: None,
+            models: Vec::new(),
+        };
+        assert_eq!(provider_quota_source_pill(&fabushi_prov, "zh-CN").0, "官方云端");
+        assert_eq!(provider_quota_source_pill(&chatgpt_prov, "zh-CN").0, "ChatGPT");
+        assert_eq!(provider_quota_source_pill(&byok_prov, "zh-CN").0, "BYOK");
+
+        // All 6 flagship Fabushi Cloud models stay in primary (not buried in Legacy)
+        let flagship = vec![
+            "deepseek-v3.2".to_string(),
+            "qwen3-coder-plus".to_string(),
+            "claude-sonnet-4.5".to_string(),
+            "gpt-5".to_string(),
+            "gemini-2.5-pro".to_string(),
+            "fabushi-free-coder".to_string(),
+        ];
+        let classified = classify_fabushi_cloud_models(&flagship, Some("deepseek-v3.2"), None);
+        assert_eq!(classified.iter().filter(|m| !m.is_legacy).count(), 6);
     }
 }

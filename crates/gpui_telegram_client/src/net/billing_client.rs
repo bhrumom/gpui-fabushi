@@ -10,8 +10,9 @@ use gpui_telegram_proto::billing::{
     ApiKeyAccountKind, ApiKeyPermissionLevel, ApiKeyResourceScope, AutoRechargeRule,
     BillingInvoice, BillingPlanId, BillingPortalResponse, BillingSubscriptionInfo, BillingSummary,
     BillingUsageExportRow, BudgetAudienceType, BudgetCoverage, BudgetPer, BudgetPolicy,
-    BudgetScope, CheckoutRequest, CheckoutResponse, GoAllowanceWindows, PlanCatalogEntry,
-    RedeemCodeRequest, RedeemCodeResponse, ScopedApiKey, UsageLimitsInfo, WorkspaceByokProvider,
+    BudgetScope, CheckoutRequest, CheckoutResponse, GoAllowanceWindows, HostedModelDescriptor,
+    OrderStatusResponse, PlanCatalogEntry, RedeemCodeRequest, RedeemCodeResponse, ScopedApiKey,
+    UsageLimitsInfo, WorkspaceByokProvider,
 };
 use opencode_core::{PriorityWriteRouter, WireError, WireKind, WriteLane, classify_http_response};
 use parking_lot::Mutex;
@@ -1029,5 +1030,236 @@ impl BillingClient {
             None::<&()>,
         )
         .await
+    }
+
+    /// Polls live payment settlement status for an order (`GET /api/v1/billing/orders/{order_id}`),
+    /// used by the in-app Alipay / WeChat QR payment modal and post-checkout verification.
+    pub async fn get_order_status(
+        &self,
+        order_id: &str,
+    ) -> Result<OrderStatusResponse, BillingClientError> {
+        let path = format!(
+            "/api/v1/billing/orders/{}",
+            percent_encode_rfc3986(order_id.trim())
+        );
+        self.send_json(
+            WriteLane::Session(format!("billing:order_status:{order_id}")),
+            Method::GET,
+            &path,
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// Fetches the dynamic OpenAI-compatible hosted inference model catalog (`GET /api/v1/inference/models`),
+    /// returning normalized [`HostedModelDescriptor`] entries plus `hosted_gateway_ready` and `plan_tier`.
+    pub async fn list_hosted_models(&self) -> Result<HostedModelsResponse, BillingClientError> {
+        let raw: RawInferenceModelsResponse = self
+            .send_json(
+                WriteLane::Session("inference:models".into()),
+                Method::GET,
+                "/api/v1/inference/models",
+                None::<&()>,
+            )
+            .await?;
+        Ok(raw.into_normalized())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawInferenceModelEntry {
+    #[serde(default, alias = "model_id")]
+    id: String,
+    #[serde(default, alias = "vendor")]
+    owned_by: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    tier: Option<String>,
+    #[serde(default)]
+    is_free: bool,
+    #[serde(default)]
+    included_in_go: bool,
+    #[serde(default)]
+    available: Option<bool>,
+    #[serde(default)]
+    input_per_million_micros: i64,
+    #[serde(default)]
+    output_per_million_micros: i64,
+    #[serde(default)]
+    go_monthly_cap_micros: Option<i64>,
+    #[serde(default)]
+    context_window: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawInferenceModelsResponse {
+    #[serde(default)]
+    object: String,
+    #[serde(default)]
+    data: Vec<RawInferenceModelEntry>,
+    #[serde(default)]
+    hosted_gateway_ready: Option<bool>,
+    #[serde(default)]
+    plan_tier: Option<BillingPlanId>,
+}
+
+impl RawInferenceModelsResponse {
+    fn into_normalized(self) -> HostedModelsResponse {
+        let mut any_available = false;
+        let models: Vec<HostedModelDescriptor> = self
+            .data
+            .into_iter()
+            .filter_map(|row| {
+                let model_id = row.id.trim().to_string();
+                if model_id.is_empty() {
+                    return None;
+                }
+                let tier = row
+                    .tier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| {
+                        if row.is_free {
+                            "free".to_string()
+                        } else if row.included_in_go {
+                            "go".to_string()
+                        } else {
+                            "frontier".to_string()
+                        }
+                    });
+                let available = row.available.unwrap_or(true);
+                if available {
+                    any_available = true;
+                }
+                let vendor = if row.owned_by.trim().is_empty() {
+                    "fabushi".to_string()
+                } else {
+                    row.owned_by.trim().to_string()
+                };
+                let display_name = row
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| model_id.clone());
+                Some(HostedModelDescriptor {
+                    model_id,
+                    vendor,
+                    display_name,
+                    tier,
+                    is_free: row.is_free,
+                    included_in_go: row.included_in_go,
+                    available,
+                    input_per_million_micros: row.input_per_million_micros,
+                    output_per_million_micros: row.output_per_million_micros,
+                    go_monthly_cap_micros: row.go_monthly_cap_micros,
+                    context_window: row.context_window,
+                })
+            })
+            .collect();
+        HostedModelsResponse {
+            object: if self.object.is_empty() {
+                "list".to_string()
+            } else {
+                self.object
+            },
+            hosted_gateway_ready: self.hosted_gateway_ready.unwrap_or(any_available),
+            plan_tier: self.plan_tier,
+            models,
+        }
+    }
+}
+
+/// Normalized response from `GET /api/v1/inference/models`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedModelsResponse {
+    pub object: String,
+    pub models: Vec<HostedModelDescriptor>,
+    #[serde(default)]
+    pub hosted_gateway_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_tier: Option<BillingPlanId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_telegram_proto::billing::BillingPaymentRail;
+
+    #[test]
+    fn raw_inference_models_normalizes_openai_and_canonical_shapes() {
+        let openai_json = r#"{
+            "object": "list",
+            "hosted_gateway_ready": true,
+            "plan_tier": "go",
+            "data": [
+                {
+                    "id": "deepseek-v3.2",
+                    "object": "model",
+                    "owned_by": "deepseek",
+                    "display_name": "DeepSeek V3.2",
+                    "tier": "go",
+                    "is_free": false,
+                    "included_in_go": true,
+                    "available": true,
+                    "input_per_million_micros": 280000,
+                    "output_per_million_micros": 1100000,
+                    "go_monthly_cap_micros": 15000000,
+                    "context_window": 128000
+                },
+                {
+                    "model_id": "fabushi-free-coder",
+                    "vendor": "fabushi",
+                    "display_name": "Fabushi Free Coder",
+                    "is_free": true,
+                    "included_in_go": false,
+                    "available": false,
+                    "input_per_million_micros": 0,
+                    "output_per_million_micros": 0
+                }
+            ]
+        }"#;
+        let parsed: RawInferenceModelsResponse =
+            serde_json::from_str(openai_json).expect("parse inference models");
+        let norm = parsed.into_normalized();
+        assert_eq!(norm.object, "list");
+        assert!(norm.hosted_gateway_ready);
+        assert_eq!(norm.plan_tier, Some(BillingPlanId::Go));
+        assert_eq!(norm.models.len(), 2);
+        assert_eq!(norm.models[0].model_id, "deepseek-v3.2");
+        assert_eq!(norm.models[0].vendor, "deepseek");
+        assert_eq!(norm.models[0].tier, "go");
+        assert!(norm.models[0].available);
+        assert_eq!(norm.models[0].context_window, 128_000);
+        assert_eq!(norm.models[1].model_id, "fabushi-free-coder");
+        assert_eq!(norm.models[1].tier, "free");
+        assert!(!norm.models[1].available);
+    }
+
+    #[test]
+    fn order_status_response_roundtrips_json() {
+        let json = r#"{
+            "order_id": "ord_qr_001",
+            "invoice_id": "inv_001",
+            "status": "paid",
+            "rail": "alipay",
+            "currency": "CNY",
+            "total_micros": 68000000,
+            "credited_usd_micros": 10000000,
+            "plan_id": "go",
+            "paid_at_ms": 1733500000000,
+            "expires_at_ms": 1733500900000
+        }"#;
+        let resp: OrderStatusResponse = serde_json::from_str(json).expect("parse order status");
+        assert_eq!(resp.order_id, "ord_qr_001");
+        assert_eq!(resp.status, "paid");
+        assert_eq!(resp.rail, BillingPaymentRail::Alipay);
+        assert_eq!(resp.currency, "CNY");
+        assert_eq!(resp.credited_usd_micros, Some(10_000_000));
+        assert_eq!(resp.plan_id, Some(BillingPlanId::Go));
     }
 }

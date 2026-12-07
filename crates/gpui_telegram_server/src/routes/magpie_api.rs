@@ -27,7 +27,13 @@ use fabushi_harness::gateway::{
 use fabushi_subscription::actor_jwt::{
     ACTOR_JWT_HEADER_NAME, ActorJwtInput, is_spoofed_opencode_header,
 };
-use fabushi_subscription::catalog::{ModelCostOverride, lookup_model, model_catalog};
+use fabushi_subscription::catalog::{
+    ModelCostOverride, calculate_token_cost_micros, lookup_model,
+};
+use fabushi_subscription::fx::{compute_upstream_cost_micros, estimate_partial_stream_tokens};
+use fabushi_subscription::routing::{
+    HostedRoutingPool, HostedUpstreamKind, ResolvedUpstreamRoute, UpstreamHealthTracker,
+};
 use futures::{StreamExt, stream};
 use gpui_telegram_agent::hermes::providers::{
     ApiMode, ClientSubscriptionSyncItem, CredentialEntry, CredentialPool, MagpiePresetApplyInput,
@@ -422,11 +428,11 @@ fn integration_defaults(
         ),
         "fabushi" => (
             None,
-            "Fabushi Cloud / Go",
+            "Fabushi Cloud",
             ApiMode::ChatCompletions,
-            "https://api.fabushi.ai/v1",
-            "fabushi-go",
-            false,
+            "https://connect.ombhrum.com/api/v1/inference/openai/v1",
+            "deepseek-v3.2",
+            true,
         ),
         "github-copilot" => (
             None,
@@ -517,6 +523,15 @@ fn integration_defaults(
             false,
         ),
     }
+}
+
+/// Resolves the live first-party Fabushi Cloud OpenAI-compatible inference base URL from
+/// the server's configured `public_base_url`.
+pub(crate) fn first_party_fabushi_inference_base_url(state: &AppState) -> String {
+    format!(
+        "{}/api/v1/inference/openai/v1",
+        state.config.normalized_public_base_url()
+    )
 }
 
 /// Resolves the default outbound base URL for `integration_id` (from `integration_defaults`,
@@ -677,7 +692,10 @@ pub async fn sync_active_integration_to_magpie(
             }
             (Some(access_token.clone()), false, true)
         }
-        CredentialValue::External { settings, .. } => {
+        CredentialValue::External {
+            method_id,
+            settings,
+        } => {
             if meta_base_url.is_none() {
                 meta_base_url = settings
                     .get("baseUrl")
@@ -707,8 +725,14 @@ pub async fn sync_active_integration_to_magpie(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let no_key = ext_secret.is_none();
-            (ext_secret, no_key, false)
+            let is_first_party_session = canonical_id == "fabushi"
+                && (method_id.eq_ignore_ascii_case("session")
+                    || settings
+                        .get("first_party")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false));
+            let no_key = ext_secret.is_none() || is_first_party_session;
+            (ext_secret, no_key, is_first_party_session)
         }
     };
 
@@ -728,6 +752,9 @@ pub async fn sync_active_integration_to_magpie(
 
     let (preset_opt, default_name, default_mode, default_base_url, default_model, default_no_key) =
         integration_defaults(&canonical_id);
+    let fabushi_dynamic_base_url =
+        (canonical_id == "fabushi").then(|| first_party_fabushi_inference_base_url(state));
+    let is_server_derived_fabushi = canonical_id == "fabushi" && meta_base_url.is_none();
     let resolved_preset_id: Option<String> = preset_opt
         .map(ToOwned::to_owned)
         .or_else(|| fabushi_harness::gateway::find_preset(&canonical_id).map(|p| p.id.clone()));
@@ -743,6 +770,7 @@ pub async fn sync_active_integration_to_magpie(
     // registered when `ssrf_allow_private_nets == false`.
     let candidate_base_url = meta_base_url
         .clone()
+        .or_else(|| fabushi_dynamic_base_url.clone())
         .or_else(|| {
             resolved_preset_id.as_deref().and_then(|pid| {
                 fabushi_harness::gateway::resolve_preset_endpoints(pid, region_opt.as_deref(), None)
@@ -751,13 +779,18 @@ pub async fn sync_active_integration_to_magpie(
             })
         })
         .unwrap_or_else(|| default_base_url.to_string());
-    if default_mode != ApiMode::LocalHermes
-        && validate_provider_base_url(state, &candidate_base_url)
-            .await
-            .is_err()
-    {
-        evict_unsafe_provider(&router, &provider_id);
-        return;
+    if default_mode != ApiMode::LocalHermes {
+        let candidate_ok = if is_server_derived_fabushi {
+            crate::security::ssrf::validate_url_syntax(&candidate_base_url, true).is_ok()
+        } else {
+            validate_provider_base_url(state, &candidate_base_url)
+                .await
+                .is_ok()
+        };
+        if !candidate_ok {
+            evict_unsafe_provider(&router, &provider_id);
+            return;
+        }
     }
 
     let display_name = if !default_name.is_empty() {
@@ -795,6 +828,7 @@ pub async fn sync_active_integration_to_magpie(
                 api_mode: default_mode,
                 base_url: meta_base_url
                     .clone()
+                    .or_else(|| fabushi_dynamic_base_url.clone())
                     .unwrap_or_else(|| default_base_url.to_string()),
                 default_model: meta_model
                     .clone()
@@ -806,7 +840,9 @@ pub async fn sync_active_integration_to_magpie(
             id: provider_id.clone(),
             name: display_name,
             api_mode: default_mode,
-            base_url: meta_base_url.unwrap_or_else(|| default_base_url.to_string()),
+            base_url: meta_base_url
+                .or(fabushi_dynamic_base_url)
+                .unwrap_or_else(|| default_base_url.to_string()),
             default_model: meta_model.unwrap_or_else(|| default_model.to_string()),
             headers: extra_headers,
             ..Default::default()
@@ -821,13 +857,18 @@ pub async fn sync_active_integration_to_magpie(
 
     // Belt-and-suspenders post-resolution validation on the final `cfg.base_url` before registering
     // or activating in the user's ProviderRouter (evicting any stale/applied entry on failure).
-    if cfg.api_mode != ApiMode::LocalHermes
-        && validate_provider_base_url(state, &cfg.base_url)
-            .await
-            .is_err()
-    {
-        evict_unsafe_provider(&router, &cfg.id);
-        return;
+    if cfg.api_mode != ApiMode::LocalHermes {
+        let final_ok = if is_server_derived_fabushi {
+            crate::security::ssrf::validate_url_syntax(&cfg.base_url, true).is_ok()
+        } else {
+            validate_provider_base_url(state, &cfg.base_url)
+                .await
+                .is_ok()
+        };
+        if !final_ok {
+            evict_unsafe_provider(&router, &cfg.id);
+            return;
+        }
     }
 
     cfg.headers
@@ -836,6 +877,22 @@ pub async fn sync_active_integration_to_magpie(
     cfg.is_subscription = is_subscription;
     cfg.no_key_required = no_key_required || default_no_key;
     cfg.cloud_oauth_opted_in = cloud_oauth_opted_in;
+    if canonical_id == "fabushi" {
+        for model_id in [
+            "fabushi-free-coder",
+            "deepseek-v3.2",
+            "qwen3-coder-plus",
+            "claude-sonnet-4.5",
+            "gpt-5",
+            "gemini-2.5-pro",
+        ] {
+            if model_id != cfg.default_model
+                && !cfg.fallback_models.iter().any(|m| m == model_id)
+            {
+                cfg.fallback_models.push(model_id.to_string());
+            }
+        }
+    }
     if let Some(secret) = secret_opt.filter(|s| !s.trim().is_empty()) {
         cfg.credentials = CredentialPool::with_single_key(
             format!("{provider_id}_{}", active_summary.credential_id),
@@ -859,6 +916,24 @@ pub async fn sync_active_integration_to_magpie(
             supports_reasoning: true,
             supports_caching: true,
         });
+    }
+    if canonical_id == "fabushi" {
+        for fallback_model in &cfg.fallback_models {
+            if !fallback_model.trim().is_empty() {
+                router.register_model_profile(ModelProfile {
+                    id: fallback_model.clone(),
+                    provider_id: provider_id.clone(),
+                    model: fallback_model.clone(),
+                    api_mode: mode,
+                    input_cost_per_1m: 0.0,
+                    output_cost_per_1m: 0.0,
+                    context_window: 128_000,
+                    supports_tools: true,
+                    supports_reasoning: true,
+                    supports_caching: true,
+                });
+            }
+        }
     }
 
     let snap = router.snapshot();
@@ -2700,6 +2775,9 @@ struct MeteringContext {
     api_key_id: Option<String>,
     session_id: Option<String>,
     custom_cost_override: Option<ModelCostOverride>,
+    estimated_prompt_tokens: u64,
+    upstream_cost_multiplier_bps: Option<u32>,
+    caller_kind: &'static str,
     started_at: Instant,
 }
 
@@ -2710,12 +2788,6 @@ struct SettledGatewayResponse {
     provider_resp_for_legacy: Option<ProviderResponse>,
 }
 
-struct HostedUpstreamConfig {
-    base_url: String,
-    api_key: String,
-    provider_kind: String,
-}
-
 fn env_trimmed(var: &str) -> Option<String> {
     std::env::var(var)
         .ok()
@@ -2723,16 +2795,16 @@ fn env_trimmed(var: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn hosted_upstream_config() -> Option<HostedUpstreamConfig> {
-    let base_url = env_trimmed("FABUSHI_HOSTED_UPSTREAM_BASE_URL")?;
-    let api_key = env_trimmed("FABUSHI_HOSTED_UPSTREAM_API_KEY").unwrap_or_default();
-    let provider_kind =
-        env_trimmed("FABUSHI_HOSTED_UPSTREAM_KIND").unwrap_or_else(|| "openai".to_string());
-    Some(HostedUpstreamConfig {
-        base_url,
-        api_key,
-        provider_kind,
-    })
+fn compute_route_upstream_cost_micros(
+    model_id: &str,
+    tokens: &OpenCodeTokenBreakdown,
+    custom_cost_override: Option<&ModelCostOverride>,
+    multiplier_bps: Option<u32>,
+) -> Option<i64> {
+    let bps = multiplier_bps?;
+    let (list_cost_micros, _) =
+        calculate_token_cost_micros(model_id, tokens, custom_cost_override);
+    Some(compute_upstream_cost_micros(list_cost_micros, bps))
 }
 
 fn zero_cost_override() -> ModelCostOverride {
@@ -3748,6 +3820,8 @@ struct StreamSseState {
     emitted_text: bool,
     emitted_thinking: bool,
     emitted_tools: bool,
+    emitted_output_bytes: usize,
+    emitted_reasoning_bytes: usize,
     tool_index: usize,
     ttft_ms: Option<i64>,
 }
@@ -3759,6 +3833,8 @@ impl StreamSseState {
             emitted_text: false,
             emitted_thinking: false,
             emitted_tools: false,
+            emitted_output_bytes: 0,
+            emitted_reasoning_bytes: 0,
             tool_index: 0,
             ttft_ms: None,
         }
@@ -3771,6 +3847,111 @@ impl<T> Drop for AbortTaskOnDrop<T> {
     fn drop(&mut self) {
         if let Some(handle) = self.0.take() {
             handle.abort();
+        }
+    }
+}
+
+/// Settles partial streaming output fairly if the HTTP client disconnects before completion
+/// while preventing double-charging on normal completion and releasing cleanly when 0 bytes
+/// were emitted or upstream errored prior to output.
+struct StreamDisconnectSettler {
+    db: Arc<crate::db::ServerDatabase>,
+    metering: Option<MeteringContext>,
+    emitted_output_bytes: usize,
+    emitted_reasoning_bytes: usize,
+    ttft_ms: Option<i64>,
+    settled: bool,
+}
+
+impl StreamDisconnectSettler {
+    fn new(db: Arc<crate::db::ServerDatabase>, metering: Option<MeteringContext>) -> Self {
+        Self {
+            db,
+            metering,
+            emitted_output_bytes: 0,
+            emitted_reasoning_bytes: 0,
+            ttft_ms: None,
+            settled: false,
+        }
+    }
+
+    fn sync_progress(&mut self, st: &StreamSseState) {
+        self.emitted_output_bytes = st.emitted_output_bytes;
+        self.emitted_reasoning_bytes = st.emitted_reasoning_bytes;
+        self.ttft_ms = st.ttft_ms;
+    }
+
+    fn mark_settled(&mut self) {
+        self.settled = true;
+    }
+
+    fn release_on_upstream_error(&mut self) {
+        self.settled = true;
+        if let Some(ref mut ctx) = self.metering {
+            ctx.guard.release_now();
+        }
+    }
+}
+
+impl Drop for StreamDisconnectSettler {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let Some(mut ctx) = self.metering.take() else {
+            return;
+        };
+        let total_emitted = self
+            .emitted_output_bytes
+            .saturating_add(self.emitted_reasoning_bytes);
+        if total_emitted == 0 {
+            ctx.guard.release_now();
+            return;
+        }
+        let Some(res_id) = ctx.guard.reservation_id().map(str::to_string) else {
+            return;
+        };
+        let tokens = estimate_partial_stream_tokens(
+            ctx.estimated_prompt_tokens,
+            self.emitted_output_bytes,
+            self.emitted_reasoning_bytes,
+        );
+        let duration_ms = i64::try_from(ctx.started_at.elapsed().as_millis()).ok();
+        let upstream_cost_micros = compute_route_upstream_cost_micros(
+            &ctx.model_id,
+            &tokens,
+            ctx.custom_cost_override.as_ref(),
+            ctx.upstream_cost_multiplier_bps,
+        );
+        let req = CaptureUsageRequest {
+            reservation_id: res_id.clone(),
+            provider_response_id: format!("{res_id}:partial_disconnect"),
+            api_key_id: ctx.api_key_id.clone(),
+            session_id: ctx.session_id.clone(),
+            provider_id: ctx.provider_id.clone(),
+            model_id: ctx.model_id.clone(),
+            tokens,
+            custom_cost_override: ctx.custom_cost_override.clone(),
+            ttft_ms: self.ttft_ms,
+            duration_ms,
+            now_ms: Utc::now().timestamp_millis(),
+        };
+        match self.db.billing_capture_partial_stream_usage(
+            &req,
+            upstream_cost_micros,
+            ctx.caller_kind,
+        ) {
+            Ok(_) => {
+                ctx.guard.mark_captured();
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    reservation_id = %res_id,
+                    "billing_capture_partial_stream_usage failed on disconnect; releasing reservation"
+                );
+                ctx.guard.release_now();
+            }
         }
     }
 }
@@ -3830,6 +4011,7 @@ fn format_sse_event(
                 return None;
             }
             st.emitted_text = true;
+            st.emitted_output_bytes = st.emitted_output_bytes.saturating_add(delta.len());
             match format {
                 GatewayResponseFormat::ChatCompletions => {
                     let mut delta_obj = serde_json::Map::new();
@@ -3856,6 +4038,7 @@ fn format_sse_event(
                 return None;
             }
             st.emitted_thinking = true;
+            st.emitted_reasoning_bytes = st.emitted_reasoning_bytes.saturating_add(thinking.len());
             match format {
                 GatewayResponseFormat::ChatCompletions => {
                     let mut delta_obj = serde_json::Map::new();
@@ -3904,6 +4087,9 @@ fn format_sse_event(
         }
         ProviderStreamEvent::ToolCallReady(tc) => {
             st.emitted_tools = true;
+            st.emitted_output_bytes = st
+                .emitted_output_bytes
+                .saturating_add(tc.name.len().saturating_add(tc.arguments.len()));
             let idx = st.tool_index;
             st.tool_index += 1;
             match format {
@@ -4211,10 +4397,19 @@ fn record_gateway_usage_event(state: &AppState, uid: UserId, resp: &ProviderResp
     );
 }
 
+fn is_zero_token_breakdown(tokens: &OpenCodeTokenBreakdown) -> bool {
+    tokens.input == 0
+        && tokens.output == 0
+        && tokens.reasoning == 0
+        && tokens.cache_read == 0
+        && tokens.cache_write_5m == 0
+        && tokens.cache_write_1h == 0
+}
+
 fn capture_metered_usage(
     state: &AppState,
     metering: &mut Option<MeteringContext>,
-    settled: &SettledGatewayResponse,
+    settled: &mut SettledGatewayResponse,
     ttft_ms: Option<i64>,
 ) -> Option<UsageCostEnvelope> {
     let ctx = metering.as_mut()?;
@@ -4229,6 +4424,60 @@ fn capture_metered_usage(
         .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
     let provider_response_id = format!("{res_id}:{suffix}");
 
+    if is_zero_token_breakdown(&settled.tokens) {
+        let tool_calls_bytes: usize = settled
+            .unified
+            .tool_calls
+            .iter()
+            .map(|tc| tc.name.len().saturating_add(tc.arguments.len()))
+            .sum();
+        let output_bytes = settled
+            .unified
+            .content
+            .len()
+            .saturating_add(tool_calls_bytes);
+        let reasoning_bytes = settled
+            .unified
+            .reasoning
+            .as_deref()
+            .map(str::len)
+            .unwrap_or(0);
+        if output_bytes > 0 || reasoning_bytes > 0 || !settled.unified.tool_calls.is_empty() {
+            let fallback_output_bytes = if output_bytes == 0 && reasoning_bytes == 0 {
+                1
+            } else {
+                output_bytes
+            };
+            let estimated = estimate_partial_stream_tokens(
+                ctx.estimated_prompt_tokens,
+                fallback_output_bytes,
+                reasoning_bytes,
+            );
+            settled.tokens = estimated;
+            settled.unified.usage = UnifiedUsage {
+                input_tokens: estimated.input,
+                output_tokens: estimated.output.saturating_add(estimated.reasoning),
+                cache_read_tokens: estimated.cache_read,
+                total_tokens: estimated
+                    .input
+                    .saturating_add(estimated.output)
+                    .saturating_add(estimated.reasoning),
+            };
+        }
+    }
+
+    let resolved_model_id = if ctx.model_id.is_empty() {
+        settled.unified.model.clone()
+    } else {
+        ctx.model_id.clone()
+    };
+    let upstream_cost_micros = compute_route_upstream_cost_micros(
+        &resolved_model_id,
+        &settled.tokens,
+        ctx.custom_cost_override.as_ref(),
+        ctx.upstream_cost_multiplier_bps,
+    );
+
     let req = CaptureUsageRequest {
         reservation_id: res_id,
         provider_response_id,
@@ -4239,18 +4488,18 @@ fn capture_metered_usage(
         } else {
             ctx.provider_id.clone()
         },
-        model_id: if ctx.model_id.is_empty() {
-            settled.unified.model.clone()
-        } else {
-            ctx.model_id.clone()
-        },
+        model_id: resolved_model_id,
         tokens: settled.tokens,
         custom_cost_override: ctx.custom_cost_override.clone(),
         ttft_ms,
         duration_ms,
         now_ms: Utc::now().timestamp_millis(),
     };
-    match state.db.billing_capture_inference_usage(&req) {
+    match state.db.billing_capture_inference_usage_with_meta(
+        &req,
+        upstream_cost_micros,
+        ctx.caller_kind,
+    ) {
         Ok(outcome) => {
             ctx.guard.mark_captured();
             Some(outcome.envelope)
@@ -4275,102 +4524,102 @@ fn stream_gateway_sse(
     let req_id = format!("magpie_{}", Uuid::new_v4().simple());
     let created = Utc::now().timestamp();
     let stream_started = Instant::now();
+    let settler = StreamDisconnectSettler::new(Arc::clone(&state.db), metering);
 
-    let sse_stream =
-        stream::unfold(
-            (
-                rx,
-                AbortTaskOnDrop(Some(task)),
-                false,
-                StreamSseState::new(),
-                req_id,
-                model_hint,
-                state,
-                uid,
-                metering,
-            ),
-            move |(
-                mut rx,
-                mut task_guard,
-                finished,
-                mut sse_st,
-                id,
-                mdl,
-                state,
-                uid,
-                mut metering,
-            )| async move {
-                if finished {
-                    return None;
+    let sse_stream = stream::unfold(
+        (
+            rx,
+            AbortTaskOnDrop(Some(task)),
+            false,
+            StreamSseState::new(),
+            req_id,
+            model_hint,
+            state,
+            uid,
+            settler,
+        ),
+        move |(
+            mut rx,
+            mut task_guard,
+            finished,
+            mut sse_st,
+            id,
+            mdl,
+            state,
+            uid,
+            mut settler,
+        )| async move {
+            if finished {
+                return None;
+            }
+            while let Some(ev) = rx.recv().await {
+                if sse_st.ttft_ms.is_none() {
+                    sse_st.ttft_ms = i64::try_from(stream_started.elapsed().as_millis()).ok();
                 }
-                while let Some(ev) = rx.recv().await {
-                    if sse_st.ttft_ms.is_none() {
-                        sse_st.ttft_ms = i64::try_from(stream_started.elapsed().as_millis()).ok();
+                if let Some(payload) =
+                    format_sse_event(format, &id, &mdl, ev, created, &mut sse_st)
+                {
+                    settler.sync_progress(&sse_st);
+                    return Some((
+                        Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(payload)),
+                        (rx, task_guard, false, sse_st, id, mdl, state, uid, settler),
+                    ));
+                }
+                settler.sync_progress(&sse_st);
+            }
+
+            let out = if let Some(handle) = task_guard.0.take() {
+                match handle.await {
+                    Ok(Ok(mut settled)) => {
+                        if let (Some(u_id), Some(prov_resp)) =
+                            (uid, &settled.provider_resp_for_legacy)
+                        {
+                            record_gateway_usage_event(&state, u_id, prov_resp);
+                        }
+                        let envelope = capture_metered_usage(
+                            &state,
+                            &mut settler.metering,
+                            &mut settled,
+                            sse_st.ttft_ms,
+                        );
+                        settler.mark_settled();
+                        format_sse_done(
+                            format,
+                            &id,
+                            &settled.unified.model,
+                            &settled.unified,
+                            &sse_st,
+                            created,
+                            envelope.as_ref(),
+                        )
                     }
-                    if let Some(payload) =
-                        format_sse_event(format, &id, &mdl, ev, created, &mut sse_st)
-                    {
-                        return Some((
-                            Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(payload)),
-                            (rx, task_guard, false, sse_st, id, mdl, state, uid, metering),
-                        ));
+                    Ok(Err(err)) => {
+                        settler.release_on_upstream_error();
+                        let err_type = match &err {
+                            ProviderError::Authentication(_) => "authentication_error",
+                            ProviderError::RateLimited { .. } => "rate_limit_error",
+                            ProviderError::Configuration(_) => "invalid_request_error",
+                            _ => "upstream_error",
+                        };
+                        format_sse_error(format, err_type, &err.to_string())
+                    }
+                    Err(join_err) => {
+                        settler.release_on_upstream_error();
+                        format_sse_error(format, "upstream_error", &join_err.to_string())
                     }
                 }
+            } else {
+                settler.mark_settled();
+                return None;
+            };
 
-                let out = if let Some(handle) = task_guard.0.take() {
-                    match handle.await {
-                        Ok(Ok(settled)) => {
-                            if let (Some(u_id), Some(prov_resp)) =
-                                (uid, &settled.provider_resp_for_legacy)
-                            {
-                                record_gateway_usage_event(&state, u_id, prov_resp);
-                            }
-                            let envelope = capture_metered_usage(
-                                &state,
-                                &mut metering,
-                                &settled,
-                                sse_st.ttft_ms,
-                            );
-                            format_sse_done(
-                                format,
-                                &id,
-                                &settled.unified.model,
-                                &settled.unified,
-                                &sse_st,
-                                created,
-                                envelope.as_ref(),
-                            )
-                        }
-                        Ok(Err(err)) => {
-                            if let Some(ref mut ctx) = metering {
-                                ctx.guard.release_now();
-                            }
-                            let err_type = match &err {
-                                ProviderError::Authentication(_) => "authentication_error",
-                                ProviderError::RateLimited { .. } => "rate_limit_error",
-                                ProviderError::Configuration(_) => "invalid_request_error",
-                                _ => "upstream_error",
-                            };
-                            format_sse_error(format, err_type, &err.to_string())
-                        }
-                        Err(join_err) => {
-                            if let Some(ref mut ctx) = metering {
-                                ctx.guard.release_now();
-                            }
-                            format_sse_error(format, "upstream_error", &join_err.to_string())
-                        }
-                    }
-                } else {
-                    return None;
-                };
-
-                Some((
-                    Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(out)),
-                    (rx, task_guard, true, sse_st, id, mdl, state, uid, metering),
-                ))
-            },
-        )
-        .boxed();
+            Some((
+                Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(out)),
+                (rx, task_guard, true, sse_st, id, mdl, state, uid, settler),
+            ))
+        },
+    )
+    .boxed();
 
     Response::builder()
         .status(StatusCode::OK)
@@ -4401,6 +4650,37 @@ fn wire_format_for_provider_kind(
     }
 }
 
+fn wire_format_for_upstream_kind(
+    kind: HostedUpstreamKind,
+    fallback: GatewayResponseFormat,
+) -> GatewayResponseFormat {
+    match kind {
+        HostedUpstreamKind::Anthropic => GatewayResponseFormat::AnthropicMessages,
+        HostedUpstreamKind::Google => GatewayResponseFormat::GeminiGenerateContent,
+        HostedUpstreamKind::OpenAi => {
+            if fallback == GatewayResponseFormat::Responses {
+                GatewayResponseFormat::Responses
+            } else {
+                GatewayResponseFormat::ChatCompletions
+            }
+        }
+        HostedUpstreamKind::OpenRouter
+        | HostedUpstreamKind::DeepSeek
+        | HostedUpstreamKind::DashScope
+        | HostedUpstreamKind::Zhipu
+        | HostedUpstreamKind::Moonshot
+        | HostedUpstreamKind::MiniMax
+        | HostedUpstreamKind::Xai => GatewayResponseFormat::ChatCompletions,
+        HostedUpstreamKind::Custom => {
+            if let Some(raw_kind) = env_trimmed("FABUSHI_HOSTED_UPSTREAM_KIND") {
+                wire_format_for_provider_kind(&raw_kind, fallback)
+            } else {
+                fallback
+            }
+        }
+    }
+}
+
 fn resolve_upstream_http_url(
     base_url: &str,
     wire: GatewayResponseFormat,
@@ -4412,7 +4692,10 @@ fn resolve_upstream_http_url(
         GatewayResponseFormat::ChatCompletions => {
             if trimmed.ends_with("/chat/completions") {
                 trimmed.to_string()
-            } else if trimmed.ends_with("/v1") {
+            } else if trimmed.ends_with("/v1")
+                || trimmed.ends_with("/v4")
+                || trimmed.ends_with("/v1beta")
+            {
                 format!("{trimmed}/chat/completions")
             } else {
                 format!("{trimmed}/v1/chat/completions")
@@ -4436,7 +4719,27 @@ fn resolve_upstream_http_url(
 
 fn build_upstream_request_body(req: &UnifiedRequest, wire: GatewayResponseFormat) -> Value {
     match wire {
-        GatewayResponseFormat::ChatCompletions => unified_to_chat_completions_request_json(req),
+        GatewayResponseFormat::ChatCompletions => {
+            let mut body = unified_to_chat_completions_request_json(req);
+            if req.stream {
+                if let Some(obj) = body.as_object_mut() {
+                    match obj.get_mut("stream_options") {
+                        Some(Value::Object(opts)) => {
+                            opts.entry("include_usage".to_string())
+                                .or_insert(Value::Bool(true));
+                        }
+                        None | Some(Value::Null) => {
+                            obj.insert(
+                                "stream_options".to_string(),
+                                json!({ "include_usage": true }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            body
+        }
         GatewayResponseFormat::Responses => unified_to_responses_request_json(req),
         GatewayResponseFormat::AnthropicMessages => unified_to_anthropic_request_json(req),
         GatewayResponseFormat::GeminiGenerateContent => build_gemini_generate_content_payload(req),
@@ -4634,6 +4937,30 @@ async fn run_upstream_http_stream(
         });
     }
 
+    consume_opened_upstream_http_stream(
+        None,
+        resp.bytes_stream(),
+        provider_id,
+        model,
+        wire,
+        tx,
+        None,
+    )
+    .await
+}
+
+async fn consume_opened_upstream_http_stream<S>(
+    initial_chunk: Option<axum::body::Bytes>,
+    mut byte_stream: S,
+    provider_id: String,
+    model: String,
+    wire: GatewayResponseFormat,
+    tx: mpsc::Sender<ProviderStreamEvent>,
+    health_ctx: Option<(Arc<UpstreamHealthTracker>, String)>,
+) -> Result<SettledGatewayResponse, ProviderError>
+where
+    S: futures::Stream<Item = Result<axum::body::Bytes, reqwest::Error>> + Unpin,
+{
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<UnifiedToolCall> = Vec::new();
@@ -4643,14 +4970,32 @@ async fn run_upstream_http_stream(
     let mut tokens = OpenCodeTokenBreakdown::default();
     let mut upstream_id: Option<String> = None;
     let mut buf: Vec<u8> = Vec::new();
-    let mut byte_stream = resp.bytes_stream();
+    let mut pending_initial = initial_chunk;
 
-    while let Some(chunk_res) = byte_stream.next().await {
-        let chunk = chunk_res.map_err(|e| ProviderError::Transport(e.to_string()))?;
+    loop {
+        let chunk = if let Some(first) = pending_initial.take() {
+            first
+        } else {
+            let Some(chunk_res) = byte_stream.next().await else {
+                break;
+            };
+            match chunk_res {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if let Some((ref health, ref uid)) = health_ctx {
+                        health.record_failure(uid, Utc::now().timestamp_millis(), Some(&msg));
+                    }
+                    return Err(ProviderError::Transport(msg));
+                }
+            }
+        };
         if buf.len().saturating_add(chunk.len()) > MAX_UPSTREAM_SSE_LINE_BYTES {
-            return Err(ProviderError::Transport(
-                "Upstream SSE line exceeded 2 MiB safety cap".to_string(),
-            ));
+            let msg = "Upstream SSE line exceeded 2 MiB safety cap".to_string();
+            if let Some((ref health, ref uid)) = health_ctx {
+                health.record_failure(uid, Utc::now().timestamp_millis(), Some(&msg));
+            }
+            return Err(ProviderError::Transport(msg));
         }
         buf.extend_from_slice(&chunk);
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
@@ -4969,7 +5314,7 @@ async fn execute_http_upstream_completion(
         };
     }
 
-    let settled = match parse_upstream_non_stream_body(&provider_id, &model, wire, &body_text) {
+    let mut settled = match parse_upstream_non_stream_body(&provider_id, &model, wire, &body_text) {
         Ok(s) => s,
         Err(err) => {
             return err_resp(
@@ -4983,12 +5328,579 @@ async fn execute_http_upstream_completion(
     let ttft_ms = metering
         .as_ref()
         .and_then(|ctx| i64::try_from(ctx.started_at.elapsed().as_millis()).ok());
-    let envelope = capture_metered_usage(&state, &mut metering, &settled, ttft_ms);
+    let envelope = capture_metered_usage(&state, &mut metering, &mut settled, ttft_ms);
     let mut out = serialize_gateway_response(client_format, &settled.unified);
     if let Some(ref env) = envelope {
         inject_usage_cost_envelope(&mut out, env);
     }
     (StatusCode::OK, Json(out)).into_response()
+}
+
+fn is_failover_eligible_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 401 | 403 | 408 | 429 | 500..=599)
+}
+
+fn map_upstream_status_to_error(
+    status: StatusCode,
+    body_text: String,
+) -> (StatusCode, &'static str, String) {
+    match status.as_u16() {
+        401 | 403 => (StatusCode::UNAUTHORIZED, "authentication_error", body_text),
+        429 => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded",
+            body_text,
+        ),
+        400 | 422 => (StatusCode::BAD_REQUEST, "invalid_request", body_text),
+        _ => (StatusCode::BAD_GATEWAY, "upstream_error", body_text),
+    }
+}
+
+/// Executes a hosted inference request against ordered `candidates` from [`HostedRoutingPool`],
+/// rewriting the outbound model ID to each route's `upstream_model_id` while preserving the
+/// logical `model_id` for metering & client output. Automatically records failures in
+/// `state.hosted_upstream_health` and fails over across healthy candidates on network errors,
+/// timeouts, 401/403, 408, 429, and 5xx (including pre-first-byte streaming failures!).
+#[allow(clippy::too_many_arguments)]
+async fn execute_hosted_pool_completion(
+    state: Arc<AppState>,
+    caller: &GatewayCaller,
+    incoming_headers: &HeaderMap,
+    unified: UnifiedRequest,
+    client_format: GatewayResponseFormat,
+    candidates: Vec<ResolvedUpstreamRoute>,
+    provider_label: String,
+    mut metering: Option<MeteringContext>,
+) -> Response {
+    let logical_model = unified.model.clone();
+    let uid_opt = caller.authenticated().map(|c| c.user_id);
+    let mut last_err: Option<(StatusCode, &'static str, String)> = None;
+
+    for route in candidates {
+        let wire = wire_format_for_upstream_kind(route.vendor_kind, client_format);
+        let mut forwarded = unified.clone();
+        forwarded.model = route.upstream_model_id.clone();
+
+        let url = resolve_upstream_http_url(
+            &route.base_url,
+            wire,
+            &route.upstream_model_id,
+            forwarded.stream,
+        );
+        let validated = match crate::security::ssrf::validate_outbound_url(
+            &url,
+            state.config.ssrf_allow_private_nets,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(reason) => {
+                state.hosted_upstream_health.record_failure(
+                    &route.upstream_id,
+                    Utc::now().timestamp_millis(),
+                    Some(&reason),
+                );
+                last_err = Some((StatusCode::BAD_REQUEST, "ssrf_blocked", reason));
+                continue;
+            }
+        };
+        let client = match crate::security::ssrf::ssrf_http_client_for(
+            &validated,
+            true,
+            Duration::from_secs(10),
+            Duration::from_secs(120),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = e.to_string();
+                state.hosted_upstream_health.record_failure(
+                    &route.upstream_id,
+                    Utc::now().timestamp_millis(),
+                    Some(&msg),
+                );
+                last_err = Some((StatusCode::INTERNAL_SERVER_ERROR, "http_client_error", msg));
+                continue;
+            }
+        };
+
+        let upstream_headers =
+            build_sanitized_upstream_headers(incoming_headers, wire, &route.api_key, None);
+        let body = build_upstream_request_body(&forwarded, wire);
+        let mut req_builder = client.post(&url).json(&body);
+        for (k, v) in upstream_headers {
+            req_builder = req_builder.header(k, v);
+        }
+
+        let resp = match req_builder.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                tracing::warn!(
+                    upstream_id = %route.upstream_id,
+                    model = %logical_model,
+                    error = %msg,
+                    "hosted upstream transport failure; failing over to next candidate"
+                );
+                state.hosted_upstream_health.record_failure(
+                    &route.upstream_id,
+                    Utc::now().timestamp_millis(),
+                    Some(&msg),
+                );
+                last_err = Some((StatusCode::BAD_GATEWAY, "upstream_error", msg));
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = crate::security::ssrf::read_response_bytes_bounded(resp, 256 * 1024)
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            let mapped = map_upstream_status_to_error(status, err_body);
+            if is_failover_eligible_status(status) {
+                let reason = format!("HTTP {}: {}", status.as_u16(), mapped.2);
+                tracing::warn!(
+                    upstream_id = %route.upstream_id,
+                    model = %logical_model,
+                    status = status.as_u16(),
+                    "hosted upstream returned retryable error; failing over to next candidate"
+                );
+                state.hosted_upstream_health.record_failure(
+                    &route.upstream_id,
+                    Utc::now().timestamp_millis(),
+                    Some(&reason),
+                );
+                last_err = Some(mapped);
+                continue;
+            }
+            drop(metering);
+            return err_resp(mapped.0, mapped.1, &mapped.2);
+        }
+
+        if forwarded.stream {
+            let mut byte_stream = resp.bytes_stream();
+            let first_chunk = match byte_stream.next().await {
+                Some(Ok(bytes)) => Some(bytes),
+                Some(Err(e)) => {
+                    let msg = format!("stream error before first byte: {e}");
+                    tracing::warn!(
+                        upstream_id = %route.upstream_id,
+                        model = %logical_model,
+                        error = %msg,
+                        "hosted upstream stream failed before first SSE byte; failing over"
+                    );
+                    state.hosted_upstream_health.record_failure(
+                        &route.upstream_id,
+                        Utc::now().timestamp_millis(),
+                        Some(&msg),
+                    );
+                    last_err = Some((StatusCode::BAD_GATEWAY, "upstream_error", msg));
+                    continue;
+                }
+                None => None,
+            };
+
+            state
+                .hosted_upstream_health
+                .record_success(&route.upstream_id, Utc::now().timestamp_millis());
+            if let Some(ref mut ctx) = metering {
+                ctx.upstream_cost_multiplier_bps = Some(route.cost_multiplier_bps);
+            }
+            let (tx, rx) = mpsc::channel::<ProviderStreamEvent>(64);
+            let health_arc = Arc::clone(&state.hosted_upstream_health);
+            let upstream_id_owned = route.upstream_id.clone();
+            let task = tokio::spawn(consume_opened_upstream_http_stream(
+                first_chunk,
+                byte_stream,
+                provider_label,
+                logical_model.clone(),
+                wire,
+                tx,
+                Some((health_arc, upstream_id_owned)),
+            ));
+            return stream_gateway_sse(
+                state,
+                uid_opt,
+                logical_model,
+                client_format,
+                rx,
+                task,
+                metering,
+            );
+        }
+
+        let body_text = match crate::security::ssrf::read_response_bytes_bounded(
+            resp,
+            16 * 1024 * 1024,
+        )
+        .await
+        {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) => {
+                let msg = format!("upstream body read error: {e}");
+                state.hosted_upstream_health.record_failure(
+                    &route.upstream_id,
+                    Utc::now().timestamp_millis(),
+                    Some(&msg),
+                );
+                last_err = Some((StatusCode::BAD_GATEWAY, "upstream_error", msg));
+                continue;
+            }
+        };
+
+        let mut settled =
+            match parse_upstream_non_stream_body(&provider_label, &logical_model, wire, &body_text)
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    let msg = err.to_string();
+                    state.hosted_upstream_health.record_failure(
+                        &route.upstream_id,
+                        Utc::now().timestamp_millis(),
+                        Some(&msg),
+                    );
+                    last_err = Some((StatusCode::BAD_GATEWAY, "upstream_protocol_error", msg));
+                    continue;
+                }
+            };
+        // Always return & meter the logical model ID requested by the client.
+        settled.unified.model = logical_model.clone();
+        state
+            .hosted_upstream_health
+            .record_success(&route.upstream_id, Utc::now().timestamp_millis());
+        if let Some(ref mut ctx) = metering {
+            ctx.upstream_cost_multiplier_bps = Some(route.cost_multiplier_bps);
+        }
+
+        let ttft_ms = metering
+            .as_ref()
+            .and_then(|ctx| i64::try_from(ctx.started_at.elapsed().as_millis()).ok());
+        let envelope = capture_metered_usage(&state, &mut metering, &mut settled, ttft_ms);
+        let mut out = serialize_gateway_response(client_format, &settled.unified);
+        if let Some(ref env) = envelope {
+            inject_usage_cost_envelope(&mut out, env);
+        }
+        return (StatusCode::OK, Json(out)).into_response();
+    }
+
+    drop(metering);
+    if let Some((status, code, message)) = last_err {
+        err_resp(status, code, &message)
+    } else {
+        err_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_not_configured",
+            "No healthy hosted upstream inference backend is available for this model",
+        )
+    }
+}
+
+/// Structured error returned by [`execute_hosted_internal_turn`] for server-side bots & feed.
+pub(crate) enum HostedInternalTurnError {
+    NotConfigured,
+    BillingRejected(BillingRejection),
+    Upstream {
+        status: StatusCode,
+        code: &'static str,
+        message: String,
+    },
+}
+
+/// Completed metered response from [`execute_hosted_internal_turn`].
+pub(crate) struct HostedInternalTurnResult {
+    pub unified: UnifiedResponse,
+    pub envelope: Option<UsageCostEnvelope>,
+    pub model_id: String,
+}
+
+/// In-process metered hosted inference execution used by server-hosted bots (`caller_kind = "bot_im"`)
+/// and community feed bots (`caller_kind = "feed"`) when the caller has no personal BYOK provider.
+/// Performs atomic quota reservation -> multi-upstream failover -> usage capture with accurate
+/// `upstream_cost_micros` and `caller_kind`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_hosted_internal_turn(
+    state: &AppState,
+    workspace_id: &str,
+    user_id: UserId,
+    session_id: Option<String>,
+    unified: UnifiedRequest,
+    preferred_source: Option<BillingSource>,
+    caller_kind: &'static str,
+    stream_tx: Option<mpsc::Sender<ProviderStreamEvent>>,
+) -> Result<HostedInternalTurnResult, HostedInternalTurnError> {
+    let pool = HostedRoutingPool::from_env();
+    if !pool.is_ready() {
+        return Err(HostedInternalTurnError::NotConfigured);
+    }
+
+    let logical_model = unified.model.clone();
+    let now_ms = Utc::now().timestamp_millis();
+    let candidates = pool.resolve_candidates_with_fallback(
+        &logical_model,
+        &state.hosted_upstream_health,
+        now_ms,
+    );
+    if candidates.is_empty() {
+        return Err(HostedInternalTurnError::NotConfigured);
+    }
+
+    let provider_label = lookup_model(&logical_model)
+        .map(|m| m.vendor)
+        .unwrap_or_else(|| "fabushi-hosted".to_string());
+    let est_tokens = estimate_request_tokens(&unified);
+    let request_id = format!("{caller_kind}_{}", Uuid::new_v4().simple());
+
+    let res = state
+        .db
+        .billing_reserve_inference_quota(&ReserveQuotaRequest {
+            workspace_id: workspace_id.to_string(),
+            user_id,
+            api_key_id: None,
+            is_service_account: false,
+            request_id,
+            model_id: logical_model.clone(),
+            provider_id: provider_label.clone(),
+            preferred_source,
+            estimated_tokens: est_tokens,
+            custom_cost_override: None,
+            reservation_ttl_ms: 120_000,
+            now_ms,
+        })
+        .map_err(HostedInternalTurnError::BillingRejected)?;
+
+    let mut metering = Some(MeteringContext {
+        guard: ReservationGuard::new(Arc::clone(&state.db), res.reservation_id),
+        provider_id: provider_label.clone(),
+        model_id: logical_model.clone(),
+        api_key_id: None,
+        session_id,
+        custom_cost_override: None,
+        estimated_prompt_tokens: est_tokens.input,
+        upstream_cost_multiplier_bps: None,
+        caller_kind,
+        started_at: Instant::now(),
+    });
+
+    let empty_headers = HeaderMap::new();
+    let wants_stream = unified.stream && stream_tx.is_some();
+    let mut last_err: Option<(StatusCode, &'static str, String)> = None;
+
+    for route in candidates {
+        let wire =
+            wire_format_for_upstream_kind(route.vendor_kind, GatewayResponseFormat::ChatCompletions);
+        let mut forwarded = unified.clone();
+        forwarded.model = route.upstream_model_id.clone();
+        forwarded.stream = wants_stream;
+
+        let url = resolve_upstream_http_url(
+            &route.base_url,
+            wire,
+            &route.upstream_model_id,
+            wants_stream,
+        );
+        let validated = match crate::security::ssrf::validate_outbound_url(
+            &url,
+            state.config.ssrf_allow_private_nets,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(reason) => {
+                state.hosted_upstream_health.record_failure(
+                    &route.upstream_id,
+                    Utc::now().timestamp_millis(),
+                    Some(&reason),
+                );
+                last_err = Some((StatusCode::BAD_REQUEST, "ssrf_blocked", reason));
+                continue;
+            }
+        };
+        let client = match crate::security::ssrf::ssrf_http_client_for(
+            &validated,
+            true,
+            Duration::from_secs(10),
+            Duration::from_secs(120),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = e.to_string();
+                state.hosted_upstream_health.record_failure(
+                    &route.upstream_id,
+                    Utc::now().timestamp_millis(),
+                    Some(&msg),
+                );
+                last_err = Some((StatusCode::INTERNAL_SERVER_ERROR, "http_client_error", msg));
+                continue;
+            }
+        };
+
+        let upstream_headers =
+            build_sanitized_upstream_headers(&empty_headers, wire, &route.api_key, None);
+        let body = build_upstream_request_body(&forwarded, wire);
+        let mut req_builder = client.post(&url).json(&body);
+        for (k, v) in upstream_headers {
+            req_builder = req_builder.header(k, v);
+        }
+
+        let resp = match req_builder.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                state.hosted_upstream_health.record_failure(
+                    &route.upstream_id,
+                    Utc::now().timestamp_millis(),
+                    Some(&msg),
+                );
+                last_err = Some((StatusCode::BAD_GATEWAY, "upstream_error", msg));
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = crate::security::ssrf::read_response_bytes_bounded(resp, 256 * 1024)
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            let mapped = map_upstream_status_to_error(status, err_body);
+            if is_failover_eligible_status(status) {
+                let reason = format!("HTTP {}: {}", status.as_u16(), mapped.2);
+                state.hosted_upstream_health.record_failure(
+                    &route.upstream_id,
+                    Utc::now().timestamp_millis(),
+                    Some(&reason),
+                );
+                last_err = Some(mapped);
+                continue;
+            }
+            return Err(HostedInternalTurnError::Upstream {
+                status: mapped.0,
+                code: mapped.1,
+                message: mapped.2,
+            });
+        }
+
+        if wants_stream {
+            let mut byte_stream = resp.bytes_stream();
+            let first_chunk = match byte_stream.next().await {
+                Some(Ok(bytes)) => Some(bytes),
+                Some(Err(e)) => {
+                    let msg = format!("stream error before first byte: {e}");
+                    state.hosted_upstream_health.record_failure(
+                        &route.upstream_id,
+                        Utc::now().timestamp_millis(),
+                        Some(&msg),
+                    );
+                    last_err = Some((StatusCode::BAD_GATEWAY, "upstream_error", msg));
+                    continue;
+                }
+                None => None,
+            };
+
+            let ttft_ms = metering
+                .as_ref()
+                .and_then(|ctx| i64::try_from(ctx.started_at.elapsed().as_millis()).ok());
+            state
+                .hosted_upstream_health
+                .record_success(&route.upstream_id, Utc::now().timestamp_millis());
+            if let Some(ref mut ctx) = metering {
+                ctx.upstream_cost_multiplier_bps = Some(route.cost_multiplier_bps);
+            }
+            let Some(tx) = stream_tx else {
+                return Err(HostedInternalTurnError::Upstream {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "stream_channel_missing",
+                    message: "Missing stream channel for hosted bot turn".to_string(),
+                });
+            };
+            let mut settled = consume_opened_upstream_http_stream(
+                first_chunk,
+                byte_stream,
+                provider_label,
+                logical_model.clone(),
+                wire,
+                tx,
+                Some((
+                    Arc::clone(&state.hosted_upstream_health),
+                    route.upstream_id.clone(),
+                )),
+            )
+            .await
+            .map_err(|e| HostedInternalTurnError::Upstream {
+                status: StatusCode::BAD_GATEWAY,
+                code: "upstream_stream_error",
+                message: e.to_string(),
+            })?;
+
+            let envelope = capture_metered_usage(state, &mut metering, &mut settled, ttft_ms);
+            return Ok(HostedInternalTurnResult {
+                unified: settled.unified,
+                envelope,
+                model_id: logical_model,
+            });
+        }
+
+        let body_text = match crate::security::ssrf::read_response_bytes_bounded(
+            resp,
+            16 * 1024 * 1024,
+        )
+        .await
+        {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) => {
+                let msg = format!("upstream body read error: {e}");
+                state.hosted_upstream_health.record_failure(
+                    &route.upstream_id,
+                    Utc::now().timestamp_millis(),
+                    Some(&msg),
+                );
+                last_err = Some((StatusCode::BAD_GATEWAY, "upstream_error", msg));
+                continue;
+            }
+        };
+        let mut settled =
+            match parse_upstream_non_stream_body(&provider_label, &logical_model, wire, &body_text)
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    let msg = err.to_string();
+                    state.hosted_upstream_health.record_failure(
+                        &route.upstream_id,
+                        Utc::now().timestamp_millis(),
+                        Some(&msg),
+                    );
+                    last_err = Some((StatusCode::BAD_GATEWAY, "upstream_protocol_error", msg));
+                    continue;
+                }
+            };
+        settled.unified.model = logical_model.clone();
+        state
+            .hosted_upstream_health
+            .record_success(&route.upstream_id, Utc::now().timestamp_millis());
+        if let Some(ref mut ctx) = metering {
+            ctx.upstream_cost_multiplier_bps = Some(route.cost_multiplier_bps);
+        }
+        let ttft_ms = metering
+            .as_ref()
+            .and_then(|ctx| i64::try_from(ctx.started_at.elapsed().as_millis()).ok());
+        let envelope = capture_metered_usage(state, &mut metering, &mut settled, ttft_ms);
+        return Ok(HostedInternalTurnResult {
+            unified: settled.unified,
+            envelope,
+            model_id: logical_model,
+        });
+    }
+
+    if let Some((status, code, message)) = last_err {
+        Err(HostedInternalTurnError::Upstream {
+            status,
+            code,
+            message,
+        })
+    } else {
+        Err(HostedInternalTurnError::NotConfigured)
+    }
 }
 
 fn serialize_gateway_response(format: GatewayResponseFormat, u: &UnifiedResponse) -> Value {
@@ -5101,7 +6013,7 @@ async fn execute_provider_router_completion(
             if let Some(u_id) = uid {
                 record_gateway_usage_event(&state, u_id, &resp);
             }
-            let settled = SettledGatewayResponse {
+            let mut settled = SettledGatewayResponse {
                 unified: provider_response_to_unified(&resp),
                 tokens: provider_response_tokens(&resp),
                 upstream_id: None,
@@ -5110,7 +6022,7 @@ async fn execute_provider_router_completion(
             let ttft_ms = metering
                 .as_ref()
                 .and_then(|ctx| i64::try_from(ctx.started_at.elapsed().as_millis()).ok());
-            let envelope = capture_metered_usage(&state, &mut metering, &settled, ttft_ms);
+            let envelope = capture_metered_usage(&state, &mut metering, &mut settled, ttft_ms);
             let mut out = serialize_gateway_response(format, &settled.unified);
             if let Some(ref env) = envelope {
                 inject_usage_cost_envelope(&mut out, env);
@@ -5164,6 +6076,9 @@ fn reserve_for_gateway(
         api_key_id: caller.api_key_id(),
         session_id,
         custom_cost_override,
+        estimated_prompt_tokens: estimated_tokens.input,
+        upstream_cost_multiplier_bps: None,
+        caller_kind: "gateway",
         started_at: Instant::now(),
     })
 }
@@ -5309,7 +6224,10 @@ async fn handle_gateway_completion_with_scope(
         }
     }
 
-    // 2. Legacy `/api/v1/magpie/v1/*` personal ProviderRouter path (unless explicitly hosted or public free)
+    let hosted_pool = HostedRoutingPool::from_env();
+
+    // 2. Legacy `/api/v1/magpie/v1/*` personal ProviderRouter path (unless explicitly hosted,
+    //    first-party `"fabushi"` session, or public free)
     let explicit_hosted = headers
         .get("x-fabushi-billing-mode")
         .and_then(|v| v.to_str().ok())
@@ -5318,14 +6236,15 @@ async fn handle_gateway_completion_with_scope(
     if scope == GatewayRouteScope::MagpieLegacy && !explicit_hosted {
         if let Some(auth_caller) = caller.authenticated() {
             let router = user_router(&state, auth_caller.user_id);
-            if !router.needs_provider_selection() {
-                let provider_id = router.active_info().0;
+            let active_pid = router.active_info().0;
+            let is_first_party_fabushi = active_pid.eq_ignore_ascii_case("fabushi");
+            if !router.needs_provider_selection() && !is_first_party_fabushi {
                 let metering = match reserve_for_gateway(
                     &state,
                     &caller,
                     &headers,
                     &unified.model,
-                    &provider_id,
+                    &active_pid,
                     Some(BillingSource::Byok),
                     est_tokens,
                     Some(zero_cost_override()),
@@ -5343,7 +6262,10 @@ async fn handle_gateway_completion_with_scope(
                 )
                 .await;
             }
-            if !is_curated_free_model(&unified.model) && hosted_upstream_config().is_none() {
+            if !is_first_party_fabushi
+                && !is_curated_free_model(&unified.model)
+                && !hosted_pool.is_ready()
+            {
                 return execute_provider_router_completion(
                     state,
                     Some(auth_caller.user_id),
@@ -5369,54 +6291,93 @@ async fn handle_gateway_completion_with_scope(
         .map(|m| m.vendor)
         .unwrap_or_else(|| "fabushi-hosted".to_string());
 
-    let metering = match reserve_for_gateway(
-        &state,
-        &caller,
-        &headers,
-        &unified.model,
-        &provider_label,
-        preferred_source,
-        est_tokens,
-        None,
-    ) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
-
-    if let Some(hosted) = hosted_upstream_config() {
-        return execute_http_upstream_completion(
-            state,
-            &caller,
-            &headers,
-            unified,
-            format,
-            &hosted.base_url,
-            &hosted.api_key,
-            &hosted.provider_kind,
-            provider_label,
-            None,
-            Some(metering),
-        )
-        .await;
-    }
-
-    if let Some(auth_caller) = caller.authenticated() {
-        let router = user_router(&state, auth_caller.user_id);
-        if !router.needs_provider_selection() {
-            return execute_provider_router_completion(
+    if hosted_pool.is_ready() {
+        let now_ms = Utc::now().timestamp_millis();
+        let candidates = hosted_pool.resolve_candidates_with_fallback(
+            &unified.model,
+            &state.hosted_upstream_health,
+            now_ms,
+        );
+        if !candidates.is_empty() {
+            let metering = match reserve_for_gateway(
+                &state,
+                &caller,
+                &headers,
+                &unified.model,
+                &provider_label,
+                preferred_source,
+                est_tokens,
+                None,
+            ) {
+                Ok(m) => m,
+                Err(resp) => return resp,
+            };
+            return execute_hosted_pool_completion(
                 state,
-                Some(auth_caller.user_id),
-                router,
+                &caller,
+                &headers,
                 unified,
                 format,
+                candidates,
+                provider_label,
                 Some(metering),
             )
             .await;
         }
     }
 
+    // Personal BYOK fallback when hosted pool has no route for the requested model:
+    // - Never route `/api/v1/inference/go/*` onto a personal provider key.
+    // - Always reserve & capture personal `user_router` calls as `BillingSource::Byok` with
+    //   `zero_cost_override()` so the caller's paid Credits / Go allowance are never deducted
+    //   for their own API key.
+    if scope != GatewayRouteScope::InferenceGo {
+        if let Some(auth_caller) = caller.authenticated() {
+            let router = user_router(&state, auth_caller.user_id);
+            let active_pid = router.active_info().0;
+            if !router.needs_provider_selection() && !active_pid.eq_ignore_ascii_case("fabushi") {
+                let metering = match reserve_for_gateway(
+                    &state,
+                    &caller,
+                    &headers,
+                    &unified.model,
+                    &active_pid,
+                    Some(BillingSource::Byok),
+                    est_tokens,
+                    Some(zero_cost_override()),
+                ) {
+                    Ok(m) => m,
+                    Err(resp) => return resp,
+                };
+                return execute_provider_router_completion(
+                    state,
+                    Some(auth_caller.user_id),
+                    router,
+                    unified,
+                    format,
+                    Some(metering),
+                )
+                .await;
+            }
+        }
+    }
+
     let global_router = state.fabushi_core().providers().clone();
-    if !global_router.needs_provider_selection() {
+    let global_pid = global_router.active_info().0;
+    if !global_router.needs_provider_selection() && !global_pid.eq_ignore_ascii_case("fabushi") {
+        let metering = match reserve_for_gateway(
+            &state,
+            &caller,
+            &headers,
+            &unified.model,
+            &provider_label,
+            preferred_source,
+            est_tokens,
+            None,
+        ) {
+            Ok(m) => m,
+            Err(resp) => return resp,
+        };
         return execute_provider_router_completion(
             state,
             caller.authenticated().map(|c| c.user_id),
@@ -5428,13 +6389,15 @@ async fn handle_gateway_completion_with_scope(
         .await;
     }
 
-    // Drop releases metering reservation atomically via RAII ReservationGuard
-    drop(metering);
-    err_resp(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "provider_not_configured",
-        "No hosted upstream inference backend or personal AI provider is configured",
-    )
+    let requested_model = unified.model.clone();
+    let hint = if hosted_pool.is_ready() {
+        format!(
+            "Model `{requested_model}` has no configured hosted upstream route. Configure an upstream provider key (e.g. OPENROUTER_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY) or add a personal/workspace BYOK provider."
+        )
+    } else {
+        "No hosted upstream inference backend or personal AI provider is configured. Configure server hosted upstream keys (FABUSHI_HOSTED_UPSTREAMS_JSON or vendor API keys) or connect a personal AI provider.".to_string()
+    };
+    err_resp(StatusCode::SERVICE_UNAVAILABLE, "provider_not_configured", &hint)
 }
 
 async fn list_gateway_models(
@@ -5453,31 +6416,30 @@ async fn list_gateway_models(
         Err(resp) => return resp,
     };
 
+    let hosted_pool = HostedRoutingPool::from_env();
+    let global_router = state.fabushi_core().providers().clone();
+    let global_router_usable = !global_router.needs_provider_selection()
+        && !global_router.active_info().0.eq_ignore_ascii_case("fabushi");
+    let hosted_gateway_ready = hosted_pool.is_ready() || global_router_usable;
+
     let mut seen = HashSet::new();
     let mut data = Vec::new();
     let now = Utc::now().timestamp();
 
-    if scope == GatewayRouteScope::InferenceHosted {
-        let include_paid = caller.authenticated().is_some();
-        for m in model_catalog() {
-            if !include_paid && !m.is_free {
-                continue;
-            }
-            if seen.insert(m.model_id.clone()) {
-                data.push(json!({
-                    "id": m.model_id,
-                    "object": "model",
-                    "created": now,
-                    "owned_by": m.vendor,
-                    "display_name": m.display_name,
-                    "is_free": m.is_free,
-                    "included_in_go": m.included_in_go,
-                }));
-            }
-        }
-    }
+    // Pre-collect authenticated user's personal & workspace BYOK routable models and plan tier
+    // so catalog `available` flags accurately reflect both hosted pool and personal/BYOK routes.
+    let mut plan_tier: Option<String> = None;
+    let mut user_routable_models: HashSet<String> = HashSet::new();
+    let mut byok_extra_rows: Vec<Value> = Vec::new();
+    let mut personal_extra_rows: Vec<(String, Value)> = Vec::new();
 
     if let Some(auth_caller) = caller.authenticated() {
+        if let Ok(Some(ws)) = state.db.billing_get_workspace(&auth_caller.workspace_id) {
+            plan_tier = Some(ws.plan_tier.as_str().to_string());
+        } else {
+            plan_tier = Some("free".to_string());
+        }
+
         if let Ok(byok_list) = state
             .db
             .billing_list_byok_providers(&auth_caller.workspace_id)
@@ -5485,10 +6447,25 @@ async fn list_gateway_models(
             for byok in byok_list.into_iter().filter(|b| b.enabled) {
                 let prefix = format!("console-{}", byok.slug);
                 for model_name in byok.models {
+                    user_routable_models.insert(model_name.clone());
                     let full_id = format!("{prefix}/{model_name}");
-                    if seen.insert(full_id.clone()) {
-                        data.push(json!({ "id": full_id, "object": "model", "created": now, "owned_by": prefix, }));
-                    }
+                    user_routable_models.insert(full_id.clone());
+                    byok_extra_rows.push(json!({
+                        "id": full_id,
+                        "model_id": full_id,
+                        "object": "model",
+                        "created": now,
+                        "owned_by": prefix,
+                        "vendor": prefix,
+                        "display_name": format!("{} / {}", byok.display_name, model_name),
+                        "tier": "byok",
+                        "is_free": false,
+                        "included_in_go": false,
+                        "available": true,
+                        "input_per_million_micros": 0,
+                        "output_per_million_micros": 0,
+                        "context_window": 128_000,
+                    }));
                 }
             }
         }
@@ -5501,11 +6478,35 @@ async fn list_gateway_models(
 
         for group_id in snap.routing_groups.keys() {
             let model_id = format!("group/{group_id}");
-            if seen.insert(model_id.clone()) {
-                data.push(json!({ "id": model_id, "object": "model", "created": now, "owned_by": "magpie-group", }));
-            }
+            user_routable_models.insert(model_id.clone());
+            personal_extra_rows.push((
+                model_id.clone(),
+                json!({
+                    "id": model_id,
+                    "model_id": model_id,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "magpie-group",
+                    "vendor": "magpie-group",
+                    "display_name": model_id,
+                    "tier": "byok",
+                    "is_free": false,
+                    "included_in_go": false,
+                    "available": true,
+                    "input_per_million_micros": 0,
+                    "output_per_million_micros": 0,
+                    "context_window": 128_000,
+                }),
+            ));
         }
         for prof in snap.model_profiles.values() {
+            if prof.provider_id.eq_ignore_ascii_case("fabushi")
+                || (scope != GatewayRouteScope::MagpieLegacy
+                    && (prof.provider_id == "local_hermes"
+                        || prof.api_mode == ApiMode::LocalHermes))
+            {
+                continue;
+            }
             let owner_usable = if prof.provider_id == "local_hermes" {
                 snap.allow_local_fallback
             } else {
@@ -5516,31 +6517,120 @@ async fn list_gateway_models(
             if !owner_usable {
                 continue;
             }
-            if seen.insert(prof.model.clone()) {
-                data.push(json!({
+            user_routable_models.insert(prof.model.clone());
+            personal_extra_rows.push((
+                prof.model.clone(),
+                json!({
                     "id": prof.model,
+                    "model_id": prof.model,
                     "object": "model",
                     "created": now,
                     "owned_by": prof.provider_id,
-                }));
-            }
+                    "vendor": prof.provider_id,
+                    "display_name": prof.model,
+                    "tier": "byok",
+                    "is_free": false,
+                    "included_in_go": false,
+                    "available": true,
+                    "input_per_million_micros": 0,
+                    "output_per_million_micros": 0,
+                    "context_window": prof.context_window,
+                }),
+            ));
         }
         for p in snap.providers.values() {
+            if p.id.eq_ignore_ascii_case("fabushi")
+                || (scope != GatewayRouteScope::MagpieLegacy
+                    && (p.id == "local_hermes" || p.api_mode == ApiMode::LocalHermes))
+            {
+                continue;
+            }
             let usable = ProviderRouter::provider_availability_in_state(&snap, &p.id).usable;
             if !usable {
                 continue;
             }
-            if !p.default_model.trim().is_empty() && seen.insert(p.default_model.clone()) {
-                data.push(json!({ "id": p.default_model, "object": "model", "created": now, "owned_by": p.id, }));
+            if !p.default_model.trim().is_empty() {
+                user_routable_models.insert(p.default_model.clone());
+                personal_extra_rows.push((
+                    p.default_model.clone(),
+                    json!({
+                        "id": p.default_model,
+                        "model_id": p.default_model,
+                        "object": "model",
+                        "created": now,
+                        "owned_by": p.id,
+                        "vendor": p.id,
+                        "display_name": p.default_model,
+                        "tier": "byok",
+                        "is_free": false,
+                        "included_in_go": false,
+                        "available": true,
+                        "input_per_million_micros": 0,
+                        "output_per_million_micros": 0,
+                        "context_window": 128_000,
+                    }),
+                ));
             }
         }
     }
 
-    (
-        StatusCode::OK,
-        Json(json!({ "object": "list", "data": data, })),
-    )
-        .into_response()
+    if scope == GatewayRouteScope::InferenceHosted {
+        let include_paid = caller.authenticated().is_some();
+        for desc in hosted_pool.hosted_model_descriptors(None) {
+            if !include_paid && !desc.is_free {
+                continue;
+            }
+            if seen.insert(desc.model_id.clone()) {
+                let available = desc.available
+                    || global_router_usable
+                    || user_routable_models.contains(&desc.model_id);
+                let mut row = json!({
+                    "id": desc.model_id,
+                    "model_id": desc.model_id,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": desc.vendor,
+                    "vendor": desc.vendor,
+                    "display_name": desc.display_name,
+                    "tier": desc.tier,
+                    "is_free": desc.is_free,
+                    "included_in_go": desc.included_in_go,
+                    "available": available,
+                    "input_per_million_micros": desc.input_per_million_micros,
+                    "output_per_million_micros": desc.output_per_million_micros,
+                    "context_window": desc.context_window,
+                });
+                if let Some(cap) = desc.go_monthly_cap_micros {
+                    row["go_monthly_cap_micros"] = json!(cap);
+                }
+                data.push(row);
+            }
+        }
+    }
+
+    for row in byok_extra_rows {
+        if let Some(id) = row.get("id").and_then(Value::as_str) {
+            if seen.insert(id.to_string()) {
+                data.push(row);
+            }
+        }
+    }
+    for (id, row) in personal_extra_rows {
+        if seen.insert(id) {
+            data.push(row);
+        }
+    }
+
+    let mut payload = json!({
+        "object": "list",
+        "data": data,
+        "hosted_gateway_ready": hosted_gateway_ready,
+    });
+    if let Some(tier) = plan_tier {
+        payload["plan_tier"] = json!(tier);
+    }
+
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 /// Builds the OpenCode-compatible `/api/v1/inference/*` metered gateway router.

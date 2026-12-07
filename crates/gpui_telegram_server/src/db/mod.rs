@@ -1708,6 +1708,8 @@ impl ServerDatabase {
                 due_at_ms: Some(now_ms),
                 paid_at_ms: Some(now_ms),
                 created_at_ms: now_ms,
+                credited_usd_micros: None,
+                duration_days: None,
             };
             self.billing_create_invoice(&invoice)?;
         }

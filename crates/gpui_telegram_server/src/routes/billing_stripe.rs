@@ -23,18 +23,49 @@ use crate::server::AppState;
 
 const CHECKOUT_TTL_MS: i64 = 30 * 60 * 1_000;
 
-/// Creates a Stripe Checkout session (for subscriptions or prepaid credit top-ups) and persists
-/// a pending `'open'` `billing_invoices` row that can only be fulfilled by a verified webhook.
+/// Validates a client-supplied Stripe Checkout redirect URL (`success_url` / `cancel_url`).
+///
+/// Stripe Checkout strictly rejects non-HTTP(S) schemes (such as `fabushi://billing/success`) with
+/// HTTP 400. Only syntactically valid `http://` or `https://` URLs with a non-empty host and no
+/// embedded credentials or control characters are accepted; anything else falls back cleanly to the
+/// server-hosted landing page.
+pub(crate) fn sanitize_stripe_redirect_url(candidate: Option<&str>, fallback: String) -> String {
+    let Some(raw) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return fallback;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return fallback;
+    };
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return fallback;
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return fallback;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return fallback;
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        raw.to_string()
+    } else {
+        format!("{scheme}{}", &raw[scheme.len()..])
+    }
+}
+
+/// Creates a Stripe Checkout session (for subscriptions, duration time passes, or prepaid credit
+/// top-ups) and persists a pending `'open'` `billing_invoices` row that can only be fulfilled by a
+/// verified webhook.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_stripe_checkout(
     state: &AppState,
     caller: &BillingCaller,
     req: &CheckoutRequest,
     entry_kind: String,
-    currency: String,
-    subtotal_micros: i64,
-    fee_micros: i64,
-    total_micros: i64,
+    quote: &fabushi_subscription::fx::CheckoutQuote,
     is_subscription: bool,
 ) -> Response {
     let secret_key = match env_non_empty("STRIPE_SECRET_KEY") {
@@ -55,14 +86,20 @@ pub(crate) async fn create_stripe_checkout(
     let mut checkout_id = format!("cs_{}", Uuid::new_v4().simple());
 
     let base_url = state.config.normalized_public_base_url();
-    let success_url = req
-        .success_url
-        .clone()
-        .unwrap_or_else(|| format!("{base_url}/billing/success?order_id={order_id}"));
-    let cancel_url = req
-        .cancel_url
-        .clone()
-        .unwrap_or_else(|| format!("{base_url}/billing/cancel?order_id={order_id}"));
+    let default_success_url = format!("{base_url}/billing/success?order_id={order_id}");
+    let default_cancel_url = format!("{base_url}/billing/cancel?order_id={order_id}");
+    let success_url =
+        sanitize_stripe_redirect_url(req.success_url.as_deref(), default_success_url);
+    let cancel_url = sanitize_stripe_redirect_url(req.cancel_url.as_deref(), default_cancel_url);
+    let poll_url = format!("{base_url}/api/v1/billing/orders/{order_id}");
+
+    // Recurring subscriptions leave `duration_days = None` so fulfillment preserves auto-renewal;
+    // one-time time passes persist their exact `duration_days` (30/90/365).
+    let invoice_duration_days = if is_subscription {
+        None
+    } else {
+        quote.duration_days
+    };
 
     let invoice = BillingInvoice {
         invoice_id: invoice_id.clone(),
@@ -71,23 +108,27 @@ pub(crate) async fn create_stripe_checkout(
         entry_kind: entry_kind.clone(),
         rail: BillingPaymentRail::Stripe,
         external_invoice_id: None,
-        currency: currency.clone(),
-        subtotal_micros,
-        fee_micros,
-        total_micros,
+        currency: quote.currency.clone(),
+        subtotal_micros: quote.subtotal_micros,
+        fee_micros: quote.fee_micros,
+        total_micros: quote.total_micros,
         status: "open".to_string(),
         pdf_url: None,
         receipt_url: None,
         due_at_ms: Some(expires_at_ms),
         paid_at_ms: None,
         created_at_ms: now_ms,
+        credited_usd_micros: quote.credited_usd_micros,
+        duration_days: invoice_duration_days,
     };
     if let Err(e) = state.db.billing_create_invoice(&invoice) {
         return map_telegram_err(e);
     }
 
     let explicit_api_base = env_non_empty("STRIPE_API_BASE");
-    let use_upstream_http = explicit_api_base.is_some() || secret_key.starts_with("sk_live_");
+    let force_upstream = crate::routes::billing::env_bool("STRIPE_FORCE_UPSTREAM");
+    let use_upstream_http =
+        explicit_api_base.is_some() || secret_key.starts_with("sk_live_") || force_upstream;
     let mut checkout_url = format!("{base_url}/billing/checkout/{checkout_id}");
 
     if use_upstream_http {
@@ -95,7 +136,7 @@ pub(crate) async fn create_stripe_checkout(
             .unwrap_or_else(|| "https://api.stripe.com".to_string())
             .trim_end_matches('/')
             .to_string();
-        let unit_amount_cents = ((total_micros + 5_000) / 10_000).max(50);
+        let unit_amount_cents = ((quote.total_micros + 5_000) / 10_000).max(50);
         let mode = if is_subscription {
             "subscription"
         } else {
@@ -111,11 +152,31 @@ pub(crate) async fn create_stripe_checkout(
             ("metadata[workspace_id]".into(), caller.workspace_id.clone()),
             ("payment_method_types[0]".into(), "card".into()),
             ("payment_method_types[1]".into(), "link".into()),
-            ("payment_method_types[2]".into(), "alipay".into()),
-            ("payment_method_types[3]".into(), "wechat_pay".into()),
+        ];
+        if let Some(days) = invoice_duration_days {
+            form.push(("metadata[duration_days]".into(), days.to_string()));
+        }
+        if let Some(credited_usd) = quote.credited_usd_micros {
+            form.push((
+                "metadata[credited_usd_micros]".into(),
+                credited_usd.to_string(),
+            ));
+        }
+        if !is_subscription {
+            // Alipay and WeChat Pay on Stripe are strictly one-time payment methods;
+            // passing them in `mode=subscription` causes Stripe API 400 rejection.
+            // WeChat Pay on Stripe Checkout also requires `payment_method_options[wechat_pay][client]=web`.
+            form.push(("payment_method_types[2]".into(), "alipay".into()));
+            form.push(("payment_method_types[3]".into(), "wechat_pay".into()));
+            form.push((
+                "payment_method_options[wechat_pay][client]".into(),
+                "web".into(),
+            ));
+        }
+        form.extend([
             (
                 "line_items[0][price_data][currency]".into(),
-                currency.to_ascii_lowercase(),
+                quote.currency.to_ascii_lowercase(),
             ),
             (
                 "line_items[0][price_data][unit_amount]".into(),
@@ -126,7 +187,7 @@ pub(crate) async fn create_stripe_checkout(
                 entry_kind,
             ),
             ("line_items[0][quantity]".into(), "1".into()),
-        ];
+        ]);
         if is_subscription {
             form.push((
                 "line_items[0][price_data][recurring][interval]".into(),
@@ -178,49 +239,56 @@ pub(crate) async fn create_stripe_checkout(
         order_id,
         rail: BillingPaymentRail::Stripe,
         status: "open".to_string(),
-        currency,
-        subtotal_micros,
-        fee_micros,
-        total_micros,
+        currency: quote.currency.clone(),
+        subtotal_micros: quote.subtotal_micros,
+        fee_micros: quote.fee_micros,
+        total_micros: quote.total_micros,
         checkout_url: Some(checkout_url),
         client_secret: None,
         qr_code_url: None,
         order_string: None,
         expires_at_ms: Some(expires_at_ms),
+        invoice_id: Some(invoice_id),
+        credited_usd_micros: quote.credited_usd_micros,
+        cny_per_usd_fen: quote.cny_per_usd_fen,
+        poll_url: Some(poll_url),
     };
     (StatusCode::OK, Json(body)).into_response()
 }
 
-/// `POST /api/v1/billing/portal` — generates a customer billing portal redirect URL.
+/// `POST /api/v1/billing/portal` — generates a customer billing portal redirect URL,
+/// falling back cleanly to the self-service `/billing/portal` page when Stripe is not configured.
 pub async fn billing_portal(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
     let caller = match resolve_billing_caller(&headers, &state, ApiKeyResourceScope::Billing) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let secret_key = match env_non_empty("STRIPE_SECRET_KEY") {
-        Some(k) => k,
-        None => {
-            return err_resp(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "stripe_not_configured",
-                "Stripe API key (STRIPE_SECRET_KEY) is not configured",
-            );
-        }
-    };
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let expires_at_ms = now_ms.saturating_add(CHECKOUT_TTL_MS);
     let base_url = state.config.normalized_public_base_url();
-    let return_url = format!("{base_url}/billing?workspace_id={}", caller.workspace_id);
+    let fallback_url = format!(
+        "{base_url}/billing/portal?workspace_id={}",
+        caller.workspace_id
+    );
 
     let ws = match state.db.billing_get_workspace(&caller.workspace_id) {
         Ok(w) => w,
         Err(e) => return map_telegram_err(e),
     };
+    let secret_key = env_non_empty("STRIPE_SECRET_KEY");
     let explicit_api_base = env_non_empty("STRIPE_API_BASE");
-    let use_upstream_http = explicit_api_base.is_some() || secret_key.starts_with("sk_live_");
+    let force_upstream = crate::routes::billing::env_bool("STRIPE_FORCE_UPSTREAM");
+    let use_upstream_http = secret_key.as_deref().is_some_and(|k| {
+        explicit_api_base.is_some() || k.starts_with("sk_live_") || force_upstream
+    });
 
-    if use_upstream_http && let Some(customer_id) = ws.and_then(|w| w.stripe_customer_id) {
+    if use_upstream_http
+        && let (Some(key), Some(customer_id)) = (
+            secret_key.as_deref(),
+            ws.and_then(|w| w.stripe_customer_id),
+        )
+    {
         let api_base = explicit_api_base
             .unwrap_or_else(|| "https://api.stripe.com".to_string())
             .trim_end_matches('/')
@@ -228,10 +296,10 @@ pub async fn billing_portal(headers: HeaderMap, State(state): State<Arc<AppState
         let client = crate::security::ssrf::shared_http_client();
         let resp = match client
             .post(format!("{api_base}/v1/billing_portal/sessions"))
-            .bearer_auth(&secret_key)
+            .bearer_auth(key)
             .form(&[
                 ("customer", customer_id.as_str()),
-                ("return_url", return_url.as_str()),
+                ("return_url", fallback_url.as_str()),
             ])
             .send()
             .await
@@ -268,10 +336,7 @@ pub async fn billing_portal(headers: HeaderMap, State(state): State<Arc<AppState
     (
         StatusCode::OK,
         Json(BillingPortalResponse {
-            url: format!(
-                "{base_url}/billing/portal?workspace_id={}",
-                caller.workspace_id
-            ),
+            url: fallback_url,
             expires_at_ms: Some(expires_at_ms),
         }),
     )
@@ -457,6 +522,13 @@ pub async fn stripe_webhook(
                 }
                 Err(e) => return map_telegram_err(e),
             };
+            if invoice.rail != BillingPaymentRail::Stripe {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "rail_mismatch",
+                    "Invoice was not issued for Stripe checkout",
+                );
+            }
 
             // Verify amount_total / amount_received / amount_paid and currency against invoice.
             let paid_cents = obj.and_then(|o| {
@@ -510,17 +582,28 @@ pub async fn stripe_webhook(
                 BillingPaymentRail::Stripe,
                 now_ms,
             ) {
-                Ok((is_fresh, fulfilled)) => (
-                    StatusCode::OK,
-                    Json(json!({
-                        "received": true,
-                        "deduplicated": !is_fresh,
-                        "event_id": event_id,
-                        "event_type": event_type,
-                        "fulfilled_invoice_id": fulfilled.invoice_id,
-                    })),
-                )
-                    .into_response(),
+                Ok((is_fresh, fulfilled)) => {
+                    if is_fresh {
+                        crate::routes::billing::broadcast_billing_update(
+                            &state,
+                            &fulfilled.workspace_id,
+                            "stripe_paid",
+                            fulfilled.order_id.as_deref(),
+                            Some(&fulfilled.invoice_id),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "received": true,
+                            "deduplicated": !is_fresh,
+                            "event_id": event_id,
+                            "event_type": event_type,
+                            "fulfilled_invoice_id": fulfilled.invoice_id,
+                        })),
+                    )
+                        .into_response()
+                }
                 Err(e) => map_telegram_err(e),
             }
         }
@@ -572,6 +655,13 @@ pub async fn stripe_webhook(
             };
             if is_fresh && let Some(ws) = ws_id {
                 let _ = state.db.billing_cancel_subscription(ws, true, now_ms);
+                crate::routes::billing::broadcast_billing_update(
+                    &state,
+                    ws,
+                    "stripe_subscription_deleted",
+                    None,
+                    None,
+                );
             }
             (
                 StatusCode::OK,

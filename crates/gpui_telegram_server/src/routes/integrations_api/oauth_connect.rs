@@ -181,6 +181,69 @@ pub async fn start_oauth(
             &format!("Unknown integration '{id}'"),
         );
     };
+
+    // First-party Fabushi Cloud uses the caller's already-authenticated Fabushi session directly,
+    // supporting both `"session"` and legacy `"device"` client requests without calling any
+    // nonexistent `/auth/device/code` endpoint.
+    if resolved.info.id.eq_ignore_ascii_case("fabushi") {
+        let req_method = req
+            .method_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let supported = req_method.is_none_or(|m| {
+            m.eq_ignore_ascii_case("session") || m.eq_ignore_ascii_case("device")
+        });
+        if !supported {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "integration_method_not_found",
+                &format!(
+                    "Method '{}' not supported for first-party Fabushi Cloud",
+                    req_method.unwrap_or_default()
+                ),
+            );
+        }
+        if let Err(msg) = validate_metadata_urls(&req.metadata, state.config.ssrf_allow_private_nets)
+        {
+            return err_resp(StatusCode::BAD_REQUEST, "unsafe_upstream_url", &msg);
+        }
+        if let Some(server_raw) = req
+            .fields
+            .get("server")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Err(msg) =
+                validate_safe_upstream_url(server_raw, state.config.ssrf_allow_private_nets)
+            {
+                return err_resp(StatusCode::BAD_REQUEST, "invalid_server_url", &msg);
+            }
+        }
+        let state_param = match generate_oauth_state() {
+            Ok(s) => s,
+            Err(e) => {
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "oauth_entropy_failed",
+                    &e.to_string(),
+                );
+            }
+        };
+        return super::oauth_device::complete_fabushi_first_party_oauth_attempt(
+            &state,
+            auth.user_id,
+            req_method.unwrap_or("session"),
+            req.label,
+            req.activate,
+            req.metadata,
+            state_param,
+            now_ms,
+        )
+        .await;
+    }
+
     let method = match select_connect_method(
         &resolved.info.methods,
         ConnectMethodKind::OAuth,

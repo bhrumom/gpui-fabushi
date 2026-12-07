@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::OnceLock;
 
@@ -65,8 +67,181 @@ fn should_flush_api_key_touch(key_id: &str, now_ms: i64) -> bool {
     true
 }
 
-fn derive_byok_master_key() -> [u8; 32] {
-    let seed = [
+fn derive_byok_key_from_bytes(material: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"fabushi:byok:master:v1:");
+    hasher.update(material);
+    hasher.finalize().into()
+}
+
+fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = [0u8; 32];
+    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out[idx] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn parse_byok_key_file_bytes(raw: &[u8]) -> Result<[u8; 32]> {
+    if raw.len() == 32 {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(raw);
+        return Ok(derive_byok_key_from_bytes(&arr));
+    }
+    if let Ok(as_str) = std::str::from_utf8(raw)
+        && let Some(decoded) = decode_hex_32(as_str)
+    {
+        return Ok(derive_byok_key_from_bytes(&decoded));
+    }
+    Err(TelegramError::Internal(
+        "BYOK master key file is corrupted or has invalid length; expected 32 raw bytes or 64 hex chars"
+            .into(),
+    ))
+}
+
+fn byok_sibling_key_path(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".byok.key");
+    PathBuf::from(os)
+}
+
+struct TempKeyFileGuard(PathBuf);
+
+impl Drop for TempKeyFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Loads an existing BYOK master key from `key_path`, or atomically creates a new owner-only
+/// (`0600`) key file by writing and syncing a unique sibling temp file and linking it into
+/// `key_path` via `hard_link`.
+///
+/// Using a synced sibling temp file + `hard_link` eliminates the TOCTOU window where concurrent
+/// startups observe `AlreadyExists` and read 0 bytes before the creator finishes writing, while
+/// guaranteeing an existing key file is never overwritten.
+pub fn load_or_create_byok_key_file(key_path: &Path) -> Result<[u8; 32]> {
+    match std::fs::read(key_path) {
+        Ok(raw) => return parse_byok_key_file_bytes(&raw),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(TelegramError::Internal(format!(
+                "Failed to read BYOK master key file '{}': {e} (set FABUSHI_BILLING_SECRET_KEY or fix file permissions)",
+                key_path.display()
+            )));
+        }
+    }
+
+    let mut random_material = [0u8; 32];
+    getrandom::getrandom(&mut random_material)
+        .map_err(|e| TelegramError::Internal(format!("BYOK master key RNG failed: {e}")))?;
+    let mut hex_encoded = String::with_capacity(64);
+    for b in random_material {
+        use std::fmt::Write as _;
+        let _ = write!(hex_encoded, "{b:02x}");
+    }
+
+    let mut tmp_os = key_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", Uuid::new_v4().simple()));
+    let tmp_path = PathBuf::from(tmp_os);
+    let _tmp_guard = TempKeyFileGuard(tmp_path.clone());
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+
+    {
+        let mut file = opts.open(&tmp_path).map_err(|e| {
+            TelegramError::Internal(format!(
+                "Failed to create temporary BYOK master key file '{}': {e} (set FABUSHI_BILLING_SECRET_KEY in production)",
+                tmp_path.display()
+            ))
+        })?;
+        file.write_all(hex_encoded.as_bytes()).map_err(|e| {
+            TelegramError::Internal(format!(
+                "Failed to write temporary BYOK master key file '{}': {e}",
+                tmp_path.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        file.sync_all().map_err(|e| {
+            TelegramError::Internal(format!(
+                "Failed to sync temporary BYOK master key file '{}': {e}",
+                tmp_path.display()
+            ))
+        })?;
+    }
+
+    match std::fs::hard_link(&tmp_path, key_path) {
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty())
+                && let Ok(dir) = std::fs::File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+            Ok(derive_byok_key_from_bytes(&random_material))
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let raw = std::fs::read(key_path).map_err(|read_err| {
+                TelegramError::Internal(format!(
+                    "Failed to read concurrently initialized BYOK master key file '{}': {read_err}",
+                    key_path.display()
+                ))
+            })?;
+            parse_byok_key_file_bytes(&raw)
+        }
+        Err(e) => Err(TelegramError::Internal(format!(
+            "Failed to atomically publish BYOK master key file '{}': {e} (set FABUSHI_BILLING_SECRET_KEY in production)",
+            key_path.display()
+        ))),
+    }
+}
+
+fn sqlite_main_db_path(conn: &Connection) -> Result<Option<PathBuf>> {
+    let mut stmt = conn.prepare("PRAGMA database_list").map_db()?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })
+        .map_db()?;
+    for row in rows {
+        let (name, file) = row.map_db()?;
+        if name == "main" {
+            let trimmed = file.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(PathBuf::from(trimmed)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Resolves the 32-byte ChaCha20-Poly1305 master key used to encrypt workspace BYOK secrets at rest.
+///
+/// Priority:
+/// 1. Configured environment secret (`FABUSHI_BILLING_SECRET_KEY`, `FABUSHI_VAULT_MASTER_KEY`,
+///    `JWT_SECRET`, or `SERVER_SECRET_KEY`).
+/// 2. Auto-generated owner-only (`0600`) random 32-byte key file persisted alongside the SQLite DB
+///    (`<db_path>.byok.key`).
+///
+/// Strictly fail-closed: NEVER falls back to a static hardcoded literal.
+fn derive_byok_master_key(conn: &Connection) -> Result<[u8; 32]> {
+    if let Some(seed) = [
         "FABUSHI_BILLING_SECRET_KEY",
         "FABUSHI_VAULT_MASTER_KEY",
         "JWT_SECRET",
@@ -78,17 +253,27 @@ fn derive_byok_master_key() -> [u8; 32] {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
-    })
-    .unwrap_or_else(|| "fabushi-byok-at-rest-local-key-v1".to_string());
-    let mut hasher = Sha256::new();
-    hasher.update(b"fabushi:byok:master:v1:");
-    hasher.update(seed.as_bytes());
-    hasher.finalize().into()
+    }) {
+        return Ok(derive_byok_key_from_bytes(seed.as_bytes()));
+    }
+
+    let db_path = sqlite_main_db_path(conn)?.ok_or_else(|| {
+        TelegramError::Internal(
+            "FABUSHI_BILLING_SECRET_KEY is not set and SQLite database has no file path for persistent key storage"
+                .into(),
+        )
+    })?;
+    let key_path = byok_sibling_key_path(&db_path);
+    load_or_create_byok_key_file(&key_path)
 }
 
-fn encrypt_byok_secret(workspace_id: &str, slug: &str, plaintext: &str) -> Result<String> {
-    let key = derive_byok_master_key();
-    let cipher = ChaCha20Poly1305::new_from_slice(&key)
+fn encrypt_byok_secret(
+    key: &[u8; 32],
+    workspace_id: &str,
+    slug: &str,
+    plaintext: &str,
+) -> Result<String> {
+    let cipher = ChaCha20Poly1305::new_from_slice(key)
         .map_err(|e| TelegramError::Internal(format!("BYOK cipher init failed: {e}")))?;
     let mut nonce_bytes = [0u8; 12];
     getrandom::getrandom(&mut nonce_bytes)
@@ -112,7 +297,12 @@ fn encrypt_byok_secret(workspace_id: &str, slug: &str, plaintext: &str) -> Resul
     ))
 }
 
-fn decrypt_byok_secret(workspace_id: &str, slug: &str, stored: &str) -> Result<String> {
+fn decrypt_byok_secret(
+    key: &[u8; 32],
+    workspace_id: &str,
+    slug: &str,
+    stored: &str,
+) -> Result<String> {
     let Some(b64) = stored.strip_prefix(BYOK_ENC_PREFIX) else {
         // Legacy plaintext row fallback for non-destructive read migration.
         return Ok(stored.to_string());
@@ -123,8 +313,7 @@ fn decrypt_byok_secret(workspace_id: &str, slug: &str, stored: &str) -> Result<S
     if blob.len() < 13 {
         return Err(TelegramError::Internal("BYOK ciphertext truncated".into()));
     }
-    let key = derive_byok_master_key();
-    let cipher = ChaCha20Poly1305::new_from_slice(&key)
+    let cipher = ChaCha20Poly1305::new_from_slice(key)
         .map_err(|e| TelegramError::Internal(format!("BYOK cipher init failed: {e}")))?;
     let aad = format!("fabushi:byok:v1:{workspace_id}:{slug}");
     let plain = cipher
@@ -195,6 +384,7 @@ CREATE TABLE IF NOT EXISTS billing_subscriptions (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_billing_subs_ws ON billing_subscriptions(workspace_id, updated_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_billing_subs_ext ON billing_subscriptions(external_sub_id);
+CREATE INDEX IF NOT EXISTS idx_billing_subs_due ON billing_subscriptions(status, current_period_end_ms, next_retry_at_ms);
 
 CREATE TABLE IF NOT EXISTS billing_credit_ledger (
     entry_id TEXT PRIMARY KEY,
@@ -227,6 +417,7 @@ CREATE TABLE IF NOT EXISTS billing_usage_reservations (
     updated_at_ms INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_billing_res_ws_state ON billing_usage_reservations(workspace_id, state, expires_at_ms);
+CREATE INDEX IF NOT EXISTS idx_billing_res_expires ON billing_usage_reservations(state, expires_at_ms);
 
 CREATE TABLE IF NOT EXISTS billing_go_allowance_windows (
     workspace_id TEXT NOT NULL,
@@ -258,6 +449,8 @@ CREATE TABLE IF NOT EXISTS billing_usage_events (
     list_cost_micros INTEGER NOT NULL DEFAULT 0,
     charged_micros INTEGER NOT NULL DEFAULT 0,
     allowance_ppm INTEGER NOT NULL DEFAULT 0,
+    upstream_cost_micros INTEGER NOT NULL DEFAULT 0,
+    caller_kind TEXT NOT NULL DEFAULT 'gateway',
     ttft_ms INTEGER,
     duration_ms INTEGER,
     created_at_ms INTEGER NOT NULL
@@ -295,6 +488,8 @@ CREATE TABLE IF NOT EXISTS billing_invoices (
     subtotal_micros INTEGER NOT NULL,
     fee_micros INTEGER NOT NULL DEFAULT 0,
     total_micros INTEGER NOT NULL,
+    credited_usd_micros INTEGER,
+    duration_days INTEGER,
     status TEXT NOT NULL,
     pdf_url TEXT,
     receipt_url TEXT,
@@ -854,6 +1049,7 @@ fn subscription_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BillingSub
 
 fn invoice_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BillingInvoice> {
     let rail_raw: String = row.get(4)?;
+    let duration_days_raw: Option<i64> = row.get(17)?;
     Ok(BillingInvoice {
         invoice_id: row.get(0)?,
         workspace_id: row.get(1)?,
@@ -871,6 +1067,8 @@ fn invoice_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BillingInvoice>
         due_at_ms: row.get(13)?,
         paid_at_ms: row.get(14)?,
         created_at_ms: row.get(15)?,
+        credited_usd_micros: row.get(16)?,
+        duration_days: duration_days_raw.and_then(|d| u32::try_from(d).ok()).filter(|&d| d > 0),
     })
 }
 
@@ -930,12 +1128,65 @@ fn api_key_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScopedApiKey> {
     })
 }
 
-fn byok_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BillingByokProviderRecord> {
+struct RawByokProviderRow {
+    workspace_id: String,
+    slug: String,
+    provider_kind: String,
+    display_name: String,
+    base_url: String,
+    stored_secret: String,
+    send_identity: bool,
+    models: Vec<String>,
+    custom_cost: Option<ModelCostOverride>,
+    enabled: bool,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+impl RawByokProviderRow {
+    fn to_public_dto(&self) -> WorkspaceByokProvider {
+        WorkspaceByokProvider {
+            slug: self.slug.clone(),
+            workspace_id: self.workspace_id.clone(),
+            provider_kind: self.provider_kind.clone(),
+            display_name: self.display_name.clone(),
+            base_url: if self.base_url.trim().is_empty() {
+                None
+            } else {
+                Some(self.base_url.clone())
+            },
+            send_identity: self.send_identity,
+            enabled: self.enabled,
+            models: self.models.clone(),
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+        }
+    }
+
+    fn decrypt_into_record(self, master_key: &[u8; 32]) -> Result<BillingByokProviderRecord> {
+        let api_key_secret =
+            decrypt_byok_secret(master_key, &self.workspace_id, &self.slug, &self.stored_secret)?;
+        Ok(BillingByokProviderRecord {
+            workspace_id: self.workspace_id,
+            slug: self.slug,
+            provider_kind: self.provider_kind,
+            display_name: self.display_name,
+            base_url: self.base_url,
+            api_key_secret,
+            send_identity: self.send_identity,
+            models: self.models,
+            custom_cost: self.custom_cost,
+            enabled: self.enabled,
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+        })
+    }
+}
+
+fn raw_byok_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawByokProviderRow> {
     let workspace_id: String = row.get(0)?;
     let slug: String = row.get(1)?;
     let stored_secret: String = row.get(4)?;
-    let api_key_secret =
-        decrypt_byok_secret(&workspace_id, &slug, &stored_secret).unwrap_or(stored_secret);
     let custom_raw: Option<String> = row.get(6)?;
     let custom_cfg: BillingByokCustomConfig = custom_raw
         .as_deref()
@@ -946,13 +1197,13 @@ fn byok_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BillingByokProvide
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("console-{slug}"));
-    Ok(BillingByokProviderRecord {
+    Ok(RawByokProviderRow {
         workspace_id,
         slug,
         provider_kind: row.get(2)?,
         display_name,
         base_url: row.get(3)?,
-        api_key_secret,
+        stored_secret,
         send_identity: row.get::<_, i64>(5)? != 0,
         models: custom_cfg.models.clone(),
         custom_cost: custom_cfg.to_cost_override(),
@@ -973,7 +1224,7 @@ const SUB_SELECT_COLS: &str = "sub_id, workspace_id, subscriber_user_id, plan_id
 
 const INVOICE_SELECT_COLS: &str = "invoice_id, workspace_id, order_id, entry_kind, rail, \
     external_invoice_id, currency, subtotal_micros, fee_micros, total_micros, status, \
-    pdf_url, receipt_url, due_at_ms, paid_at_ms, created_at_ms";
+    pdf_url, receipt_url, due_at_ms, paid_at_ms, created_at_ms, credited_usd_micros, duration_days";
 
 const BUDGET_SELECT_COLS: &str = "policy_id, workspace_id, name, audience_type, \
     audience_targets_json, scope, per, coverage, models_json, vendors_json, \
@@ -1629,39 +1880,60 @@ fn activate_subscription_tx(
     payment_rail: BillingPaymentRail,
     external_sub_id: Option<&str>,
     duration_ms: i64,
+    is_time_pass: bool,
     now_ms: i64,
 ) -> Result<BillingSubscriptionInfo> {
     let min_seats = fabushi_subscription::catalog::plan_entry(plan_id).min_seats;
     let seats = seat_count.max(min_seats);
     let existing = get_active_subscription_tx(tx, workspace_id, now_ms)?;
 
-    let (sub_id, period_start_ms, period_end_ms, created_at_ms) = match existing {
-        Some(prev) if prev.plan_id == plan_id && prev.current_period_end_ms > now_ms => (
-            prev.sub_id,
-            prev.current_period_start_ms,
-            prev.current_period_end_ms.saturating_add(duration_ms),
-            prev.created_at_ms,
-        ),
-        Some(prev) => (
-            prev.sub_id,
-            now_ms,
-            now_ms.saturating_add(duration_ms),
-            prev.created_at_ms,
-        ),
-        None => (
-            format!("sub_{}", Uuid::new_v4().simple()),
-            now_ms,
-            now_ms.saturating_add(duration_ms),
-            now_ms,
-        ),
-    };
+    let (sub_id, period_start_ms, period_end_ms, created_at_ms, cancel_at_period_end, eff_rail) =
+        match existing {
+            Some(prev) if prev.plan_id == plan_id && prev.current_period_end_ms > now_ms => {
+                // Preserve existing auto-renewal if extending a recurring subscription with a pass/redeem.
+                let keep_cancel = if is_time_pass {
+                    prev.cancel_at_period_end
+                } else {
+                    false
+                };
+                let keep_rail = if is_time_pass && !prev.cancel_at_period_end {
+                    prev.payment_rail
+                } else {
+                    payment_rail
+                };
+                (
+                    prev.sub_id,
+                    prev.current_period_start_ms,
+                    prev.current_period_end_ms.saturating_add(duration_ms),
+                    prev.created_at_ms,
+                    keep_cancel,
+                    keep_rail,
+                )
+            }
+            Some(prev) => (
+                prev.sub_id,
+                now_ms,
+                now_ms.saturating_add(duration_ms),
+                prev.created_at_ms,
+                is_time_pass,
+                payment_rail,
+            ),
+            None => (
+                format!("sub_{}", Uuid::new_v4().simple()),
+                now_ms,
+                now_ms.saturating_add(duration_ms),
+                now_ms,
+                is_time_pass,
+                payment_rail,
+            ),
+        };
 
     tx.execute(
         "INSERT INTO billing_subscriptions (
             sub_id, workspace_id, subscriber_user_id, plan_id, status, seat_count,
             payment_rail, external_sub_id, current_period_start_ms, current_period_end_ms,
             cancel_at_period_end, retry_attempt, next_retry_at_ms, created_at_ms, updated_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?7, ?8, ?9, 0, 0, NULL, ?10, ?11)
+         ) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?7, ?8, ?9, ?10, 0, NULL, ?11, ?12)
          ON CONFLICT(sub_id) DO UPDATE SET
              plan_id = excluded.plan_id,
              status = 'active',
@@ -1670,7 +1942,7 @@ fn activate_subscription_tx(
              external_sub_id = COALESCE(excluded.external_sub_id, billing_subscriptions.external_sub_id),
              current_period_start_ms = excluded.current_period_start_ms,
              current_period_end_ms = excluded.current_period_end_ms,
-             cancel_at_period_end = 0,
+             cancel_at_period_end = excluded.cancel_at_period_end,
              retry_attempt = 0,
              next_retry_at_ms = NULL,
              updated_at_ms = excluded.updated_at_ms",
@@ -1680,10 +1952,11 @@ fn activate_subscription_tx(
             subscriber_user_id.0 as i64,
             plan_id.as_str(),
             i64::from(seats),
-            payment_rail.as_str(),
+            eff_rail.as_str(),
             external_sub_id,
             period_start_ms,
             period_end_ms,
+            if cancel_at_period_end { 1i64 } else { 0i64 },
             created_at_ms,
             now_ms,
         ],
@@ -1717,11 +1990,11 @@ fn activate_subscription_tx(
         plan_id,
         status: "active".to_string(),
         seat_count: seats,
-        payment_rail,
+        payment_rail: eff_rail,
         external_sub_id: external_sub_id.map(str::to_string),
         current_period_start_ms: period_start_ms,
         current_period_end_ms: period_end_ms,
-        cancel_at_period_end: false,
+        cancel_at_period_end,
         retry_attempt: 0,
         next_retry_at_ms: None,
         created_at_ms,
@@ -2490,6 +2763,198 @@ fn reserve_quota_new_tx(
     }
 }
 
+/// Normalized caller category recorded on `billing_usage_events.caller_kind`.
+pub fn normalize_caller_kind(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bot_im" | "bot" | "im" => "bot_im",
+        "feed" | "community" => "feed",
+        "workflow" | "cron" | "automation" => "workflow",
+        _ => "gateway",
+    }
+}
+
+/// Summary of subscription transitions performed during a single sweeper pass.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BillingSubscriptionSweepOutcome {
+    pub renewed_workspaces: Vec<String>,
+    pub grace_retry_workspaces: Vec<String>,
+    pub expired_workspaces: Vec<String>,
+    pub downgraded_canceled_workspaces: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_loaded_reservation_tx(
+    tx: &Transaction<'_>,
+    req: &CaptureUsageRequest,
+    res_id: String,
+    ws_id: String,
+    uid: u64,
+    src_str: String,
+    res_model_id: String,
+    res_ppm: i64,
+    state: String,
+    res_created_ms: i64,
+    upstream_cost_micros_override: Option<i64>,
+    caller_kind: &str,
+) -> Result<CaptureUsageOutcome> {
+    let billing_source = BillingSource::from_str(&src_str).unwrap_or(BillingSource::Balance);
+    let effective_model = if req.model_id.trim().is_empty() {
+        res_model_id
+    } else {
+        req.model_id.clone()
+    };
+    let (list_cost_micros, estimated) = calculate_token_cost_micros(
+        &effective_model,
+        &req.tokens,
+        req.custom_cost_override.as_ref(),
+    );
+    let effective_upstream_cost_micros = match upstream_cost_micros_override {
+        Some(cost) => cost.max(0),
+        None if billing_source == BillingSource::Byok => 0,
+        None => list_cost_micros.max(0),
+    };
+    let norm_caller_kind = normalize_caller_kind(caller_kind);
+
+    let ws = get_workspace_tx(tx, &ws_id)?
+        .ok_or_else(|| TelegramError::NotFound("billing workspace not found".into()))?;
+
+    let mut charged_micros: i64 = 0;
+    let mut allowance_ppm: i64 = 0;
+    let mut balance_after_micros = ws.credit_balance_micros;
+    let mut auto_recharge_triggered = false;
+
+    match billing_source {
+        BillingSource::Free => {}
+        BillingSource::Byok => {}
+        go_src @ (BillingSource::Go | BillingSource::GoPlus | BillingSource::GoTeam) => {
+            let plan = go_source_to_plan(go_src).unwrap_or(BillingPlanId::Go);
+            let cap_micros = model_go_monthly_cap_micros(&effective_model, plan)
+                .unwrap_or_else(|| default_go_cap_micros(plan));
+            allowance_ppm = compute_allowance_ppm(list_cost_micros, cap_micros);
+            let release_ppm = if state == "reserved" { res_ppm } else { 0 };
+            adjust_go_windows_tx(
+                tx,
+                &ws_id,
+                UserId(uid),
+                res_created_ms,
+                release_ppm,
+                allowance_ppm,
+            )?;
+        }
+        BillingSource::Balance => {
+            let (actual_charged, new_bal) =
+                clamp_non_negative_debit(ws.credit_balance_micros, list_cost_micros);
+            charged_micros = actual_charged;
+            balance_after_micros = new_bal;
+
+            tx.execute(
+                "UPDATE billing_workspaces SET credit_balance_micros = ?1, updated_at_ms = ?2 WHERE workspace_id = ?3",
+                params![new_bal, req.now_ms, ws_id],
+            )
+            .map_db()?;
+
+            let ledger_id = format!("led_{}", Uuid::new_v4().simple());
+            let idem_key = format!("usage:{}", req.provider_response_id);
+            tx.execute(
+                "INSERT OR IGNORE INTO billing_credit_ledger (
+                    entry_id, workspace_id, user_id, kind, amount_micros, fee_micros,
+                    balance_after_micros, idempotency_key, reference_id, description, created_at_ms
+                 ) VALUES (?1, ?2, ?3, 'usage_debit', ?4, 0, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    ledger_id,
+                    ws_id,
+                    uid as i64,
+                    -actual_charged,
+                    new_bal,
+                    idem_key,
+                    res_id,
+                    format!("Inference usage ({effective_model})"),
+                    req.now_ms,
+                ],
+            )
+            .map_db()?;
+
+            if let Some(rule) = &ws.auto_recharge
+                && rule.enabled
+                && new_bal <= rule.trigger_usd_micros
+            {
+                auto_recharge_triggered = true;
+            }
+        }
+    }
+
+    tx.execute(
+        "UPDATE billing_usage_reservations
+         SET state = 'captured', provider_response_id = ?1, updated_at_ms = ?2
+         WHERE reservation_id = ?3",
+        params![req.provider_response_id, req.now_ms, res_id],
+    )
+    .map_db()?;
+
+    let event_id = format!("evt_{res_id}");
+    tx.execute(
+        "INSERT INTO billing_usage_events (
+            event_id, workspace_id, user_id, api_key_id, session_id, provider_id, model_id,
+            billing_source, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens,
+            cache_write_5m_tokens, cache_write_1h_tokens, list_cost_micros, charged_micros,
+            allowance_ppm, upstream_cost_micros, caller_kind, ttft_ms, duration_ms, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+        params![
+            event_id,
+            ws_id,
+            uid as i64,
+            req.api_key_id,
+            req.session_id,
+            req.provider_id,
+            effective_model,
+            billing_source.as_str(),
+            req.tokens.input as i64,
+            req.tokens.output as i64,
+            req.tokens.reasoning as i64,
+            req.tokens.cache_read as i64,
+            req.tokens.cache_write_5m as i64,
+            req.tokens.cache_write_1h as i64,
+            list_cost_micros,
+            charged_micros,
+            allowance_ppm,
+            effective_upstream_cost_micros,
+            norm_caller_kind,
+            req.ttft_ms,
+            req.duration_ms,
+            req.now_ms,
+        ],
+    )
+    .map_db()?;
+
+    let envelope = UsageCostEnvelope {
+        cost: charged_micros as f64 / MICROS_PER_USD as f64,
+        opencode: OpenCodeUsageDetail {
+            billing_source: billing_source.as_str().to_string(),
+            list_cost: list_cost_micros as f64 / MICROS_PER_USD as f64,
+            estimated,
+            allowance: if allowance_ppm > 0 {
+                Some(allowance_ppm as f64 / 1_000_000.0)
+            } else {
+                None
+            },
+            tokens: req.tokens,
+        },
+    };
+
+    Ok(CaptureUsageOutcome {
+        event_id,
+        reservation_id: res_id,
+        billing_source,
+        list_cost_micros,
+        charged_micros,
+        allowance_ppm,
+        balance_after_micros,
+        auto_recharge_triggered,
+        deduplicated: false,
+        envelope,
+    })
+}
+
 impl ServerDatabase {
     /// Atomically captures actual inference usage against a reservation inside `BEGIN IMMEDIATE`.
     ///
@@ -2501,19 +2966,36 @@ impl ServerDatabase {
         &self,
         req: &CaptureUsageRequest,
     ) -> Result<CaptureUsageOutcome> {
+        self.billing_capture_inference_usage_with_meta(req, None, "gateway")
+    }
+
+    /// Captures inference usage with explicit `upstream_cost_micros` (for margin accounting)
+    /// and `caller_kind` (`"gateway" | "bot_im" | "feed" | "workflow"`).
+    pub fn billing_capture_inference_usage_with_meta(
+        &self,
+        req: &CaptureUsageRequest,
+        upstream_cost_micros: Option<i64>,
+        caller_kind: &str,
+    ) -> Result<CaptureUsageOutcome> {
         self.pool.with_transaction(|tx| {
             // 1. Idempotency check on `provider_response_id`.
-            if let Some((res_id, ws_id, src_str)) = tx.query_row(
+            if let Some((res_id, ws_id, src_str)) = tx
+                .query_row(
                     "SELECT reservation_id, workspace_id, billing_source
                      FROM billing_usage_reservations
                      WHERE provider_response_id = ?1 AND state = 'captured'",
                     params![req.provider_response_id],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
-                ).optional().map_db()?
-            { return load_captured_outcome_tx(tx, &res_id, &ws_id, &src_str, req); }
+                )
+                .optional()
+                .map_db()?
+            {
+                return load_captured_outcome_tx(tx, &res_id, &ws_id, &src_str, req);
+            }
 
             // 2. Load reservation by reservation_id or request_id.
-            let res_row = tx.query_row(
+            let res_row = tx
+                .query_row(
                     "SELECT reservation_id, workspace_id, user_id, billing_source, model_id,
                             reserved_allowance_ppm, state, created_at_ms
                      FROM billing_usage_reservations
@@ -2531,141 +3013,132 @@ impl ServerDatabase {
                             r.get::<_, i64>(7)?,
                         ))
                     },
-                ).optional().map_db()?.ok_or_else(|| {
-                    TelegramError::NotFound(format!("usage reservation `{}` not found", req.reservation_id))
+                )
+                .optional()
+                .map_db()?
+                .ok_or_else(|| {
+                    TelegramError::NotFound(format!(
+                        "usage reservation `{}` not found",
+                        req.reservation_id
+                    ))
                 })?;
 
             let (res_id, ws_id, uid, src_str, res_model_id, res_ppm, state, res_created_ms) =
                 res_row;
-            if state == "captured" { return load_captured_outcome_tx(tx, &res_id, &ws_id, &src_str, req); }
-
-            let billing_source =
-                BillingSource::from_str(&src_str).unwrap_or(BillingSource::Balance);
-            let effective_model = if req.model_id.trim().is_empty() { res_model_id } else { req.model_id.clone() };
-            let (list_cost_micros, estimated) = calculate_token_cost_micros(
-                &effective_model,
-                &req.tokens,
-                req.custom_cost_override.as_ref(),
-            );
-            let ws = get_workspace_tx(tx, &ws_id)?
-                .ok_or_else(|| TelegramError::NotFound("billing workspace not found".into()))?;
-
-            let mut charged_micros: i64 = 0;
-            let mut allowance_ppm: i64 = 0;
-            let mut balance_after_micros = ws.credit_balance_micros;
-            let mut auto_recharge_triggered = false;
-
-            match billing_source {
-                BillingSource::Free => {}
-                BillingSource::Byok => {}
-                go_src @ (BillingSource::Go | BillingSource::GoPlus | BillingSource::GoTeam) => {
-                    let plan = go_source_to_plan(go_src).unwrap_or(BillingPlanId::Go);
-                    let cap_micros = model_go_monthly_cap_micros(&effective_model, plan)
-                        .unwrap_or_else(|| default_go_cap_micros(plan));
-                    allowance_ppm = compute_allowance_ppm(list_cost_micros, cap_micros);
-                    let release_ppm = if state == "reserved" { res_ppm } else { 0 };
-                    adjust_go_windows_tx(tx, &ws_id, UserId(uid), res_created_ms, release_ppm, allowance_ppm)?;
-                }
-                BillingSource::Balance => {
-                    let (actual_charged, new_bal) =
-                        clamp_non_negative_debit(ws.credit_balance_micros, list_cost_micros);
-                    charged_micros = actual_charged;
-                    balance_after_micros = new_bal;
-
-                    tx.execute(
-                        "UPDATE billing_workspaces SET credit_balance_micros = ?1, updated_at_ms = ?2 WHERE workspace_id = ?3",
-                        params![new_bal, req.now_ms, ws_id],
-                    ).map_db()?;
-
-                    let ledger_id = format!("led_{}", Uuid::new_v4().simple());
-                    let idem_key = format!("usage:{}", req.provider_response_id);
-                    tx.execute(
-                        "INSERT OR IGNORE INTO billing_credit_ledger (
-                            entry_id, workspace_id, user_id, kind, amount_micros, fee_micros,
-                            balance_after_micros, idempotency_key, reference_id, description, created_at_ms
-                         ) VALUES (?1, ?2, ?3, 'usage_debit', ?4, 0, ?5, ?6, ?7, ?8, ?9)",
-                        params![
-                            ledger_id,
-                            ws_id,
-                            uid as i64,
-                            -actual_charged,
-                            new_bal,
-                            idem_key,
-                            res_id,
-                            format!("Inference usage ({effective_model})"),
-                            req.now_ms,
-                        ],
-                    ).map_db()?;
-
-                    if let Some(rule) = &ws.auto_recharge
-                        && rule.enabled
-                        && new_bal <= rule.trigger_usd_micros
-                    { auto_recharge_triggered = true; }
-                }
+            if state == "captured" {
+                return load_captured_outcome_tx(tx, &res_id, &ws_id, &src_str, req);
             }
 
-            tx.execute(
-                "UPDATE billing_usage_reservations
-                 SET state = 'captured', provider_response_id = ?1, updated_at_ms = ?2
-                 WHERE reservation_id = ?3",
-                params![req.provider_response_id, req.now_ms, res_id],
-            ).map_db()?;
+            capture_loaded_reservation_tx(
+                tx,
+                req,
+                res_id,
+                ws_id,
+                uid,
+                src_str,
+                res_model_id,
+                res_ppm,
+                state,
+                res_created_ms,
+                upstream_cost_micros,
+                caller_kind,
+            )
+        })
+    }
 
-            let event_id = format!("evt_{res_id}");
-            tx.execute(
-                "INSERT INTO billing_usage_events (
-                    event_id, workspace_id, user_id, api_key_id, session_id, provider_id, model_id,
-                    billing_source, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens,
-                    cache_write_5m_tokens, cache_write_1h_tokens, list_cost_micros, charged_micros,
-                    allowance_ppm, ttft_ms, duration_ms, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
-                params![
-                    event_id,
-                    ws_id,
-                    uid as i64,
-                    req.api_key_id,
-                    req.session_id,
-                    req.provider_id,
-                    effective_model,
-                    billing_source.as_str(),
-                    req.tokens.input as i64,
-                    req.tokens.output as i64,
-                    req.tokens.reasoning as i64,
-                    req.tokens.cache_read as i64,
-                    req.tokens.cache_write_5m as i64,
-                    req.tokens.cache_write_1h as i64,
-                    list_cost_micros,
-                    charged_micros,
-                    allowance_ppm,
-                    req.ttft_ms,
-                    req.duration_ms,
-                    req.now_ms,
-                ],
-            ).map_db()?;
+    /// Settles partial streaming output fairly on mid-stream client disconnect.
+    ///
+    /// - If `provider_response_id` was already captured or the reservation is no longer `'reserved'`,
+    ///   returns `Ok(None)` without double-charging or failing.
+    /// - If `req.tokens.output == 0 && req.tokens.reasoning == 0`, releases the reservation cleanly
+    ///   and returns `Ok(None)`.
+    /// - Otherwise atomically captures the estimated partial usage with `upstream_cost_micros` and
+    ///   `caller_kind`, marking the reservation `'captured'`.
+    pub fn billing_capture_partial_stream_usage(
+        &self,
+        req: &CaptureUsageRequest,
+        upstream_cost_micros: Option<i64>,
+        caller_kind: &str,
+    ) -> Result<Option<CaptureUsageOutcome>> {
+        self.pool.with_transaction(|tx| {
+            let already_captured: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM billing_usage_reservations
+                        WHERE provider_response_id = ?1 AND state = 'captured'
+                     )",
+                    params![req.provider_response_id],
+                    |r| r.get(0),
+                )
+                .map_db()?;
+            if already_captured {
+                return Ok(None);
+            }
 
-            let envelope = UsageCostEnvelope {
-                cost: charged_micros as f64 / MICROS_PER_USD as f64,
-                opencode: OpenCodeUsageDetail {
-                    billing_source: billing_source.as_str().to_string(),
-                    list_cost: list_cost_micros as f64 / MICROS_PER_USD as f64,
-                    estimated,
-                    allowance: if allowance_ppm > 0 { Some(allowance_ppm as f64 / 1_000_000.0) } else { None },
-                    tokens: req.tokens,
-                },
+            let res_row = tx
+                .query_row(
+                    "SELECT reservation_id, workspace_id, user_id, billing_source, model_id,
+                            reserved_allowance_ppm, state, created_at_ms
+                     FROM billing_usage_reservations
+                     WHERE reservation_id = ?1 OR request_id = ?1",
+                    params![req.reservation_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)? as u64,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, i64>(7)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_db()?;
+
+            let Some((res_id, ws_id, uid, src_str, res_model_id, res_ppm, state, res_created_ms)) =
+                res_row
+            else {
+                return Ok(None);
             };
+            if state != "reserved" {
+                return Ok(None);
+            }
 
-            Ok(CaptureUsageOutcome {
-                event_id,
-                reservation_id: res_id,
-                billing_source,
-                list_cost_micros,
-                charged_micros,
-                allowance_ppm,
-                balance_after_micros,
-                auto_recharge_triggered,
-                deduplicated: false,
-                envelope,
-            })
+            if req.tokens.output == 0 && req.tokens.reasoning == 0 {
+                tx.execute(
+                    "UPDATE billing_usage_reservations SET state = 'released', updated_at_ms = ?1 WHERE reservation_id = ?2",
+                    params![req.now_ms, res_id],
+                )
+                .map_db()?;
+                if res_ppm > 0
+                    && BillingSource::from_str(&src_str)
+                        .ok()
+                        .and_then(go_source_to_plan)
+                        .is_some()
+                {
+                    adjust_go_windows_tx(tx, &ws_id, UserId(uid), res_created_ms, res_ppm, 0)?;
+                }
+                return Ok(None);
+            }
+
+            let outcome = capture_loaded_reservation_tx(
+                tx,
+                req,
+                res_id,
+                ws_id,
+                uid,
+                src_str,
+                res_model_id,
+                res_ppm,
+                state,
+                res_created_ms,
+                upstream_cost_micros,
+                caller_kind,
+            )?;
+            Ok(Some(outcome))
         })
     }
 
@@ -2700,6 +3173,179 @@ impl ServerDatabase {
                 && BillingSource::from_str(&src_str).ok().and_then(go_source_to_plan).is_some()
             { adjust_go_windows_tx(tx, &ws_id, UserId(uid), created_at_ms, res_ppm, 0)?; }
             Ok(true)
+        })
+    }
+
+    /// Expires all stale `'reserved'` usage reservations across ALL workspaces whose
+    /// `expires_at_ms <= now_ms` and frees any associated Go `reserved_ppm`.
+    pub fn billing_expire_all_stale_reservations(&self, now_ms: i64) -> Result<usize> {
+        self.pool.with_transaction(|tx| {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT reservation_id, workspace_id, user_id, billing_source,
+                            reserved_allowance_ppm, created_at_ms
+                     FROM billing_usage_reservations
+                     WHERE state = 'reserved' AND expires_at_ms <= ?1",
+                )
+                .map_db()?;
+            let stale: Vec<(String, String, i64, String, i64, i64)> = stmt
+                .query_map(params![now_ms], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })
+                .map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_db()?;
+            drop(stmt);
+
+            let count = stale.len();
+            for (res_id, ws_id, uid, source_str, reserved_ppm, created_at_ms) in stale {
+                tx.execute(
+                    "UPDATE billing_usage_reservations SET state = 'expired', updated_at_ms = ?1 WHERE reservation_id = ?2",
+                    params![now_ms, res_id],
+                )
+                .map_db()?;
+                if reserved_ppm > 0
+                    && BillingSource::from_str(&source_str)
+                        .ok()
+                        .and_then(go_source_to_plan)
+                        .is_some()
+                {
+                    adjust_go_windows_tx(
+                        tx,
+                        &ws_id,
+                        UserId(uid as u64),
+                        created_at_ms,
+                        reserved_ppm,
+                        0,
+                    )?;
+                }
+            }
+            Ok(count)
+        })
+    }
+
+    /// Scans all due `billing_subscriptions` and executes:
+    /// 1. Period-end downgrades for `cancel_at_period_end = 1` or non-auto-renewing expired passes.
+    /// 2. Credit-funded renewals (`+1d / +3d / +7d` grace retries or final expiration to `free`).
+    pub fn billing_sweep_due_subscriptions(
+        &self,
+        now_ms: i64,
+    ) -> Result<BillingSubscriptionSweepOutcome> {
+        self.pool.with_transaction(|tx| {
+            let mut outcome = BillingSubscriptionSweepOutcome::default();
+
+            // 1. Downgrade subscriptions marked `cancel_at_period_end = 1` once period ended.
+            let mut stmt = tx
+                .prepare(
+                    "SELECT sub_id, workspace_id, subscriber_user_id
+                     FROM billing_subscriptions
+                     WHERE status IN ('active', 'grace_retry')
+                       AND cancel_at_period_end = 1
+                       AND current_period_end_ms <= ?1",
+                )
+                .map_db()?;
+            let canceled_due: Vec<(String, String, i64)> = stmt
+                .query_map(params![now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_db()?;
+            drop(stmt);
+
+            for (sub_id, ws_id, uid) in canceled_due {
+                tx.execute(
+                    "UPDATE billing_subscriptions
+                     SET status = 'expired', next_retry_at_ms = NULL, updated_at_ms = ?1
+                     WHERE sub_id = ?2",
+                    params![now_ms, sub_id],
+                )
+                .map_db()?;
+                if get_active_subscription_tx(tx, &ws_id, now_ms)?.is_none() {
+                    tx.execute(
+                        "UPDATE billing_workspaces SET plan_tier = 'free', updated_at_ms = ?1 WHERE workspace_id = ?2",
+                        params![now_ms, ws_id],
+                    )
+                    .map_db()?;
+                    sync_user_membership_tx(tx, UserId(uid as u64), false, "free", None, now_ms)?;
+                }
+                outcome.downgraded_canceled_workspaces.push(ws_id);
+            }
+
+            // 2. Process due credit-funded renewals (`pay_with_credit`, active or grace_retry).
+            let mut stmt = tx
+                .prepare(
+                    "SELECT sub_id
+                     FROM billing_subscriptions
+                     WHERE payment_rail = 'credit'
+                       AND cancel_at_period_end = 0
+                       AND (
+                           (status = 'active' AND current_period_end_ms <= ?1)
+                           OR (status = 'grace_retry' AND COALESCE(next_retry_at_ms, current_period_end_ms) <= ?1)
+                       )",
+                )
+                .map_db()?;
+            let credit_due: Vec<String> = stmt
+                .query_map(params![now_ms], |r| r.get(0))
+                .map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_db()?;
+            drop(stmt);
+
+            for sub_id in credit_due {
+                let res = attempt_credit_renewal_tx(tx, &sub_id, now_ms, false)?;
+                let ws_id = res.subscription.workspace_id.clone();
+                if res.renewed {
+                    outcome.renewed_workspaces.push(ws_id);
+                } else if res.subscription.status == "grace_retry" {
+                    outcome.grace_retry_workspaces.push(ws_id);
+                } else {
+                    outcome.expired_workspaces.push(ws_id);
+                }
+            }
+
+            // 3. Expire non-auto-renewing one-time rail subscriptions past period end.
+            let mut stmt = tx
+                .prepare(
+                    "SELECT sub_id, workspace_id, subscriber_user_id
+                     FROM billing_subscriptions
+                     WHERE payment_rail IN ('alipay', 'wechat', 'redeem')
+                       AND status = 'active'
+                       AND current_period_end_ms <= ?1",
+                )
+                .map_db()?;
+            let non_renew_due: Vec<(String, String, i64)> = stmt
+                .query_map(params![now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_db()?;
+            drop(stmt);
+
+            for (sub_id, ws_id, uid) in non_renew_due {
+                tx.execute(
+                    "UPDATE billing_subscriptions
+                     SET status = 'expired', next_retry_at_ms = NULL, updated_at_ms = ?1
+                     WHERE sub_id = ?2",
+                    params![now_ms, sub_id],
+                )
+                .map_db()?;
+                if get_active_subscription_tx(tx, &ws_id, now_ms)?.is_none() {
+                    tx.execute(
+                        "UPDATE billing_workspaces SET plan_tier = 'free', updated_at_ms = ?1 WHERE workspace_id = ?2",
+                        params![now_ms, ws_id],
+                    )
+                    .map_db()?;
+                    sync_user_membership_tx(tx, UserId(uid as u64), false, "free", None, now_ms)?;
+                }
+                outcome.expired_workspaces.push(ws_id);
+            }
+
+            Ok(outcome)
         })
     }
 }
@@ -2883,6 +3529,7 @@ impl ServerDatabase {
                 BillingPaymentRail::Credit,
                 None,
                 SUBSCRIPTION_PERIOD_MS,
+                false,
                 now_ms,
             )?;
 
@@ -2921,6 +3568,114 @@ impl ServerDatabase {
             ).map_db()?;
 
             Ok((sub, new_balance))
+        })
+    }
+
+    /// Purchases a non-auto-renewing 30/90/365-day Go / Go Plus / Go Team time pass using prepaid credits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn billing_purchase_duration_pass_with_credit(
+        &self,
+        workspace_id: &str,
+        user_id: UserId,
+        plan_id: BillingPlanId,
+        seat_count: u32,
+        duration_days: u32,
+        price_usd_micros: i64,
+        now_ms: i64,
+    ) -> Result<(BillingSubscriptionInfo, String, i64)> {
+        if !plan_id.is_go_plan() {
+            return Err(TelegramError::Validation(
+                "Time-pass purchase requires a Go subscription plan (go, go_plus, or go_team)".into(),
+            ));
+        }
+        if duration_days == 0 || price_usd_micros <= 0 {
+            return Err(TelegramError::Validation(
+                "Time-pass requires positive duration_days and price".into(),
+            ));
+        }
+        let duration_ms = i64::from(duration_days).saturating_mul(DAY_MS);
+
+        self.pool.with_transaction(|tx| {
+            let ws = match get_workspace_tx(tx, workspace_id)? {
+                Some(w) => w,
+                None => ensure_personal_workspace_tx(tx, user_id, "", now_ms)?,
+            };
+            if ws.invoiced_billing {
+                return Err(TelegramError::Validation(
+                    "Credit time-pass purchase is unavailable for invoiced billing workspaces"
+                        .into(),
+                ));
+            }
+            if ws.credit_balance_micros < price_usd_micros {
+                return Err(TelegramError::Validation(format!(
+                    "insufficient_funds: available={} required={}",
+                    ws.credit_balance_micros, price_usd_micros
+                )));
+            }
+
+            let new_balance = ws.credit_balance_micros - price_usd_micros;
+            tx.execute(
+                "UPDATE billing_workspaces
+                 SET credit_balance_micros = ?1, updated_at_ms = ?2
+                 WHERE workspace_id = ?3",
+                params![new_balance, now_ms, ws.workspace_id],
+            )
+            .map_db()?;
+
+            let sub = activate_subscription_tx(
+                tx,
+                &ws.workspace_id,
+                user_id,
+                plan_id,
+                seat_count,
+                BillingPaymentRail::Credit,
+                None,
+                duration_ms,
+                true,
+                now_ms,
+            )?;
+
+            let inv_id = format!("inv_{}", Uuid::new_v4().simple());
+            let ledger_id = format!("led_{}", Uuid::new_v4().simple());
+            let entry_kind = format!("subscription:{}:{seat_count}:{duration_days}d", plan_id.as_str());
+            tx.execute(
+                "INSERT INTO billing_credit_ledger (
+                    entry_id, workspace_id, user_id, kind, amount_micros, fee_micros,
+                    balance_after_micros, idempotency_key, reference_id, description, created_at_ms
+                 ) VALUES (?1, ?2, ?3, 'sub_charge', ?4, 0, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    ledger_id,
+                    ws.workspace_id,
+                    user_id.0 as i64,
+                    -price_usd_micros,
+                    new_balance,
+                    format!("pass_pay:{inv_id}"),
+                    sub.sub_id,
+                    format!("{} {}d pass", plan_id.as_str(), duration_days),
+                    now_ms,
+                ],
+            )
+            .map_db()?;
+
+            tx.execute(
+                "INSERT INTO billing_invoices (
+                    invoice_id, workspace_id, order_id, entry_kind, rail, external_invoice_id,
+                    currency, subtotal_micros, fee_micros, total_micros, credited_usd_micros,
+                    duration_days, status, paid_at_ms, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, 'credit', NULL, 'USD', ?5, 0, ?5, NULL, ?6, 'paid', ?7, ?7)",
+                params![
+                    inv_id,
+                    ws.workspace_id,
+                    format!("ord_credit_{}", Uuid::new_v4().simple()),
+                    entry_kind,
+                    price_usd_micros,
+                    i64::from(duration_days),
+                    now_ms,
+                ],
+            )
+            .map_db()?;
+
+            Ok((sub, inv_id, new_balance))
         })
     }
 
@@ -2992,7 +3747,7 @@ impl ServerDatabase {
     }
 }
 
-fn parse_subscription_entry_kind(entry_kind: &str) -> Option<(BillingPlanId, u32)> {
+pub fn parse_subscription_entry_kind(entry_kind: &str) -> Option<(BillingPlanId, u32, Option<u32>)> {
     let trimmed = entry_kind.trim();
     if let Some(rest) = trimmed.strip_prefix("subscription:") {
         let mut parts = rest.split(':');
@@ -3003,7 +3758,16 @@ fn parse_subscription_entry_kind(entry_kind: &str) -> Option<(BillingPlanId, u32
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(1)
             .max(1);
-        return Some((plan, seats));
+        let duration_days = parts.next().and_then(|raw| {
+            raw.trim()
+                .strip_suffix('d')
+                .or_else(|| raw.trim().strip_suffix('D'))
+                .unwrap_or(raw.trim())
+                .parse::<u32>()
+                .ok()
+                .filter(|&d| d > 0)
+        });
+        return Some((plan, seats, duration_days));
     }
     None
 }
@@ -3038,9 +3802,10 @@ impl ServerDatabase {
             tx.execute(
                 "INSERT INTO billing_invoices (
                     invoice_id, workspace_id, order_id, entry_kind, rail, external_invoice_id,
-                    currency, subtotal_micros, fee_micros, total_micros, status, pdf_url,
-                    receipt_url, due_at_ms, paid_at_ms, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    currency, subtotal_micros, fee_micros, total_micros, credited_usd_micros,
+                    duration_days, status, pdf_url, receipt_url, due_at_ms, paid_at_ms,
+                    created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     invoice.invoice_id,
                     invoice.workspace_id,
@@ -3052,6 +3817,8 @@ impl ServerDatabase {
                     invoice.subtotal_micros,
                     invoice.fee_micros,
                     invoice.total_micros,
+                    invoice.credited_usd_micros,
+                    invoice.duration_days.map(i64::from),
                     invoice.status,
                     invoice.pdf_url,
                     invoice.receipt_url,
@@ -3086,6 +3853,21 @@ impl ServerDatabase {
                     "UPDATE billing_invoices SET status = 'failed' WHERE invoice_id = ?1 AND status = 'open'",
                     params![invoice_id],
                 ).map_db()?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn billing_mark_invoice_expired(&self, invoice_id: &str, now_ms: i64) -> Result<bool> {
+        self.pool.with_transaction(|tx| {
+            let changed = tx
+                .execute(
+                    "UPDATE billing_invoices
+                     SET status = 'expired'
+                     WHERE invoice_id = ?1 AND status = 'open'
+                       AND due_at_ms IS NOT NULL AND due_at_ms <= ?2",
+                    params![invoice_id, now_ms],
+                )
+                .map_db()?;
             Ok(changed > 0)
         })
     }
@@ -3182,9 +3964,10 @@ impl ServerDatabase {
             tx.execute(
                 "INSERT INTO billing_invoices (
                     invoice_id, workspace_id, order_id, entry_kind, rail, external_invoice_id,
-                    currency, subtotal_micros, fee_micros, total_micros, status, pdf_url,
-                    receipt_url, due_at_ms, paid_at_ms, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    currency, subtotal_micros, fee_micros, total_micros, credited_usd_micros,
+                    duration_days, status, pdf_url, receipt_url, due_at_ms, paid_at_ms,
+                    created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     invoice.invoice_id,
                     invoice.workspace_id,
@@ -3196,6 +3979,8 @@ impl ServerDatabase {
                     invoice.subtotal_micros,
                     invoice.fee_micros,
                     invoice.total_micros,
+                    invoice.credited_usd_micros,
+                    invoice.duration_days.map(i64::from),
                     invoice.status,
                     invoice.pdf_url,
                     invoice.receipt_url,
@@ -3269,7 +4054,19 @@ fn fulfill_invoice_tx(
         );
     }
 
-    if let Some((plan_id, seat_count)) = parse_subscription_entry_kind(&inv.entry_kind) {
+    if let Some((plan_id, seat_count, parsed_days)) = parse_subscription_entry_kind(&inv.entry_kind) {
+        let explicit_duration_days = inv.duration_days.filter(|&d| d > 0).or(parsed_days);
+        let duration_days = explicit_duration_days
+            .map(i64::from)
+            .unwrap_or(SUBSCRIPTION_PERIOD_DAYS);
+        let duration_ms = duration_days.saturating_mul(DAY_MS);
+        let is_time_pass = explicit_duration_days.is_some()
+            || matches!(
+                rail,
+                BillingPaymentRail::Alipay
+                    | BillingPaymentRail::Wechat
+                    | BillingPaymentRail::Redeem
+            );
         activate_subscription_tx(
             tx,
             &inv.workspace_id,
@@ -3278,7 +4075,8 @@ fn fulfill_invoice_tx(
             seat_count,
             rail,
             external_id,
-            SUBSCRIPTION_PERIOD_MS,
+            duration_ms,
+            is_time_pass,
             now_ms,
         )?;
     } else {
@@ -3287,13 +4085,22 @@ fn fulfill_invoice_tx(
             || lower_kind.contains("topup")
             || lower_kind.contains("credit")
         {
+            let credit_usd_micros = inv
+                .credited_usd_micros
+                .filter(|&v| v > 0)
+                .unwrap_or(inv.subtotal_micros);
+            let fee_usd_micros = if inv.currency.eq_ignore_ascii_case("USD") {
+                inv.fee_micros
+            } else {
+                0
+            };
             credit_workspace_tx(
                 tx,
                 &inv.workspace_id,
                 owner_uid,
                 "topup",
-                inv.subtotal_micros,
-                inv.fee_micros,
+                credit_usd_micros,
+                fee_usd_micros,
                 Some(&format!("invoice:{}", inv.invoice_id)),
                 Some(&inv.invoice_id),
                 &inv.entry_kind,
@@ -3393,6 +4200,7 @@ impl ServerDatabase {
                 BillingPaymentRail::Redeem,
                 Some(&trimmed_code),
                 duration_ms,
+                true,
                 now_ms,
             )?;
 
@@ -3760,7 +4568,7 @@ impl ServerDatabase {
                 )
                 .map_db()?;
             let rows = stmt
-                .query_map(params![workspace_id], byok_from_row)
+                .query_map(params![workspace_id], raw_byok_from_row)
                 .map_db()?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_db()?;
@@ -3774,16 +4582,24 @@ impl ServerDatabase {
         slug: &str,
     ) -> Result<Option<BillingByokProviderRecord>> {
         self.pool.with_reader(|conn| {
-            conn.query_row(
-                "SELECT workspace_id, slug, provider_kind, base_url, api_key_secret,
-                        send_identity, custom_cost_json, enabled, created_at_ms, updated_at_ms
-                 FROM billing_workspace_byok_providers
-                 WHERE workspace_id = ?1 AND slug = ?2",
-                params![workspace_id, slug],
-                byok_from_row,
-            )
-            .optional()
-            .map_db()
+            let raw = conn
+                .query_row(
+                    "SELECT workspace_id, slug, provider_kind, base_url, api_key_secret,
+                            send_identity, custom_cost_json, enabled, created_at_ms, updated_at_ms
+                     FROM billing_workspace_byok_providers
+                     WHERE workspace_id = ?1 AND slug = ?2",
+                    params![workspace_id, slug],
+                    raw_byok_from_row,
+                )
+                .optional()
+                .map_db()?;
+            match raw {
+                Some(row) => {
+                    let key = derive_byok_master_key(conn)?;
+                    Ok(Some(row.decrypt_into_record(&key)?))
+                }
+                None => Ok(None),
+            }
         })
     }
 
@@ -3857,13 +4673,17 @@ impl ServerDatabase {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(plain) => encrypt_byok_secret(&input.workspace_id, &slug, plain)?,
+                Some(plain) => {
+                    let key = derive_byok_master_key(tx)?;
+                    encrypt_byok_secret(&key, &input.workspace_id, &slug, plain)?
+                }
                 None => match &existing {
                     Some((prev, _)) => {
                         if prev.starts_with(BYOK_ENC_PREFIX) {
                             prev.clone()
                         } else {
-                            encrypt_byok_secret(&input.workspace_id, &slug, prev)?
+                            let key = derive_byok_master_key(tx)?;
+                            encrypt_byok_secret(&key, &input.workspace_id, &slug, prev)?
                         }
                     }
                     None => {
@@ -4092,6 +4912,29 @@ fn build_summary_from_conn(
         .as_ref()
         .map(|s| s.plan_id)
         .unwrap_or(ws.plan_tier);
+    let (day_start, day_end) = utc_day_bounds_ms(now_ms);
+    let free_events: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM billing_usage_events
+             WHERE workspace_id = ?1 AND user_id = ?2 AND billing_source = 'free'
+               AND created_at_ms >= ?3 AND created_at_ms < ?4",
+            params![ws.workspace_id, user_id.0 as i64, day_start, day_end],
+            |r| r.get(0),
+        )
+        .map_db()?;
+    let free_reserved: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM billing_usage_reservations
+             WHERE workspace_id = ?1 AND user_id = ?2 AND billing_source = 'free'
+               AND state = 'reserved' AND expires_at_ms > ?3",
+            params![ws.workspace_id, user_id.0 as i64, now_ms],
+            |r| r.get(0),
+        )
+        .map_db()?;
+    let free_daily_requests_used =
+        u32::try_from(free_events.saturating_add(free_reserved).max(0)).unwrap_or(u32::MAX);
+    let free_daily_requests_limit =
+        u32::try_from(free_daily_request_limit().max(0)).unwrap_or(u32::MAX);
 
     Ok(BillingSummary {
         workspace_id: ws.workspace_id,
@@ -4108,6 +4951,12 @@ fn build_summary_from_conn(
         go_usage,
         invoices,
         catalog: plan_catalog(),
+        available_rails: Vec::new(),
+        cny_per_usd_fen: fabushi_subscription::fx::cny_per_usd_fen_from_env(),
+        hosted_gateway_ready: false,
+        hosted_models_count: 0,
+        free_daily_requests_used,
+        free_daily_requests_limit,
     })
 }
 
@@ -4247,4 +5096,423 @@ impl ServerDatabase {
             build_summary_from_conn(tx, ws, user_id, invoices, now_ms)
         })
     }
+
+    /// Idempotently ensures v2.14.0 billing columns & indexes exist on upgraded databases that
+    /// already applied V51 prior to v2.14.0.
+    pub fn billing_ensure_schema_extensions(&self) -> Result<()> {
+        self.pool.with_writer(|conn| {
+            ensure_column_exists(conn, "billing_invoices", "credited_usd_micros", "INTEGER")?;
+            ensure_column_exists(conn, "billing_invoices", "duration_days", "INTEGER")?;
+            ensure_column_exists(
+                conn,
+                "billing_usage_events",
+                "upstream_cost_micros",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column_exists(
+                conn,
+                "billing_usage_events",
+                "caller_kind",
+                "TEXT NOT NULL DEFAULT 'gateway'",
+            )?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_billing_subs_due ON billing_subscriptions(status, current_period_end_ms, next_retry_at_ms);
+                 CREATE INDEX IF NOT EXISTS idx_billing_res_expires ON billing_usage_reservations(state, expires_at_ms);",
+            )
+            .map_db()?;
+            Ok(())
+        })
+    }
+
+    /// Returns all active member user IDs (always including the workspace owner) for WS fan-out.
+    pub fn billing_workspace_member_user_ids(&self, workspace_id: &str) -> Result<Vec<UserId>> {
+        self.pool.with_reader(|conn| {
+            let mut ids: Vec<UserId> = Vec::new();
+            let mut seen: HashSet<u64> = HashSet::new();
+            if let Some(owner_uid) = conn
+                .query_row(
+                    "SELECT owner_user_id FROM billing_workspaces WHERE workspace_id = ?1",
+                    params![workspace_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_db()?
+            {
+                let uid = owner_uid as u64;
+                if seen.insert(uid) {
+                    ids.push(UserId(uid));
+                }
+            }
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT user_id FROM billing_workspace_members
+                     WHERE workspace_id = ?1 AND status = 'active'",
+                )
+                .map_db()?;
+            let rows = stmt
+                .query_map(params![workspace_id], |r| r.get::<_, i64>(0))
+                .map_db()?;
+            for row in rows {
+                let uid = row.map_db()? as u64;
+                if seen.insert(uid) {
+                    ids.push(UserId(uid));
+                }
+            }
+            Ok(ids)
+        })
+    }
+
+    /// Returns `(used_today, daily_limit)` for curated Free model requests in the current UTC day.
+    pub fn billing_get_free_daily_usage(
+        &self,
+        workspace_id: &str,
+        user_id: UserId,
+        now_ms: i64,
+    ) -> Result<(u32, u32)> {
+        let (day_start, day_end) = utc_day_bounds_ms(now_ms);
+        let limit = u32::try_from(free_daily_request_limit().max(0)).unwrap_or(u32::MAX);
+        let used = self.pool.with_reader(|conn| {
+            let events: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM billing_usage_events
+                     WHERE workspace_id = ?1 AND user_id = ?2 AND billing_source = 'free'
+                       AND created_at_ms >= ?3 AND created_at_ms < ?4",
+                    params![workspace_id, user_id.0 as i64, day_start, day_end],
+                    |r| r.get(0),
+                )
+                .map_db()?;
+            let reserved: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM billing_usage_reservations
+                     WHERE workspace_id = ?1 AND user_id = ?2 AND billing_source = 'free'
+                       AND state = 'reserved' AND expires_at_ms > ?3",
+                    params![workspace_id, user_id.0 as i64, now_ms],
+                    |r| r.get(0),
+                )
+                .map_db()?;
+            Ok(events.saturating_add(reserved).max(0))
+        })?;
+        Ok((u32::try_from(used).unwrap_or(u32::MAX), limit))
+    }
+
+    /// Lists recent immutable credit ledger entries for a workspace (newest first).
+    pub fn billing_list_credit_ledger(
+        &self,
+        workspace_id: &str,
+        limit: usize,
+    ) -> Result<Vec<BillingCreditLedgerEntry>> {
+        let cap = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+        self.pool.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT entry_id, workspace_id, user_id, kind, amount_micros, fee_micros,
+                            balance_after_micros, idempotency_key, reference_id, description,
+                            created_at_ms
+                     FROM billing_credit_ledger
+                     WHERE workspace_id = ?1
+                     ORDER BY created_at_ms DESC
+                     LIMIT ?2",
+                )
+                .map_db()?;
+            let rows = stmt
+                .query_map(params![workspace_id, cap], |r| {
+                    Ok(BillingCreditLedgerEntry {
+                        entry_id: r.get(0)?,
+                        workspace_id: r.get(1)?,
+                        user_id: r.get::<_, i64>(2)? as u64,
+                        kind: r.get(3)?,
+                        amount_micros: r.get(4)?,
+                        fee_micros: r.get(5)?,
+                        balance_after_micros: r.get(6)?,
+                        idempotency_key: r.get(7)?,
+                        reference_id: r.get(8)?,
+                        description: r.get(9)?,
+                        created_at_ms: r.get(10)?,
+                    })
+                })
+                .map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_db()?;
+            Ok(rows)
+        })
+    }
+
+    /// Batch-generates cryptographically random redeem codes for Go duration passes or USD credit grants.
+    pub fn billing_admin_batch_create_redeem_codes(
+        &self,
+        count: usize,
+        plan_type: &str,
+        days: u32,
+        prefix: &str,
+    ) -> Result<Vec<String>> {
+        if count == 0 || count > 500 {
+            return Err(TelegramError::Validation(
+                "count must be between 1 and 500".into(),
+            ));
+        }
+        let clean_plan = plan_type.trim().to_ascii_lowercase();
+        let is_credit_grant = parse_redeem_credit_micros(&clean_plan).is_some();
+        let is_valid_sub = matches!(clean_plan.as_str(), "go" | "go_plus" | "go_team");
+        if !is_credit_grant && !is_valid_sub {
+            return Err(TelegramError::Validation(
+                "plan_type must be `go`, `go_plus`, `go_team`, `credits_usd:<N>`, or `credits:<micros>`"
+                    .into(),
+            ));
+        }
+        if is_valid_sub && (days == 0 || days > 3650) {
+            return Err(TelegramError::Validation(
+                "days must be between 1 and 3650 for subscription codes".into(),
+            ));
+        }
+        let effective_days = if is_credit_grant { 1 } else { days };
+
+        let clean_prefix: String = prefix
+            .trim()
+            .to_ascii_uppercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(16)
+            .collect();
+        let effective_prefix = if clean_prefix.is_empty() {
+            "FABUSHI".to_string()
+        } else {
+            clean_prefix
+        };
+
+        const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.pool.with_transaction(|tx| {
+            let mut created = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut rand_bytes = [0u8; 12];
+                getrandom::getrandom(&mut rand_bytes).map_err(|e| {
+                    TelegramError::Internal(format!("Redeem code RNG failed: {e}"))
+                })?;
+                let mut seg = [0u8; 12];
+                for (i, b) in rand_bytes.iter().enumerate() {
+                    seg[i] = ALPHABET[(*b as usize) % ALPHABET.len()];
+                }
+                let code = format!(
+                    "{}-{}-{}-{}",
+                    effective_prefix,
+                    std::str::from_utf8(&seg[0..4]).unwrap_or("AAAA"),
+                    std::str::from_utf8(&seg[4..8]).unwrap_or("BBBB"),
+                    std::str::from_utf8(&seg[8..12]).unwrap_or("CCCC"),
+                );
+                tx.execute(
+                    "INSERT INTO redeem_codes (code, days, plan_type, used, created_at_ms)
+                     VALUES (?1, ?2, ?3, 0, ?4)",
+                    params![code, i64::from(effective_days), clean_plan, now_ms],
+                )
+                .map_db()?;
+                created.push(code);
+            }
+            Ok(created)
+        })
+    }
+
+    /// Aggregates platform-wide billing KPIs, 30d revenue vs upstream cost, and gross margin.
+    pub fn billing_admin_overview_stats(
+        &self,
+        now_ms: i64,
+        cny_per_usd_fen: i64,
+    ) -> Result<AdminBillingOverviewDbStats> {
+        let since_30d_ms = now_ms.saturating_sub(30 * DAY_MS);
+        let safe_fx_fen = cny_per_usd_fen.clamp(100, 5_000);
+        self.pool.with_reader(|conn| {
+            let mut workspaces_by_plan: HashMap<String, i64> = HashMap::new();
+            let mut total_workspaces: i64 = 0;
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT plan_tier, COUNT(*) FROM billing_workspaces GROUP BY plan_tier",
+                    )
+                    .map_db()?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                    .map_db()?;
+                for row in rows {
+                    let (plan, cnt) = row.map_db()?;
+                    total_workspaces = total_workspaces.saturating_add(cnt);
+                    workspaces_by_plan.insert(plan, cnt);
+                }
+            }
+
+            let active_subscriptions: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM billing_subscriptions
+                     WHERE status = 'active' AND current_period_end_ms > ?1",
+                    params![now_ms],
+                    |r| r.get(0),
+                )
+                .map_db()?;
+            let grace_retry_subscriptions: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM billing_subscriptions WHERE status = 'grace_retry'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_db()?;
+            let total_credit_balance_micros: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(credit_balance_micros), 0) FROM billing_workspaces",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_db()?;
+            let open_reservations: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM billing_usage_reservations
+                     WHERE state = 'reserved' AND expires_at_ms > ?1",
+                    params![now_ms],
+                    |r| r.get(0),
+                )
+                .map_db()?;
+
+            let (billed_usage_30d_micros, list_usage_30d_micros, upstream_cost_30d_micros): (
+                i64,
+                i64,
+                i64,
+            ) = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(charged_micros), 0),
+                            COALESCE(SUM(list_cost_micros), 0),
+                            COALESCE(SUM(upstream_cost_micros), 0)
+                     FROM billing_usage_events
+                     WHERE created_at_ms >= ?1",
+                    params![since_30d_ms],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_db()?;
+
+            let mut usage_events_30d_by_caller_kind: HashMap<String, i64> = HashMap::new();
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT caller_kind, COUNT(*) FROM billing_usage_events
+                         WHERE created_at_ms >= ?1 GROUP BY caller_kind",
+                    )
+                    .map_db()?;
+                let rows = stmt
+                    .query_map(params![since_30d_ms], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })
+                    .map_db()?;
+                for row in rows {
+                    let (kind, cnt) = row.map_db()?;
+                    usage_events_30d_by_caller_kind.insert(kind, cnt);
+                }
+            }
+
+            let mut paid_subscription_invoices_30d_usd_micros: i64 = 0;
+            let mut paid_topup_invoices_30d_usd_micros: i64 = 0;
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT entry_kind, currency, subtotal_micros, credited_usd_micros
+                         FROM billing_invoices
+                         WHERE status = 'paid' AND COALESCE(paid_at_ms, created_at_ms) >= ?1",
+                    )
+                    .map_db()?;
+                let rows = stmt
+                    .query_map(params![since_30d_ms], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                        ))
+                    })
+                    .map_db()?;
+                for row in rows {
+                    let (entry_kind, currency, subtotal, credited_usd) = row.map_db()?;
+                    let usd_micros = if let Some(c) = credited_usd.filter(|&v| v > 0) {
+                        c
+                    } else if currency.eq_ignore_ascii_case("USD") {
+                        subtotal.max(0)
+                    } else if currency.eq_ignore_ascii_case("CNY") {
+                        ((i128::from(subtotal.max(0)) * 100) / i128::from(safe_fx_fen)) as i64
+                    } else {
+                        subtotal.max(0)
+                    };
+                    if entry_kind.starts_with("subscription:") {
+                        paid_subscription_invoices_30d_usd_micros =
+                            paid_subscription_invoices_30d_usd_micros.saturating_add(usd_micros);
+                    } else {
+                        paid_topup_invoices_30d_usd_micros =
+                            paid_topup_invoices_30d_usd_micros.saturating_add(usd_micros);
+                    }
+                }
+            }
+
+            let recognized_revenue_30d_micros = paid_subscription_invoices_30d_usd_micros
+                .saturating_add(billed_usage_30d_micros);
+            let gross_margin_30d_micros =
+                recognized_revenue_30d_micros.saturating_sub(upstream_cost_30d_micros);
+
+            Ok(AdminBillingOverviewDbStats {
+                total_workspaces,
+                workspaces_by_plan,
+                active_subscriptions,
+                grace_retry_subscriptions,
+                total_credit_balance_micros,
+                open_reservations,
+                billed_usage_30d_micros,
+                list_usage_30d_micros,
+                paid_subscription_invoices_30d_usd_micros,
+                paid_topup_invoices_30d_usd_micros,
+                recognized_revenue_30d_micros,
+                upstream_cost_30d_micros,
+                gross_margin_30d_micros,
+                usage_events_30d_by_caller_kind,
+            })
+        })
+    }
 }
+
+/// Platform-wide billing analytics and margin metrics returned for Admin overview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminBillingOverviewDbStats {
+    pub total_workspaces: i64,
+    pub workspaces_by_plan: HashMap<String, i64>,
+    pub active_subscriptions: i64,
+    pub grace_retry_subscriptions: i64,
+    pub total_credit_balance_micros: i64,
+    pub open_reservations: i64,
+    pub billed_usage_30d_micros: i64,
+    pub list_usage_30d_micros: i64,
+    pub paid_subscription_invoices_30d_usd_micros: i64,
+    pub paid_topup_invoices_30d_usd_micros: i64,
+    pub recognized_revenue_30d_micros: i64,
+    pub upstream_cost_30d_micros: i64,
+    pub gross_margin_30d_micros: i64,
+    pub usage_events_30d_by_caller_kind: HashMap<String, i64>,
+}
+
+fn ensure_column_exists(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    col_def: &str,
+) -> Result<()> {
+    let pragma_sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma_sql).map_db()?;
+    let existing: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_db()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_db()?;
+    drop(stmt);
+    if existing.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+        return Ok(());
+    }
+    let alter_sql = format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}");
+    match conn.execute_batch(&alter_sql) {
+        Ok(()) => Ok(()),
+        Err(e) if e.to_string().contains("duplicate column name") => Ok(()),
+        Err(e) => Err(TelegramError::Database(format!(
+            "Failed adding column {table}.{column}: {e}"
+        ))),
+    }
+}
+

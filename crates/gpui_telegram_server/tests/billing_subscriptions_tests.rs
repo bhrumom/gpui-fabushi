@@ -1474,3 +1474,971 @@ async fn metered_gateway_free_attestation_cost_telemetry_and_byok_actor_jwt_jwks
     assert_eq!(claims.provider_slug.as_deref(), Some("console-corp-openai"));
     assert_eq!(claims.exp - claims.iat, 120);
 }
+
+#[derive(Default)]
+struct MockStripeRecorder {
+    form_bodies: Mutex<Vec<String>>,
+}
+
+async fn spawn_mock_stripe_server() -> (String, Arc<MockStripeRecorder>) {
+    let rec = Arc::new(MockStripeRecorder::default());
+    let app = Router::new()
+        .route(
+            "/v1/checkout/sessions",
+            post(
+                |AxumState(r): AxumState<Arc<MockStripeRecorder>>, body: String| async move {
+                    r.form_bodies.lock().expect("lock").push(body);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": "cs_mock_stripe_123",
+                            "url": "https://checkout.stripe.test/c/pay/cs_mock_stripe_123"
+                        })),
+                    )
+                },
+            ),
+        )
+        .with_state(rec.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock stripe");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://127.0.0.1:{port}"), rec)
+}
+
+#[tokio::test]
+async fn v214_stripe_subscription_vs_onetime_payment_methods_and_order_polling() {
+    let _env_write = ENV_RWLOCK.write().await;
+    let (stripe_base, stripe_rec) = spawn_mock_stripe_server().await;
+    let _env = ScopedEnvVars::set(&[
+        ("STRIPE_SECRET_KEY", Some("sk_test_v214_methods")),
+        ("STRIPE_WEBHOOK_SECRET", Some("whsec_v214_methods")),
+        ("STRIPE_API_BASE", Some(&stripe_base)),
+        ("STRIPE_FORCE_UPSTREAM", Some("true")),
+    ]);
+
+    let (_dir, state, router) = boot_test_server();
+    let (uid_a, tok_a) = register_user(&router, "v214_stripe_user_a").await;
+    let (_uid_b, tok_b) = register_user(&router, "v214_stripe_user_b").await;
+    let ws_a = personal_workspace_id(UserId(uid_a));
+
+    // 1. Recurring monthly subscription (`duration_days: None`) MUST use mode=subscription
+    //    and NEVER pass `alipay` or `wechat_pay` in payment_method_types!
+    let (st_sub, sub_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/billing/checkout/subscription",
+        Some(&tok_a),
+        Some(json!({ "plan_id": "go", "rail": "stripe" })),
+    )
+    .await;
+    assert_eq!(st_sub, StatusCode::OK, "stripe sub: {sub_val}");
+    assert!(sub_val["invoice_id"].as_str().is_some());
+    assert!(sub_val["poll_url"].as_str().unwrap_or("").contains("/api/v1/billing/orders/"));
+    {
+        let bodies = stripe_rec.form_bodies.lock().expect("lock");
+        let form = bodies.last().expect("captured sub form");
+        assert!(form.contains("mode=subscription"), "expected mode=subscription: {form}");
+        assert!(form.contains("card"), "expected card: {form}");
+        assert!(form.contains("link"), "expected link: {form}");
+        assert!(!form.contains("alipay"), "recurring subscription MUST NOT pass alipay: {form}");
+        assert!(
+            !form.contains("wechat_pay"),
+            "recurring subscription MUST NOT pass wechat_pay: {form}"
+        );
+    }
+
+    // 2. 90-day time pass (`duration_days: 90`) MUST use mode=payment with 5% discount ($28.50)
+    //    AND include alipay/wechat_pay!
+    let (st_pass, pass_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/billing/checkout/subscription",
+        Some(&tok_a),
+        Some(json!({ "plan_id": "go", "rail": "stripe", "duration_days": 90 })),
+    )
+    .await;
+    assert_eq!(st_pass, StatusCode::OK, "stripe 90d pass: {pass_val}");
+    assert_eq!(pass_val["total_micros"].as_i64(), Some(28_500_000));
+    let pass_order_id = pass_val["order_id"].as_str().expect("pass order_id").to_string();
+    {
+        let bodies = stripe_rec.form_bodies.lock().expect("lock");
+        let form = bodies.last().expect("captured pass form");
+        assert!(form.contains("mode=payment"), "expected mode=payment for pass: {form}");
+        assert!(form.contains("alipay"), "one-time pass should allow alipay: {form}");
+        assert!(form.contains("wechat_pay"), "one-time pass should allow wechat_pay: {form}");
+    }
+
+    // 3. GET /api/v1/billing/orders/{order_id}: owner sees open order; another user gets 404 (no IDOR).
+    let order_path = format!("/api/v1/billing/orders/{pass_order_id}");
+    let (st_ord_b, _) = http_json(&router, "GET", &order_path, Some(&tok_b), None).await;
+    assert_eq!(st_ord_b, StatusCode::NOT_FOUND, "cross-workspace order poll must 404");
+
+    let (st_ord_a1, ord_a1) = http_json(&router, "GET", &order_path, Some(&tok_a), None).await;
+    assert_eq!(st_ord_a1, StatusCode::OK, "owner order poll: {ord_a1}");
+    assert_eq!(ord_a1["status"].as_str(), Some("open"));
+    assert_eq!(ord_a1["plan_id"].as_str(), Some("go"));
+    assert_eq!(ord_a1["total_micros"].as_i64(), Some(28_500_000));
+
+    // 4. Verified Stripe webhook fulfills 90-day pass -> order status transitions to paid & sub lasts 90d!
+    let wh_body = json!({
+        "id": "evt_v214_pass_90d",
+        "type": "checkout.session.completed",
+        "data": {
+            "object": {
+                "id": "cs_mock_stripe_123",
+                "client_reference_id": pass_order_id,
+                "payment_status": "paid",
+                "amount_total": 2850,
+                "currency": "usd",
+                "metadata": { "workspace_id": ws_a }
+            }
+        }
+    })
+    .to_string();
+    let now_secs = chrono::Utc::now().timestamp();
+    let sig = sign_stripe_signature("whsec_v214_methods", now_secs, wh_body.as_bytes())
+        .expect("sign stripe");
+    let (st_wh, _, _) = http_req_full(
+        &router,
+        "POST",
+        "/api/v1/billing/webhooks/stripe",
+        &[
+            ("stripe-signature", &sig),
+            ("content-type", "application/json"),
+        ],
+        Some(wh_body.into_bytes()),
+    )
+    .await;
+    assert_eq!(st_wh, StatusCode::OK);
+
+    let (st_ord_a2, ord_a2) = http_json(&router, "GET", &order_path, Some(&tok_a), None).await;
+    assert_eq!(st_ord_a2, StatusCode::OK);
+    assert_eq!(ord_a2["status"].as_str(), Some("paid"));
+    assert!(ord_a2["paid_at_ms"].as_i64().is_some());
+
+    let (st_sum, sum_val) =
+        http_json(&router, "GET", "/api/v1/billing/summary", Some(&tok_a), None).await;
+    assert_eq!(st_sum, StatusCode::OK);
+    let sub_start = sum_val["subscription"]["current_period_start_ms"].as_i64().unwrap();
+    let sub_end = sum_val["subscription"]["current_period_end_ms"].as_i64().unwrap();
+    assert_eq!(sub_end - sub_start, 90 * DAY_MS);
+    assert_eq!(sum_val["subscription"]["cancel_at_period_end"].as_bool(), Some(true));
+    let _ = state;
+}
+
+#[tokio::test]
+async fn v214_cny_locked_fx_credit_topup_and_time_pass_pricing() {
+    let _env_write = ENV_RWLOCK.write().await;
+    let (rsa_priv, rsa_spki) = generate_ephemeral_rsa2048_keypair();
+    let wechat_v3_key = "fedcba9876543210fedcba9876543210";
+    let _env = ScopedEnvVars::set(&[
+        ("FABUSHI_CNY_PER_USD_FEN", Some("720")),
+        ("ALIPAY_PRIVATE_KEY", Some(&rsa_priv)),
+        ("ALIPAY_PUBLIC_KEY", Some(&rsa_spki)),
+        ("WECHAT_MCH_ID", Some("1900009999")),
+        ("WECHAT_PRIVATE_KEY", Some(&rsa_priv)),
+        ("WECHAT_API_V3_KEY", Some(wechat_v3_key)),
+        ("WECHAT_PLATFORM_PUBLIC_KEY", Some(&rsa_spki)),
+        ("WECHAT_API_BASE", None),
+        ("WECHAT_USE_LIVE_API", Some("false")),
+    ]);
+
+    let (_dir, state, router) = boot_test_server();
+    let (uid, tok) = register_user(&router, "v214_cny_fx_user").await;
+    let ws_id = personal_workspace_id(UserId(uid));
+
+    // 1. Alipay credit top-up ($10 USD) without currency override defaults to locked CNY (¥72.00)
+    //    and records credited_usd_micros = 10_000_000.
+    let (st_ali, ali_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/billing/checkout/credits",
+        Some(&tok),
+        Some(json!({ "amount_usd_micros": 10 * MICROS_PER_USD, "rail": "alipay" })),
+    )
+    .await;
+    assert_eq!(st_ali, StatusCode::OK, "alipay cny credits: {ali_val}");
+    assert_eq!(ali_val["currency"].as_str(), Some("CNY"));
+    assert_eq!(ali_val["total_micros"].as_i64(), Some(72_000_000));
+    assert_eq!(ali_val["fee_micros"].as_i64(), Some(0));
+    assert_eq!(ali_val["credited_usd_micros"].as_i64(), Some(10_000_000));
+    assert_eq!(ali_val["cny_per_usd_fen"].as_i64(), Some(720));
+    let ali_order = ali_val["order_id"].as_str().expect("ali order").to_string();
+
+    // Verified Alipay webhook for ¥72.00 credits EXACTLY $10.00 USD (NOT $72.00)!
+    let mut ali_params = BTreeMap::new();
+    ali_params.insert("notify_id".to_string(), "ali_fx_notify_001".to_string());
+    ali_params.insert("out_trade_no".to_string(), ali_order);
+    ali_params.insert("total_amount".to_string(), "72.00".to_string());
+    ali_params.insert("trade_no".to_string(), "202612070001".to_string());
+    ali_params.insert("trade_status".to_string(), "TRADE_SUCCESS".to_string());
+    ali_params.insert("sign_type".to_string(), "RSA2".to_string());
+    let sig = alipay_sign_rsa2(&alipay_canonical_sign_content(&ali_params), &rsa_priv)
+        .expect("sign alipay");
+    ali_params.insert("sign".to_string(), sig);
+    let (st_awh, awh_val) =
+        http_json(&router, "POST", "/api/v1/billing/webhooks/alipay", None, Some(json!(ali_params)))
+            .await;
+    assert_eq!(st_awh, StatusCode::OK, "alipay fx webhook: {awh_val}");
+    assert_eq!(
+        state.db.billing_get_workspace(&ws_id).unwrap().unwrap().credit_balance_micros,
+        10_000_000
+    );
+
+    // 2. WeChat 365-day Go Plus annual pass (12 * ¥268 * 0.85 = ¥2,733.60 = 273_360 fen)
+    let (st_wx, wx_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/billing/checkout/subscription",
+        Some(&tok),
+        Some(json!({ "plan_id": "go_plus", "rail": "wechat", "duration_days": 365 })),
+    )
+    .await;
+    assert_eq!(st_wx, StatusCode::OK, "wechat 365d pass: {wx_val}");
+    assert_eq!(wx_val["currency"].as_str(), Some("CNY"));
+    assert_eq!(wx_val["total_micros"].as_i64(), Some(2_733_600_000));
+    let wx_order = wx_val["order_id"].as_str().expect("wx order").to_string();
+
+    let wx_plain = json!({
+        "out_trade_no": wx_order,
+        "transaction_id": "42000020261207",
+        "trade_state": "SUCCESS",
+        "amount": { "total": 273_360 }
+    })
+    .to_string();
+    let wx_ct = wechat_encrypt_aead_aes_256_gcm(
+        wechat_v3_key.as_bytes(),
+        b"transaction",
+        b"12byte_wx_fx",
+        wx_plain.as_bytes(),
+    )
+    .expect("wx encrypt");
+    let wx_body = json!({
+        "id": "wx_evt_365d_pass",
+        "resource": {
+            "ciphertext": wx_ct,
+            "nonce": "12byte_wx_fx",
+            "associated_data": "transaction"
+        }
+    })
+    .to_string();
+    let wx_ts = chrono::Utc::now().timestamp().to_string();
+    let wx_sig = wechat_sign_rsa_sha256(
+        &wechat_canonical_sign_message(&wx_ts, "wx_nonce_365", &wx_body),
+        &rsa_priv,
+    )
+    .expect("sign wx");
+    let (st_wwh, _, _) = http_req_full(
+        &router,
+        "POST",
+        "/api/v1/billing/webhooks/wechat",
+        &[
+            ("wechatpay-timestamp", &wx_ts),
+            ("wechatpay-nonce", "wx_nonce_365"),
+            ("wechatpay-signature", &wx_sig),
+        ],
+        Some(wx_body.into_bytes()),
+    )
+    .await;
+    assert_eq!(st_wwh, StatusCode::OK);
+    let (_, sum_after) =
+        http_json(&router, "GET", "/api/v1/billing/summary", Some(&tok), None).await;
+    assert_eq!(sum_after["plan_tier"].as_str(), Some("go_plus"));
+    let dur = sum_after["subscription"]["current_period_end_ms"].as_i64().unwrap()
+        - sum_after["subscription"]["current_period_start_ms"].as_i64().unwrap();
+    assert_eq!(dur, 365 * DAY_MS);
+
+    // 3. Credit-balance 90-day time pass (5% discount: $28.50)
+    state
+        .db
+        .billing_credit_workspace(
+            &ws_id,
+            UserId(uid),
+            "topup",
+            30 * MICROS_PER_USD,
+            0,
+            Some("credit_pass_topup"),
+            None,
+            "Extra $30",
+        )
+        .unwrap();
+    let (st_cp, cp_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/billing/checkout/subscription",
+        Some(&tok),
+        Some(json!({ "plan_id": "go", "rail": "credit", "duration_days": 90 })),
+    )
+    .await;
+    assert_eq!(st_cp, StatusCode::OK, "credit 90d pass: {cp_val}");
+    assert_eq!(cp_val["total_micros"].as_i64(), Some(28_500_000));
+    assert_eq!(
+        state.db.billing_get_workspace(&ws_id).unwrap().unwrap().credit_balance_micros,
+        11_500_000
+    );
+}
+
+#[tokio::test]
+async fn v214_billing_landing_pages_xss_escaping_and_portal_fallback() {
+    let _env_write = ENV_RWLOCK.write().await;
+    let _env = ScopedEnvVars::set(&[("STRIPE_SECRET_KEY", None)]);
+    let (_dir, _state, router) = boot_test_server();
+
+    let xss_cases = [
+        ("/billing/success?order_id=%3Cscript%3Ealert(1)%3C/script%3E", "&lt;script&gt;", "fabushi://billing/success"),
+        ("/billing/cancel?order_id=%22%3E%3Cimg%20src=x%20onerror=alert(1)%3E", "&quot;&gt;&lt;img", "fabushi://billing/cancel"),
+        ("/billing/portal?workspace_id=%3Csvg%20onload=alert(1)%3E", "&lt;svg", "fabushi://billing/portal"),
+    ];
+    for (uri, expected_escaped, expected_deeplink) in xss_cases {
+        let (st, hdrs, bytes) = http_req_full(&router, "GET", uri, &[], None).await;
+        assert_eq!(st, StatusCode::OK, "landing page {uri}");
+        assert!(hdrs.get("content-type").unwrap().to_str().unwrap().contains("text/html"));
+        assert_eq!(hdrs.get("x-frame-options").unwrap().to_str().unwrap(), "DENY");
+        assert!(hdrs
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("default-src 'none'"));
+        let html = String::from_utf8(bytes).expect("utf8 html");
+        assert!(!html.contains("<script>"), "raw script tag leaked in {uri}");
+        assert!(!html.contains("<img "), "raw img tag leaked in {uri}");
+        assert!(!html.contains("<svg "), "raw svg tag leaked in {uri}");
+        assert!(html.contains(expected_escaped), "missing escaped payload in {uri}");
+        assert!(html.contains(expected_deeplink), "missing deeplink in {uri}");
+    }
+
+    // POST /api/v1/billing/portal without STRIPE_SECRET_KEY gracefully falls back to /billing/portal!
+    let (_uid, tok) = register_user(&router, "v214_portal_user").await;
+    let (st_p, p_val) = http_json(&router, "POST", "/api/v1/billing/portal", Some(&tok), None).await;
+    assert_eq!(st_p, StatusCode::OK, "portal fallback: {p_val}");
+    assert!(p_val["url"].as_str().unwrap_or("").contains("/billing/portal?workspace_id="));
+}
+
+#[tokio::test]
+async fn v214_billing_sweeper_expires_reservations_renews_credits_and_downgrades() {
+    let _env_read = ENV_RWLOCK.read().await;
+    let (_dir, state, router) = boot_test_server();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    // User 1: active Go + stale Go reservation that must expire and release reserved_ppm
+    let (u1, tok1) = register_user(&router, "v214_sweep_res_user").await;
+    let ws1 = personal_workspace_id(UserId(u1));
+    state.db.billing_ensure_personal_workspace(UserId(u1), "u1").unwrap();
+    state.db.billing_credit_workspace(&ws1, UserId(u1), "topup", 20 * MICROS_PER_USD, 0, Some("sw1"), None, "sw1").unwrap();
+    http_json(&router, "POST", "/api/v1/billing/subscription/pay-with-credit", Some(&tok1), Some(json!({ "plan_id": "go" }))).await;
+    state
+        .db
+        .billing_reserve_inference_quota(&ReserveQuotaRequest {
+            workspace_id: ws1.clone(),
+            user_id: UserId(u1),
+            api_key_id: None,
+            is_service_account: false,
+            request_id: "req_stale_sweep_1".to_string(),
+            model_id: "deepseek-v3.2".to_string(),
+            provider_id: "deepseek".to_string(),
+            preferred_source: Some(BillingSource::Go),
+            estimated_tokens: OpenCodeTokenBreakdown { input: 100_000, output: 50_000, ..Default::default() },
+            custom_cost_override: None,
+            reservation_ttl_ms: 5_000,
+            now_ms,
+        })
+        .expect("reserve stale go");
+
+    // User 2: credit-funded Go with enough funds -> auto-renews when period ends
+    let (u2, tok2) = register_user(&router, "v214_sweep_renew_user").await;
+    let ws2 = personal_workspace_id(UserId(u2));
+    state.db.billing_ensure_personal_workspace(UserId(u2), "u2").unwrap();
+    state.db.billing_credit_workspace(&ws2, UserId(u2), "topup", 25 * MICROS_PER_USD, 0, Some("sw2"), None, "sw2").unwrap();
+    http_json(&router, "POST", "/api/v1/billing/subscription/pay-with-credit", Some(&tok2), Some(json!({ "plan_id": "go" }))).await;
+
+    // User 3: canceled at period end -> downgrades to free once period passes
+    let (u3, tok3) = register_user(&router, "v214_sweep_cancel_user").await;
+    let ws3 = personal_workspace_id(UserId(u3));
+    state.db.billing_ensure_personal_workspace(UserId(u3), "u3").unwrap();
+    state.db.billing_credit_workspace(&ws3, UserId(u3), "topup", 10 * MICROS_PER_USD, 0, Some("sw3"), None, "sw3").unwrap();
+    http_json(&router, "POST", "/api/v1/billing/subscription/pay-with-credit", Some(&tok3), Some(json!({ "plan_id": "go" }))).await;
+    http_json(&router, "POST", "/api/v1/billing/subscription/cancel", Some(&tok3), Some(json!({ "immediate": false }))).await;
+
+    // User 4: credit-funded Go with $0 remaining -> enters grace_retry on sweep!
+    let (u4, tok4) = register_user(&router, "v214_sweep_grace_user").await;
+    let ws4 = personal_workspace_id(UserId(u4));
+    state.db.billing_ensure_personal_workspace(UserId(u4), "u4").unwrap();
+    state.db.billing_credit_workspace(&ws4, UserId(u4), "topup", 10 * MICROS_PER_USD, 0, Some("sw4"), None, "sw4").unwrap();
+    http_json(&router, "POST", "/api/v1/billing/subscription/pay-with-credit", Some(&tok4), Some(json!({ "plan_id": "go" }))).await;
+
+    // Sweep 1: 10 seconds later -> expires stale reservation only
+    let rep1 = gpui_telegram_server::billing_sweeper::run_billing_sweep_once(&state, now_ms + 10_000).await;
+    assert_eq!(rep1.expired_reservations, 1);
+
+    // Sweep 2: 31 days later -> renews u2, downgrades u3, puts u4 into grace_retry!
+    let future_31d = now_ms + 31 * DAY_MS;
+    let rep2 = gpui_telegram_server::billing_sweeper::run_billing_sweep_once(&state, future_31d).await;
+    assert!(rep2.subscriptions.renewed_workspaces.contains(&ws2));
+    assert!(rep2.subscriptions.downgraded_canceled_workspaces.contains(&ws3));
+    assert!(rep2.subscriptions.grace_retry_workspaces.contains(&ws4));
+
+    assert_eq!(state.db.billing_get_workspace(&ws2).unwrap().unwrap().credit_balance_micros, 5 * MICROS_PER_USD);
+    assert_eq!(state.db.billing_get_workspace(&ws3).unwrap().unwrap().plan_tier, BillingPlanId::Free);
+    assert!(!state.db.get_user_membership(UserId(u3)).unwrap().is_active);
+}
+
+#[tokio::test]
+async fn v214_admin_billing_ops_rbac_margin_analytics_grants_and_redeem_batch() {
+    let _env_write = ENV_RWLOCK.write().await;
+    let _env = ScopedEnvVars::set(&[("DEEPSEEK_API_KEY", Some("sk-secret-never-leak-admin"))]);
+    let (_dir, state, router) = boot_test_server();
+
+    let (normal_uid, normal_tok) = register_user(&router, "v214_normal_user").await;
+    let (admin_uid, admin_tok) = register_user(&router, "v214_admin_user").await;
+    let normal_ws = personal_workspace_id(UserId(normal_uid));
+
+    // Promote admin_uid to is_support = 1
+    state
+        .db
+        .pool()
+        .with_writer(|conn| {
+            conn.execute("UPDATE users SET is_support = 1 WHERE user_id = ?1", [admin_uid as i64])
+                .expect("promote admin");
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. Non-admin gets 403 on every admin route.
+    for (method, path, body) in [
+        ("GET", "/api/v1/admin/billing/overview", None),
+        ("GET", &format!("/api/v1/admin/billing/workspaces/{normal_ws}"), None),
+        ("POST", "/api/v1/admin/billing/grant-credits", Some(json!({ "user_id": normal_uid, "amount_usd_micros": 1_000_000 }))),
+        ("POST", "/api/v1/admin/billing/redeem-codes", Some(json!({ "count": 1, "plan_type": "go", "days": 30 }))),
+    ] {
+        let (st, _) = http_json(&router, method, path, Some(&normal_tok), body).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "non-admin must be 403 on {method} {path}");
+    }
+
+    // 2. Scoped API key belonging to admin ALSO gets 403 on admin routes.
+    let (_, ck) = http_json(
+        &router,
+        "POST",
+        "/api/v1/billing/api-keys",
+        Some(&admin_tok),
+        Some(json!({ "name": "Admin Key", "permission_level": "all" })),
+    )
+    .await;
+    let admin_api_key = ck["secret_once"].as_str().expect("admin api key");
+    let (st_ak, _) = http_json(&router, "GET", "/api/v1/admin/billing/overview", Some(admin_api_key), None).await;
+    assert_eq!(st_ak, StatusCode::FORBIDDEN);
+
+    // 3. Admin idempotent credit grant ($15)
+    let grant_body = json!({
+        "user_id": normal_uid,
+        "amount_usd_micros": 15 * MICROS_PER_USD,
+        "idempotency_key": "admin_grant_idem_001",
+        "description": "VIP onboarding credit"
+    });
+    let (st_g1, g1) = http_json(&router, "POST", "/api/v1/admin/billing/grant-credits", Some(&admin_tok), Some(grant_body.clone())).await;
+    assert_eq!(st_g1, StatusCode::OK, "grant 1: {g1}");
+    assert_eq!(g1["new_balance_micros"].as_i64(), Some(15 * MICROS_PER_USD));
+    let (st_g2, g2) = http_json(&router, "POST", "/api/v1/admin/billing/grant-credits", Some(&admin_tok), Some(grant_body)).await;
+    assert_eq!(st_g2, StatusCode::OK, "grant 2: {g2}");
+    assert_eq!(g2["new_balance_micros"].as_i64(), Some(15 * MICROS_PER_USD));
+
+    // 4. Admin batch redeem codes -> user redeems one
+    let (st_rc, rc) = http_json(
+        &router,
+        "POST",
+        "/api/v1/admin/billing/redeem-codes",
+        Some(&admin_tok),
+        Some(json!({ "count": 3, "plan_type": "go", "days": 30, "prefix": "VIP" })),
+    )
+    .await;
+    assert_eq!(st_rc, StatusCode::CREATED, "create codes: {rc}");
+    let codes = rc["codes"].as_array().expect("codes");
+    assert_eq!(codes.len(), 3);
+    let code0 = codes[0].as_str().unwrap();
+    assert!(code0.starts_with("VIP-"));
+    let (st_red, red_val) = http_json(&router, "POST", "/api/v1/billing/redeem", Some(&normal_tok), Some(json!({ "code": code0 }))).await;
+    assert_eq!(st_red, StatusCode::OK, "redeem generated code: {red_val}");
+    assert_eq!(red_val["granted_plan"].as_str(), Some("go"));
+
+    // 5. Record usage with upstream_cost_micros + caller_kind="bot_im" AND partial stream capture
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let r_bot = state
+        .db
+        .billing_reserve_inference_quota(&ReserveQuotaRequest {
+            workspace_id: normal_ws.clone(),
+            user_id: UserId(normal_uid),
+            api_key_id: None,
+            is_service_account: false,
+            request_id: "req_admin_bot_1".to_string(),
+            model_id: "claude-sonnet-4.5".to_string(),
+            provider_id: "anthropic".to_string(),
+            preferred_source: Some(BillingSource::Balance),
+            estimated_tokens: OpenCodeTokenBreakdown { input: 100_000, output: 10_000, ..Default::default() },
+            custom_cost_override: None,
+            reservation_ttl_ms: 60_000,
+            now_ms,
+        })
+        .unwrap();
+    state
+        .db
+        .billing_capture_inference_usage_with_meta(
+            &CaptureUsageRequest {
+                reservation_id: r_bot.reservation_id,
+                provider_response_id: "resp_admin_bot_1".to_string(),
+                api_key_id: None,
+                session_id: None,
+                provider_id: "anthropic".to_string(),
+                model_id: "claude-sonnet-4.5".to_string(),
+                tokens: OpenCodeTokenBreakdown { input: 100_000, output: 20_000, ..Default::default() }, // $0.60
+                custom_cost_override: None,
+                ttft_ms: Some(12),
+                duration_ms: Some(90),
+                now_ms: now_ms + 50,
+            },
+            Some(400_000), // $0.40 upstream cost -> $0.20 positive margin
+            "bot_im",
+        )
+        .unwrap();
+
+    let r_part = state
+        .db
+        .billing_reserve_inference_quota(&ReserveQuotaRequest {
+            workspace_id: normal_ws.clone(),
+            user_id: UserId(normal_uid),
+            api_key_id: None,
+            is_service_account: false,
+            request_id: "req_partial_stream_1".to_string(),
+            model_id: "claude-sonnet-4.5".to_string(),
+            provider_id: "anthropic".to_string(),
+            preferred_source: Some(BillingSource::Balance),
+            estimated_tokens: OpenCodeTokenBreakdown { input: 10_000, output: 10_000, ..Default::default() },
+            custom_cost_override: None,
+            reservation_ttl_ms: 60_000,
+            now_ms,
+        })
+        .unwrap();
+    let part_req = CaptureUsageRequest {
+        reservation_id: r_part.reservation_id,
+        provider_response_id: "resp_partial_stream_1".to_string(),
+        api_key_id: None,
+        session_id: None,
+        provider_id: "anthropic".to_string(),
+        model_id: "claude-sonnet-4.5".to_string(),
+        tokens: OpenCodeTokenBreakdown { input: 10_000, output: 5_000, ..Default::default() },
+        custom_cost_override: None,
+        ttft_ms: Some(10),
+        duration_ms: Some(40),
+        now_ms: now_ms + 60,
+    };
+    let p1 = state
+        .db
+        .billing_capture_partial_stream_usage(&part_req, Some(50_000), "gateway")
+        .unwrap();
+    assert!(p1.is_some());
+    // Second partial capture on already-captured reservation MUST return None (no double charge!)
+    let p2 = state
+        .db
+        .billing_capture_partial_stream_usage(&part_req, Some(50_000), "gateway")
+        .unwrap();
+    assert!(p2.is_none());
+
+    // 6. Admin overview & workspace inspection
+    let (st_ov, ov) = http_json(&router, "GET", "/api/v1/admin/billing/overview", Some(&admin_tok), None).await;
+    assert_eq!(st_ov, StatusCode::OK, "overview: {ov}");
+    assert!(ov["total_workspaces"].as_i64().unwrap() >= 1);
+    assert!(ov["active_subscriptions"].as_i64().unwrap() >= 1);
+    assert_eq!(ov["revenue_30d"]["upstream_cost_micros"].as_i64(), Some(450_000));
+    assert_eq!(ov["revenue_30d"]["usage_events_by_caller_kind"]["bot_im"].as_i64(), Some(1));
+    assert_eq!(ov["hosted_gateway"]["ready"].as_bool(), Some(true));
+    let ov_text = ov.to_string();
+    assert!(
+        !ov_text.contains("sk-secret-never-leak-admin"),
+        "admin overview MUST NEVER leak raw upstream API keys!"
+    );
+
+    let (st_ws, ws_val) = http_json(
+        &router,
+        "GET",
+        &format!("/api/v1/admin/billing/workspaces/{normal_ws}"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_ws, StatusCode::OK, "admin workspace inspect: {ws_val}");
+    assert!(!ws_val["credit_ledger"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn v214_byok_master_key_file_hardening_and_enriched_summary() {
+    let _env_write = ENV_RWLOCK.write().await;
+    let _env = ScopedEnvVars::set(&[
+        ("FABUSHI_BILLING_SECRET_KEY", None),
+        ("FABUSHI_VAULT_MASTER_KEY", None),
+        ("JWT_SECRET", None),
+        ("SERVER_SECRET_KEY", None),
+        ("FABUSHI_CNY_PER_USD_FEN", Some("720")),
+        ("DEEPSEEK_API_KEY", Some("sk-deepseek-summary-test")),
+    ]);
+
+    let (dir, state, router) = boot_test_server();
+    let (uid, tok) = register_user(&router, "v214_byok_key_user").await;
+    let ws_id = personal_workspace_id(UserId(uid));
+
+    // Enriched billing summary exposes available_rails, FX rate, hosted readiness, and free limits
+    let (st_sum, sum_val) = http_json(&router, "GET", "/api/v1/billing/summary", Some(&tok), None).await;
+    assert_eq!(st_sum, StatusCode::OK, "enriched summary: {sum_val}");
+    assert_eq!(sum_val["cny_per_usd_fen"].as_i64(), Some(720));
+    assert_eq!(sum_val["hosted_gateway_ready"].as_bool(), Some(true));
+    assert!(sum_val["hosted_models_count"].as_u64().unwrap_or(0) >= 1);
+    assert!(sum_val["available_rails"].as_array().unwrap().len() >= 5);
+    assert_eq!(sum_val["free_daily_requests_limit"].as_u64(), Some(50));
+
+    // Upsert BYOK provider with NO env secret -> auto-creates owner-only 0600 `<db_path>.byok.key`!
+    let (st_up, _) = http_json(
+        &router,
+        "POST",
+        "/api/v1/billing/byok-providers",
+        Some(&tok),
+        Some(json!({
+            "slug": "secure-openai",
+            "provider_kind": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "api_key_secret": "sk-real-secret-value-999",
+            "models": ["gpt-5"],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st_up, StatusCode::CREATED);
+
+    let key_file = dir.path().join("billing_e2e.db.byok.key");
+    assert!(key_file.exists(), "expected sibling 0600 key file at {}", key_file.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "BYOK master key file must have 0600 permissions");
+    }
+
+    let decrypted = state
+        .db
+        .billing_get_byok_provider_with_secret(&ws_id, "secure-openai")
+        .expect("decrypt with key file")
+        .expect("provider exists");
+    assert_eq!(decrypted.api_key_secret, "sk-real-secret-value-999");
+
+    // Corrupting the key file MUST fail closed (Err), never fall back to static key or raw ciphertext!
+    std::fs::write(&key_file, b"corrupted").expect("corrupt key file");
+    let err = state
+        .db
+        .billing_get_byok_provider_with_secret(&ws_id, "secure-openai");
+    assert!(err.is_err(), "corrupted BYOK key file MUST fail closed");
+}
+
+fn parse_form_pairs(body: &str) -> HashMap<String, String> {
+    url::form_urlencoded::parse(body.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn v214_stripe_redirect_url_sanitization_and_wechat_client_option() {
+    let _env_write = ENV_RWLOCK.write().await;
+    let (stripe_base, stripe_rec) = spawn_mock_stripe_server().await;
+    let _env = ScopedEnvVars::set(&[
+        ("STRIPE_SECRET_KEY", Some("sk_test_v214_redirect_wechat")),
+        ("STRIPE_API_BASE", Some(&stripe_base)),
+        ("STRIPE_FORCE_UPSTREAM", Some("true")),
+    ]);
+
+    let (_dir, _state, router) = boot_test_server();
+    let (_uid, tok) = register_user(&router, "v214_stripe_san_user").await;
+
+    // 1. One-time credit top-up with non-HTTP(S) deep-link redirect URLs (`fabushi://...`) MUST
+    //    fall back to server landing pages AND pass `payment_method_options[wechat_pay][client]=web`.
+    let (st_topup, topup_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/billing/checkout/credits",
+        Some(&tok),
+        Some(json!({
+            "amount_usd_micros": 10 * MICROS_PER_USD,
+            "rail": "stripe",
+            "success_url": "fabushi://billing/success",
+            "cancel_url": "fabushi://billing/cancel"
+        })),
+    )
+    .await;
+    assert_eq!(st_topup, StatusCode::OK, "stripe credits: {topup_val}");
+    let topup_order_id = topup_val["order_id"].as_str().expect("topup order_id");
+    {
+        let bodies = stripe_rec.form_bodies.lock().expect("lock");
+        let params = parse_form_pairs(bodies.last().expect("captured credits form"));
+        assert_eq!(params.get("mode").map(String::as_str), Some("payment"));
+        assert_eq!(
+            params.get("success_url").map(String::as_str),
+            Some(format!("https://billing.fabushi.test/billing/success?order_id={topup_order_id}").as_str()),
+            "custom scheme success_url must fall back to server HTTP(S) landing page"
+        );
+        assert_eq!(
+            params.get("cancel_url").map(String::as_str),
+            Some(format!("https://billing.fabushi.test/billing/cancel?order_id={topup_order_id}").as_str()),
+            "custom scheme cancel_url must fall back to server HTTP(S) landing page"
+        );
+        assert_eq!(params.get("payment_method_types[2]").map(String::as_str), Some("alipay"));
+        assert_eq!(params.get("payment_method_types[3]").map(String::as_str), Some("wechat_pay"));
+        assert_eq!(
+            params
+                .get("payment_method_options[wechat_pay][client]")
+                .map(String::as_str),
+            Some("web"),
+            "one-time Stripe checkout with wechat_pay MUST pass payment_method_options[wechat_pay][client]=web"
+        );
+    }
+
+    // 2. Malicious / credentialed URLs also fall back cleanly.
+    let (st_bad, bad_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/billing/checkout/subscription",
+        Some(&tok),
+        Some(json!({
+            "plan_id": "go",
+            "rail": "stripe",
+            "duration_days": 30,
+            "success_url": "javascript:alert(1)",
+            "cancel_url": "https://user:pass@evil.example/cancel"
+        })),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::OK, "stripe sanitized pass: {bad_val}");
+    let bad_order_id = bad_val["order_id"].as_str().expect("bad order_id");
+    {
+        let bodies = stripe_rec.form_bodies.lock().expect("lock");
+        let params = parse_form_pairs(bodies.last().expect("captured sanitized form"));
+        assert_eq!(
+            params.get("success_url").map(String::as_str),
+            Some(format!("https://billing.fabushi.test/billing/success?order_id={bad_order_id}").as_str())
+        );
+        assert_eq!(
+            params.get("cancel_url").map(String::as_str),
+            Some(format!("https://billing.fabushi.test/billing/cancel?order_id={bad_order_id}").as_str())
+        );
+        assert_eq!(
+            params
+                .get("payment_method_options[wechat_pay][client]")
+                .map(String::as_str),
+            Some("web")
+        );
+    }
+
+    // 3. Valid HTTP(S) URLs (including Stripe's `{CHECKOUT_SESSION_ID}` placeholder) are preserved
+    //    verbatim, and recurring subscriptions MUST NOT send wechat_pay options.
+    let (st_ok, ok_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/billing/checkout/subscription",
+        Some(&tok),
+        Some(json!({
+            "plan_id": "go",
+            "rail": "stripe",
+            "success_url": "https://app.fabushi.example/ok?session_id={CHECKOUT_SESSION_ID}",
+            "cancel_url": "http://localhost:3000/cancel"
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "stripe valid http urls: {ok_val}");
+    {
+        let bodies = stripe_rec.form_bodies.lock().expect("lock");
+        let params = parse_form_pairs(bodies.last().expect("captured sub form"));
+        assert_eq!(params.get("mode").map(String::as_str), Some("subscription"));
+        assert_eq!(
+            params.get("success_url").map(String::as_str),
+            Some("https://app.fabushi.example/ok?session_id={CHECKOUT_SESSION_ID}")
+        );
+        assert_eq!(
+            params.get("cancel_url").map(String::as_str),
+            Some("http://localhost:3000/cancel")
+        );
+        assert!(!params.contains_key("payment_method_options[wechat_pay][client]"));
+    }
+}
+
+#[tokio::test]
+async fn v214_expired_order_status_transitions_cleanly_and_still_allows_late_webhook() {
+    let _env_write = ENV_RWLOCK.write().await;
+    let _env = ScopedEnvVars::set(&[
+        ("STRIPE_SECRET_KEY", Some("sk_test_v214_expiry")),
+        ("STRIPE_WEBHOOK_SECRET", Some("whsec_v214_expiry")),
+        ("STRIPE_API_BASE", None),
+        ("STRIPE_FORCE_UPSTREAM", Some("false")),
+    ]);
+
+    let (_dir, state, router) = boot_test_server();
+    let (uid, tok) = register_user(&router, "v214_expired_order_user").await;
+    let ws_id = personal_workspace_id(UserId(uid));
+
+    let (st_co, co_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/billing/checkout/credits",
+        Some(&tok),
+        Some(json!({ "amount_usd_micros": 10 * MICROS_PER_USD, "rail": "stripe" })),
+    )
+    .await;
+    assert_eq!(st_co, StatusCode::OK, "checkout: {co_val}");
+    let order_id = co_val["order_id"].as_str().expect("order_id").to_string();
+    let total_cents = (co_val["total_micros"].as_i64().unwrap() + 5_000) / 10_000;
+    let order_path = format!("/api/v1/billing/orders/{order_id}");
+
+    // Before due_at_ms passes, order reports "open".
+    let (st1, ord1) = http_json(&router, "GET", &order_path, Some(&tok), None).await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(ord1["status"].as_str(), Some("open"));
+
+    // Expire the invoice's due_at_ms into the past.
+    let expired_at = chrono::Utc::now().timestamp_millis() - 1_000;
+    state
+        .db
+        .pool()
+        .with_writer(|conn| {
+            conn.execute(
+                "UPDATE billing_invoices SET due_at_ms = ?1 WHERE order_id = ?2",
+                rusqlite::params![expired_at, &order_id],
+            )
+            .expect("backdate due_at_ms");
+            Ok(())
+        })
+        .unwrap();
+
+    // Polling order status MUST return "expired" and lazily persist it in SQLite.
+    let (st2, ord2) = http_json(&router, "GET", &order_path, Some(&tok), None).await;
+    assert_eq!(st2, StatusCode::OK, "expired poll: {ord2}");
+    assert_eq!(ord2["status"].as_str(), Some("expired"));
+    assert_eq!(ord2["expires_at_ms"].as_i64(), Some(expired_at));
+    let db_inv = state
+        .db
+        .billing_get_invoice_by_order_id(&order_id)
+        .unwrap()
+        .expect("invoice exists");
+    assert_eq!(db_inv.status, "expired");
+
+    // A late verified payment webhook on an expired order MUST still fulfill the customer's payment.
+    let wh_body = json!({
+        "id": "evt_v214_late_expired_paid",
+        "type": "checkout.session.completed",
+        "data": {
+            "object": {
+                "id": "cs_late_paid_1",
+                "client_reference_id": order_id,
+                "payment_status": "paid",
+                "amount_total": total_cents,
+                "currency": "usd",
+                "metadata": { "workspace_id": ws_id }
+            }
+        }
+    })
+    .to_string();
+    let now_secs = chrono::Utc::now().timestamp();
+    let sig = sign_stripe_signature("whsec_v214_expiry", now_secs, wh_body.as_bytes())
+        .expect("sign stripe");
+    let (st_wh, _, _) = http_req_full(
+        &router,
+        "POST",
+        "/api/v1/billing/webhooks/stripe",
+        &[
+            ("stripe-signature", &sig),
+            ("content-type", "application/json"),
+        ],
+        Some(wh_body.into_bytes()),
+    )
+    .await;
+    assert_eq!(st_wh, StatusCode::OK);
+
+    let (st3, ord3) = http_json(&router, "GET", &order_path, Some(&tok), None).await;
+    assert_eq!(st3, StatusCode::OK);
+    assert_eq!(ord3["status"].as_str(), Some("paid"));
+    assert_eq!(
+        state
+            .db
+            .billing_get_workspace(&ws_id)
+            .unwrap()
+            .unwrap()
+            .credit_balance_micros,
+        10 * MICROS_PER_USD
+    );
+}
+
+#[test]
+fn v214_atomic_byok_key_file_creation_concurrent_race_safety() {
+    use gpui_telegram_server::db::billing_store::load_or_create_byok_key_file;
+    use std::sync::Barrier;
+
+    let dir = tempfile::Builder::new()
+        .prefix("byok_atomic_race_")
+        .tempdir_in(std::env::temp_dir())
+        .expect("create tempdir");
+
+    const ROUNDS: usize = 8;
+    const THREADS: usize = 12;
+
+    for round in 0..ROUNDS {
+        let key_path = dir.path().join(format!("race_{round}.db.byok.key"));
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let p = key_path.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                load_or_create_byok_key_file(&p)
+            }));
+        }
+
+        let mut results = Vec::with_capacity(THREADS);
+        for h in handles {
+            let key = h
+                .join()
+                .expect("worker thread did not panic")
+                .expect("concurrent load_or_create_byok_key_file must never fail with 0-byte read");
+            results.push(key);
+        }
+
+        let winning_key = results[0];
+        for k in &results[1..] {
+            assert_eq!(
+                *k, winning_key,
+                "every concurrent caller in round {round} must observe the exact same winning key"
+            );
+        }
+
+        let raw = std::fs::read(&key_path).expect("read winning key file");
+        assert_eq!(raw.len(), 64, "winning key file must be complete 64-byte hex");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "winning key file must remain 0600");
+        }
+
+        // Follow-up load must return the exact same key without overwriting.
+        assert_eq!(load_or_create_byok_key_file(&key_path).unwrap(), winning_key);
+    }
+
+    // Verify no orphaned `.tmp.*` sibling files were left behind.
+    let leftover_temps: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read tempdir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(
+        leftover_temps.is_empty(),
+        "expected zero leftover temp files, found: {leftover_temps:?}"
+    );
+}
+
+

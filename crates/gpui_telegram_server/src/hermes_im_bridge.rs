@@ -3646,6 +3646,444 @@ impl PlatformImBridge for ServerPlatformImBridge {
     }
 }
 
+// ============================================================================
+// Server-Side Bot & Community Feed Metered Hosted Inference Fallback
+// ============================================================================
+
+/// Outcome of routing a server-hosted bot turn through Fabushi Cloud's metered hosted pool
+/// when the user has no personal BYOK provider configured (or selected first-party `"fabushi"`).
+pub(crate) enum HostedBotTurnOutcome {
+    Completed(crate::routes::magpie_api::HostedInternalTurnResult),
+    BillingRejected {
+        status: axum::http::StatusCode,
+        code: &'static str,
+        message: String,
+        buttons: Vec<Vec<gpui_telegram_agent::hermes::commands::InlineActionButton>>,
+    },
+    UpstreamFailed(String),
+    NotConfigured,
+}
+
+/// Returns `true` when `user_router` has no external personal BYOK provider (either unconfigured
+/// or pointing at first-party `"fabushi"`) and the server has a configured [`HostedRoutingPool`].
+pub(crate) fn should_use_hosted_bot_fallback(
+    user_router: &gpui_telegram_agent::hermes::providers::ProviderRouter,
+    prompt: &str,
+    skip_slash_commands: bool,
+) -> bool {
+    if !skip_slash_commands && prompt.trim_start().starts_with('/') {
+        return false;
+    }
+    let active_pid = user_router.active_info().0;
+    let needs_hosted =
+        user_router.needs_provider_selection() || active_pid.eq_ignore_ascii_case("fabushi");
+    if !needs_hosted {
+        return false;
+    }
+    fabushi_subscription::routing::HostedRoutingPool::from_env().is_ready()
+}
+
+/// Selects the best routable hosted catalog model and workspace ID for `user_id`'s current plan
+/// (`Free`, `Go`/`GoPlus`/`GoTeam`, or prepaid `Credits`).
+pub(crate) fn select_hosted_fallback_for_user(
+    state: &AppState,
+    user_id: UserId,
+    requested_model: Option<&str>,
+    prefer_free_only: bool,
+) -> Option<(String, String)> {
+    use fabushi_subscription::catalog::{lookup_model, model_catalog};
+    use fabushi_subscription::routing::HostedRoutingPool;
+
+    let pool = HostedRoutingPool::from_env();
+    if !pool.is_ready() {
+        return None;
+    }
+
+    let username = state
+        .db
+        .get_user(user_id)
+        .ok()
+        .flatten()
+        .and_then(|u| u.username)
+        .unwrap_or_else(|| format!("user_{}", user_id.0));
+    let ws = state
+        .db
+        .billing_ensure_personal_workspace(user_id, &username)
+        .ok()?;
+
+    let has_go = ws.plan_tier.is_go_plan();
+    let has_funds = ws.credit_balance_micros > 0 || ws.invoiced_billing;
+
+    if !prefer_free_only {
+        if let Some(req_raw) = requested_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("hermes-local-v1"))
+        {
+            if let Some(entry) = lookup_model(req_raw) {
+                if pool.supports_model(&entry.model_id) {
+                    let entitled = entry.is_free || (has_go && entry.included_in_go) || has_funds;
+                    if entitled {
+                        return Some((ws.workspace_id, entry.model_id));
+                    }
+                }
+            }
+        }
+    }
+
+    let catalog = model_catalog();
+    let find_first_routable = |preferred: &[&str]| -> Option<String> {
+        for cand in preferred {
+            if pool.supports_model(cand) {
+                return Some((*cand).to_string());
+            }
+        }
+        None
+    };
+
+    if !prefer_free_only && has_go {
+        if let Some(m) = find_first_routable(&["deepseek-v3.2", "qwen3-coder-plus", "glm-4.5"]) {
+            return Some((ws.workspace_id, m));
+        }
+        if let Some(entry) = catalog
+            .iter()
+            .find(|e| e.included_in_go && pool.supports_model(&e.model_id))
+        {
+            return Some((ws.workspace_id, entry.model_id.clone()));
+        }
+    }
+
+    if !prefer_free_only && has_funds {
+        if let Some(m) = find_first_routable(&[
+            "deepseek-v3.2",
+            "fabushi-free-coder",
+            "gpt-5",
+            "claude-sonnet-4.5",
+        ]) {
+            return Some((ws.workspace_id, m));
+        }
+    }
+
+    if let Some(m) = find_first_routable(&[
+        "fabushi-free-coder",
+        "fabushi/free-fast",
+        "deepseek-v4.1-flash-free",
+        "big-pickle",
+        "mimo-v2.6-flash-free",
+    ]) {
+        return Some((ws.workspace_id, m));
+    }
+    if let Some(entry) = catalog
+        .iter()
+        .find(|e| e.is_free && pool.supports_model(&e.model_id))
+    {
+        return Some((ws.workspace_id, entry.model_id.clone()));
+    }
+
+    // Last resort: if pool only routes paid models and caller explicitly requested or has a target.
+    if !prefer_free_only {
+        if let Some(entry) = catalog.iter().find(|e| pool.supports_model(&e.model_id)) {
+            return Some((ws.workspace_id, entry.model_id.clone()));
+        }
+    }
+    None
+}
+
+/// Formats a structured [`BillingRejection`] into a clear, actionable bot message + inline buttons.
+pub(crate) fn format_billing_rejection_for_bot(
+    rej: &crate::db::billing_store::BillingRejection,
+) -> (
+    axum::http::StatusCode,
+    &'static str,
+    String,
+    Vec<Vec<gpui_telegram_agent::hermes::commands::InlineActionButton>>,
+) {
+    use crate::db::billing_store::BillingRejection;
+    use axum::http::StatusCode;
+    use gpui_telegram_agent::hermes::commands::InlineActionButton;
+
+    let action_row = vec![
+        InlineActionButton {
+            text: "💎 账单与订阅 (Fabushi Go)".to_string(),
+            callback_data: "hermes:open_billing".to_string(),
+            url: None,
+        },
+        InlineActionButton {
+            text: "⚙️ 配置个人 AI 供应商".to_string(),
+            callback_data: "hermes:open_ai_providers".to_string(),
+            url: None,
+        },
+    ];
+
+    match rej {
+        BillingRejection::FreeLimitExceeded { resets_at, .. } => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "provider.free-limit",
+            format!(
+                "⚠️ **Fabushi 免费额度已达今日上限（429）**\n\n预计重置时间：`{resets_at}`\n你可以升级 **Fabushi Go** 订阅、充值 Credits，或在设置中绑定个人 AI 供应商继续对话。"
+            ),
+            vec![action_row],
+        ),
+        BillingRejection::GoLimitExceeded {
+            limit_name,
+            resets_at,
+            ..
+        } => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "provider.go-limit",
+            format!(
+                "⚠️ **Fabushi Go 额度窗口（{limit_name}）已达上限（429）**\n\n预计重置时间：`{resets_at}`\n可在账单中心开启 **超额用量 (Extra Usage)** 自动使用 Credits 续航，或切换至免费模型继续使用。"
+            ),
+            vec![action_row],
+        ),
+        BillingRejection::InsufficientFunds { .. } => (
+            StatusCode::PAYMENT_REQUIRED,
+            "insufficient_funds",
+            "⚠️ **账户 Credits 余额不足（402）**\n\n请前往账单中心充值 Credits 或开通 Fabushi Go 订阅，也可配置个人 AI 供应商（BYOK）。".to_string(),
+            vec![action_row],
+        ),
+        BillingRejection::PolicyBudgetExceeded { resets_at, .. } => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "policy_budget_exceeded",
+            format!(
+                "⚠️ **工作区预算策略已达月度上限（429）**\n\n预计重置时间：`{resets_at}`。请联系工作区管理员调整预算限额。"
+            ),
+            vec![action_row],
+        ),
+        BillingRejection::EntitlementRequired { reason } => (
+            StatusCode::FORBIDDEN,
+            "EntitlementError",
+            format!("⚠️ **当前套餐权限不足**：{reason}"),
+            vec![action_row],
+        ),
+        BillingRejection::Database(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "billing_db_error",
+            format!("⚠️ **计费服务暂时不可用**：{msg}"),
+            Vec::new(),
+        ),
+    }
+}
+
+/// Executes a server-hosted bot chat turn through Fabushi Cloud's metered hosted routing pool
+/// (`caller_kind = "bot_im"`), loading recent Hermes session history, streaming text/thinking
+/// deltas via `stream_tx`, and persisting both user and assistant messages upon completion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_hosted_bot_fallback_turn(
+    state: &AppState,
+    target_engine: &gpui_telegram_agent::hermes::HermesEngine,
+    user_id: UserId,
+    chat_id: Option<ChatId>,
+    bot_user_id: Option<UserId>,
+    session_id_opt: Option<String>,
+    requested_model: Option<&str>,
+    system_prompt: Option<String>,
+    user_prompt: &str,
+    images: &[gpui_telegram_agent::hermes::HermesImageAttachment],
+    stream_tx: Option<tokio::sync::mpsc::Sender<gpui_telegram_agent::hermes::providers::ProviderStreamEvent>>,
+) -> HostedBotTurnOutcome {
+    use crate::routes::magpie_api::{HostedInternalTurnError, execute_hosted_internal_turn};
+    use fabushi_harness::gateway::{
+        UnifiedImageAttachment, UnifiedMessage, UnifiedRequest, UnifiedRole,
+    };
+    use gpui_telegram_agent::hermes::state_db::{AppendMessageRequest, CreateSessionRequest};
+
+    let Some((workspace_id, chosen_model)) =
+        select_hosted_fallback_for_user(state, user_id, requested_model, false)
+    else {
+        return HostedBotTurnOutcome::NotConfigured;
+    };
+
+    let mut messages: Vec<UnifiedMessage> = Vec::new();
+    if let Some(ref sid) = session_id_opt {
+        if let Ok(history) = target_engine.store().get_messages(sid, Some(16)) {
+            for rec in history {
+                let role = match rec.role.trim().to_ascii_lowercase().as_str() {
+                    "assistant" => UnifiedRole::Assistant,
+                    "system" => UnifiedRole::System,
+                    _ => UnifiedRole::User,
+                };
+                if !rec.content.trim().is_empty() {
+                    messages.push(UnifiedMessage {
+                        role,
+                        content: rec.content,
+                        name: None,
+                        tool_call_id: None,
+                        tool_calls: Vec::new(),
+                        reasoning: rec.reasoning,
+                        images: Vec::new(),
+                        audio: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    messages.push(UnifiedMessage {
+        role: UnifiedRole::User,
+        content: user_prompt.to_string(),
+        name: None,
+        tool_call_id: None,
+        tool_calls: Vec::new(),
+        reasoning: None,
+        images: images
+            .iter()
+            .map(|img| UnifiedImageAttachment {
+                mime_type: img.mime_type.clone(),
+                data_base64: img.data_base64.clone(),
+                filename: img.filename.clone(),
+            })
+            .collect(),
+        audio: Vec::new(),
+    });
+
+    let unified = UnifiedRequest {
+        model: chosen_model.clone(),
+        system_prompt: system_prompt.unwrap_or_default(),
+        messages,
+        tools: Vec::new(),
+        temperature: None,
+        max_tokens: None,
+        thinking_budget_tokens: None,
+        stream: stream_tx.is_some(),
+    };
+
+    match execute_hosted_internal_turn(
+        state,
+        &workspace_id,
+        user_id,
+        session_id_opt.clone(),
+        unified,
+        None,
+        "bot_im",
+        stream_tx,
+    )
+    .await
+    {
+        Ok(res) => {
+            if let Some(sid) = session_id_opt {
+                let _ = target_engine.store().create_session(CreateSessionRequest {
+                    id: Some(sid.clone()),
+                    chat_id: chat_id.map(|c| c.0),
+                    bot_id: bot_user_id.map(|b| b.0.to_string()),
+                    source: Some("fabushi_hosted_bot".to_string()),
+                    model: Some(chosen_model),
+                    api_mode: Some("chat_completions".to_string()),
+                    title: None,
+                    parent_session_id: None,
+                    branch_from_seq: None,
+                    system_prompt_hash: None,
+                    active_toolsets: None,
+                    metadata: None,
+                });
+                let now_ms = Utc::now().timestamp_millis();
+                let _ = target_engine.store().append_message(AppendMessageRequest {
+                    id: None,
+                    session_id: sid.clone(),
+                    role: "user".to_string(),
+                    content: user_prompt.to_string(),
+                    reasoning: None,
+                    tool_calls_json: None,
+                    tool_call_id: None,
+                    tool_name: None,
+                    token_count: res.unified.usage.input_tokens as i64,
+                    created_at: Some(now_ms),
+                });
+                let _ = target_engine.store().append_message(AppendMessageRequest {
+                    id: None,
+                    session_id: sid,
+                    role: "assistant".to_string(),
+                    content: res.unified.content.clone(),
+                    reasoning: res.unified.reasoning.clone(),
+                    tool_calls_json: None,
+                    tool_call_id: None,
+                    tool_name: None,
+                    token_count: res.unified.usage.output_tokens as i64,
+                    created_at: Some(now_ms + 1),
+                });
+            }
+            HostedBotTurnOutcome::Completed(res)
+        }
+        Err(HostedInternalTurnError::NotConfigured) => HostedBotTurnOutcome::NotConfigured,
+        Err(HostedInternalTurnError::BillingRejected(rej)) => {
+            let (status, code, message, buttons) = format_billing_rejection_for_bot(&rej);
+            HostedBotTurnOutcome::BillingRejected {
+                status,
+                code,
+                message,
+                buttons,
+            }
+        }
+        Err(HostedInternalTurnError::Upstream { message, .. }) => {
+            HostedBotTurnOutcome::UpstreamFailed(message)
+        }
+    }
+}
+
+/// Attempts a metered hosted reply for a community feed bot (`caller_kind = "feed"`) when the
+/// server has no legacy global provider configured. Strictly limited to curated free models
+/// (`prefer_free_only = true`, `BillingSource::Free`) and degrades cleanly to `None` if
+/// unconfigured, unowned, or quota-exhausted.
+pub(crate) async fn try_hosted_feed_bot_reply(
+    state: &AppState,
+    actor_user_id: UserId,
+    model_hint: Option<&str>,
+    system_prompt: Option<&str>,
+    prompt: &str,
+) -> Option<String> {
+    use crate::routes::magpie_api::execute_hosted_internal_turn;
+    use fabushi_harness::gateway::{UnifiedMessage, UnifiedRequest, UnifiedRole};
+    use gpui_telegram_proto::BillingSource;
+
+    if actor_user_id.0 == 0 {
+        return None;
+    }
+
+    let (workspace_id, chosen_model) =
+        select_hosted_fallback_for_user(state, actor_user_id, model_hint, true)?;
+
+    let unified = UnifiedRequest {
+        model: chosen_model,
+        system_prompt: system_prompt.unwrap_or_default().to_string(),
+        messages: vec![UnifiedMessage {
+            role: UnifiedRole::User,
+            content: prompt.to_string(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            images: Vec::new(),
+            audio: Vec::new(),
+        }],
+        tools: Vec::new(),
+        temperature: Some(0.7),
+        max_tokens: Some(320),
+        thinking_budget_tokens: None,
+        stream: false,
+    };
+
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        execute_hosted_internal_turn(
+            state,
+            &workspace_id,
+            actor_user_id,
+            None,
+            unified,
+            Some(BillingSource::Free),
+            "feed",
+            None,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(res)) => {
+            let text = res.unified.content.trim().to_string();
+            (!text.is_empty()).then_some(text)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

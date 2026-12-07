@@ -999,6 +999,28 @@ impl FabushiBotHost {
         None
     }
 
+    /// Returns all cached per-user isolated bot engines strictly scoped to `user_id`
+    /// (optionally filtered by `bot_user_id`), never returning another user's isolated engine.
+    pub fn user_engines_for_user(
+        &self,
+        user_id: u64,
+        bot_user_id: Option<i64>,
+    ) -> Vec<(i64, Arc<HermesEngine>)> {
+        if user_id == 0 {
+            return Vec::new();
+        }
+        let Ok(user_engines) = self.user_bot_engines.read() else {
+            return Vec::new();
+        };
+        user_engines
+            .iter()
+            .filter(|((uid, bid), _)| {
+                *uid == user_id && bot_user_id.is_none_or(|target| target == *bid)
+            })
+            .map(|((_, bid), engine)| (*bid, Arc::clone(engine)))
+            .collect()
+    }
+
     pub fn engine_for_session(
         &self,
         bot_user_id: Option<i64>,

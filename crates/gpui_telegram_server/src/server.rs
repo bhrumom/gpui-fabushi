@@ -312,6 +312,8 @@ pub struct AppState {
     pub marketplace_oauth_broker: Arc<crate::routes::marketplace::MarketplaceOAuthBroker>,
     pub atproto: Arc<crate::atproto_bridge::AtprotoStack>,
     pub billing_actor_signer: Arc<fabushi_subscription::actor_jwt::ActorJwtSigner>,
+    pub hosted_upstream_health: Arc<fabushi_subscription::routing::UpstreamHealthTracker>,
+    pub billing_sweeper_started: Arc<std::sync::atomic::AtomicBool>,
     pub oauth_attempts: Arc<fabushi_harness::gateway::OAuthAttemptManager>,
     pub wellknown_registry: Arc<fabushi_harness::gateway::WellKnownRegistry>,
     pub integrations_runtime: Arc<crate::routes::integrations_api::IntegrationsRuntime>,
@@ -414,6 +416,8 @@ impl AppState {
         mut config: ServerConfig,
         db: Arc<crate::db::ServerDatabase>,
     ) -> Result<Self, String> {
+        db.billing_ensure_schema_extensions()
+            .map_err(|e| format!("Failed ensuring billing v2.14.0 schema extensions: {e}"))?;
         if std::env::var("GPUI_OFFLINE_TEST").as_deref() == Ok("1") {
             config.allow_deterministic_bot_fallback = true;
         }
@@ -1249,6 +1253,10 @@ impl AppState {
             ),
             atproto,
             billing_actor_signer,
+            hosted_upstream_health: Arc::new(
+                fabushi_subscription::routing::UpstreamHealthTracker::new(),
+            ),
+            billing_sweeper_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             oauth_attempts,
             wellknown_registry,
             integrations_runtime,
@@ -1636,6 +1644,8 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
     // Register ATProto -> Legacy Community projector and spawn Jetstream AI Bot runner ONCE
     crate::atproto_bridge::projector::register_legacy_jetstream_projector(&state);
     crate::atproto_bridge::bot_runner::spawn_jetstream_bot_runner(&state);
+    // Spawn lightweight BillingSweeper daemon ONCE per AppState (60s reservation expiry, 15m renewal sweep)
+    crate::billing_sweeper::spawn_billing_sweeper(&state);
 
     let max_upload = state.config.max_upload_bytes.max(1024 * 1024);
 
@@ -1652,6 +1662,8 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .merge(routes::im_parity::router())
         .merge(routes::link_preview::router())
         .merge(routes::billing::router())
+        .merge(routes::billing_pages::router())
+        .merge(routes::billing_admin::router())
         .merge(routes::integrations_api::router())
         .merge(routes::hermes_opencode::router())
         .merge(routes::magpie_api::inference_router())

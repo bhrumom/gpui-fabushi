@@ -37,10 +37,12 @@ pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
         description_zh: "发布士官方订阅与云端额度，免配置即开即用",
         description_en: "First-party Fabushi Cloud & Go subscription — zero setup, ready out of the box",
         default_models: &[
-            "gpt-5.4",
-            "claude-sonnet-4-6",
+            "deepseek-v3.2",
+            "qwen3-coder-plus",
+            "claude-sonnet-4.5",
+            "gpt-5",
             "gemini-2.5-pro",
-            "deepseek-chat",
+            "fabushi-free-coder",
         ],
     },
     OpenBotBuiltInProviderDef {

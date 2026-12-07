@@ -3769,7 +3769,7 @@ impl AppShell {
                     );
                     return;
                 }
-                let (plan_id, rail, seat_count, currency) =
+                let (plan_id, rail, seat_count, currency, duration_days) =
                     self.settings_router.update(cx, |sr, scx| {
                         let sb = sr.ensure_billing(scx);
                         let b = sb.read(scx);
@@ -3787,6 +3787,7 @@ impl AppShell {
                             (chosen_plan == BillingPlanId::GoTeam)
                                 .then_some(b.team_seat_count.max(2)),
                             b.currency.clone(),
+                            b.selected_duration.duration_days(),
                         )
                     });
                 let checkout_req = CheckoutRequest {
@@ -3798,6 +3799,7 @@ impl AppShell {
                     success_url: None,
                     cancel_url: None,
                     idempotency_key: Some(format!("sub-{}", uuid::Uuid::new_v4())),
+                    duration_days,
                 };
                 self.open_billing_center(BillingCenterTab::Plans, cx);
                 self.spawn_authed_shell_fut(
@@ -3854,8 +3856,20 @@ impl AppShell {
                         }
                         match order_res {
                             Ok(order) => {
+                                let has_qr = order
+                                    .qr_code_url
+                                    .as_deref()
+                                    .is_some_and(|u| !u.trim().is_empty());
                                 let mut opened_browser = false;
-                                if let Some(raw_url) = order.checkout_url.as_deref() {
+                                if has_qr {
+                                    let order_clone = order.clone();
+                                    s.settings_router.update(cx, |sr, scx| {
+                                        let sb = sr.ensure_billing(scx);
+                                        sb.update(scx, |b, bcx| {
+                                            b.activate_qr_checkout_and_poll(order_clone, bcx);
+                                        });
+                                    });
+                                } else if let Some(raw_url) = order.checkout_url.as_deref() {
                                     let trimmed = raw_url.trim();
                                     let lower = trimmed.to_ascii_lowercase();
                                     if (lower.starts_with("http://") || lower.starts_with("https://"))
@@ -3864,6 +3878,13 @@ impl AppShell {
                                     {
                                         opened_browser = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(&validated).is_ok();
                                     }
+                                    let oid = order.order_id.clone();
+                                    s.settings_router.update(cx, |sr, scx| {
+                                        let sb = sr.ensure_billing(scx);
+                                        sb.update(scx, |b, _| {
+                                            b.pending_external_checkout_order_id = Some(oid);
+                                        });
+                                    });
                                 }
                                 let is_zh = s.active_lang_id().starts_with("zh");
                                 let msg = if opened_browser {
@@ -4230,8 +4251,11 @@ impl AppShell {
         self.session_go_limit_tray.update(cx, |tray, tcx| {
             tray.extra_usage_enabled = extra_usage_enabled;
             tray.credit_balance_micros = credit_balance_micros;
-            if extra_usage_enabled && credit_balance_micros > 0 {
+            if (extra_usage_enabled && credit_balance_micros > 0)
+                || (tray.is_insufficient_funds && credit_balance_micros > 0)
+            {
                 tray.visible = false;
+                tray.is_insufficient_funds = false;
             }
             tcx.notify();
         });
@@ -4241,6 +4265,12 @@ impl AppShell {
                     let _ = panel.on_paid_provider_connected();
                     pcx.notify();
                 }
+            });
+        }
+        if let Some(ref dlg) = self.usage_dialog {
+            dlg.update(cx, |d, dcx| {
+                d.apply_billing_summary_snapshot(credit_balance_micros, extra_usage_enabled);
+                dcx.notify();
             });
         }
         let formatted_balance = format_usd_micros(credit_balance_micros);
@@ -4256,6 +4286,172 @@ impl AppShell {
                     wcx.notify();
                 }
             });
+        }
+    }
+
+    /// Intercepts `429 provider.go-limit`, `429 provider.free-limit`, and `402 insufficient_funds`
+    /// errors from Fabushi Cloud inference turns and surfaces the corresponding composer tray
+    /// (`SessionGoLimitTray` or `SessionFreeLimitPanel`) with 1-click recovery actions.
+    pub fn intercept_fabushi_quota_error(&mut self, err: &str, cx: &mut Context<Self>) -> bool {
+        use crate::views::composer::limit_tray::{
+            FabushiQuotaErrorKind, classify_fabushi_quota_error,
+        };
+        let Some(kind) = classify_fabushi_quota_error(err) else {
+            return false;
+        };
+        let (credit_balance_micros, extra_usage_enabled) = self
+            .settings_router
+            .read(cx)
+            .settings_billing
+            .as_ref()
+            .map(|sb| {
+                let b = sb.read(cx);
+                (b.credit_balance_micros, b.extra_usage_enabled)
+            })
+            .unwrap_or((0, false));
+        match kind {
+            FabushiQuotaErrorKind::GoLimit {
+                window_name,
+                resets_at_ms,
+            } => {
+                self.session_go_limit_tray.update(cx, |tray, tcx| {
+                    tray.show_go_limit(
+                        window_name,
+                        resets_at_ms,
+                        extra_usage_enabled,
+                        credit_balance_micros,
+                    );
+                    tcx.notify();
+                });
+                self.refresh_live_billing_center(cx);
+            }
+            FabushiQuotaErrorKind::InsufficientFunds { detail } => {
+                self.session_go_limit_tray.update(cx, |tray, tcx| {
+                    tray.show_insufficient_funds(credit_balance_micros, detail);
+                    tcx.notify();
+                });
+                self.refresh_live_billing_center(cx);
+            }
+            FabushiQuotaErrorKind::FreeLimit {
+                retry_after_ms,
+                reason,
+            } => {
+                let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                self.session_free_limit_panel.update(cx, |panel, pcx| {
+                    let _ = panel.on_free_limit_hit(now_ms, retry_after_ms, reason);
+                    pcx.notify();
+                });
+                self.refresh_live_billing_center(cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// Handles server-pushed `UpdateEvent::BotActivityChanged` frames carrying
+    /// `state = "billing_updated:<reason>"` without ever polluting any chat typing indicator.
+    pub fn handle_ws_billing_updated_event(
+        &mut self,
+        state: &str,
+        detail: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let reason = state
+            .strip_prefix("billing_updated:")
+            .unwrap_or(state)
+            .trim();
+        let parsed_detail = detail
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        let order_id = parsed_detail
+            .as_ref()
+            .and_then(|v| v.get("order_id").and_then(serde_json::Value::as_str))
+            .map(str::to_string);
+        let plan_label = parsed_detail
+            .as_ref()
+            .and_then(|v| v.get("plan_tier").and_then(serde_json::Value::as_str))
+            .map(str::to_string);
+        let new_balance = parsed_detail
+            .as_ref()
+            .and_then(|v| v.get("credit_balance_micros").and_then(serde_json::Value::as_i64));
+
+        if let Some(ref oid) = order_id {
+            self.settings_router.update(cx, |sr, scx| {
+                if let Some(sb) = sr.settings_billing.clone() {
+                    sb.update(scx, |b, bcx| {
+                        if b.last_checkout
+                            .as_ref()
+                            .is_some_and(|c| c.order_id == *oid)
+                        {
+                            b.mark_active_checkout_paid(oid);
+                            bcx.notify();
+                        }
+                    });
+                }
+            });
+        }
+
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let toast = match (plan_label.as_deref(), new_balance) {
+            (Some(plan), Some(bal)) => {
+                let bal_str = format_usd_micros(bal);
+                if is_zh {
+                    format!("订阅与额度已实时更新：{plan} · 余额 {bal_str}")
+                } else {
+                    format!("Billing updated: {plan} · Balance {bal_str}")
+                }
+            }
+            _ if reason.contains("paid")
+                || reason.contains("stripe")
+                || reason.contains("alipay")
+                || reason.contains("wechat")
+                || reason.contains("redeem") =>
+            {
+                tr_str(
+                    self.active_lang_id(),
+                    "支付已完成，订阅方案与额度已实时到账！",
+                    "Payment confirmed — subscription and credits are live!",
+                )
+                .to_string()
+            }
+            _ => tr_str(
+                self.active_lang_id(),
+                "订阅与账单状态已实时同步",
+                "Billing & subscription state synced",
+            )
+            .to_string(),
+        };
+        self.show_non_chat_toast(toast, 3400, cx);
+        self.refresh_live_billing_center(cx);
+        if let Some(ref dlg) = self.usage_dialog {
+            dlg.update(cx, |d, dcx| d.refresh_from_server(dcx));
+        }
+        cx.notify();
+    }
+
+    /// Refreshes live billing state when the desktop window regains OS focus after an external
+    /// browser checkout (e.g. Stripe Checkout / Billing Portal) or while viewing Billing settings.
+    pub fn on_window_activated_billing_refresh(&mut self, cx: &mut Context<Self>) {
+        if !self.is_authenticated || self.session_sync.session_token.is_none() {
+            return;
+        }
+        let has_pending_checkout = self
+            .settings_router
+            .read(cx)
+            .settings_billing
+            .as_ref()
+            .is_some_and(|sb| sb.read(cx).has_pending_external_checkout());
+        let viewing_billing = self.active_panel == ActiveWorkspacePanel::Settings
+            && matches!(
+                self.settings_router.read(cx).settings_section,
+                SettingsSectionType::Billing
+                    | SettingsSectionType::Premium
+                    | SettingsSectionType::Credits
+            );
+        if has_pending_checkout || viewing_billing {
+            self.refresh_live_billing_center(cx);
+            if let Some(ref dlg) = self.usage_dialog {
+                dlg.update(cx, |d, dcx| d.refresh_from_server(dcx));
+            }
         }
     }
 
@@ -4292,9 +4488,10 @@ impl AppShell {
                 let plans = client.get_plans().await.ok();
                 let keys = client.list_api_keys().await.ok().map(|r| r.api_keys);
                 let budgets = client.list_budgets().await.ok().map(|r| r.budgets);
-                (summary, plans, keys, budgets)
+                let hosted_models = client.list_hosted_models().await.ok();
+                (summary, plans, keys, budgets, hosted_models)
             },
-            |shell, (summary_opt, plans_opt, keys_opt, budgets_opt), cx| {
+            |shell, (summary_opt, plans_opt, keys_opt, budgets_opt, hosted_models_opt), cx| {
                 shell.settings_router.update(cx, |sr, scx| {
                     let sb = sr.ensure_billing(scx);
                     sb.update(scx, |b, bcx| {
@@ -4309,6 +4506,16 @@ impl AppShell {
                         }
                         if let Some(ref budgets) = budgets_opt {
                             b.apply_budgets(budgets.clone());
+                        }
+                        if let Some(ref hm) = hosted_models_opt {
+                            if summary_opt.is_none() {
+                                b.hosted_gateway_ready = Some(hm.hosted_gateway_ready);
+                                b.hosted_models_count = hm
+                                    .models
+                                    .iter()
+                                    .filter(|m| m.available)
+                                    .count() as u32;
+                            }
                         }
                         bcx.notify();
                     });
@@ -4353,6 +4560,51 @@ impl AppShell {
                         }
                     }
                 });
+                if summary_opt.is_some() || hosted_models_opt.is_some() {
+                    let base_url = shell.client.http_client.base_url.clone();
+                    let snap = crate::views::app_shell::shell_magpie_sync::update_cached_fabushi_hosted_snapshot(
+                        &base_url,
+                        shell.session_sync.user_id,
+                        |s| {
+                            if let Some(ref summary) = summary_opt {
+                                s.plan_tier = Some(summary.plan_tier);
+                                s.credit_balance_micros = summary.credit_balance_micros;
+                                s.extra_usage_enabled = summary.extra_usage_enabled;
+                                s.hosted_gateway_ready = Some(summary.hosted_gateway_ready);
+                                if summary.hosted_models_count > 0 {
+                                    s.hosted_models_count = summary.hosted_models_count;
+                                }
+                                s.free_daily_used = summary.free_daily_requests_used;
+                                s.free_daily_limit = summary.free_daily_requests_limit;
+                            }
+                            if let Some(ref hm) = hosted_models_opt {
+                                if s.plan_tier.is_none() {
+                                    s.plan_tier = hm.plan_tier;
+                                }
+                                s.hosted_gateway_ready = Some(hm.hosted_gateway_ready);
+                                let mut ids = Vec::new();
+                                let mut tiers = std::collections::BTreeMap::new();
+                                for m in &hm.models {
+                                    tiers.insert(
+                                        m.model_id.to_ascii_lowercase(),
+                                        m.tier.clone(),
+                                    );
+                                    if m.available {
+                                        ids.push(m.model_id.clone());
+                                    }
+                                }
+                                if !ids.is_empty() {
+                                    s.hosted_models_count = ids.len() as u32;
+                                    s.model_ids = ids;
+                                }
+                                if !tiers.is_empty() {
+                                    s.model_tiers = tiers;
+                                }
+                            }
+                        },
+                    );
+                    shell.sync_fabushi_cloud_snapshot_to_views(snap, cx);
+                }
                 if let Some(ref summary) = summary_opt {
                     shell.sync_live_billing_summary_to_shell(
                         summary.plan_tier.is_go_plan(),
@@ -4425,6 +4677,7 @@ impl AppShell {
                 provider_id,
                 model_id,
             } => {
+                let active_chat_id = self.stage.read(cx).active_chat_id;
                 self.stage.update(cx, |st, scx| {
                     st.active_model_label = model_id.clone();
                     st.session_hud.model_label = model_id.clone();
@@ -4436,6 +4689,12 @@ impl AppShell {
                         dcx.notify();
                     });
                 }
+                self.switch_active_settings_model(
+                    Some(provider_id),
+                    model_id.clone(),
+                    active_chat_id,
+                    cx,
+                );
                 let msg = if self.active_lang_id().starts_with("zh") {
                     format!("已切换默认模型至 {model_id}")
                 } else {

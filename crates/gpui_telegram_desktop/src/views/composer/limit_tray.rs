@@ -19,6 +19,7 @@ use crate::theme::assets::{IconName, tg_icon_rgba};
 use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::settings::sections::settings_billing::format_usd_micros;
 use fabushi_subscription::catalog::model_catalog;
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_client::BillingClient;
 use opencode_core::{
@@ -88,16 +89,162 @@ pub fn format_countdown_ms(remaining_ms: u64, is_zh: bool) -> String {
     }
 }
 
+/// Classified Fabushi Cloud metered inference quota/billing error surfaced to composer trays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FabushiQuotaErrorKind {
+    /// `429 provider.go-limit`: Go 5-hour rolling, weekly, or monthly allowance exhausted.
+    GoLimit {
+        window_name: String,
+        resets_at_ms: Option<u64>,
+    },
+    /// `402 insufficient_funds`: prepaid credit balance insufficient or credit-only frontier model.
+    InsufficientFunds { detail: Option<String> },
+    /// `429 provider.free-limit`: free daily fair-use allowance exhausted.
+    FreeLimit {
+        retry_after_ms: Option<u64>,
+        reason: Option<String>,
+    },
+}
+
+fn extract_u64_after_markers(haystack: &str, markers: &[&str]) -> Option<u64> {
+    let lower = haystack.to_ascii_lowercase();
+    for marker in markers {
+        if let Some(idx) = lower.find(marker) {
+            let tail = &haystack[idx + marker.len()..];
+            let digits: String = tail
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(val) = digits.parse::<u64>() {
+                if val > 0 {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_rfc3339_resets_at_ms(haystack: &str) -> Option<u64> {
+    let lower = haystack.to_ascii_lowercase();
+    for marker in ["\"resetsat\"", "\"resets_at\"", "resetsat", "resets_at"] {
+        if let Some(idx) = lower.find(marker) {
+            let tail = &haystack[idx + marker.len()..];
+            if let Some(start) = tail.find("20") {
+                let candidate: String = tail[start..]
+                    .chars()
+                    .take_while(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '.' | '+' | 'T' | 'Z')
+                    })
+                    .collect();
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&candidate) {
+                    let ms = dt.timestamp_millis();
+                    if ms > 0 {
+                        return Some(ms as u64);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses an inference error string into a structured [`FabushiQuotaErrorKind`] for composer trays.
+pub fn classify_fabushi_quota_error(err: &str) -> Option<FabushiQuotaErrorKind> {
+    let trimmed = err.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    if lower.contains("provider.go-limit")
+        || lower.contains("provider_go_limit")
+        || lower.contains("go_limit_exceeded")
+        || (lower.contains("429") && (lower.contains("go-limit") || lower.contains("go allowance")))
+    {
+        let window_name = if lower.contains("monthly") || lower.contains("每月") {
+            "monthly".to_string()
+        } else if lower.contains("weekly") || lower.contains("每周") {
+            "weekly".to_string()
+        } else {
+            "rolling".to_string()
+        };
+        let resets_at_ms = extract_u64_after_markers(
+            trimmed,
+            &["\"resets_at_ms\"", "resets_at_ms=", "resets_at_ms:"],
+        )
+        .or_else(|| extract_rfc3339_resets_at_ms(trimmed))
+        .or_else(|| {
+            extract_u64_after_markers(trimmed, &["\"retry_after_ms\"", "retry_after_ms"])
+                .map(|delta| {
+                    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                    now_ms.saturating_add(delta)
+                })
+        });
+        return Some(FabushiQuotaErrorKind::GoLimit {
+            window_name,
+            resets_at_ms,
+        });
+    }
+
+    if lower.contains("provider.free-limit")
+        || lower.contains("provider_free_limit")
+        || lower.contains("free_limit_exceeded")
+        || (lower.contains("429")
+            && (lower.contains("free-limit")
+                || lower.contains("free daily")
+                || lower.contains("免费额度")))
+    {
+        let retry_after_ms = extract_u64_after_markers(
+            trimmed,
+            &["\"retry_after_ms\"", "retry_after_ms=", "retry_after_ms:"],
+        )
+        .or_else(|| {
+            extract_u64_after_markers(
+                trimmed,
+                &["\"retry_after\"", "retry-after:", "retry_after="],
+            )
+            .map(|secs| secs.saturating_mul(1_000))
+        });
+        return Some(FabushiQuotaErrorKind::FreeLimit {
+            retry_after_ms,
+            reason: Some(trimmed.chars().take(220).collect()),
+        });
+    }
+
+    if lower.contains("insufficient_funds")
+        || lower.contains("insufficient_credits")
+        || lower.contains("insufficient credits")
+        || lower.contains("payment_required")
+        || lower.contains("payment required")
+        || lower.contains("http 402")
+        || lower.contains("status 402")
+        || lower.contains("(402)")
+        || lower.contains("credit_balance_exhausted")
+        || lower.contains("额度不足")
+    {
+        return Some(FabushiQuotaErrorKind::InsufficientFunds {
+            detail: Some(trimmed.chars().take(220).collect()),
+        });
+    }
+
+    None
+}
+
 /// Non-blocking inline composer tray shown when a Fabushi Go allowance window (`rolling`,
-/// `weekly`, or `monthly`) returns `429 provider.go-limit`.
+/// `weekly`, or `monthly`) returns `429 provider.go-limit` or when prepaid credit balance
+/// returns `402 insufficient_funds`.
 pub struct SessionGoLimitTray {
     pub visible: bool,
+    pub is_insufficient_funds: bool,
     pub limit_window_name: String,
     pub resets_at_ms: Option<u64>,
     pub extra_usage_enabled: bool,
     pub credit_balance_micros: i64,
     pub free_fallback_model_id: String,
     pub is_enabling_extra_usage: bool,
+    pub detail_override: Option<String>,
     pub error_message: Option<String>,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
@@ -119,12 +266,14 @@ impl SessionGoLimitTray {
     pub fn new(palette: TdesktopThemePalette, language_id: &str) -> Self {
         Self {
             visible: false,
+            is_insufficient_funds: false,
             limit_window_name: "rolling".to_string(),
             resets_at_ms: None,
             extra_usage_enabled: false,
             credit_balance_micros: 0,
             free_fallback_model_id: DEFAULT_FREE_FALLBACK_MODEL_ID.to_string(),
             is_enabling_extra_usage: false,
+            detail_override: None,
             error_message: None,
             palette,
             language_id: language_id.to_string(),
@@ -144,16 +293,35 @@ impl SessionGoLimitTray {
         credit_balance_micros: i64,
     ) {
         self.visible = true;
+        self.is_insufficient_funds = false;
         self.limit_window_name = limit_window_name.into();
         self.resets_at_ms = resets_at_ms;
         self.extra_usage_enabled = extra_usage_enabled;
         self.credit_balance_micros = credit_balance_micros;
+        self.detail_override = None;
+        self.error_message = None;
+    }
+
+    /// Surfaces the non-blocking inline tray for `402 insufficient_funds` (depleted credits or
+    /// pay-as-you-go frontier model without sufficient prepaid balance).
+    pub fn show_insufficient_funds(
+        &mut self,
+        credit_balance_micros: i64,
+        detail: Option<String>,
+    ) {
+        self.visible = true;
+        self.is_insufficient_funds = true;
+        self.resets_at_ms = None;
+        self.credit_balance_micros = credit_balance_micros;
+        self.detail_override = detail.filter(|d| !d.trim().is_empty());
         self.error_message = None;
     }
 
     /// Non-blocking dismissal so the user can keep composing or switch models freely.
     pub fn dismiss(&mut self) {
         self.visible = false;
+        self.is_insufficient_funds = false;
+        self.detail_override = None;
         self.error_message = None;
     }
 
@@ -196,7 +364,7 @@ impl SessionGoLimitTray {
         let model_id = self.free_fallback_model_id.clone();
         self.visible = false;
         cx.emit(LimitTrayEvent::SwitchToFreeModel {
-            provider_id: "fabushi-free".to_string(),
+            provider_id: "fabushi".to_string(),
             model_id,
         });
         cx.notify();
@@ -225,7 +393,30 @@ impl Render for SessionGoLimitTray {
                 format!(" · {}", format_countdown_ms(rem, is_zh))
             })
             .unwrap_or_default();
-        let subtitle = if !self.extra_usage_enabled {
+        let headline = if self.is_insufficient_funds {
+            tr_str(
+                &lang,
+                "预充额度不足 (402 insufficient_funds)",
+                "Insufficient Credits (402 insufficient_funds)",
+            )
+        } else {
+            tr_str(
+                &lang,
+                "Go 限额提醒 (provider.go-limit)",
+                "Go Quota Limit Reached (provider.go-limit)",
+            )
+        };
+        let subtitle = if self.is_insufficient_funds {
+            format!(
+                "{} ({})",
+                tr_str(
+                    &lang,
+                    "当前工作区预充额度不足以执行该模型 — 去充值/升级或切换至免费模型继续",
+                    "Workspace credit balance is insufficient — top up/upgrade or switch to a free model",
+                ),
+                format_usd_micros(self.credit_balance_micros)
+            )
+        } else if !self.extra_usage_enabled {
             format!(
                 "{} ({window_desc}{reset_suffix})",
                 tr_str(
@@ -246,40 +437,102 @@ impl Render for SessionGoLimitTray {
             )
         };
 
-        let primary_cta = if !self.extra_usage_enabled {
-            div()
-                .px(px(12.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(ob.surface_light())
-                .text_size(px(pal.scaled_px(12.0)))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ob.text_on_light())
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.enable_extra_usage(cx);
+        let show_extra_usage_btn = !self.is_insufficient_funds && !self.extra_usage_enabled;
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0));
+
+        if show_extra_usage_btn {
+            actions = actions.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(ob.surface_light())
+                    .text_size(px(pal.scaled_px(12.0)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ob.text_on_light())
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.enable_extra_usage(cx);
+                        }),
+                    )
+                    .child(if self.is_enabling_extra_usage {
+                        tr_str(&lang, "开启中…", "Enabling…")
+                    } else {
+                        tr_str(&lang, "开启超额用量 Extra Usage", "Turn on Extra Usage")
                     }),
-                )
-                .child(tr_str(&lang, "开启超额用量", "Turn on Extra Usage"))
+            );
+        }
+
+        actions = actions
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(if show_extra_usage_btn {
+                        ob.bg_control()
+                    } else {
+                        ob.surface_light()
+                    })
+                    .text_size(px(pal.scaled_px(12.0)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if show_extra_usage_btn {
+                        ob.text_primary()
+                    } else {
+                        ob.text_on_light()
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.emit(LimitTrayEvent::OpenBillingTopUp);
+                        }),
+                    )
+                    .child(tr_str(&lang, "去充值/升级", "Top Up / Upgrade")),
+            )
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(ob.bg_control())
+                    .text_size(px(pal.scaled_px(12.0)))
+                    .text_color(ob.text_primary())
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.switch_to_free_model(cx);
+                        }),
+                    )
+                    .child(tr_str(&lang, "切换免费模型", "Switch to free model")),
+            )
+            .child(
+                div()
+                    .p(px(5.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.dismiss();
+                            cx.emit(LimitTrayEvent::Dismissed);
+                            cx.notify();
+                        }),
+                    )
+                    .child(tg_icon_rgba(IconName::Close, 13.0, ob.text_muted())),
+            );
+
+        let border_col = if self.is_insufficient_funds {
+            ob.danger()
         } else {
-            div()
-                .px(px(12.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(ob.surface_light())
-                .text_size(px(pal.scaled_px(12.0)))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ob.text_on_light())
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_, _, _, cx| {
-                        cx.emit(LimitTrayEvent::OpenBillingTopUp);
-                    }),
-                )
-                .child(tr_str(&lang, "充值额度", "Top Up Credits"))
+            ob.warning()
         };
 
         div()
@@ -289,7 +542,7 @@ impl Render for SessionGoLimitTray {
             .rounded(px(12.0))
             .bg(ob.bg_surface_raised())
             .border_1()
-            .border_color(ob.warning())
+            .border_color(border_col)
             .flex()
             .flex_row()
             .items_center()
@@ -306,59 +559,24 @@ impl Render for SessionGoLimitTray {
                             .text_size(px(pal.scaled_px(12.5)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ob.text_primary())
-                            .child(tr_str(
-                                &lang,
-                                "Go 限额提醒 (provider.go-limit)",
-                                "Go Quota Limit Reached",
-                            )),
+                            .child(headline),
                     )
                     .child(
                         div()
                             .text_size(px(pal.scaled_px(11.5)))
                             .text_color(ob.text_muted())
                             .child(subtitle),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(primary_cta)
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(ob.bg_control())
-                            .text_size(px(pal.scaled_px(12.0)))
-                            .text_color(ob.text_primary())
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.switch_to_free_model(cx);
-                                }),
-                            )
-                            .child(tr_str(&lang, "切换免费模型", "Switch to free model")),
                     )
-                    .child(
-                        div()
-                            .p(px(5.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.dismiss();
-                                    cx.emit(LimitTrayEvent::Dismissed);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(tg_icon_rgba(IconName::Close, 13.0, ob.text_muted())),
-                    ),
+                    .when_some(self.error_message.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .text_size(px(pal.scaled_px(11.0)))
+                                .text_color(ob.danger())
+                                .child(err),
+                        )
+                    }),
             )
+            .child(actions)
             .into_any_element()
     }
 }
@@ -714,7 +932,7 @@ impl UnpaidFreeModelPicker {
             .into_iter()
             .map(|entry| FreeModelOption {
                 provider_id: if entry.is_free {
-                    "fabushi-free".to_string()
+                    "fabushi".to_string()
                 } else {
                     entry.vendor.clone()
                 },
@@ -918,5 +1136,54 @@ impl Render for UnpaidFreeModelPicker {
                 }),
             ))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[std::prelude::v1::test]
+    fn classify_fabushi_quota_error_handles_go_limit_free_limit_and_402() {
+        let go_err = r#"HTTP 429 (provider.go-limit): weekly allowance reached, resets_at_ms=1733600000000"#;
+        assert_eq!(
+            classify_fabushi_quota_error(go_err),
+            Some(FabushiQuotaErrorKind::GoLimit {
+                window_name: "weekly".to_string(),
+                resets_at_ms: Some(1_733_600_000_000),
+            })
+        );
+
+        let free_err = r#"HTTP 429 (provider.free-limit): daily fair-use limit hit, retry_after_ms=60000"#;
+        match classify_fabushi_quota_error(free_err) {
+            Some(FabushiQuotaErrorKind::FreeLimit {
+                retry_after_ms,
+                reason,
+            }) => {
+                assert_eq!(retry_after_ms, Some(60_000));
+                assert!(reason.is_some());
+            }
+            other => panic!("expected FreeLimit, got {other:?}"),
+        }
+
+        let funds_err = "PROVIDER_ERROR: HTTP 402 (insufficient_funds): workspace balance $0.00";
+        assert!(matches!(
+            classify_fabushi_quota_error(funds_err),
+            Some(FabushiQuotaErrorKind::InsufficientFunds { .. })
+        ));
+
+        assert_eq!(
+            classify_fabushi_quota_error("HTTP 500 internal server error"),
+            None
+        );
+
+        let mut tray = SessionGoLimitTray::default();
+        tray.show_insufficient_funds(0, Some("Balance $0.00".to_string()));
+        assert!(tray.visible);
+        assert!(tray.is_insufficient_funds);
+        assert!(tray.is_non_blocking());
+        tray.dismiss();
+        assert!(!tray.visible);
+        assert!(!tray.is_insufficient_funds);
     }
 }

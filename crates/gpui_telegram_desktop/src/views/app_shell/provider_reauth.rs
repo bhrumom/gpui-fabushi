@@ -11,7 +11,9 @@
 //!   `fabushi_harness::gateway::oauth::{start_device_authorization, poll_device_token_once, verify_copilot_entitlement}`.
 //! - **Google AI Ultra / Vertex / Gemini**: Native in-app OAuth2 PKCE S256 + RFC 9449 ES256 DPoP
 //!   loopback flow (or `IntegrationsClient` `google-ai-plan`).
-//! - **xAI SuperGrok / Fabushi Cloud / OpenCode Go**: Native RFC 8628 Device Flow via
+//! - **Fabushi Cloud / Go (`fabushi_cloud`)**: First-party zero-config authenticated session
+//!   (no broken external device flow) routed directly to `{server_base_url}/api/v1/inference/*`.
+//! - **xAI SuperGrok / OpenCode Go**: Native RFC 8628 Device Flow via
 //!   `IntegrationsClient` or direct device authorization endpoints.
 //! - **API Key / Local Providers**: Semantic recovery classification (`更新密钥` / `重试激活` / `刷新激活`).
 
@@ -23,10 +25,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fabushi_harness::gateway::oauth::{
     ANTHROPIC_OAUTH_TOKEN_URL, DeviceAuthRequest, DeviceCodeResponse, DeviceTokenPollOutcome,
-    DpopKeyPair, FABUSHI_CLI_CLIENT_ID, GITHUB_ACCESS_TOKEN_URL, GITHUB_API_BASE_URL,
-    GITHUB_COPILOT_CLIENT_ID, GITHUB_DEVICE_CODE_URL, GOOGLE_OAUTH_TOKEN_URL, LoopbackBindOptions,
-    OPENCODE_CLI_CLIENT_ID, OPENCODE_CONSOLE_DEFAULT_URL, PastedRedirectOutcome, PkceChallenge,
-    XAI_DEVICE_CODE_URL, XAI_DEVICE_SCOPE, XAI_TOKEN_URL, build_anthropic_oauth_authorize_url,
+    DpopKeyPair, GITHUB_ACCESS_TOKEN_URL, GITHUB_API_BASE_URL, GITHUB_COPILOT_CLIENT_ID,
+    GITHUB_DEVICE_CODE_URL, GOOGLE_OAUTH_TOKEN_URL, LoopbackBindOptions, OPENCODE_CLI_CLIENT_ID,
+    OPENCODE_CONSOLE_DEFAULT_URL, PastedRedirectOutcome, PkceChallenge, XAI_DEVICE_CODE_URL,
+    XAI_DEVICE_SCOPE, XAI_TOKEN_URL, build_anthropic_oauth_authorize_url,
     build_google_ai_plan_authorize_url, generate_oauth_state as generate_gateway_oauth_state,
     poll_device_token_once, start_device_authorization, start_loopback_listener,
     verify_copilot_entitlement,
@@ -217,7 +219,6 @@ pub fn classify_provider_recovery(
                 | SubscriptionKind::GeminiCodeAssist
                 | SubscriptionKind::Antigravity
                 | SubscriptionKind::GrokSuperGrok
-                | SubscriptionKind::FabushiCloud
                 | SubscriptionKind::OpenCodeGo
         )
     );
@@ -233,6 +234,56 @@ pub fn classify_provider_recovery(
             primary_cta_en: "Enable",
             cli_command_hint,
             prefer_open_editor: !is_subscription,
+            subscription_kind: sub_kind,
+        };
+    }
+
+    if sub_kind == Some(SubscriptionKind::FabushiCloud) {
+        if matches!(
+            code.as_str(),
+            "provider_not_configured" | "hosted_gateway_unconfigured"
+        ) || reason_lower.contains("hosted")
+            || reason_lower.contains("托管")
+            || reason_lower.contains("upstream")
+        {
+            return ProviderRecoveryPresentation {
+                tone: UnavailableBadgeTone::AuthError,
+                badge_zh: "未配置",
+                badge_en: "Not Configured",
+                supports_browser_relogin: false,
+                primary_cta_zh: "刷新状态",
+                primary_cta_en: "Refresh",
+                cli_command_hint: None,
+                prefer_open_editor: false,
+                subscription_kind: sub_kind,
+            };
+        }
+        if is_network {
+            return ProviderRecoveryPresentation {
+                tone: UnavailableBadgeTone::Network,
+                badge_zh: "无法连接",
+                badge_en: "Unreachable",
+                supports_browser_relogin: false,
+                primary_cta_zh: "重试激活",
+                primary_cta_en: "Retry",
+                cli_command_hint: None,
+                prefer_open_editor: false,
+                subscription_kind: sub_kind,
+            };
+        }
+        return ProviderRecoveryPresentation {
+            tone: if is_expired {
+                UnavailableBadgeTone::Expired
+            } else {
+                UnavailableBadgeTone::AuthError
+            },
+            badge_zh: if is_expired { "会话已过期" } else { "待激活" },
+            badge_en: if is_expired { "Session Expired" } else { "Inactive" },
+            supports_browser_relogin: false,
+            primary_cta_zh: "激活云端会话",
+            primary_cta_en: "Activate Cloud",
+            cli_command_hint: None,
+            prefer_open_editor: false,
             subscription_kind: sub_kind,
         };
     }
@@ -893,6 +944,30 @@ pub async fn run_codex_pkce_oauth_login(
     }
 }
 
+/// Resolves the canonical first-party Fabushi Cloud inference base URL from the active server URL.
+///
+/// Uses `/api/v1/inference/go/v1` when `use_go_endpoint` is true (active Go / Go Plus / Go Teams
+/// plans targeting Go-pool models) and `/api/v1/inference/openai/v1` otherwise.
+pub fn fabushi_cloud_inference_base_url(server_base_url: &str, use_go_endpoint: bool) -> String {
+    let raw = server_base_url.trim().trim_end_matches('/');
+    let base = if raw.is_empty() {
+        gpui_telegram_client::config::DEFAULT_SERVER_URL.trim_end_matches('/')
+    } else {
+        raw
+    };
+    if use_go_endpoint {
+        format!("{base}/api/v1/inference/go/v1")
+    } else {
+        format!("{base}/api/v1/inference/openai/v1")
+    }
+}
+
+/// Returns the canonical `x-fabushi-client` header value (`desktop/<version>`) sent on first-party
+/// Fabushi Cloud inference requests for free-tier attestation and telemetry.
+pub fn fabushi_desktop_client_header() -> String {
+    format!("desktop/{}", env!("CARGO_PKG_VERSION"))
+}
+
 /// Maps a [`SubscriptionKind`] to its canonical OpenCode v2 `(integration_id, method_id)` pair
 /// for [`IntegrationsClient`] OAuth / Device Flow initiation.
 pub fn native_integration_for_subscription_kind(
@@ -906,7 +981,7 @@ pub fn native_integration_for_subscription_kind(
         | SubscriptionKind::GeminiCodeAssist
         | SubscriptionKind::Antigravity => ("google-ai-plan", "google"),
         SubscriptionKind::GrokSuperGrok => ("xai", "device"),
-        SubscriptionKind::FabushiCloud => ("fabushi", "device"),
+        SubscriptionKind::FabushiCloud => ("fabushi", "session"),
         SubscriptionKind::OpenCodeGo => ("opencode-go", "device"),
     }
 }
@@ -958,6 +1033,14 @@ pub async fn run_integrations_client_oauth_reauth_with_policy(
 ) -> Result<ReauthSuccess, ReauthError> {
     if *cancel_rx.borrow() {
         return Err(ReauthError::Cancelled);
+    }
+    if kind == SubscriptionKind::FabushiCloud {
+        return Ok(ReauthSuccess {
+            kind: SubscriptionKind::FabushiCloud,
+            auth_file_path: None,
+            detail_zh: "已启用 Fabushi Cloud 官方云端会话（免配置）".to_string(),
+            detail_en: "Fabushi Cloud first-party session activated (zero-setup)".to_string(),
+        });
     }
     let is_remote = !fabushi_harness::gateway::is_loopback_server_url(&client.http().base_url);
     if is_remote && is_personal_consumer_oauth_kind(kind) && !allow_cloud_oauth_sync {
@@ -1732,26 +1815,18 @@ pub async fn run_interactive_subscription_reauth_in_dir(
             .await
         }
         SubscriptionKind::FabushiCloud => {
-            let base = gpui_telegram_client::config::DEFAULT_SERVER_URL.trim_end_matches('/');
-            let save_path = isolated_dir
-                .map(|d| d.join("fabushi_oauth.json"))
-                .unwrap_or_else(|| {
-                    home.join(".config")
-                        .join("fabushi")
-                        .join("fabushi_oauth.json")
-                });
-            run_generic_device_flow_login(
-                SubscriptionKind::FabushiCloud,
-                &format!("{base}/oauth/device/code"),
-                &format!("{base}/oauth/token"),
-                FABUSHI_CLI_CLIENT_ID,
-                Some("openid profile email"),
-                true,
-                &save_path,
-                cancel_rx,
-                timeout,
-            )
-            .await
+            if *cancel_rx.borrow() {
+                return Err(ReauthError::Cancelled);
+            }
+            // First-party Fabushi Cloud reuses the user's authenticated Fabushi session token
+            // directly against `{server_base_url}/api/v1/inference/openai/v1` (or `/go/v1`).
+            // Never call a nonexistent `/oauth/device/code` endpoint.
+            Ok(ReauthSuccess {
+                kind: SubscriptionKind::FabushiCloud,
+                auth_file_path: None,
+                detail_zh: "已启用 Fabushi Cloud 官方云端会话（免配置）".to_string(),
+                detail_en: "Fabushi Cloud first-party session activated (zero-setup)".to_string(),
+            })
         }
         SubscriptionKind::OpenCodeGo => {
             let base = OPENCODE_CONSOLE_DEFAULT_URL.trim_end_matches('/');
@@ -1785,4 +1860,53 @@ pub async fn run_interactive_subscription_reauth(
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<ReauthSuccess, ReauthError> {
     run_interactive_subscription_reauth_in_dir(kind, home, None, None, cancel_rx).await
+}
+
+#[cfg(test)]
+mod fabushi_zero_setup_tests {
+    use super::*;
+
+    #[test]
+    fn fabushi_cloud_maps_to_session_and_builds_inference_urls() {
+        assert_eq!(
+            native_integration_for_subscription_kind(SubscriptionKind::FabushiCloud),
+            ("fabushi", "session")
+        );
+        assert_eq!(
+            fabushi_cloud_inference_base_url("https://api.fabushi.ai/", false),
+            "https://api.fabushi.ai/api/v1/inference/openai/v1"
+        );
+        assert_eq!(
+            fabushi_cloud_inference_base_url("https://api.fabushi.ai", true),
+            "https://api.fabushi.ai/api/v1/inference/go/v1"
+        );
+        assert!(fabushi_desktop_client_header().starts_with("desktop/"));
+
+        let rec = classify_provider_recovery(
+            "fabushi",
+            Some("fabushi_cloud"),
+            true,
+            Some("provider_not_configured"),
+            Some("Hosted upstream API keys not configured"),
+        );
+        assert!(!rec.supports_browser_relogin);
+        assert_eq!(rec.badge_en, "Not Configured");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let res = rt.block_on(run_interactive_subscription_reauth_in_dir(
+            SubscriptionKind::FabushiCloud,
+            Path::new("/tmp"),
+            None,
+            None,
+            rx,
+        ));
+        assert!(
+            res.is_ok(),
+            "FabushiCloud must activate zero-setup session immediately without device flow"
+        );
+    }
 }

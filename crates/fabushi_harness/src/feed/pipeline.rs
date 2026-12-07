@@ -7,6 +7,10 @@ use chrono::Utc;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::feed::author::{
+    apply_author_identity_to_post, clean_opt_str, normalize_author_handle,
+    sanitize_author_avatar_url,
+};
 use crate::feed::generator::{
     FeedGenerationDriver, build_generation_prompts, build_repair_user_prompt,
     collect_grounded_url_sets, materialize_grounded_post, sanitize_manual_links,
@@ -14,8 +18,8 @@ use crate::feed::generator::{
 };
 use crate::feed::parser::{GeneratedPostDraft, parse_llm_post_payload};
 use crate::feed::types::{
-    FeedBrief, FeedContextGatherRequest, FeedDriverError, FeedEvent, FeedGenerationStage, FeedPost,
-    FeedTasteProfile, FeedTriggerKind,
+    FeedAuthorIdentity, FeedBrief, FeedContextGatherRequest, FeedDriverError, FeedEvent,
+    FeedGenerationStage, FeedPost, FeedTasteProfile, FeedTriggerKind,
 };
 use crate::memory::FabushiMemoryService;
 
@@ -56,6 +60,8 @@ pub(crate) async fn execute_generation_pipeline(
         stage: FeedGenerationStage::GatheringContext,
     });
 
+    let driver_author = driver.author_identity();
+
     if driver.prefers_fallback_generation() {
         let _ = events_tx.send(FeedEvent::GenerationProgress {
             trigger,
@@ -69,7 +75,11 @@ pub(crate) async fn execute_generation_pipeline(
                 });
                 let finish_ms = Utc::now().timestamp_millis();
                 return Ok(PipelineResult::Post(sanitize_fallback_post(
-                    post, trigger, top_rank, finish_ms,
+                    post,
+                    driver_author.as_ref(),
+                    trigger,
+                    top_rank,
+                    finish_ms,
                 )?));
             }
             None => {}
@@ -90,13 +100,19 @@ pub(crate) async fn execute_generation_pipeline(
                 });
                 let finish_ms = Utc::now().timestamp_millis();
                 return Ok(PipelineResult::Post(sanitize_fallback_post(
-                    post, trigger, top_rank, finish_ms,
+                    post,
+                    driver_author.as_ref(),
+                    trigger,
+                    top_rank,
+                    finish_ms,
                 )?));
             }
             return Err(FeedDriverError::Unavailable(orig_msg));
         }
         Err(err) => return Err(err),
     };
+
+    let effective_author = external.author.clone().or(driver_author);
 
     let (allowed_urls, allowed_images) =
         collect_grounded_url_sets(&external, &brief.brief_text, topic_instruction);
@@ -126,7 +142,11 @@ pub(crate) async fn execute_generation_pipeline(
                 });
                 let finish_ms = Utc::now().timestamp_millis();
                 return Ok(PipelineResult::Post(sanitize_fallback_post(
-                    post, trigger, top_rank, finish_ms,
+                    post,
+                    effective_author.as_ref(),
+                    trigger,
+                    top_rank,
+                    finish_ms,
                 )?));
             }
             return Err(FeedDriverError::Unavailable(orig_msg));
@@ -169,6 +189,7 @@ pub(crate) async fn execute_generation_pipeline(
         draft,
         &allowed_urls,
         &allowed_images,
+        effective_author.as_ref(),
         trigger,
         top_rank,
         finish_ms,
@@ -218,6 +239,7 @@ async fn decode_or_repair_draft(
 
 fn sanitize_fallback_post(
     mut post: FeedPost,
+    fallback_author: Option<&FeedAuthorIdentity>,
     trigger: FeedTriggerKind,
     top_rank: Option<i64>,
     now_ms: i64,
@@ -238,6 +260,17 @@ fn sanitize_fallback_post(
     if post.category.trim().is_empty() {
         post.category = "insight".to_string();
     }
+    post.author_bot_id = post.author_bot_id.filter(|&id| id > 0);
+    post.author_agent_id = clean_opt_str(post.author_agent_id.as_deref());
+    post.author_handle = normalize_author_handle(post.author_handle.as_deref());
+    post.author_avatar_shape = clean_opt_str(post.author_avatar_shape.as_deref());
+    post.author_avatar_color = clean_opt_str(post.author_avatar_color.as_deref());
+    post.author_avatar_url = sanitize_author_avatar_url(post.author_avatar_url.as_deref());
+    if post.author_bot_id.is_none() {
+        if let Some(author) = fallback_author {
+            apply_author_identity_to_post(&mut post, author);
+        }
+    }
     if post.author_name.trim().is_empty() {
         post.author_name = "Fabushi".to_string();
     }
@@ -252,6 +285,11 @@ fn sanitize_fallback_post(
     }
     post.is_read = false;
     post.is_liked = false;
+    post.is_bookmarked = false;
+    post.is_reposted = false;
+    post.like_count = 0;
+    post.reply_count = 0;
+    post.repost_count = 0;
     post.created_at_ms = now_ms;
     post.updated_at_ms = now_ms;
     post.deleted_at_ms = None;

@@ -328,6 +328,45 @@ impl FabushiHarnessService {
     pub fn feed_service(&self) -> &Arc<FabushiFeedService> {
         &self.feed_service
     }
+
+    /// Synchronizes a renamed or re-styled Bot's authoritative identity across feeds:
+    /// - When `owner_user_id` is `Some(owner)` (private user-owned bot), syncs ONLY that owner's
+    ///   loaded workspace feed for strict multi-tenant isolation.
+    /// - When `owner_user_id` is `None` (official shared bot), syncs the root feed service and
+    ///   every currently loaded per-user `FabushiUserWorkspace` feed.
+    pub fn sync_bot_identity_across_feeds(
+        &self,
+        identity: &fabushi_harness::feed::FeedAuthorIdentity,
+        claim_unattributed_official: bool,
+        owner_user_id: Option<UserId>,
+    ) -> usize {
+        if let Some(owner) = owner_user_id {
+            return self
+                .user_workspaces
+                .read()
+                .get(&owner.0)
+                .cloned()
+                .and_then(|ws| {
+                    ws.feed
+                        .sync_author_bot_identity(identity, claim_unattributed_official)
+                        .ok()
+                })
+                .unwrap_or(0);
+        }
+        let mut updated = self
+            .feed_service
+            .sync_author_bot_identity(identity, claim_unattributed_official)
+            .unwrap_or(0);
+        let workspaces: Vec<Arc<FabushiUserWorkspace>> =
+            self.user_workspaces.read().values().cloned().collect();
+        for ws in workspaces {
+            updated += ws
+                .feed
+                .sync_author_bot_identity(identity, claim_unattributed_official)
+                .unwrap_or(0);
+        }
+        updated
+    }
     /// Idempotently performs workflow crash recovery and starts the reactive background
     /// `FabushiScheduler` when running inside an active Tokio runtime.
     pub fn start_workflow_scheduler(&self) -> Result<Option<WorkflowBootRecoveryReport>, String> {

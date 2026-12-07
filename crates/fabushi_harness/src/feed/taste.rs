@@ -127,6 +127,42 @@ pub fn apply_engagement_signal(
             push_bounded_unique(&mut profile.reaction_signals, entry, MAX_REACTION_SIGNALS);
             profile.activity_score = (profile.activity_score + 0.12).clamp(0.05, 1.0);
         }
+        FeedEngagementKind::Bookmark => {
+            if let Some(ref cat) = category {
+                promote_preferred_topic(profile, cat);
+            }
+            for topic in &title_topics {
+                promote_preferred_topic(profile, topic);
+            }
+            push_bounded_unique(
+                &mut profile.reaction_signals,
+                format!("bookmarked: {short_title}"),
+                MAX_REACTION_SIGNALS,
+            );
+            profile.activity_score = (profile.activity_score + 0.08).clamp(0.05, 1.0);
+        }
+        FeedEngagementKind::Unbookmark => {
+            let marker = format!("bookmarked: {short_title}");
+            profile.reaction_signals.retain(|s| s != &marker);
+        }
+        FeedEngagementKind::Repost => {
+            if let Some(ref cat) = category {
+                promote_preferred_topic(profile, cat);
+            }
+            for topic in &title_topics {
+                promote_preferred_topic(profile, topic);
+            }
+            push_bounded_unique(
+                &mut profile.reaction_signals,
+                format!("reposted: {short_title}"),
+                MAX_REACTION_SIGNALS,
+            );
+            profile.activity_score = (profile.activity_score + 0.10).clamp(0.05, 1.0);
+        }
+        FeedEngagementKind::Unrepost => {
+            let marker = format!("reposted: {short_title}");
+            profile.reaction_signals.retain(|s| s != &marker);
+        }
         FeedEngagementKind::Read => {
             profile.activity_score = (profile.activity_score + 0.02).clamp(0.05, 1.0);
         }

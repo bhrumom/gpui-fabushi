@@ -8,6 +8,7 @@
 //! - Adaptive morning/evening local scheduling on [`crate::scheduler::FabushiScheduler`] ([`scheduler`]).
 //! - 8 progressive `fabushi_feed_*` agent tools ([`tools`]).
 
+pub mod author;
 pub mod generator;
 pub mod parser;
 mod pipeline;
@@ -45,18 +46,19 @@ pub use taste::{
     synthesize_taste_summary,
 };
 pub use tools::{
-    FEED_TOOL_NAMES, FeedToolSpec, execute_feed_tool, fabushi_feed_tool_specs, is_feed_tool,
-    register_feed_tools_into_catalog,
+    FEED_TOOL_NAMES, FeedToolSpec, execute_feed_tool, execute_feed_tool_with_author,
+    fabushi_feed_tool_specs, is_feed_tool, register_feed_tools_into_catalog,
 };
 pub use types::{
-    CreateFeedPostInput, DEFAULT_FEED_BRIEF, FEED_SCHEDULER_JOB_ID, FeedActionKind, FeedBrief,
-    FeedBriefUpdateResult, FeedContextGatherRequest, FeedDriverError, FeedEngagement,
-    FeedEngagementKind, FeedError, FeedEvent, FeedExternalContext, FeedExternalSnippet,
-    FeedGenerationOutcome, FeedGenerationStage, FeedMainChatTurn, FeedPost, FeedPreviewCard,
-    FeedRankedItem, FeedScheduleState, FeedSnapshot, FeedSourceLink, FeedTasteProfile,
-    FeedTriggerKind, RECENT_WINDOW_MS, UpdateFeedPostPatch,
+    CreateFeedPostInput, DEFAULT_FEED_BRIEF, FEED_SCHEDULER_JOB_ID, FeedActionKind,
+    FeedAuthorIdentity, FeedBrief, FeedBriefUpdateResult, FeedContextGatherRequest,
+    FeedDriverError, FeedEngagement, FeedEngagementKind, FeedError, FeedEvent, FeedExternalContext,
+    FeedExternalSnippet, FeedGenerationOutcome, FeedGenerationStage, FeedMainChatTurn, FeedPost,
+    FeedPreviewCard, FeedRankedItem, FeedScheduleState, FeedSnapshot, FeedSourceLink,
+    FeedTasteProfile, FeedTriggerKind, RECENT_WINDOW_MS, UpdateFeedPostPatch,
 };
 
+use crate::feed::author::{clean_opt_str, normalize_author_handle, sanitize_author_avatar_url};
 use crate::feed::pipeline::{PipelineResult, execute_generation_pipeline};
 use crate::feed::scheduler::arm_next_scheduled_slot;
 use crate::memory::FabushiMemoryService;
@@ -465,7 +467,14 @@ impl FabushiFeedService {
             deadline_at_ms: input.deadline_at_ms,
             is_read: false,
             is_liked: false,
+            is_bookmarked: false,
+            is_reposted: false,
+            like_count: 0,
+            reply_count: 0,
+            repost_count: 0,
             manual_rank: input.manual_rank,
+            author_bot_id: input.author_bot_id.filter(|&id| id > 0),
+            author_agent_id: clean_opt_str(input.author_agent_id.as_deref()),
             author_name: input
                 .author_name
                 .as_deref()
@@ -473,6 +482,10 @@ impl FabushiFeedService {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Fabushi")
                 .to_string(),
+            author_handle: normalize_author_handle(input.author_handle.as_deref()),
+            author_avatar_shape: clean_opt_str(input.author_avatar_shape.as_deref()),
+            author_avatar_color: clean_opt_str(input.author_avatar_color.as_deref()),
+            author_avatar_url: sanitize_author_avatar_url(input.author_avatar_url.as_deref()),
             trigger_kind: input.trigger_kind.unwrap_or(FeedTriggerKind::UserCreated),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -591,18 +604,45 @@ impl FabushiFeedService {
     pub fn toggle_like(&self, post_id: &str) -> Result<FeedPost, FeedError> {
         let now_ms = Utc::now().timestamp_millis();
         let (updated, now_liked) = self.store.toggle_like(post_id, now_ms)?;
-        let kind = if now_liked {
-            FeedEngagementKind::Like
-        } else {
-            FeedEngagementKind::Unlike
-        };
-        let _ = self.store.record_engagement(post_id, kind, None, now_ms);
-        self.update_taste_from_engagement(&updated, kind, None, now_ms)?;
-        self.nudge_adaptive_schedule(now_ms);
-        let _ = self.events_tx.send(FeedEvent::PostsChanged {
-            reason: "post_liked".to_string(),
-            post_id: Some(updated.id.clone()),
-        });
+        let kind = if now_liked { FeedEngagementKind::Like } else { FeedEngagementKind::Unlike };
+        self.finish_toggle_engagement(&updated, kind, "post_liked", now_ms)?;
+        Ok(updated)
+    }
+
+    /// Toggles bookmark/save state on a post and updates taste profile.
+    pub fn toggle_bookmark(&self, post_id: &str) -> Result<FeedPost, FeedError> {
+        let now_ms = Utc::now().timestamp_millis();
+        let (updated, now_saved) = self.store.toggle_bookmark(post_id, now_ms)?;
+        let kind = if now_saved { FeedEngagementKind::Bookmark } else { FeedEngagementKind::Unbookmark };
+        self.finish_toggle_engagement(&updated, kind, "post_bookmarked", now_ms)?;
+        Ok(updated)
+    }
+
+    /// Toggles repost/boost state on a post, keeps `repost_count` in sync, and updates taste profile.
+    pub fn toggle_repost(&self, post_id: &str) -> Result<FeedPost, FeedError> {
+        let now_ms = Utc::now().timestamp_millis();
+        let (updated, now_reposted) = self.store.toggle_repost(post_id, now_ms)?;
+        let kind = if now_reposted { FeedEngagementKind::Repost } else { FeedEngagementKind::Unrepost };
+        self.finish_toggle_engagement(&updated, kind, "post_reposted", now_ms)?;
+        Ok(updated)
+    }
+
+    /// Propagates a Bot's renamed display name, handle, and avatar across active persisted posts.
+    pub fn sync_author_bot_identity(
+        &self,
+        identity: &FeedAuthorIdentity,
+        claim_unattributed_official: bool,
+    ) -> Result<usize, FeedError> {
+        let now_ms = Utc::now().timestamp_millis();
+        let updated = self
+            .store
+            .sync_author_bot_identity(identity, claim_unattributed_official, now_ms)?;
+        if updated > 0 {
+            let _ = self.events_tx.send(FeedEvent::PostsChanged {
+                reason: "bot_identity_synced".to_string(),
+                post_id: None,
+            });
+        }
         Ok(updated)
     }
 
@@ -643,6 +683,23 @@ impl FabushiFeedService {
         Ok(())
     }
 
+    fn finish_toggle_engagement(
+        &self,
+        updated: &FeedPost,
+        kind: FeedEngagementKind,
+        event_reason: &str,
+        now_ms: i64,
+    ) -> Result<(), FeedError> {
+        let _ = self.store.record_engagement(&updated.id, kind, None, now_ms);
+        self.update_taste_from_engagement(updated, kind, None, now_ms)?;
+        self.nudge_adaptive_schedule(now_ms);
+        let _ = self.events_tx.send(FeedEvent::PostsChanged {
+            reason: event_reason.to_string(),
+            post_id: Some(updated.id.clone()),
+        });
+        Ok(())
+    }
+
     fn record_positive_cta(
         &self,
         post_id: &str,
@@ -650,7 +707,7 @@ impl FabushiFeedService {
         note: Option<&str>,
     ) -> Result<FeedPost, FeedError> {
         let now_ms = Utc::now().timestamp_millis();
-        let updated = self.store.set_post_read(post_id, true, now_ms)?;
+        let updated = self.store.increment_reply_count(post_id, now_ms)?;
         let _ = self.store.record_engagement(post_id, kind, note, now_ms);
         self.update_taste_from_engagement(&updated, kind, note, now_ms)?;
         self.nudge_adaptive_schedule(now_ms);
@@ -708,3 +765,5 @@ impl FabushiFeedService {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_author;

@@ -197,6 +197,12 @@ pub(crate) fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> 
         tx.pragma_update(None, "user_version", 5u32)?;
         tx.commit()?;
     }
+    if current < 6 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::feed::schema::migrate_v6(&tx)?;
+        tx.pragma_update(None, "user_version", 6u32)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -521,12 +527,12 @@ mod tests {
             .expect("query before");
         assert_eq!(has_drafts_before, 0);
 
-        run_migrations(&mut conn).expect("upgrade v4 -> v5");
+        run_migrations(&mut conn).expect("upgrade v4 -> v6");
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("version");
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
 
         let has_drafts_after: i64 = conn
             .query_row(
@@ -536,5 +542,14 @@ mod tests {
             )
             .expect("query after");
         assert_eq!(has_drafts_after, 1);
+
+        let has_author_bot_col: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('feed_posts') WHERE name = 'author_bot_id'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query v6 col");
+        assert_eq!(has_author_bot_col, 1);
     }
 }

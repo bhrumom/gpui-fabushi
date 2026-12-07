@@ -619,6 +619,7 @@ impl AppShell {
         });
         self.sync_model_picker_to_stage(cx);
         self.refresh_active_bot_fusion_snapshot(cx);
+        self.sync_editorial_bot_identities(cx);
     }
 
     /// Synchronizes attach-menu apps, per-bot `/` commands, bot menu button, Stage pre-start card,

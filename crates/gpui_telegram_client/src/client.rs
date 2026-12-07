@@ -929,6 +929,36 @@ impl TelegramClient {
         self.hermes.fabushi_feed_update_brief(&token, req).await
     }
 
+    pub async fn fabushi_feed_toggle_bookmark_with_active_token(
+        &self,
+        post_id: &str,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_harness_contracts::FabushiFeedPostDto,
+        HttpClientError,
+    > {
+        let token = self.token().ok_or_else(|| {
+            HttpClientError::Unauthorized("Not signed in to Fabushi server".to_string())
+        })?;
+        self.hermes
+            .fabushi_feed_toggle_bookmark(&token, post_id)
+            .await
+    }
+
+    pub async fn fabushi_feed_toggle_repost_with_active_token(
+        &self,
+        post_id: &str,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_harness_contracts::FabushiFeedPostDto,
+        HttpClientError,
+    > {
+        let token = self.token().ok_or_else(|| {
+            HttpClientError::Unauthorized("Not signed in to Fabushi server".to_string())
+        })?;
+        self.hermes
+            .fabushi_feed_toggle_repost(&token, post_id)
+            .await
+    }
+
     pub async fn hermes_magpie_update_masking_with_token(
         &self,
         token: &str,

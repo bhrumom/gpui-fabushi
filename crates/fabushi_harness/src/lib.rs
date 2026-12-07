@@ -151,13 +151,14 @@ pub use engine::{
 };
 pub use feed::{
     CreateFeedPostInput, DEFAULT_FEED_BRIEF, FEED_SCHEDULER_JOB_ID, FEED_TOOL_NAMES,
-    FabushiFeedService, FeedActionKind, FeedBrief, FeedBriefUpdateResult,
+    FabushiFeedService, FeedActionKind, FeedAuthorIdentity, FeedBrief, FeedBriefUpdateResult,
     FeedContextGatherRequest, FeedDriverError, FeedEngagement, FeedEngagementKind, FeedError,
     FeedEvent, FeedExternalContext, FeedExternalSnippet, FeedGenerationDriver,
     FeedGenerationOutcome, FeedGenerationStage, FeedMainChatTurn, FeedPost, FeedPreviewCard,
     FeedRankedItem, FeedScheduleState, FeedSnapshot, FeedSourceLink, FeedTasteProfile,
     FeedToolSpec, FeedTriggerKind, RECENT_WINDOW_MS, UpdateFeedPostPatch, execute_feed_tool,
-    fabushi_feed_tool_specs, is_feed_tool, register_feed_tools_into_catalog,
+    execute_feed_tool_with_author, fabushi_feed_tool_specs, is_feed_tool,
+    register_feed_tools_into_catalog,
 };
 pub use mcp::{
     BotRelayGrant, FabushiMcpHub, LoopbackToolRelay, LoopbackToolRelayConfig,

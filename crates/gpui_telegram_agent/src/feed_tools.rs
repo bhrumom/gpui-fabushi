@@ -19,10 +19,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fabushi_harness::feed::{
-    DEFAULT_FEED_BRIEF, FEED_TOOL_NAMES, FeedContextGatherRequest, FeedDriverError,
-    FeedExternalContext, FeedExternalSnippet, FeedGenerationDriver, FeedTriggerKind,
-    execute_feed_tool, extract_url_domain, fabushi_feed_tool_specs, is_feed_tool,
-    validate_and_normalize_public_url,
+    DEFAULT_FEED_BRIEF, FEED_TOOL_NAMES, FeedAuthorIdentity, FeedContextGatherRequest,
+    FeedDriverError, FeedExternalContext, FeedExternalSnippet, FeedGenerationDriver,
+    FeedTriggerKind, execute_feed_tool_with_author, extract_url_domain, fabushi_feed_tool_specs,
+    is_feed_tool, validate_and_normalize_public_url,
 };
 use serde_json::{Value, json};
 
@@ -82,7 +82,8 @@ pub fn personal_feed_prompt_guidance() -> &'static str {
     "Personal Editorial Feed (\"动态\" / Feed): you have 8 native tools (`fabushi_feed_list`, `fabushi_feed_get`, `fabushi_feed_generate`, `fabushi_feed_create`, `fabushi_feed_update`, `fabushi_feed_delete`, `fabushi_feed_reorder`, `fabushi_feed_brief`) for the user's private local autonomous editorial feed (separate from the public `community_*` plaza). When the user asks to inspect, edit, delete, reorder, or create items in their personal \"动态\" / feed, update their feed brief / taste preferences (\"口味\" / \"偏好\" / \"brief\"), or generate a fresh post right now, invoke these `fabushi_feed_*` tools directly and report verified post IDs, brief revisions, or honest `unavailable` provider status."
 }
 
-/// Dispatches one of the 8 `fabushi_feed_*` tools against `ctx.feed_service`.
+/// Dispatches one of the 8 `fabushi_feed_*` tools against `ctx.feed_service` using host-authoritative
+/// Bot identity from `ctx.feed_author_identity` (or fallback `ctx.bot_id`/`ctx.bound_agent_id`).
 pub async fn execute_personal_feed_tool(
     spec_name: &str,
     args: Value,
@@ -95,7 +96,23 @@ pub async fn execute_personal_feed_tool(
         );
     };
 
-    match execute_feed_tool(service, spec_name, &args).await {
+    let fallback_author = if ctx.feed_author_identity.is_none()
+        && (ctx.bot_id.is_some() || ctx.bound_agent_id.is_some())
+    {
+        Some(FeedAuthorIdentity {
+            bot_id: ctx.bot_id.filter(|&id| id > 0),
+            agent_id: ctx.bound_agent_id.clone(),
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+    let effective_author = ctx
+        .feed_author_identity
+        .as_ref()
+        .or(fallback_author.as_ref());
+
+    match execute_feed_tool_with_author(service, spec_name, &args, effective_author).await {
         Ok(val) => {
             let compact = serde_json::to_string(&val).unwrap_or_default();
             HermesToolResult::ok(spec_name, compact, Some(val))
@@ -114,6 +131,7 @@ pub struct FabushiFeedDriverImpl {
     user_id: Option<String>,
     model_override: Option<String>,
     preferred_language: Option<String>,
+    author_identity: Option<FeedAuthorIdentity>,
     enable_web_search: bool,
 }
 
@@ -123,6 +141,7 @@ impl std::fmt::Debug for FabushiFeedDriverImpl {
             .field("user_id", &self.user_id)
             .field("model_override", &self.model_override)
             .field("preferred_language", &self.preferred_language)
+            .field("author_identity", &self.author_identity)
             .field("enable_web_search", &self.enable_web_search)
             .finish()
     }
@@ -130,11 +149,13 @@ impl std::fmt::Debug for FabushiFeedDriverImpl {
 
 impl FabushiFeedDriverImpl {
     pub fn new(engine: Arc<HermesEngine>) -> Self {
+        let author_identity = engine.bot_author_identity();
         Self {
             engine,
             user_id: None,
             model_override: None,
             preferred_language: None,
+            author_identity,
             enable_web_search: true,
         }
     }
@@ -160,6 +181,11 @@ impl FabushiFeedDriverImpl {
         if !trimmed.is_empty() {
             self.preferred_language = Some(trimmed);
         }
+        self
+    }
+
+    pub fn with_author_identity(mut self, identity: FeedAuthorIdentity) -> Self {
+        self.author_identity = Some(identity);
         self
     }
 
@@ -222,6 +248,10 @@ impl FabushiFeedDriverImpl {
     ) -> Result<FeedExternalContext, FeedDriverError> {
         let mut out = FeedExternalContext {
             preferred_language: self.preferred_language.clone(),
+            author: self
+                .author_identity
+                .clone()
+                .or_else(|| self.engine.bot_author_identity()),
             ..Default::default()
         };
         let mut allowed_url_set = HashSet::new();
@@ -752,6 +782,12 @@ impl FeedGenerationDriver for FabushiFeedDriverImpl {
     {
         Box::pin(self.synthesize_post_inner(system_prompt, user_prompt))
     }
+
+    fn author_identity(&self) -> Option<FeedAuthorIdentity> {
+        self.author_identity
+            .clone()
+            .or_else(|| self.engine.bot_author_identity())
+    }
 }
 
 fn select_web_search_provider() -> &'static str {
@@ -1258,7 +1294,61 @@ mod tests {
 
         // Fresh engine without keys reports no usable local provider.
         let engine = Arc::new(HermesEngine::in_memory().expect("in-memory engine"));
-        let driver = FabushiFeedDriverImpl::new(engine).with_preferred_language("zh-CN");
+        let author = FeedAuthorIdentity {
+            bot_id: Some(777_000),
+            agent_id: Some("fabushi-ai-bot".into()),
+            display_name: "星澜助手".into(),
+            handle: Some("fabushi_ai_bot".into()),
+            avatar_shape: Some("fox".into()),
+            avatar_color: Some("cobalt".into()),
+            avatar_url: None,
+        };
+        let driver = FabushiFeedDriverImpl::new(engine)
+            .with_preferred_language("zh-CN")
+            .with_author_identity(author.clone());
         assert!(!driver.has_usable_local_provider());
+        assert_eq!(driver.author_identity(), Some(author));
+    }
+
+    #[tokio::test]
+    async fn agent_feed_create_stamps_host_author_identity_and_ignores_spoofing() {
+        let td = TempDir::new().expect("tempdir");
+        let state_db = Arc::new(FabushiStateDb::open(&td.path().join("state.db")).expect("db"));
+        let feed_service = Arc::new(FabushiFeedService::new(state_db, None));
+
+        let author = FeedAuthorIdentity {
+            bot_id: Some(600_042),
+            agent_id: Some("digest-bot".into()),
+            display_name: "情报雷达".into(),
+            handle: Some("digest_bot".into()),
+            avatar_shape: Some("owl".into()),
+            avatar_color: Some("teal".into()),
+            avatar_url: None,
+        };
+        let ctx = HermesToolContext::new(td.path())
+            .with_session("sess_bot_author", 1)
+            .with_preset(ToolsetPreset::Full)
+            .with_feed_service(Arc::clone(&feed_service))
+            .with_feed_author_identity(author);
+
+        let created = HermesToolExecutor::execute(
+            "fabushi_feed_create",
+            json!({
+                "title": "Bot Attributed Post",
+                "body": "Authored directly by the calling Bot.",
+                "author_bot_id": 999999,
+                "author_name": "Evil Spoof"
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(created.success, "create failed: {:?}", created.error);
+        let structured = created.structured.expect("structured");
+        assert_eq!(structured["author_bot_id"], 600_042);
+        assert_eq!(structured["author_agent_id"], "digest-bot");
+        assert_eq!(structured["author_name"], "情报雷达");
+        assert_eq!(structured["author_handle"], "digest_bot");
+        assert_eq!(structured["author_avatar_shape"], "owl");
+        assert_eq!(structured["author_avatar_color"], "teal");
     }
 }

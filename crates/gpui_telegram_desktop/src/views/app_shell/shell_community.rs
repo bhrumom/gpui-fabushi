@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use fabushi_harness::feed::FeedEvent;
+use fabushi_harness::feed::{FeedAuthorIdentity, FeedEvent};
 use gpui::{
     AnyElement, App, AppContext, AsyncApp, Context, Entity, InteractiveElement, IntoElement,
     ParentElement, Styled, WeakEntity, div, px,
@@ -19,7 +19,8 @@ use crate::theme::TdesktopThemePalette;
 use crate::views::app_shell::provider_reauth::open_external_url_in_system_browser;
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::community::{
-    ActiveCommunityInput, CommunityWorkspace, CommunityWorkspaceAction, EditorialFeedDisplayMode,
+    ActiveCommunityInput, CommunityWorkspace, CommunityWorkspaceAction, EditorialBotProfile,
+    EditorialFeedDisplayMode,
 };
 use crate::views::content_hub::ContentHubInputTarget;
 use crate::views::nav_rail::NavDestination;
@@ -37,6 +38,7 @@ impl AppShell {
         let lang = self.active_lang_id().to_string();
         let sidebar_w = self.apple_sidebar.read(cx).effective_width();
         let owned_actor_ids = self.collect_shell_owned_community_actor_ids();
+        let editorial_bots = self.collect_editorial_bot_profiles();
         let feed_service = Arc::clone(self.ensure_fabushi_harness().feed_service());
 
         let cw = if let Some(existing) = self.community_workspace.clone() {
@@ -48,6 +50,7 @@ impl AppShell {
             existing.update(cx, |w, wcx| {
                 w.set_host_sidebar_width(sidebar_w);
                 w.set_known_owned_actor_ids(owned_actor_ids);
+                w.set_editorial_bot_profiles(editorial_bots, wcx);
                 if needs_attach {
                     w.attach_feed_service(Arc::clone(&feed_service), wcx);
                 }
@@ -60,6 +63,7 @@ impl AppShell {
                 let mut w = CommunityWorkspace::new(client, pal, lang, wcx);
                 w.set_host_sidebar_width(sidebar_w);
                 w.set_known_owned_actor_ids(owned_actor_ids);
+                w.set_editorial_bot_profiles(editorial_bots, wcx);
                 w.attach_feed_service(feed_for_init, wcx);
                 w
             });
@@ -600,9 +604,103 @@ impl AppShell {
         });
     }
 
+    /// Collects live Bot identity profiles (`fabushi_bots` + `my_bots`, deduplicated by `bot_user_id`)
+    /// so every post in "动态" renders its producing Bot's live name, `@handle`, and Plush/custom avatar.
+    pub fn collect_editorial_bot_profiles(&self) -> Vec<EditorialBotProfile> {
+        let mut seen = HashSet::new();
+        let mut profiles = Vec::new();
+        for fb in &self.miniapps.fabushi_bots {
+            if fb.bot_user_id <= 0 || !seen.insert(fb.bot_user_id) {
+                continue;
+            }
+            let display_name = if fb.display_name.trim().is_empty() {
+                fb.username.trim().to_string()
+            } else {
+                fb.display_name.trim().to_string()
+            };
+            profiles.push(EditorialBotProfile {
+                bot_user_id: fb.bot_user_id,
+                agent_id: fb.agent_id.trim().to_string(),
+                display_name,
+                handle: fb.username.trim().trim_start_matches('@').to_string(),
+                avatar_shape: fb.avatar_shape.trim().to_string(),
+                avatar_color: fb.avatar_color.trim().to_string(),
+                avatar_url: None,
+                companion_chat_id: fb.companion_chat_id.filter(|&c| c > 0),
+            });
+        }
+        for mb in &self.miniapps.my_bots {
+            if mb.bot_user_id <= 0 || !seen.insert(mb.bot_user_id) {
+                continue;
+            }
+            let display_name = if mb.display_name.trim().is_empty() {
+                mb.username.trim().to_string()
+            } else {
+                mb.display_name.trim().to_string()
+            };
+            profiles.push(EditorialBotProfile {
+                bot_user_id: mb.bot_user_id,
+                agent_id: mb.agent_id.trim().to_string(),
+                display_name,
+                handle: mb.username.trim().trim_start_matches('@').to_string(),
+                avatar_shape: mb.avatar_shape.trim().to_string(),
+                avatar_color: mb.avatar_color.trim().to_string(),
+                avatar_url: None,
+                companion_chat_id: None,
+            });
+        }
+        profiles
+    }
+
+    /// Resolves the canonical primary Fabushi Bot identity used to attribute newly generated
+    /// Editorial Feed posts on the desktop driver (prefers official default bot `777_000`,
+    /// otherwise the user's first available Bot).
+    pub fn resolve_primary_feed_author_identity(&self) -> Option<FeedAuthorIdentity> {
+        let profiles = self.collect_editorial_bot_profiles();
+        let official_id = gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
+        let chosen = profiles
+            .iter()
+            .find(|p| p.bot_user_id == official_id)
+            .or_else(|| profiles.first())?;
+        let display_name = if !chosen.display_name.trim().is_empty() {
+            chosen.display_name.trim().to_string()
+        } else if !chosen.handle.trim().is_empty() {
+            chosen.handle.trim().to_string()
+        } else {
+            "Fabushi".to_string()
+        };
+        Some(FeedAuthorIdentity {
+            bot_id: (chosen.bot_user_id > 0).then_some(chosen.bot_user_id),
+            agent_id: (!chosen.agent_id.trim().is_empty()).then(|| chosen.agent_id.clone()),
+            display_name,
+            handle: (!chosen.handle.trim().is_empty()).then(|| chosen.handle.clone()),
+            avatar_shape: (!chosen.avatar_shape.trim().is_empty())
+                .then(|| chosen.avatar_shape.clone()),
+            avatar_color: (!chosen.avatar_color.trim().is_empty())
+                .then(|| chosen.avatar_color.clone()),
+            avatar_url: chosen.avatar_url.clone(),
+        })
+    }
+
+    /// Synchronizes live Bot profiles into both `CommunityWorkspace` ("动态") and
+    /// `DesktopCompositeFeedDriver` so renames, avatar edits, and new posts stay live.
+    pub fn sync_editorial_bot_identities(&mut self, cx: &mut Context<Self>) {
+        let profiles = self.collect_editorial_bot_profiles();
+        let primary_author = self.resolve_primary_feed_author_identity();
+        if let Some(ref driver) = self.bot_browser.desktop_feed_driver {
+            driver.set_author_identity(primary_author);
+        }
+        if let Some(cw) = self.community_workspace.clone() {
+            cw.update(cx, |w, wcx| {
+                w.set_editorial_bot_profiles(profiles, wcx);
+            });
+        }
+    }
+
     /// Synchronizes the logged-in Human and all owned Bots into the mounted `CommunityWorkspace`.
     pub fn sync_community_identities(&mut self, cx: &mut Context<Self>) {
         self.sync_desktop_platform_im_identities(cx);
+        self.sync_editorial_bot_identities(cx);
         let Some(cw) = self.community_workspace.clone() else {
             return;
         };
@@ -980,6 +1078,7 @@ impl AppShell {
                 post_id,
                 title,
                 excerpt,
+                author_bot_id,
             } => {
                 if self
                     .community_workspace
@@ -990,7 +1089,7 @@ impl AppShell {
                     let _ = feed_svc.mark_read(&post_id, true);
                     let _ = feed_svc.record_discussion(&post_id, Some(&title));
                 }
-                self.dock_feed_into_messages(true, cx);
+                self.dock_feed_into_messages_for_bot(true, author_bot_id, cx);
                 if let Some(cw) = self.community_workspace.clone() {
                     cw.update(cx, |w, wcx| w.blur_active_input(wcx));
                     self.community_ime_preedit_input_gen = None;
@@ -1022,6 +1121,7 @@ impl AppShell {
                 post_id,
                 title,
                 prompt,
+                author_bot_id,
             } => {
                 if self
                     .community_workspace
@@ -1032,7 +1132,7 @@ impl AppShell {
                     let _ = feed_svc.mark_read(&post_id, true);
                     let _ = feed_svc.record_action(&post_id, Some(&title));
                 }
-                let target_chat = self.dock_feed_into_messages(true, cx);
+                let target_chat = self.dock_feed_into_messages_for_bot(true, author_bot_id, cx);
                 if let Some(cw) = self.community_workspace.clone() {
                     cw.update(cx, |w, wcx| w.blur_active_input(wcx));
                     self.community_ime_preedit_input_gen = None;
@@ -1078,11 +1178,13 @@ impl AppShell {
     }
 
     /// Resolves the best target chat `(chat_id, title_hint, is_bot)` for Editorial Feed discussions
-    /// and actions: keeps an already-selected 1:1 Fabushi AI bot chat, otherwise prefers the
-    /// primary Fabushi AI bot chat (`OFFICIAL_DEFAULT_BOT_USER_ID` or first owned Fabushi bot),
-    /// falling back to the active chat or first dialog.
+    /// and actions: when `preferred_bot_id` is given, prefers that specific Bot's 1:1 chat first;
+    /// otherwise keeps an already-selected 1:1 Fabushi AI bot chat or prefers the primary Fabushi
+    /// AI bot chat (`OFFICIAL_DEFAULT_BOT_USER_ID` or first owned Fabushi bot), falling back to
+    /// the active chat or first dialog.
     fn resolve_primary_fabushi_bot_chat_target(
         &self,
+        preferred_bot_id: Option<i64>,
         cx: &App,
     ) -> Option<(u64, Option<String>, bool)> {
         let official_id = gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
@@ -1101,6 +1203,40 @@ impl AppShell {
                 .map(|d| d.peer_name.clone())
                 .filter(|s| !s.trim().is_empty())
         };
+
+        // 0. If the user clicked Reply/StartNow on a specific Bot's post, route directly to that Bot's chat.
+        if let Some(bot_id) = preferred_bot_id.filter(|&id| id > 0) {
+            if let Some(fb) = self
+                .miniapps
+                .fabushi_bots
+                .iter()
+                .find(|b| b.bot_user_id == bot_id && b.companion_chat_id.is_some_and(|c| c > 0))
+            {
+                if let Some(cid) = fb.companion_chat_id.filter(|&c| c > 0).map(|c| c as u64) {
+                    let title = (!fb.display_name.trim().is_empty())
+                        .then(|| fb.display_name.clone())
+                        .or_else(|| dialog_title(cid));
+                    return Some((cid, title, true));
+                }
+            }
+            let bot_uid = bot_id as u64;
+            if let Some((&cid, _)) = self
+                .session_sync
+                .chat_peer_user_ids
+                .iter()
+                .find(|(cid, pid)| **pid == bot_uid && is_non_group(**cid))
+            {
+                return Some((cid, dialog_title(cid), true));
+            }
+            if let Some((&cid, _)) = self
+                .session_sync
+                .rich_chats_by_id
+                .iter()
+                .find(|(_, rc)| !rc.is_group && !rc.is_channel && rc.peer_user_id == Some(bot_uid))
+            {
+                return Some((cid, dialog_title(cid), true));
+            }
+        }
 
         let active_cid = self
             .stage
@@ -1182,17 +1318,29 @@ impl AppShell {
         prefer_primary_bot: bool,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
+        self.dock_feed_into_messages_for_bot(prefer_primary_bot, None, cx)
+    }
+
+    /// Same as [`Self::dock_feed_into_messages`], targeting a specific producing Bot's chat when
+    /// `preferred_bot_id` is supplied.
+    pub fn dock_feed_into_messages_for_bot(
+        &mut self,
+        prefer_primary_bot: bool,
+        preferred_bot_id: Option<i64>,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
         self.leave_community_panel_if_active(cx);
         let active_cid = self
             .stage
             .read(cx)
             .active_chat_id
             .or_else(|| self.sidebar.read(cx).active_chat_id);
-        let chosen_target = if prefer_primary_bot || active_cid.is_none() {
-            self.resolve_primary_fabushi_bot_chat_target(cx)
-        } else {
-            active_cid.map(|cid| (cid, None, self.is_chat_bot(cid, cx)))
-        };
+        let chosen_target =
+            if preferred_bot_id.is_some() || prefer_primary_bot || active_cid.is_none() {
+                self.resolve_primary_fabushi_bot_chat_target(preferred_bot_id, cx)
+            } else {
+                active_cid.map(|cid| (cid, None, self.is_chat_bot(cid, cx)))
+            };
 
         let resolved_cid = if let Some((cid, title_hint, is_bot)) = chosen_target {
             if self.active_panel != ActiveWorkspacePanel::Chats

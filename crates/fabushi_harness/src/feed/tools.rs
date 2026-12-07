@@ -10,9 +10,10 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::feed::FabushiFeedService;
+use crate::feed::author::normalize_author_identity;
 use crate::feed::types::{
-    CreateFeedPostInput, FeedActionKind, FeedDriverError, FeedPreviewCard, FeedSourceLink,
-    FeedTriggerKind, UpdateFeedPostPatch,
+    CreateFeedPostInput, FeedActionKind, FeedAuthorIdentity, FeedDriverError, FeedPreviewCard,
+    FeedSourceLink, FeedTriggerKind, UpdateFeedPostPatch,
 };
 use crate::security::approval::sanitize_tool_arguments;
 use crate::tools::catalog::{
@@ -61,7 +62,9 @@ pub fn fabushi_feed_tool_specs() -> Vec<FeedToolSpec> {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 30 },
                     "include_read": { "type": "boolean", "default": true },
                     "only_actionable": { "type": "boolean", "default": false },
-                    "only_liked": { "type": "boolean", "default": false }
+                    "only_liked": { "type": "boolean", "default": false },
+                    "only_bookmarked": { "type": "boolean", "default": false },
+                    "bot_id": { "type": "integer", "description": "Optional author bot_user_id filter" }
                 }
             }),
             read_only: true,
@@ -149,7 +152,7 @@ pub fn fabushi_feed_tool_specs() -> Vec<FeedToolSpec> {
         FeedToolSpec {
             name: "fabushi_feed_update",
             short_summary: "Edit an existing editorial feed post's text, links, status, or deadline",
-            description: "Update fields on an existing personal editorial feed post by `post_id` (title, body, icon, category, why_shown, links, action_kind, action_prompt, deadline_at_ms, is_read, is_liked).",
+            description: "Update fields on an existing personal editorial feed post by `post_id` (title, body, icon, category, why_shown, links, action_kind, action_prompt, deadline_at_ms, is_read, is_liked, is_bookmarked, is_reposted).",
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -175,7 +178,9 @@ pub fn fabushi_feed_tool_specs() -> Vec<FeedToolSpec> {
                     "action_prompt": { "type": ["string", "null"] },
                     "deadline_at_ms": { "type": ["integer", "null"] },
                     "is_read": { "type": "boolean" },
-                    "is_liked": { "type": "boolean" }
+                    "is_liked": { "type": "boolean" },
+                    "is_bookmarked": { "type": "boolean" },
+                    "is_reposted": { "type": "boolean" }
                 },
                 "required": ["post_id"]
             }),
@@ -268,6 +273,17 @@ pub async fn execute_feed_tool(
     tool_name: &str,
     raw_args: &Value,
 ) -> Result<Value, String> {
+    execute_feed_tool_with_author(service, tool_name, raw_args, None).await
+}
+
+/// Executes one of the 8 `fabushi_feed_*` tools with host-authoritative `caller_author` Bot
+/// identity (never accepting LLM-supplied author spoofing arguments).
+pub async fn execute_feed_tool_with_author(
+    service: &Arc<FabushiFeedService>,
+    tool_name: &str,
+    raw_args: &Value,
+    caller_author: Option<&FeedAuthorIdentity>,
+) -> Result<Value, String> {
     let sanitized = sanitize_tool_arguments(raw_args);
     let args = sanitized.value;
     let name = tool_name.trim();
@@ -291,6 +307,11 @@ pub async fn execute_feed_tool(
                 .get("only_liked")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let only_bookmarked = args
+                .get("only_bookmarked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let filter_bot_id = args.get("bot_id").and_then(Value::as_i64);
 
             let mut snap = service.snapshot(limit).map_err(|e| e.to_string())?;
             snap.items.retain(|item| {
@@ -305,6 +326,14 @@ pub async fn execute_feed_tool(
                 }
                 if only_liked && !item.post.is_liked {
                     return false;
+                }
+                if only_bookmarked && !item.post.is_bookmarked {
+                    return false;
+                }
+                if let Some(bid) = filter_bot_id {
+                    if item.post.author_bot_id != Some(bid) {
+                        return false;
+                    }
                 }
                 true
             });
@@ -347,6 +376,13 @@ pub async fn execute_feed_tool(
         "fabushi_feed_create" => {
             let title = require_str(&args, "title")?.to_string();
             let body = require_str(&args, "body")?.to_string();
+            let norm_author = caller_author.map(normalize_author_identity);
+            let author_name = norm_author
+                .as_ref()
+                .map(|a| a.display_name.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Fabushi")
+                .to_string();
             let input = CreateFeedPostInput {
                 title,
                 body,
@@ -362,7 +398,13 @@ pub async fn execute_feed_tool(
                 action_label: opt_str(&args, "action_label"),
                 action_prompt: opt_str(&args, "action_prompt"),
                 deadline_at_ms: args.get("deadline_at_ms").and_then(Value::as_i64),
-                author_name: Some("Fabushi".to_string()),
+                author_bot_id: norm_author.as_ref().and_then(|a| a.bot_id),
+                author_agent_id: norm_author.as_ref().and_then(|a| a.agent_id.clone()),
+                author_name: Some(author_name),
+                author_handle: norm_author.as_ref().and_then(|a| a.handle.clone()),
+                author_avatar_shape: norm_author.as_ref().and_then(|a| a.avatar_shape.clone()),
+                author_avatar_color: norm_author.as_ref().and_then(|a| a.avatar_color.clone()),
+                author_avatar_url: norm_author.as_ref().and_then(|a| a.avatar_url.clone()),
                 trigger_kind: Some(FeedTriggerKind::AgentCreated),
                 manual_rank: None,
             };
@@ -391,6 +433,8 @@ pub async fn execute_feed_tool(
                 deadline_at_ms: args.get("deadline_at_ms").map(|v| v.as_i64()),
                 is_read: args.get("is_read").and_then(Value::as_bool),
                 is_liked: args.get("is_liked").and_then(Value::as_bool),
+                is_bookmarked: args.get("is_bookmarked").and_then(Value::as_bool),
+                is_reposted: args.get("is_reposted").and_then(Value::as_bool),
                 manual_rank: None,
             };
             let updated = service

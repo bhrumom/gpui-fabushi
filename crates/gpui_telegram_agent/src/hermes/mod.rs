@@ -3942,6 +3942,7 @@ pub(crate) struct HermesEngineInner {
     workflow_service: RwLock<Arc<fabushi_harness::FabushiWorkflowService>>,
     workflow_scheduler_started: AtomicBool,
     feed_service: RwLock<Option<Arc<fabushi_harness::feed::FabushiFeedService>>>,
+    bot_author_identity: RwLock<Option<fabushi_harness::feed::FeedAuthorIdentity>>,
     miniapp_studio_bridge: RwLock<Option<Arc<dyn MiniAppStudioHostBridge>>>,
     cached_progressive_catalog: RwLock<Option<CachedProgressiveToolCatalog>>,
 }
@@ -4269,6 +4270,7 @@ impl HermesEngine {
             workflow_service: RwLock::new(workflow_service),
             workflow_scheduler_started: AtomicBool::new(false),
             feed_service: RwLock::new(None),
+            bot_author_identity: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
             cached_progressive_catalog: RwLock::new(None),
             config,
@@ -5242,6 +5244,20 @@ impl HermesEngine {
 
     pub fn feed_service(&self) -> Option<Arc<fabushi_harness::feed::FabushiFeedService>> {
         self.inner.feed_service.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_bot_author_identity(&self, identity: fabushi_harness::feed::FeedAuthorIdentity) {
+        if let Ok(mut guard) = self.inner.bot_author_identity.write() {
+            *guard = Some(identity);
+        }
+    }
+
+    pub fn bot_author_identity(&self) -> Option<fabushi_harness::feed::FeedAuthorIdentity> {
+        self.inner
+            .bot_author_identity
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     pub fn set_agentic_backend(&self, backend: Arc<dyn AgenticStateBackend>) {
@@ -6238,6 +6254,7 @@ impl HermesEngine {
         ctx.teammate_handler = self.teammate_handler();
         ctx.platform_im_bridge = self.platform_im_bridge();
         ctx.feed_service = self.feed_service();
+        ctx.feed_author_identity = self.bot_author_identity();
         ctx.group_workspace_bridge = self.group_workspace_bridge();
         ctx.permission_dock = self.permission_dock();
         ctx.bound_agent_id = self.bound_agent_id();

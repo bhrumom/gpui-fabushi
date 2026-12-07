@@ -256,6 +256,30 @@ impl FabushiBotInstance {
             is_group: false,
         }
     }
+
+    pub fn author_identity(&self) -> fabushi_harness::feed::FeedAuthorIdentity {
+        let profile = self.profile();
+        let settings = self.settings();
+        let handle = settings.username.trim().trim_start_matches('@').to_string();
+        let display_name = if !profile.name.trim().is_empty() {
+            profile.name.trim().to_string()
+        } else if !handle.is_empty() {
+            handle.clone()
+        } else {
+            "Fabushi".to_string()
+        };
+        fabushi_harness::feed::FeedAuthorIdentity {
+            bot_id: (self.bot_user_id > 0).then_some(self.bot_user_id),
+            agent_id: (!self.agent_id.trim().is_empty()).then(|| self.agent_id.clone()),
+            display_name,
+            handle: (!handle.is_empty()).then_some(handle),
+            avatar_shape: (!profile.avatar_shape.trim().is_empty())
+                .then(|| profile.avatar_shape.clone()),
+            avatar_color: (!profile.avatar_color.trim().is_empty())
+                .then(|| profile.avatar_color.clone()),
+            avatar_url: None,
+        }
+    }
 }
 
 pub struct FabushiExecutionGuard {
@@ -1042,7 +1066,24 @@ impl FabushiBotHost {
         if let Some(uid) = user_id {
             driver = driver.with_user_id(uid);
         }
+        let author_opt = bot_user_id
+            .and_then(|uid| self.get_by_user_id(uid))
+            .or_else(|| self.get_by_user_id(OFFICIAL_DEFAULT_BOT_USER_ID))
+            .or_else(|| self.list_instances().into_iter().next())
+            .map(|inst| inst.author_identity());
+        if let Some(author) = author_opt {
+            driver = driver.with_author_identity(author);
+        }
         driver.into_arc()
+    }
+
+    fn sync_instance_author_to_feed(&self, instance: &FabushiBotInstance) {
+        let identity = instance.author_identity();
+        instance.hermes.set_bot_author_identity(identity.clone());
+        if let Some(feed) = self.feed_service() {
+            let claim_official = instance.bot_user_id == OFFICIAL_DEFAULT_BOT_USER_ID;
+            let _ = feed.sync_author_bot_identity(&identity, claim_official);
+        }
     }
 
     /// Convenience helper attaching `service` to this host and registering a real
@@ -1614,6 +1655,7 @@ impl FabushiBotHost {
                 &spec.commands,
                 spec.inline_mode_enabled,
             );
+            self.sync_instance_author_to_feed(&existing);
             return Ok(existing);
         }
 
@@ -1888,6 +1930,7 @@ impl FabushiBotHost {
                 uidx.insert(clean_username.to_ascii_lowercase(), spec.bot_user_id);
             }
         }
+        self.sync_instance_author_to_feed(&instance);
 
         Ok(instance)
     }
@@ -1974,6 +2017,7 @@ impl FabushiBotHost {
             &[],
             false,
         );
+        self.sync_instance_author_to_feed(&instance);
 
         Ok(instance)
     }

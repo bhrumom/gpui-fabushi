@@ -6531,6 +6531,7 @@ pub async fn fabushi_bot_patch(
             },
         )
         .ok();
+    crate::routes::fabushi_harness::sync_bot_record_to_harness_feeds(&state, &updated);
 
     crate::routes::hermes::save_bot_persona_kv(
         &state,
@@ -8658,6 +8659,7 @@ pub async fn bots_localized_info_put(
             if let Ok(updated) = state.db.update_bot_name(bot.bot_user_id, n) {
                 let _ =
                     provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &updated);
+                crate::routes::fabushi_harness::sync_bot_record_to_harness_feeds(&state, &updated);
             }
         }
         if let Some(d) = description {

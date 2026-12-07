@@ -19,9 +19,10 @@ use axum::{
     routing::{delete, get, patch, post, put},
 };
 use fabushi_harness::feed::{
-    CreateFeedPostInput, FabushiFeedService, FeedActionKind, FeedBrief, FeedDriverError, FeedError,
-    FeedGenerationOutcome, FeedPost, FeedPreviewCard, FeedRankedItem, FeedScheduleState,
-    FeedSnapshot, FeedSourceLink, FeedTasteProfile, FeedTriggerKind, UpdateFeedPostPatch,
+    CreateFeedPostInput, FabushiFeedService, FeedActionKind, FeedAuthorIdentity, FeedBrief,
+    FeedDriverError, FeedError, FeedGenerationOutcome, FeedPost, FeedPreviewCard, FeedRankedItem,
+    FeedScheduleState, FeedSnapshot, FeedSourceLink, FeedTasteProfile, FeedTriggerKind,
+    UpdateFeedPostPatch,
 };
 use fabushi_harness::mcp::{BotRelayGrant, RelayToolAuth, RelayToolRegistration};
 use fabushi_harness::memory::MemoryAddOutcome;
@@ -1920,6 +1921,123 @@ fn feed_err(err: FeedError) -> Response {
     }
 }
 
+pub(crate) fn bot_record_to_feed_author(
+    bot: &crate::db::miniapp_store::BotRegistryRecord,
+) -> FeedAuthorIdentity {
+    let agent_id = if bot.agent_id.trim().is_empty() {
+        gpui_telegram_proto::miniapp_contracts::derive_safe_agent_id(
+            None,
+            &bot.username,
+            bot.bot_user_id,
+        )
+    } else {
+        bot.agent_id.trim().to_string()
+    };
+    let handle = bot.username.trim().trim_start_matches('@').to_string();
+    let display_name = if !bot.display_name.trim().is_empty() {
+        bot.display_name.trim().to_string()
+    } else if !handle.is_empty() {
+        handle.clone()
+    } else {
+        "Fabushi".to_string()
+    };
+    let avatar_shape = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_shape(
+        &bot.avatar_shape,
+        &agent_id,
+    );
+    let avatar_color = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_color(
+        &bot.avatar_color,
+        &agent_id,
+    );
+    FeedAuthorIdentity {
+        bot_id: (bot.bot_user_id > 0).then_some(bot.bot_user_id),
+        agent_id: (!agent_id.is_empty()).then_some(agent_id),
+        display_name,
+        handle: (!handle.is_empty()).then_some(handle),
+        avatar_shape: (!avatar_shape.is_empty()).then_some(avatar_shape),
+        avatar_color: (!avatar_color.is_empty()).then_some(avatar_color),
+        avatar_url: None,
+    }
+}
+
+pub(crate) fn sync_bot_record_to_harness_feeds(
+    state: &AppState,
+    bot: &crate::db::miniapp_store::BotRegistryRecord,
+) {
+    if bot.bot_user_id <= 0
+        || bot.bot_user_id == gpui_telegram_proto::miniapp_contracts::BOTFATHER_USER_ID as i64
+    {
+        return;
+    }
+    let identity = bot_record_to_feed_author(bot);
+    let claim_official =
+        bot.bot_user_id == gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
+    let owner_scope = if bot.is_official {
+        None
+    } else if bot.owner_user_id > 0 {
+        Some(UserId(bot.owner_user_id as u64))
+    } else {
+        return;
+    };
+    let _ = state.harness.sync_bot_identity_across_feeds(
+        &identity,
+        claim_official,
+        owner_scope,
+    );
+}
+
+fn resolve_server_feed_author(
+    state: &AppState,
+    user_id: UserId,
+    requested_bot_id: Option<i64>,
+) -> Option<FeedAuthorIdentity> {
+    let botfather_id = gpui_telegram_proto::miniapp_contracts::BOTFATHER_USER_ID as i64;
+    if let Some(bid) = requested_bot_id.filter(|&id| id > 0 && id != botfather_id) {
+        if let Ok(Some(bot)) = state.db.get_bot_by_user_id(bid) {
+            if bot.is_official || bot.owner_user_id == user_id.0 as i64 {
+                return Some(bot_record_to_feed_author(&bot));
+            }
+        }
+    }
+    let official_id = gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
+    if let Ok(Some(bot)) = state.db.get_bot_by_user_id(official_id) {
+        return Some(bot_record_to_feed_author(&bot));
+    }
+    if let Ok(bots) = state.db.list_bots_by_owner(user_id.0 as i64) {
+        if let Some(bot) = bots
+            .into_iter()
+            .find(|b| b.bot_user_id > 0 && b.bot_user_id != botfather_id)
+        {
+            return Some(bot_record_to_feed_author(&bot));
+        }
+    }
+    None
+}
+
+fn hydrate_feed_post_with_live_bot(
+    state: &AppState,
+    user_id: UserId,
+    mut post: FeedPost,
+) -> FeedPost {
+    let botfather_id = gpui_telegram_proto::miniapp_contracts::BOTFATHER_USER_ID as i64;
+    if let Some(bid) = post.author_bot_id.filter(|&id| id > 0 && id != botfather_id) {
+        if let Ok(Some(bot)) = state.db.get_bot_by_user_id(bid) {
+            if bot.is_official || bot.owner_user_id == user_id.0 as i64 {
+                let live = bot_record_to_feed_author(&bot);
+                fabushi_harness::feed::author::apply_author_identity_to_post(&mut post, &live);
+            }
+        }
+    } else if post.trigger_kind != FeedTriggerKind::UserCreated {
+        if let Some(default_author) = resolve_server_feed_author(state, user_id, None) {
+            fabushi_harness::feed::author::apply_author_identity_to_post(
+                &mut post,
+                &default_author,
+            );
+        }
+    }
+    post
+}
+
 fn feed_post_to_dto(post: FeedPost) -> FabushiFeedPostDto {
     FabushiFeedPostDto {
         id: post.id,
@@ -1955,17 +2073,33 @@ fn feed_post_to_dto(post: FeedPost) -> FabushiFeedPostDto {
         deadline_at_ms: post.deadline_at_ms,
         is_read: post.is_read,
         is_liked: post.is_liked,
+        is_bookmarked: post.is_bookmarked,
+        is_reposted: post.is_reposted,
+        like_count: post.like_count,
+        reply_count: post.reply_count,
+        repost_count: post.repost_count,
         manual_rank: post.manual_rank,
+        author_bot_id: post.author_bot_id,
+        author_agent_id: post.author_agent_id,
         author_name: post.author_name,
+        author_handle: post.author_handle,
+        author_avatar_shape: post.author_avatar_shape,
+        author_avatar_color: post.author_avatar_color,
+        author_avatar_url: post.author_avatar_url,
         trigger_kind: post.trigger_kind.as_str().to_string(),
         created_at_ms: post.created_at_ms,
         updated_at_ms: post.updated_at_ms,
     }
 }
 
-fn feed_ranked_to_dto(item: FeedRankedItem) -> FabushiFeedRankedItemDto {
+fn feed_ranked_to_dto_live(
+    state: &AppState,
+    user_id: UserId,
+    item: FeedRankedItem,
+) -> FabushiFeedRankedItemDto {
+    let hydrated = hydrate_feed_post_with_live_bot(state, user_id, item.post);
     FabushiFeedRankedItemDto {
-        post: feed_post_to_dto(item.post),
+        post: feed_post_to_dto(hydrated),
         usefulness_score: item.usefulness_score,
         is_recent_bucket: item.is_recent_bucket,
     }
@@ -2009,9 +2143,17 @@ fn feed_schedule_to_dto(schedule: FeedScheduleState) -> FabushiFeedScheduleDto {
     }
 }
 
-fn feed_snapshot_to_dto(snap: FeedSnapshot) -> FabushiFeedSnapshotResponse {
+fn feed_snapshot_to_dto(
+    state: &AppState,
+    user_id: UserId,
+    snap: FeedSnapshot,
+) -> FabushiFeedSnapshotResponse {
     FabushiFeedSnapshotResponse {
-        items: snap.items.into_iter().map(feed_ranked_to_dto).collect(),
+        items: snap
+            .items
+            .into_iter()
+            .map(|item| feed_ranked_to_dto_live(state, user_id, item))
+            .collect(),
         brief: feed_brief_to_dto(snap.brief),
         taste: feed_taste_to_dto(snap.taste),
         schedule: feed_schedule_to_dto(snap.schedule),
@@ -2025,6 +2167,7 @@ fn ensure_user_feed_driver(
     user_id: UserId,
     feed: &Arc<FabushiFeedService>,
     preferred_language: Option<&str>,
+    author_override: Option<FeedAuthorIdentity>,
 ) -> Result<(), Response> {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         feed.set_runtime_handle(handle);
@@ -2034,11 +2177,15 @@ fn ensure_user_feed_driver(
     let lang_override = preferred_language
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if !feed.has_driver() || lang_override.is_some() {
+    let resolved_author = author_override.or_else(|| resolve_server_feed_author(state, user_id, None));
+    if !feed.has_driver() || lang_override.is_some() || resolved_author.is_some() {
         let mut driver = gpui_telegram_agent::FabushiFeedDriverImpl::new(engine)
             .with_user_id(user_id.0.to_string());
         if let Some(lang) = lang_override {
             driver = driver.with_preferred_language(lang);
+        }
+        if let Some(author) = resolved_author {
+            driver = driver.with_author_identity(author);
         }
         feed.set_driver(driver.into_arc());
     }
@@ -2072,7 +2219,7 @@ async fn feed_snapshot_get(
     };
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     match ws.feed.snapshot(limit) {
-        Ok(snap) => ok_json(feed_snapshot_to_dto(snap)),
+        Ok(snap) => ok_json(feed_snapshot_to_dto(&state, auth.user_id, snap)),
         Err(err) => feed_err(err),
     }
 }
@@ -2090,11 +2237,13 @@ async fn feed_generate_post(
         Ok(ws) => ws,
         Err(r) => return r,
     };
+    let author = resolve_server_feed_author(&state, auth.user_id, req.bot_id);
     if let Err(r) = ensure_user_feed_driver(
         &state,
         auth.user_id,
         &ws.feed,
         req.preferred_language.as_deref(),
+        author,
     ) {
         return r;
     }
@@ -2116,7 +2265,11 @@ async fn feed_generate_post(
     match ws.feed.generate_now(topic, FeedTriggerKind::OnDemand).await {
         Ok(FeedGenerationOutcome::Created { post }) => created_json(FabushiFeedGenerateResponse {
             outcome: "created".to_string(),
-            post: Some(feed_post_to_dto(post)),
+            post: Some(feed_post_to_dto(hydrate_feed_post_with_live_bot(
+                &state,
+                auth.user_id,
+                post,
+            ))),
             reason: None,
         }),
         Ok(FeedGenerationOutcome::SkippedDuplicate { reason }) => {
@@ -2141,6 +2294,45 @@ async fn feed_posts_create(
     let ws = match state.try_harness_workspace_for_user(auth.user_id) {
         Ok(ws) => ws,
         Err(r) => return r,
+    };
+    let resolved_bot = req
+        .author_bot_id
+        .filter(|&id| id > 0)
+        .and_then(|bid| {
+            state.db.get_bot_by_user_id(bid).ok().flatten().filter(|b| {
+                b.bot_user_id != gpui_telegram_proto::miniapp_contracts::BOTFATHER_USER_ID as i64
+                    && (b.is_official || b.owner_user_id == auth.user_id.0 as i64)
+            })
+        })
+        .map(|bot| bot_record_to_feed_author(&bot));
+    let (
+        author_bot_id,
+        author_agent_id,
+        author_name,
+        author_handle,
+        author_avatar_shape,
+        author_avatar_color,
+        author_avatar_url,
+    ) = if let Some(bot) = resolved_bot {
+        (
+            bot.bot_id,
+            bot.agent_id,
+            Some(bot.display_name),
+            bot.handle,
+            bot.avatar_shape,
+            bot.avatar_color,
+            req.author_avatar_url.or(bot.avatar_url),
+        )
+    } else {
+        (
+            None,
+            req.author_agent_id,
+            req.author_name,
+            req.author_handle,
+            req.author_avatar_shape,
+            req.author_avatar_color,
+            req.author_avatar_url,
+        )
     };
     let input = CreateFeedPostInput {
         title: req.title,
@@ -2177,12 +2369,22 @@ async fn feed_posts_create(
         action_label: req.action_label,
         action_prompt: req.action_prompt,
         deadline_at_ms: req.deadline_at_ms,
-        author_name: req.author_name,
+        author_bot_id,
+        author_agent_id,
+        author_name,
+        author_handle,
+        author_avatar_shape,
+        author_avatar_color,
+        author_avatar_url,
         trigger_kind: Some(FeedTriggerKind::UserCreated),
         manual_rank: req.manual_rank,
     };
     match ws.feed.create_post(input) {
-        Ok(post) => created_json(feed_post_to_dto(post)),
+        Ok(post) => created_json(feed_post_to_dto(hydrate_feed_post_with_live_bot(
+            &state,
+            auth.user_id,
+            post,
+        ))),
         Err(err) => feed_err(err),
     }
 }
@@ -2240,6 +2442,8 @@ async fn feed_posts_patch(
         },
         is_read: req.is_read,
         is_liked: req.is_liked,
+        is_bookmarked: req.is_bookmarked,
+        is_reposted: req.is_reposted,
         manual_rank: if req.clear_manual_rank {
             Some(None)
         } else {
@@ -2247,7 +2451,11 @@ async fn feed_posts_patch(
         },
     };
     match ws.feed.update_post(&post_id, patch) {
-        Ok(post) => ok_json(feed_post_to_dto(post)),
+        Ok(post) => ok_json(feed_post_to_dto(hydrate_feed_post_with_live_bot(
+            &state,
+            auth.user_id,
+            post,
+        ))),
         Err(err) => feed_err(err),
     }
 }
@@ -2281,7 +2489,10 @@ async fn feed_reorder_post(
     match ws.feed.reorder_posts(&req.ordered_post_ids) {
         Ok(items) => ok_json(FabushiFeedReorderResponse {
             reordered_count: count,
-            items: items.into_iter().map(feed_ranked_to_dto).collect(),
+            items: items
+                .into_iter()
+                .map(|item| feed_ranked_to_dto_live(&state, auth.user_id, item))
+                .collect(),
         }),
         Err(err) => feed_err(err),
     }
@@ -2297,7 +2508,49 @@ async fn feed_posts_like(
         Err(r) => return r,
     };
     match ws.feed.toggle_like(&post_id) {
-        Ok(post) => ok_json(feed_post_to_dto(post)),
+        Ok(post) => ok_json(feed_post_to_dto(hydrate_feed_post_with_live_bot(
+            &state,
+            auth.user_id,
+            post,
+        ))),
+        Err(err) => feed_err(err),
+    }
+}
+
+async fn feed_posts_bookmark(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(post_id): Path<String>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.feed.toggle_bookmark(&post_id) {
+        Ok(post) => ok_json(feed_post_to_dto(hydrate_feed_post_with_live_bot(
+            &state,
+            auth.user_id,
+            post,
+        ))),
+        Err(err) => feed_err(err),
+    }
+}
+
+async fn feed_posts_repost(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(post_id): Path<String>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.feed.toggle_repost(&post_id) {
+        Ok(post) => ok_json(feed_post_to_dto(hydrate_feed_post_with_live_bot(
+            &state,
+            auth.user_id,
+            post,
+        ))),
         Err(err) => feed_err(err),
     }
 }
@@ -2318,7 +2571,11 @@ async fn feed_posts_read(
     };
     let is_read = req.is_read.unwrap_or(true);
     match ws.feed.mark_read(&post_id, is_read) {
-        Ok(post) => ok_json(feed_post_to_dto(post)),
+        Ok(post) => ok_json(feed_post_to_dto(hydrate_feed_post_with_live_bot(
+            &state,
+            auth.user_id,
+            post,
+        ))),
         Err(err) => feed_err(err),
     }
 }
@@ -2343,7 +2600,7 @@ async fn feed_brief_put(
         Ok(ws) => ws,
         Err(r) => return r,
     };
-    let _ = ensure_user_feed_driver(&state, auth.user_id, &ws.feed, None);
+    let _ = ensure_user_feed_driver(&state, auth.user_id, &ws.feed, None, None);
     match ws.feed.update_brief(&req.brief_text, "user") {
         Ok(result) => ok_json(FabushiFeedUpdateBriefResponse {
             brief: feed_brief_to_dto(result.brief),
@@ -2382,6 +2639,14 @@ pub fn canonical_router() -> Router<Arc<AppState>> {
         )
         .route("/api/v1/fabushi/feed/reorder", post(feed_reorder_post))
         .route("/api/v1/fabushi/feed/posts/{id}/like", post(feed_posts_like))
+        .route(
+            "/api/v1/fabushi/feed/posts/{id}/bookmark",
+            post(feed_posts_bookmark),
+        )
+        .route(
+            "/api/v1/fabushi/feed/posts/{id}/repost",
+            post(feed_posts_repost),
+        )
         .route("/api/v1/fabushi/feed/posts/{id}/read", post(feed_posts_read))
         .route(
             "/api/v1/fabushi/feed/brief",
@@ -3284,7 +3549,7 @@ mod tests {
         assert_eq!(reordered_dto.reordered_count, 2);
         assert_eq!(reordered_dto.items[0].post.id, post_2.id);
 
-        // 6. Toggle like & mark read
+        // 6. Toggle like, bookmark, repost & mark read
         let liked = send_req(
             &app,
             Method::POST,
@@ -3297,6 +3562,34 @@ mod tests {
         let liked_dto: FabushiFeedPostDto =
             serde_json::from_value(read_json(liked).await).expect("parse liked");
         assert!(liked_dto.is_liked);
+        assert_eq!(liked_dto.like_count, 1);
+
+        let bookmarked = send_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/fabushi/feed/posts/{}/bookmark", post_1.id),
+            Some(&auth_a),
+            None,
+        )
+        .await;
+        assert_eq!(bookmarked.status(), StatusCode::OK);
+        let bookmarked_dto: FabushiFeedPostDto =
+            serde_json::from_value(read_json(bookmarked).await).expect("parse bookmarked");
+        assert!(bookmarked_dto.is_bookmarked);
+
+        let reposted = send_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/fabushi/feed/posts/{}/repost", post_1.id),
+            Some(&auth_a),
+            None,
+        )
+        .await;
+        assert_eq!(reposted.status(), StatusCode::OK);
+        let reposted_dto: FabushiFeedPostDto =
+            serde_json::from_value(read_json(reposted).await).expect("parse reposted");
+        assert!(reposted_dto.is_reposted);
+        assert_eq!(reposted_dto.repost_count, 1);
 
         let read_resp = send_req(
             &app,
@@ -3310,6 +3603,92 @@ mod tests {
         let read_dto: FabushiFeedPostDto =
             serde_json::from_value(read_json(read_resp).await).expect("parse read");
         assert!(read_dto.is_read);
+
+        // 6b. Bot attribution + live rename & avatar propagation across GET /api/v1/fabushi/feed
+        let bot_create_body = json!({
+            "display_name": "晨报助手",
+            "username": "morning_feed_bot",
+            "description": "Editorial digest bot",
+            "avatar_shape": "squircle",
+            "avatar_color": "blue"
+        })
+        .to_string();
+        let bot_create_resp = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi-bots",
+            Some(&auth_a),
+            Some(&bot_create_body),
+        )
+        .await;
+        assert_eq!(bot_create_resp.status(), StatusCode::CREATED);
+        let bot_create_json = read_json(bot_create_resp).await;
+        let bot_uid = bot_create_json["bot"]["bot_user_id"]
+            .as_i64()
+            .expect("bot_user_id");
+
+        let bot_post_body = json!({
+            "title": "Bot Authored Morning Note",
+            "body": "Attributed directly to the user's Fabushi Bot.",
+            "author_bot_id": bot_uid
+        })
+        .to_string();
+        let bot_post_resp = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/feed/posts",
+            Some(&auth_a),
+            Some(&bot_post_body),
+        )
+        .await;
+        assert_eq!(bot_post_resp.status(), StatusCode::CREATED);
+        let bot_post_dto: FabushiFeedPostDto =
+            serde_json::from_value(read_json(bot_post_resp).await).expect("parse bot post");
+        assert_eq!(bot_post_dto.author_bot_id, Some(bot_uid));
+        assert_eq!(bot_post_dto.author_name, "晨报助手");
+        assert_eq!(
+            bot_post_dto.author_handle.as_deref(),
+            Some("morning_feed_bot")
+        );
+        assert_eq!(bot_post_dto.author_avatar_shape.as_deref(), Some("squircle"));
+        assert_eq!(bot_post_dto.author_avatar_color.as_deref(), Some("blue"));
+
+        let rename_bot_body = json!({
+            "display_name": "星澜晨报",
+            "avatar_shape": "cloud",
+            "avatar_color": "cyan"
+        })
+        .to_string();
+        let rename_bot_resp = send_req(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/fabushi-bots/{bot_uid}"),
+            Some(&auth_a),
+            Some(&rename_bot_body),
+        )
+        .await;
+        assert_eq!(rename_bot_resp.status(), StatusCode::OK);
+
+        let snap_after_rename_resp =
+            send_req(&app, Method::GET, "/api/v1/fabushi/feed", Some(&auth_a), None).await;
+        assert_eq!(snap_after_rename_resp.status(), StatusCode::OK);
+        let snap_after_rename: FabushiFeedSnapshotResponse =
+            serde_json::from_value(read_json(snap_after_rename_resp).await)
+                .expect("parse snap after rename");
+        let hydrated_bot_post = snap_after_rename
+            .items
+            .iter()
+            .find(|i| i.post.id == bot_post_dto.id)
+            .expect("bot post in feed snapshot");
+        assert_eq!(hydrated_bot_post.post.author_name, "星澜晨报");
+        assert_eq!(
+            hydrated_bot_post.post.author_avatar_shape.as_deref(),
+            Some("cloud")
+        );
+        assert_eq!(
+            hydrated_bot_post.post.author_avatar_color.as_deref(),
+            Some("cyan")
+        );
 
         // 7. Brief get/put & Taste get
         let brief_get = send_req(

@@ -73,11 +73,13 @@ pub enum CommunityWorkspaceAction {
         post_id: String,
         title: String,
         excerpt: String,
+        author_bot_id: Option<i64>,
     },
     StartFeedPostAction {
         post_id: String,
         title: String,
         prompt: String,
+        author_bot_id: Option<i64>,
     },
     OpenProviderSettings,
 }

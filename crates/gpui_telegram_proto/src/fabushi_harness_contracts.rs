@@ -308,9 +308,31 @@ pub struct FabushiFeedPostDto {
     pub deadline_at_ms: Option<i64>,
     pub is_read: bool,
     pub is_liked: bool,
+    #[serde(default)]
+    pub is_bookmarked: bool,
+    #[serde(default)]
+    pub is_reposted: bool,
+    #[serde(default)]
+    pub like_count: u32,
+    #[serde(default)]
+    pub reply_count: u32,
+    #[serde(default)]
+    pub repost_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_rank: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_bot_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_agent_id: Option<String>,
     pub author_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_url: Option<String>,
     pub trigger_kind: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -390,6 +412,8 @@ pub struct FabushiFeedGenerateRequest {
     pub brief_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<i64>,
 }
 
 /// Response payload for `POST /api/v1/fabushi/feed/generate`.
@@ -426,7 +450,19 @@ pub struct FabushiFeedCreatePostRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_bot_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_rank: Option<i64>,
 }
@@ -464,6 +500,10 @@ pub struct FabushiFeedUpdatePostRequest {
     pub is_read: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_liked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_bookmarked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_reposted: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_rank: Option<i64>,
     #[serde(default)]
@@ -627,8 +667,19 @@ mod tests {
                     deadline_at_ms: None,
                     is_read: false,
                     is_liked: true,
+                    is_bookmarked: true,
+                    is_reposted: false,
+                    like_count: 1,
+                    reply_count: 2,
+                    repost_count: 0,
                     manual_rank: Some(1),
+                    author_bot_id: Some(777_000),
+                    author_agent_id: Some("fabushi-ai-bot".to_string()),
                     author_name: "Fabushi".to_string(),
+                    author_handle: Some("fabushi_ai_bot".to_string()),
+                    author_avatar_shape: Some("fox".to_string()),
+                    author_avatar_color: Some("cobalt".to_string()),
+                    author_avatar_url: None,
                     trigger_kind: "on_demand".to_string(),
                     created_at_ms: 1_700_000_000_000,
                     updated_at_ms: 1_700_000_000_000,
@@ -673,5 +724,15 @@ mod tests {
         let parsed: FabushiFeedSnapshotResponse =
             serde_json::from_str(&raw).expect("deserialize feed snapshot");
         assert_eq!(parsed, snapshot);
+
+        let legacy_raw = r#"{"id":"fpost_legacy","title":"Old","body":"Body","icon":"💬","category":"tech","why_shown":"Why","action_kind":"discuss","action_label":"讨论","is_read":false,"is_liked":false,"author_name":"Fabushi","trigger_kind":"on_demand","created_at_ms":1,"updated_at_ms":1}"#;
+        let legacy_dto: FabushiFeedPostDto =
+            serde_json::from_str(legacy_raw).expect("deserialize legacy FabushiFeedPostDto");
+        assert_eq!(legacy_dto.author_bot_id, None);
+        assert!(!legacy_dto.is_bookmarked);
+        assert!(!legacy_dto.is_reposted);
+        assert_eq!(legacy_dto.like_count, 0);
+        assert_eq!(legacy_dto.reply_count, 0);
+        assert_eq!(legacy_dto.repost_count, 0);
     }
 }

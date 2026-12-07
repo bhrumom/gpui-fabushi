@@ -3500,3 +3500,32 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict; `sdk_js.rs` 788 lines, `sdk_relay_js.rs` 377 lines ≤ 800).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 1,897 symbols, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).
+
+---
+
+### 2026-12-07 — Fabushi v2.14.0: Editorial Feed Taffy 0.9.0 Layout Fix, Twitter/X-Style Bot Post Cards & SQLite v6 Bot Attribution (Append-Only)
+
+- **Scope & Key Changes (built atop `v2.13.2` `eab1ac99`)**:
+  1. **SQLite Schema v6 Feed Migration, Host-Authoritative Bot Attribution & Engagement Counters (`crates/fabushi_harness`, `crates/gpui_telegram_proto`, `crates/gpui_telegram_agent`, `crates/gpui_telegram_server`, `crates/gpui_telegram_client`)**:
+     - Bumped `CURRENT_SCHEMA_VERSION` from `5` to `6` in `fabushi_harness::storage` (`storage.rs`, `storage_pool.rs`) with transactional `feed::schema::migrate_v6` adding 11 columns (`author_bot_id`, `author_agent_id`, `author_handle`, `author_avatar_shape`, `author_avatar_color`, `author_avatar_url`, `is_bookmarked`, `is_reposted`, `like_count`, `reply_count`, `repost_count`), `idx_feed_posts_author_bot_id`, and safe backfills for existing `is_liked` and `feed_engagements` rows.
+     - Added `FeedAuthorIdentity`, SSRF-safe `sanitize_author_avatar_url` (public HTTP(S) or `/api/v1/files/` only), `execute_feed_tool_with_author` (stamping host-authoritative Bot identity and rejecting LLM author-spoofing args), `toggle_bookmark` / `toggle_repost` / `sync_author_bot_identity` (guarding `author_agent_id` fallback with `author_bot_id IS NULL`), and taste-profile distillation (`Bookmark` / `Repost`).
+     - Extended `FabushiFeedPostDto` and feed request DTOs with `#[serde(default)]` backward compatibility, added tenant-scoped `FabushiHarnessService::sync_bot_identity_across_feeds` (failing closed for private bots without valid `owner_user_id`), wired Bot rename/avatar sync across `bots_miniapps.rs` & `telegram_bot_api.rs`, and added `POST /api/v1/fabushi/feed/posts/{id}/{bookmark,repost}` routes and client methods.
+  2. **Editorial Feed Right-Edge Clipping Fix & Minimalist Twitter/X-Style Bot Post Cards (`crates/gpui_telegram_desktop`)**:
+     - Resolved Taffy 0.9.0 right-edge text clipping and narrow-width header collapse in `editorial_feed.rs` & `editorial_feed_controls.rs` by switching `column` to `.grid().grid_cols(1)` (`max_w(620px)` standalone / full-width docked) and applying `.min_w(px(0.0)).overflow_x_hidden()` and `.w_full().min_w(px(0.0)).whitespace_normal().overflow_hidden()` across scroll containers, titles, plain/`InteractiveText` bodies, rationales, link preview cards, composing cards, empty states, and banners.
+     - Replaced generic gutter indicators with publishing Bot identity cards (`40px` standalone / `34px` docked Plush or circular uploaded avatar via `resolve_editorial_avatar_url`, single-line Bot display name + monochrome `BOT` pill + `@handle` + relative time, hairline timeline dividers), added a 5-action tweet bar (Reply/Discuss & Start Now routed to that Bot's 1:1 chat via `dock_feed_into_messages_for_bot`, Repost, Like, Bookmark + `EditorialFeedFilter::Bookmarked` Saved pill, Share to Chat), and synced live Bot renames/avatars across local and server feeds.
+- **Automated Verification Results (`64 / 64 PASS`, `0` failures, serialized `CARGO_BUILD_JOBS=2 --offline --locked -- --test-threads=2`)**:
+  - `cargo check --offline --locked --workspace`: **PASS** (all 28 workspace crates; `0` new warnings in modified/new files).
+  - `fabushi_harness --lib feed`: **17 / 17 PASS** (v5->v6 migration & backfill, host-authoritative generation/anti-spoofing, bookmark/repost/like/reply counters, `author_bot_id IS NULL` agent-id collision guard, `sync_author_bot_identity` & legacy JSON deserialization).
+  - `fabushi_harness --lib storage`: **7 / 7 PASS** (incl. v4->v6 transactional schema upgrade).
+  - `gpui_telegram_proto --lib fabushi_harness_contracts`: **3 / 3 PASS** (round-trip & legacy JSON compatibility).
+  - `gpui_telegram_agent --lib feed_tools`: **5 / 5 PASS** (incl. anti-spoofing attribution).
+  - `gpui_telegram_client --lib net::`: **20 / 20 PASS**.
+  - `gpui_telegram_server --lib routes::fabushi_harness`: **4 / 4 PASS** (incl. bookmark/repost/like counts & tenant-scoped Bot rename/avatar propagation).
+  - `gpui_telegram_desktop --lib editorial_feed`: **7 / 7 PASS** (incl. compact tweet counts, live Bot rename/avatar resolution, cold-start `fabushi-ai-bot` seed, safe `resolve_editorial_avatar_url`, and bookmarked filter).
+  - `gpui_telegram_desktop --lib desktop_feed_driver`: **1 / 1 PASS** (`feed_post_from_dto_preserves_bot_author_and_engagement_fields`).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.14.0` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy`, `fabushi_miniapp*`, and `inherited/*` untouched), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (bilingual JSON validated).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict; all `fabushi_harness/src/feed/*.rs` `<= 769` lines).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).

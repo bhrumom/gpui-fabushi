@@ -43,10 +43,17 @@ pub enum EditorialFeedFilter {
     Unread,
     Actionable,
     Liked,
+    Bookmarked,
 }
 
 impl EditorialFeedFilter {
-    pub const ALL: [Self; 4] = [Self::All, Self::Unread, Self::Actionable, Self::Liked];
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Unread,
+        Self::Actionable,
+        Self::Liked,
+        Self::Bookmarked,
+    ];
 
     pub fn label(self, lang: &str) -> &'static str {
         match self {
@@ -54,8 +61,23 @@ impl EditorialFeedFilter {
             Self::Unread => tr_str(lang, "未读", "Unread"),
             Self::Actionable => tr_str(lang, "待行动", "Actionable"),
             Self::Liked => tr_str(lang, "已赞", "Liked"),
+            Self::Bookmarked => tr_str(lang, "已收藏", "Saved"),
         }
     }
+}
+
+/// Live Bot identity projection synced from `AppShell` (`fabushi_bots` + `my_bots`)
+/// so every Editorial Feed post displays its producing Bot's live name, `@handle`, and avatar.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditorialBotProfile {
+    pub bot_user_id: i64,
+    pub agent_id: String,
+    pub display_name: String,
+    pub handle: String,
+    pub avatar_shape: String,
+    pub avatar_color: String,
+    pub avatar_url: Option<String>,
+    pub companion_chat_id: Option<i64>,
 }
 
 /// Action footer intent for an editorial post (`💬 讨论` vs `✨ 立即开始`).
@@ -103,6 +125,19 @@ pub struct EditorialPostItem {
     pub deadline_at_ms: Option<i64>,
     pub is_read: bool,
     pub is_liked: bool,
+    pub is_bookmarked: bool,
+    pub is_reposted: bool,
+    pub like_count: u32,
+    pub reply_count: u32,
+    pub repost_count: u32,
+    pub author_bot_id: Option<i64>,
+    pub author_agent_id: Option<String>,
+    pub author_name: String,
+    pub author_handle: Option<String>,
+    pub author_avatar_shape: Option<String>,
+    pub author_avatar_color: Option<String>,
+    pub author_avatar_url: Option<String>,
+    pub is_user_created: bool,
     pub manual_rank: Option<i64>,
     pub created_at_ms: i64,
     pub usefulness_score: f64,
@@ -150,6 +185,7 @@ pub struct EditorialFeedUiState {
     pub manual_action_kind: EditorialActionKind,
     pub manual_error: Option<String>,
     pub posts: Vec<EditorialPostItem>,
+    pub bot_profiles: Vec<EditorialBotProfile>,
     pub taste: EditorialTasteSummary,
     pub schedule: EditorialScheduleInfo,
     pub is_generating: bool,
@@ -184,6 +220,7 @@ impl Default for EditorialFeedUiState {
             manual_action_kind: EditorialActionKind::Discuss,
             manual_error: None,
             posts: Vec::new(),
+            bot_profiles: Vec::new(),
             taste: EditorialTasteSummary::default(),
             schedule: EditorialScheduleInfo::default(),
             is_generating: false,
@@ -210,6 +247,10 @@ impl EditorialFeedUiState {
 
     pub fn unread_count(&self) -> u32 {
         self.posts.iter().filter(|p| !p.is_read).count() as u32
+    }
+
+    pub fn bookmarked_count(&self) -> u32 {
+        self.posts.iter().filter(|p| p.is_bookmarked).count() as u32
     }
 }
 
@@ -344,6 +385,7 @@ pub fn render_editorial_controls_panel(
     let is_default_brief = normalize_brief_for_compare(&ed.brief_draft)
         == normalize_brief_for_compare(DEFAULT_EDITORIAL_BRIEF);
     let unread_n = ed.unread_count();
+    let bookmarked_n = ed.bookmarked_count();
     let now_ms = chrono::Utc::now().timestamp_millis();
     let next_run_str = format_editorial_next_run(ed.schedule.next_run_at_ms, now_ms, is_zh);
     let compact = mode == EditorialFeedDisplayMode::DockedSidebar;
@@ -354,7 +396,9 @@ pub fn render_editorial_controls_panel(
     let mut panel = div()
         .id("editorial-controls-panel")
         .w_full()
-        .mb(px(18.0))
+        .min_w(px(0.0))
+        .mt(px(12.0))
+        .mb(px(14.0))
         .p(px(if compact { 12.0 } else { 15.0 }))
         .rounded(px(14.0))
         .bg(ob.bg_surface())
@@ -636,6 +680,8 @@ pub fn render_editorial_controls_panel(
         let active = ed.filter == f;
         let lbl = if f == EditorialFeedFilter::Unread && unread_n > 0 {
             format!("{} ({unread_n})", f.label(lang))
+        } else if f == EditorialFeedFilter::Bookmarked && bookmarked_n > 0 {
+            format!("{} ({bookmarked_n})", f.label(lang))
         } else {
             f.label(lang).to_string()
         };
@@ -1103,6 +1149,7 @@ pub(super) fn render_provider_unavailable_banner(
     div()
         .id("editorial-provider-unavailable-banner")
         .w_full()
+        .min_w(px(0.0))
         .px(px(12.0))
         .py(px(10.0))
         .rounded(px(11.0))
@@ -1117,12 +1164,12 @@ pub(super) fn render_provider_unavailable_banner(
         .child(
             div()
                 .flex_1()
-                .min_w(px(180.0))
+                .min_w(px(0.0))
                 .flex()
                 .items_start()
                 .gap(px(8.0))
                 .child(
-                    div().pt(px(2.0)).child(openbot_stage_icon(
+                    div().pt(px(2.0)).flex_shrink_0().child(openbot_stage_icon(
                         OpenBotStageIcon::TriangleAlert,
                         14.0,
                         ob.warning(),
@@ -1132,6 +1179,7 @@ pub(super) fn render_provider_unavailable_banner(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
+                        .whitespace_normal()
                         .text_size(px(12.0))
                         .line_height(px(17.5))
                         .text_color(ob.text_secondary())
@@ -1203,6 +1251,7 @@ pub(super) fn render_editorial_status_banner(
     div()
         .id("editorial-status-banner")
         .w_full()
+        .min_w(px(0.0))
         .px(px(12.0))
         .py(px(9.0))
         .rounded(px(10.0))
@@ -1224,7 +1273,7 @@ pub(super) fn render_editorial_status_banner(
                 .flex()
                 .items_start()
                 .gap(px(7.0))
-                .child(div().pt(px(2.0)).child(openbot_stage_icon(
+                .child(div().pt(px(2.0)).flex_shrink_0().child(openbot_stage_icon(
                     if is_err {
                         OpenBotStageIcon::TriangleAlert
                     } else {
@@ -1241,6 +1290,7 @@ pub(super) fn render_editorial_status_banner(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
+                        .whitespace_normal()
                         .text_size(px(12.0))
                         .line_height(px(17.5))
                         .text_color(if is_err {

@@ -1395,6 +1395,8 @@ pub struct HermesToolContext {
     /// Pre-projected first-class Mini-App tools (`miniapp__<short>__<tool>`) available on this turn.
     pub projected_miniapp_tools: Vec<ProjectedMiniAppTool>,
     pub feed_service: Option<Arc<fabushi_harness::feed::FabushiFeedService>>,
+    /// Host-authoritative Bot identity stamped onto `fabushi_feed_create` posts.
+    pub feed_author_identity: Option<fabushi_harness::feed::FeedAuthorIdentity>,
     pub miniapp_studio_bridge: Option<Arc<dyn super::miniapp_studio_tools::MiniAppStudioHostBridge>>,
 }
 
@@ -1467,6 +1469,7 @@ impl HermesToolContext {
             bound_miniapps: Vec::new(),
             projected_miniapp_tools: Vec::new(),
             feed_service: None,
+            feed_author_identity: None,
             miniapp_studio_bridge: None,
         }
     }
@@ -1544,6 +1547,14 @@ impl HermesToolContext {
         service: Arc<fabushi_harness::feed::FabushiFeedService>,
     ) -> Self {
         self.feed_service = Some(service);
+        self
+    }
+
+    pub fn with_feed_author_identity(
+        mut self,
+        identity: fabushi_harness::feed::FeedAuthorIdentity,
+    ) -> Self {
+        self.feed_author_identity = Some(identity);
         self
     }
 

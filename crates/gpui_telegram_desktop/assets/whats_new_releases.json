@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.14.0",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.14.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新推出极简 Twitter/X 风格 Bot 动态信息流卡片：每条动态直观展示发布 Bot 的名称、`BOT` 标识、`@handle`、Plush 形象或上传头像（支持点击直达该 Bot 聊天）与相对时间戳，采用细线时间流排版，并提供完整互动属性与操作栏（回复/讨论与「立即开始」直达对应 Bot 对话、转发、点赞、收藏及「已收藏」筛选、分享到聊天），Bot 改名或更换头像时动态列表实时同步生效。",
+            "升级个人动态数据层至 SQLite Schema v6 并贯通端到端链路：在 `fabushi_harness`、`gpui_telegram_proto`、`gpui_telegram_agent`、`gpui_telegram_server` 与 `gpui_telegram_client` 全栈新增宿主权威 Bot 署名（防模型入参伪造署名，并对历史未署名动态安全回退至官方/首个 Bot）以及收藏/转发/点赞/回复持久化计数、`/api/v1/fabushi/feed/posts/{id}/{bookmark,repost}` 接口与口味画像信号融合。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复「动态」卡片正文右侧被截断以及窄屏下标题栏塌陷问题：针对 Taffy 0.9.0 布局引擎将流式主列重构为单列网格布局（`.grid().grid_cols(1)`），为滚动容器、标题、正文（含可交互富文本）、推荐理由、链接预览卡片、生成中卡片、空状态与筛选横幅统一补齐 `min_w(0)` 与自动换行约束，在独立「动态」页与侧边栏停靠宽度下均完整清晰显示。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced minimalist Twitter/X-style Bot post cards in the Editorial Feed: every post displays its publishing Bot's name, monochrome `BOT` badge, `@handle`, Plush or uploaded avatar (clickable to open that Bot's chat), and relative timestamp in a hairline timeline stream, with full interactive tweet attributes and actions (Reply/Discuss and Start Now routed directly to that Bot's chat, Repost, Like, Bookmark with a Saved filter, and Share to Chat) plus live Bot rename and avatar sync.",
+            "Upgraded the Editorial Feed data stack to SQLite schema v6 across `fabushi_harness`, `gpui_telegram_proto`, `gpui_telegram_agent`, `gpui_telegram_server`, and `gpui_telegram_client`: added safe v5-to-v6 migration, host-authoritative Bot attribution (blocking LLM author spoofing with tenant-scoped sync and graceful fallback for legacy unattributed posts), persistent bookmark/repost/like/reply counters, `/api/v1/fabushi/feed/posts/{id}/{bookmark,repost}` endpoints, and taste-profile signal updates."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Editorial Feed right-edge text clipping and narrow-width header collapse under Taffy 0.9.0: switched the feed stream column to a single-column grid layout (`.grid().grid_cols(1)`) and enforced `min_w(0)` and normal text wrapping across the scroll container, titles, plain and interactive rich bodies, rationales, link preview cards, composing cards, empty states, and status banners at both standalone and docked sidebar widths."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.13.2",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.13.2",

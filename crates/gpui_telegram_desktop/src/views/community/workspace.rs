@@ -48,7 +48,7 @@ use super::editorial_feed::{
     extract_domain_label, is_safe_http_url, render_editorial_feed,
 };
 use super::editorial_feed_controls::{
-    format_deadline_input_ms, parse_deadline_input_ms, EditorialActionKind,
+    format_deadline_input_ms, parse_deadline_input_ms, EditorialActionKind, EditorialBotProfile,
     EditorialFeedDisplayMode, EditorialFeedFilter, EditorialPostItem, EditorialPreviewCard,
     EditorialScheduleInfo, EditorialSourceLink, EditorialTasteSummary, DEFAULT_EDITORIAL_BRIEF,
 };
@@ -5794,6 +5794,14 @@ impl CommunityWorkspace {
             EditorialActionKind::Discuss => FeedActionKind::Discuss,
             EditorialActionKind::StartNow => FeedActionKind::StartNow,
         };
+        let author_name = self
+            .state
+            .identities
+            .as_ref()
+            .and_then(|ids| ids.human_actor.as_ref())
+            .map(|h| h.display_name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "You".to_string());
         let input = CreateFeedPostInput {
             title,
             body,
@@ -5808,9 +5816,10 @@ impl CommunityWorkspace {
             action_label: None,
             action_prompt: None,
             deadline_at_ms: None,
-            author_name: Some("You".to_string()),
+            author_name: Some(author_name),
             trigger_kind: Some(FeedTriggerKind::UserCreated),
             manual_rank: None,
+            ..Default::default()
         };
 
         match svc.create_post(input) {
@@ -5827,6 +5836,19 @@ impl CommunityWorkspace {
                 self.state.editorial.manual_error = Some(err.to_string());
                 cx.notify();
             }
+        }
+    }
+
+    /// Synchronizes live Bot profiles (`fabushi_bots` + `my_bots`) from `AppShell` so every post
+    /// in "动态" immediately reflects Bot display names, handles, and Plush/custom avatars.
+    pub fn set_editorial_bot_profiles(
+        &mut self,
+        profiles: Vec<EditorialBotProfile>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.editorial.bot_profiles != profiles {
+            self.state.editorial.bot_profiles = profiles;
+            cx.notify();
         }
     }
 
@@ -5879,6 +5901,22 @@ impl CommunityWorkspace {
         }
     }
 
+    pub(super) fn open_editorial_author_bot_chat(
+        &mut self,
+        bot_user_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.editorial.open_menu_post_id = None;
+        if bot_user_id > 0 {
+            self.emit_action(
+                CommunityWorkspaceAction::OpenDmWithActor {
+                    linked_user_id: bot_user_id,
+                },
+                cx,
+            );
+        }
+    }
+
     pub(super) fn toggle_editorial_post_like(&mut self, post_id: String, cx: &mut Context<Self>) {
         if let Some(svc) = self.feed_service.clone() {
             let _ = svc.toggle_like(&post_id);
@@ -5891,8 +5929,101 @@ impl CommunityWorkspace {
             .find(|p| p.id == post_id)
         {
             post.is_liked = !post.is_liked;
+            if post.is_liked {
+                post.like_count = post.like_count.saturating_add(1);
+            } else {
+                post.like_count = post.like_count.saturating_sub(1);
+            }
             cx.notify();
         }
+    }
+
+    pub(super) fn toggle_editorial_post_bookmark(
+        &mut self,
+        post_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.toggle_bookmark(&post_id);
+            self.refresh_editorial_feed(cx);
+        } else if let Some(post) = self
+            .state
+            .editorial
+            .posts
+            .iter_mut()
+            .find(|p| p.id == post_id)
+        {
+            post.is_bookmarked = !post.is_bookmarked;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_editorial_post_repost(
+        &mut self,
+        post_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.toggle_repost(&post_id);
+            self.refresh_editorial_feed(cx);
+        } else if let Some(post) = self
+            .state
+            .editorial
+            .posts
+            .iter_mut()
+            .find(|p| p.id == post_id)
+        {
+            post.is_reposted = !post.is_reposted;
+            if post.is_reposted {
+                post.repost_count = post.repost_count.saturating_add(1);
+            } else {
+                post.repost_count = post.repost_count.saturating_sub(1);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn share_editorial_post_to_chat(
+        &mut self,
+        post_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.editorial.open_menu_post_id = None;
+        let is_zh = self.language_id.starts_with("zh");
+        let human_actor = self
+            .state
+            .identities
+            .as_ref()
+            .and_then(|ids| ids.human_actor.as_ref());
+        let Some(summary) = self
+            .state
+            .editorial
+            .posts
+            .iter()
+            .find(|p| p.id == post_id)
+            .map(|p| {
+                let author = super::editorial_feed::resolve_editorial_post_author(
+                    p,
+                    &self.state.editorial.bot_profiles,
+                    human_actor.map(|h| h.display_name.as_str()),
+                    human_actor.map(|h| h.handle.as_str()),
+                    is_zh,
+                );
+                let title = p.title.trim();
+                let body = p.body.trim();
+                if title.is_empty() {
+                    format!("【{}】\n{body}", author.display_name)
+                } else {
+                    format!("【{}】{title}\n{body}", author.display_name)
+                }
+            })
+        else {
+            return;
+        };
+        self.emit_action(
+            CommunityWorkspaceAction::SharePostToChat { post_id, summary },
+            cx,
+        );
     }
 
     pub(super) fn toggle_editorial_post_read(&mut self, post_id: String, cx: &mut Context<Self>) {
@@ -5947,7 +6078,13 @@ impl CommunityWorkspace {
 
     pub(super) fn discuss_editorial_post(&mut self, post_id: String, cx: &mut Context<Self>) {
         self.state.editorial.open_menu_post_id = None;
-        let Some((title, excerpt)) = self
+        let is_zh = self.language_id.starts_with("zh");
+        let human_actor = self
+            .state
+            .identities
+            .as_ref()
+            .and_then(|ids| ids.human_actor.as_ref());
+        let Some((title, excerpt, author_bot_id)) = self
             .state
             .editorial
             .posts
@@ -5955,7 +6092,14 @@ impl CommunityWorkspace {
             .find(|p| p.id == post_id)
             .map(|p| {
                 let snip: String = p.body.chars().take(140).collect();
-                (p.title.clone(), snip)
+                let author = super::editorial_feed::resolve_editorial_post_author(
+                    p,
+                    &self.state.editorial.bot_profiles,
+                    human_actor.map(|h| h.display_name.as_str()),
+                    human_actor.map(|h| h.handle.as_str()),
+                    is_zh,
+                );
+                (p.title.clone(), snip, author.bot_user_id)
             })
         else {
             return;
@@ -5964,12 +6108,23 @@ impl CommunityWorkspace {
             let _ = svc.mark_read(&post_id, true);
             let _ = svc.record_discussion(&post_id, Some(&title));
             self.refresh_editorial_feed(cx);
+        } else if let Some(post) = self
+            .state
+            .editorial
+            .posts
+            .iter_mut()
+            .find(|p| p.id == post_id)
+        {
+            post.is_read = true;
+            post.reply_count = post.reply_count.saturating_add(1);
+            cx.notify();
         }
         self.emit_action(
             CommunityWorkspaceAction::DiscussFeedPost {
                 post_id,
                 title,
                 excerpt,
+                author_bot_id,
             },
             cx,
         );
@@ -5978,7 +6133,12 @@ impl CommunityWorkspace {
     pub(super) fn start_editorial_post_action(&mut self, post_id: String, cx: &mut Context<Self>) {
         self.state.editorial.open_menu_post_id = None;
         let is_zh = self.language_id.starts_with("zh");
-        let Some((title, prompt)) = self
+        let human_actor = self
+            .state
+            .identities
+            .as_ref()
+            .and_then(|ids| ids.human_actor.as_ref());
+        let Some((title, prompt, author_bot_id)) = self
             .state
             .editorial
             .posts
@@ -5999,7 +6159,14 @@ impl CommunityWorkspace {
                         format!("Help me start on this feed item: {}\n{}", p.title, snip)
                     }
                 });
-                (p.title.clone(), prompt)
+                let author = super::editorial_feed::resolve_editorial_post_author(
+                    p,
+                    &self.state.editorial.bot_profiles,
+                    human_actor.map(|h| h.display_name.as_str()),
+                    human_actor.map(|h| h.handle.as_str()),
+                    is_zh,
+                );
+                (p.title.clone(), prompt, author.bot_user_id)
             })
         else {
             return;
@@ -6008,12 +6175,23 @@ impl CommunityWorkspace {
             let _ = svc.mark_read(&post_id, true);
             let _ = svc.record_action(&post_id, Some(&title));
             self.refresh_editorial_feed(cx);
+        } else if let Some(post) = self
+            .state
+            .editorial
+            .posts
+            .iter_mut()
+            .find(|p| p.id == post_id)
+        {
+            post.is_read = true;
+            post.reply_count = post.reply_count.saturating_add(1);
+            cx.notify();
         }
         self.emit_action(
             CommunityWorkspaceAction::StartFeedPostAction {
                 post_id,
                 title,
                 prompt,
+                author_bot_id,
             },
             cx,
         );
@@ -6302,6 +6480,7 @@ impl CommunityWorkspace {
 
 fn map_ranked_feed_item(item: FeedRankedItem) -> EditorialPostItem {
     let p = item.post;
+    let is_user_created = p.trigger_kind == FeedTriggerKind::UserCreated;
     EditorialPostItem {
         id: p.id,
         title: p.title,
@@ -6340,6 +6519,19 @@ fn map_ranked_feed_item(item: FeedRankedItem) -> EditorialPostItem {
         deadline_at_ms: p.deadline_at_ms,
         is_read: p.is_read,
         is_liked: p.is_liked,
+        is_bookmarked: p.is_bookmarked,
+        is_reposted: p.is_reposted,
+        like_count: p.like_count,
+        reply_count: p.reply_count,
+        repost_count: p.repost_count,
+        author_bot_id: p.author_bot_id,
+        author_agent_id: p.author_agent_id,
+        author_name: p.author_name,
+        author_handle: p.author_handle,
+        author_avatar_shape: p.author_avatar_shape,
+        author_avatar_color: p.author_avatar_color,
+        author_avatar_url: p.author_avatar_url,
+        is_user_created,
         manual_rank: p.manual_rank,
         created_at_ms: p.created_at_ms,
         usefulness_score: item.usefulness_score,

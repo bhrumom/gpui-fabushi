@@ -4177,6 +4177,7 @@ fn handle_set_my_name(
                 &state.fabushi_bots,
                 &updated,
             );
+            crate::routes::fabushi_harness::sync_bot_record_to_harness_feeds(&state, &updated);
             bot_ok(json!(true))
         }
         Err(e) => bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()),

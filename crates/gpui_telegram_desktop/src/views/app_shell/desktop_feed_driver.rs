@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use fabushi_harness::feed::{
-    FeedActionKind, FeedContextGatherRequest, FeedDriverError, FeedExternalContext,
-    FeedGenerationDriver, FeedPost, FeedPreviewCard, FeedSourceLink, FeedTriggerKind,
+    FeedActionKind, FeedAuthorIdentity, FeedContextGatherRequest, FeedDriverError,
+    FeedExternalContext, FeedGenerationDriver, FeedPost, FeedPreviewCard, FeedSourceLink,
+    FeedTriggerKind,
 };
 use gpui_telegram_agent::FabushiFeedDriverImpl;
 use gpui_telegram_agent::fabushi_bot::FabushiBotHost;
@@ -23,13 +24,15 @@ use parking_lot::RwLock;
 
 /// Live Desktop feed driver installed on `FabushiLocalHarness::feed_service()`.
 ///
-/// Dynamically observes `shared_local_fabushi`, `user_id`, and `language_id` so late-booted
-/// local hosts, account switches, and locale changes take effect immediately without stale handles.
+/// Dynamically observes `shared_local_fabushi`, `user_id`, `language_id`, and `author_identity`
+/// so late-booted local hosts, account switches, bot renames, and locale changes take effect
+/// immediately without stale handles.
 pub struct DesktopCompositeFeedDriver {
     shared_local_fabushi: Arc<RwLock<Option<Arc<FabushiBotHost>>>>,
     client: Arc<TelegramClient>,
     user_id: Arc<RwLock<Option<String>>>,
     language_id: Arc<RwLock<String>>,
+    author_identity: Arc<RwLock<Option<FeedAuthorIdentity>>>,
 }
 
 impl std::fmt::Debug for DesktopCompositeFeedDriver {
@@ -38,6 +41,10 @@ impl std::fmt::Debug for DesktopCompositeFeedDriver {
             .field("has_local_host", &self.shared_local_fabushi.read().is_some())
             .field("user_id", &self.user_id.read().as_deref())
             .field("language_id", &self.language_id.read().as_str())
+            .field(
+                "author_bot_id",
+                &self.author_identity.read().as_ref().and_then(|a| a.bot_id),
+            )
             .finish()
     }
 }
@@ -58,6 +65,7 @@ impl DesktopCompositeFeedDriver {
                     .filter(|s| !s.is_empty()),
             )),
             language_id: Arc::new(RwLock::new(language_id.into())),
+            author_identity: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -74,6 +82,14 @@ impl DesktopCompositeFeedDriver {
         }
     }
 
+    pub fn set_author_identity(&self, identity: Option<FeedAuthorIdentity>) {
+        *self.author_identity.write() = identity;
+    }
+
+    fn resolve_author_identity(&self) -> Option<FeedAuthorIdentity> {
+        self.author_identity.read().clone()
+    }
+
     fn build_local_driver(&self) -> Option<FabushiFeedDriverImpl> {
         let host = self.shared_local_fabushi.read().clone()?;
         let engine = host.engine_for_bot(None);
@@ -84,6 +100,9 @@ impl DesktopCompositeFeedDriver {
         let lang = self.language_id.read().clone();
         if !lang.trim().is_empty() {
             driver = driver.with_preferred_language(lang);
+        }
+        if let Some(author) = self.resolve_author_identity() {
+            driver = driver.with_author_identity(author);
         }
         Some(driver)
     }
@@ -112,6 +131,10 @@ impl DesktopCompositeFeedDriver {
 
 #[async_trait]
 impl FeedGenerationDriver for DesktopCompositeFeedDriver {
+    fn author_identity(&self) -> Option<FeedAuthorIdentity> {
+        self.resolve_author_identity()
+    }
+
     fn prefers_fallback_generation(&self) -> bool {
         let has_local = self
             .build_local_driver()
@@ -151,6 +174,7 @@ impl FeedGenerationDriver for DesktopCompositeFeedDriver {
         let lang = self.language_id.read().clone();
         let brief_trimmed = req.brief.trim();
         let brief_override = (!brief_trimmed.is_empty()).then(|| brief_trimmed.to_string());
+        let preferred_bot_id = self.resolve_author_identity().and_then(|a| a.bot_id);
         let api_req = FabushiFeedGenerateRequest {
             topic_instruction: req
                 .topic_instruction
@@ -160,6 +184,7 @@ impl FeedGenerationDriver for DesktopCompositeFeedDriver {
                 .map(ToString::to_string),
             brief_text: brief_override,
             preferred_language: (!lang.trim().is_empty()).then_some(lang.clone()),
+            bot_id: preferred_bot_id,
         };
 
         match self
@@ -210,7 +235,7 @@ impl FeedGenerationDriver for DesktopCompositeFeedDriver {
     }
 }
 
-fn feed_post_from_dto(dto: FabushiFeedPostDto) -> FeedPost {
+pub(crate) fn feed_post_from_dto(dto: FabushiFeedPostDto) -> FeedPost {
     FeedPost {
         id: dto.id,
         title: dto.title,
@@ -245,11 +270,81 @@ fn feed_post_from_dto(dto: FabushiFeedPostDto) -> FeedPost {
         deadline_at_ms: dto.deadline_at_ms,
         is_read: dto.is_read,
         is_liked: dto.is_liked,
+        is_bookmarked: dto.is_bookmarked,
+        is_reposted: dto.is_reposted,
+        like_count: dto.like_count,
+        reply_count: dto.reply_count,
+        repost_count: dto.repost_count,
         manual_rank: dto.manual_rank,
         author_name: dto.author_name,
+        author_bot_id: dto.author_bot_id,
+        author_agent_id: dto.author_agent_id,
+        author_handle: dto.author_handle,
+        author_avatar_shape: dto.author_avatar_shape,
+        author_avatar_color: dto.author_avatar_color,
+        author_avatar_url: dto.author_avatar_url,
         trigger_kind: FeedTriggerKind::parse(&dto.trigger_kind),
         created_at_ms: dto.created_at_ms,
         updated_at_ms: dto.updated_at_ms,
         deleted_at_ms: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[std::prelude::v1::test]
+    fn feed_post_from_dto_preserves_bot_author_and_engagement_fields() {
+        let dto = FabushiFeedPostDto {
+            id: "post-42".to_string(),
+            title: "Rust 1.90 发布要点".to_string(),
+            body: "编译器增量构建提速并优化诊断信息。".to_string(),
+            icon: "🦀".to_string(),
+            category: "tech".to_string(),
+            why_shown: "Matches Rust engineering interests".to_string(),
+            source_links: Vec::new(),
+            preview_cards: Vec::new(),
+            action_kind: "discuss".to_string(),
+            action_label: "试着改写".to_string(),
+            action_prompt: None,
+            deadline_at_ms: None,
+            is_read: false,
+            is_liked: true,
+            is_bookmarked: true,
+            is_reposted: true,
+            like_count: 5,
+            reply_count: 2,
+            repost_count: 1,
+            manual_rank: None,
+            author_name: "法布施研究助手".to_string(),
+            author_bot_id: Some(777_001),
+            author_agent_id: Some("research-bot".to_string()),
+            author_handle: Some("research_bot".to_string()),
+            author_avatar_shape: Some("plush:nexo".to_string()),
+            author_avatar_color: Some("#3f7ee8".to_string()),
+            author_avatar_url: Some("https://cdn.example.com/bot.png".to_string()),
+            trigger_kind: "on_demand".to_string(),
+            created_at_ms: 1_765_000_000_000,
+            updated_at_ms: 1_765_000_000_100,
+        };
+
+        let post = feed_post_from_dto(dto);
+        assert_eq!(post.author_bot_id, Some(777_001));
+        assert_eq!(post.author_agent_id.as_deref(), Some("research-bot"));
+        assert_eq!(post.author_name, "法布施研究助手");
+        assert_eq!(post.author_handle.as_deref(), Some("research_bot"));
+        assert_eq!(post.author_avatar_shape.as_deref(), Some("plush:nexo"));
+        assert_eq!(post.author_avatar_color.as_deref(), Some("#3f7ee8"));
+        assert_eq!(
+            post.author_avatar_url.as_deref(),
+            Some("https://cdn.example.com/bot.png")
+        );
+        assert!(post.is_liked);
+        assert!(post.is_bookmarked);
+        assert!(post.is_reposted);
+        assert_eq!(post.like_count, 5);
+        assert_eq!(post.reply_count, 2);
+        assert_eq!(post.repost_count, 1);
     }
 }

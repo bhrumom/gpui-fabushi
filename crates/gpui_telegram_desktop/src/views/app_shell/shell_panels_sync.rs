@@ -2175,6 +2175,31 @@ impl AppShell {
             });
         }
         self.sync_local_miniapp_bridge_snapshot(cx);
+        if let Some(ref harness) = self.fabushi_harness {
+            let clean_display = if !display_name.is_empty() {
+                display_name.to_string()
+            } else if !bot.username.trim().is_empty() {
+                bot.username.trim().to_string()
+            } else {
+                "Fabushi".to_string()
+            };
+            let identity = fabushi_harness::feed::FeedAuthorIdentity {
+                bot_id: (bot.bot_user_id > 0).then_some(bot.bot_user_id),
+                agent_id: (!bot.agent_id.trim().is_empty()).then(|| bot.agent_id.trim().to_string()),
+                display_name: clean_display,
+                handle: (!bot.username.trim().is_empty()).then(|| bot.username.trim().to_string()),
+                avatar_shape: (!bot.avatar_shape.trim().is_empty())
+                    .then(|| bot.avatar_shape.trim().to_string()),
+                avatar_color: (!bot.avatar_color.trim().is_empty())
+                    .then(|| bot.avatar_color.trim().to_string()),
+                avatar_url: None,
+            };
+            let is_official_default =
+                bot.bot_user_id == gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
+            let _ = harness
+                .feed_service()
+                .sync_author_bot_identity(&identity, is_official_default);
+        }
         if self.community_workspace.is_some() {
             self.sync_community_identities(cx);
         } else {

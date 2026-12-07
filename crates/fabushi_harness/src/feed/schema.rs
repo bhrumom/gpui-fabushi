@@ -104,3 +104,42 @@ pub(crate) fn migrate_v4(tx: &Transaction<'_>) -> Result<(), StorageError> {
     )?;
     Ok(())
 }
+
+/// Additive DDL for schema v6 extending `feed_posts` with authoritative Bot identity
+/// and minimalist Twitter/X-style engagement attributes (`is_bookmarked`, `is_reposted`,
+/// `like_count`, `reply_count`, `repost_count`).
+pub const FEED_SCHEMA_V6_SQL: &str = "
+ALTER TABLE feed_posts ADD COLUMN author_bot_id INTEGER;
+ALTER TABLE feed_posts ADD COLUMN author_agent_id TEXT;
+ALTER TABLE feed_posts ADD COLUMN author_handle TEXT;
+ALTER TABLE feed_posts ADD COLUMN author_avatar_shape TEXT;
+ALTER TABLE feed_posts ADD COLUMN author_avatar_color TEXT;
+ALTER TABLE feed_posts ADD COLUMN author_avatar_url TEXT;
+ALTER TABLE feed_posts ADD COLUMN is_bookmarked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE feed_posts ADD COLUMN is_reposted INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE feed_posts ADD COLUMN like_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE feed_posts ADD COLUMN reply_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE feed_posts ADD COLUMN repost_count INTEGER NOT NULL DEFAULT 0;
+
+CREATE INDEX IF NOT EXISTS idx_feed_posts_author_bot_id
+    ON feed_posts(author_bot_id);
+
+UPDATE feed_posts
+   SET like_count = 1
+ WHERE is_liked != 0 AND like_count = 0;
+
+UPDATE feed_posts
+   SET reply_count = (
+       SELECT COUNT(*)
+         FROM feed_engagements e
+        WHERE e.post_id = feed_posts.id
+          AND e.kind IN ('discuss', 'act')
+   )
+ WHERE reply_count = 0;
+";
+
+/// Applies the v5 -> v6 editorial feed bot-author & engagement attribute migration atomically.
+pub(crate) fn migrate_v6(tx: &Transaction<'_>) -> Result<(), StorageError> {
+    tx.execute_batch(FEED_SCHEMA_V6_SQL)?;
+    Ok(())
+}

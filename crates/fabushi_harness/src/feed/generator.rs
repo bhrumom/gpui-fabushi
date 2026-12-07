@@ -16,11 +16,13 @@ use async_trait::async_trait;
 use url::Url;
 use uuid::Uuid;
 
+use crate::feed::author::apply_author_identity_to_post;
 use crate::feed::parser::GeneratedPostDraft;
 use crate::feed::taste::extract_topic_tokens;
 use crate::feed::types::{
-    FeedActionKind, FeedBrief, FeedContextGatherRequest, FeedDriverError, FeedExternalContext,
-    FeedPost, FeedPreviewCard, FeedSourceLink, FeedTasteProfile, FeedTriggerKind, RECENT_WINDOW_MS,
+    FeedActionKind, FeedAuthorIdentity, FeedBrief, FeedContextGatherRequest, FeedDriverError,
+    FeedExternalContext, FeedPost, FeedPreviewCard, FeedSourceLink, FeedTasteProfile,
+    FeedTriggerKind, RECENT_WINDOW_MS,
 };
 use crate::memory::FabushiMemoryService;
 use crate::security::policy::{SafeHttpPolicy, wrap_untrusted_data};
@@ -43,6 +45,11 @@ pub trait FeedGenerationDriver: Send + Sync {
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<String, FeedDriverError>;
+
+    /// Returns the authoritative Bot identity producing generated feed posts, if known.
+    fn author_identity(&self) -> Option<FeedAuthorIdentity> {
+        None
+    }
 
     /// Hints that this driver currently has no local provider available and should go directly
     /// to [`Self::fallback_generate_post`] (e.g. authenticated server-side generation when the
@@ -435,6 +442,7 @@ pub(crate) fn materialize_grounded_post(
     draft: GeneratedPostDraft,
     allowed_urls: &HashSet<String>,
     allowed_images: &HashSet<String>,
+    author: Option<&FeedAuthorIdentity>,
     trigger: FeedTriggerKind,
     manual_rank: Option<i64>,
     now_ms: i64,
@@ -545,7 +553,7 @@ pub(crate) fn materialize_grounded_post(
         .unwrap_or("Matched to your editorial brief and recent focus.")
         .to_string();
 
-    Ok(FeedPost {
+    let mut post = FeedPost {
         id: format!("fpost_{}", Uuid::new_v4().simple()),
         title,
         body,
@@ -560,13 +568,28 @@ pub(crate) fn materialize_grounded_post(
         deadline_at_ms: draft.deadline_at_ms,
         is_read: false,
         is_liked: false,
+        is_bookmarked: false,
+        is_reposted: false,
+        like_count: 0,
+        reply_count: 0,
+        repost_count: 0,
         manual_rank,
+        author_bot_id: None,
+        author_agent_id: None,
         author_name: "Fabushi".to_string(),
+        author_handle: None,
+        author_avatar_shape: None,
+        author_avatar_color: None,
+        author_avatar_url: None,
         trigger_kind: trigger,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
         deleted_at_ms: None,
-    })
+    };
+    if let Some(identity) = author {
+        apply_author_identity_to_post(&mut post, identity);
+    }
+    Ok(post)
 }
 
 /// Checks whether `candidate` substantially duplicates any recently published post.

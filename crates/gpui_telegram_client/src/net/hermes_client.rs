@@ -2481,4 +2481,30 @@ impl HermesClient {
             )
             .await
     }
+
+    pub async fn fabushi_feed_toggle_bookmark(
+        &self,
+        token: &str,
+        post_id: &str,
+    ) -> Result<gpui_telegram_proto::fabushi_harness_contracts::FabushiFeedPostDto, HttpClientError>
+    {
+        let encoded = crate::net::http_helpers::percent_encode_rfc3986(post_id);
+        let path = format!("/api/v1/fabushi/feed/posts/{encoded}/bookmark");
+        self.http
+            .request_json::<(), _>(Method::POST, &path, Some(token), None)
+            .await
+    }
+
+    pub async fn fabushi_feed_toggle_repost(
+        &self,
+        token: &str,
+        post_id: &str,
+    ) -> Result<gpui_telegram_proto::fabushi_harness_contracts::FabushiFeedPostDto, HttpClientError>
+    {
+        let encoded = crate::net::http_helpers::percent_encode_rfc3986(post_id);
+        let path = format!("/api/v1/fabushi/feed/posts/{encoded}/repost");
+        self.http
+            .request_json::<(), _>(Method::POST, &path, Some(token), None)
+            .await
+    }
 }

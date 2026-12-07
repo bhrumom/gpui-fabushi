@@ -91,6 +91,10 @@ impl FeedTriggerKind {
 pub enum FeedEngagementKind {
     Like,
     Unlike,
+    Bookmark,
+    Unbookmark,
+    Repost,
+    Unrepost,
     Delete,
     Discuss,
     Act,
@@ -103,6 +107,10 @@ impl FeedEngagementKind {
         match self {
             Self::Like => "like",
             Self::Unlike => "unlike",
+            Self::Bookmark => "bookmark",
+            Self::Unbookmark => "unbookmark",
+            Self::Repost => "repost",
+            Self::Unrepost => "unrepost",
             Self::Delete => "delete",
             Self::Discuss => "discuss",
             Self::Act => "act",
@@ -115,6 +123,10 @@ impl FeedEngagementKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "like" => Self::Like,
             "unlike" => Self::Unlike,
+            "bookmark" => Self::Bookmark,
+            "unbookmark" => Self::Unbookmark,
+            "repost" => Self::Repost,
+            "unrepost" => Self::Unrepost,
             "delete" => Self::Delete,
             "discuss" => Self::Discuss,
             "act" => Self::Act,
@@ -232,6 +244,25 @@ pub struct FeedPreviewCard {
     pub image_url: Option<String>,
 }
 
+/// Authoritative Bot author identity attached to an editorial feed post or generation driver.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedAuthorIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
 /// Canonical editorial feed post persisted in `feed_posts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedPost {
@@ -253,9 +284,31 @@ pub struct FeedPost {
     pub deadline_at_ms: Option<i64>,
     pub is_read: bool,
     pub is_liked: bool,
+    #[serde(default)]
+    pub is_bookmarked: bool,
+    #[serde(default)]
+    pub is_reposted: bool,
+    #[serde(default)]
+    pub like_count: u32,
+    #[serde(default)]
+    pub reply_count: u32,
+    #[serde(default)]
+    pub repost_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_rank: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_bot_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_agent_id: Option<String>,
     pub author_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_url: Option<String>,
     pub trigger_kind: FeedTriggerKind,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -396,7 +449,19 @@ pub struct CreateFeedPostInput {
     #[serde(default)]
     pub deadline_at_ms: Option<i64>,
     #[serde(default)]
+    pub author_bot_id: Option<i64>,
+    #[serde(default)]
+    pub author_agent_id: Option<String>,
+    #[serde(default)]
     pub author_name: Option<String>,
+    #[serde(default)]
+    pub author_handle: Option<String>,
+    #[serde(default)]
+    pub author_avatar_shape: Option<String>,
+    #[serde(default)]
+    pub author_avatar_color: Option<String>,
+    #[serde(default)]
+    pub author_avatar_url: Option<String>,
     #[serde(default)]
     pub trigger_kind: Option<FeedTriggerKind>,
     #[serde(default)]
@@ -419,6 +484,10 @@ pub struct UpdateFeedPostPatch {
     pub deadline_at_ms: Option<Option<i64>>,
     pub is_read: Option<bool>,
     pub is_liked: Option<bool>,
+    #[serde(default)]
+    pub is_bookmarked: Option<bool>,
+    #[serde(default)]
+    pub is_reposted: Option<bool>,
     pub manual_rank: Option<Option<i64>>,
 }
 
@@ -490,4 +559,6 @@ pub struct FeedExternalContext {
     pub connected_services: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<FeedAuthorIdentity>,
 }

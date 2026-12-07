@@ -35,16 +35,17 @@ pub mod state;
 pub mod workspace;
 
 pub use editorial_feed::{
-    extract_domain_label, filtered_editorial_posts, format_editorial_deadline_badge,
-    format_editorial_relative_time, is_safe_http_url, parse_editorial_body_links,
-    render_editorial_feed, EditorialParsedBody,
+    extract_domain_label, filtered_editorial_posts, format_compact_tweet_count,
+    format_editorial_deadline_badge, format_editorial_relative_time, is_safe_http_url,
+    parse_editorial_body_links, render_editorial_feed, resolve_editorial_avatar_url,
+    resolve_editorial_post_author, EditorialParsedBody, ResolvedEditorialAuthor,
 };
 pub use editorial_feed_controls::{
     format_deadline_input_ms, format_editorial_next_run, normalize_brief_for_compare,
     parse_deadline_input_ms, render_editorial_controls_panel, EditorialActionKind,
-    EditorialFeedDisplayMode, EditorialFeedFilter, EditorialFeedUiState, EditorialPostItem,
-    EditorialPreviewCard, EditorialScheduleInfo, EditorialSourceLink, EditorialTasteSummary,
-    DEFAULT_EDITORIAL_BRIEF,
+    EditorialBotProfile, EditorialFeedDisplayMode, EditorialFeedFilter, EditorialFeedUiState,
+    EditorialPostItem, EditorialPreviewCard, EditorialScheduleInfo, EditorialSourceLink,
+    EditorialTasteSummary, DEFAULT_EDITORIAL_BRIEF,
 };
 
 pub use actor_profile_view::{

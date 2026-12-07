@@ -4,17 +4,29 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::Utc;
-use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
+use crate::feed::author::{
+    apply_update_patch_to_post, increment_reply_count_in_db, row_to_post,
+    sync_author_bot_identity_in_db,
+};
 use crate::feed::types::{
-    DEFAULT_FEED_BRIEF, FeedActionKind, FeedBrief, FeedEngagement, FeedEngagementKind, FeedError,
-    FeedPost, FeedPreviewCard, FeedScheduleState, FeedSourceLink, FeedTasteProfile,
-    FeedTriggerKind, RECENT_WINDOW_MS, UpdateFeedPostPatch,
+    DEFAULT_FEED_BRIEF, FeedAuthorIdentity, FeedBrief, FeedEngagement, FeedEngagementKind,
+    FeedError, FeedPost, FeedScheduleState, FeedTasteProfile, RECENT_WINDOW_MS,
+    UpdateFeedPostPatch,
 };
 use crate::storage::FabushiStateDb;
 
 const SINGLETON_ID: &str = "default";
+const POST_SELECT_COLS: &str = "id, title, body, icon, category, why_shown,
+    source_links_json, preview_cards_json,
+    action_kind, action_label, action_prompt, deadline_at_ms,
+    is_read, is_liked, manual_rank, author_name, trigger_kind,
+    created_at_ms, updated_at_ms, deleted_at_ms,
+    author_bot_id, author_agent_id, author_handle,
+    author_avatar_shape, author_avatar_color, author_avatar_url,
+    is_bookmarked, is_reposted, like_count, reply_count, repost_count";
 
 /// SQLite-backed persistence layer for the Fabushi Editorial Feed.
 #[derive(Clone)]
@@ -155,13 +167,19 @@ impl FeedStore {
                     source_links_json, preview_cards_json,
                     action_kind, action_label, action_prompt, deadline_at_ms,
                     is_read, is_liked, manual_rank, author_name, trigger_kind,
-                    created_at_ms, updated_at_ms, deleted_at_ms
+                    created_at_ms, updated_at_ms, deleted_at_ms,
+                    author_bot_id, author_agent_id, author_handle,
+                    author_avatar_shape, author_avatar_color, author_avatar_url,
+                    is_bookmarked, is_reposted, like_count, reply_count, repost_count
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8,
                     ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17,
-                    ?18, ?19, ?20
+                    ?18, ?19, ?20,
+                    ?21, ?22, ?23,
+                    ?24, ?25, ?26,
+                    ?27, ?28, ?29, ?30, ?31
                  )",
             )?;
             stmt.execute(params![
@@ -185,6 +203,17 @@ impl FeedStore {
                 post.created_at_ms,
                 post.updated_at_ms,
                 post.deleted_at_ms,
+                post.author_bot_id,
+                post.author_agent_id,
+                post.author_handle,
+                post.author_avatar_shape,
+                post.author_avatar_color,
+                post.author_avatar_url,
+                i64::from(post.is_bookmarked),
+                i64::from(post.is_reposted),
+                i64::from(post.like_count),
+                i64::from(post.reply_count),
+                i64::from(post.repost_count),
             ])?;
             Ok(())
         })?;
@@ -192,16 +221,11 @@ impl FeedStore {
     }
 
     pub fn get_post(&self, post_id: &str) -> Result<Option<FeedPost>, FeedError> {
+        let sql = format!(
+            "SELECT {POST_SELECT_COLS} FROM feed_posts WHERE id = ?1 AND deleted_at_ms IS NULL"
+        );
         let row = self.db.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, title, body, icon, category, why_shown,
-                        source_links_json, preview_cards_json,
-                        action_kind, action_label, action_prompt, deadline_at_ms,
-                        is_read, is_liked, manual_rank, author_name, trigger_kind,
-                        created_at_ms, updated_at_ms, deleted_at_ms
-                 FROM feed_posts
-                 WHERE id = ?1 AND deleted_at_ms IS NULL",
-            )?;
+            let mut stmt = conn.prepare_cached(&sql)?;
             let item = stmt.query_row(params![post_id], row_to_post).optional()?;
             Ok(item)
         })?;
@@ -210,18 +234,11 @@ impl FeedStore {
 
     pub fn list_active_posts(&self, limit: usize) -> Result<Vec<FeedPost>, FeedError> {
         let sql_limit = i64::try_from(limit.clamp(1, 500)).unwrap_or(200);
+        let sql = format!(
+            "SELECT {POST_SELECT_COLS} FROM feed_posts WHERE deleted_at_ms IS NULL ORDER BY created_at_ms DESC LIMIT ?1"
+        );
         let rows = self.db.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, title, body, icon, category, why_shown,
-                        source_links_json, preview_cards_json,
-                        action_kind, action_label, action_prompt, deadline_at_ms,
-                        is_read, is_liked, manual_rank, author_name, trigger_kind,
-                        created_at_ms, updated_at_ms, deleted_at_ms
-                 FROM feed_posts
-                 WHERE deleted_at_ms IS NULL
-                 ORDER BY created_at_ms DESC
-                 LIMIT ?1",
-            )?;
+            let mut stmt = conn.prepare_cached(&sql)?;
             let mapped = stmt.query_map(params![sql_limit], row_to_post)?;
             let mut out = Vec::new();
             for item in mapped {
@@ -261,77 +278,7 @@ impl FeedStore {
             .get_post(post_id)?
             .ok_or_else(|| FeedError::NotFound(post_id.to_string()))?;
 
-        if let Some(ref title) = patch.title {
-            let clean = title.trim();
-            if clean.is_empty() {
-                return Err(FeedError::InvalidArgument(
-                    "title cannot be empty".to_string(),
-                ));
-            }
-            post.title = clean.to_string();
-        }
-        if let Some(ref body) = patch.body {
-            let clean = body.trim();
-            if clean.is_empty() {
-                return Err(FeedError::InvalidArgument(
-                    "body cannot be empty".to_string(),
-                ));
-            }
-            post.body = clean.to_string();
-        }
-        if let Some(ref icon) = patch.icon {
-            let clean = icon.trim();
-            if !clean.is_empty() {
-                post.icon = clean.to_string();
-            }
-        }
-        if let Some(ref category) = patch.category {
-            let clean = category.trim();
-            if !clean.is_empty() {
-                post.category = clean.to_string();
-            }
-        }
-        if let Some(ref why) = patch.why_shown {
-            post.why_shown = why.trim().to_string();
-        }
-        if let Some(ref links) = patch.source_links {
-            post.source_links = links.clone();
-        }
-        if let Some(ref cards) = patch.preview_cards {
-            post.preview_cards = cards.clone();
-        }
-        if let Some(kind) = patch.action_kind {
-            post.action_kind = kind;
-            if patch.action_label.is_none() {
-                post.action_label = kind.default_label().to_string();
-            }
-        }
-        if let Some(ref label) = patch.action_label {
-            let clean = label.trim();
-            if !clean.is_empty() {
-                post.action_label = clean.to_string();
-            }
-        }
-        if let Some(ref prompt_opt) = patch.action_prompt {
-            post.action_prompt = prompt_opt
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-        }
-        if let Some(deadline_opt) = patch.deadline_at_ms {
-            post.deadline_at_ms = deadline_opt;
-        }
-        if let Some(is_read) = patch.is_read {
-            post.is_read = is_read;
-        }
-        if let Some(is_liked) = patch.is_liked {
-            post.is_liked = is_liked;
-        }
-        if let Some(rank_opt) = patch.manual_rank {
-            post.manual_rank = rank_opt;
-        }
-        post.updated_at_ms = now_ms;
+        apply_update_patch_to_post(&mut post, patch, now_ms)?;
 
         let source_links_json = serde_json::to_string(&post.source_links)?;
         let preview_cards_json = serde_json::to_string(&post.preview_cards)?;
@@ -341,7 +288,8 @@ impl FeedStore {
                     title = ?2, body = ?3, icon = ?4, category = ?5, why_shown = ?6,
                     source_links_json = ?7, preview_cards_json = ?8,
                     action_kind = ?9, action_label = ?10, action_prompt = ?11, deadline_at_ms = ?12,
-                    is_read = ?13, is_liked = ?14, manual_rank = ?15, updated_at_ms = ?16
+                    is_read = ?13, is_liked = ?14, is_bookmarked = ?15, is_reposted = ?16,
+                    like_count = ?17, repost_count = ?18, manual_rank = ?19, updated_at_ms = ?20
                  WHERE id = ?1 AND deleted_at_ms IS NULL",
             )?;
             stmt.execute(params![
@@ -359,6 +307,10 @@ impl FeedStore {
                 post.deadline_at_ms,
                 i64::from(post.is_read),
                 i64::from(post.is_liked),
+                i64::from(post.is_bookmarked),
+                i64::from(post.is_reposted),
+                i64::from(post.like_count),
+                i64::from(post.repost_count),
                 post.manual_rank,
                 post.updated_at_ms,
             ])?;
@@ -432,6 +384,59 @@ impl FeedStore {
             now_ms,
         )?;
         Ok((updated, next_liked))
+    }
+
+    pub fn toggle_bookmark(
+        &self,
+        post_id: &str,
+        now_ms: i64,
+    ) -> Result<(FeedPost, bool), FeedError> {
+        let current = self
+            .get_post(post_id)?
+            .ok_or_else(|| FeedError::NotFound(post_id.to_string()))?;
+        let next = !current.is_bookmarked;
+        let updated = self.update_post(
+            post_id,
+            &UpdateFeedPostPatch {
+                is_bookmarked: Some(next),
+                ..Default::default()
+            },
+            now_ms,
+        )?;
+        Ok((updated, next))
+    }
+
+    pub fn toggle_repost(&self, post_id: &str, now_ms: i64) -> Result<(FeedPost, bool), FeedError> {
+        let current = self
+            .get_post(post_id)?
+            .ok_or_else(|| FeedError::NotFound(post_id.to_string()))?;
+        let next = !current.is_reposted;
+        let updated = self.update_post(
+            post_id,
+            &UpdateFeedPostPatch {
+                is_reposted: Some(next),
+                ..Default::default()
+            },
+            now_ms,
+        )?;
+        Ok((updated, next))
+    }
+
+    pub fn increment_reply_count(&self, post_id: &str, now_ms: i64) -> Result<FeedPost, FeedError> {
+        if !increment_reply_count_in_db(&self.db, post_id, now_ms)? {
+            return Err(FeedError::NotFound(post_id.to_string()));
+        }
+        self.get_post(post_id)?
+            .ok_or_else(|| FeedError::NotFound(post_id.to_string()))
+    }
+
+    pub fn sync_author_bot_identity(
+        &self,
+        identity: &FeedAuthorIdentity,
+        claim_unattributed_official: bool,
+        now_ms: i64,
+    ) -> Result<usize, FeedError> {
+        sync_author_bot_identity_in_db(&self.db, identity, claim_unattributed_official, now_ms)
     }
 
     /// Assigns sequential `manual_rank = 1, 2, ...` to `ordered_post_ids` and shifts any
@@ -681,38 +686,6 @@ impl FeedStore {
         })?;
         Ok(())
     }
-}
-
-fn row_to_post(r: &Row<'_>) -> rusqlite::Result<FeedPost> {
-    let links_raw: String = r.get(6)?;
-    let cards_raw: String = r.get(7)?;
-    let action_kind_raw: String = r.get(8)?;
-    let is_read_int: i64 = r.get(12)?;
-    let is_liked_int: i64 = r.get(13)?;
-    let trigger_raw: String = r.get(16)?;
-
-    Ok(FeedPost {
-        id: r.get(0)?,
-        title: r.get(1)?,
-        body: r.get(2)?,
-        icon: r.get(3)?,
-        category: r.get(4)?,
-        why_shown: r.get(5)?,
-        source_links: serde_json::from_str::<Vec<FeedSourceLink>>(&links_raw).unwrap_or_default(),
-        preview_cards: serde_json::from_str::<Vec<FeedPreviewCard>>(&cards_raw).unwrap_or_default(),
-        action_kind: FeedActionKind::parse(&action_kind_raw),
-        action_label: r.get(9)?,
-        action_prompt: r.get(10)?,
-        deadline_at_ms: r.get(11)?,
-        is_read: is_read_int != 0,
-        is_liked: is_liked_int != 0,
-        manual_rank: r.get(14)?,
-        author_name: r.get(15)?,
-        trigger_kind: FeedTriggerKind::parse(&trigger_raw),
-        created_at_ms: r.get(17)?,
-        updated_at_ms: r.get(18)?,
-        deleted_at_ms: r.get(19)?,
-    })
 }
 
 /// Collapses runs of whitespace so cosmetic whitespace edits do not falsely trigger generation.

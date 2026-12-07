@@ -55,6 +55,55 @@ fn fullscreen_occluded_layer(child: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
+/// Mounts a hidden `1x1` GPUI sync canvas for an unmounted Mini App tab (parked background-chat
+/// tab, inactive right-sidebar tab, or hidden/collapsed floating window) that has active WebMCP
+/// work so its native `WKWebView` attaches with the full bridge config, loads its URL, and drains
+/// WebMCP responses without ever showing visually or stealing keyboard focus.
+fn push_hidden_webmcp_sync_layer(
+    layers: &mut Vec<AnyElement>,
+    seen: &mut std::collections::HashSet<EntityId>,
+    ov: &Entity<crate::components::bots::bot_attach_web_view::BotAttachWebView>,
+) {
+    let eid = ov.entity_id();
+    if !seen.insert(eid) {
+        return;
+    }
+    let bg_entity = ov.clone();
+    layers.push(
+        div()
+            .id(("miniapp-bg-webmcp-sync", eid.as_u64()))
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(px(1.0))
+            .h(px(1.0))
+            .opacity(0.0)
+            .overflow_hidden()
+            .child(canvas(
+                |bounds, _, _| bounds,
+                move |bounds, _, window, cx| {
+                    let _ = bg_entity.update(cx, |this, entity_cx| {
+                        let had_events =
+                            this.sync_native_webview(window, bounds, false, entity_cx);
+                        if had_events {
+                            entity_cx
+                                .spawn(
+                                    async move |weak: WeakEntity<
+                                        crate::components::bots::bot_attach_web_view::BotAttachWebView,
+                                    >,
+                                                app: &mut AsyncApp| {
+                                        let _ = weak.update(app, |_, cx| cx.notify());
+                                    },
+                                )
+                                .detach();
+                        }
+                    });
+                },
+            ))
+            .into_any_element(),
+    );
+}
+
 fn modal_backdrop_shell(id: &'static str, bg_color: Rgba) -> Stateful<Div> {
     div()
         .id(id)
@@ -718,6 +767,7 @@ impl AppShell {
     ) -> Vec<AnyElement> {
         use crate::views::app_shell::webview_occlusion::WindowRectPx;
         let mut layers = Vec::new();
+        let mut seen_bg_sync = std::collections::HashSet::new();
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id();
 
@@ -733,13 +783,15 @@ impl AppShell {
         //    (e.g. Settings) and active tab drags hide the native WKWebView while GPUI paints
         //    its BGRA8 freeze-frame underneath drop-zone highlights and drag previews.
         for tab in &self.bot_fusion.side_panel.miniapp_tabs {
-            let (cur_occ, cur_pass, cur_vis, ai_ctrl, disc_ok, last_bounds) = {
+            let (cur_occ, cur_pass, cur_vis, ai_ctrl, has_pending_webmcp, should_attach, disc_ok, last_bounds) = {
                 let r = tab.webview.read(cx);
                 (
                     r.external_modal_occluding,
                     r.popover_dismiss_passthrough,
                     r.is_native_webview_visible(),
                     r.control_mode == MiniAppControlMode::AiControlling,
+                    !r.pending_webmcp_queue.is_empty(),
+                    r.should_attach_native_webview(),
                     r.disclaimer_accepted,
                     r.last_canvas_bounds,
                 )
@@ -749,14 +801,14 @@ impl AppShell {
                 .filter(WindowRectPx::is_valid)
                 .or(side_panel_rect);
             let decision = occ_ctx_with_sheet.evaluate_for_surface(surface_rect, true, false);
-            let is_active_tab = side_panel_visible
-                && !decision.visually_occluded
+            let is_rendered_in_side_panel = side_panel_visible
                 && self
                     .bot_fusion
                     .side_panel
                     .active_miniapp_tab_id
                     .as_deref()
                     == Some(tab.instance_id.as_str());
+            let is_active_tab = is_rendered_in_side_panel && !decision.visually_occluded;
             let should_hide = !is_active_tab;
             let occlusion_changed = cur_occ != decision.visually_occluded
                 || cur_pass != decision.popover_dismiss_passthrough;
@@ -776,17 +828,27 @@ impl AppShell {
                     }
                 });
             }
+            if !is_rendered_in_side_panel
+                && disc_ok
+                && (ai_ctrl || has_pending_webmcp)
+                && should_attach
+            {
+                push_hidden_webmcp_sync_layer(&mut layers, &mut seen_bg_sync, &tab.webview);
+            }
         }
 
         // 1b. Parked per-chat right-sidebar MiniApp tabs (belonging to inactive chats) MUST stay
         //     hidden (or PiP-parked while AI-controlled) so native WKWebViews never bleed across
-        //     chats.
+        //     chats, while still mounting a hidden 1x1 sync canvas whenever background AI WebMCP
+        //     work needs the native WebView attached and loaded.
         for tab in self.bot_fusion.parked_side_panel_miniapp_tabs() {
-            let (cur_vis, ai_ctrl, disc_ok) = {
+            let (cur_vis, ai_ctrl, has_pending_webmcp, should_attach, disc_ok) = {
                 let r = tab.webview.read(cx);
                 (
                     r.is_native_webview_visible(),
                     r.control_mode == MiniAppControlMode::AiControlling,
+                    !r.pending_webmcp_queue.is_empty(),
+                    r.should_attach_native_webview(),
                     r.disclaimer_accepted,
                 )
             };
@@ -802,19 +864,24 @@ impl AppShell {
                     }
                 });
             }
+            if disc_ok && (ai_ctrl || has_pending_webmcp) && should_attach {
+                push_hidden_webmcp_sync_layer(&mut layers, &mut seen_bg_sync, &tab.webview);
+            }
         }
 
         // 2. Sync chat-bound floating MiniApp windows: strictly visible ONLY in `bound_chat_id`
         //    and evaluated spatially against open popovers/modals/drags.
         for fw in &self.floating_tabs.windows {
             if let FloatingTabContent::MiniApp(ref tab) = fw.content {
-                let (cur_occ, cur_pass, cur_vis, ai_ctrl, disc_ok, last_bounds) = {
+                let (cur_occ, cur_pass, cur_vis, ai_ctrl, has_pending_webmcp, should_attach, disc_ok, last_bounds) = {
                     let r = tab.webview.read(cx);
                     (
                         r.external_modal_occluding,
                         r.popover_dismiss_passthrough,
                         r.is_native_webview_visible(),
                         r.control_mode == MiniAppControlMode::AiControlling,
+                        !r.pending_webmcp_queue.is_empty(),
+                        r.should_attach_native_webview(),
                         r.disclaimer_accepted,
                         r.last_canvas_bounds,
                     )
@@ -827,10 +894,10 @@ impl AppShell {
                     .filter(WindowRectPx::is_valid)
                     .or(fallback_rect);
                 let decision = occ_ctx_with_sheet.evaluate_for_surface(surface_rect, false, true);
-                let is_visible_here = self.active_panel == ActiveWorkspacePanel::Chats
+                let is_rendered_in_floating = self.active_panel == ActiveWorkspacePanel::Chats
                     && active_chat_id == Some(fw.bound_chat_id)
-                    && !fw.collapsed
-                    && !decision.visually_occluded;
+                    && !fw.collapsed;
+                let is_visible_here = is_rendered_in_floating && !decision.visually_occluded;
                 let should_hide = !is_visible_here;
                 let occlusion_changed = cur_occ != decision.visually_occluded
                     || cur_pass != decision.popover_dismiss_passthrough;
@@ -849,6 +916,13 @@ impl AppShell {
                             wcx.notify();
                         }
                     });
+                }
+                if !is_rendered_in_floating
+                    && disc_ok
+                    && (ai_ctrl || has_pending_webmcp)
+                    && should_attach
+                {
+                    push_hidden_webmcp_sync_layer(&mut layers, &mut seen_bg_sync, &tab.webview);
                 }
             }
         }

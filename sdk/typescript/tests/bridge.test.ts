@@ -567,4 +567,36 @@ describe('fabushi.host.v1 bridge RPC round-trip & capability degradation', () =>
     client.dispose();
     assert.equal(mirroredTools.size, 0);
   });
+
+  it('cooperatively notifies __FABUSHI_WEBMCP_OBSERVE_HOST_RPC__ even with a frozen WKScriptMessageHandler', async () => {
+    const nativeSent: unknown[] = [];
+    const observed: unknown[] = [];
+    const frozenHandler = Object.freeze({
+      postMessage(msg: unknown) {
+        nativeSent.push(msg);
+      },
+    });
+    const fakeWin: Record<string, any> = {
+      webkit: { messageHandlers: { fabushiHost: frozenHandler } },
+      __FABUSHI_WEBMCP_OBSERVE_HOST_RPC__: (msg: unknown) => observed.push(msg),
+    };
+    const transport = detectTransport(fakeWin);
+    assert.equal(transport.kind, 'wkwebview');
+    const client = new FabushiHostClient({
+      appId: 'com.example.frozen-wk',
+      transport,
+      globalEnv: fakeWin,
+      timeoutMs: 200,
+    });
+
+    const p = client.ai.emitState({ __aiToolResult: { callId: 'cid_1', toolName: 'ping', ok: true, output: { pong: 1 } } });
+    // Reply via __fabushiHostReceive to settle RPC
+    const sentReq = nativeSent[0] as HostBridgeRequest;
+    assert.ok(sentReq && sentReq.method === 'ai.emitState');
+    assert.equal(observed.length, 1);
+    assert.equal((observed[0] as HostBridgeRequest).id, sentReq.id);
+    fakeWin.__fabushiHostReceive({ protocol: FABUSHI_HOST_PROTOCOL_V1, id: sentReq.id, ok: true, result: { updated: true } });
+    await p;
+    client.dispose();
+  });
 });

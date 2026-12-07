@@ -4345,6 +4345,9 @@ pub struct EmbeddedWkWebView {
     webview: *mut Object,
     loaded_url: String,
     is_miniapp: bool,
+    has_fabushi_host_bridge: bool,
+    is_hosted_url_isolated: bool,
+    profile_id: Option<String>,
     bring_to_front_on_show: bool,
     is_hidden: bool,
     last_frame: Option<(f64, f64, f64, f64)>,
@@ -4832,6 +4835,14 @@ impl EmbeddedWkWebView {
                     webview,
                     loaded_url: String::new(),
                     is_miniapp: config.inject_telegram_proxy,
+                    has_fabushi_host_bridge: config.enable_fabushi_host_bridge,
+                    is_hosted_url_isolated: config.require_isolated_data_store,
+                    profile_id: config
+                        .profile_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
                     bring_to_front_on_show: config.inject_telegram_proxy
                         || config.require_isolated_data_store,
                     is_hidden: true,
@@ -4844,6 +4855,22 @@ impl EmbeddedWkWebView {
                 notify_rx,
             ))
         }
+    }
+
+    pub fn has_telegram_bridge(&self) -> bool {
+        self.is_miniapp
+    }
+
+    pub fn has_fabushi_host_bridge(&self) -> bool {
+        self.has_fabushi_host_bridge
+    }
+
+    pub fn is_hosted_url_isolated(&self) -> bool {
+        self.is_hosted_url_isolated
+    }
+
+    pub fn profile_id(&self) -> Option<&str> {
+        self.profile_id.as_deref()
     }
 
     pub fn backend(&self) -> Arc<WkWebViewBackend> {
@@ -5748,6 +5775,22 @@ impl MacOsWkWebView {
 
     pub fn matches_window(&self, window: &Window) -> bool {
         self.inner.matches_window(window)
+    }
+
+    pub fn has_telegram_bridge(&self) -> bool {
+        self.inner.has_telegram_bridge()
+    }
+
+    pub fn has_fabushi_host_bridge(&self) -> bool {
+        self.inner.has_fabushi_host_bridge()
+    }
+
+    pub fn is_hosted_url_isolated(&self) -> bool {
+        self.inner.is_hosted_url_isolated()
+    }
+
+    pub fn profile_id(&self) -> Option<&str> {
+        self.inner.profile_id()
     }
 
     pub fn load_url(&mut self, url: &str) {

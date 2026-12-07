@@ -2036,13 +2036,18 @@ impl AppShell {
                 && cmd.operation != "request_takeover"
                 && !cmd.request_id.trim().is_empty()
             {
-                let _ = self.client.send_webmcp_result(MiniAppWebMcpResponse {
+                if !self.client.send_webmcp_result(MiniAppWebMcpResponse {
                     request_id: cmd.request_id.clone(),
                     ok: false,
                     error: Some(err_msg.to_string()),
                     control_mode: MiniAppControlMode::Idle,
                     ..Default::default()
-                });
+                }) {
+                    eprintln!(
+                        "[webmcp] WARN: Failed to send WebMCP error response over WS (request_id={}, err={})",
+                        cmd.request_id, err_msg
+                    );
+                }
             }
         }
     }
@@ -2054,15 +2059,33 @@ impl AppShell {
         bot_username: &str,
         short_name: &str,
     ) -> Vec<gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand> {
+        self.take_matching_pending_webmcp_commands_with_app_id(bot_username, short_name, None)
+    }
+
+    fn take_matching_pending_webmcp_commands_with_app_id(
+        &mut self,
+        bot_username: &str,
+        short_name: &str,
+        app_id: Option<&str>,
+    ) -> Vec<gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand> {
         let target_bot = bot_username.trim().trim_start_matches('@');
         let target_short = short_name.trim();
+        let target_app_id = app_id.map(str::trim).filter(|s| !s.is_empty());
         let mut matched = Vec::new();
         let mut remaining = std::collections::VecDeque::new();
         while let Some(c) = self.miniapps.pending_webmcp_commands.pop_front() {
             let c_bot = c.bot_username.trim().trim_start_matches('@');
-            if c_bot.eq_ignore_ascii_case(target_bot)
-                && c.short_name.trim().eq_ignore_ascii_case(target_short)
-            {
+            let exact_match = !target_bot.is_empty()
+                && !target_short.is_empty()
+                && c_bot.eq_ignore_ascii_case(target_bot)
+                && c.short_name.trim().eq_ignore_ascii_case(target_short);
+            let app_id_match = target_app_id.is_some_and(|want_aid| {
+                c.app_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|cid| !cid.is_empty() && cid.eq_ignore_ascii_case(want_aid))
+            });
+            if exact_match || app_id_match {
                 matched.push(c);
             } else {
                 remaining.push_back(c);
@@ -2095,7 +2118,12 @@ impl AppShell {
                 && c_bot.eq_ignore_ascii_case(target_bot)
                 && c_short.eq_ignore_ascii_case(target_short);
             let fapp_match = !clean_app_id.is_empty()
-                && (c_short.eq_ignore_ascii_case(clean_app_id)
+                && (c
+                    .app_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|aid| !aid.is_empty() && aid.eq_ignore_ascii_case(clean_app_id))
+                    || c_short.eq_ignore_ascii_case(clean_app_id)
                     || c_bot.eq_ignore_ascii_case(clean_app_id)
                     || crate::components::bots::fapp_host::fapp_matches_miniapp(
                         clean_app_id,
@@ -2215,21 +2243,47 @@ impl AppShell {
                     .or_else(|| (cmd.operation == "read_resource").then(|| cmd.resource_uri.clone()).flatten()),
             });
 
+        self.ensure_active_side_panel_chat_bound(cx);
         let preferred_chat = (cmd.chat_id > 0).then_some(cmd.chat_id as u64);
-        let matched_ov = self.find_miniapp_entity_for_target(
+        let cmd_app_id = cmd
+            .app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let start_param = cmd
+            .arguments
+            .get("start_param")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let matched_ov = self.find_miniapp_entity_for_target_with_app_id(
             preferred_chat,
             &cmd.bot_username,
             &cmd.short_name,
+            cmd_app_id.as_deref(),
+            (cmd.bot_user_id > 0).then_some(cmd.bot_user_id as u64),
             cx,
         );
 
         if let Some(ov) = matched_ov {
-            let (is_ready, is_loading_without_ctx) = {
+            let (has_ctx, is_loading, current_start_param, can_reload_for_start_param) = {
                 let w = ov.read(cx);
                 let has_ctx = w.active_bot.is_some()
                     || w.launch_context.is_some()
                     || w.fapp_offline_mode;
-                (!w.is_loading && has_ctx, w.is_loading && !has_ctx)
+                let cur_sp = w
+                    .launch_context
+                    .as_ref()
+                    .and_then(|c| c.init_data.start_param.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let can_reload_sp = !w.fapp_offline_mode
+                    && !w.hosted_url_mode
+                    && !w.has_active_background_work();
+                (has_ctx, w.is_loading, cur_sp, can_reload_sp)
             };
             let target_eid = ov.entity_id();
             let active_chat_id = resolve_active_target_chat_id(
@@ -2308,12 +2362,35 @@ impl AppShell {
                 self.miniapps.miniapp_overlay = Some(ov.clone());
                 self.miniapps.is_miniapp_minimized = false;
             }
-            if is_ready {
+            if has_ctx {
+                let wants_new_start_param = !is_loading
+                    && can_reload_for_start_param
+                    && cmd.operation == "discover"
+                    && start_param.is_some()
+                    && start_param != current_start_param;
+                if wants_new_start_param {
+                    let bot_un = cmd.bot_username.clone();
+                    let short = cmd.short_name.clone();
+                    self.miniapps.pending_webmcp_commands.push_back(cmd);
+                    self.launch_miniapp_with_url_inner(
+                        &bot_un,
+                        &short,
+                        preferred_chat,
+                        MiniAppLaunchMode::CompactSheet,
+                        start_param,
+                        None,
+                        true,
+                        true,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
                 ov.update(cx, |w, wcx| {
                     w.disclaimer_accepted = true;
                     w.is_open = true;
                     w.is_floating_pip = false;
-                    if w.last_load_error.is_some() {
+                    if w.last_load_error.is_some() || w.has_native_webview_posture_mismatch() {
                         w.reload_webview();
                     }
                     w.dispatch_webmcp_command(cmd);
@@ -2323,7 +2400,7 @@ impl AppShell {
                 cx.notify();
                 return;
             }
-            if is_loading_without_ctx {
+            if is_loading {
                 self.miniapps.pending_webmcp_commands.push_back(cmd);
                 ov.update(cx, |w, wcx| {
                     w.disclaimer_accepted = true;
@@ -2339,24 +2416,26 @@ impl AppShell {
         let bot_un = cmd.bot_username.clone();
         let short = cmd.short_name.clone();
         let src_chat = (cmd.chat_id > 0).then_some(cmd.chat_id as u64);
-        let start_param = cmd
-            .arguments
-            .get("start_param")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
         self.miniapps.pending_webmcp_commands.push_back(cmd);
 
-        if let Some((fapp_id, is_offline_only)) =
-            self.resolve_installed_fapp_for_webmcp(&bot_un, &short)
-        {
+        let installed_fapp = self
+            .resolve_installed_fapp_for_webmcp(&bot_un, &short)
+            .or_else(|| {
+                cmd_app_id
+                    .as_deref()
+                    .and_then(|aid| self.resolve_installed_fapp_for_webmcp(aid, aid))
+            });
+        if let Some((fapp_id, is_offline_only)) = installed_fapp {
             let explicit_fapp_target = short.trim().eq_ignore_ascii_case(&fapp_id)
                 || bot_un
                     .trim()
                     .trim_start_matches('@')
                     .eq_ignore_ascii_case(&fapp_id)
-                || is_fabushi_app_uri(&short);
+                || is_fabushi_app_uri(&short)
+                || (bot_un.trim().is_empty()
+                    && cmd_app_id
+                        .as_deref()
+                        .is_some_and(|aid| aid.eq_ignore_ascii_case(&fapp_id)));
             let host_offline = self
                 .miniapps
                 .fapp_host
@@ -2380,7 +2459,11 @@ impl AppShell {
                 }
             }
         } else if !self.is_authenticated || self.capture_client_fence().is_none() {
-            let dropped = self.take_matching_pending_webmcp_commands(&bot_un, &short);
+            let dropped = self.take_matching_pending_webmcp_commands_with_app_id(
+                &bot_un,
+                &short,
+                cmd_app_id.as_deref(),
+            );
             self.fail_local_webmcp_waiters_for_commands(
                 &dropped,
                 "离线模式下未找到对应的已安装 .fapp 小程序",
@@ -2388,7 +2471,11 @@ impl AppShell {
             cx.notify();
             return;
         } else if bot_un.trim().trim_start_matches('@').is_empty() || short.trim().is_empty() {
-            let dropped = self.take_matching_pending_webmcp_commands(&bot_un, &short);
+            let dropped = self.take_matching_pending_webmcp_commands_with_app_id(
+                &bot_un,
+                &short,
+                cmd_app_id.as_deref(),
+            );
             self.fail_local_webmcp_waiters_for_commands(
                 &dropped,
                 &format!(
@@ -2970,8 +3057,12 @@ impl AppShell {
             self.miniapps.floating_pip_status = None;
         }
         let target_presentation = ov.read(cx).presentation_mode;
-        ov.update(cx, |w, w_cx| {
+        let preserved_cmds = ov.update(cx, |w, w_cx| {
+            let preserved = w.take_pending_webmcp_commands();
             w.reset_for_new_launch();
+            // Normal Mini App launches via `/launch` ALWAYS require the Telegram/WebMCP bridge
+            // (third-party `hostedUrl` websites use `open_hosted_launch_plan_in_side_panel`).
+            w.bridge_injection = fabushi_harness::apps::HostedWebBridgeMode::CompatReadOnly;
             w.presentation_mode = target_presentation;
             w.set_server_base_url(server_base);
             w.is_open = true;
@@ -2996,7 +3087,11 @@ impl AppShell {
                 w.hide_native_webview();
             }
             w_cx.notify();
+            preserved
         });
+        for cmd in preserved_cmds.into_iter().rev() {
+            self.miniapps.pending_webmcp_commands.push_front(cmd);
+        }
         if !launch_in_background_chat {
             self.sync_unified_side_panel_flags(cx);
             self.reconcile_chat_scoped_toasts(cx);
@@ -3126,13 +3221,21 @@ impl AppShell {
                                 }
                             }
                         }
-                        let mut queued_cmds =
-                            shell.take_matching_pending_webmcp_commands(&match_bot, &match_short);
+                        let mut queued_cmds = shell
+                            .take_matching_pending_webmcp_commands_with_app_id(
+                                &match_bot,
+                                &match_short,
+                                resolved_app_id.as_deref(),
+                            );
                         if !match_bot.eq_ignore_ascii_case(&bot_un)
                             || !match_short.eq_ignore_ascii_case(&short)
                         {
                             queued_cmds.extend(
-                                shell.take_matching_pending_webmcp_commands(&bot_un, &short),
+                                shell.take_matching_pending_webmcp_commands_with_app_id(
+                                    &bot_un,
+                                    &short,
+                                    resolved_app_id.as_deref(),
+                                ),
                             );
                         }
                         let has_takeover = queued_cmds

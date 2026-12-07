@@ -191,21 +191,26 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
       else entry.resolve({ ok: true, result: res.output !== undefined ? res.output : (res.result !== undefined ? res.result : {}), error: null });
     } catch (_) {}
   }
-  function installLegacyHostResultObserver() {
+  var observedBridges = typeof WeakSet === 'function' ? new WeakSet() : null;
+  function wrapHostPostMessage(target) {
+    if (!target || typeof target.postMessage !== 'function') return;
+    if ((observedBridges && observedBridges.has(target)) || target.__fabushiObserved) return;
+    var orig = target.postMessage.bind(target);
+    var wrapped = function (msg) { observeHostEmitState(msg); return orig(msg); };
     try {
-      var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.fabushiHost;
-      if (h && typeof h.postMessage === 'function' && !h.__fabushiObserved) {
-        var origPost = h.postMessage.bind(h);
-        h.postMessage = function (msg) { observeHostEmitState(msg); return origPost(msg); };
-        h.__fabushiObserved = true;
-      }
-      var ab = window.FabushiNativeBridge;
-      if (ab && typeof ab.postMessage === 'function' && !ab.__fabushiObserved) {
-        var origAb = ab.postMessage.bind(ab);
-        ab.postMessage = function (msg) { observeHostEmitState(msg); return origAb(msg); };
-        ab.__fabushiObserved = true;
-      }
-    } catch (_) {}
+      Object.defineProperty(target, 'postMessage', { value: wrapped, configurable: true, writable: true });
+    } catch (_) {
+      try { target.postMessage = wrapped; } catch (_e) {}
+    }
+    if (target.postMessage === wrapped) {
+      if (observedBridges) observedBridges.add(target);
+      try { Object.defineProperty(target, '__fabushiObserved', { value: true, configurable: true }); } catch (_) {}
+    }
+  }
+  window.__FABUSHI_WEBMCP_OBSERVE_HOST_RPC__ = observeHostEmitState;
+  function installLegacyHostResultObserver() {
+    try { wrapHostPostMessage(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.fabushiHost); } catch (_) {}
+    try { wrapHostPostMessage(window.FabushiNativeBridge); } catch (_) {}
   }
   function invokeLegacyHostTool(toolName, args) {
     if (typeof window.__fabushiHostReceive !== 'function') return Promise.resolve(null);
@@ -388,6 +393,27 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
   function hasNonBuiltinTools() {
     return Object.keys(toolsMap).some(function (k) { return !BUILTIN_NAMES[k]; });
   }
+  function normalizeApprovalPolicy(raw) {
+    if (raw === true) return 'always';
+    if (raw === false || raw == null || raw === '') return 'never';
+    var s = String(raw).trim().toLowerCase().replace(/[-\s]+/g, '_');
+    if (s === 'never' || s === 'false' || s === 'none' || s === 'no') return 'never';
+    if (s === 'confirm_once' || s === 'confirmonce' || s === 'once' || s === 'ask_once') return 'confirm_once';
+    if (s === 'always' || s === 'true' || s === 'required' || s === 'strict') return 'always';
+    return 'confirm_once';
+  }
+  function normalizeExecutionSurface(raw) {
+    var s = String(raw == null ? '' : raw).trim().toLowerCase().replace(/[-\s]+/g, '_');
+    if (s === 'server_action' || s === 'serveraction') return 'server_action';
+    if (s === 'hybrid') return 'hybrid';
+    return 'web_mcp';
+  }
+  function normalizeUiMode(raw) {
+    var s = String(raw == null ? '' : raw).trim().toLowerCase().replace(/[-\s]+/g, '_');
+    if (s === 'silent' || s === 'background' || s === 'headless') return 'silent';
+    if (s === 'expanded' || s === 'full' || s === 'fullscreen' || s === 'sheet') return 'expanded';
+    return 'pip';
+  }
   function listDescriptors() {
     var merged = Object.create(null), b = builtins();
     Object.keys(b).forEach(function (k) { merged[k] = b[k]; });
@@ -395,6 +421,9 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
     return Object.keys(merged).map(function (name) {
       var t = merged[name];
       var ann = (t && t.annotations && typeof t.annotations === 'object') ? t.annotations : {};
+      var rawApproval = ann.requires_approval !== undefined ? ann.requires_approval
+        : (ann.requiresApproval !== undefined ? ann.requiresApproval
+          : (t.requires_approval !== undefined ? t.requires_approval : t.requiresApproval));
       return {
         name: String(t.name || name),
         title: t.title ? String(t.title) : null,
@@ -403,11 +432,11 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
         read_only: !!(ann.readOnlyHint || ann.read_only || t.read_only),
         destructive: !!(ann.destructiveHint || ann.destructive || t.destructive),
         idempotent: !!(ann.idempotentHint || ann.idempotent || t.idempotent),
-        requires_approval: String(ann.requires_approval || t.requires_approval || 'never'),
+        requires_approval: normalizeApprovalPolicy(rawApproval),
         intents: Array.isArray(t.intents) ? t.intents.map(String) : [],
         examples: Array.isArray(t.examples) ? t.examples.map(String) : [],
-        execution_surface: String(t.execution_surface || 'web_mcp'),
-        ui_mode: String(t.ui_mode || 'pip')
+        execution_surface: normalizeExecutionSurface(t.execution_surface !== undefined ? t.execution_surface : t.executionSurface),
+        ui_mode: normalizeUiMode(t.ui_mode !== undefined ? t.ui_mode : t.uiMode)
       };
     });
   }
@@ -745,5 +774,15 @@ mod tests {
             "inline_content_available === false must be checked before content_base64"
         );
         assert!(render_iframe_host_relay_js("https://example.com").contains("EXPECTED_ORIGIN"));
+    }
+
+    #[test]
+    fn bridge_js_v3_normalizes_enums_and_exposes_resilient_host_observer() {
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("function normalizeApprovalPolicy(raw)"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("function normalizeExecutionSurface(raw)"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("function normalizeUiMode(raw)"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("requires_approval: normalizeApprovalPolicy(rawApproval)"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("window.__FABUSHI_WEBMCP_OBSERVE_HOST_RPC__ = observeHostEmitState;"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("Object.defineProperty(target, 'postMessage'"));
     }
 }

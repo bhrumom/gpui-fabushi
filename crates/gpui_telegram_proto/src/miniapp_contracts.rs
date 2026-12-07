@@ -1972,6 +1972,8 @@ pub struct MiniAppWebMcpCommand {
     pub request_id: String,
     pub bot_username: String,
     pub short_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
     #[serde(default)]
     pub chat_id: i64,
     #[serde(default)]
@@ -2285,7 +2287,7 @@ mod tests {
         assert_eq!(tool.execution_surface, MiniAppExecutionSurface::WebMcp);
         assert_eq!(tool.ui_mode, MiniAppUiMode::Pip);
 
-        // Legacy MiniAppWebMcpCommand missing resource_uri.
+        // Legacy MiniAppWebMcpCommand missing resource_uri and app_id.
         let legacy_cmd_json = r#"{
             "request_id": "req_1",
             "bot_username": "fabushi_bot",
@@ -2299,17 +2301,25 @@ mod tests {
         let cmd: MiniAppWebMcpCommand = serde_json::from_str(legacy_cmd_json).unwrap();
         assert_eq!(cmd.operation, "discover");
         assert_eq!(cmd.resource_uri, None);
+        assert_eq!(cmd.app_id, None);
+        let legacy_reencoded = serde_json::to_string(&cmd).unwrap();
+        assert!(
+            !legacy_reencoded.contains("\"app_id\""),
+            "None app_id must be skipped in serialized JSON"
+        );
 
-        // New read_resource command roundtrip.
+        // New read_resource command roundtrip with app_id.
         let read_res_cmd = MiniAppWebMcpCommand {
             request_id: "req_2".to_string(),
             bot_username: "fabushi_bot".to_string(),
             short_name: "fabushi".to_string(),
+            app_id: Some("com.fabushi.global-dharma".to_string()),
             operation: "read_resource".to_string(),
             resource_uri: Some("miniapp://fabushi/sutras".to_string()),
             ..Default::default()
         };
         let encoded_cmd = serde_json::to_string(&read_res_cmd).unwrap();
+        assert!(encoded_cmd.contains("\"app_id\":\"com.fabushi.global-dharma\""));
         assert_eq!(
             serde_json::from_str::<MiniAppWebMcpCommand>(&encoded_cmd).unwrap(),
             read_res_cmd

@@ -90,6 +90,7 @@ impl ConnectionStatus {
 }
 
 pub const WS_HEARTBEAT_PING_INTERVAL: Duration = Duration::from_secs(45);
+pub const WS_PONG_LIVENESS_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub struct WsTransport {
     server_url: String,
@@ -107,6 +108,8 @@ pub struct WsTransport {
     lifecycle_lock: Mutex<()>,
     runtime_handle: Handle,
     max_reconnect_attempts: Arc<RwLock<u32>>,
+    heartbeat_ping_interval: Arc<RwLock<Duration>>,
+    pong_liveness_timeout: Arc<RwLock<Duration>>,
 }
 
 fn compute_jittered_delay(attempt: u32) -> Duration {
@@ -165,6 +168,8 @@ impl WsTransport {
             lifecycle_lock: Mutex::new(()),
             runtime_handle: ensure_runtime_handle(runtime_handle),
             max_reconnect_attempts: Arc::new(RwLock::new(max_reconnect_attempts)),
+            heartbeat_ping_interval: Arc::new(RwLock::new(WS_HEARTBEAT_PING_INTERVAL)),
+            pong_liveness_timeout: Arc::new(RwLock::new(WS_PONG_LIVENESS_TIMEOUT)),
         }
     }
 
@@ -203,6 +208,12 @@ impl WsTransport {
 
     pub fn set_max_reconnect_attempts(&self, max: u32) {
         *self.max_reconnect_attempts.write() = max;
+    }
+
+    /// Configures client heartbeat ping interval and Pong liveness deadline.
+    pub fn set_heartbeat_timeouts(&self, ping_interval: Duration, pong_timeout: Duration) {
+        *self.heartbeat_ping_interval.write() = ping_interval.max(Duration::from_millis(50));
+        *self.pong_liveness_timeout.write() = pong_timeout.max(Duration::from_millis(50));
     }
 
     pub fn status(&self) -> ConnectionStatus {
@@ -254,6 +265,8 @@ impl WsTransport {
         let ws_channel = self.ws_channel.clone();
         let is_running = self.is_running.clone();
         let max_reconnect_attempts = self.max_reconnect_attempts.clone();
+        let heartbeat_ping_interval = self.heartbeat_ping_interval.clone();
+        let pong_liveness_timeout = self.pong_liveness_timeout.clone();
 
         let handle = Handle::try_current().unwrap_or_else(|_| self.runtime_handle.clone());
         let join_handle = handle.spawn(async move {
@@ -324,32 +337,68 @@ impl WsTransport {
                             mpsc::unbounded_channel::<WsServerFrame>();
                         ws_channel.attach_channels(outbound_tx, inbound_rx);
 
+                        let ping_every =
+                            (*heartbeat_ping_interval.read()).max(Duration::from_millis(50));
+                        let pong_timeout =
+                            (*pong_liveness_timeout.read()).max(Duration::from_millis(50));
                         let mut ping_interval = tokio::time::interval_at(
-                            tokio::time::Instant::now() + WS_HEARTBEAT_PING_INTERVAL,
-                            WS_HEARTBEAT_PING_INTERVAL,
+                            tokio::time::Instant::now() + ping_every,
+                            ping_every,
                         );
                         ping_interval
                             .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        let mut pending_ping_since: Option<tokio::time::Instant> = None;
 
                         loop {
                             if !is_active() { break; }
+                            let pong_deadline_fut = async {
+                                if let Some(sent_at) = pending_ping_since {
+                                    tokio::time::sleep_until(sent_at + pong_timeout).await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            };
                             tokio::select! {
                                 _ = gen_rx.changed() => { break; }
+                                _ = pong_deadline_fut => {
+                                    warn!(
+                                        timeout_ms = pong_timeout.as_millis() as u64,
+                                        "WebSocket heartbeat Pong liveness timeout; closing stale socket to trigger reconnect"
+                                    );
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(200),
+                                        ws_write.close(),
+                                    )
+                                    .await;
+                                    break;
+                                }
                                 _ = ping_interval.tick() => {
                                     let nonce = chrono::Utc::now().timestamp_millis() as u64;
                                     let ping_frame = WsClientFrame::Ping { nonce };
                                     if let Ok(json) = serde_json::to_string(&ping_frame) {
                                         if ws_write.send(Message::Text(json.into())).await.is_err() {
-                                            warn!("Failed to send ping frame; breaking socket loop");
+                                            warn!("Failed to send JSON ping frame; breaking socket loop");
                                             break;
                                         }
+                                    }
+                                    if ws_write.send(Message::Ping(Default::default())).await.is_err() {
+                                        warn!("Failed to send WebSocket protocol ping frame; breaking socket loop");
+                                        break;
+                                    }
+                                    if pending_ping_since.is_none() {
+                                        pending_ping_since = Some(tokio::time::Instant::now());
                                     }
                                 }
                                 outbound_msg = outbound_rx.recv() => {
                                     match outbound_msg {
                                         Some(frame) => {
                                             if let Ok(json) = serde_json::to_string(&frame) {
-                                                if ws_write.send(Message::Text(json.into())).await.is_err() { break; }
+                                                if ws_write.send(Message::Text(json.into())).await.is_err() {
+                                                    if matches!(frame, WsClientFrame::MiniAppWebMcpResult(_)) {
+                                                        ws_channel.requeue_webmcp_result(frame);
+                                                    }
+                                                    break;
+                                                }
                                             }
                                         }
                                         None => break,
@@ -358,6 +407,7 @@ impl WsTransport {
                                 inbound_msg = ws_read.next() => {
                                     match inbound_msg {
                                         Some(Ok(Message::Text(text))) => {
+                                            pending_ping_since = None;
                                             match serde_json::from_str::<WsServerFrame>(&text) {
                                                 Ok(frame) => {
                                                     let _ = inbound_tx.send(frame.clone());
@@ -366,13 +416,27 @@ impl WsTransport {
                                                 Err(e) => { warn!("Failed to decode WsServerFrame: {e}"); }
                                             }
                                         }
-                                        Some(Ok(Message::Ping(_))) => {}
-                                        Some(Ok(Message::Pong(_))) => {}
+                                        Some(Ok(Message::Ping(payload))) => {
+                                            pending_ping_since = None;
+                                            if ws_write.send(Message::Pong(payload)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Some(Ok(Message::Pong(_))) => {
+                                            pending_ping_since = None;
+                                        }
                                         Some(Ok(Message::Close(_))) | None => break,
                                         Some(Err(e)) => { debug!("WebSocket stream error: {e}"); break; }
                                         _ => {}
                                     }
                                 }
+                            }
+                        }
+
+                        ws_channel.detach_outbound();
+                        while let Ok(unsent) = outbound_rx.try_recv() {
+                            if matches!(unsent, WsClientFrame::MiniAppWebMcpResult(_)) {
+                                ws_channel.requeue_webmcp_result(unsent);
                             }
                         }
                     }
@@ -428,6 +492,7 @@ impl WsTransport {
         if let Some(abort) = self.active_task.lock().take() {
             abort.abort();
         }
+        self.ws_channel.detach_outbound();
         let _ = self.status_tx.send(ConnectionStatus::Offline {
             reason: "Client disconnected".into(),
         });
@@ -665,6 +730,96 @@ mod tests {
             "set_token should wake immediately via Notify, took {:?}",
             t0.elapsed()
         );
+
+        transport.stop();
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn ws_transport_pong_liveness_timeout_reconnects_and_flushes_webmcp_result() {
+        use gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpResponse;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel::<MiniAppWebMcpResponse>();
+        let server_task = tokio::spawn(async move {
+            // Connection 1: accept handshake but never read/reply (simulates half-open blackhole).
+            let (stream1, _) = listener.accept().await.expect("accept conn 1");
+            let _ws1 = tokio_tungstenite::accept_async(stream1)
+                .await
+                .expect("accept ws 1");
+
+            // Connection 2: after client Pong timeout triggers reconnect, receive flushed result.
+            let (stream2, _) = listener.accept().await.expect("accept conn 2");
+            let mut ws2 = tokio_tungstenite::accept_async(stream2)
+                .await
+                .expect("accept ws 2");
+            while let Some(Ok(msg)) = ws2.next().await {
+                if let Message::Text(text) = msg {
+                    if let Ok(WsClientFrame::MiniAppWebMcpResult(resp)) =
+                        serde_json::from_str::<WsClientFrame>(&text)
+                    {
+                        let _ = flushed_tx.send(resp);
+                        break;
+                    }
+                }
+            }
+        });
+
+        let ws_channel = WsChannel::new();
+        let transport = WsTransport::new_with_runtime(
+            format!("http://{addr}"),
+            ws_channel.clone(),
+            Some(Handle::current()),
+        );
+        transport.set_heartbeat_timeouts(Duration::from_millis(80), Duration::from_millis(120));
+        transport.set_token(Some("tok_liveness_test".into()));
+        let mut status_rx = transport.subscribe_status();
+        transport.start();
+
+        // Wait for initial connection.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if status_rx.borrow().is_connected() {
+                    break;
+                }
+                let _ = status_rx.changed().await;
+            }
+        })
+        .await
+        .expect("initial ws connect");
+
+        // Unresponsive server must trigger Pong liveness timeout -> Reconnecting promptly.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(
+                    status_rx.borrow().clone(),
+                    ConnectionStatus::Reconnecting { .. }
+                ) {
+                    break;
+                }
+                let _ = status_rx.changed().await;
+            }
+        })
+        .await
+        .expect("pong liveness timeout must trigger Reconnecting");
+
+        // Send a WebMCP result during the reconnect window; it must buffer and flush on conn 2.
+        assert!(ws_channel.send(WsClientFrame::MiniAppWebMcpResult(
+            MiniAppWebMcpResponse {
+                request_id: "wmcp_reconnect_flush_1".to_string(),
+                ok: true,
+                ..Default::default()
+            }
+        )));
+
+        let flushed = tokio::time::timeout(Duration::from_secs(6), flushed_rx)
+            .await
+            .expect("flushed WebMCP result timeout")
+            .expect("flushed WebMCP result channel");
+        assert_eq!(flushed.request_id, "wmcp_reconnect_flush_1");
+        assert!(flushed.ok);
 
         transport.stop();
         let _ = server_task.await;

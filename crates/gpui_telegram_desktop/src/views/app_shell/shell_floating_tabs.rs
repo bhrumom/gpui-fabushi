@@ -671,8 +671,36 @@ impl AppShell {
         short_name: &str,
         cx: &App,
     ) -> Option<Entity<BotAttachWebView>> {
+        self.find_miniapp_entity_for_target_with_app_id(
+            preferred_chat_id,
+            bot_username,
+            short_name,
+            None,
+            None,
+            cx,
+        )
+    }
+
+    /// Finds the best matching live MiniApp entity for `(bot_username, short_name)` plus optional
+    /// authoritative `app_id` and `bot_user_id`.
+    ///
+    /// When `preferred_chat_id` is `Some(cid)`, lookup remains STRICTLY isolated to `cid`:
+    /// 1) Floating MiniApps dragged into `cid`
+    /// 2) Docked MiniApps in `cid`'s own right sidebar
+    /// 3) Legacy ModalSheet `miniapp_overlay` only if bound to `cid`
+    pub fn find_miniapp_entity_for_target_with_app_id(
+        &self,
+        preferred_chat_id: Option<u64>,
+        bot_username: &str,
+        short_name: &str,
+        app_id: Option<&str>,
+        bot_user_id: Option<u64>,
+        cx: &App,
+    ) -> Option<Entity<BotAttachWebView>> {
         let want_bot = bot_username.trim().trim_start_matches('@');
         let want_short = short_name.trim();
+        let want_app_id = app_id.map(str::trim).filter(|s| !s.is_empty());
+        let want_bot_uid = bot_user_id.filter(|&id| id > 0);
         let matches_webview = |ov: &Entity<BotAttachWebView>,
                                fallback_bot: &str,
                                fallback_short: &str,
@@ -701,6 +729,49 @@ impl AppShell {
                     fallback_short.to_string()
                 }
             };
+            if let Some(req_aid) = want_app_id {
+                let direct_app_match = [
+                    w.active_fapp_id.as_deref(),
+                    fallback_app_id,
+                    w.app_id.as_deref(),
+                    w.isolated_app_id.as_deref(),
+                    w.paired_fapp_app_id.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .any(|cand| !cand.is_empty() && cand.eq_ignore_ascii_case(req_aid));
+                if direct_app_match {
+                    return true;
+                }
+                if !w_bot.is_empty()
+                    && crate::components::bots::fapp_host::fapp_matches_miniapp(
+                        req_aid,
+                        None,
+                        None,
+                        w_bot,
+                        &owned_short,
+                    )
+                {
+                    return true;
+                }
+                if let Some(rec) = self
+                    .miniapps
+                    .fapp_installed_records
+                    .iter()
+                    .find(|r| r.app_id.eq_ignore_ascii_case(req_aid))
+                {
+                    if !w_bot.is_empty()
+                        && crate::components::bots::fapp_host::fapp_record_matches_miniapp(
+                            rec,
+                            w_bot,
+                            &owned_short,
+                        )
+                    {
+                        return true;
+                    }
+                }
+            }
             if !want_bot.is_empty()
                 && !want_short.is_empty()
                 && w_bot.eq_ignore_ascii_case(want_bot)
@@ -708,11 +779,21 @@ impl AppShell {
             {
                 return true;
             }
+            if let Some(uid) = want_bot_uid {
+                if w.bot_id == uid
+                    && (want_short.is_empty()
+                        || owned_short.eq_ignore_ascii_case(want_short)
+                        || want_short.eq_ignore_ascii_case("app"))
+                {
+                    return true;
+                }
+            }
             let fapp_id = w
                 .active_fapp_id
                 .as_deref()
                 .or(fallback_app_id)
                 .or(w.app_id.as_deref())
+                .or(w.paired_fapp_app_id.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(aid) = fapp_id {

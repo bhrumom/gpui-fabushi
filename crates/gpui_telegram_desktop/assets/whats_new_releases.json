@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.13.2",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.13.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "根因修复已打开小程序（如「全球法布施」）在桌面端仍触发 WebMCP 30 秒超时的问题：阻止 `/launch` 请求期间提前挂载无桥接 `WKWebView`，新增原生 `WKWebView` 桥接姿态校验与自愈重建机制（追踪 `has_telegram_bridge` / `has_fabushi_host_bridge` / `is_hosted_url_isolated` / `profile_id`），在重置与重载时保留 `CompatReadOnly` 桥接配置与待执行指令队列；为 `MiniAppWebMcpCommand` 新增向后兼容的 `app_id` 字段实现精确标签页与离线 `.fapp` 匹配（避免加载中重复创建标签页），同时确保 `pending_actions` 始终唤醒 UI、反序列化异常快速返回错误并增加零轮询就绪恢复探测。",
+            "修复后台、非激活及驻留（parked）对话小程序标签页无法响应 WebMCP 指令的问题：新增零透明 `1x1` 隐藏同步层（`push_hidden_webmcp_sync_layer`），在不抢占焦点、不泄露界面的前提下为具备 AI 控制或待执行 WebMCP 指令的非激活右侧栏标签页、后台驻留标签页及隐藏/折叠悬浮窗保持原生 `WKWebView` 桥接同步。",
+            "修复 iframe 场景下 `WKWebView` 中继、安全跳转与 WASM SDK 加载竞态：`sdk_relay_js` 与调用错误路径补齐 `webkit.messageHandlers.telegramWebviewProxy` 回退，支持同域 `http://` 升 `https://` 与子域名安全跳转并对恶意跨源立即快速失败；Bridge v3 新增工具描述枚举归一化与冻结 `WKScriptMessageHandler` 协作观察通道（`window.__FABUSHI_WEBMCP_OBSERVE_HOST_RPC__`，同步更新 `@fabushi/app-sdk` 与宿主外壳）；修复 `/js/telegram-web-app.js` 晚于 WASM 启动完成时的 WebMCP 工具自动补注册。",
+            "全面加固服务端与客户端 WebSocket 活性检测与 WebMCP 投递链路：客户端新增 RFC 6455 Ping/Pong `20s` 活性超时自动重连及断链重连期间的 `MiniAppWebMcpResult` 有界缓存重放（上限 16 条、`25s` TTL，切换账号自动清空）；服务端新增周期性 RFC 6455 Ping 与满队列慢消费者主动断连、优先路由至已具备 WebMCP 能力的会话并聚合多端响应、移除 `has_event_bus` 阻断实现零投递即时快速回退，`webmcp_call_tool` 默认携带 `app_id` 与 `open_in_ui: true`，并在 `Hybrid` 工具/资源遇到桥接超时或未就绪时自动回退至 `server_action`。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the root cause of 30s WebMCP timeouts when a Mini App (such as Global Dharma) is already open on Desktop: blocked premature bridgeless `WKWebView` attachment while `/launch` is in flight, added native `WKWebView` bridge posture tracking and automatic self-healing (`has_telegram_bridge`, `has_fabushi_host_bridge`, `is_hosted_url_isolated`, `profile_id`), and preserved `CompatReadOnly` bridge injection and pending commands across resets and reloads; added backward-compatible `app_id` propagation to `MiniAppWebMcpCommand` for exact tab and offline `.fapp` matching without duplicate tabs, guaranteed UI wakeups whenever `pending_actions` is non-empty, added fail-fast malformed `webmcp_response` reporting, and added bounded zero-polling ready-probe recovery.",
+            "Fixed background, inactive, and parked-chat Mini App tabs failing to execute WebMCP commands: added a deduplicated zero-opacity `1x1` hidden WebMCP sync layer (`push_hidden_webmcp_sync_layer`) so unmounted inactive sidebar tabs, parked background-chat tabs, and hidden/collapsed floating Mini App windows stay WebMCP-responsive without stealing focus or causing visual bleed.",
+            "Fixed iframe `WKWebView` relay fallback, safe redirect handling, and WASM SDK boot races: added `webkit.messageHandlers.telegramWebviewProxy` fallback in `sdk_relay_js` and invoke error paths, allowed safe `http://` -> `https://` upgrades and same-domain HTTPS subdomain redirects while failing fast on cross-origin mismatches, added Bridge v3 descriptor enum normalization and cooperative `window.__FABUSHI_WEBMCP_OBSERVE_HOST_RPC__` observation for frozen `WKScriptMessageHandler` objects (across `@fabushi/app-sdk` and the flagship host shell), and re-synced WebMCP tool registration when `/js/telegram-web-app.js` loads after WASM boot.",
+            "Hardened server and client WebSocket liveness and WebMCP delivery: added client-side RFC 6455 Ping/Pong `20s` liveness timeouts and bounded reconnect buffering for `MiniAppWebMcpResult` (cap 16, `25s` TTL, cleared on account switch); added server-side periodic RFC 6455 Ping and active close on slow-consumer eviction, `webmcp_capable` session-preferred routing with multi-socket response aggregation, immediate `delivered == 0` fast-fallback regardless of event-bus presence, default `app_id` and `open_in_ui: true` propagation on `webmcp_call_tool`, and automatic `server_action` fallback for `Hybrid` tools and resources on bridge/timeout errors."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.13.1",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.13.1",

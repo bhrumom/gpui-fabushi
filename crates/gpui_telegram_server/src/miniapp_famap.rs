@@ -1289,3 +1289,24 @@ pub fn is_desktop_webview_unavailable_error(err: Option<&str>) -> bool {
         || lower.contains("embedded webview is not available")
         || lower.contains("webview_unavailable")
 }
+
+/// Returns true when a desktop WebMCP RPC error indicates the desktop window/bridge failed to
+/// respond, timed out, or was not ready/closed (rather than a Mini-App domain/validation error),
+/// making a Hybrid `ServerAction` fallback safe and appropriate.
+pub fn is_desktop_webmcp_fallbackable_error(err: Option<&str>) -> bool {
+    if is_desktop_webview_unavailable_error(err) {
+        return true;
+    }
+    let Some(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("timed out after")
+        || lower.contains("waiting for client webmcp response")
+        || lower.contains("webmcp client rpc channel dropped")
+        || lower.contains("桌面窗口未在超时时间内响应")
+        || lower.contains("小程序内部工具调用超时")
+        || lower.contains("小程序内嵌页面尚未就绪")
+        || lower.contains("桌面窗口已关闭")
+        || lower.contains("webview closed")
+}

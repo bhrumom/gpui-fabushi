@@ -29,6 +29,35 @@ pub fn render_iframe_host_relay_js(expected_origin: &str) -> String {
   if (!frame) return;
   var EXPECTED_ORIGIN = {expected_json};
   var TARGET_ORIGIN = {target_json};
+  var PUBLIC_TWO_LABEL_SUFFIXES = {{
+    'co.uk': 1, 'org.uk': 1, 'gov.uk': 1, 'ac.uk': 1,
+    'com.cn': 1, 'org.cn': 1, 'net.cn': 1, 'gov.cn': 1, 'edu.cn': 1,
+    'co.jp': 1, 'ne.jp': 1, 'or.jp': 1, 'com.au': 1, 'com.tw': 1, 'com.hk': 1,
+    'github.io': 1, 'pages.dev': 1, 'workers.dev': 1, 'vercel.app': 1, 'netlify.app': 1, 'appspot.com': 1
+  }};
+  function parseHttpOrigin(raw) {{
+    var m = String(raw || '').trim().match(/^(https?):\/\/([^\/:?#]+)(?::(\d+))?$/i);
+    if (!m) return null;
+    var scheme = m[1].toLowerCase();
+    var host = m[2].toLowerCase();
+    var port = m[3] ? Number(m[3]) : (scheme === 'https' ? 443 : 80);
+    return {{ scheme: scheme, host: host, port: port }};
+  }}
+  function isAllowedRedirectOrigin(expected, actual) {{
+    var exp = parseHttpOrigin(expected);
+    var act = parseHttpOrigin(actual);
+    if (!exp || !act) return false;
+    if (exp.scheme === act.scheme && exp.host === act.host && exp.port === act.port) return true;
+    // Never allow HTTPS -> HTTP downgrade or non-default port hops across origins.
+    if (act.scheme !== 'https') return false;
+    var expDefaultPort = exp.scheme === 'https' ? 443 : 80;
+    if (exp.port !== expDefaultPort || act.port !== 443) return false;
+    if (exp.host === act.host) return true;
+    if (/^\d+(?:\.\d+)+$/.test(exp.host) || exp.host.indexOf(':') !== -1 || exp.host.indexOf('.') === -1) return false;
+    if (PUBLIC_TWO_LABEL_SUFFIXES[exp.host]) return false;
+    if (act.host === 'www.' + exp.host || exp.host === 'www.' + act.host) return true;
+    return act.host.length > exp.host.length + 1 && act.host.slice(-(exp.host.length + 1)) === '.' + exp.host;
+  }}
   var baseFrameSrc = String(frame.getAttribute('src') || frame.src || '').split('#')[0];
   function syncHashToFrame() {{
     try {{
@@ -63,6 +92,7 @@ pub fn render_iframe_host_relay_js(expected_origin: &str) -> String {
   var iframeAppReady = false;
   var iframeUrl = String(frame.src || '');
   var iframeOrigin = EXPECTED_ORIGIN || '';
+  var iframeOriginMismatch = '';
   var iframeTools = [];
   var iframeResources = [];
   var iframeStateSummary = null;
@@ -76,8 +106,21 @@ pub fn render_iframe_host_relay_js(expected_origin: &str) -> String {
   }}
   function postBridge(eventType, data) {{
     try {{
+      var serialized = typeof data === 'string' ? data : JSON.stringify(data == null ? {{}} : data);
       if (window.TelegramWebviewProxy && typeof window.TelegramWebviewProxy.postEvent === 'function') {{
-        window.TelegramWebviewProxy.postEvent(String(eventType || ''), JSON.stringify(data == null ? {{}} : data));
+        window.TelegramWebviewProxy.postEvent(String(eventType || ''), serialized);
+        return;
+      }}
+      if (
+        window.webkit &&
+        window.webkit.messageHandlers &&
+        window.webkit.messageHandlers.telegramWebviewProxy &&
+        typeof window.webkit.messageHandlers.telegramWebviewProxy.postMessage === 'function'
+      ) {{
+        window.webkit.messageHandlers.telegramWebviewProxy.postMessage({{
+          eventType: String(eventType || ''),
+          eventData: serialized
+        }});
       }}
     }} catch (_) {{}}
   }}
@@ -158,6 +201,18 @@ pub fn render_iframe_host_relay_js(expected_origin: &str) -> String {
       var reqId = String(requestId || ('wmcp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)));
       var op = String(operation || 'call_tool');
       var safeArgs = (args && typeof args === 'object') ? args : {{}};
+      if (!iframeReady && iframeOriginMismatch) {{
+        var mismatchPayload = {{
+          request_id: reqId, ok: false, result: {{}},
+          error: '小程序内嵌页面来源不匹配 (' + iframeOriginMismatch + ' !== ' + EXPECTED_ORIGIN + ')',
+          tools: iframeTools.slice(), resources: iframeResources.slice(),
+          state_summary: iframeStateSummary || {{ kind: 'iframe_host', iframe_ready: false, url: iframeUrl }},
+          observed_origin: hostOrigin(), iframe_origin: iframeOriginMismatch || null,
+          app_ready: false, control_mode: 'ai_controlling'
+        }};
+        postBridge('webmcp_response', mismatchPayload);
+        return Promise.resolve(mismatchPayload);
+      }}
       var msg = {{
         type: 'gpui_webmcp_invoke',
         request_id: reqId,
@@ -170,9 +225,11 @@ pub fn render_iframe_host_relay_js(expected_origin: &str) -> String {
         var timer = setTimeout(function () {{
           var timeoutPayload = {{
             request_id: reqId, ok: false, result: {{}},
-            error: iframeReady
-              ? ('小程序内部工具调用超时: ' + String(toolName || op))
-              : ('小程序内嵌页面尚未就绪，无法执行工具: ' + String(toolName || op)),
+            error: iframeOriginMismatch
+              ? ('小程序内嵌页面来源不匹配 (' + iframeOriginMismatch + ' !== ' + EXPECTED_ORIGIN + ')')
+              : (iframeReady
+                ? ('小程序内部工具调用超时: ' + String(toolName || op))
+                : ('小程序内嵌页面尚未就绪，无法执行工具: ' + String(toolName || op))),
             tools: iframeTools.slice(), resources: iframeResources.slice(),
             state_summary: iframeStateSummary || {{ kind: 'iframe_host', iframe_ready: iframeReady, url: iframeUrl }},
             observed_origin: hostOrigin(), iframe_origin: iframeOrigin || null,
@@ -192,8 +249,21 @@ pub fn render_iframe_host_relay_js(expected_origin: &str) -> String {
     if (typeof d === 'string') {{ try {{ d = JSON.parse(d); }} catch (_) {{ return; }} }}
     if (!d || typeof d !== 'object') return;
     if (frame.contentWindow && ev.source === frame.contentWindow) {{
+      if (EXPECTED_ORIGIN && ev.origin !== EXPECTED_ORIGIN && isAllowedRedirectOrigin(EXPECTED_ORIGIN, ev.origin)) {{
+        EXPECTED_ORIGIN = ev.origin;
+        TARGET_ORIGIN = ev.origin;
+        iframeOriginMismatch = '';
+      }}
+      if (EXPECTED_ORIGIN && ev.origin !== EXPECTED_ORIGIN) {{
+        if (d.type === 'gpui_webmcp_ready' || d.type === 'webmcp_ready' || d.type === 'gpui_webmcp_response') {{
+          iframeOriginMismatch = String(ev.origin || 'null');
+        }}
+      }}
       if (EXPECTED_ORIGIN && ev.origin !== EXPECTED_ORIGIN) return;
-      if (ev.origin && ev.origin !== 'null') iframeOrigin = ev.origin;
+      if (ev.origin && ev.origin !== 'null') {{
+        iframeOrigin = ev.origin;
+        iframeOriginMismatch = '';
+      }}
       if (d.type === 'telegram_web_app_event') {{
         if (d.eventType === 'webmcp_response') {{
           var legacyPayload = d.eventData;
@@ -293,5 +363,15 @@ mod tests {
         assert!(fallback.contains("var EXPECTED_ORIGIN = \"\";"));
         assert!(fallback.contains("var TARGET_ORIGIN = \"*\";"));
         assert!(!fallback.contains("</script>"));
+    }
+
+    #[test]
+    fn iframe_relay_includes_wkwebview_fallback_and_safe_redirect_promotion() {
+        let js = render_iframe_host_relay_js("http://dharma.fabushi.app/");
+        assert!(js.contains("var EXPECTED_ORIGIN = \"http://dharma.fabushi.app\";"));
+        assert!(js.contains("window.webkit.messageHandlers.telegramWebviewProxy.postMessage"));
+        assert!(js.contains("isAllowedRedirectOrigin(EXPECTED_ORIGIN, ev.origin)"));
+        assert!(js.contains("iframeOriginMismatch"));
+        assert!(!js.contains("frame.contentWindow.postMessage(msg, '*')"));
     }
 }

@@ -159,7 +159,7 @@ pub fn build_webmcp_invoke_js(cmd: &MiniAppWebMcpCommand) -> String {
     }
     let args_lit = serde_json::to_string(&effective_args).unwrap_or_else(|_| "{}".to_string());
     format!(
-        "(function(){{try{{if(window.__GPUI_WEBMCP__&&typeof window.__GPUI_WEBMCP__.invoke==='function'){{window.__GPUI_WEBMCP__.invoke({req_lit},{op_lit},{tool_lit},{args_lit});}}else if(window.TelegramWebviewProxy&&typeof window.TelegramWebviewProxy.postEvent==='function'){{window.TelegramWebviewProxy.postEvent('webmcp_response',JSON.stringify({{request_id:{req_lit},ok:false,result:{{}},error:'WebMCP runtime not ready on page',tools:[],resources:[],control_mode:'ai_controlling'}}));}}}}catch(e){{try{{window.TelegramWebviewProxy&&window.TelegramWebviewProxy.postEvent('webmcp_response',JSON.stringify({{request_id:{req_lit},ok:false,result:{{}},error:String(e),tools:[],resources:[],control_mode:'ai_controlling'}}));}}catch(_){{}}}}}})();"
+        "(function(){{function _post(p){{var s=JSON.stringify(p);try{{if(window.TelegramWebviewProxy&&typeof window.TelegramWebviewProxy.postEvent==='function'){{window.TelegramWebviewProxy.postEvent('webmcp_response',s);return;}}}}catch(_){{}}try{{if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.telegramWebviewProxy&&typeof window.webkit.messageHandlers.telegramWebviewProxy.postMessage==='function'){{window.webkit.messageHandlers.telegramWebviewProxy.postMessage({{eventType:'webmcp_response',eventData:s}});}}}}catch(_){{}}}}try{{if(window.__GPUI_WEBMCP__&&typeof window.__GPUI_WEBMCP__.invoke==='function'){{window.__GPUI_WEBMCP__.invoke({req_lit},{op_lit},{tool_lit},{args_lit});}}else{{_post({{request_id:{req_lit},ok:false,result:{{}},error:'WebMCP runtime not ready on page',tools:[],resources:[],control_mode:'ai_controlling'}});}}}}catch(e){{_post({{request_id:{req_lit},ok:false,result:{{}},error:String(e),tools:[],resources:[],control_mode:'ai_controlling'}});}}}})();"
     )
 }
 
@@ -384,6 +384,26 @@ pub const MINIAPP_PASSIVE_SNAPSHOT_COOLDOWN: std::time::Duration =
 /// Single settled post-load delay before capturing an initial freeze-frame warmup snapshot.
 pub const MINIAPP_POST_LOAD_SNAPSHOT_DELAY_MS: u64 = 750;
 
+/// Delay before sending a single retry `checkReady()` probe when WebMCP commands are queued on a
+/// loaded WebView whose `__gpui_webmcp_page_ready` signal has not arrived yet.
+pub const WEBMCP_READY_RECOVERY_REPROBE_MS: u64 = 1_000;
+
+/// Total bounded grace window before force-flushing queued WebMCP commands directly into
+/// `window.__GPUI_WEBMCP__.invoke(...)` (which carries its own structured timeout/error path)
+/// so commands never stay stranded in `pending_webmcp_queue` until the 30s server RPC timeout.
+pub const WEBMCP_READY_RECOVERY_GRACE_MS: u64 = 2_500;
+
+/// Expected native `WKWebView` bridge, host-RPC, and storage-isolation posture for a
+/// [`BotAttachWebView`]. Comparing the live attached WebView posture against this contract
+/// prevents a bridgeless `hostedUrl` WebView from ever being reused for a bridge-enabled Mini App.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeWebViewPosture {
+    pub has_telegram_bridge: bool,
+    pub has_fabushi_host_bridge: bool,
+    pub is_hosted_url_isolated: bool,
+    pub profile_id: Option<String>,
+}
+
 /// Pure deterministic gate for whether a macOS `GPUIWKWebView` may accept or become
 /// `NSWindow.firstResponder`.
 ///
@@ -555,6 +575,13 @@ pub struct BotAttachWebView {
     pub host_power_mode: MiniAppHostPowerMode,
     /// Last lifecycle state dispatched to the Mini App (`host.visibilityChanged`) for zero-churn dedup.
     pub last_emitted_host_lifecycle: Option<MiniAppHostLifecycleState>,
+    /// Recorded bridge/isolation posture of the currently attached native `WKWebView`, used to
+    /// detect and self-heal any configuration mismatch (e.g., bridgeless vs. CompatReadOnly).
+    pub(crate) attached_webview_posture: Option<NativeWebViewPosture>,
+    /// Generation fence for the bounded one-shot WebMCP ready-recovery timer.
+    pub(crate) webmcp_ready_fallback_gen: u64,
+    /// `true` while a bounded one-shot WebMCP ready-recovery timer is armed for the current page.
+    pub(crate) webmcp_ready_fallback_armed: bool,
     #[cfg(target_os = "macos")]
     pub(crate) macos_webview: Option<MacOsWkWebView>,
     #[cfg(target_os = "macos")]
@@ -676,6 +703,9 @@ impl BotAttachWebView {
             host_window_active: true,
             host_power_mode: MiniAppHostPowerMode::Suspended,
             last_emitted_host_lifecycle: None,
+            attached_webview_posture: None,
+            webmcp_ready_fallback_gen: 0,
+            webmcp_ready_fallback_armed: false,
             #[cfg(target_os = "macos")]
             macos_webview: None,
             #[cfg(target_os = "macos")]
@@ -763,6 +793,119 @@ impl BotAttachWebView {
             .filter(|s| !s.is_empty())
             .unwrap_or("default");
         Some(format!("acct:{scope}:isolated-app:{app_id}"))
+    }
+
+    /// Computes the exact native `WKWebView` bridge, host-RPC, and storage-isolation posture
+    /// required for the current Mini App state.
+    pub fn desired_native_webview_posture(&self) -> NativeWebViewPosture {
+        if self.hosted_url_mode || !self.should_inject_webview_bridge() {
+            let app_key = self
+                .isolated_app_id
+                .as_deref()
+                .or(self.app_id.as_deref())
+                .unwrap_or("hosted-web")
+                .trim();
+            let scope = self
+                .account_scope_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            let profile_id = (!app_key.is_empty())
+                .then(|| format!("acct:{scope}:hosted-app:{app_key}"));
+            NativeWebViewPosture {
+                has_telegram_bridge: self.should_inject_webview_bridge(),
+                has_fabushi_host_bridge: false,
+                is_hosted_url_isolated: true,
+                profile_id,
+            }
+        } else {
+            let profile_id = self
+                .isolated_storage_profile_id()
+                .or_else(|| {
+                    self.account_scope_slug.as_deref().map(|slug| {
+                        let bot_key = if self.bot_username.trim().is_empty() {
+                            self.bot_id.to_string()
+                        } else {
+                            self.bot_username.trim().to_string()
+                        };
+                        format!("acct:{slug}:miniapp:{bot_key}")
+                    })
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            NativeWebViewPosture {
+                has_telegram_bridge: true,
+                has_fabushi_host_bridge: true,
+                is_hosted_url_isolated: false,
+                profile_id,
+            }
+        }
+    }
+
+    /// Returns the actual posture of the currently attached native `WKWebView`, if any.
+    pub fn attached_native_webview_posture(&self) -> Option<NativeWebViewPosture> {
+        #[cfg(target_os = "macos")]
+        if let Some(ref wv) = self.macos_webview {
+            return Some(NativeWebViewPosture {
+                has_telegram_bridge: wv.has_telegram_bridge(),
+                has_fabushi_host_bridge: wv.has_fabushi_host_bridge(),
+                is_hosted_url_isolated: wv.is_hosted_url_isolated(),
+                profile_id: wv.profile_id().map(str::to_string),
+            });
+        }
+        self.attached_webview_posture.clone()
+    }
+
+    /// Returns `true` when an attached native WebView exists whose bridge/isolation posture no
+    /// longer matches [`Self::desired_native_webview_posture`] (for example, a bridgeless
+    /// `hostedUrl` WebView when `CompatReadOnly` / `.fapp` bridge injection is now required).
+    pub fn has_native_webview_posture_mismatch(&self) -> bool {
+        let Some(attached) = self.attached_native_webview_posture() else {
+            return false;
+        };
+        attached != self.desired_native_webview_posture()
+    }
+
+    /// Verifies any existing native WebView against [`Self::desired_native_webview_posture`] and
+    /// tears down a mismatched instance (resetting WebMCP readiness so the next sync recreates it
+    /// with the exact required bridge and storage profile). Returns `true` if torn down.
+    pub fn ensure_native_webview_posture_matches(&mut self) -> bool {
+        if !self.has_native_webview_posture_mismatch() {
+            return false;
+        }
+        let attached = self.attached_native_webview_posture();
+        let desired = self.desired_native_webview_posture();
+        eprintln!(
+            "[webmcp] WARN: Destroying mismatched native WKWebView posture (bot={}, short={}): attached={:?}, desired={:?}",
+            self.bot_username,
+            self.current_short_name(),
+            attached,
+            desired
+        );
+        self.destroy_native_webview();
+        self.webmcp_page_ready = false;
+        self.webmcp_iframe_ready = false;
+        self.webmcp_ready_probe_sent = false;
+        self.webmcp_app_ready = false;
+        self.last_capabilities_sync_fingerprint = None;
+        true
+    }
+
+    /// Returns `true` only once launch metadata & bridge posture are settled so `sync_native_webview`
+    /// never instantiates a premature bridgeless `WKWebView` while `/launch` is still in flight.
+    pub fn should_attach_native_webview(&self) -> bool {
+        self.should_load_native_webview_url()
+    }
+
+    /// Returns `true` when queued WebMCP commands are waiting on a loaded, bridge-enabled WebView
+    /// whose `__gpui_webmcp_page_ready` handshake has not arrived yet (eligible for bounded recovery).
+    pub fn should_force_flush_unready_webmcp_queue(&self) -> bool {
+        !self.pending_webmcp_queue.is_empty()
+            && !self.webmcp_page_ready
+            && !self.is_loading
+            && self.last_load_error.is_none()
+            && self.should_inject_webview_bridge()
     }
 
     /// Returns the host-authoritative current origin for the Origin Chrome Bar (bound exclusively
@@ -894,6 +1037,7 @@ impl BotAttachWebView {
         self.status_toast = None;
         self.last_active_ts = ts;
         self.updated_at = ts;
+        self.ensure_native_webview_posture_matches();
     }
 
     /// Returns the host-authoritative `fabushi-app://<app_id>` origin when this WebView is running
@@ -969,6 +1113,7 @@ impl BotAttachWebView {
         self.disclaimer_accepted = true;
         self.is_loading = false;
         self.status_toast = None;
+        self.ensure_native_webview_posture_matches();
         Ok(spec)
     }
 
@@ -1413,7 +1558,10 @@ impl BotAttachWebView {
         self.webmcp_app_ready = false;
         self.last_capabilities_sync_fingerprint = None;
         self.last_webmcp_state_summary = None;
+        self.webmcp_ready_fallback_gen = self.webmcp_ready_fallback_gen.wrapping_add(1);
+        self.webmcp_ready_fallback_armed = false;
         self.launch_context = Some(ctx);
+        self.ensure_native_webview_posture_matches();
     }
 
     /// Drains any queued WebMCP commands before closing so callers can immediately fail
@@ -2655,13 +2803,27 @@ impl BotAttachWebView {
     /// Flushes queued WebMCP commands into the live `WKWebView`, or returns an honest structured
     /// `desktop_webview_unavailable` error when no embedded WebView exists on this platform.
     pub fn flush_pending_webmcp_queue(&mut self) {
+        self.flush_pending_webmcp_queue_inner(false);
+    }
+
+    /// Force-flushes queued WebMCP commands directly into `window.__GPUI_WEBMCP__.invoke(...)`
+    /// after the bounded ready-recovery grace window expires so commands never stay stranded
+    /// indefinitely if `__gpui_webmcp_page_ready` was missed or delayed.
+    pub fn flush_pending_webmcp_queue_force(&mut self) {
+        self.flush_pending_webmcp_queue_inner(true);
+    }
+
+    fn flush_pending_webmcp_queue_inner(&mut self, allow_unready_fallback: bool) {
         if self.pending_webmcp_queue.is_empty() {
             return;
         }
         #[cfg(target_os = "macos")]
         let webview_unavailable = MacOsWkWebView::is_headless_or_offline_test_env();
         #[cfg(not(target_os = "macos"))]
-        let webview_unavailable = true;
+        let webview_unavailable = {
+            let _ = allow_unready_fallback;
+            true
+        };
 
         if webview_unavailable {
             let auth_origin = self
@@ -2707,8 +2869,14 @@ impl BotAttachWebView {
 
         #[cfg(target_os = "macos")]
         {
-            if !self.webmcp_page_ready {
+            if !self.webmcp_page_ready && !allow_unready_fallback {
                 return;
+            }
+            if !self.should_inject_webview_bridge() {
+                return;
+            }
+            if allow_unready_fallback && !self.webmcp_page_ready {
+                self.probe_webmcp_ready();
             }
             let Some(ref wv) = self.macos_webview else {
                 return;
@@ -2717,6 +2885,80 @@ impl BotAttachWebView {
                 let js = build_webmcp_invoke_js(&cmd);
                 wv.evaluate_js(&js);
             }
+        }
+    }
+
+    /// Arms a single bounded one-shot recovery timer when queued WebMCP commands are waiting on a
+    /// loaded `WKWebView` whose `__gpui_webmcp_page_ready` handshake has not arrived yet:
+    /// sends one retry `checkReady()` probe at +1.0s, then force-flushes directly into
+    /// `window.__GPUI_WEBMCP__.invoke(...)` at +2.5s (0% idle polling).
+    pub fn schedule_webmcp_ready_recovery(&mut self, cx: &mut Context<Self>) {
+        if !self.should_force_flush_unready_webmcp_queue() || self.webmcp_ready_fallback_armed {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if MacOsWkWebView::is_headless_or_offline_test_env() || self.macos_webview.is_none() {
+                return;
+            }
+            self.webmcp_ready_fallback_armed = true;
+            self.webmcp_ready_fallback_gen = self.webmcp_ready_fallback_gen.wrapping_add(1);
+            let expected_gen = self.webmcp_ready_fallback_gen;
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                app.background_executor()
+                    .timer(std::time::Duration::from_millis(
+                        WEBMCP_READY_RECOVERY_REPROBE_MS,
+                    ))
+                    .await;
+                let still_waiting = weak
+                    .update(app, |this, _| {
+                        if this.webmcp_ready_fallback_gen != expected_gen {
+                            return false;
+                        }
+                        if !this.should_force_flush_unready_webmcp_queue() {
+                            this.webmcp_ready_fallback_armed = false;
+                            return false;
+                        }
+                        this.probe_webmcp_ready();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !still_waiting {
+                    return;
+                }
+                let remaining_ms =
+                    WEBMCP_READY_RECOVERY_GRACE_MS.saturating_sub(WEBMCP_READY_RECOVERY_REPROBE_MS);
+                if remaining_ms > 0 {
+                    app.background_executor()
+                        .timer(std::time::Duration::from_millis(remaining_ms))
+                        .await;
+                }
+                let _ = weak.update(app, |this, cx| {
+                    if this.webmcp_ready_fallback_gen != expected_gen {
+                        return;
+                    }
+                    this.webmcp_ready_fallback_armed = false;
+                    if !this.should_force_flush_unready_webmcp_queue() {
+                        return;
+                    }
+                    eprintln!(
+                        "[webmcp] WARN: __gpui_webmcp_page_ready not received within {}ms (bot={}, short={}); force-flushing {} queued WebMCP command(s)",
+                        WEBMCP_READY_RECOVERY_GRACE_MS,
+                        this.bot_username,
+                        this.current_short_name(),
+                        this.pending_webmcp_queue.len()
+                    );
+                    this.flush_pending_webmcp_queue_force();
+                    if !this.pending_actions.is_empty() {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cx;
         }
     }
 
@@ -2730,6 +2972,9 @@ impl BotAttachWebView {
         self.native_surface_hidden = true;
         self.host_power_mode = MiniAppHostPowerMode::Suspended;
         self.last_emitted_host_lifecycle = None;
+        self.attached_webview_posture = None;
+        self.webmcp_ready_fallback_armed = false;
+        self.webmcp_ready_fallback_gen = self.webmcp_ready_fallback_gen.wrapping_add(1);
         #[cfg(target_os = "macos")]
         {
             if let Some(mut wv) = self.macos_webview.take() {
@@ -2752,6 +2997,8 @@ impl BotAttachWebView {
         self.webmcp_iframe_ready = false;
         self.webmcp_needs_rediscover = true;
         self.webmcp_ready_probe_sent = false;
+        self.webmcp_ready_fallback_armed = false;
+        self.webmcp_ready_fallback_gen = self.webmcp_ready_fallback_gen.wrapping_add(1);
         self.webmcp_discovered_tools.clear();
         self.snapshot_dirty = true;
         self.last_emitted_host_lifecycle = None;
@@ -2760,6 +3007,7 @@ impl BotAttachWebView {
         self.iframe_origin = None;
         self.webmcp_app_ready = false;
         self.last_capabilities_sync_fingerprint = None;
+        let tore_down_mismatched = self.ensure_native_webview_posture_matches();
         #[cfg(target_os = "macos")]
         if self.macos_webview.is_some() {
             let resolved_url = self.resolved_webview_url();
@@ -2792,6 +3040,13 @@ impl BotAttachWebView {
         // Standalone `hostedUrl` containers do NOT use legacy
         // `/api/v1/miniapps/{bot}/{short}/launch` reload RPCs.
         if self.hosted_url_mode {
+            self.is_loading = false;
+            return;
+        }
+        // If we just tore down a posture-mismatched WebView while already holding a valid
+        // `launch_context`, let the next frame immediately re-attach with the corrected bridge
+        // config instead of discarding launch state via a redundant HTTP reload.
+        if tore_down_mismatched && (self.launch_context.is_some() || self.active_bot.is_some()) {
             self.is_loading = false;
             return;
         }
@@ -2978,10 +3233,10 @@ impl BotAttachWebView {
             }
             let events = match self.macos_webview.as_ref() {
                 Some(wv) => wv.drain_miniapp_events(),
-                None => return changed,
+                None => return changed || !self.pending_actions.is_empty(),
             };
             if events.is_empty() {
-                return changed;
+                return changed || !self.pending_actions.is_empty();
             }
             for ev in events {
                 match ev {
@@ -2993,13 +3248,17 @@ impl BotAttachWebView {
                             self.snapshot_dirty = true;
                         } else if self.should_inject_webview_bridge() {
                             let before_fp = self.chrome_notify_fingerprint();
+                            let before_actions = self.pending_actions.len();
                             let was_ready = self.webmcp_page_ready;
                             self.handle_bridge_event(&event_type, &event_data);
                             if !was_ready && self.webmcp_page_ready {
                                 self.last_emitted_host_lifecycle = None;
                                 self.sync_host_lifecycle_state();
                             }
-                            if self.chrome_notify_fingerprint() != before_fp {
+                            if self.chrome_notify_fingerprint() != before_fp
+                                || self.pending_actions.len() != before_actions
+                                || !self.pending_actions.is_empty()
+                            {
                                 changed = true;
                             }
                         }
@@ -3045,8 +3304,12 @@ impl BotAttachWebView {
                     WkWebViewEvent::FabushiHostRpc { request_json } => {
                         if self.fapp_offline_mode && !self.hosted_url_mode {
                             let before_fp = self.chrome_notify_fingerprint();
+                            let before_actions = self.pending_actions.len();
                             let _ = self.handle_fabushi_host_rpc_json(&request_json);
-                            if self.chrome_notify_fingerprint() != before_fp {
+                            if self.chrome_notify_fingerprint() != before_fp
+                                || self.pending_actions.len() != before_actions
+                                || !self.pending_actions.is_empty()
+                            {
                                 changed = true;
                             }
                         }
@@ -3090,11 +3353,14 @@ impl BotAttachWebView {
                     _ => {}
                 }
             }
+            if !self.pending_actions.is_empty() {
+                changed = true;
+            }
             changed
         }
         #[cfg(not(target_os = "macos"))]
         {
-            false
+            !self.pending_actions.is_empty()
         }
     }
 
@@ -3126,14 +3392,18 @@ impl BotAttachWebView {
         {
             if MacOsWkWebView::is_headless_or_offline_test_env() {
                 self.sync_host_lifecycle_state();
-                return false;
+                return !self.pending_actions.is_empty();
             }
             if let Some(ref wv) = self.macos_webview {
                 if !wv.matches_window(window) {
                     self.destroy_native_webview();
                 }
             }
-            if self.macos_webview.is_none() {
+            // Self-heal any attached WebView whose bridge/isolation posture no longer matches
+            // (e.g., preventing a bridgeless hostedUrl WebView from ever serving a bridge-enabled Mini App).
+            self.ensure_native_webview_posture_matches();
+            if self.macos_webview.is_none() && self.should_attach_native_webview() {
+                let desired_posture = self.desired_native_webview_posture();
                 let attached = if self.hosted_url_mode || !self.should_inject_webview_bridge() {
                     let app_key = self
                         .isolated_app_id
@@ -3148,19 +3418,13 @@ impl BotAttachWebView {
                     );
                     MacOsWkWebView::attach_with_config(window, cfg)
                 } else {
-                    let profile_id = self.isolated_storage_profile_id().or_else(|| {
-                        self.account_scope_slug.as_deref().map(|slug| {
-                            let bot_key = if self.bot_username.trim().is_empty() {
-                                self.bot_id.to_string()
-                            } else {
-                                self.bot_username.trim().to_string()
-                            };
-                            format!("acct:{slug}:miniapp:{bot_key}")
-                        })
-                    });
-                    MacOsWkWebView::attach_for_profile(window, profile_id.as_deref())
+                    MacOsWkWebView::attach_for_profile(
+                        window,
+                        desired_posture.profile_id.as_deref(),
+                    )
                 };
                 if let Some((wv, mut rx)) = attached {
+                    self.attached_webview_posture = Some(desired_posture);
                     self.macos_webview = Some(wv);
                     self.last_synced_allow_focus = None;
                     self.last_synced_drag_passthrough = None;
@@ -3177,6 +3441,11 @@ impl BotAttachWebView {
                                         if !was_ready && this.webmcp_page_ready {
                                             this.schedule_post_load_snapshot_refreshes(cx);
                                         }
+                                        if this.should_force_flush_unready_webmcp_queue()
+                                            && !this.webmcp_ready_fallback_armed
+                                        {
+                                            this.schedule_webmcp_ready_recovery(cx);
+                                        }
                                         if this.snapshot_dirty
                                             && !this.external_modal_occluding
                                             && this.host_window_active
@@ -3187,7 +3456,7 @@ impl BotAttachWebView {
                                         {
                                             this.request_native_occlusion_snapshot(false);
                                         }
-                                        if had_change {
+                                        if had_change || !this.pending_actions.is_empty() {
                                             cx.notify();
                                         }
                                     })
@@ -3229,6 +3498,9 @@ impl BotAttachWebView {
                                 }
                             }
                             self.webmcp_ready_probe_sent = false;
+                            self.webmcp_ready_fallback_armed = false;
+                            self.webmcp_ready_fallback_gen =
+                                self.webmcp_ready_fallback_gen.wrapping_add(1);
                             self.last_load_error = None;
                             self.snapshot_dirty = true;
                             self.last_emitted_host_lifecycle = None;
@@ -3282,14 +3554,20 @@ impl BotAttachWebView {
             }
             if allow_bridge_js {
                 self.flush_pending_webmcp_queue();
+                if self.should_force_flush_unready_webmcp_queue()
+                    && !self.webmcp_ready_fallback_armed
+                {
+                    self.schedule_webmcp_ready_recovery(cx);
+                }
             }
-            had_events
+            had_events || !self.pending_actions.is_empty()
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (window, cx);
+            self.ensure_native_webview_posture_matches();
             self.sync_host_lifecycle_state();
-            false
+            !self.pending_actions.is_empty()
         }
     }
 
@@ -3555,6 +3833,8 @@ impl BotAttachWebView {
                 self.webmcp_page_ready = true;
                 self.webmcp_iframe_ready = true;
                 self.webmcp_ready_probe_sent = false;
+                self.webmcp_ready_fallback_armed = false;
+                self.webmcp_ready_fallback_gen = self.webmcp_ready_fallback_gen.wrapping_add(1);
                 self.snapshot_dirty = true;
                 self.apply_bridge_origin_and_ready(&parsed);
                 let mut incoming_has_domain_tools = false;
@@ -3626,6 +3906,8 @@ impl BotAttachWebView {
                 self.last_capabilities_sync_fingerprint = None;
                 self.webmcp_needs_rediscover = true;
                 self.webmcp_ready_probe_sent = false;
+                self.webmcp_ready_fallback_armed = false;
+                self.webmcp_ready_fallback_gen = self.webmcp_ready_fallback_gen.wrapping_add(1);
             }
             "gpui_webmcp_tools_changed" => {
                 self.apply_bridge_origin_and_ready(&parsed);
@@ -3659,6 +3941,8 @@ impl BotAttachWebView {
                 }
                 self.webmcp_page_ready = true;
                 self.webmcp_iframe_ready = true;
+                self.webmcp_ready_fallback_armed = false;
+                self.webmcp_ready_fallback_gen = self.webmcp_ready_fallback_gen.wrapping_add(1);
                 self.maybe_queue_capabilities_sync();
                 self.flush_pending_webmcp_queue();
             }
@@ -3726,86 +4010,145 @@ impl BotAttachWebView {
                 }
             }
             "webmcp_response" => {
-                if let Ok(mut resp) = serde_json::from_str::<MiniAppWebMcpResponse>(event_data) {
-                    if !resp.tools.is_empty() {
-                        if self.fapp_offline_mode
-                            && !has_non_builtin_webmcp_tools(&resp.tools)
-                            && has_non_builtin_webmcp_tools(&self.webmcp_discovered_tools)
-                        {
-                            self.webmcp_discovered_tools = merge_webmcp_tools_preserving_existing(
-                                &self.webmcp_discovered_tools,
-                                resp.tools.clone(),
-                            );
+                match serde_json::from_str::<MiniAppWebMcpResponse>(event_data) {
+                    Ok(mut resp) => {
+                        if !resp.tools.is_empty() {
+                            if self.fapp_offline_mode
+                                && !has_non_builtin_webmcp_tools(&resp.tools)
+                                && has_non_builtin_webmcp_tools(&self.webmcp_discovered_tools)
+                            {
+                                self.webmcp_discovered_tools =
+                                    merge_webmcp_tools_preserving_existing(
+                                        &self.webmcp_discovered_tools,
+                                        resp.tools.clone(),
+                                    );
+                            } else {
+                                self.webmcp_discovered_tools = resp.tools.clone();
+                            }
+                        }
+                        if let Some(ref resources) = resp.resources {
+                            if !resources.is_empty() {
+                                self.webmcp_discovered_resources = resources.clone();
+                            }
+                        }
+                        if let Some(fapp_origin) = self.authoritative_fapp_origin() {
+                            self.observed_origin = Some(fapp_origin.clone());
+                            self.iframe_origin = None;
+                            resp.observed_origin = Some(fapp_origin);
+                            resp.iframe_origin = None;
                         } else {
-                            self.webmcp_discovered_tools = resp.tools.clone();
-                        }
-                    }
-                    if let Some(ref resources) = resp.resources {
-                        if !resources.is_empty() {
-                            self.webmcp_discovered_resources = resources.clone();
-                        }
-                    }
-                    if let Some(fapp_origin) = self.authoritative_fapp_origin() {
-                        self.observed_origin = Some(fapp_origin.clone());
-                        self.iframe_origin = None;
-                        resp.observed_origin = Some(fapp_origin);
-                        resp.iframe_origin = None;
-                    } else {
-                        // Online WebView: strip and reject any guest-spoofed `fabushi-app:` origin.
-                        let safe_orig = resp
-                            .observed_origin
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && !is_reserved_fapp_scheme_origin(s))
-                            .map(ToString::to_string);
-                        if let Some(ref orig) = safe_orig {
-                            self.observed_origin = Some(orig.clone());
-                        }
-                        resp.observed_origin = safe_orig.or_else(|| {
-                            self.observed_origin
-                                .clone()
-                                .filter(|s| !is_reserved_fapp_scheme_origin(s))
-                        });
+                            // Online WebView: strip and reject any guest-spoofed `fabushi-app:` origin.
+                            let safe_orig = resp
+                                .observed_origin
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && !is_reserved_fapp_scheme_origin(s))
+                                .map(ToString::to_string);
+                            if let Some(ref orig) = safe_orig {
+                                self.observed_origin = Some(orig.clone());
+                            }
+                            resp.observed_origin = safe_orig.or_else(|| {
+                                self.observed_origin
+                                    .clone()
+                                    .filter(|s| !is_reserved_fapp_scheme_origin(s))
+                            });
 
-                        let safe_iorig = resp
-                            .iframe_origin
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && !is_reserved_fapp_scheme_origin(s))
-                            .map(ToString::to_string);
-                        if let Some(ref iorig) = safe_iorig {
-                            self.iframe_origin = Some(iorig.clone());
+                            let safe_iorig = resp
+                                .iframe_origin
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && !is_reserved_fapp_scheme_origin(s))
+                                .map(ToString::to_string);
+                            if let Some(ref iorig) = safe_iorig {
+                                self.iframe_origin = Some(iorig.clone());
+                            }
+                            resp.iframe_origin = safe_iorig.or_else(|| {
+                                self.iframe_origin
+                                    .clone()
+                                    .filter(|s| !is_reserved_fapp_scheme_origin(s))
+                            });
                         }
-                        resp.iframe_origin = safe_iorig.or_else(|| {
-                            self.iframe_origin
-                                .clone()
-                                .filter(|s| !is_reserved_fapp_scheme_origin(s))
-                        });
+                        if resp.app_ready {
+                            self.webmcp_app_ready = true;
+                        }
+                        if resp.resources.is_none() && !self.webmcp_discovered_resources.is_empty() {
+                            resp.resources = Some(self.webmcp_discovered_resources.clone());
+                        }
+                        if !resp.app_ready {
+                            resp.app_ready = self.webmcp_app_ready;
+                        }
+                        if let Some(ref summary) = resp.state_summary {
+                            self.last_webmcp_state_summary = Some(summary.clone());
+                        }
+                        self.maybe_queue_capabilities_sync();
+                        if resp.request_id.starts_with("__gpui_internal_discover_") {
+                            return;
+                        }
+                        self.active_webmcp_tool = None;
+                        if resp.ok {
+                            self.control_status_text = "已完成 · 可展开查看".to_string();
+                        } else if let Some(ref err) = resp.error {
+                            self.control_status_text = format!("操作提示: {err}");
+                        }
+                        self.pending_actions
+                            .push_back(BotWebViewPendingAction::WebMcpResponseReady(resp));
                     }
-                    if resp.app_ready {
-                        self.webmcp_app_ready = true;
+                    Err(err) => {
+                        eprintln!(
+                            "[webmcp] WARN: Failed to deserialize webmcp_response (bot={}, short={}): {}",
+                            self.bot_username,
+                            self.current_short_name(),
+                            err
+                        );
+                        let fallback_req_id = parsed
+                            .get("request_id")
+                            .or_else(|| parsed.get("requestId"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        if let Some(req_id) = fallback_req_id {
+                            if !req_id.starts_with("__gpui_internal_discover_") {
+                                self.active_webmcp_tool = None;
+                                let err_msg = format!(
+                                    "小程序返回的 WebMCP 响应格式无效（反序列化失败: {err}）"
+                                );
+                                self.control_status_text = format!("操作提示: {err_msg}");
+                                self.pending_actions.push_back(
+                                    BotWebViewPendingAction::WebMcpResponseReady(
+                                        MiniAppWebMcpResponse {
+                                            request_id: req_id,
+                                            ok: false,
+                                            result: serde_json::json!({
+                                                "reason": "webmcp_response_deserialize_error",
+                                                "parse_error": err.to_string(),
+                                            }),
+                                            error: Some(err_msg),
+                                            tools: Vec::new(),
+                                            resources: None,
+                                            state_summary: self.last_webmcp_state_summary.clone(),
+                                            control_mode: MiniAppControlMode::Idle,
+                                            observed_origin: self
+                                                .authoritative_fapp_origin()
+                                                .or_else(|| {
+                                                    self.observed_origin
+                                                        .clone()
+                                                        .filter(|s| !is_reserved_fapp_scheme_origin(s))
+                                                }),
+                                            iframe_origin: if self.fapp_offline_mode {
+                                                None
+                                            } else {
+                                                self.iframe_origin
+                                                    .clone()
+                                                    .filter(|s| !is_reserved_fapp_scheme_origin(s))
+                                            },
+                                            app_ready: self.webmcp_app_ready,
+                                        },
+                                    ),
+                                );
+                            }
+                        }
                     }
-                    if resp.resources.is_none() && !self.webmcp_discovered_resources.is_empty() {
-                        resp.resources = Some(self.webmcp_discovered_resources.clone());
-                    }
-                    if !resp.app_ready {
-                        resp.app_ready = self.webmcp_app_ready;
-                    }
-                    if let Some(ref summary) = resp.state_summary {
-                        self.last_webmcp_state_summary = Some(summary.clone());
-                    }
-                    self.maybe_queue_capabilities_sync();
-                    if resp.request_id.starts_with("__gpui_internal_discover_") {
-                        return;
-                    }
-                    self.active_webmcp_tool = None;
-                    if resp.ok {
-                        self.control_status_text = "已完成 · 可展开查看".to_string();
-                    } else if let Some(ref err) = resp.error {
-                        self.control_status_text = format!("操作提示: {err}");
-                    }
-                    self.pending_actions
-                        .push_back(BotWebViewPendingAction::WebMcpResponseReady(resp));
                 }
             }
             _ => {}
@@ -4354,5 +4697,136 @@ mod tests {
                     && !r.ok
                     && r.result["reason"] == "hosted_bridge_disabled"
         )));
+    }
+
+    #[test]
+    fn test_d1_no_premature_attach_while_loading_and_posture_mismatch_self_heals() {
+        let mut wv = BotAttachWebView::new();
+        wv.set_account_scope_slug(Some("user_42".to_string()));
+        wv.reset_for_new_launch();
+        wv.is_open = true;
+        wv.disclaimer_accepted = true;
+        wv.is_loading = true;
+        wv.bot_username = "fabushi_bot".to_string();
+        wv.launching_short_name = "fabushi".to_string();
+
+        // 1. Even with `disclaimer_accepted = true` during AI auto-launch, native WebView MUST NOT
+        //    attach while `/launch` is still in flight (`is_loading == true`).
+        assert!(
+            !wv.should_attach_native_webview(),
+            "must never prematurely attach WKWebView while /launch is in flight"
+        );
+
+        // 2. Simulate a poisoned bridgeless `hosted-web` WebView attached prior to `load_context`.
+        wv.attached_webview_posture = Some(NativeWebViewPosture {
+            has_telegram_bridge: false,
+            has_fabushi_host_bridge: false,
+            is_hosted_url_isolated: true,
+            profile_id: Some("acct:user_42:hosted-app:hosted-web".to_string()),
+        });
+        wv.webmcp_page_ready = true;
+
+        let ctx = MiniAppLaunchContext {
+            app: gpui_telegram_proto::miniapp_contracts::MiniAppEntry {
+                app_id: "com.fabushi.global-dharma".to_string(),
+                bot_user_id: 9001,
+                bot_username: "fabushi_bot".to_string(),
+                short_name: "fabushi".to_string(),
+                title: "全球法布施".to_string(),
+                web_url: "https://fabushi.app/".to_string(),
+                app_tos_accepted: true,
+                ..Default::default()
+            },
+            companion_chat_id: 42,
+            source_chat_id: Some(42),
+            ..Default::default()
+        };
+
+        // 3. `load_context` switches to `CompatReadOnly` and MUST immediately detect and tear down
+        //    the mismatched bridgeless posture.
+        wv.load_context(ctx);
+        assert!(wv.should_inject_webview_bridge());
+        assert!(wv.should_attach_native_webview());
+        assert!(
+            wv.attached_webview_posture.is_none(),
+            "load_context must destroy mismatched bridgeless WebView posture"
+        );
+        assert!(!wv.webmcp_page_ready);
+
+        let desired = wv.desired_native_webview_posture();
+        assert!(desired.has_telegram_bridge);
+        assert!(desired.has_fabushi_host_bridge);
+        assert!(!desired.is_hosted_url_isolated);
+        assert_eq!(
+            desired.profile_id.as_deref(),
+            Some("acct:user_42:miniapp:fabushi_bot")
+        );
+
+        // 4. Reloading a poisoned posture WebView tears it down without discarding `launch_context`
+        //    or queueing a redundant HTTP reload action.
+        wv.attached_webview_posture = Some(NativeWebViewPosture {
+            has_telegram_bridge: false,
+            has_fabushi_host_bridge: false,
+            is_hosted_url_isolated: true,
+            profile_id: Some("acct:user_42:hosted-app:hosted-web".to_string()),
+        });
+        assert!(wv.has_native_webview_posture_mismatch());
+        wv.reload_webview();
+        assert!(wv.attached_webview_posture.is_none());
+        assert!(!wv.is_loading);
+        assert!(
+            wv.take_pending_actions().is_empty(),
+            "posture self-heal reload must re-attach locally without emitting redundant HTTP Reload"
+        );
+    }
+
+    #[test]
+    fn test_d4_malformed_webmcp_response_fails_fast_and_pending_actions_always_notify() {
+        let mut wv = BotAttachWebView::new();
+        wv.bot_username = "fabushi_bot".to_string();
+        wv.launching_short_name = "fabushi".to_string();
+        wv.bridge_injection = HostedWebBridgeMode::CompatReadOnly;
+        wv.is_loading = false;
+
+        // 1. Malformed `webmcp_response` (e.g., boolean `requires_approval: true` breaking enum serde)
+        //    MUST fail fast with a structured `ok: false` WebMcpResponseReady carrying `request_id`.
+        wv.handle_bridge_event(
+            "webmcp_response",
+            r#"{"request_id":"wmcp_bad_enum_1","ok":true,"result":{},"tools":[{"name":"bad_tool","requires_approval":true}]}"#,
+        );
+        assert!(
+            wv.drain_native_bridge_events(),
+            "drain_native_bridge_events must return true whenever pending_actions is non-empty"
+        );
+        let actions = wv.take_pending_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            BotWebViewPendingAction::WebMcpResponseReady(r)
+                if r.request_id == "wmcp_bad_enum_1"
+                    && !r.ok
+                    && r.result["reason"] == "webmcp_response_deserialize_error"
+                    && r.error.as_deref().is_some_and(|e| e.contains("反序列化失败"))
+        )));
+
+        // 2. Bounded ready-recovery predicate activates only when commands wait on an unready,
+        //    loaded, bridge-enabled WebView and deactivates once ready.
+        wv.pending_webmcp_queue.push_back(MiniAppWebMcpCommand {
+            request_id: "wmcp_recover_1".to_string(),
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            operation: "discover".to_string(),
+            ..Default::default()
+        });
+        assert!(wv.should_force_flush_unready_webmcp_queue());
+        wv.webmcp_page_ready = true;
+        assert!(!wv.should_force_flush_unready_webmcp_queue());
+
+        // 3. `build_webmcp_invoke_js` includes webkit.messageHandlers fallback for error replies.
+        let js = build_webmcp_invoke_js(&MiniAppWebMcpCommand {
+            request_id: "wmcp_js_fallback".to_string(),
+            operation: "discover".to_string(),
+            ..Default::default()
+        });
+        assert!(js.contains("webkit.messageHandlers.telegramWebviewProxy.postMessage"));
     }
 }

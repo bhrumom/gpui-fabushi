@@ -67,18 +67,37 @@
     typeof window.__FABUSHI_ASSET_URL__ === 'function';
 
   const getTg = () => (window.Telegram && window.Telegram.WebApp) || null;
+  let bootSettled = false;
   const tgInit = () => {
     const tg = getTg();
     if (tg) {
       try { tg.ready(); tg.expand(); tg.setHeaderColor('#0B0E14'); tg.setBackgroundColor('#0B0E14'); } catch (_) {}
     }
   };
+  function syncWebMcpAfterExternalSdkLoad() {
+    tgInit();
+    try {
+      if (typeof registerFabushiWebMcpTools === 'function') {
+        registerFabushiWebMcpTools();
+      }
+      if (bootSettled) {
+        const mc = getModelContext();
+        if (mc && typeof mc.reportStatus === 'function') {
+          const snap = snapshotSummary();
+          if (snap) mc.reportStatus(snap);
+        }
+        if (mc && typeof mc.notifyReady === 'function') {
+          mc.notifyReady();
+        }
+      }
+    } catch (_) {}
+  }
   // Dynamically load Telegram WebApp shim ONLY in online hosted mode when not already injected
   if (!isOfflineFappMode() && !(window.Telegram && window.Telegram.WebApp)) {
     const s = document.createElement('script');
     s.src = '/js/telegram-web-app.js';
     s.async = false;
-    s.onload = () => tgInit();
+    s.onload = () => syncWebMcpAfterExternalSdkLoad();
     s.onerror = () => {};
     document.head.appendChild(s);
   }
@@ -143,6 +162,9 @@
     const call = (method, params = {}, timeoutMs = 1500) => {
       const id = `req_${Date.now()}_${seq++}`;
       const req = { protocol: HOST_PROTOCOL, id, appId: APP_ID, method, params };
+      if (typeof window.__FABUSHI_WEBMCP_OBSERVE_HOST_RPC__ === 'function') {
+        try { window.__FABUSHI_WEBMCP_OBSERVE_HOST_RPC__(req); } catch (_) {}
+      }
       if (typeof window.__FABUSHI_HOST_BRIDGE__ === 'function') {
         return Promise.resolve(window.__FABUSHI_HOST_BRIDGE__(req)).then(resp => {
           bridgeAvailable = true;
@@ -3384,6 +3406,7 @@
     let res = readResult(wasm.fabushi_wasm_init(Date.now(), -new Date().getTimezoneOffset(), safeCanvasWidth(), safeCanvasHeight()));
     if (tab) res = callStr('fabushi_wasm_set_initial_tab', tab);
     applyResult(res);
+    bootSettled = true;
     resolveBootReady();
     registerFabushiWebMcpTools();
     const mc = getModelContext();
@@ -3400,6 +3423,7 @@
 
   boot().catch(err => {
     bootError = err && err.message ? err.message : String(err);
+    bootSettled = true;
     resolveBootReady();
     toastEl.textContent = 'WASM 加载失败: ' + bootError;
     toastEl.style.display = 'block';

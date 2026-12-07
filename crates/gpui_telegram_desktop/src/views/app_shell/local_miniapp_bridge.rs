@@ -1246,6 +1246,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                     }
                     let cmd = MiniAppWebMcpCommand {
                         request_id: format!("local_wmcp_{}", Uuid::new_v4().simple()),
+                        app_id: (!app.app_id.trim().is_empty()).then(|| app.app_id.clone()),
                         bot_username: app.bot_username.clone(),
                         short_name: app.short_name.clone(),
                         chat_id: caller.chat_id.unwrap_or(0),
@@ -1324,6 +1325,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                     let app = self.resolve_target_miniapp(args, &caller)?;
                     let cmd = MiniAppWebMcpCommand {
                         request_id: format!("local_wmcp_{}", Uuid::new_v4().simple()),
+                        app_id: (!app.app_id.trim().is_empty()).then(|| app.app_id.clone()),
                         bot_username: app.bot_username.clone(),
                         short_name: app.short_name.clone(),
                         chat_id: caller.chat_id.unwrap_or(0),
@@ -1391,6 +1393,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                     let app = self.resolve_target_miniapp(args, &caller)?;
                     let cmd = MiniAppWebMcpCommand {
                         request_id: format!("local_wmcp_{}", Uuid::new_v4().simple()),
+                        app_id: (!app.app_id.trim().is_empty()).then(|| app.app_id.clone()),
                         bot_username: app.bot_username.clone(),
                         short_name: app.short_name.clone(),
                         chat_id: caller.chat_id.unwrap_or(0),
@@ -1443,6 +1446,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                     })?;
                     let cmd = MiniAppWebMcpCommand {
                         request_id: format!("local_takeover_{}", Uuid::new_v4().simple()),
+                        app_id: (!app.app_id.trim().is_empty()).then(|| app.app_id.clone()),
                         bot_username: app.bot_username.clone(),
                         short_name: app.short_name.clone(),
                         chat_id: caller.chat_id.unwrap_or(0),

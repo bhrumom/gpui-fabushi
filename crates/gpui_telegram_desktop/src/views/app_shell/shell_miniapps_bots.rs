@@ -1807,7 +1807,14 @@ impl AppShell {
                             }
                         }
                         if self.is_authenticated {
-                            self.client.send_webmcp_result(resp);
+                            let req_id = resp.request_id.clone();
+                            let resp_ok = resp.ok;
+                            if !self.client.send_webmcp_result(resp) {
+                                eprintln!(
+                                    "[webmcp] WARN: Failed to send WsClientFrame::MiniAppWebMcpResult (request_id={}, ok={}; WS outbound unavailable)",
+                                    req_id, resp_ok
+                                );
+                            }
                         }
                         cx.notify();
                     }

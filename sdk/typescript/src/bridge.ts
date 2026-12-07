@@ -576,6 +576,7 @@ interface GlobalBridgeEnv {
   addEventListener?: (type: string, listener: (ev: { data?: unknown; detail?: unknown }) => void) => void;
   removeEventListener?: (type: string, listener: (ev: { data?: unknown; detail?: unknown }) => void) => void;
   __fabushiHostReceive?: (raw: unknown) => void;
+  __FABUSHI_WEBMCP_OBSERVE_HOST_RPC__?: (msg: unknown) => void;
   Telegram?: {
     WebApp?: Record<string, unknown>;
   };
@@ -634,7 +635,8 @@ export function detectTransport(env: GlobalBridgeEnv = globalThis as unknown as 
     return {
       kind: 'wkwebview',
       send(message) {
-        iosHandler.postMessage(message);
+        const liveHandler = env.webkit?.messageHandlers?.fabushiHost ?? iosHandler;
+        liveHandler.postMessage(message);
       },
       subscribe: attachGlobalListener,
     };
@@ -1113,6 +1115,11 @@ export class FabushiHostClient {
       });
 
       try {
+        try {
+          this.globalEnv.__FABUSHI_WEBMCP_OBSERVE_HOST_RPC__?.(req);
+        } catch {
+          // Isolate WebMCP observer hook failures
+        }
         this.transport.send(req);
       } catch (err) {
         clearTimeout(timer);

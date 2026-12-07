@@ -1867,8 +1867,618 @@ async fn test_launch_miniapp_opens_live_desktop_webview_and_dead_socket_fast_fal
         .expect("responder join");
     assert_eq!(cmds.len(), 3);
     assert_eq!(cmds[0].operation, "discover");
+    assert_eq!(cmds[0].app_id.as_deref(), Some("com.fabushi.global-dharma"));
     assert_eq!(cmds[0].arguments["open_in_ui"], true);
     assert_eq!(cmds[0].arguments["start_param"], "sutra_diamond");
     assert_eq!(cmds[1].short_name, "fabushi");
 }
 
+#[tokio::test]
+async fn test_webmcp_s1_full_bounded_queue_fast_fallback_even_with_event_bus() {
+    use gpui_telegram_core::types::UserId;
+    use gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand;
+    use gpui_telegram_proto::ws::WsServerFrame;
+
+    let dir = TempDirGuard::new("webmcp_s1_event_bus");
+    let (state, app) = open_durable(&dir);
+    let (uid, _tok) = reg(&app, "webmcp_s1_user").await;
+    let user_id = UserId(uid);
+
+    // AppState always attaches InProcessEventBus -> has_event_bus() is true.
+    assert!(
+        state.gateway_hub.has_event_bus(),
+        "AppState attaches InProcessEventBus by default"
+    );
+
+    // Register a bounded channel with capacity 1 and saturate it so `!is_closed()` is true
+    // (has_connected_user == true) while the WebMCP dispatch try_send fails -> delivered == 0.
+    let (tx, _rx_kept_alive) = tokio::sync::mpsc::channel::<WsServerFrame>(1);
+    tx.try_send(WsServerFrame::Pong { nonce: 1 })
+        .expect("fill 1-slot channel");
+    state
+        .gateway_hub
+        .register_bounded_session(user_id, Some("sess_full".to_string()), tx);
+    assert!(state.gateway_hub.has_connected_user(user_id));
+
+    let started = std::time::Instant::now();
+    let res = state
+        .webmcp_broker
+        .dispatch_to_client(
+            user_id,
+            MiniAppWebMcpCommand {
+                request_id: "wmcp_s1_full_1".to_string(),
+                bot_username: "fabushi_bot".to_string(),
+                short_name: "fabushi".to_string(),
+                app_id: Some("com.fabushi.global-dharma".to_string()),
+                operation: "discover".to_string(),
+                ..Default::default()
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("delivered == 0 must return Ok(None), not timeout Err");
+    assert!(res.is_none());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "delivered == 0 must fall back immediately even with event_bus, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn test_webmcp_s2_server_sends_rfc6455_ping_and_closes_evicted_slow_consumer() {
+    use futures::StreamExt;
+    use gpui_telegram_core::types::UserId;
+    use gpui_telegram_proto::ws::WsServerFrame;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let dir = TempDirGuard::new("webmcp_s2_ws_ping_evict");
+    let cfg = ServerConfig {
+        database_url: dir.0.join("ws_s2.db").to_string_lossy().into_owned(),
+        media_storage_path: dir.0.join("cas").to_string_lossy().into_owned(),
+        ws_heartbeat_interval_secs: 1,
+        ws_inactivity_timeout_secs: 15,
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::try_new(cfg).unwrap());
+    let app = build_router_with_state(Arc::clone(&state));
+    let (uid, token) = reg(&app, "webmcp_s2_user").await;
+    let user_id = UserId(uid);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    // 1. Live client receives periodic RFC 6455 Message::Ping from server heartbeat_timer.
+    let ws_url = format!("ws://{addr}/api/v1/ws?token={token}");
+    let (mut ws_ping_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("connect ping ws");
+    let mut saw_rfc6455_ping = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, ws_ping_stream.next()).await {
+            Ok(Some(Ok(WsMessage::Ping(_)))) => {
+                saw_rfc6455_ping = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_rfc6455_ping,
+        "server must emit periodic RFC 6455 Message::Ping frames"
+    );
+    drop(ws_ping_stream);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.gateway_hub.user_connection_count(user_id) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ping ws unregistered cleanly");
+
+    // 2. Slow consumer whose bounded outbound queue overflows gets actively closed on eviction.
+    let (mut ws_slow, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("connect slow ws");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !state.gateway_hub.has_connected_user(user_id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("slow ws registered");
+
+    let big_payload = "x".repeat(4096);
+    for i in 0..4096u64 {
+        state.gateway_hub.broadcast_to_user(
+            user_id,
+            WsServerFrame::Error {
+                code: 503,
+                message: format!("{i}:{big_payload}"),
+                details: None,
+            },
+        );
+        if !state.gateway_hub.has_connected_user(user_id) {
+            break;
+        }
+    }
+    assert!(
+        !state.gateway_hub.has_connected_user(user_id),
+        "overflowed slow consumer must be evicted from GatewayHub"
+    );
+
+    // Draining the evicted client stream must terminate promptly with Close/EOF instead of hanging.
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = ws_slow.next().await {
+            match item {
+                Ok(WsMessage::Close(_)) | Err(_) => return true,
+                Ok(_) => continue,
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        closed,
+        "evicted slow consumer WebSocket must be actively closed by server"
+    );
+
+    let _ = shutdown_tx.send(());
+    state.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+}
+
+#[tokio::test]
+async fn test_webmcp_s3_multi_socket_aggregation_and_capable_session_routing() {
+    use gpui_telegram_core::types::UserId;
+    use gpui_telegram_proto::miniapp_contracts::{
+        MiniAppControlMode, MiniAppWebMcpCommand, MiniAppWebMcpResponse,
+    };
+    use gpui_telegram_proto::sync::UpdateEvent;
+    use gpui_telegram_proto::ws::WsServerFrame;
+
+    let dir = TempDirGuard::new("webmcp_s3_multi_socket");
+    let (state, app) = open_durable(&dir);
+    let (uid, _tok) = reg(&app, "webmcp_s3_user").await;
+    let user_id = UserId(uid);
+
+    let (mobile_tx, mut mobile_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (desktop_tx, mut desktop_rx) = tokio::sync::mpsc::unbounded_channel();
+    state
+        .gateway_hub
+        .register_session(user_id, Some("sess_mobile".to_string()), mobile_tx);
+    state
+        .gateway_hub
+        .register_session(user_id, Some("sess_desktop".to_string()), desktop_tx);
+
+    // 3a. Two untagged sockets: socket 1 returns error first, socket 2 returns ok=true -> resolves ok=true!
+    let broker_bg = state.webmcp_broker.clone();
+    let dispatch_handle = tokio::spawn({
+        let broker = state.webmcp_broker.clone();
+        async move {
+            broker
+                .dispatch_to_client(
+                    user_id,
+                    MiniAppWebMcpCommand {
+                        request_id: "wmcp_s3_ok_wins".to_string(),
+                        bot_username: "fabushi_bot".to_string(),
+                        short_name: "fabushi".to_string(),
+                        app_id: Some("com.fabushi.global-dharma".to_string()),
+                        operation: "call_tool".to_string(),
+                        tool_name: Some("fabushi_get_status".to_string()),
+                        ..Default::default()
+                    },
+                    Duration::from_secs(3),
+                )
+                .await
+        }
+    });
+
+    // Wait until both sockets received the command.
+    async fn wait_cmd(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<gpui_telegram_proto::ws::WsServerFrame>,
+    ) -> gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand {
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await {
+                Ok(Some(gpui_telegram_proto::ws::WsServerFrame::Update(
+                    gpui_telegram_proto::sync::UpdateEvent::MiniAppWebMcpCommand(c),
+                ))) => {
+                    return c;
+                }
+                Ok(Some(_)) => continue,
+                other => panic!("expected MiniAppWebMcpCommand, got {other:?}"),
+            }
+        }
+    }
+    let c1 = wait_cmd(&mut mobile_rx).await;
+    let c2 = wait_cmd(&mut desktop_rx).await;
+    assert_eq!(c1.request_id, "wmcp_s3_ok_wins");
+    assert_eq!(c2.request_id, "wmcp_s3_ok_wins");
+
+    // Mobile replies error first -> buffered, does not fail RPC.
+    assert!(broker_bg.resolve_rpc_response(
+        user_id,
+        MiniAppWebMcpResponse {
+            request_id: "wmcp_s3_ok_wins".to_string(),
+            ok: false,
+            error: Some("desktop_webview_unavailable".to_string()),
+            control_mode: MiniAppControlMode::Idle,
+            ..Default::default()
+        },
+    ));
+    // Desktop replies success -> resolves immediately with ok == true.
+    assert!(broker_bg.resolve_rpc_response(
+        user_id,
+        MiniAppWebMcpResponse {
+            request_id: "wmcp_s3_ok_wins".to_string(),
+            ok: true,
+            result: json!({ "is_transferring": true }),
+            control_mode: MiniAppControlMode::AiControlling,
+            ..Default::default()
+        },
+    ));
+    let res_ok = dispatch_handle
+        .await
+        .unwrap()
+        .expect("rpc ok")
+        .expect("some resp");
+    assert!(res_ok.ok);
+    assert_eq!(res_ok.result["is_transferring"], true);
+
+    // 3b. Both sockets reply error -> resolves immediately with preferred concrete error.
+    let dispatch_all_err = tokio::spawn({
+        let broker = state.webmcp_broker.clone();
+        async move {
+            broker
+                .dispatch_to_client(
+                    user_id,
+                    MiniAppWebMcpCommand {
+                        request_id: "wmcp_s3_all_err".to_string(),
+                        bot_username: "fabushi_bot".to_string(),
+                        short_name: "fabushi".to_string(),
+                        operation: "discover".to_string(),
+                        ..Default::default()
+                    },
+                    Duration::from_secs(3),
+                )
+                .await
+        }
+    });
+    let _ = wait_cmd(&mut mobile_rx).await;
+    let _ = wait_cmd(&mut desktop_rx).await;
+    assert!(broker_bg.resolve_rpc_response(
+        user_id,
+        MiniAppWebMcpResponse {
+            request_id: "wmcp_s3_all_err".to_string(),
+            ok: false,
+            error: Some("desktop_webview_unavailable".to_string()),
+            ..Default::default()
+        },
+    ));
+    assert!(broker_bg.resolve_rpc_response(
+        user_id,
+        MiniAppWebMcpResponse {
+            request_id: "wmcp_s3_all_err".to_string(),
+            ok: false,
+            error: Some("Mini App 502 Bad Gateway".to_string()),
+            ..Default::default()
+        },
+    ));
+    let res_err = dispatch_all_err
+        .await
+        .unwrap()
+        .expect("rpc ok")
+        .expect("some err resp");
+    assert!(!res_err.ok);
+    assert_eq!(res_err.error.as_deref(), Some("Mini App 502 Bad Gateway"));
+
+    // 3c. Socket 1 returns error while socket 2 hangs -> timeout returns stored error instead of generic timeout.
+    let dispatch_partial_timeout = tokio::spawn({
+        let broker = state.webmcp_broker.clone();
+        async move {
+            broker
+                .dispatch_to_client(
+                    user_id,
+                    MiniAppWebMcpCommand {
+                        request_id: "wmcp_s3_partial_err".to_string(),
+                        bot_username: "fabushi_bot".to_string(),
+                        short_name: "fabushi".to_string(),
+                        operation: "discover".to_string(),
+                        ..Default::default()
+                    },
+                    Duration::from_millis(150),
+                )
+                .await
+        }
+    });
+    let _ = wait_cmd(&mut mobile_rx).await;
+    let _ = wait_cmd(&mut desktop_rx).await;
+    assert!(broker_bg.resolve_rpc_response(
+        user_id,
+        MiniAppWebMcpResponse {
+            request_id: "wmcp_s3_partial_err".to_string(),
+            ok: false,
+            error: Some("WebView crashed on load".to_string()),
+            ..Default::default()
+        },
+    ));
+    let res_partial = dispatch_partial_timeout
+        .await
+        .unwrap()
+        .expect("should return best stored error rather than generic timeout")
+        .expect("some error resp");
+    assert!(!res_partial.ok);
+    assert_eq!(res_partial.error.as_deref(), Some("WebView crashed on load"));
+
+    // 3d. Once sess_desktop is tagged WebMCP-capable, commands route ONLY to desktop, not mobile.
+    state
+        .gateway_hub
+        .mark_user_session_webmcp_capable(user_id, "sess_desktop");
+    while mobile_rx.try_recv().is_ok() {}
+    while desktop_rx.try_recv().is_ok() {}
+
+    let dispatch_targeted = tokio::spawn({
+        let broker = state.webmcp_broker.clone();
+        async move {
+            broker
+                .dispatch_to_client(
+                    user_id,
+                    MiniAppWebMcpCommand {
+                        request_id: "wmcp_s3_targeted".to_string(),
+                        bot_username: "fabushi_bot".to_string(),
+                        short_name: "fabushi".to_string(),
+                        operation: "discover".to_string(),
+                        ..Default::default()
+                    },
+                    Duration::from_secs(2),
+                )
+                .await
+        }
+    });
+    let desktop_cmd = wait_cmd(&mut desktop_rx).await;
+    assert_eq!(desktop_cmd.request_id, "wmcp_s3_targeted");
+    // Mobile must NOT receive MiniAppWebMcpCommand.
+    while let Ok(frame) = mobile_rx.try_recv() {
+        assert!(
+            !matches!(
+                frame,
+                WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(_))
+            ),
+            "non-capable mobile socket must not receive WebMCP command when desktop socket is tagged"
+        );
+    }
+    assert!(broker_bg.resolve_rpc_response(
+        user_id,
+        MiniAppWebMcpResponse {
+            request_id: "wmcp_s3_targeted".to_string(),
+            ok: true,
+            ..Default::default()
+        },
+    ));
+    let res_targeted = dispatch_targeted
+        .await
+        .unwrap()
+        .expect("targeted rpc ok")
+        .expect("some resp");
+    assert!(res_targeted.ok);
+}
+
+#[tokio::test]
+async fn test_webmcp_s4_s5_hybrid_fallback_on_timeout_and_call_tool_app_id_open_in_ui() {
+    use gpui_telegram_agent::hermes::toolsets::{PlatformImBridge, PlatformImCaller};
+    use gpui_telegram_core::types::UserId;
+    use gpui_telegram_proto::sync::UpdateEvent;
+    use gpui_telegram_proto::ws::WsServerFrame;
+    use gpui_telegram_server::hermes_im_bridge::ServerPlatformImBridge;
+    use std::sync::{OnceLock, Weak};
+
+    let dir = TempDirGuard::new("webmcp_s4_s5_hybrid");
+    let (state, app) = open_durable(&dir);
+    let (uid, _tok) = reg(&app, "webmcp_s4_user").await;
+    let user_id = UserId(uid);
+
+    // Seed flagship Hybrid MiniApp (`@fabushi_bot/fabushi`, server_action_url on loopback so fallback
+    // invocation is deterministically observable offline without external network).
+    let fabushi_bot = state
+        .db
+        .create_registered_bot(
+            uid as i64,
+            "fabushi_bot",
+            "全球法布施",
+            "Global Dharma",
+            "About",
+            "Persona",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create fabushi_bot");
+    let mut hybrid_manifest =
+        fabushi_miniapp::fabushi_miniapp_capability_manifest(Some("http://127.0.0.1:19991"));
+    hybrid_manifest["server_action_url"] =
+        json!("http://127.0.0.1:19991/api/v1/fabushi-miniapp/agent-action");
+    let fabushi_app = state
+        .db
+        .create_or_upsert_mini_app_with_options(
+            fabushi_bot.bot_user_id,
+            "fabushi_bot",
+            "fabushi",
+            "全球法布施",
+            "Global Dharma Mini App",
+            "community",
+            "🪷",
+            Some("https://fabushi.app/"),
+            "{}",
+            true,
+            true,
+            false,
+            "",
+            "",
+            None,
+            false,
+        )
+        .expect("seed fabushi");
+    state
+        .db
+        .update_mini_app_manifest(
+            &fabushi_app.app_id,
+            &hybrid_manifest.to_string(),
+            "",
+            1_765_000_000,
+        )
+        .expect("set hybrid manifest");
+
+    // Seed pure WebMCP MiniApp (no server_action_url) -> must fail closed on timeout!
+    let pure_bot = state
+        .db
+        .create_registered_bot(
+            uid as i64,
+            "pure_webmcp_bot",
+            "Pure WebMCP",
+            "Pure",
+            "About",
+            "Persona",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create pure_bot");
+    let _pure_app = state
+        .db
+        .create_or_upsert_mini_app_with_options(
+            pure_bot.bot_user_id,
+            "pure_webmcp_bot",
+            "pure",
+            "Pure App",
+            "Pure WebMCP App",
+            "utility",
+            "🧩",
+            Some("https://pure.example.com/"),
+            "{}",
+            true,
+            true,
+            false,
+            "",
+            "",
+            None,
+            false,
+        )
+        .expect("seed pure app");
+
+    // Connect a silent socket that receives commands but never replies (forces RPC timeout).
+    let (silent_tx, mut silent_rx) = tokio::sync::mpsc::unbounded_channel();
+    state.gateway_hub.register(user_id, silent_tx);
+
+    let bridge = ServerPlatformImBridge::new(
+        state.db.clone(),
+        state.message_pipeline.clone(),
+        state.pts_engine.clone(),
+        Arc::downgrade(&state.gateway_hub),
+        Weak::new(),
+        Weak::new(),
+        Arc::downgrade(&state.webmcp_broker),
+        Weak::new(),
+        Weak::new(),
+        Arc::new(OnceLock::new()),
+    )
+    .with_webmcp_rpc_timeout(Duration::from_millis(80));
+
+    let hybrid_caller = PlatformImCaller {
+        user_id: Some(uid),
+        chat_id: None,
+        bot_id: Some(fabushi_bot.bot_user_id),
+        bound_agent_id: None,
+        session_id: "sess_s4_hybrid".to_string(),
+    };
+
+    // 1. Hybrid tool timeout attempts ServerAction fallback AND populates app_id + open_in_ui=true.
+    let hybrid_err = bridge
+        .execute_im_tool(
+            "webmcp_call_tool",
+            &json!({
+                "tool_name": "fabushi_get_status",
+                "arguments": {}
+            }),
+            hybrid_caller.clone(),
+        )
+        .await
+        .expect_err("loopback ServerAction fallback fails SSRF after timeout");
+    assert!(
+        hybrid_err.contains("服务端 Hybrid 兜底执行亦失败"),
+        "expected Hybrid ServerAction fallback attempt on timeout, got: {hybrid_err}"
+    );
+    let mut saw_hybrid_cmd = None;
+    while let Ok(frame) = silent_rx.try_recv() {
+        if let WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(c)) = frame {
+            saw_hybrid_cmd = Some(c);
+        }
+    }
+    let hybrid_cmd = saw_hybrid_cmd.expect("dispatched webmcp_call_tool command");
+    assert_eq!(
+        hybrid_cmd.app_id.as_deref(),
+        Some("com.fabushi.global-dharma")
+    );
+    assert_eq!(hybrid_cmd.arguments["open_in_ui"], true);
+
+    // 2. Explicit open_in_ui=false is respected on webmcp_call_tool.
+    let _ = bridge
+        .execute_im_tool(
+            "webmcp_call_tool",
+            &json!({
+                "tool_name": "fabushi_get_status",
+                "open_in_ui": false,
+                "arguments": {}
+            }),
+            hybrid_caller,
+        )
+        .await;
+    let mut saw_opt_out_cmd = None;
+    while let Ok(frame) = silent_rx.try_recv() {
+        if let WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(c)) = frame {
+            saw_opt_out_cmd = Some(c);
+        }
+    }
+    let opt_out_cmd = saw_opt_out_cmd.expect("dispatched opt-out command");
+    assert_eq!(opt_out_cmd.arguments["open_in_ui"], false);
+
+    // 3. Pure WebMCP tool (no ServerAction endpoint) fails closed on timeout without fallback.
+    let pure_caller = PlatformImCaller {
+        user_id: Some(uid),
+        chat_id: None,
+        bot_id: Some(pure_bot.bot_user_id),
+        bound_agent_id: None,
+        session_id: "sess_s4_pure".to_string(),
+    };
+    let pure_err = bridge
+        .execute_im_tool(
+            "webmcp_call_tool",
+            &json!({
+                "tool_name": "custom_pure_tool",
+                "arguments": {}
+            }),
+            pure_caller,
+        )
+        .await
+        .expect_err("pure WebMCP tool must fail closed on timeout");
+    assert!(
+        pure_err.contains("桌面窗口未在超时时间内响应")
+            && !pure_err.contains("服务端 Hybrid 兜底执行亦失败"),
+        "pure WebMCP tool must fail closed directly without ServerAction fallback, got: {pure_err}"
+    );
+}

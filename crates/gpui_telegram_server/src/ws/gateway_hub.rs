@@ -14,7 +14,7 @@ use gpui_telegram_webrtc::signaling::SignalingFrame;
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -58,6 +58,20 @@ impl ClientFrameSender {
 struct WsSubscriberEntry {
     session_id: Option<String>,
     sender: ClientFrameSender,
+    evict_tx: Option<Arc<tokio::sync::watch::Sender<bool>>>,
+    webmcp_capable: Arc<AtomicBool>,
+}
+
+impl WsSubscriberEntry {
+    fn is_live(&self) -> bool {
+        !self.sender.is_closed() && !self.evict_tx.as_ref().is_some_and(|tx| *tx.borrow())
+    }
+
+    fn signal_evicted(&self) {
+        if let Some(ref tx) = self.evict_tx {
+            let _ = tx.send(true);
+        }
+    }
 }
 
 struct BusTaskGuard {
@@ -290,7 +304,7 @@ impl GatewayHub {
         self.subscribers
             .read()
             .get(&user_id)
-            .is_some_and(|entries| entries.iter().any(|e| !e.sender.is_closed()))
+            .is_some_and(|entries| entries.iter().any(|e| e.is_live()))
     }
 
     pub fn set_session_revoked_handler(&self, handler: Arc<dyn Fn(u64, &str) + Send + Sync>) {
@@ -610,7 +624,12 @@ impl GatewayHub {
         session_id: Option<String>,
         sender: mpsc::UnboundedSender<WsServerFrame>,
     ) {
-        self.register_sender_inner(user_id, session_id, ClientFrameSender::Unbounded(sender));
+        self.register_sender_inner(
+            user_id,
+            session_id,
+            ClientFrameSender::Unbounded(sender),
+            None,
+        );
     }
 
     /// Register a bounded WebSocket connection sender (`mpsc::channel(256)`) that evicts slow consumers
@@ -621,7 +640,24 @@ impl GatewayHub {
         session_id: Option<String>,
         sender: mpsc::Sender<WsServerFrame>,
     ) {
-        self.register_sender_inner(user_id, session_id, ClientFrameSender::Bounded(sender));
+        self.register_sender_inner(user_id, session_id, ClientFrameSender::Bounded(sender), None);
+    }
+
+    /// Register a bounded WebSocket connection sender paired with an eviction signal so full-queue
+    /// eviction actively closes the stalled socket instead of leaving it silently deaf.
+    fn register_bounded_session_with_evict(
+        &self,
+        user_id: UserId,
+        session_id: Option<String>,
+        sender: mpsc::Sender<WsServerFrame>,
+        evict_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    ) {
+        self.register_sender_inner(
+            user_id,
+            session_id,
+            ClientFrameSender::Bounded(sender),
+            Some(evict_tx),
+        );
     }
 
     fn register_sender_inner(
@@ -629,15 +665,19 @@ impl GatewayHub {
         user_id: UserId,
         session_id: Option<String>,
         sender: ClientFrameSender,
+        evict_tx: Option<Arc<tokio::sync::watch::Sender<bool>>>,
     ) {
         if self.is_shutdown() {
             return;
         }
         self.ensure_bus_started();
         let mut subs = self.subscribers.write();
-        subs.entry(user_id)
-            .or_default()
-            .push(WsSubscriberEntry { session_id, sender });
+        subs.entry(user_id).or_default().push(WsSubscriberEntry {
+            session_id,
+            sender,
+            evict_tx,
+            webmcp_capable: Arc::new(AtomicBool::new(false)),
+        });
         info!("Registered new WebSocket connection for {}", user_id);
     }
 
@@ -650,7 +690,7 @@ impl GatewayHub {
     fn unregister_sender_inner(&self, user_id: UserId, target: &ClientFrameSender) {
         let mut subs = self.subscribers.write();
         if let Some(entries) = subs.get_mut(&user_id) {
-            entries.retain(|e| !e.sender.is_closed() && !e.sender.same_channel(target));
+            entries.retain(|e| e.is_live() && !e.sender.same_channel(target));
             if entries.is_empty() {
                 subs.remove(&user_id);
             }
@@ -684,11 +724,17 @@ impl GatewayHub {
             }
         }
         for entry in removed {
-            let _ = entry.sender.send(WsServerFrame::Error {
-                code: 401,
-                message: "Session has been revoked".into(),
-                details: None,
-            });
+            if entry
+                .sender
+                .send(WsServerFrame::Error {
+                    code: 401,
+                    message: "Session has been revoked".into(),
+                    details: None,
+                })
+                .is_err()
+            {
+                entry.signal_evicted();
+            }
         }
     }
 
@@ -697,11 +743,17 @@ impl GatewayHub {
         let entries = self.subscribers.write().remove(&user_id);
         if let Some(list) = entries {
             for entry in list {
-                let _ = entry.sender.send(WsServerFrame::Error {
-                    code: 401,
-                    message: "Session has been revoked".into(),
-                    details: None,
-                });
+                if entry
+                    .sender
+                    .send(WsServerFrame::Error {
+                        code: 401,
+                        message: "Session has been revoked".into(),
+                        details: None,
+                    })
+                    .is_err()
+                {
+                    entry.signal_evicted();
+                }
             }
         }
     }
@@ -711,7 +763,7 @@ impl GatewayHub {
         self.subscribers
             .read()
             .get(&user_id)
-            .map(|list| list.iter().filter(|e| !e.sender.is_closed()).count())
+            .map(|list| list.iter().filter(|e| e.is_live()).count())
             .unwrap_or(0)
     }
 
@@ -723,8 +775,32 @@ impl GatewayHub {
             .is_some_and(|entries| {
                 entries
                     .iter()
-                    .any(|e| !e.sender.is_closed() && e.session_id.as_deref() == Some(session_id))
+                    .any(|e| e.is_live() && e.session_id.as_deref() == Some(session_id))
             })
+    }
+
+    /// Marks the subscriber matching `sender` as WebMCP-capable (e.g. a desktop client that sent
+    /// `MiniAppCapabilitiesSync`, `MiniAppWebMcpResult`, or `MiniAppTakeoverState`).
+    fn mark_sender_webmcp_capable(&self, user_id: UserId, sender: &ClientFrameSender) {
+        if let Some(entries) = self.subscribers.read().get(&user_id) {
+            for entry in entries {
+                if entry.sender.same_channel(sender) {
+                    entry.webmcp_capable.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Marks active socket(s) belonging to `(user_id, session_id)` as WebMCP-capable so future
+    /// WebMCP commands prefer them over non-desktop sockets.
+    pub fn mark_user_session_webmcp_capable(&self, user_id: UserId, session_id: &str) {
+        if let Some(entries) = self.subscribers.read().get(&user_id) {
+            for entry in entries {
+                if entry.is_live() && entry.session_id.as_deref() == Some(session_id) {
+                    entry.webmcp_capable.store(true, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     /// Sends a frame strictly to a single active socket matching `session_id`.
@@ -738,7 +814,7 @@ impl GatewayHub {
         let Some(entries) = subs.get_mut(&user_id) else {
             return false;
         };
-        entries.retain(|e| !e.sender.is_closed());
+        entries.retain(|e| e.is_live());
         if let Some(pos) = entries
             .iter()
             .rposition(|e| e.session_id.as_deref() == Some(session_id))
@@ -746,6 +822,7 @@ impl GatewayHub {
             if entries[pos].sender.send(frame).is_ok() {
                 return true;
             }
+            entries[pos].signal_evicted();
             entries.remove(pos);
         }
         if entries.is_empty() {
@@ -764,7 +841,7 @@ impl GatewayHub {
     ) -> Option<Option<String>> {
         let mut subs = self.subscribers.write();
         let entries = subs.get_mut(&user_id)?;
-        entries.retain(|e| !e.sender.is_closed());
+        entries.retain(|e| e.is_live());
         if entries.is_empty() {
             subs.remove(&user_id);
             return None;
@@ -778,6 +855,7 @@ impl GatewayHub {
                 if entries[pos].sender.send(frame.clone()).is_ok() {
                     return Some(sid);
                 }
+                entries[pos].signal_evicted();
                 entries.remove(pos);
             }
         }
@@ -787,6 +865,7 @@ impl GatewayHub {
                 entries.push(last);
                 return Some(sid);
             }
+            last.signal_evicted();
         }
         subs.remove(&user_id);
         None
@@ -797,7 +876,7 @@ impl GatewayHub {
         self.subscribers
             .read()
             .values()
-            .map(|list| list.iter().filter(|e| !e.sender.is_closed()).count())
+            .map(|list| list.iter().filter(|e| e.is_live()).count())
             .sum()
     }
 
@@ -813,10 +892,11 @@ impl GatewayHub {
         if let Some(entries) = subs.get_mut(&user_id) {
             let mut delivered = 0usize;
             entries.retain(|e| {
-                if e.sender.send(frame.clone()).is_ok() {
+                if e.is_live() && e.sender.send(frame.clone()).is_ok() {
                     delivered += 1;
                     true
                 } else {
+                    e.signal_evicted();
                     false
                 }
             });
@@ -827,6 +907,56 @@ impl GatewayHub {
         } else {
             0
         }
+    }
+
+    /// Delivers a WebMCP command to `user_id`'s live local sockets, preferring sockets tagged as
+    /// WebMCP-capable (e.g., Desktop hosts that have previously synced capabilities or answered
+    /// WebMCP RPCs) and falling back to all live sockets if none are tagged or all tagged sockets
+    /// failed delivery. Returns the number of live local sockets that accepted the frame.
+    pub fn broadcast_webmcp_command_counted(&self, user_id: UserId, frame: WsServerFrame) -> usize {
+        let delivered = {
+            let mut subs = self.subscribers.write();
+            if let Some(entries) = subs.get_mut(&user_id) {
+                entries.retain(|e| e.is_live());
+                let has_tagged = entries
+                    .iter()
+                    .any(|e| e.webmcp_capable.load(Ordering::Relaxed));
+                let mut count = 0usize;
+                if has_tagged {
+                    entries.retain(|e| {
+                        if !e.webmcp_capable.load(Ordering::Relaxed) {
+                            return true;
+                        }
+                        if e.sender.send(frame.clone()).is_ok() {
+                            count += 1;
+                            true
+                        } else {
+                            e.signal_evicted();
+                            false
+                        }
+                    });
+                }
+                if count == 0 && !entries.is_empty() {
+                    entries.retain(|e| {
+                        if e.sender.send(frame.clone()).is_ok() {
+                            count += 1;
+                            true
+                        } else {
+                            e.signal_evicted();
+                            false
+                        }
+                    });
+                }
+                if entries.is_empty() {
+                    subs.remove(&user_id);
+                }
+                count
+            } else {
+                0
+            }
+        };
+        self.publish_to_event_bus(format!("user:{}", user_id.0), &frame);
+        delivered
     }
 
     /// Local-only broadcast frame to all active device sockets belonging to a user on this process
@@ -2469,16 +2599,19 @@ impl GatewayHub {
                 });
             }
             WsClientFrame::MiniAppWebMcpResult(resp) => {
+                self.mark_sender_webmcp_capable(user_id, reply_tx);
                 if let Some(broker) = self.webmcp_broker.read().clone() {
                     broker.resolve_rpc_response(user_id, resp);
                 }
             }
             WsClientFrame::MiniAppTakeoverState(evt) => {
+                self.mark_sender_webmcp_capable(user_id, reply_tx);
                 if let Some(broker) = self.webmcp_broker.read().clone() {
                     broker.handle_takeover_event(user_id, evt);
                 }
             }
             WsClientFrame::MiniAppCapabilitiesSync(payload) => {
+                self.mark_sender_webmcp_capable(user_id, reply_tx);
                 if let Some(db) = self.db.read().clone() {
                     if let Err(err) = crate::miniapp_famap::apply_capabilities_sync(
                         &db,
@@ -2623,8 +2756,18 @@ pub async fn handle_ws_socket_with_session_and_device_weak(
     let (tx_raw, mut rx) = mpsc::channel::<WsServerFrame>(WS_CLIENT_OUTBOUND_QUEUE_CAP);
     let tx = ClientFrameSender::Bounded(tx_raw.clone());
     let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
+    let (evict_tx_raw, mut evict_rx) = tokio::sync::watch::channel(false);
+    let evict_tx = Arc::new(evict_tx_raw);
+    let mut forward_evict_rx = evict_tx.subscribe();
+    let ping_notify = Arc::new(tokio::sync::Notify::new());
+    let forward_ping_notify = Arc::clone(&ping_notify);
 
-    hub.register_bounded_session(user_id, session_id.clone(), tx_raw.clone());
+    hub.register_bounded_session_with_evict(
+        user_id,
+        session_id.clone(),
+        tx_raw.clone(),
+        evict_tx,
+    );
     hub.broadcast_user_status(user_id, true);
     hub.notify_user_online(user_id);
     let mut registered_sig_device: Option<(String, u64)> = None;
@@ -2695,12 +2838,12 @@ pub async fn handle_ws_socket_with_session_and_device_weak(
         None
     };
 
-    // Task forwarding outgoing frames to the WebSocket client
+    // Task forwarding outgoing frames and periodic RFC 6455 Ping frames to the WebSocket client
     let mut forward_shutdown_rx = hub.subscribe_shutdown();
     let forward_task = tokio::spawn(async move {
         let mut close_tx = Some(close_tx);
         loop {
-            if *forward_shutdown_rx.borrow_and_update() {
+            if *forward_shutdown_rx.borrow_and_update() || *forward_evict_rx.borrow_and_update() {
                 let _ = tokio::time::timeout(
                     Duration::from_millis(150),
                     ws_sender.send(Message::Close(None)),
@@ -2719,6 +2862,25 @@ pub async fn handle_ws_socket_with_session_and_device_weak(
                     let _ = tokio::time::timeout(Duration::from_millis(50), ws_sender.close(),).await;
                     if let Some(tx_done) = close_tx.take() { let _ = tx_done.send(()); }
                     break;
+                }
+                _ = forward_evict_rx.changed() => {
+                    if *forward_evict_rx.borrow_and_update() {
+                        let _ = tokio::time::timeout(Duration::from_millis(150), ws_sender.send(Message::Close(None)))
+                            .await;
+                        let _ = tokio::time::timeout(Duration::from_millis(50), ws_sender.close()).await;
+                        if let Some(tx_done) = close_tx.take() { let _ = tx_done.send(()); }
+                        break;
+                    }
+                }
+                _ = forward_ping_notify.notified() => {
+                    let ping_res = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        ws_sender.send(Message::Ping(Default::default())),
+                    )
+                    .await;
+                    if !matches!(ping_res, Ok(Ok(()))) {
+                        break;
+                    }
                 }
                 maybe_frame = rx.recv() => {
                     let Some(frame) = maybe_frame else { break; };
@@ -2758,11 +2920,13 @@ pub async fn handle_ws_socket_with_session_and_device_weak(
     let tx_clone = tx.clone();
     let mut last_activity = tokio::time::Instant::now();
     let inactivity_limit = Duration::from_secs(inactivity_timeout_secs);
-    let ping_interval = Duration::from_secs(heartbeat_interval_secs);
-    let mut heartbeat_timer = tokio::time::interval(ping_interval);
+    let ping_interval = Duration::from_secs(heartbeat_interval_secs.max(1));
+    let mut heartbeat_timer =
+        tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
+    heartbeat_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        if *shutdown_rx.borrow_and_update() {
+        if *shutdown_rx.borrow_and_update() || *evict_rx.borrow_and_update() {
             let _ = tokio::time::timeout(Duration::from_millis(200), &mut close_rx).await;
             break;
         }
@@ -2771,12 +2935,23 @@ pub async fn handle_ws_socket_with_session_and_device_weak(
                 let _ = tokio::time::timeout(Duration::from_millis(200), &mut close_rx).await;
                 break;
             }
+            _ = evict_rx.changed() => {
+                if *evict_rx.borrow_and_update() {
+                    warn!(
+                        user_id = user_id.0,
+                        "WebSocket client evicted due to full outbound queue; closing socket to trigger reconnect"
+                    );
+                    let _ = tokio::time::timeout(Duration::from_millis(200), &mut close_rx).await;
+                    break;
+                }
+            }
             _ = &mut close_rx => { break; }
             _ = heartbeat_timer.tick() => {
                 if last_activity.elapsed() >= inactivity_limit {
                     warn!("WebSocket client {} timed out after {}s inactivity", user_id, inactivity_timeout_secs);
                     break;
                 }
+                ping_notify.notify_one();
             }
             msg = ws_receiver.next() => {
                 match msg {
@@ -2794,6 +2969,12 @@ pub async fn handle_ws_socket_with_session_and_device_weak(
                                 );
                             }
                             Err(e) => {
+                                warn!(
+                                    user_id = user_id.0,
+                                    error = %e,
+                                    payload_len = text.len(),
+                                    "Malformed WebSocket client frame"
+                                );
                                 let _ = tx_clone.send(WsServerFrame::Error {
                                     code: 400,
                                     message: format!("Malformed client frame: {e}"),
@@ -2804,9 +2985,15 @@ pub async fn handle_ws_socket_with_session_and_device_weak(
                     }
                     Some(Ok(Message::Ping(_payload))) => { last_activity = tokio::time::Instant::now(); }
                     Some(Ok(Message::Pong(_))) => { last_activity = tokio::time::Instant::now(); }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        debug!(
+                            user_id = user_id.0,
+                            bytes = bytes.len(),
+                            "Ignoring unsupported binary WebSocket frame"
+                        );
+                    }
                     Some(Ok(Message::Close(_))) | None => { break; }
                     Some(Err(e)) => { debug!("WebSocket error for {}: {e}", user_id); break; }
-                    _ => {}
                 }
             }
         }

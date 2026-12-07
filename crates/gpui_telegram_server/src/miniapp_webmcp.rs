@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 pub const DEFAULT_WEBMCP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_TAKEOVER_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -24,7 +24,37 @@ type TakeoverKey = (i64, String, String);
 
 struct PendingRpc {
     sender_user_id: i64,
-    tx: oneshot::Sender<MiniAppWebMcpResponse>,
+    tx: Option<oneshot::Sender<MiniAppWebMcpResponse>>,
+    expected_responses: Option<usize>,
+    error_responses_seen: usize,
+    best_error_response: Option<MiniAppWebMcpResponse>,
+}
+
+fn is_preferred_error_response(
+    current: &Option<MiniAppWebMcpResponse>,
+    candidate: &MiniAppWebMcpResponse,
+) -> bool {
+    let Some(existing) = current.as_ref() else {
+        return true;
+    };
+    let existing_unavail =
+        crate::miniapp_famap::is_desktop_webview_unavailable_error(existing.error.as_deref());
+    let candidate_unavail =
+        crate::miniapp_famap::is_desktop_webview_unavailable_error(candidate.error.as_deref());
+    if existing_unavail && !candidate_unavail {
+        return true;
+    }
+    let existing_empty = existing
+        .error
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    let candidate_non_empty = candidate
+        .error
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    existing_empty && candidate_non_empty
 }
 
 #[derive(Default)]
@@ -249,6 +279,8 @@ impl MiniAppWebMcpBroker {
         cmd.short_name = cmd.short_name.trim().to_string();
         let target_bot_username = cmd.bot_username.clone();
         let target_short_name = cmd.short_name.clone();
+        let op_for_log = cmd.operation.clone();
+        let app_id_for_log = cmd.app_id.clone();
 
         let status_text = cmd
             .status_message
@@ -286,24 +318,84 @@ impl MiniAppWebMcpBroker {
             request_id.clone(),
             PendingRpc {
                 sender_user_id: user_id.0 as i64,
-                tx,
+                tx: Some(tx),
+                expected_responses: None,
+                error_responses_seen: 0,
+                best_error_response: None,
             },
         );
 
-        let delivered = hub.broadcast_to_user_counted(
+        let delivered = hub.broadcast_webmcp_command_counted(
             user_id,
             WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)),
         );
-        if delivered == 0 && !hub.has_event_bus() {
-            self.pending_rpcs.write().remove(&request_id);
+        let mut immediate_error_delivery: Option<(
+            oneshot::Sender<MiniAppWebMcpResponse>,
+            MiniAppWebMcpResponse,
+        )> = None;
+        let mut delivered_zero_cancelled = false;
+        {
+            let mut map = self.pending_rpcs.write();
+            if delivered == 0 {
+                if map.remove(&request_id).is_some() {
+                    delivered_zero_cancelled = true;
+                }
+            } else if let Some(entry) = map.get_mut(&request_id) {
+                entry.expected_responses = Some(delivered);
+                if entry.error_responses_seen >= delivered {
+                    if let Some(mut completed) = map.remove(&request_id) {
+                        if let (Some(pending_tx), Some(err_resp)) = (
+                            completed.tx.take(),
+                            completed.best_error_response.take(),
+                        ) {
+                            immediate_error_delivery = Some((pending_tx, err_resp));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((pending_tx, err_resp)) = immediate_error_delivery {
+            let _ = pending_tx.send(err_resp);
+        }
+        if delivered == 0 && delivered_zero_cancelled {
+            warn!(
+                request_id = %request_id,
+                user_id = user_id.0,
+                operation = %op_for_log,
+                bot_username = %target_bot_username,
+                app_id = app_id_for_log.as_deref().unwrap_or(""),
+                delivered,
+                "WebMCP dispatch delivered to 0 local sockets; falling back immediately"
+            );
             return Ok(None);
         }
 
+        info!(
+            request_id = %request_id,
+            user_id = user_id.0,
+            operation = %op_for_log,
+            bot_username = %target_bot_username,
+            app_id = app_id_for_log.as_deref().unwrap_or(""),
+            delivered,
+            timeout_secs = timeout.as_secs(),
+            "Dispatched WebMCP command to client socket(s)"
+        );
+
         let wait_res = tokio::time::timeout(timeout, rx).await;
-        self.pending_rpcs.write().remove(&request_id);
+        let leftover = self.pending_rpcs.write().remove(&request_id);
 
         match wait_res {
             Ok(Ok(resp)) => {
+                info!(
+                    request_id = %request_id,
+                    user_id = user_id.0,
+                    operation = %op_for_log,
+                    bot_username = %target_bot_username,
+                    app_id = app_id_for_log.as_deref().unwrap_or(""),
+                    ok = resp.ok,
+                    error = resp.error.as_deref().unwrap_or(""),
+                    "Resolved WebMCP RPC response"
+                );
                 if let Some(state) = self.state_weak.get().and_then(|w| w.upgrade()) {
                     if let Ok(Some(app)) =
                         state.db.get_mini_app(&target_bot_username, &target_short_name)
@@ -319,10 +411,35 @@ impl MiniAppWebMcpBroker {
                 Ok(Some(resp))
             }
             Ok(Err(_)) => Err("WebMCP client RPC channel dropped".to_string()),
-            Err(_) => Err(format!(
-                "Timed out after {}s waiting for client WebMCP response ({request_id})",
-                timeout.as_secs()
-            )),
+            Err(_) => {
+                if let Some(best_err) = leftover.and_then(|p| p.best_error_response) {
+                    warn!(
+                        request_id = %request_id,
+                        user_id = user_id.0,
+                        operation = %op_for_log,
+                        bot_username = %target_bot_username,
+                        app_id = app_id_for_log.as_deref().unwrap_or(""),
+                        delivered,
+                        error = best_err.error.as_deref().unwrap_or(""),
+                        "WebMCP RPC timed out waiting for remaining sockets; surfacing best received error response"
+                    );
+                    return Ok(Some(best_err));
+                }
+                warn!(
+                    request_id = %request_id,
+                    user_id = user_id.0,
+                    operation = %op_for_log,
+                    bot_username = %target_bot_username,
+                    app_id = app_id_for_log.as_deref().unwrap_or(""),
+                    delivered,
+                    timeout_secs = timeout.as_secs(),
+                    "Timed out waiting for client WebMCP response"
+                );
+                Err(format!(
+                    "Timed out after {}s waiting for client WebMCP response ({request_id})",
+                    timeout.as_secs()
+                ))
+            }
         }
     }
 
@@ -370,10 +487,31 @@ impl MiniAppWebMcpBroker {
             );
         }
 
+        let resolved_app_id = self
+            .state_weak
+            .get()
+            .and_then(|w| w.upgrade())
+            .and_then(|state| {
+                state
+                    .db
+                    .get_mini_app(&clean_bot, &clean_short)
+                    .ok()
+                    .flatten()
+                    .and_then(|app| {
+                        crate::miniapp_famap::resolve_paired_fapp_app_id(&state.db, &app).or_else(
+                            || {
+                                let trimmed = app.app_id.trim();
+                                (!trimmed.is_empty()).then(|| trimmed.to_string())
+                            },
+                        )
+                    })
+            });
+
         let cmd = MiniAppWebMcpCommand {
             request_id: uuid::Uuid::new_v4().to_string(),
             bot_username: clean_bot.clone(),
             short_name: clean_short.clone(),
+            app_id: resolved_app_id,
             chat_id: chat_id.0,
             bot_user_id: bot_user_id.0 as i64,
             app_title: app_title.to_string(),
@@ -396,7 +534,7 @@ impl MiniAppWebMcpBroker {
             None,
         );
 
-        hub.broadcast_to_user(
+        let _ = hub.broadcast_webmcp_command_counted(
             user_id,
             WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)),
         );
@@ -426,34 +564,79 @@ impl MiniAppWebMcpBroker {
     }
 
     /// Resolves an in-flight WebMCP RPC when a client replies via `WsClientFrame::MiniAppWebMcpResult`.
+    /// When a command was fanned out to multiple connected sockets (`delivered > 1`), any `ok == true`
+    /// reply resolves immediately, whereas `ok == false` replies are buffered until either another
+    /// socket succeeds or all `delivered` sockets have reported errors.
     pub fn resolve_rpc_response(&self, user_id: UserId, resp: MiniAppWebMcpResponse) -> bool {
-        let pending_opt = {
+        let req_id = resp.request_id.clone();
+        let resp_ok = resp.ok;
+        let resp_err = resp.error.clone();
+        let mut deliver: Option<(
+            oneshot::Sender<MiniAppWebMcpResponse>,
+            MiniAppWebMcpResponse,
+        )> = None;
+        let mut deferred_error = false;
+
+        {
             let mut map = self.pending_rpcs.write();
-            if let Some(entry) = map.get(&resp.request_id) {
-                if entry.sender_user_id != user_id.0 as i64 {
-                    warn!(
-                        request_id = %resp.request_id,
-                        expected_user = entry.sender_user_id,
-                        actual_user = user_id.0,
-                        "Ignoring WebMCP response from mismatched user"
-                    );
-                    return false;
+            let Some(entry) = map.get_mut(&req_id) else {
+                debug!(
+                    request_id = %req_id,
+                    user_id = user_id.0,
+                    "Received WebMCP response for unknown or expired request"
+                );
+                return false;
+            };
+            if entry.sender_user_id != user_id.0 as i64 {
+                warn!(
+                    request_id = %req_id,
+                    expected_user = entry.sender_user_id,
+                    actual_user = user_id.0,
+                    "Ignoring WebMCP response from mismatched user"
+                );
+                return false;
+            }
+            if resp.ok {
+                if let Some(mut completed) = map.remove(&req_id) {
+                    if let Some(tx) = completed.tx.take() {
+                        deliver = Some((tx, resp));
+                    }
+                }
+            } else {
+                entry.error_responses_seen += 1;
+                if is_preferred_error_response(&entry.best_error_response, &resp) {
+                    entry.best_error_response = Some(resp);
+                }
+                let all_replied = entry
+                    .expected_responses
+                    .is_some_and(|expected| entry.error_responses_seen >= expected);
+                if all_replied {
+                    if let Some(mut completed) = map.remove(&req_id) {
+                        if let (Some(tx), Some(best_err)) = (
+                            completed.tx.take(),
+                            completed.best_error_response.take(),
+                        ) {
+                            deliver = Some((tx, best_err));
+                        }
+                    }
+                } else {
+                    deferred_error = true;
                 }
             }
-            map.remove(&resp.request_id)
-        };
-
-        if let Some(pending) = pending_opt {
-            let _ = pending.tx.send(resp);
-            true
-        } else {
-            debug!(
-                request_id = %resp.request_id,
-                user_id = user_id.0,
-                "Received WebMCP response for unknown or expired request"
-            );
-            false
         }
+
+        if let Some((tx, payload)) = deliver {
+            let _ = tx.send(payload);
+        } else if deferred_error {
+            info!(
+                request_id = %req_id,
+                user_id = user_id.0,
+                ok = resp_ok,
+                error = resp_err.as_deref().unwrap_or(""),
+                "Buffered WebMCP error response while other connected sockets remain in flight"
+            );
+        }
+        true
     }
 
     /// Applies `WsClientFrame::MiniAppTakeoverState`, wakes any paused AI waiter, and if no

@@ -793,6 +793,7 @@ fn test_miniapp_defers_native_load_handles_nav_failure_fragment_reload_and_web_a
     // 4. Native navigation failure records last_load_error, disables focus, and immediately fails queued WebMCP commands.
     view.pending_webmcp_queue.push_back(MiniAppWebMcpCommand {
         request_id: "req_nav_fail_1".to_string(),
+        app_id: Some("com.fabushi.global-dharma".to_string()),
         bot_username: "fabushi_bot".to_string(),
         short_name: "fabushi".to_string(),
         chat_id: 42,
@@ -912,6 +913,54 @@ fn test_webmcp_auto_launch_and_foreground_activation_invariants() {
     assert!(wv_src.contains("pub fn probe_webmcp_ready(&mut self)"));
     assert!(wv_src.contains("self.probe_webmcp_ready();"));
     assert!(!wv_src.contains("self.webmcp_page_ready = true;\n        self.launch(entry, spec.entry_uri.clone());"));
+}
+
+#[test]
+fn test_webmcp_d1_d2_d3_d4_root_cause_invariants() {
+    let root = desktop_src_root();
+
+    // D1: Prevent premature bridgeless WKWebView attachment, verify posture & auto-recreate,
+    //     and proactively set CompatReadOnly on normal Mini App /launch flows.
+    let wk_src = std::fs::read_to_string(root.join("components/bots/macos_wkwebview.rs")).unwrap();
+    assert!(wk_src.contains("pub fn has_telegram_bridge(&self) -> bool"));
+    assert!(wk_src.contains("pub fn has_fabushi_host_bridge(&self) -> bool"));
+    assert!(wk_src.contains("pub fn is_hosted_url_isolated(&self) -> bool"));
+    assert!(wk_src.contains("pub fn profile_id(&self) -> Option<&str>"));
+
+    let wv_src =
+        std::fs::read_to_string(root.join("components/bots/bot_attach_web_view.rs")).unwrap();
+    assert!(wv_src.contains("if self.macos_webview.is_none() && self.should_attach_native_webview()"));
+    assert!(wv_src.contains("pub fn ensure_native_webview_posture_matches(&mut self) -> bool"));
+    assert!(wv_src.contains("self.ensure_native_webview_posture_matches();"));
+    assert!(wv_src.contains("pub fn schedule_webmcp_ready_recovery(&mut self, cx: &mut Context<Self>)"));
+    assert!(wv_src.contains("pub fn flush_pending_webmcp_queue_force(&mut self)"));
+    assert!(wv_src.contains("\"webmcp_response_deserialize_error\""));
+    assert!(wv_src.contains("if !self.pending_actions.is_empty() {\n                changed = true;\n            }"));
+
+    let catalog_src =
+        std::fs::read_to_string(root.join("views/app_shell/shell_miniapp_catalog.rs")).unwrap();
+    assert!(catalog_src.contains("w.bridge_injection = fabushi_harness::apps::HostedWebBridgeMode::CompatReadOnly;"));
+    assert!(catalog_src.contains("self.ensure_active_side_panel_chat_bound(cx);"));
+    assert!(catalog_src.contains("self.find_miniapp_entity_for_target_with_app_id("));
+    assert!(catalog_src.contains("w.has_native_webview_posture_mismatch()"));
+    assert!(catalog_src.contains("let preserved = w.take_pending_webmcp_commands();"));
+
+    // D2: Unmounted background-chat / inactive side-panel / hidden floating tabs mount a hidden
+    //     1x1 sync canvas with visible=false so WKWebView attaches without focus steal or bleed.
+    let overlays_src =
+        std::fs::read_to_string(root.join("views/app_shell/shell_overlays_render.rs")).unwrap();
+    assert!(overlays_src.contains("fn push_hidden_webmcp_sync_layer("));
+    assert!(overlays_src.contains("this.sync_native_webview(window, bounds, false, entity_cx)"));
+
+    // D3: app_id + bot_user_id matching in shell_floating_tabs.rs.
+    let float_src =
+        std::fs::read_to_string(root.join("views/app_shell/shell_floating_tabs.rs")).unwrap();
+    assert!(float_src.contains("pub fn find_miniapp_entity_for_target_with_app_id("));
+
+    // D4: Checked send_webmcp_result return value in shell_miniapps_bots.rs.
+    let bots_src =
+        std::fs::read_to_string(root.join("views/app_shell/shell_miniapps_bots.rs")).unwrap();
+    assert!(bots_src.contains("if !self.client.send_webmcp_result(resp)"));
 }
 
 

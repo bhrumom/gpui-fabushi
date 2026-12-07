@@ -156,7 +156,7 @@ fn flagship_install_offline_asset_resolution_and_tamper_rejection() {
     assert_eq!(spec.entry_uri, index_uri);
     assert!(spec.verified_index.is_some());
     assert!(!spec.ui_schema.widgets.is_empty());
-    assert_eq!(spec.ai_tools.len(), 4);
+    assert_eq!(spec.ai_tools.len(), 5);
 
     // Tamper with extracted index.html on disk -> must FAIL CLOSED!
     let slot_dir = host
@@ -396,7 +396,7 @@ fn bot_attach_webview_offline_rpc_dispatch_and_xss_safe_js_encoding() {
     assert!(wv.fapp_offline_mode);
     assert!(wv.is_fapp_offline_uri());
     assert_eq!(wv.resolved_webview_url(), spec.entry_uri);
-    assert_eq!(wv.webmcp_discovered_tools.len(), 4);
+    assert_eq!(wv.webmcp_discovered_tools.len(), 5);
 
     // 1. Dispatch `host.getCapabilities` via `__fabushi_host_rpc` bridge path.
     wv.handle_bridge_event(
@@ -563,9 +563,10 @@ fn contribution_projection_navrail_composer_inspector_aitools_and_sync() {
     assert_eq!(inspector.fapp_inspector_sections.len(), 1);
 
     // 4. WebMCP / AI Tool contributions registered into Desktop `FabushiToolCatalog`
-    assert_eq!(snap.ai_tools.len(), 4);
+    assert_eq!(snap.ai_tools.len(), 5);
     let catalog = host.tool_catalog().lock();
     assert!(catalog.resolve_call_target("app.global-dharma.dedicate_merit").is_some());
+    assert!(catalog.resolve_call_target("app.global-dharma.stop_dharma").is_some());
     assert!(catalog.resolve_call_target("app.global-dharma.select_country").is_some());
     assert!(catalog.resolve_call_target("app.global-dharma.open_zen_room").is_some());
     assert!(catalog.resolve_call_target("app.global-dharma.get_offering_summary").is_some());
@@ -1374,6 +1375,218 @@ fn dual_mode_catalog_merge_and_matcher_pair_flagship_online_and_offline() {
         fallback_url.as_deref(),
         Some("https://dharma.fabushi.app")
     );
+}
+
+#[test]
+fn installed_fapp_entries_hydrate_flagship_and_generic_famap_manifests() {
+    use std::collections::HashMap;
+
+    use fabushi_harness::apps::{AiToolContribution, AppCompatSpec};
+    use fabushi_harness::miniapp::{match_bound_miniapps_for_turn, project_bound_miniapp_tools};
+    use gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
+    use gpui_telegram_proto::miniapp_contracts::{MiniAppApprovalPolicy, MiniAppRoutingPolicy};
+
+    use crate::views::app_shell::local_miniapp_bridge::build_bound_miniapp_contexts_for_bot;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let host = DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open");
+
+    // 1. Flagship offline `.fapp` hydrates canonical FAMAP manifest BEFORE WebView ever opens.
+    host.ensure_flagship_installed().expect("install flagship");
+    let flagship_entries = host.installed_as_miniapp_entries();
+    let flagship_entry = flagship_entries
+        .iter()
+        .find(|e| e.app_id == "com.fabushi.global-dharma")
+        .expect("flagship entry present");
+    assert_eq!(flagship_entry.bot_username, "fabushi_bot");
+    assert_eq!(flagship_entry.short_name, "fabushi");
+    assert!(flagship_entry.capabilities_updated_at > 0);
+    assert_eq!(
+        flagship_entry.capabilities_updated_at,
+        flagship_entry.updated_at.max(1)
+    );
+    assert!(
+        flagship_entry.capabilities_updated_at < 10_000_000_000,
+        "capabilities_updated_at must be Unix seconds (not ms) to preserve live WebView discovered_tools"
+    );
+    let flagship_manifest = flagship_entry
+        .capability_manifest
+        .as_ref()
+        .expect("flagship offline .fapp must populate capability_manifest");
+    assert_eq!(
+        flagship_manifest.routing_policy,
+        MiniAppRoutingPolicy::PrimaryDomainSurface
+    );
+    assert_eq!(
+        flagship_manifest.server_action_url.as_deref(),
+        Some("https://dharma.fabushi.app/api/v1/fabushi-miniapp/agent-action")
+    );
+    assert!(
+        flagship_manifest
+            .tools
+            .iter()
+            .any(|t| t.name == "fabushi_send_dharma")
+    );
+    assert!(
+        flagship_manifest
+            .tools
+            .iter()
+            .any(|t| t.name == "fabushi_stop_dharma")
+    );
+    assert!(
+        flagship_manifest
+            .resources
+            .iter()
+            .any(|r| r.uri == "miniapp://fabushi/sutras")
+    );
+
+    // End-to-end offline Desktop local bridge context + intent matching + tool projection.
+    let bound_flagship = build_bound_miniapp_contexts_for_bot(
+        OFFICIAL_DEFAULT_BOT_USER_ID,
+        Some("fabushi_bot"),
+        &[],
+        &flagship_entries,
+        &[],
+        &HashMap::new(),
+        None,
+    );
+    assert_eq!(bound_flagship.len(), 1);
+    assert!(bound_flagship[0].manifest.is_some());
+    let intent =
+        match_bound_miniapps_for_turn("你网络上下载僧伽吒经，然后循环发送", &bound_flagship);
+    assert!(intent.should_activate_miniapp_scene);
+    assert!(intent.requires_tool_grounded_response);
+    assert_eq!(intent.matched_apps[0].short_name, "fabushi");
+    assert_eq!(intent.matched_tools[0].tool_name, "fabushi_send_dharma");
+    let projected_flagship = project_bound_miniapp_tools(&bound_flagship);
+    assert!(
+        projected_flagship
+            .iter()
+            .any(|p| p.projected_name == "miniapp__fabushi__fabushi_send_dharma")
+    );
+
+    // 2. Generic third-party offline `.fapp` with `contributions.ai_tools` synthesizes a FAMAP
+    //    manifest & projects first-class `miniapp__*` tools even before WebView opens.
+    let (sk, vk) = generate_ed25519_keypair().expect("generate ed25519 keypair");
+    let sk_hex = bytes_to_hex(&sk.to_bytes());
+    let pub_hex = bytes_to_hex(&vk.to_bytes());
+    host.add_trusted_public_key("test-key-1", &pub_hex)
+        .expect("register key");
+
+    let mut generic_with_tools = make_demo_manifest(
+        "1.0.0",
+        vec!["ai.tools", "storage.local"],
+        vec![],
+        vec![],
+        AppTrustTier::Verified,
+    );
+    generic_with_tools.id = "com.example.bean-roaster".to_string();
+    generic_with_tools.slug = "bean-roaster".to_string();
+    generic_with_tools.name = "Bean Roaster".to_string();
+    generic_with_tools.compat = Some(AppCompatSpec {
+        bot_username: Some("bean_bot".to_string()),
+        short_name: Some("bean".to_string()),
+        peer_types: vec!["users".to_string()],
+    });
+    generic_with_tools.contributions.ai_tools = vec![
+        AiToolContribution {
+            name: "get_menu".to_string(),
+            description: "List current roasted bean menu".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "roast": { "type": "string", "enum": ["light", "dark"] } }
+            }),
+            output_schema: json!({ "type": "object" }),
+            risk_level: "low".to_string(),
+            requires_approval: false,
+        },
+        AiToolContribution {
+            name: "charge_wallet".to_string(),
+            description: "Charge customer wallet for coffee beans".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "amount_cents": { "type": "integer" } },
+                "required": ["amount_cents"]
+            }),
+            output_schema: json!({ "type": "object" }),
+            risk_level: "high".to_string(),
+            requires_approval: true,
+        },
+    ];
+    let pkg_tools = build_signed_demo_fapp(&sk_hex, generic_with_tools);
+    host.install_package_with_gate(&pkg_tools, false)
+        .expect("install generic .fapp with ai_tools");
+
+    // 3. Generic offline `.fapp` without `contributions.ai_tools` keeps `capability_manifest: None`.
+    let generic_no_tools = make_demo_manifest(
+        "1.0.0",
+        vec!["storage.local"],
+        vec![],
+        vec![],
+        AppTrustTier::Verified,
+    );
+    let pkg_plain = build_signed_demo_fapp(&sk_hex, generic_no_tools);
+    host.install_package_with_gate(&pkg_plain, false)
+        .expect("install generic .fapp without ai_tools");
+
+    let all_entries = host.installed_as_miniapp_entries();
+    let bean_entry = all_entries
+        .iter()
+        .find(|e| e.app_id == "com.example.bean-roaster")
+        .expect("bean-roaster entry");
+    let bean_manifest = bean_entry
+        .capability_manifest
+        .as_ref()
+        .expect("generic .fapp with ai_tools must synthesize capability_manifest");
+    assert_eq!(bean_manifest.routing_policy, MiniAppRoutingPolicy::DomainAssist);
+    assert_eq!(bean_manifest.tools.len(), 2);
+    let menu_tool = bean_manifest
+        .tools
+        .iter()
+        .find(|t| t.name == "get_menu")
+        .expect("get_menu tool");
+    assert!(menu_tool.annotations.read_only);
+    assert_eq!(
+        menu_tool.annotations.requires_approval,
+        MiniAppApprovalPolicy::Never
+    );
+    let charge_tool = bean_manifest
+        .tools
+        .iter()
+        .find(|t| t.name == "charge_wallet")
+        .expect("charge_wallet tool");
+    assert!(charge_tool.annotations.destructive);
+    assert_eq!(
+        charge_tool.annotations.requires_approval,
+        MiniAppApprovalPolicy::Always
+    );
+
+    let bound_bean = build_bound_miniapp_contexts_for_bot(
+        0,
+        Some("bean_bot"),
+        &[],
+        &all_entries,
+        &[],
+        &HashMap::new(),
+        None,
+    );
+    let projected_bean = project_bound_miniapp_tools(&bound_bean);
+    assert!(
+        projected_bean
+            .iter()
+            .any(|p| p.projected_name == "miniapp__bean__get_menu")
+    );
+    assert!(
+        projected_bean
+            .iter()
+            .any(|p| p.projected_name == "miniapp__bean__charge_wallet")
+    );
+
+    let plain_entry = all_entries
+        .iter()
+        .find(|e| e.app_id == "com.example.desktop-demo")
+        .expect("plain demo entry");
+    assert!(plain_entry.capability_manifest.is_none());
 }
 
 

@@ -118,10 +118,24 @@ pub fn match_bound_miniapps_for_turn(
             app_reasons.push("app_description".to_string());
         }
 
+        let mut best_kw_partial: Option<(f64, &str)> = None;
+        let mut exact_kw_hit = false;
         for kw in &merged.domain_keywords {
             if query.matches_exact_phrase(kw) {
                 app_score += 5.0;
+                exact_kw_hit = true;
                 app_reasons.push(format!("domain_keyword:{kw}"));
+            } else if !exact_kw_hit {
+                let ov = query.token_overlap_score(kw);
+                if ov >= 0.6 && best_kw_partial.is_none_or(|(best, _)| ov > best) {
+                    best_kw_partial = Some((ov, kw.as_str()));
+                }
+            }
+        }
+        if !exact_kw_hit {
+            if let Some((ov, kw)) = best_kw_partial {
+                app_score += 3.0 * ov;
+                app_reasons.push(format!("domain_keyword_overlap:{kw}"));
             }
         }
 
@@ -250,31 +264,60 @@ fn score_tool_for_query(query: &NormalizedQuery, tool: &MiniAppToolSpec) -> (f64
             reasons.push("tool_title_overlap".to_string());
         }
     }
+    let mut best_intent: Option<(f64, String)> = None;
     for intent in &tool.intents {
         if query.matches_exact_phrase(intent) {
-            score += 7.0;
-            reasons.push(format!("intent:{intent}"));
+            best_intent = Some((7.0, format!("intent:{intent}")));
             break;
         }
         let ov = query.token_overlap_score(intent);
-        if ov >= 0.5 {
-            score += 4.5 * ov;
-            reasons.push(format!("intent_overlap:{intent}"));
-            break;
+        let candidate = if ov >= 0.5 {
+            Some((4.5 * ov, format!("intent_overlap:{intent}")))
+        } else {
+            let (lat_h, cjk_h) = query.distinct_overlap_hits(intent);
+            let total_distinct = lat_h + cjk_h;
+            (total_distinct >= 2).then(|| {
+                let s = (3.0 + 0.5 * (total_distinct - 2) as f64).min(4.0);
+                (s, format!("intent_multi:{intent}"))
+            })
+        };
+        if let Some((cand_score, cand_reason)) = candidate {
+            if best_intent.as_ref().is_none_or(|(best, _)| cand_score > *best) {
+                best_intent = Some((cand_score, cand_reason));
+            }
         }
     }
+    if let Some((s, reason)) = best_intent {
+        score += s;
+        reasons.push(reason);
+    }
+
+    let mut best_example: Option<(f64, String)> = None;
     for ex in &tool.examples {
         if query.matches_exact_phrase(ex) {
-            score += 6.0;
-            reasons.push(format!("example:{ex}"));
+            best_example = Some((6.0, format!("example:{ex}")));
             break;
         }
         let ov = query.token_overlap_score(ex);
-        if ov >= 0.5 {
-            score += 3.5 * ov;
-            reasons.push(format!("example_overlap:{ex}"));
-            break;
+        let candidate = if ov >= 0.5 {
+            Some((3.5 * ov, format!("example_overlap:{ex}")))
+        } else {
+            let (lat_h, cjk_h) = query.distinct_overlap_hits(ex);
+            let total_distinct = lat_h + cjk_h;
+            (total_distinct >= 2).then(|| {
+                let s = (3.5 + 0.5 * (total_distinct - 2) as f64).min(4.5);
+                (s, format!("example_multi:{ex}"))
+            })
+        };
+        if let Some((cand_score, cand_reason)) = candidate {
+            if best_example.as_ref().is_none_or(|(best, _)| cand_score > *best) {
+                best_example = Some((cand_score, cand_reason));
+            }
         }
+    }
+    if let Some((s, reason)) = best_example {
+        score += s;
+        reasons.push(reason);
     }
     let desc_ov = query.token_overlap_score(&tool.description);
     if desc_ov >= 0.3 {
@@ -297,13 +340,16 @@ fn score_tool_for_query(query: &NormalizedQuery, tool: &MiniAppToolSpec) -> (f64
         }
     }
     if enum_hits == 0 {
+        let mut best_hint = 0.0f64;
         for hint in &schema_hints {
             let ov = query.token_overlap_score(hint);
-            if ov >= 0.5 {
-                score += 2.0 * ov;
-                reasons.push("schema_hint".to_string());
-                break;
+            if ov >= 0.5 && ov > best_hint {
+                best_hint = ov;
             }
+        }
+        if best_hint >= 0.5 {
+            score += 2.0 * best_hint;
+            reasons.push("schema_hint".to_string());
         }
     }
 
@@ -412,6 +458,42 @@ impl NormalizedQuery {
             return 0.0;
         }
         hits as f64 / total as f64
+    }
+
+    fn distinct_overlap_hits(&self, candidate: &str) -> (usize, usize) {
+        let cand_latin = extract_latin_tokens(candidate);
+        let latin_hits = cand_latin
+            .iter()
+            .filter(|t| self.latin_tokens.contains(*t))
+            .count();
+
+        let norm = normalize_match_text(candidate);
+        let compact: String = norm.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut seen_cjk: HashSet<String> = HashSet::new();
+        let mut run: Vec<char> = Vec::new();
+        let mut flush = |r: &mut Vec<char>| {
+            let mut i = 0usize;
+            while i + 1 < r.len() {
+                let mut bg = String::with_capacity(8);
+                bg.push(r[i]);
+                bg.push(r[i + 1]);
+                if self.cjk_bigrams.contains(&bg) && seen_cjk.insert(bg) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            r.clear();
+        };
+        for ch in compact.chars() {
+            if is_cjk(ch) {
+                run.push(ch);
+            } else {
+                flush(&mut run);
+            }
+        }
+        flush(&mut run);
+        (latin_hits, seen_cjk.len())
     }
 }
 
@@ -633,5 +715,54 @@ mod tests {
         let explicit = match_bound_miniapps_for_turn("open Ops Console and restart", &[admin]);
         assert!(explicit.should_activate_miniapp_scene);
         assert!(!explicit.requires_tool_grounded_response);
+    }
+
+    #[test]
+    fn non_builtin_sutra_download_and_loop_prompt_matches_primary_domain_app() {
+        let legacy_dharma = BoundMiniAppContext {
+            bot_username: "fabushi_bot".into(),
+            short_name: "fabushi".into(),
+            title: "全球法布施".into(),
+            description: "全球法布施与净心禅室".into(),
+            is_verified_first_party: true,
+            manifest: Some(MiniAppCapabilityManifest {
+                routing_policy: MiniAppRoutingPolicy::PrimaryDomainSurface,
+                domain_keywords: vec!["法布施".into(), "佛经".into()],
+                tools: vec![MiniAppToolSpec {
+                    name: "fabushi_send_dharma".into(),
+                    title: "发起全球法布施".into(),
+                    intents: vec!["发送金刚经".into(), "发送经文".into()],
+                    examples: vec!["循环向全球发送法华经".into()],
+                    ..MiniAppToolSpec::default()
+                }],
+                ..MiniAppCapabilityManifest::default()
+            }),
+            ..BoundMiniAppContext::default()
+        };
+        let prompt = "你网络上下载僧伽吒经，然后循环发送";
+        let m_legacy = match_bound_miniapps_for_turn(prompt, &[coffee_app(), legacy_dharma.clone()]);
+        assert!(m_legacy.should_activate_miniapp_scene);
+        assert!(m_legacy.requires_tool_grounded_response);
+        assert_eq!(m_legacy.matched_apps[0].short_name, "fabushi");
+        assert_eq!(m_legacy.matched_tools[0].tool_name, "fabushi_send_dharma");
+
+        // Rich manifest with split-word phrasing ("循环...发送") & later exact intent beats earlier partial.
+        let mut rich_dharma = legacy_dharma;
+        if let Some(m) = rich_dharma.manifest.as_mut() {
+            m.domain_keywords.push("循环发送".into());
+            m.tools[0].intents.push("循环发送".into());
+        }
+        let m_rich = match_bound_miniapps_for_turn(prompt, &[rich_dharma.clone()]);
+        assert!(m_rich.should_activate_miniapp_scene);
+        assert!(m_rich.requires_tool_grounded_response);
+        assert!(m_rich.matched_tools[0].reasons.iter().any(|r| r == "intent:循环发送"));
+
+        let m_split = match_bound_miniapps_for_turn("帮我把僧伽吒经循环向全球发送", &[rich_dharma.clone()]);
+        assert!(m_split.should_activate_miniapp_scene);
+        assert!(m_split.requires_tool_grounded_response);
+
+        // Single-bigram false-positive guards must stay silent.
+        assert!(!match_bound_miniapps_for_turn("帮我发送一封邮件给张三", &[rich_dharma.clone()]).should_activate_miniapp_scene);
+        assert!(!match_bound_miniapps_for_turn("写一个 python for 循环", &[rich_dharma]).should_activate_miniapp_scene);
     }
 }

@@ -275,6 +275,28 @@ pub fn init_fabushi_tables(conn: &Connection) -> rusqlite::Result<()> {
             last_seen_epoch_secs INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_fabushi_heartbeats_activity ON fabushi_online_heartbeats(activity_type, last_seen_epoch_secs);
+
+        CREATE TABLE IF NOT EXISTS fabushi_loop_jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            content_title TEXT NOT NULL,
+            content_kind TEXT NOT NULL,
+            content_text TEXT NOT NULL DEFAULT '',
+            target_countries_json TEXT NOT NULL,
+            unit_bytes INTEGER NOT NULL,
+            beam_count INTEGER NOT NULL DEFAULT 1,
+            interval_secs INTEGER NOT NULL DEFAULT 60,
+            max_rounds INTEGER NOT NULL DEFAULT 0,
+            completed_rounds INTEGER NOT NULL DEFAULT 0,
+            total_session_bytes INTEGER NOT NULL DEFAULT 0,
+            total_session_beams INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'active',
+            next_run_at_ms INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_fabushi_loop_jobs_user_status ON fabushi_loop_jobs(user_id, status, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_fabushi_loop_jobs_due ON fabushi_loop_jobs(status, next_run_at_ms ASC);
         "#,
     )?;
     seed_practitioners(conn)
@@ -982,6 +1004,252 @@ pub fn get_bootstrap_bundle(
     })
 }
 
+const MAX_STORED_LOOP_CONTENT_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DharmaLoopJobDto {
+    pub id: i64,
+    pub user_id: i64,
+    pub content_title: String,
+    pub content_kind: String,
+    pub target_countries: Vec<String>,
+    pub unit_bytes: u64,
+    pub beam_count: u32,
+    pub interval_secs: u64,
+    pub max_rounds: u64,
+    pub completed_rounds: u64,
+    pub total_session_bytes: u64,
+    pub total_session_beams: u64,
+    pub status: String,
+    pub next_run_at_ms: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn row_to_dharma_loop_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<DharmaLoopJobDto> {
+    let targets_raw: String = row.get(4)?;
+    let target_countries: Vec<String> = serde_json::from_str(&targets_raw)
+        .ok()
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| vec!["ALL".to_string()]);
+    Ok(DharmaLoopJobDto {
+        id: row.get(0)?,
+        user_id: row.get(1)?,
+        content_title: row.get(2)?,
+        content_kind: row.get(3)?,
+        target_countries,
+        unit_bytes: row.get::<_, i64>(5)?.max(0) as u64,
+        beam_count: row.get::<_, i64>(6)?.max(1) as u32,
+        interval_secs: row.get::<_, i64>(7)?.clamp(5, 86_400) as u64,
+        max_rounds: row.get::<_, i64>(8)?.max(0) as u64,
+        completed_rounds: row.get::<_, i64>(9)?.max(0) as u64,
+        total_session_bytes: row.get::<_, i64>(10)?.max(0) as u64,
+        total_session_beams: row.get::<_, i64>(11)?.max(0) as u64,
+        status: row.get(12)?,
+        next_run_at_ms: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
+    })
+}
+
+const LOOP_JOB_SELECT_COLS: &str = "id, user_id, content_title, content_kind, target_countries_json, unit_bytes, beam_count, interval_secs, max_rounds, completed_rounds, total_session_bytes, total_session_beams, status, next_run_at_ms, created_at, updated_at";
+
+/// Persists a new background Dharma loop job after round 1 has executed.
+/// Any previous active loop job for `user_id` is marked `stopped` cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn start_dharma_loop_job(
+    conn: &Connection,
+    user_id: i64,
+    content_title: &str,
+    content_kind: &str,
+    content_text: &str,
+    target_countries: &[String],
+    unit_bytes: u64,
+    beam_count: u32,
+    interval_secs: u64,
+    max_rounds: u64,
+    initial_bytes: u64,
+    initial_beams: u32,
+) -> rusqlite::Result<DharmaLoopJobDto> {
+    let now_ms = now_epoch_ms();
+    let now_str = format_rfc3339_ms(now_ms);
+    let clean_interval = interval_secs.clamp(5, 86_400);
+    let targets = if target_countries.is_empty() {
+        vec!["ALL".to_string()]
+    } else {
+        target_countries.to_vec()
+    };
+    let targets_json = serde_json::to_string(&targets).unwrap_or_else(|_| r#"["ALL"]"#.to_string());
+    let stored_text = truncate_utf8_bytes(content_text, MAX_STORED_LOOP_CONTENT_BYTES);
+    let status = if max_rounds == 1 { "completed" } else { "active" };
+    let next_run_at_ms = now_ms.saturating_add((clean_interval as i64).saturating_mul(1_000));
+
+    conn.execute(
+        "UPDATE fabushi_loop_jobs SET status = 'stopped', updated_at = ?2 WHERE user_id = ?1 AND status = 'active'",
+        params![user_id, now_str],
+    )?;
+
+    conn.execute(
+        r#"
+        INSERT INTO fabushi_loop_jobs (
+            user_id, content_title, content_kind, content_text, target_countries_json,
+            unit_bytes, beam_count, interval_secs, max_rounds, completed_rounds,
+            total_session_bytes, total_session_beams, status, next_run_at_ms, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, ?14)"#,
+        params![
+            user_id,
+            content_title.trim(),
+            content_kind.trim(),
+            stored_text,
+            targets_json,
+            unit_bytes.max(256) as i64,
+            beam_count.max(1) as i64,
+            clean_interval as i64,
+            max_rounds as i64,
+            initial_bytes as i64,
+            initial_beams as i64,
+            status,
+            next_run_at_ms,
+            now_str,
+        ],
+    )?;
+
+    let job_id = conn.last_insert_rowid();
+    let sql = format!("SELECT {LOOP_JOB_SELECT_COLS} FROM fabushi_loop_jobs WHERE id = ?1");
+    conn.query_row(&sql, params![job_id], row_to_dharma_loop_job)
+}
+
+pub fn get_active_dharma_loop_job(
+    conn: &Connection,
+    user_id: i64,
+) -> rusqlite::Result<Option<DharmaLoopJobDto>> {
+    let sql = format!(
+        "SELECT {LOOP_JOB_SELECT_COLS} FROM fabushi_loop_jobs WHERE user_id = ?1 AND status = 'active' ORDER BY id DESC LIMIT 1"
+    );
+    conn.query_row(&sql, params![user_id], row_to_dharma_loop_job)
+        .optional()
+}
+
+pub fn stop_active_dharma_loop_jobs(
+    conn: &Connection,
+    user_id: i64,
+) -> rusqlite::Result<Option<DharmaLoopJobDto>> {
+    let Some(mut active) = get_active_dharma_loop_job(conn, user_id)? else {
+        return Ok(None);
+    };
+    let now_str = format_rfc3339_ms(now_epoch_ms());
+    conn.execute(
+        "UPDATE fabushi_loop_jobs SET status = 'stopped', updated_at = ?2 WHERE user_id = ?1 AND status = 'active'",
+        params![user_id, now_str],
+    )?;
+    active.status = "stopped".to_string();
+    active.updated_at = now_str;
+    Ok(Some(active))
+}
+
+pub fn list_due_dharma_loop_jobs(
+    conn: &Connection,
+    now_ms: i64,
+    limit: usize,
+) -> rusqlite::Result<Vec<DharmaLoopJobDto>> {
+    let sql = format!(
+        "SELECT {LOOP_JOB_SELECT_COLS} FROM fabushi_loop_jobs WHERE status = 'active' AND next_run_at_ms <= ?1 ORDER BY next_run_at_ms ASC LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![now_ms, limit.clamp(1, 200) as i64], row_to_dharma_loop_job)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+pub fn next_active_loop_due_ms(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT MIN(next_run_at_ms) FROM fabushi_loop_jobs WHERE status = 'active'",
+        [],
+        |r| r.get::<_, Option<i64>>(0),
+    )
+}
+
+/// Executes one scheduled round for an active loop job, recording the transfer into SQLite and
+/// returning `(updated_job, transfer_result, just_completed)`.
+pub fn advance_dharma_loop_job_round(
+    conn: &Connection,
+    job_id: i64,
+) -> rusqlite::Result<Option<(DharmaLoopJobDto, TransferRecordResult, bool)>> {
+    let sql = format!(
+        "SELECT {LOOP_JOB_SELECT_COLS} FROM fabushi_loop_jobs WHERE id = ?1 AND status = 'active'"
+    );
+    let Some(mut job) = conn
+        .query_row(&sql, params![job_id], row_to_dharma_loop_job)
+        .optional()?
+    else {
+        return Ok(None);
+    };
+
+    let beams = job.beam_count.max(1);
+    let bytes = job.unit_bytes.saturating_mul(u64::from(beams)).max(1024);
+    let transfer = record_transfer(
+        conn,
+        job.user_id,
+        &job.content_title,
+        &job.content_kind,
+        &job.target_countries,
+        bytes,
+        beams,
+    )?;
+
+    let now_ms = now_epoch_ms();
+    let now_str = format_rfc3339_ms(now_ms);
+    let next_rounds = job.completed_rounds.saturating_add(1);
+    let next_total_bytes = job.total_session_bytes.saturating_add(bytes);
+    let next_total_beams = job.total_session_beams.saturating_add(u64::from(beams));
+    let just_completed = job.max_rounds > 0 && next_rounds >= job.max_rounds;
+    let next_status = if just_completed { "completed" } else { "active" };
+    let next_due_ms = now_ms.saturating_add((job.interval_secs as i64).saturating_mul(1_000));
+
+    conn.execute(
+        r#"
+        UPDATE fabushi_loop_jobs
+        SET completed_rounds = ?2,
+            total_session_bytes = ?3,
+            total_session_beams = ?4,
+            status = ?5,
+            next_run_at_ms = ?6,
+            updated_at = ?7
+        WHERE id = ?1"#,
+        params![
+            job.id,
+            next_rounds as i64,
+            next_total_bytes as i64,
+            next_total_beams as i64,
+            next_status,
+            next_due_ms,
+            now_str,
+        ],
+    )?;
+
+    job.completed_rounds = next_rounds;
+    job.total_session_bytes = next_total_bytes;
+    job.total_session_beams = next_total_beams;
+    job.status = next_status.to_string();
+    job.next_run_at_ms = next_due_ms;
+    job.updated_at = now_str;
+    Ok(Some((job, transfer, just_completed)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1066,6 +1334,85 @@ mod tests {
         assert_eq!(fresh_tx.total_transfer_bytes, 4096);
         let fresh_vip = activate_membership(&conn, 200_003, "monthly").expect("direct vip");
         assert!(fresh_vip.is_vip);
+    }
+
+    #[test]
+    fn dharma_loop_jobs_persist_advance_auto_complete_and_stop() {
+        let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+        init_fabushi_tables(&conn).expect("init tables");
+        ensure_profile(&conn, 300_001, "sutra_runner", "Sutra Runner", "", false).expect("profile");
+
+        let job = start_dharma_loop_job(
+            &conn,
+            300_001,
+            "僧伽吒经",
+            "佛典经文",
+            "如是我闻。一时婆伽婆住王舍城灵鹫山中。",
+            &["CN".into(), "JP".into()],
+            2048,
+            2,
+            10,
+            3,
+            4096,
+            2,
+        )
+        .expect("start loop job");
+        assert_eq!(job.status, "active");
+        assert_eq!(job.completed_rounds, 1);
+        assert_eq!(job.max_rounds, 3);
+        assert_eq!(job.interval_secs, 10);
+
+        let active = get_active_dharma_loop_job(&conn, 300_001)
+            .expect("get active")
+            .expect("active loop");
+        assert_eq!(active.id, job.id);
+        assert!(next_active_loop_due_ms(&conn).expect("next due").is_some());
+
+        // Not due yet at 0, due in future
+        assert!(list_due_dharma_loop_jobs(&conn, 0, 10).unwrap().is_empty());
+        let due = list_due_dharma_loop_jobs(&conn, job.next_run_at_ms + 1, 10).unwrap();
+        assert_eq!(due.len(), 1);
+
+        // Round 2 -> still active
+        let (j2, tr2, done2) = advance_dharma_loop_job_round(&conn, job.id)
+            .expect("round 2")
+            .expect("active");
+        assert!(!done2);
+        assert_eq!(j2.status, "active");
+        assert_eq!(j2.completed_rounds, 2);
+        assert_eq!(tr2.total_transfer_count, 1);
+
+        // Round 3 -> auto-completes at max_rounds=3
+        let (j3, _tr3, done3) = advance_dharma_loop_job_round(&conn, job.id)
+            .expect("round 3")
+            .expect("active");
+        assert!(done3);
+        assert_eq!(j3.status, "completed");
+        assert_eq!(j3.completed_rounds, 3);
+        assert!(get_active_dharma_loop_job(&conn, 300_001).unwrap().is_none());
+
+        // Unlimited loop job stops cleanly
+        let unlimited = start_dharma_loop_job(
+            &conn,
+            300_001,
+            "僧伽吒经",
+            "佛典经文",
+            "如是我闻",
+            &["ALL".into()],
+            1024,
+            5,
+            30,
+            0,
+            5120,
+            5,
+        )
+        .expect("start unlimited");
+        let stopped = stop_active_dharma_loop_jobs(&conn, 300_001)
+            .expect("stop")
+            .expect("was active");
+        assert_eq!(stopped.id, unlimited.id);
+        assert_eq!(stopped.status, "stopped");
+        assert!(get_active_dharma_loop_job(&conn, 300_001).unwrap().is_none());
     }
 
     #[test]

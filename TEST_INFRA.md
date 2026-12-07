@@ -3214,3 +3214,36 @@ Verified on **2026-12-07** after cleanly rebasing **FAMAP v1 (Fabushi AI-Native 
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).
   - `python3 scripts/clean_build_garbage.py`: **PASS**.
+
+---
+
+### Fabushi v2.10.1 — Zero-Config Multi-Engine Web Search/Extract, Custom Sutra Background Loop-Sending in 全球法布施 & FAMAP Auto-Hydration (2026-12-07)
+
+- **Root-Cause Fixes & Enhancements (rebased cleanly atop `v2.10.0`)**:
+  1. **Zero-Config Multi-Engine `web_search` & GBK/GB18030 `web_extract` (`crates/fabushi_harness/src/web_search/{mod.rs,engines.rs,html.rs}`, `crates/gpui_telegram_agent/src/hermes/{tools_web_media.rs,toolsets.rs,context.rs}`)**:
+     - Unified web search in Layer 1 (`fabushi_harness::web_search`, all modules `<= 800` lines: `mod.rs` 616L, `engines.rs` 724L, `html.rs` 661L) with keyless `auto` cascade (`DuckDuckGo HTML -> DuckDuckGo Lite -> Bing HTML with anti-decoy guard -> Wikimedia zh/en Wikisource & Wikipedia JSON API -> DuckDuckGo Instant`) and graceful auto-fallback whenever optional keyed providers (`TAVILY_API_KEY`, Brave, Perplexity, SearXNG) are unconfigured.
+     - Added `web_fetch` alias, SSRF-enforced `SafeHttpPolicy` redirect checks, automatic `encoding_rs` decoding for legacy Chinese `GB2312`/`GBK`/`GB18030` pages, HTML5 `<header>` tag-boundary protection, bare `<` non-termination guard, and UTF-8 `floor_char_boundary` slicing safety.
+  2. **全球法布施 Custom Downloaded Sutra & True Continuous Background Loop-Sending (`crates/fabushi_miniapp/src/{manifest.rs,state.rs,storage.rs,web_server.rs,flagship_fapp.rs,bin/publish_fabushi_miniapp.rs}`, `crates/fabushi_miniapp_wasm/{src/bridge_v1.rs,host_shell.html}`, `crates/fabushi_miniapp/assets/{hosted_bundle.html,fabushi_miniapp.wasm}`, `crates/fabushi_miniapp/fapp/*`)**:
+     - Extended `fabushi_send_dharma` schema & runtime with `custom_title`, `custom_text`, `looping`, `interval_secs`, and `max_rounds`, preserving custom sutra titles via `AttachCustomFile` and updating `fabushi_miniapp/src/state.rs` so active transfers tick across all tabs plus hidden-WebView `setInterval` heartbeat in byte-identical `hosted_bundle.html` / `host_shell.html`.
+     - Implemented durable headless background loop worker in `fabushi_miniapp` (`fabushi_loop_jobs` SQLite table + `tokio::sync::Notify::notify_one()` scheduler with pre-select shutdown guard) wired into `server_action` (`fabushi_send_dharma`, `fabushi_get_status`, `fabushi_stop_dharma`) with cumulative Bot API DM receipt on completion/stop.
+     - Rebuilt `crates/fabushi_miniapp/assets/fabushi_miniapp.wasm` (`965,764` bytes, 17 C-ABI exports verified via `scripts/build_fabushi_miniapp_wasm.py`).
+  3. **Offline `.fapp` & Legacy Server DB FAMAP Manifest Auto-Hydration + Chinese Intent & Action-Tier Routing (`crates/fabushi_harness/src/miniapp/{intent.rs,projection.rs}`, `crates/gpui_telegram_agent/src/fabushi_bot/mod.rs`, `crates/gpui_telegram_desktop/src/components/bots/fapp_host_projections.rs`, `crates/gpui_telegram_server/src/miniapp_famap.rs`)**:
+     - Auto-hydrated FAMAP v1 `capability_manifest` for flagship offline `.fapp` bundles (using Unix-second `capabilities_updated_at` to preserve live WebView `discovered_tools`) and pre-v2.8.0 Server DB `@fabushi_bot/fabushi` rows, capped `domain_keywords` (`64 <= 64`) and tool `intents` (`16 <= 16`) cleanly inside sanitizer bounds, and added download/loop cues + `ToolsetId::Cronjob` to adaptive `action` tier.
+- **Automated Verification Results on Rebased `v2.10.1` (`87 / 87 PASS`, 0 failed)**:
+  - `crates/fabushi_harness` (`cargo test --offline -p fabushi_harness miniapp`): **14 / 14 PASS**.
+  - `crates/fabushi_miniapp` (`cargo test --offline -p fabushi_miniapp --all-features`): **28 / 28 PASS** (27 lib + 1 `publish_fabushi_miniapp` bin).
+  - `crates/fabushi_miniapp_wasm` (`cargo test --manifest-path crates/fabushi_miniapp_wasm/Cargo.toml`): **5 / 5 PASS** + WASM rebuild (`965,764` bytes, 17 exports, `hosted_bundle.html` == `host_shell.html`).
+  - `crates/gpui_telegram_agent` (`cargo test --offline -p gpui_telegram_agent --test web_search_tests --test miniapp_famap_tests`): **16 / 16 PASS** (9 `web_search_tests` + 7 `miniapp_famap_tests`).
+  - `crates/gpui_telegram_desktop` (`--lib fapp_host` + `--test desktop_autoupdate_e2e_tests`): **19 / 19 PASS** (14 `fapp_host` + 5 `desktop_autoupdate_e2e_tests`).
+  - `crates/gpui_telegram_server` (`cargo test --offline -p gpui_telegram_server --test miniapp_famap_server_tests`): **5 / 5 PASS**.
+  - 3-binary check (`cargo check --offline -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli`): **PASS** (0 errors).
+- **Live End-to-End Smoke Verification**:
+  - `execute_web_search("僧伽吒经 全文", Auto)` -> `provider_used=bing_html` (5 hits: `gushiwen.cn`, `fodizi.net`, `xiangfo.net`); `web_extract` on `gushiwen.cn` returned `200 OK` UTF-8 (`1,238` chars, `has_sutra=true`).
+  - `execute_web_search("僧伽吒经", Auto)` -> `provider_used=bing_html` (5 hits); `web_extract` on legacy GB2312 `fodizi.net/fojing/other/2653.html` decoded cleanly to `13,135` chars (`title="僧伽吒经 - 佛经经文 - 佛弟子文库"`, `has_sutra=true`).
+  - `execute_web_search("僧伽吒经 全文", Wikimedia)` -> `provider_used=wikimedia` (5 hits: `zh.wikisource.org/zh-hans/僧伽吒經/卷01`); `web_extract` preserved full body past MediaWiki HTML5 `<header>` (`14,117` chars, `has_sutra=true`, `has_opening=true`).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.10.1` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy` `0.0.1` untouched per Redline #6; 4 `inherited/*` untouched per Redline #1), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json`.
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, 3,280 files, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict, 173 files under `fabushi_harness/src`, max 799L).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source/CAP violations).

@@ -383,10 +383,28 @@ mod tests {
             manifest["contributions"]["slashCommands"].as_array().unwrap().len(),
             2
         );
-        assert_eq!(
-            manifest["contributions"]["aiTools"].as_array().unwrap().len(),
-            4
-        );
+        let ai_tools = manifest["contributions"]["aiTools"]
+            .as_array()
+            .expect("aiTools array");
+        assert_eq!(ai_tools.len(), 5);
+        assert!(ai_tools.iter().any(|t| t["name"] == "stop_dharma"));
+        let dedicate = ai_tools
+            .iter()
+            .find(|t| t["name"] == "dedicate_merit")
+            .expect("dedicate_merit tool");
+        assert!(dedicate["inputSchema"]["properties"]["customTitle"].is_object());
+        assert!(dedicate["inputSchema"]["properties"]["customText"].is_object());
+        assert!(dedicate["inputSchema"]["properties"]["looping"].is_object());
+        for drifted in ["阿弥陀经", "大悲咒", "药师经"] {
+            assert!(
+                !flagship_manifest_json().contains(drifted),
+                "fapp/manifest.json must not contain drifted sutra {drifted}"
+            );
+            assert!(
+                !flagship_ui_schema_json().contains(drifted),
+                "fapp/ui/schema.json must not contain drifted sutra {drifted}"
+            );
+        }
 
         let wf: serde_json::Value =
             serde_json::from_str(flagship_workflow_json()).expect("valid workflow json");

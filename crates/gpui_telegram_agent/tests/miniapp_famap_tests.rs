@@ -794,3 +794,198 @@ fn test_projected_tool_start_metadata_and_human_step_labels() {
 
     assert!(tool_review_label("miniapp__fabushi__fabushi_send_dharma", true).contains("小程序"));
 }
+
+#[tokio::test]
+async fn test_download_and_loop_sutra_prompt_activates_miniapp_action_tier_and_projects_tool() {
+    let dir = TempDir::new().expect("tempdir");
+    let engine = HermesEngine::new(HermesEngineConfig {
+        workspace_root: dir.path().to_path_buf(),
+        data_dir: Some(dir.path().to_path_buf()),
+        progressive_tool_discovery: true,
+        ..Default::default()
+    })
+    .expect("create engine");
+
+    let dharma_app = BoundMiniAppContext {
+        bot_username: "fabushi_bot".to_string(),
+        short_name: "fabushi".to_string(),
+        title: "全球法布施".to_string(),
+        description: "全球法布施与净心禅室 — 3D/2D地球弘法传递、八部经典诵读与循环法布施".to_string(),
+        web_url: "https://dharma.fabushi.app/".to_string(),
+        is_verified_first_party: true,
+        manifest: Some(MiniAppCapabilityManifest {
+            title: Some("全球法布施".to_string()),
+            description: Some("支持八部内置经典、R2 法宝包与自定义下载经文循环发送".to_string()),
+            routing_policy: MiniAppRoutingPolicy::PrimaryDomainSurface,
+            domain_keywords: vec![
+                "全球法布施".into(),
+                "法布施".into(),
+                "佛经".into(),
+                "循环发送".into(),
+                "循环布施".into(),
+            ],
+            prompt_guidance: Some(
+                "对于非内置经典（如《僧伽吒经》），先联网下载正文再调用 fabushi_send_dharma 并传入 custom_title、custom_text 与 looping: true。"
+                    .into(),
+            ),
+            tools: vec![
+                MiniAppToolSpec {
+                    name: "fabushi_send_dharma".to_string(),
+                    title: "发起全球法布施".to_string(),
+                    description: "向全球或指定国家发送佛经、R2 法宝包或自定义下载经文，支持持续循环发送".to_string(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "sutra": { "type": "string", "enum": ["金刚经", "心经", "法华经", "华严经", "楞严经", "圆觉经", "维摩诘经", "地藏经"] },
+                            "dharma_package": { "type": "string" },
+                            "custom_title": { "type": "string" },
+                            "custom_text": { "type": "string" },
+                            "target_country": { "type": "string", "default": "ALL" },
+                            "looping": { "type": "boolean", "default": false },
+                            "interval_secs": { "type": "integer", "default": 60 },
+                            "max_rounds": { "type": "integer", "default": 0 }
+                        }
+                    }),
+                    annotations: MiniAppToolAnnotations {
+                        read_only: false,
+                        destructive: false,
+                        idempotent: false,
+                        open_world: true,
+                        requires_approval: MiniAppApprovalPolicy::Never,
+                    },
+                    execution_surface: MiniAppExecutionSurface::Hybrid,
+                    ui_mode: MiniAppUiMode::Pip,
+                    intents: vec![
+                        "发送金刚经".into(),
+                        "发送经文".into(),
+                        "循环发送".into(),
+                        "循环布施".into(),
+                        "法布施".into(),
+                    ],
+                    examples: vec!["循环向全球发送法华经".into()],
+                    ..Default::default()
+                },
+                MiniAppToolSpec {
+                    name: "fabushi_stop_dharma".to_string(),
+                    title: "停止全球法布施".to_string(),
+                    description: "停止当前正在进行的循环法布施任务".to_string(),
+                    input_schema: json!({ "type": "object", "properties": {} }),
+                    execution_surface: MiniAppExecutionSurface::Hybrid,
+                    ui_mode: MiniAppUiMode::Pip,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let prompt = "你网络上下载僧伽吒经，然后循环发送";
+    let apps = vec![dharma_app];
+
+    // 1. Layer-1 intent matcher activates miniapp scene & requires tool-grounded response.
+    let intent_match = match_bound_miniapps_for_turn(prompt, &apps);
+    assert!(intent_match.should_activate_miniapp_scene);
+    assert!(intent_match.requires_tool_grounded_response);
+    assert_eq!(intent_match.matched_apps[0].short_name, "fabushi");
+    assert_eq!(intent_match.matched_tools[0].tool_name, "fabushi_send_dharma");
+
+    // 2. Adaptive turn classifier selects "action" tier with Web + Browser + Cronjob + PlatformIm.
+    let profile = FabushiBotHost::classify_adaptive_turn_with_miniapps(
+        prompt,
+        "claude-sonnet-4",
+        "medium",
+        true,
+        false,
+        &apps,
+    );
+    assert_eq!(profile.tier, "action");
+    let sets = profile.toolsets.as_ref().expect("action tier toolsets");
+    assert!(sets.contains(&ToolsetId::Web));
+    assert!(sets.contains(&ToolsetId::Browser));
+    assert!(sets.contains(&ToolsetId::Cronjob));
+    assert!(sets.contains(&ToolsetId::PlatformIm));
+
+    // Even without bound Mini Apps, web/download & loop/schedule prompts enter "action" tier
+    // (while bare casual chat and unbound 1P sutra prompts still stay "fast").
+    for generic_prompt in [
+        prompt,
+        "帮我从网上下载一份说明书",
+        "每天定时提醒我整理周报",
+        "schedule a recurring summary every hour",
+    ] {
+        let p = FabushiBotHost::classify_adaptive_turn_with_miniapps(
+            generic_prompt,
+            "claude-sonnet-4",
+            "medium",
+            false,
+            false,
+            &[],
+        );
+        assert_eq!(p.tier, "action", "expected action tier for '{generic_prompt}'");
+        assert!(p.toolsets.as_ref().is_some_and(|s| s.contains(&ToolsetId::Web)));
+        assert!(p.toolsets.as_ref().is_some_and(|s| s.contains(&ToolsetId::Cronjob)));
+    }
+    let casual = FabushiBotHost::classify_adaptive_turn_with_miniapps(
+        "我已经吃过晚饭了",
+        "claude-sonnet-4",
+        "medium",
+        false,
+        false,
+        &[],
+    );
+    assert_eq!(casual.tier, "fast", "casual chat containing '经' must remain fast tier");
+
+    // 3. Turn-1 progressive tool surface projects miniapp__fabushi__fabushi_send_dharma + web tools.
+    let bridge = Arc::new(MockMiniAppBridge::new());
+    let tool_ctx = HermesToolContext::new(dir.path())
+        .with_session("sess_sutra_loop", 1)
+        .with_chat_and_bot(Some(888), Some(777))
+        .with_platform_im_bridge(Arc::clone(&bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(apps.clone());
+
+    let mut req = HermesTurnRequest::new(prompt)
+        .with_chat_bot(888, "777")
+        .with_bound_miniapps(apps.clone());
+    req.adaptive_toolsets = profile.toolsets.clone();
+
+    let (_active_specs, provider_tools, _deferred) =
+        engine.resolve_turn_tool_surface(&req, &tool_ctx);
+    let names: Vec<&str> = provider_tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(
+        names.contains(&"miniapp__fabushi__fabushi_send_dharma"),
+        "expected miniapp__fabushi__fabushi_send_dharma on Turn 1, got {names:?}"
+    );
+    assert!(names.contains(&"miniapp__fabushi__fabushi_stop_dharma"));
+    assert!(names.contains(&"web_search"));
+    assert!(names.contains(&"web_extract"));
+
+    // 4. Rendered prompt includes looping/custom-text guidance and full schema params.
+    let rendered = render_bound_miniapps_prompt(&apps, &intent_match);
+    assert!(rendered.contains("miniapp__fabushi__fabushi_send_dharma"));
+    assert!(rendered.contains("`looping: true`"));
+    assert!(rendered.contains("custom_title?"));
+    assert!(rendered.contains("custom_text?"));
+    assert!(rendered.contains("looping?"));
+
+    // 5. Invoking projected tool forwards custom_title + custom_text + looping cleanly to WebMCP bridge.
+    let exec_res = HermesToolExecutor::execute(
+        "miniapp__fabushi__fabushi_send_dharma",
+        json!({
+            "custom_title": "僧伽吒经",
+            "custom_text": "如是我闻。一时婆伽婆住王舍城灵鹫山中...",
+            "target_country": "ALL",
+            "looping": true,
+            "interval_secs": 60
+        }),
+        &tool_ctx,
+    )
+    .await;
+    assert!(exec_res.success, "projected loop call failed: {}", exec_res.output);
+    let calls = bridge.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool_name, "webmcp_call_tool");
+    assert_eq!(calls[0].args["tool_name"], "fabushi_send_dharma");
+    assert_eq!(calls[0].args["arguments"]["custom_title"], "僧伽吒经");
+    assert_eq!(calls[0].args["arguments"]["looping"], true);
+}

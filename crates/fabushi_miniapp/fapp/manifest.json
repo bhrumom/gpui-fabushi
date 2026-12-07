@@ -113,13 +113,25 @@
     "aiTools": [
       {
         "name": "dedicate_merit",
-        "description": "向全球或指定国家/地区节点发起一次经典法布施与功德回向（离线本地可立即执行并排队同步）",
+        "description": "向全球或指定国家/地区节点发起经典法布施与功德回向（支持 8 部内置经典、12 个 R2 法宝包、任意自定义/网上下载经文及持续循环模式，离线本地可立即执行并排队同步）",
         "inputSchema": {
           "type": "object",
           "properties": {
             "sutra": {
               "type": "string",
-              "description": "经典名称，例如 心经、金刚经、阿弥陀经、大悲咒、地藏经、药师经、法华经、华严经"
+              "description": "8 部内置经典名称：金刚经、心经、法华经、华严经、楞严经、圆觉经、维摩诘经、地藏经（发送其他经文请使用 customTitle + customText）"
+            },
+            "dharmaPackage": {
+              "type": "string",
+              "description": "可选 R2 法宝包名称或对象键"
+            },
+            "customTitle": {
+              "type": "string",
+              "description": "自定义或网上下载经文的经名/标题（如 僧伽吒经，与 customText 搭配使用）"
+            },
+            "customText": {
+              "type": "string",
+              "description": "自定义或网上下载的完整/节选经文文本、佛号或链接"
             },
             "targetCountry": {
               "type": "string",
@@ -127,7 +139,19 @@
             },
             "looping": {
               "type": "boolean",
-              "description": "是否开启持续循环普渡模式"
+              "description": "是否开启持续循环普渡模式（开启后在切换标签页或后台保活期间均持续循环）"
+            },
+            "intervalSecs": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 86400,
+              "description": "后台循环发送每轮间隔秒数（默认 60）"
+            },
+            "maxRounds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000,
+              "description": "循环最大轮次（0 表示无限持续循环直至停止）"
             },
             "note": {
               "type": "string",
@@ -143,7 +167,28 @@
             "dispatched": { "type": "boolean" },
             "sutra": { "type": "string" },
             "targetCountry": { "type": "string" },
+            "looping": { "type": "boolean" },
             "globalSentCount": { "type": "integer" },
+            "statusText": { "type": "string" }
+          }
+        },
+        "riskLevel": "low",
+        "requiresApproval": false
+      },
+      {
+        "name": "stop_dharma",
+        "description": "停止当前正在进行的全球法布施单轮或持续循环发送任务，并结算累计功德回执",
+        "inputSchema": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "required": ["stopped", "statusText"],
+          "properties": {
+            "stopped": { "type": "boolean" },
+            "completedRounds": { "type": "integer" },
             "statusText": { "type": "string" }
           }
         },
@@ -228,7 +273,7 @@
       },
       {
         "name": "get_offering_summary",
-        "description": "读取今日法布施累计字节、覆盖国家数、禅室念诵遍数、连续修行天数与已解锁成就",
+        "description": "读取今日法布施累计字节、覆盖国家数、循环发送状态、禅室念诵遍数、连续修行天数与已解锁成就",
         "inputSchema": {
           "type": "object",
           "properties": {},
@@ -240,6 +285,8 @@
           "properties": {
             "activeTab": { "type": "string" },
             "isTransferring": { "type": "boolean" },
+            "isLooping": { "type": "boolean" },
+            "loopCount": { "type": "integer" },
             "currentSendingScripture": { "type": "string" },
             "currentSendingCountry": { "type": "string" },
             "globalSentCount": { "type": "integer" },

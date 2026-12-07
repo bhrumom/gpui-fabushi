@@ -220,6 +220,10 @@ pub fn render_bound_miniapps_prompt(
         "Behavioral contract: When the user's request falls within a bound Mini App's domain, \
          tools, or resources, invoke the corresponding projected `miniapp__*` tool directly \
          instead of fabricating answers in plain text or asking the user to click \"Open\". \
+         When a projected tool supports `looping` or custom text (`custom_text`/`custom_title`) \
+         parameters and the user asks for continuous/background loop execution or custom/downloaded \
+         content, invoke the tool directly with those parameters (e.g. `looping: true`, \
+         `custom_title`, `custom_text`) instead of claiming looping or custom content is unsupported. \
          Never claim a Mini-App action succeeded unless the tool call actually returned success.\n",
     );
 
@@ -462,8 +466,8 @@ fn summarize_schema_params(schema: &Value) -> String {
         .unwrap_or_default();
     let mut keys: Vec<&String> = props.keys().collect();
     keys.sort();
-    let mut parts = Vec::with_capacity(keys.len().min(6));
-    for key in keys.into_iter().take(6) {
+    let mut parts = Vec::with_capacity(keys.len().min(10));
+    for key in keys.into_iter().take(10) {
         let req_mark = if required.contains(key.as_str()) {
             ""
         } else {
@@ -637,5 +641,54 @@ mod tests {
         // Unregister removes cleanly from catalog and BM25 index.
         assert_eq!(catalog.unregister_miniapp("@cafe_bot", "cafe"), 1);
         assert!(catalog.describe("miniapp__cafe__order_coffee").is_none());
+    }
+
+    #[test]
+    fn prompt_renderer_guides_looping_and_custom_text_and_lists_all_schema_params() {
+        let app = BoundMiniAppContext {
+            bot_username: "fabushi_bot".into(),
+            short_name: "fabushi".into(),
+            title: "全球法布施".into(),
+            is_verified_first_party: true,
+            manifest: Some(MiniAppCapabilityManifest {
+                routing_policy: MiniAppRoutingPolicy::PrimaryDomainSurface,
+                domain_keywords: vec!["全球法布施".into(), "循环发送".into()],
+                tools: vec![MiniAppToolSpec {
+                    name: "fabushi_send_dharma".into(),
+                    title: "发起全球法布施".into(),
+                    description: "支持自定义经文与持续循环发送".into(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "custom_text": { "type": "string" },
+                            "custom_title": { "type": "string" },
+                            "dharma_package": { "type": "string" },
+                            "interval_secs": { "type": "integer" },
+                            "looping": { "type": "boolean" },
+                            "max_rounds": { "type": "integer" },
+                            "sutra": { "type": "string", "enum": ["金刚经", "心经"] },
+                            "target_country": { "type": "string" }
+                        }
+                    }),
+                    intents: vec!["循环发送".into(), "发送经文".into()],
+                    ..MiniAppToolSpec::default()
+                }],
+                ..MiniAppCapabilityManifest::default()
+            }),
+            ..BoundMiniAppContext::default()
+        };
+        let intent = match_bound_miniapps_for_turn("你网络上下载僧伽吒经，然后循环发送", &[app.clone()]);
+        assert!(intent.should_activate_miniapp_scene);
+        assert!(intent.requires_tool_grounded_response);
+
+        let prompt = render_bound_miniapps_prompt(&[app], &intent);
+        assert!(prompt.contains("`looping: true`"));
+        assert!(prompt.contains("`custom_text`/`custom_title`"));
+        assert!(prompt.contains("miniapp__fabushi__fabushi_send_dharma"));
+        assert!(prompt.contains("custom_text?"));
+        assert!(prompt.contains("custom_title?"));
+        assert!(prompt.contains("looping?"));
+        assert!(prompt.contains("sutra?: [金刚经|心经]"));
+        assert!(prompt.contains("target_country?"));
     }
 }

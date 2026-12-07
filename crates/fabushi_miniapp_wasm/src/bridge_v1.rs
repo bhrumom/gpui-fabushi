@@ -47,8 +47,13 @@ pub struct OfflineStorageSnapshot {
 
 pub fn build_offering_summary(vm: &ViewModelSnapshot) -> Value {
     let status_text = if vm.is_transferring {
+        let loop_suffix = if vm.is_looping {
+            format!(" · 循环第 {} 轮", vm.loop_count.max(1))
+        } else {
+            String::new()
+        };
         format!(
-            "发送中: 《{}》 → {} · 已传 {}",
+            "发送中: 《{}》 → {}{} · 已传 {}",
             if vm.current_sending_scripture.is_empty() {
                 "经典"
             } else {
@@ -59,6 +64,7 @@ pub fn build_offering_summary(vm: &ViewModelSnapshot) -> Value {
             } else {
                 &vm.current_sending_country
             },
+            loop_suffix,
             vm.global_data_sent_formatted
         )
     } else if vm.is_in_session {
@@ -90,6 +96,7 @@ pub fn build_offering_summary(vm: &ViewModelSnapshot) -> Value {
         "regionSummary": vm.region_summary,
         "countryList": vm.country_list,
         "isLooping": vm.is_looping,
+        "loopCount": vm.loop_count,
         "isInSession": vm.is_in_session,
         "chantCount": vm.chant_count,
         "todayChants": vm.practice_stats.today_count,
@@ -109,7 +116,13 @@ pub fn list_flagship_tools_json() -> Value {
         "tools": [
             {
                 "name": "dedicate_merit",
-                "description": "向全球或指定国家/地区节点发起一次经典法布施与功德回向",
+                "description": "向全球或指定国家/地区节点发起经典、法宝包或任意自定义经文的法布施与持续循环回向",
+                "riskLevel": "low",
+                "requiresApproval": false
+            },
+            {
+                "name": "stop_dharma",
+                "description": "停止当前正在进行的全球法布施单轮或循环发送任务并结算功德回执",
                 "riskLevel": "low",
                 "requiresApproval": false
             },
@@ -127,7 +140,7 @@ pub fn list_flagship_tools_json() -> Value {
             },
             {
                 "name": "get_offering_summary",
-                "description": "读取今日法布施累计字节、覆盖国家数、禅室念诵遍数与成就",
+                "description": "读取今日法布施累计字节、覆盖国家数、循环轮次、禅室念诵遍数与成就",
                 "riskLevel": "low",
                 "requiresApproval": false
             }
@@ -151,6 +164,63 @@ fn resolve_sutra_title(state: &FabushiClientState, raw: &str) -> String {
         }
     }
     cleaned
+}
+
+fn resolve_package_key(state: &FabushiClientState, raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned = clean_sutra_name(trimmed).to_ascii_lowercase();
+    let vm = state.snapshot();
+    vm.dharma_packages
+        .iter()
+        .find(|p| {
+            p.key == trimmed
+                || p.display_name == trimmed
+                || clean_sutra_name(&p.display_name).to_ascii_lowercase() == cleaned
+                || clean_sutra_name(&p.display_name)
+                    .to_ascii_lowercase()
+                    .contains(&cleaned)
+        })
+        .map(|p| (p.key.clone(), p.display_name.clone()))
+}
+
+fn derive_custom_title(explicit: Option<&str>, sutra_hint: Option<&str>, text: &str) -> String {
+    if let Some(t) = explicit.map(clean_sutra_name).filter(|s| !s.is_empty()) {
+        return t;
+    }
+    if let Some(s) = sutra_hint.map(clean_sutra_name).filter(|s| !s.is_empty()) {
+        return s;
+    }
+    let trimmed = text.trim();
+    if let (Some(start), Some(end)) = (trimmed.find('《'), trimmed.find('》')) {
+        if end > start + '《'.len_utf8() {
+            let inner = clean_sutra_name(&trimmed[start + '《'.len_utf8()..end]);
+            if !inner.is_empty() {
+                return inner;
+            }
+        }
+    }
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(24).collect();
+    if head.is_empty() {
+        "自定义经文".to_string()
+    } else if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn cap_preview_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{out}…")
+    } else {
+        out
+    }
 }
 
 fn select_country_code(state: &mut FabushiClientState, raw_code: &str) -> String {
@@ -208,14 +278,63 @@ pub fn invoke_tool(
         "dedicate_merit" | "fabushi_send_dharma" => {
             state.dispatch(UiCommand::SelectTab { tab: AppTab::Home });
             state.dispatch(UiCommand::ActivateDharmaMode);
-            let raw_sutra = args
+            state.dispatch(UiCommand::SetComposerText {
+                text: String::new(),
+            });
+            state.dispatch(UiCommand::ClearSelectedContent);
+
+            let pkg_raw = args
+                .get("dharmaPackage")
+                .or_else(|| args.get("dharma_package"))
+                .or_else(|| args.get("package"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let custom_text_raw = args
+                .get("customText")
+                .or_else(|| args.get("custom_text"))
+                .or_else(|| args.get("text"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let custom_title_raw = args
+                .get("customTitle")
+                .or_else(|| args.get("custom_title"))
+                .or_else(|| args.get("title"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let sutra_raw = args
                 .get("sutra")
                 .and_then(|v| v.as_str())
-                .unwrap_or("心经");
-            let sutra = resolve_sutra_title(state, raw_sutra);
-            state.dispatch(UiCommand::SelectDharmaSutra {
-                title: sutra.clone(),
-            });
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let content_label = if let Some(pkg_q) = pkg_raw {
+                let (key, display_name) = resolve_package_key(state, pkg_q)
+                    .ok_or_else(|| format!("未找到 R2 法宝包「{pkg_q}」"))?;
+                state.dispatch(UiCommand::SelectDharmaPackage { key });
+                display_name
+            } else if let Some(custom_text) = custom_text_raw {
+                let title = derive_custom_title(custom_title_raw, sutra_raw, custom_text);
+                let byte_len = custom_text.len() as u64;
+                state.dispatch(UiCommand::AttachCustomFile {
+                    name: title.clone(),
+                    size_bytes: byte_len,
+                    preview_text: Some(cap_preview_chars(custom_text, 4096)),
+                });
+                title
+            } else {
+                let sutra = resolve_sutra_title(state, sutra_raw.unwrap_or("心经"));
+                state.dispatch(UiCommand::SelectDharmaSutra {
+                    title: sutra.clone(),
+                });
+                if state.selected_content.is_none() {
+                    return Err(format!("未找到内置经典「{sutra}」，请改用 customText + customTitle 发送自定义经文"));
+                }
+                sutra
+            };
+
             let target_code = if let Some(code) = args
                 .get("targetCountry")
                 .or_else(|| args.get("target_country"))
@@ -232,28 +351,40 @@ pub fn invoke_tool(
                     state.dispatch(UiCommand::ToggleLooping);
                 }
             }
-            if let Some(note) = args.get("note").and_then(|v| v.as_str()) {
-                if !note.trim().is_empty() {
-                    state.dispatch(UiCommand::SetComposerText {
-                        text: note.trim().to_string(),
-                    });
+            if custom_text_raw.is_none() {
+                if let Some(note) = args.get("note").and_then(|v| v.as_str()) {
+                    if !note.trim().is_empty() && state.selected_content.is_none() {
+                        state.dispatch(UiCommand::SetComposerText {
+                            text: note.trim().to_string(),
+                        });
+                    }
                 }
             }
             state.dispatch(UiCommand::SubmitComposer);
             let vm = state.snapshot();
             let summary = build_offering_summary(&vm);
             Ok(json!({
-                "dispatched": true,
-                "sutra": sutra,
+                "dispatched": vm.is_transferring,
+                "sutra": content_label,
                 "targetCountry": target_code,
+                "looping": vm.is_looping,
                 "globalSentCount": vm.global_sent_count,
                 "statusText": summary["statusText"],
                 "summary": summary
             }))
         }
-        "fabushi_stop_dharma" => {
+        "stop_dharma" | "fabushi_stop_dharma" => {
+            let was_transferring = state.is_transferring;
+            let completed_rounds = state.loop_count;
             state.dispatch(UiCommand::StopTransfer);
-            Ok(build_offering_summary(&state.snapshot()))
+            let vm = state.snapshot();
+            let summary = build_offering_summary(&vm);
+            Ok(json!({
+                "stopped": was_transferring,
+                "completedRounds": completed_rounds,
+                "statusText": summary["statusText"],
+                "summary": summary
+            }))
         }
         "open_zen_room" => {
             state.dispatch(UiCommand::SelectTab {
@@ -535,7 +666,7 @@ pub fn export_ui_schema(vm: &ViewModelSnapshot, surface: &str) -> Value {
                     "kind": "Select",
                     "label": "法宝经典",
                     "value": active_sutra,
-                    "options": ["心经", "金刚经", "法华经", "华严经", "楞严经", "圆觉经", "地藏经", "药师经"]
+                    "options": ["心经", "金刚经", "法华经", "华严经", "楞严经", "圆觉经", "维摩诘经", "地藏经"]
                 },
                 {
                     "id": "chant_count",
@@ -598,4 +729,49 @@ pub fn hydrate_storage_state(
         online_global_sending_count: 1,
         online_zen_room_count: 1,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedicate_merit_supports_custom_sutra_loop_and_stop_dharma() {
+        let mut st = FabushiClientState::new(10_000.0);
+        let res = invoke_tool(
+            &mut st,
+            ToolInvocationRequest {
+                tool: "dedicate_merit".to_string(),
+                args: json!({
+                    "customTitle": "《僧伽吒经》",
+                    "customText": "如是我闻。一时婆伽婆住王舍城灵鹫山中，共大比丘众六万二千人俱。",
+                    "targetCountry": "CN",
+                    "looping": true
+                }),
+            },
+        )
+        .expect("custom sutra loop invoke");
+        assert_eq!(res["dispatched"], true);
+        assert_eq!(res["sutra"], "僧伽吒经");
+        assert_eq!(res["looping"], true);
+        assert!(st.is_transferring);
+        assert_eq!(st.current_sending_scripture, "僧伽吒经");
+
+        let stopped = invoke_tool(
+            &mut st,
+            ToolInvocationRequest {
+                tool: "stop_dharma".to_string(),
+                args: json!({}),
+            },
+        )
+        .expect("stop_dharma");
+        assert_eq!(stopped["stopped"], true);
+        assert!(!st.is_transferring);
+
+        let listed = list_flagship_tools_json();
+        assert_eq!(listed["tools"].as_array().unwrap().len(), 5);
+        let ui = export_ui_schema(&st.snapshot(), "main");
+        assert!(!ui.to_string().contains("药师经"));
+        assert!(ui.to_string().contains("维摩诘经"));
+    }
 }

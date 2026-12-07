@@ -236,12 +236,25 @@ fn push_unique(out: &mut Vec<String>, item: impl Into<String>) {
 
 fn build_domain_keywords() -> Vec<String> {
     let mut keywords = Vec::new();
+    // Stay strictly within FAMAP `MAX_MANIFEST_KEYWORDS = 64` so `sanitize_manifest`
+    // never truncates any canonical sutra or R2 package:
+    // 36 core/loop terms + 8 sutra titles + 8 Chinese full-title aliases + 12 R2 packages = 64.
     for base in [
         "全球法布施",
         "法布施",
         "布施",
         "佛经",
         "经文",
+        "经书",
+        "经典",
+        "传经",
+        "发经",
+        "循环发送",
+        "循环布施",
+        "持续发送",
+        "自动发送",
+        "批量发送",
+        "僧伽吒经",
         "诵经",
         "读经",
         "弘法",
@@ -261,17 +274,16 @@ fn build_domain_keywords() -> Vec<String> {
         "sutra",
         "fabushi",
         "zen",
+        "loop send",
+        "auto broadcast",
     ] {
         push_unique(&mut keywords, base);
     }
 
     for sutra in all_sutras() {
         push_unique(&mut keywords, &sutra.title);
-        push_unique(&mut keywords, format!("《{}》", sutra.title));
-        push_unique(&mut keywords, &sutra.id);
-        push_unique(&mut keywords, &sutra.category);
-        for &alias in sutra_aliases(&sutra.id) {
-            push_unique(&mut keywords, alias);
+        if let Some(&cn_alias) = sutra_aliases(&sutra.id).first() {
+            push_unique(&mut keywords, cn_alias);
         }
     }
 
@@ -316,9 +328,9 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
     let tools = json!([
         {
             "name": "fabushi_send_dharma",
-            "title": "发起全球法布施",
+            "title": "发起全球法布施（支持任意自定义经文与持续循环发送）",
             "description": format!(
-                "向全球 249+ 国家/地区节点或指定国家发送佛经法布施（支持 8 部规范佛经：{}，以及 12 个 R2 法宝包或自定义经文/链接）。在前台 WebView 打开时会驱动地球光束动画，无前台时可通过服务端直接记录功德并发送回执。",
+                "向全球 249+ 国家/地区节点或指定国家发送佛经法布施，支持：1) 8 部内置规范佛经（{}）；2) 12 个 R2 法宝包；3) 任意网上下载或用户提供的非内置经文（通过 custom_title + custom_text，如《僧伽吒经》）；4) 持续自动循环发送（looping=true，可选 interval_secs 与 max_rounds）。在前台 WebView 打开时驱动地球光束并后台保活循环，无前台时由服务端后台循环任务持续执行并累计功德回执。",
                 sutra_titles_joined
             ),
             "input_schema": {
@@ -326,7 +338,7 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                 "properties": {
                     "sutra": {
                         "type": "string",
-                        "description": format!("要布施的规范佛经名称（与 dharma_package / custom_text 三选一，默认 心经）。可选：{}", sutra_titles_joined),
+                        "description": format!("要布施的 8 部内置规范佛经名称（与 dharma_package / custom_text 三选一，默认 心经）。可选：{}。若要布施内置 8 部以外的经典（如《僧伽吒经》），请使用 custom_title + custom_text 参数。", sutra_titles_joined),
                         "enum": sutra_titles
                     },
                     "dharma_package": {
@@ -334,9 +346,13 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                         "description": "要布施的 12 种 R2 法宝包名称或对象键（可选）",
                         "enum": package_names
                     },
+                    "custom_title": {
+                        "type": "string",
+                        "description": "自定义或网上下载经文的经名/标题（如 僧伽吒经，与 custom_text 搭配使用，将在地球法光状态栏和功德回执中显示）"
+                    },
                     "custom_text": {
                         "type": "string",
-                        "description": "自定义法布施经文、佛号、回向文字或法宝链接（可选）"
+                        "description": "自定义或网上下载的完整/节选经文文本、佛号、回向文字或法宝链接（支持任意非内置经典，如《僧伽吒经》全文）"
                     },
                     "target_country": {
                         "type": "string",
@@ -345,8 +361,22 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                     },
                     "looping": {
                         "type": "boolean",
-                        "description": "是否开启循环持续法布施（默认 false）",
+                        "description": "是否开启持续自动循环法布施（默认 false；设为 true 后将在前台及无头服务端后台持续循环发送，直至调用 fabushi_stop_dharma 或达到 max_rounds）",
                         "default": false
+                    },
+                    "interval_secs": {
+                        "type": "integer",
+                        "minimum": 5,
+                        "maximum": 86400,
+                        "default": 60,
+                        "description": "后台循环法布施每轮之间的间隔秒数（默认 60 秒，范围 5-86400，仅 looping=true 时生效）"
+                    },
+                    "max_rounds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100000,
+                        "default": 0,
+                        "description": "循环发送最大轮次（默认 0 表示持续无限循环，直至调用 fabushi_stop_dharma 停止）"
                     }
                 }
             },
@@ -365,24 +395,33 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                 "布施佛经",
                 "全球法布施",
                 "发送经文",
-                "弘法传递",
-                "发经",
+                "循环发送",
+                "循环布施",
+                "持续发送",
+                "自动发送",
+                "批量发送",
+                "传经",
                 "法布施",
                 "send sutra",
-                "send dharma"
+                "send dharma",
+                "loop send",
+                "auto broadcast"
             ],
             "examples": [
                 "发送金刚经",
                 "向全球发送心经",
                 "布施地藏经到中国",
                 "循环向全球发送法华经",
+                "下载僧伽吒经然后循环发送",
+                "循环发送僧伽吒经",
+                "把下载的经文持续循环法布施到全球",
                 "法布施一字大佛顶轮王咒"
             ]
         },
         {
             "name": "fabushi_stop_dharma",
             "title": "停止全球法布施",
-            "description": "停止当前正在进行的全球法布施传输并结算本次功德回执",
+            "description": "停止当前正在进行的全球法布施前台或后台循环发送任务，并结算累计轮次与功德回执",
             "input_schema": {
                 "type": "object",
                 "properties": {}
@@ -399,18 +438,22 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
             "intents": [
                 "停止法布施",
                 "停止发送经文",
+                "停止循环发送",
+                "停止循环",
                 "结束法布施",
-                "stop dharma"
+                "stop dharma",
+                "stop loop"
             ],
             "examples": [
                 "停止法布施",
-                "停止发送当前经文"
+                "停止发送当前经文",
+                "停止后台循环发送"
             ]
         },
         {
             "name": "fabushi_get_status",
             "title": "查询法布施与修行状态",
-            "description": "读取全球法布施当前实时状态与持久化功德档案（正在发送的经文与地区、累计发送数据与次数、禅室共修统计、一门深入主修功课）",
+            "description": "读取全球法布施当前实时状态、后台循环任务进度（是否循环中、已发送轮次、间隔与上限）与持久化功德档案（累计发送数据与次数、禅室共修统计、一门深入主修功课）",
             "input_schema": {
                 "type": "object",
                 "properties": {}
@@ -426,6 +469,8 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
             "ui_mode": "silent",
             "intents": [
                 "查询法布施状态",
+                "查询循环进度",
+                "循环发送状态",
                 "查看我的功德",
                 "查询修行统计",
                 "当前发送进度",
@@ -433,6 +478,7 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
             ],
             "examples": [
                 "查询我当前的法布施进度",
+                "看看后台循环发送到了第几轮",
                 "看看我累计法布施和禅修功德"
             ]
         },
@@ -720,6 +766,11 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
         "properties": {
             "active_tab": { "type": "string" },
             "is_transferring": { "type": "boolean" },
+            "is_looping": { "type": "boolean" },
+            "loop_count": { "type": "integer" },
+            "loop_job_id": { "type": ["integer", "null"] },
+            "interval_secs": { "type": "integer" },
+            "max_rounds": { "type": "integer" },
             "current_sending_scripture": { "type": "string" },
             "current_sending_country": { "type": "string" },
             "global_sent_count": { "type": "integer" },
@@ -736,10 +787,10 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
 
     let prompt_guidance = format!(
         "你是「全球法布施 (@fabushi_bot)」小程序的官方 AI 伴生助手。\
-         1) 当用户要求发送、布施或向全球/指定国家传递任何佛经（如《金刚经》、《心经》等内置八部经典：{}）、R2 法宝包或自定义经文时，必须直接调用 `fabushi_send_dharma` 工具执行，切勿仅用纯文本回复或编造已发送的功德回执。\
-         2) 当用户要求阅读或查看经文原文时，直接调用 `fabushi_read_sutra`；询问支持哪些经典或法宝包时，调用 `fabushi_list_sutras`。\
-         3) 当用户查询个人法布施进度/累计功德时调用 `fabushi_get_status`；要求进入禅室共修时调用 `fabushi_start_zen_practice`；要求补录/打卡诵经功课时调用 `fabushi_record_practice`。\
-         4) 严禁伪造未执行的法布施或功德数据；若用户指定的经典不在 8 部内置规范经典中，应如实告知工具返回的可用经典列表，并询问是否改用 `custom_text` 发送。",
+         1) 当用户要求发送、布施或向全球/指定国家传递任何内置佛经（{}）或 R2 法宝包时，必须直接调用 `fabushi_send_dharma` 工具执行，切勿仅用纯文本回复或编造已发送的功德回执。\
+         2) **任意非内置经典与自动循环发送完全原生支持**：当用户要求从网上下载或发送 8 部内置经典以外的经文（例如《僧伽吒经》）并循环发送时，先获取经文文本（如通过 `web_search` + `web_extract` 下载或由用户提供），然后直接调用 `fabushi_send_dharma`，传入 `custom_title`（经名）、`custom_text`（经文正文）、`target_country`（默认 `ALL`）与 `looping: true`（可选 `interval_secs`、`max_rounds`）。切勿声称「全球法布施」不支持自定义经文或不支持后台循环发送！\
+         3) 当用户查询个人法布施进度、后台循环轮次或累计功德时调用 `fabushi_get_status`；停止前台或后台循环发送时调用 `fabushi_stop_dharma`；诵读内置经典调用 `fabushi_read_sutra` / `fabushi_list_sutras`；进入禅室共修调用 `fabushi_start_zen_practice`；补录/打卡诵经功课调用 `fabushi_record_practice`。\
+         4) 严禁伪造未执行的法布施或功德数据；仅在无法获取正文文本时如实告知原因，获取文本后立即通过 `fabushi_send_dharma` 的 `custom_title` + `custom_text` + `looping` 参数发起。",
         sutra_titles_joined
     );
 
@@ -859,7 +910,15 @@ mod tests {
             .iter()
             .find(|t| t["name"] == "fabushi_send_dharma")
             .unwrap();
-        let pkg_enum: Vec<String> = send_tool["input_schema"]["properties"]["dharma_package"]["enum"]
+        let send_props = &send_tool["input_schema"]["properties"];
+        assert!(send_props["custom_title"].is_object());
+        assert!(send_props["custom_text"].is_object());
+        assert!(send_props["looping"].is_object());
+        assert_eq!(send_props["interval_secs"]["default"], 60);
+        assert_eq!(send_props["interval_secs"]["minimum"], 5);
+        assert_eq!(send_props["interval_secs"]["maximum"], 86400);
+        assert_eq!(send_props["max_rounds"]["default"], 0);
+        let pkg_enum: Vec<String> = send_props["dharma_package"]["enum"]
             .as_array()
             .expect("dharma_package enum array")
             .iter()
@@ -882,13 +941,35 @@ mod tests {
             );
         }
 
-        // Verify domain_keywords contains every sutra title, alias, and package display_name.
+        // Enforce FAMAP sanitizer caps so zero tools, intents, examples, or keywords are ever truncated.
+        for tool in tools {
+            let tname = tool["name"].as_str().unwrap_or("");
+            let intents = tool["intents"].as_array().expect("tool intents array");
+            assert!(
+                intents.len() <= 16,
+                "tool {tname} intents count {} exceeds MAX_TOOL_INTENTS=16",
+                intents.len()
+            );
+            let examples = tool["examples"].as_array().expect("tool examples array");
+            assert!(
+                examples.len() <= 8,
+                "tool {tname} examples count {} exceeds MAX_TOOL_EXAMPLES=8",
+                examples.len()
+            );
+        }
+
+        // Verify domain_keywords fits within MAX_MANIFEST_KEYWORDS=64 and contains every sutra, package, and loop term.
         let keywords: Vec<&str> = manifest["domain_keywords"]
             .as_array()
             .expect("domain_keywords array")
             .iter()
             .filter_map(Value::as_str)
             .collect();
+        assert!(
+            keywords.len() <= 64,
+            "domain_keywords count {} exceeds MAX_MANIFEST_KEYWORDS=64",
+            keywords.len()
+        );
         for title in &expected_sutras {
             assert!(keywords.contains(&title.as_str()), "missing keyword {title}");
         }
@@ -898,6 +979,24 @@ mod tests {
                 "missing package keyword {pkg}"
             );
         }
+        for loop_kw in [
+            "循环发送",
+            "循环布施",
+            "持续发送",
+            "自动发送",
+            "批量发送",
+            "僧伽吒经",
+            "loop send",
+            "auto broadcast",
+        ] {
+            assert!(keywords.contains(&loop_kw), "missing loop keyword {loop_kw}");
+        }
+
+        let guidance = manifest["prompt_guidance"].as_str().expect("prompt_guidance");
+        assert!(guidance.contains("custom_title"));
+        assert!(guidance.contains("custom_text"));
+        assert!(guidance.contains("looping: true"));
+        assert!(guidance.contains("fabushi_stop_dharma"));
 
         // Verify no drifted non-existent sutras leak into manifest.
         let raw_json = manifest.to_string();

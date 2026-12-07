@@ -1764,15 +1764,15 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "web_search",
             ToolsetId::Web,
-            "Search the web via DuckDuckGo, SearXNG, Tavily, Perplexity, or Brave Search.",
-            json!({"type": "object", "properties": {"query": {"type": "string"}, "provider": {"type": "string", "enum": ["duckduckgo", "searxng", "tavily", "perplexity", "brave"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 20}, "endpoint_url": {"type": "string"}}, "required": ["query"]}),
+            "Search the web with zero-config multi-engine fallback (default 'auto': DuckDuckGo HTML/Lite, Bing, Wikimedia/Wikisource, plus Tavily/Brave/Perplexity/SearXNG when configured). Omit 'provider' or pass 'auto' unless you specifically need one engine.",
+            json!({"type": "object", "properties": {"query": {"type": "string"}, "provider": {"type": "string", "enum": ["auto", "duckduckgo", "bing", "wikimedia", "searxng", "tavily", "perplexity", "brave"], "description": "Optional search engine (defaults to 'auto' zero-config multi-engine cascade; API-key providers automatically fall back to keyless engines if unconfigured)."}, "limit": {"type": "integer", "minimum": 1, "maximum": 20}, "endpoint_url": {"type": "string"}}, "required": ["query"]}),
             ToolRiskLevel::Low,
             true,
         ),
         HermesToolSpec::new(
             "web_extract",
             ToolsetId::Web,
-            "Fetch a web page and extract clean Markdown content with prompt-injection scanning.",
+            "Fetch a web page or plain-text document (auto-decoding UTF-8, GBK/GB18030, Big5, and HTML entities) and extract clean Markdown up to 512K chars with prompt-injection scanning.",
             json!({"type": "object", "properties": {"url": {"type": "string"}, "max_chars": {"type": "integer"}, "include_links": {"type": "boolean"}}, "required": ["url"]}),
             ToolRiskLevel::Low,
             true,
@@ -2902,6 +2902,11 @@ impl HermesToolExecutor {
         let resolved_spec = find_tool_spec(spec_name).or_else(|| {
             if normalized_alias == "shell" {
                 find_tool_spec("shell").or_else(|| find_tool_spec("terminal"))
+            } else if matches!(
+                spec_name.trim().to_ascii_lowercase().as_str(),
+                "web_fetch" | "webfetch"
+            ) {
+                find_tool_spec("web_extract")
             } else if normalized_alias != spec_name {
                 find_tool_spec(&normalized_alias)
             } else {

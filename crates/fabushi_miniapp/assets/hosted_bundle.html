@@ -604,6 +604,8 @@
 
   const segPill = (mode, can3d, cmdType, isZen) => h('div', { class: 'seg' + (isZen ? ' zen-seg' : '') }, ['two_d', 'three_d'].map(m => h('button', { class: mode === m ? 'on' : '', 'data-mode': m, text: (m === 'three_d' && !can3d ? '🔒 ' : '') + (m === 'two_d' ? '2D' : '3D'), onClick: () => dispatch({ type: cmdType, mode: m }) })));
 
+  let activeLoopMaxRounds = 0, activeLoopIntervalSecs = 0;
+
   const snapshotSummary = () => {
     if (!lastVm) {
       if (bootError) return { ok: false, boot_error: bootError, status_text: 'WASM 加载失败: ' + bootError };
@@ -611,7 +613,10 @@
     }
     let status_text = '';
     if (lastVm.is_transferring) {
-      status_text = `发送中: 《${lastVm.current_sending_scripture || '经典'}》 → ${lastVm.current_sending_country || 'ALL'} · 已传 ${lastVm.global_data_sent_formatted || '0 B'}`;
+      const loopTag = lastVm.is_looping
+        ? ` · 循环第 ${lastVm.loop_count || 1} 轮${activeLoopMaxRounds > 0 ? '/' + activeLoopMaxRounds : ''}`
+        : '';
+      status_text = `发送中: 《${lastVm.current_sending_scripture || '经典'}》 → ${lastVm.current_sending_country || 'ALL'}${loopTag} · 已传 ${lastVm.global_data_sent_formatted || '0 B'}`;
     } else if (lastVm.is_in_session) {
       status_text = `禅室共修进行中 · 念诵 ${lastVm.chant_count || 0} 遍`;
     } else if (lastVm.global_data_sent_formatted && lastVm.global_sent_count > 0) {
@@ -624,6 +629,14 @@
       activeTab: lastVm.active_tab,
       is_transferring: lastVm.is_transferring,
       isTransferring: lastVm.is_transferring,
+      is_looping: !!lastVm.is_looping,
+      isLooping: !!lastVm.is_looping,
+      loop_count: lastVm.loop_count || 0,
+      loopCount: lastVm.loop_count || 0,
+      max_rounds: activeLoopMaxRounds,
+      maxRounds: activeLoopMaxRounds,
+      interval_secs: activeLoopIntervalSecs,
+      intervalSecs: activeLoopIntervalSecs,
       current_sending_scripture: lastVm.current_sending_scripture,
       currentSendingScripture: lastVm.current_sending_scripture,
       current_sending_country: lastVm.current_sending_country,
@@ -651,11 +664,19 @@
 
   let lastReportedStatus = '', lastStatusPushAt = 0;
   function syncLiveMetrics(vm) {
+    if (vm && vm.is_transferring && vm.is_looping && activeLoopMaxRounds > 0 && vm.loop_count > activeLoopMaxRounds) {
+      activeLoopMaxRounds = 0;
+      activeLoopIntervalSecs = 0;
+      setTimeout(() => { if (wasm && lastVm && lastVm.is_transferring) dispatch({ type: 'stop_transfer' }); }, 0);
+    } else if (vm && !vm.is_transferring && (activeLoopMaxRounds > 0 || activeLoopIntervalSecs > 0)) {
+      activeLoopMaxRounds = 0;
+      activeLoopIntervalSecs = 0;
+    }
     const byId = id => document.getElementById(id), s = vm.strings;
     const oh = byId('online-home-pill'); if (oh) oh.textContent = isOfflineFappMode() ? `🪷 离线禅境 · ${vm.global_sent_count} 国` : `${s.online_global_prefix} ${vm.online_global_sending_count}`;
     const xt = byId('xfer-title'); if (xt) xt.textContent = `${vm.is_current_material_completed ? '已完成' : '正在发送'}《${vm.current_sending_scripture}》`;
     const xs = byId('xfer-stat'); if (xs) xs.textContent = `${vm.global_sent_count} 国 · ${vm.global_data_sent_formatted}`;
-    const xb = byId('xfer-sub'); if (xb) xb.textContent = `发送到 ${vm.current_sending_country}${vm.is_looping ? ` · 第 ${vm.loop_count} 轮` : ''}${vm.is_field_energy_mode ? ` · 场能 ${vm.field_broadcast_count}` : ''}${vm.is_local_loopback_enabled ? ` · 转经轮 ${vm.loopback_count}` : ''}`;
+    const xb = byId('xfer-sub'); if (xb) xb.textContent = `发送到 ${vm.current_sending_country}${vm.is_looping ? ` · 第 ${vm.loop_count} 轮${activeLoopMaxRounds > 0 ? '/' + activeLoopMaxRounds : ''}` : ''}${vm.is_field_energy_mode ? ` · 场能 ${vm.field_broadcast_count}` : ''}${vm.is_local_loopback_enabled ? ` · 转经轮 ${vm.loopback_count}` : ''}`;
     const xp = byId('xfer-prog-bar'); if (xp) xp.style.width = `${Math.round(vm.current_country_progress * 100)}%`;
     const oz = byId('online-zen-pill'); if (oz) oz.textContent = `🧘 ${vm.online_zen_room_count}`;
     const zt = byId('zen-timer'); if (zt) zt.textContent = `⏱ ${vm.session_duration_formatted}`;
@@ -917,34 +938,259 @@
     return lastVm;
   };
 
-  function runDharmaOffering({ sutra, targetCountry, target_country, looping, note } = {}) {
+  function deriveCustomTitle(explicitTitle, sutraHint, text) {
+    const cleanExplicit = normalizeScripture(explicitTitle || '');
+    if (cleanExplicit) return cleanExplicit;
+    const cleanSutra = normalizeScripture(sutraHint || '');
+    if (cleanSutra) return cleanSutra;
+    const trimmed = String(text || '').trim();
+    if (/^https?:\/\//i.test(trimmed)) {
+      return trimmed.length > 60 ? trimmed.slice(0, 60) + '…' : trimmed;
+    }
+    const m = trimmed.slice(0, 120).match(/《([^《》]{1,40})》/);
+    if (m && m[1]) {
+      const inner = normalizeScripture(m[1]);
+      if (inner) return inner;
+    }
+    return trimmed.length > 36 ? trimmed.slice(0, 36) + '…' : (trimmed || '自定义经文');
+  }
+
+  async function executeSendDharma(rawArgs = {}) {
+    await ensureReady();
+    const {
+      sutra,
+      dharma_package,
+      dharmaPackage,
+      package: pkgAlias,
+      custom_title,
+      customTitle,
+      title,
+      custom_text,
+      customText,
+      text,
+      url,
+      target_country,
+      targetCountry,
+      looping,
+      interval_secs,
+      intervalSecs,
+      max_rounds,
+      maxRounds,
+      note,
+    } = rawArgs || {};
+
+    const availableSutras = (lastVm.sutras || []).map(su => su.title);
+    const availablePackages = (lastVm.dharma_packages || []).map(p => p.display_name);
+
+    let matchedSutra = null;
+    let matchedPkg = null;
+    let cleanCustom = '';
+    let resolvedCustomTitle = '';
+
+    const pkgArg = dharma_package != null ? dharma_package : (dharmaPackage != null ? dharmaPackage : pkgAlias);
+    const customTextArg = custom_text != null ? custom_text : (customText != null ? customText : (text != null ? text : url));
+    const customTitleArg = custom_title != null ? custom_title : (customTitle != null ? customTitle : title);
+    const targetArg = target_country != null ? target_country : targetCountry;
+
+    const hasPkg = pkgArg != null && String(pkgArg).trim() !== '';
+    const hasCustom = customTextArg != null && String(customTextArg).trim() !== '';
+    const hasSutra = sutra != null && String(sutra).trim() !== '';
+
+    if (hasPkg) {
+      matchedPkg = matchDharmaPackage(pkgArg);
+      if (!matchedPkg) {
+        return {
+          ok: false,
+          dispatched: false,
+          error: `未找到该法宝包: ${String(pkgArg)}`,
+          available_packages: availablePackages,
+          summary: `未找到 R2 法宝包「${String(pkgArg)}」`,
+          state_summary: snapshotSummary(),
+        };
+      }
+    } else if (hasCustom) {
+      cleanCustom = String(customTextArg).trim();
+      resolvedCustomTitle = deriveCustomTitle(customTitleArg, hasSutra ? sutra : '', cleanCustom);
+    } else if (hasSutra) {
+      matchedSutra = matchSutra(sutra);
+      if (!matchedSutra) {
+        return {
+          ok: false,
+          dispatched: false,
+          error: `未找到该经典: ${String(sutra)}`,
+          available_sutras: availableSutras,
+          summary: `未找到经典「${String(sutra)}」。全球法布施内置 8 部规范佛经：${availableSutras.join('、')}；如需发送其他经典（如《僧伽吒经》），请改用 custom_title + custom_text 传入经名与正文。`,
+          state_summary: snapshotSummary(),
+        };
+      }
+    } else if (note != null && String(note).trim() !== '') {
+      cleanCustom = String(note).trim();
+      resolvedCustomTitle = deriveCustomTitle(customTitleArg, '', cleanCustom);
+    } else {
+      matchedSutra = matchSutra('心经') || (lastVm.sutras || [])[0] || null;
+      if (!matchedSutra) {
+        return {
+          ok: false,
+          dispatched: false,
+          error: '未找到可用的规范佛经目录',
+          available_sutras: availableSutras,
+          summary: '未找到可用的规范佛经目录',
+          state_summary: snapshotSummary(),
+        };
+      }
+    }
+
+    const targetRes = resolveTargetCountries(targetArg);
+    if (!targetRes.ok) {
+      return {
+        ok: false,
+        dispatched: false,
+        error: targetRes.error,
+        summary: targetRes.error,
+        state_summary: snapshotSummary(),
+      };
+    }
+
     dispatch({ type: 'select_tab', tab: 'home' });
     dispatch({ type: 'activate_dharma_mode' });
-    const cleanSutra = String(sutra || '心经').replace(/[《》\s]/g, '').trim();
-    const found = (lastVm.sutras || []).find(su => su.title === cleanSutra || su.title.includes(cleanSutra) || cleanSutra.includes(su.title));
-    const finalSutra = found ? found.title : cleanSutra;
-    dispatch({ type: 'select_dharma_sutra', title: finalSutra });
-    const rawTarget = targetCountry || target_country;
-    if (rawTarget) {
-      const code = String(rawTarget).trim().toUpperCase();
-      if (code === 'ALL') dispatch({ type: 'toggle_region_all', selected: true });
-      else dispatch({ type: 'apply_region_selection', country_codes: [code], field_energy: !!lastVm.is_field_energy_mode, local_loopback: !!lastVm.is_local_loopback_enabled });
-    } else if (!lastVm.country_list || !lastVm.country_list.length) {
-      dispatch({ type: 'toggle_region_all', selected: true });
+    dispatch({ type: 'set_composer_text', text: '' });
+    dispatch({ type: 'clear_selected_content' });
+
+    let contentLabel = '';
+    let contentBytes = 0;
+    if (matchedPkg) {
+      dispatch({ type: 'select_dharma_package', key: matchedPkg.key });
+      contentLabel = matchedPkg.display_name;
+      contentBytes = matchedPkg.size_bytes || 0;
+    } else if (cleanCustom) {
+      contentLabel = resolvedCustomTitle;
+      contentBytes = enc.encode(cleanCustom).length;
+      const previewCap = cleanCustom.length > 4096 ? cleanCustom.slice(0, 4096) + '…' : cleanCustom;
+      dispatch({
+        type: 'attach_custom_file',
+        name: contentLabel,
+        size_bytes: Math.max(contentBytes, 256),
+        preview_text: previewCap,
+      });
+    } else {
+      dispatch({ type: 'select_dharma_sutra', title: matchedSutra.title });
+      contentLabel = matchedSutra.title;
+      contentBytes = enc.encode(matchedSutra.content || '').length;
     }
-    if (typeof looping === 'boolean' && lastVm.is_looping !== looping) dispatch({ type: 'toggle_looping' });
-    if (note && String(note).trim()) dispatch({ type: 'set_composer_text', text: String(note).trim() });
+
+    // Use idempotent `apply_region_selection` instead of `toggle_region_country` so repeating e.g. "CN" never unselects it.
+    const targetCodes = targetRes.codes || ((lastVm.country_list && lastVm.country_list.length) ? lastVm.country_list.slice() : ['ALL']);
+    dispatch({
+      type: 'apply_region_selection',
+      country_codes: targetCodes,
+      field_energy: !!lastVm.is_field_energy_mode,
+      local_loopback: !!lastVm.is_local_loopback_enabled,
+    });
+
+    if (typeof looping === 'boolean' && lastVm.is_looping !== looping) {
+      dispatch({ type: 'toggle_looping' });
+    }
+
+    const rawMaxRounds = max_rounds != null ? max_rounds : maxRounds;
+    const rawInterval = interval_secs != null ? interval_secs : intervalSecs;
+    activeLoopMaxRounds = (lastVm.is_looping && Number(rawMaxRounds) > 0)
+      ? Math.min(100000, Math.round(Number(rawMaxRounds)))
+      : 0;
+    activeLoopIntervalSecs = (lastVm.is_looping && Number(rawInterval) > 0)
+      ? Math.max(5, Math.min(86400, Math.round(Number(rawInterval))))
+      : 0;
+
     dispatch({ type: 'submit_composer' });
-    return { dispatched: true, sutra: finalSutra, targetCountry: (rawTarget || 'ALL').toUpperCase(), status: snapshotSummary() };
+
+    const snap = snapshotSummary();
+    if (!lastVm || !lastVm.is_transferring) {
+      activeLoopMaxRounds = 0;
+      activeLoopIntervalSecs = 0;
+      const errMsg = (lastVm && lastVm.toast_message) || '法布施未能启动，请检查经典与地区配置';
+      return {
+        ok: false,
+        dispatched: false,
+        error: errMsg,
+        summary: errMsg,
+        state_summary: snap,
+      };
+    }
+
+    const resolvedTarget = targetCodes.join(',');
+    const loopLabel = lastVm.is_looping
+      ? (activeLoopMaxRounds > 0 ? `（循环模式 · 上限 ${activeLoopMaxRounds} 轮）` : '（持续循环模式）')
+      : '';
+    const summary = `已启动全球法布施：《${contentLabel}》 → ${lastVm.region_summary || resolvedTarget}${loopLabel}`;
+    return {
+      ok: true,
+      dispatched: true,
+      sutra: matchedSutra ? matchedSutra.title : contentLabel,
+      dharma_package: matchedPkg ? matchedPkg.display_name : null,
+      custom_title: cleanCustom ? contentLabel : null,
+      content_title: contentLabel,
+      bytes_size: contentBytes,
+      target_country: resolvedTarget,
+      targetCountry: resolvedTarget,
+      looping: !!lastVm.is_looping,
+      max_rounds: activeLoopMaxRounds,
+      interval_secs: activeLoopIntervalSecs,
+      globalSentCount: lastVm.global_sent_count || 0,
+      statusText: (snap && snap.status_text) || summary,
+      summary,
+      state_summary: snap,
+      status: snap,
+    };
+  }
+
+  async function executeStopDharma() {
+    await ensureReady();
+    const wasTransferring = !!lastVm.is_transferring;
+    const prevScripture = lastVm.current_sending_scripture || '';
+    const prevRounds = lastVm.loop_count || 0;
+    activeLoopMaxRounds = 0;
+    activeLoopIntervalSecs = 0;
+    dispatch({ type: 'stop_transfer' });
+    const snap = snapshotSummary();
+    const summary = wasTransferring
+      ? `已停止《${prevScripture || '经典'}》的全球法布施传输${prevRounds > 0 ? `（已完成 ${prevRounds} 轮）` : ''}。`
+      : '当前没有正在进行的法布施传输。';
+    return Object.assign({
+      ok: true,
+      stopped: wasTransferring,
+      completed_rounds: prevRounds,
+      completedRounds: prevRounds,
+      statusText: (snap && snap.status_text) || summary,
+      summary,
+      state_summary: snap,
+    }, snap || {});
   }
 
   const toolMap = new Map();
   const flagshipTools = [
     {
       name: 'dedicate_merit',
-      description: '向全球或指定国家/地区节点发起一次经典法布施与功德回向（离线优先）',
-      inputSchema: { type: 'object', properties: { sutra: { type: 'string' }, targetCountry: { type: 'string' }, looping: { type: 'boolean' }, note: { type: 'string' } } },
-      execute: async (args = {}) => { await ensureReady(); return runDharmaOffering(args); },
+      description: '向全球或指定国家/地区节点发起经典、法宝包或任意自定义经文的法布施与持续循环回向（离线优先）',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sutra: { type: 'string' },
+          dharmaPackage: { type: 'string' },
+          customTitle: { type: 'string' },
+          customText: { type: 'string' },
+          targetCountry: { type: 'string' },
+          looping: { type: 'boolean' },
+          intervalSecs: { type: 'integer' },
+          maxRounds: { type: 'integer' },
+          note: { type: 'string' },
+        },
+      },
+      execute: executeSendDharma,
+    },
+    {
+      name: 'stop_dharma',
+      description: '停止当前正在进行的全球法布施单轮或持续循环发送任务并结算功德回执',
+      inputSchema: { type: 'object', properties: {} },
+      execute: executeStopDharma,
     },
     {
       name: 'select_country',
@@ -986,7 +1232,7 @@
     },
     {
       name: 'get_offering_summary',
-      description: '读取今日法布施累计字节、覆盖国家数、禅室念诵遍数与成就',
+      description: '读取今日法布施累计字节、覆盖国家数、循环发送轮次、禅室念诵遍数与成就',
       inputSchema: { type: 'object', properties: {} },
       annotations: { readOnlyHint: true },
       execute: async () => { await ensureReady(); return snapshotSummary(); },
@@ -994,10 +1240,36 @@
     // Backward-compatible legacy WebMCP tool aliases
     {
       name: 'fabushi_get_status',
-      description: '读取全球法布施小程序当前实时状态（标签页、正在发送的经文与地区、累计字节、禅修会话与功德档案）',
+      description: '读取全球法布施小程序当前实时状态（标签页、循环轮次、正在发送的经文与地区、累计字节、禅修会话与功德档案）',
       inputSchema: { type: 'object', properties: {} },
       annotations: { readOnlyHint: true },
       execute: async () => { await ensureReady(); return snapshotSummary(); },
+    },
+    {
+      name: 'fabushi_list_sutras',
+      description: `列出全球法布施内置的 8 部规范佛经（${CANONICAL_SUTRAS.join('、')}）与 12 个 R2 法宝包目录`,
+      inputSchema: { type: 'object', properties: {} },
+      annotations: { readOnlyHint: true },
+      execute: async () => {
+        await ensureReady();
+        const sutras = (lastVm.sutras || []).map(su => ({ id: su.id, title: su.title, category: su.category, char_count: (su.content || '').length }));
+        const dharma_packages = (lastVm.dharma_packages || []).map(p => ({ key: p.key, display_name: p.display_name, size_bytes: p.size_bytes, uploaded: p.uploaded }));
+        return { ok: true, sutras, dharma_packages, total_sutras: sutras.length, total_packages: dharma_packages.length, state_summary: snapshotSummary() };
+      },
+    },
+    {
+      name: 'fabushi_read_sutra',
+      description: `读取指定规范佛经原文（${CANONICAL_SUTRAS.join('、')}）`,
+      inputSchema: { type: 'object', required: ['sutra'], properties: { sutra: { type: 'string', enum: CANONICAL_SUTRAS }, open_reader: { type: 'boolean' } } },
+      annotations: { readOnlyHint: true },
+      execute: async ({ sutra, open_reader = false } = {}) => {
+        await ensureReady();
+        const matched = matchSutra(sutra);
+        const available = (lastVm.sutras || []).map(su => su.title);
+        if (!matched) return { ok: false, error: `未找到该经典: ${String(sutra || '')}`, available_sutras: available, state_summary: snapshotSummary() };
+        if (open_reader === true) dispatch({ type: 'open_sutra_reader', open: true, title: matched.title });
+        return { ok: true, id: matched.id, title: matched.title, category: matched.category, content: matched.content, char_count: (matched.content || '').length, state_summary: snapshotSummary() };
+      },
     },
     {
       name: 'fabushi_switch_tab',
@@ -1012,15 +1284,27 @@
     },
     {
       name: 'fabushi_send_dharma',
-      description: '直接在小程序界面选择指定经典（如金刚经、心经、大悲咒）与国家/全球节点（ALL）并发起全球法布施传输',
-      inputSchema: { type: 'object', properties: { sutra: { type: 'string' }, target_country: { type: 'string' }, looping: { type: 'boolean' } } },
-      execute: async (args = {}) => { await ensureReady(); return runDharmaOffering(args); },
+      description: `直接在小程序界面选择指定内置经典（${CANONICAL_SUTRAS.join('、')}）、R2 法宝包或自定义/下载经文（custom_title + custom_text）与目标国家/全球节点（ALL），并发起单轮或持续循环法布施传输`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sutra: { type: 'string', enum: CANONICAL_SUTRAS },
+          dharma_package: { type: 'string' },
+          custom_title: { type: 'string' },
+          custom_text: { type: 'string' },
+          target_country: { type: 'string' },
+          looping: { type: 'boolean' },
+          interval_secs: { type: 'integer' },
+          max_rounds: { type: 'integer' },
+        },
+      },
+      execute: executeSendDharma,
     },
     {
       name: 'fabushi_stop_dharma',
-      description: '停止当前正在进行的全球法布施传输',
+      description: '停止当前正在进行的全球法布施单轮或循环传输',
       inputSchema: { type: 'object', properties: {} },
-      execute: async () => { await ensureReady(); dispatch({ type: 'stop_transfer' }); return snapshotSummary(); },
+      execute: executeStopDharma,
     },
     {
       name: 'fabushi_record_practice',
@@ -1089,13 +1373,13 @@
       {
         name: 'fabushi_get_status',
         title: '查询法布施与修行状态',
-        description: '读取全球法布施小程序当前实时状态（标签页、正在发送的经文与地区、累计字节、禅修会话与功德档案）',
+        description: '读取全球法布施小程序当前实时状态（标签页、循环发送轮次、正在发送的经文与地区、累计字节、禅修会话与功德档案）',
         inputSchema: { type: 'object', properties: {} },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         execution_surface: 'hybrid',
         ui_mode: 'silent',
-        intents: ['查询法布施状态', '查看我的功德', '查询修行统计', '当前发送进度'],
-        examples: ['查询我当前的法布施进度'],
+        intents: ['查询法布施状态', '查询循环进度', '循环发送状态', '查看我的功德', '查询修行统计', '当前发送进度'],
+        examples: ['查询我当前的法布施进度', '看看循环发送到了第几轮'],
         execute: async () => {
           await ensureReady();
           const snap = snapshotSummary();
@@ -1184,167 +1468,39 @@
       },
       {
         name: 'fabushi_send_dharma',
-        title: '发起全球法布施',
-        description: `在小程序界面选择指定经典（${sutrasDesc}）、R2 法宝包或自定义经文与目标国家/全球节点（ALL），并发起全球法布施传输`,
+        title: '发起全球法布施（支持任意自定义经文与持续循环发送）',
+        description: `在小程序界面选择指定内置经典（${sutrasDesc}）、R2 法宝包或任意网上下载/自定义经文（custom_title + custom_text）与目标国家/全球节点（ALL），并发起单轮或持续循环法布施传输`,
         inputSchema: {
           type: 'object',
           properties: {
-            sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要布施的规范佛经（${sutrasDesc}；与 dharma_package / custom_text 三选一，默认 心经）` },
+            sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要布施的 8 部内置规范佛经（${sutrasDesc}；发送其他经典请使用 custom_title + custom_text，默认 心经）` },
             dharma_package: { type: 'string', description: '要布施的 12 种 R2 法宝包名称或对象键（可选）' },
-            custom_text: { type: 'string', description: '自定义法布施经文、佛号或链接（可选）' },
+            custom_title: { type: 'string', description: '自定义或网上下载经文的经名/标题（如 僧伽吒经，与 custom_text 搭配使用）' },
+            custom_text: { type: 'string', description: '自定义或网上下载的完整/节选经文文本、佛号或链接（可选）' },
             target_country: { type: 'string', description: '目标地区 ISO 代码或中文名，ALL 代表全球（默认 ALL，如 CN / US / JP）' },
-            looping: { type: 'boolean', description: '是否开启循环布施（默认 false）' },
+            looping: { type: 'boolean', description: '是否开启持续循环布施（默认 false）' },
+            interval_secs: { type: 'integer', minimum: 5, maximum: 86400, description: '后台循环每轮间隔秒数（默认 60）' },
+            max_rounds: { type: 'integer', minimum: 0, maximum: 100000, description: '最大循环轮次（0 表示无限持续循环）' },
           },
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         execution_surface: 'hybrid',
         ui_mode: 'pip',
-        intents: ['发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '发送经文', '弘法传递'],
-        examples: ['发送金刚经', '向全球发送心经', '布施地藏经到中国'],
-        execute: async ({ sutra, dharma_package, custom_text, target_country, looping } = {}) => {
-          await ensureReady();
-          const availableSutras = (lastVm.sutras || []).map(su => su.title);
-          const availablePackages = (lastVm.dharma_packages || []).map(p => p.display_name);
-
-          let matchedSutra = null;
-          let matchedPkg = null;
-          let cleanCustom = '';
-
-          const hasPkg = dharma_package != null && String(dharma_package).trim() !== '';
-          const hasCustom = custom_text != null && String(custom_text).trim() !== '';
-          const hasSutra = sutra != null && String(sutra).trim() !== '';
-
-          if (hasPkg) {
-            matchedPkg = matchDharmaPackage(dharma_package);
-            if (!matchedPkg) {
-              return {
-                ok: false,
-                dispatched: false,
-                error: `未找到该法宝包: ${String(dharma_package)}`,
-                available_packages: availablePackages,
-                summary: `未找到 R2 法宝包「${String(dharma_package)}」`,
-                state_summary: snapshotSummary(),
-              };
-            }
-          } else if (hasCustom) {
-            cleanCustom = String(custom_text).trim();
-          } else if (hasSutra) {
-            matchedSutra = matchSutra(sutra);
-            if (!matchedSutra) {
-              return {
-                ok: false,
-                dispatched: false,
-                error: `未找到该经典: ${String(sutra)}`,
-                available_sutras: availableSutras,
-                summary: `未找到经典「${String(sutra)}」。全球法布施支持 8 部规范佛经：${availableSutras.join('、')}；如需发送其他文字请改用 custom_text。`,
-                state_summary: snapshotSummary(),
-              };
-            }
-          } else {
-            matchedSutra = matchSutra('心经') || (lastVm.sutras || [])[0] || null;
-            if (!matchedSutra) {
-              return {
-                ok: false,
-                dispatched: false,
-                error: '未找到可用的规范佛经目录',
-                available_sutras: availableSutras,
-                state_summary: snapshotSummary(),
-              };
-            }
-          }
-
-          const targetRes = resolveTargetCountries(target_country);
-          if (!targetRes.ok) {
-            return {
-              ok: false,
-              dispatched: false,
-              error: targetRes.error,
-              summary: targetRes.error,
-              state_summary: snapshotSummary(),
-            };
-          }
-
-          dispatch({ type: 'select_tab', tab: 'home' });
-          dispatch({ type: 'activate_dharma_mode' });
-          dispatch({ type: 'set_composer_text', text: '' });
-          dispatch({ type: 'clear_selected_content' });
-
-          let contentLabel = '';
-          if (matchedPkg) {
-            dispatch({ type: 'select_dharma_package', key: matchedPkg.key });
-            contentLabel = matchedPkg.display_name;
-          } else if (cleanCustom) {
-            dispatch({ type: 'set_composer_text', text: cleanCustom });
-            contentLabel = cleanCustom.length > 36 ? cleanCustom.slice(0, 36) + '…' : cleanCustom;
-          } else {
-            dispatch({ type: 'select_dharma_sutra', title: matchedSutra.title });
-            contentLabel = matchedSutra.title;
-          }
-
-          // Use idempotent `apply_region_selection` instead of `toggle_region_country` so repeating e.g. "CN" never unselects it.
-          const targetCodes = targetRes.codes || ((lastVm.country_list && lastVm.country_list.length) ? lastVm.country_list.slice() : ['ALL']);
-          dispatch({
-            type: 'apply_region_selection',
-            country_codes: targetCodes,
-            field_energy: !!lastVm.is_field_energy_mode,
-            local_loopback: !!lastVm.is_local_loopback_enabled,
-          });
-
-          if (typeof looping === 'boolean' && lastVm.is_looping !== looping) {
-            dispatch({ type: 'toggle_looping' });
-          }
-
-          dispatch({ type: 'submit_composer' });
-
-          const snap = snapshotSummary();
-          if (!lastVm || !lastVm.is_transferring) {
-            const errMsg = (lastVm && lastVm.toast_message) || '法布施未能启动，请检查经典与地区配置';
-            return {
-              ok: false,
-              dispatched: false,
-              error: errMsg,
-              summary: errMsg,
-              state_summary: snap,
-            };
-          }
-
-          const resolvedTarget = targetCodes.join(',');
-          const summary = `已启动全球法布施：《${contentLabel}》 → ${lastVm.region_summary || resolvedTarget}${lastVm.is_looping ? '（循环模式）' : ''}`;
-          return {
-            ok: true,
-            dispatched: true,
-            sutra: matchedSutra ? matchedSutra.title : null,
-            dharma_package: matchedPkg ? matchedPkg.display_name : null,
-            content_title: contentLabel,
-            target_country: resolvedTarget,
-            looping: !!lastVm.is_looping,
-            summary,
-            state_summary: snap,
-            status: snap,
-          };
-        },
+        intents: ['发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '发送经文', '循环发送', '循环布施', '持续发送', '自动发送', '弘法传递'],
+        examples: ['发送金刚经', '向全球发送心经', '布施地藏经到中国', '循环发送僧伽吒经'],
+        execute: executeSendDharma,
       },
       {
         name: 'fabushi_stop_dharma',
         title: '停止全球法布施',
-        description: '停止当前正在进行的全球法布施传输',
+        description: '停止当前正在进行的全球法布施单轮或循环发送传输',
         inputSchema: { type: 'object', properties: {} },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         execution_surface: 'hybrid',
         ui_mode: 'pip',
-        intents: ['停止法布施', '停止发送经文', '结束法布施'],
-        examples: ['停止法布施'],
-        execute: async () => {
-          await ensureReady();
-          const wasTransferring = !!lastVm.is_transferring;
-          const prevScripture = lastVm.current_sending_scripture || '';
-          dispatch({ type: 'stop_transfer' });
-          const snap = snapshotSummary();
-          const summary = wasTransferring
-            ? `已停止《${prevScripture || '经典'}》的全球法布施传输。`
-            : '当前没有正在进行的法布施传输。';
-          return Object.assign({ ok: true, stopped: wasTransferring, summary, state_summary: snap }, snap || {});
-        },
+        intents: ['停止法布施', '停止发送经文', '停止循环发送', '结束法布施'],
+        examples: ['停止法布施', '停止循环发送'],
+        execute: executeStopDharma,
       },
       {
         name: 'fabushi_start_zen_practice',
@@ -1699,15 +1855,25 @@
       mc.notifyReady();
     }
     let lastTick = performance.now();
-    const frame = now => {
+    const stepTick = () => {
+      if (!wasm) return;
+      const now = performance.now();
       if (now - lastTick >= 33) {
-        const dt = now - lastTick;
+        const dt = Math.min(now - lastTick, 2000);
         lastTick = now;
         applyResult(readResult(wasm.fabushi_wasm_tick(dt, Date.now(), safeCanvasWidth(), safeCanvasHeight())));
       }
+    };
+    const frame = () => {
+      stepTick();
       requestAnimationFrame(frame);
     };
     requestAnimationFrame(frame);
+    setInterval(() => {
+      if ((document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus())) && wasm && lastVm && (lastVm.is_transferring || lastVm.is_in_session)) {
+        stepTick();
+      }
+    }, 250);
   }
 
   boot().catch(err => {

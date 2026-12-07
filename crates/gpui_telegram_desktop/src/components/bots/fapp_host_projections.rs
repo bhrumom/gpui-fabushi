@@ -11,7 +11,14 @@ use fabushi_harness::apps::{
     FabushiAppManifestV1, HostBridgeRequest, InstalledAppRecord, InstalledAppStatus,
     InstallerError, parse_fabushi_app_uri,
 };
-use gpui_telegram_proto::miniapp_contracts::{MiniAppEntry, MiniAppUiSchema};
+use fabushi_harness::miniapp::{
+    extract_canonical_origin, is_valid_tool_name, sanitize_untrusted_text,
+};
+use gpui_telegram_proto::miniapp_contracts::{
+    FAMAP_MANIFEST_SCHEMA_VERSION, MiniAppApprovalPolicy, MiniAppCapabilityManifest,
+    MiniAppEntry, MiniAppExecutionSurface, MiniAppRoutingPolicy, MiniAppToolAnnotations,
+    MiniAppToolSpec, MiniAppUiMode, MiniAppUiSchema,
+};
 use serde_json::{Value, json};
 
 use super::{DesktopFappHost, DesktopFappLaunchSpec};
@@ -337,7 +344,8 @@ impl DesktopFappHost {
     }
 
     /// Converts installed `.fapp` packages into catalog-compatible [`MiniAppEntry`] items
-    /// with `is_installed: true` and canonical `fabushi-app://` entry URIs.
+    /// with `is_installed: true`, canonical `fabushi-app://` entry URIs, and pre-hydrated
+    /// FAMAP v1 `capability_manifest` metadata so offline `.fapp` tools project before WebView opens.
     pub fn installed_as_miniapp_entries(&self) -> Vec<MiniAppEntry> {
         self.installer()
             .list_installed()
@@ -360,6 +368,15 @@ impl DesktopFappHost {
                     .as_ref()
                     .and_then(|c| c.short_name.clone())
                     .unwrap_or_else(|| rec.slug.clone());
+                let capability_manifest =
+                    build_fapp_capability_manifest(&rec, &bot_username, &short_name);
+                let updated_at = rec.updated_at_ms / 1000;
+                let capabilities_updated_at =
+                    if capability_manifest.is_some() && rec.updated_at_ms > 0 {
+                        updated_at.max(1)
+                    } else {
+                        0
+                    };
                 MiniAppEntry {
                     app_id: rec.app_id.clone(),
                     bot_user_id: stable_app_color_seed(&rec.app_id) as i64,
@@ -391,7 +408,7 @@ impl DesktopFappHost {
                     install_count: 1,
                     mau_count: 1,
                     created_by_nl: false,
-                    updated_at: rec.updated_at_ms / 1000,
+                    updated_at,
                     is_recent_used: false,
                     last_launched_at: 0,
                     privacy_policy_url: String::new(),
@@ -399,6 +416,8 @@ impl DesktopFappHost {
                     header_color: None,
                     background_color: None,
                     direct_chat_id: None,
+                    capability_manifest,
+                    capabilities_updated_at,
                     ..Default::default()
                 }
             })
@@ -519,4 +538,149 @@ pub(super) fn synthesize_fallback_schema(
         subtitle: manifest.description.clone(),
         ..MiniAppUiSchema::default()
     }
+}
+
+fn is_flagship_dharma_fapp(
+    rec: &InstalledAppRecord,
+    bot_username: &str,
+    short_name: &str,
+) -> bool {
+    let clean_bot = bot_username.trim().trim_start_matches('@');
+    let clean_short = short_name.trim();
+    rec.app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID
+        || (clean_bot.eq_ignore_ascii_case("fabushi_bot")
+            && (clean_short
+                .eq_ignore_ascii_case(fabushi_miniapp::manifest::FABUSHI_MINIAPP_SHORT_NAME)
+                || clean_short
+                    .eq_ignore_ascii_case(fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_SLUG)))
+}
+
+fn build_fapp_capability_manifest(
+    rec: &InstalledAppRecord,
+    bot_username: &str,
+    short_name: &str,
+) -> Option<MiniAppCapabilityManifest> {
+    if is_flagship_dharma_fapp(rec, bot_username, short_name) {
+        let base_origin = rec
+            .manifest
+            .entry
+            .fallback_web_url
+            .as_deref()
+            .and_then(|u| extract_canonical_origin(u).ok());
+        let raw = fabushi_miniapp::fabushi_miniapp_capability_manifest(base_origin.as_deref());
+        if let Ok(mut parsed) = serde_json::from_value::<MiniAppCapabilityManifest>(raw) {
+            if parsed
+                .short_name
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                parsed.short_name = Some(short_name.to_string());
+            }
+            return Some(parsed);
+        }
+    }
+
+    synthesize_fapp_capability_manifest(rec, short_name)
+}
+
+fn synthesize_fapp_capability_manifest(
+    rec: &InstalledAppRecord,
+    short_name: &str,
+) -> Option<MiniAppCapabilityManifest> {
+    if rec.manifest.contributions.ai_tools.is_empty() {
+        return None;
+    }
+    let mut tools = Vec::with_capacity(rec.manifest.contributions.ai_tools.len());
+    for ai_tool in &rec.manifest.contributions.ai_tools {
+        let name = ai_tool.name.trim();
+        if !is_valid_tool_name(name) {
+            continue;
+        }
+        let risk = ai_tool.risk_level.trim().to_ascii_lowercase();
+        let destructive = matches!(risk.as_str(), "high" | "critical" | "destructive");
+        let read_only = !destructive
+            && !ai_tool.requires_approval
+            && (matches!(risk.as_str(), "read_only" | "readonly")
+                || name.starts_with("get_")
+                || name.starts_with("list_")
+                || name.starts_with("read_"));
+        let requires_approval = if destructive {
+            MiniAppApprovalPolicy::Always
+        } else if ai_tool.requires_approval || risk == "medium" {
+            MiniAppApprovalPolicy::ConfirmOnce
+        } else {
+            MiniAppApprovalPolicy::Never
+        };
+        let input_schema = if ai_tool.input_schema.is_object() {
+            ai_tool.input_schema.clone()
+        } else {
+            json!({ "type": "object", "properties": {} })
+        };
+        let output_schema = ai_tool
+            .output_schema
+            .is_object()
+            .then(|| ai_tool.output_schema.clone());
+        let description = sanitize_untrusted_text(&ai_tool.description, 512);
+        tools.push(MiniAppToolSpec {
+            name: name.to_string(),
+            title: name.to_string(),
+            description,
+            input_schema,
+            output_schema,
+            annotations: MiniAppToolAnnotations {
+                read_only,
+                destructive,
+                idempotent: read_only,
+                open_world: false,
+                requires_approval,
+            },
+            execution_surface: MiniAppExecutionSurface::WebMcp,
+            ui_mode: MiniAppUiMode::Pip,
+            intents: Vec::new(),
+            examples: Vec::new(),
+            server_action_path: None,
+        });
+    }
+    if tools.is_empty() {
+        return None;
+    }
+
+    let mut domain_keywords = Vec::new();
+    let mut seen_kw = BTreeSet::new();
+    let mut push_kw = |raw: &str| {
+        let clean = sanitize_untrusted_text(raw, 64);
+        if !clean.is_empty() && seen_kw.insert(clean.to_lowercase()) {
+            domain_keywords.push(clean);
+        }
+    };
+    push_kw(&rec.name);
+    push_kw(&rec.slug);
+    push_kw(short_name);
+    push_kw(&rec.manifest.category);
+    for cmd in &rec.manifest.contributions.slash_commands {
+        push_kw(cmd.command.trim().trim_start_matches('/'));
+    }
+
+    let routing_policy = if rec.trust_tier == AppTrustTier::Official {
+        MiniAppRoutingPolicy::PrimaryDomainSurface
+    } else {
+        MiniAppRoutingPolicy::DomainAssist
+    };
+    let clean_title = sanitize_untrusted_text(&rec.name, 120);
+    let clean_desc = sanitize_untrusted_text(&rec.manifest.description, 512);
+
+    Some(MiniAppCapabilityManifest {
+        schema_version: FAMAP_MANIFEST_SCHEMA_VERSION,
+        app_id: Some(rec.app_id.clone()),
+        short_name: Some(short_name.to_string()),
+        title: (!clean_title.is_empty()).then_some(clean_title),
+        description: (!clean_desc.is_empty()).then_some(clean_desc),
+        routing_policy,
+        server_action_url: None,
+        state_schema: None,
+        tools,
+        resources: Vec::new(),
+        domain_keywords,
+        prompt_guidance: None,
+    })
 }

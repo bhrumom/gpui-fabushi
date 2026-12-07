@@ -1030,16 +1030,34 @@ impl FabushiClientState {
             } => {
                 self.is_plus_menu_open = false;
                 self.is_dharma_composer_mode = true;
+                let clean_name = name.trim().to_string();
+                let final_name = if clean_name.is_empty() {
+                    "自定义经文".to_string()
+                } else {
+                    clean_name
+                };
+                let effective_bytes = preview_text
+                    .as_ref()
+                    .map(|p| size_bytes.max(p.len() as u64))
+                    .unwrap_or(size_bytes);
+                let kind = if preview_text.is_some() {
+                    "佛典经文"
+                } else {
+                    "本机文件"
+                };
                 let preview = preview_text.unwrap_or_else(|| {
-                    format!("文件名: {name}\n大小: {}", format_file_size(size_bytes))
+                    format!(
+                        "文件名: {final_name}\n大小: {}",
+                        format_file_size(effective_bytes)
+                    )
                 });
                 self.selected_content = Some(SelectedDharmaContent {
-                    kind: "本机文件".to_string(),
-                    title: name,
-                    subtitle: format_file_size(size_bytes),
+                    kind: kind.to_string(),
+                    title: final_name,
+                    subtitle: format_file_size(effective_bytes),
                     preview_text: preview,
                     source_url: None,
-                    size_bytes: size_bytes.max(256),
+                    size_bytes: effective_bytes.max(256),
                 });
             }
             UiCommand::ClearSelectedContent => {
@@ -1469,10 +1487,13 @@ impl FabushiClientState {
         }
         let mut effects = Vec::new();
 
+        // Always advance active Dharma transfers regardless of active tab so switching
+        // to ZenRoom or Profile never pauses an ongoing or looping broadcast.
+        self.advance_dharma_transfer(dt_ms, now_ms, &mut effects);
+
         match self.active_tab {
             AppTab::Home => {
                 self.globe_scene.advance(dt_ms, now_ms);
-                self.advance_dharma_transfer(dt_ms, now_ms, &mut effects);
             }
             AppTab::ZenRoom => {
                 self.zen_scene.advance(dt_ms);
@@ -2409,5 +2430,60 @@ mod tests {
             locale: LocaleCode::En,
         });
         assert_eq!(en.snapshot.strings.tab_zen, "Zen Room");
+    }
+
+    #[test]
+    fn custom_sutra_loop_preserves_title_and_continues_across_tabs() {
+        let mut st = FabushiClientState::new(10_000.0);
+        let sutra_text = "如是我闻。一时婆伽婆住王舍城灵鹫山中，共大比丘众六万二千人俱。";
+        st.dispatch(UiCommand::ActivateDharmaMode);
+        st.dispatch(UiCommand::ToggleLooping);
+        st.dispatch(UiCommand::ApplyRegionSelection {
+            country_codes: vec!["CN".into(), "JP".into()],
+            field_energy: false,
+            local_loopback: false,
+        });
+        let attached = st.dispatch(UiCommand::AttachCustomFile {
+            name: "僧伽吒经".into(),
+            size_bytes: sutra_text.len() as u64,
+            preview_text: Some(sutra_text.into()),
+        });
+        let sel = attached
+            .snapshot
+            .selected_content
+            .expect("custom sutra selected");
+        assert_eq!(sel.title, "僧伽吒经");
+        assert_eq!(sel.kind, "佛典经文");
+
+        let started = st.dispatch(UiCommand::SubmitComposer);
+        assert!(started.snapshot.is_transferring);
+        assert!(started.snapshot.is_looping);
+        assert_eq!(started.snapshot.current_sending_scripture, "僧伽吒经");
+        assert_eq!(started.snapshot.loop_count, 1);
+
+        // Switch to ZenRoom & Profile: looping transfer MUST continue advancing.
+        st.dispatch(UiCommand::SelectTab {
+            tab: AppTab::ZenRoom,
+        });
+        let h1 = st.tick(1700.0, 11_700.0, 420.0, 780.0);
+        assert!(h1.snapshot.is_transferring);
+        assert_eq!(h1.snapshot.global_sent_count, 1);
+        assert_eq!(h1.snapshot.current_sending_scripture, "僧伽吒经");
+
+        st.dispatch(UiCommand::SelectTab {
+            tab: AppTab::Profile,
+        });
+        let h2 = st.tick(1700.0, 13_400.0, 420.0, 780.0);
+        assert!(h2.snapshot.is_transferring);
+        assert_eq!(h2.snapshot.global_sent_count, 2);
+        assert_eq!(h2.snapshot.loop_count, 2);
+        assert!(h2.effects.iter().any(|e| matches!(
+            e,
+            HttpActionEffect::RecordTransfer {
+                content_title,
+                notify_receipt: false,
+                ..
+            } if content_title == "僧伽吒经"
+        )));
     }
 }

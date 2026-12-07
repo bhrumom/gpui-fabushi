@@ -134,12 +134,15 @@ async fn tool_web_search(args: Value, _ctx: &HermesToolContext) -> HermesToolRes
     else {
         return HermesToolResult::err("web_search", "Missing required 'query' parameter");
     };
-    let provider = args
+    let raw_provider = args
         .get("provider")
         .and_then(|v| v.as_str())
-        .unwrap_or("duckduckgo")
-        .trim()
-        .to_ascii_lowercase();
+        .unwrap_or("auto")
+        .trim();
+    let provider = match fabushi_harness::web_search::WebSearchProvider::parse(raw_provider) {
+        Ok(p) => p,
+        Err(err) => return HermesToolResult::err("web_search", err),
+    };
     let limit = args
         .get("limit")
         .and_then(|v| v.as_u64())
@@ -160,19 +163,29 @@ async fn tool_web_search(args: Value, _ctx: &HermesToolContext) -> HermesToolRes
         }
     }
 
-    let res = match provider.as_str() {
-        "tavily" => search_tavily(query, limit, endpoint_override).await,
-        "brave" => search_brave(query, limit, endpoint_override).await,
-        "perplexity" => search_perplexity(query, endpoint_override).await,
-        "searxng" => search_searxng(query, limit, endpoint_override).await,
-        "duckduckgo" | "ddg" => search_duckduckgo(query, limit, endpoint_override).await,
-        other => Err(format!("Unsupported web_search provider '{other}'")),
+    let req = fabushi_harness::web_search::WebSearchRequest {
+        query: query.to_string(),
+        provider,
+        limit,
+        endpoint_override: endpoint_override.map(ToString::to_string),
     };
-
-    match res {
-        Ok(items) => {
-            let formatted = if items.is_empty() {
-                format!("No search results found for '{query}' via {provider}.")
+    match fabushi_harness::web_search::execute_web_search(req).await {
+        Ok(resp) => {
+            let items: Vec<WebSearchResult> = resp
+                .results
+                .into_iter()
+                .map(|hit| WebSearchResult {
+                    title: hit.title,
+                    url: hit.url,
+                    snippet: hit.snippet,
+                    source: hit.source,
+                })
+                .collect();
+            let mut formatted = if items.is_empty() {
+                format!(
+                    "No search results found for '{query}' (tried: {}).",
+                    resp.attempted_providers.join(", ")
+                )
             } else {
                 items
                     .iter()
@@ -189,325 +202,33 @@ async fn tool_web_search(args: Value, _ctx: &HermesToolContext) -> HermesToolRes
                     .collect::<Vec<_>>()
                     .join("\n")
             };
+            if let Some(ref note) = resp.fallback_reason {
+                formatted = format!("(Note: {note})\n{formatted}");
+            }
+            let scan = scan_content_for_injection(&formatted);
+            let output = if scan.flagged {
+                format!(
+                    "[SECURITY WARNING: Potential indirect prompt-injection/secrets flagged]\n\n{}",
+                    scan.sanitized_text
+                )
+            } else {
+                formatted
+            };
             HermesToolResult::ok(
                 "web_search",
-                formatted,
-                Some(json!({ "provider": provider, "query": query, "results": items })),
+                output,
+                Some(json!({
+                    "provider": resp.provider_used,
+                    "requested_provider": resp.requested_provider,
+                    "attempted_providers": resp.attempted_providers,
+                    "fallback_reason": resp.fallback_reason,
+                    "query": query,
+                    "results": items,
+                })),
             )
         }
         Err(e) => HermesToolResult::err("web_search", e),
     }
-}
-
-async fn search_tavily(
-    query: &str,
-    limit: usize,
-    endpoint_override: Option<&str>,
-) -> Result<Vec<WebSearchResult>, String> {
-    let api_key = std::env::var("TAVILY_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "TAVILY_API_KEY is not configured".to_string())?;
-    let url = endpoint_override.unwrap_or("https://api.tavily.com/search");
-    let client = build_pinned_no_redirect_client_for_url(url).await?;
-    let resp = client
-        .post(url)
-        .json(&json!({"api_key": api_key, "query": query, "max_results": limit, "search_depth": "basic"}))
-        .send()
-        .await
-        .map_err(|e| format!("Tavily request failed: {e}"))?;
-    if resp.status().is_redirection() {
-        return Err(format!(
-            "Tavily endpoint attempted unexpected redirect ({})",
-            resp.status()
-        ));
-    }
-    if !resp.status().is_success() {
-        return Err(format!("Tavily returned HTTP {}", resp.status()));
-    }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Tavily JSON parse failed: {e}"))?;
-    let mut results = Vec::new();
-    if let Some(arr) = body.get("results").and_then(|v| v.as_array()) {
-        for item in arr.iter().take(limit) {
-            results.push(WebSearchResult {
-                title: item
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                url: item
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                snippet: item
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                source: "tavily".into(),
-            });
-        }
-    }
-    Ok(results)
-}
-
-async fn search_brave(
-    query: &str,
-    limit: usize,
-    endpoint_override: Option<&str>,
-) -> Result<Vec<WebSearchResult>, String> {
-    let api_key = std::env::var("BRAVE_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "BRAVE_API_KEY is not configured".to_string())?;
-    let base = endpoint_override.unwrap_or("https://api.search.brave.com/res/v1/web/search");
-    let url = format!("{base}?q={}&count={limit}", percent_encode(query));
-    let client = build_pinned_no_redirect_client_for_url(&url).await?;
-    let resp = client
-        .get(&url)
-        .header("X-Subscription-Token", api_key)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Brave Search request failed: {e}"))?;
-    if resp.status().is_redirection() {
-        return Err(format!(
-            "Brave Search endpoint attempted unexpected redirect ({})",
-            resp.status()
-        ));
-    }
-    if !resp.status().is_success() {
-        return Err(format!("Brave Search returned HTTP {}", resp.status()));
-    }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Brave JSON parse failed: {e}"))?;
-    let mut results = Vec::new();
-    if let Some(arr) = body
-        .get("web")
-        .and_then(|w| w.get("results"))
-        .and_then(|v| v.as_array())
-    {
-        for item in arr.iter().take(limit) {
-            results.push(WebSearchResult {
-                title: item
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                url: item
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                snippet: item
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                source: "brave".into(),
-            });
-        }
-    }
-    Ok(results)
-}
-
-async fn search_perplexity(
-    query: &str,
-    endpoint_override: Option<&str>,
-) -> Result<Vec<WebSearchResult>, String> {
-    let api_key = std::env::var("PERPLEXITY_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "PERPLEXITY_API_KEY is not configured".to_string())?;
-    let url = endpoint_override.unwrap_or("https://api.perplexity.ai/chat/completions");
-    let client = build_pinned_no_redirect_client_for_url(url).await?;
-    let resp = client
-        .post(url)
-        .bearer_auth(api_key)
-        .json(&json!({
-            "model": "sonar",
-            "messages": [{ "role": "user", "content": query }]
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("Perplexity request failed: {e}"))?;
-    if resp.status().is_redirection() {
-        return Err(format!(
-            "Perplexity endpoint attempted unexpected redirect ({})",
-            resp.status()
-        ));
-    }
-    if !resp.status().is_success() {
-        return Err(format!("Perplexity returned HTTP {}", resp.status()));
-    }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Perplexity JSON parse failed: {e}"))?;
-    let answer = body
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let mut results = vec![WebSearchResult {
-        title: format!("Perplexity Answer: {query}"),
-        url: "https://www.perplexity.ai".into(),
-        snippet: answer.into(),
-        source: "perplexity".into(),
-    }];
-    if let Some(citations) = body.get("citations").and_then(|c| c.as_array()) {
-        for c in citations {
-            if let Some(u) = c.as_str() {
-                results.push(WebSearchResult {
-                    title: u.to_string(),
-                    url: u.to_string(),
-                    snippet: String::new(),
-                    source: "perplexity_citation".into(),
-                });
-            }
-        }
-    }
-    Ok(results)
-}
-
-async fn search_searxng(
-    query: &str,
-    limit: usize,
-    endpoint_override: Option<&str>,
-) -> Result<Vec<WebSearchResult>, String> {
-    let base = endpoint_override
-        .map(ToString::to_string)
-        .or_else(|| std::env::var("SEARXNG_URL").ok())
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "SearXNG endpoint_url or SEARXNG_URL is not configured".to_string())?;
-    let url = format!(
-        "{}/search?format=json&q={}",
-        base.trim_end_matches('/'),
-        percent_encode(query)
-    );
-    let client = build_pinned_no_redirect_client_for_url(&url).await?;
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("SearXNG request failed: {e}"))?;
-    if resp.status().is_redirection() {
-        return Err(format!(
-            "SearXNG endpoint attempted unexpected redirect ({})",
-            resp.status()
-        ));
-    }
-    if !resp.status().is_success() {
-        return Err(format!("SearXNG returned HTTP {}", resp.status()));
-    }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("SearXNG JSON parse failed: {e}"))?;
-    let mut results = Vec::new();
-    if let Some(arr) = body.get("results").and_then(|v| v.as_array()) {
-        for item in arr.iter().take(limit) {
-            results.push(WebSearchResult {
-                title: item
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                url: item
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                snippet: item
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                source: "searxng".into(),
-            });
-        }
-    }
-    Ok(results)
-}
-
-async fn search_duckduckgo(
-    query: &str,
-    limit: usize,
-    endpoint_override: Option<&str>,
-) -> Result<Vec<WebSearchResult>, String> {
-    let base = endpoint_override.unwrap_or("https://api.duckduckgo.com/");
-    let sep = if base.contains('?') { '&' } else { '?' };
-    let url = format!(
-        "{base}{sep}q={}&format=json&no_html=1&skip_disambig=1",
-        percent_encode(query)
-    );
-    let client = build_pinned_no_redirect_client_for_url(&url).await?;
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("DuckDuckGo request failed: {e}"))?;
-    if resp.status().is_redirection() {
-        return Err(format!(
-            "DuckDuckGo endpoint attempted unexpected redirect ({})",
-            resp.status()
-        ));
-    }
-    if !resp.status().is_success() {
-        return Err(format!("DuckDuckGo returned HTTP {}", resp.status()));
-    }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("DuckDuckGo JSON parse failed: {e}"))?;
-    let mut results = Vec::new();
-    let abstract_text = body
-        .get("AbstractText")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let abstract_url = body
-        .get("AbstractURL")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let heading = body
-        .get("Heading")
-        .and_then(|v| v.as_str())
-        .unwrap_or(query);
-    if !abstract_text.is_empty() {
-        results.push(WebSearchResult {
-            title: heading.into(),
-            url: abstract_url.into(),
-            snippet: abstract_text.into(),
-            source: "duckduckgo".into(),
-        });
-    }
-    if let Some(topics) = body.get("RelatedTopics").and_then(|v| v.as_array()) {
-        for topic in topics {
-            if results.len() >= limit {
-                break;
-            }
-            if let (Some(text), Some(first_url)) = (
-                topic.get("Text").and_then(|v| v.as_str()),
-                topic.get("FirstURL").and_then(|v| v.as_str()),
-            ) {
-                results.push(WebSearchResult {
-                    title: text.split(" - ").next().unwrap_or(text).into(),
-                    url: first_url.into(),
-                    snippet: text.into(),
-                    source: "duckduckgo".into(),
-                });
-            }
-        }
-    }
-    Ok(results)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -598,42 +319,47 @@ pub(crate) async fn resolve_and_validate_public_http_url(
     Ok((parsed, host, resolved))
 }
 
-fn shared_safe_no_redirect_http_client() -> Result<reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
-        std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .timeout(std::time::Duration::from_secs(20))
-                .pool_idle_timeout(std::time::Duration::from_secs(30))
-                .tcp_keepalive(std::time::Duration::from_secs(15))
-                .user_agent("Fabushi/1.0")
-                .dns_resolver(std::sync::Arc::new(fabushi_harness::SafePublicDnsResolver))
-                .build()
-                .map_err(|e| format!("Failed building hardened HTTP client: {e}"))
-        })
-        .clone()
-}
-
-async fn build_pinned_no_redirect_client_for_url(raw_url: &str) -> Result<reqwest::Client, String> {
-    let _ = resolve_and_validate_public_http_url(raw_url).await?;
-    shared_safe_no_redirect_http_client()
-}
-
 async fn safe_http_get_follow_public_redirects(
     initial_url: &str,
-    _max_redirects: usize,
-    _max_body_bytes: usize,
-) -> Result<(String, reqwest::StatusCode, Vec<u8>), String> {
+    max_redirects: usize,
+    max_body_bytes: usize,
+) -> Result<(String, reqwest::StatusCode, Option<String>, Vec<u8>), String> {
     let client = fabushi_harness::SafeHttpClient::default_pooled()
         .map_err(|e| format!("Failed building SafeHttpClient: {e}"))?;
+    let mut headers = fabushi_harness::web_search::browser_fetch_headers();
+    if let Ok(parsed) = reqwest::Url::parse(initial_url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let lower = host.to_ascii_lowercase();
+            if lower.ends_with(".wikipedia.org")
+                || lower.ends_with(".wikisource.org")
+                || lower.ends_with(".wikimedia.org")
+            {
+                headers.insert(
+                    reqwest::header::USER_AGENT,
+                    reqwest::header::HeaderValue::from_static(
+                        fabushi_harness::web_search::WIKIMEDIA_USER_AGENT,
+                    ),
+                );
+            }
+        }
+    }
     let resp = client
-        .get(initial_url)
+        .send_with_redirects(
+            reqwest::Method::GET,
+            initial_url,
+            Some(headers),
+            None,
+            max_redirects,
+            max_body_bytes,
+        )
         .await
         .map_err(|e| format!("Blocked/failed HTTP fetch: {e}"))?;
-    Ok((resp.final_url.to_string(), resp.status, resp.body))
+    let content_type = resp
+        .headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    Ok((resp.final_url.to_string(), resp.status, content_type, resp.body))
 }
 
 async fn validate_browser_navigation_url(
@@ -733,7 +459,12 @@ async fn validate_browser_navigation_url(
 }
 
 async fn tool_web_extract(args: Value, _ctx: &HermesToolContext) -> HermesToolResult {
-    let Some(url) = args.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+    let Some(url) = args
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return HermesToolResult::err("web_extract", "Missing required 'url' parameter");
     };
 
@@ -749,7 +480,7 @@ async fn tool_web_extract(args: Value, _ctx: &HermesToolContext) -> HermesToolRe
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let (final_url, status, raw_body) = match safe_http_get_follow_public_redirects(
+    let (final_url, status, content_type, raw_body) = match safe_http_get_follow_public_redirects(
         url,
         MAX_SAFE_HTTP_REDIRECTS,
         MAX_WEB_EXTRACT_BODY_BYTES,
@@ -762,9 +493,22 @@ async fn tool_web_extract(args: Value, _ctx: &HermesToolContext) -> HermesToolRe
     if !status.is_success() {
         return HermesToolResult::err("web_extract", format!("Target URL returned HTTP {status}"));
     }
-    let body = String::from_utf8_lossy(&raw_body).into_owned();
+    let body = fabushi_harness::web_search::decode_response_bytes(
+        &raw_body,
+        content_type.as_deref(),
+    );
 
-    let extracted = html_to_markdown(&body, include_links);
+    let extracted = if fabushi_harness::web_search::is_plain_text_content_type(
+        content_type.as_deref(),
+    ) {
+        ExtractedWebPage {
+            title: String::new(),
+            markdown: body.trim().to_string(),
+            links: Vec::new(),
+        }
+    } else {
+        html_to_markdown(&body, include_links)
+    };
     let mut md = extracted.markdown;
     let total_md_chars = md.chars().count();
     if total_md_chars > max_chars {
@@ -789,231 +533,25 @@ async fn tool_web_extract(args: Value, _ctx: &HermesToolContext) -> HermesToolRe
     HermesToolResult::ok(
         "web_extract",
         output,
-        Some(
-            json!({"url": final_url, "title": extracted.title, "link_count": extracted.links.len(), "injection_flagged": scan.flagged, }),
-        ),
+        Some(json!({
+            "url": final_url,
+            "title": extracted.title,
+            "content_type": content_type,
+            "link_count": extracted.links.len(),
+            "injection_flagged": scan.flagged,
+        })),
     )
 }
 
-/// Pure-Rust HTML-to-Markdown converter stripping script/style/head and preserving headings, lists, code, links.
+/// Pure-Rust HTML-to-Markdown converter stripping script/style/head/comments and preserving headings,
+/// lists, code, links, and numeric/named HTML entities (delegated to `fabushi_harness::web_search`).
 pub fn html_to_markdown(html: &str, include_links: bool) -> ExtractedWebPage {
-    let title = extract_tag_inner(html, "title")
-        .map(|s| decode_html_entities(s.trim()))
-        .unwrap_or_default();
-
-    let mut cleaned = strip_tag_blocks(html, "script");
-    cleaned = strip_tag_blocks(&cleaned, "style");
-    cleaned = strip_tag_blocks(&cleaned, "noscript");
-    cleaned = strip_tag_blocks(&cleaned, "svg");
-    cleaned = strip_tag_blocks(&cleaned, "head");
-
-    let mut out = String::with_capacity(cleaned.len() / 2);
-    let mut links = Vec::new();
-    let bytes = cleaned.as_bytes();
-    let mut i = 0;
-    let mut link_href: Option<String> = None;
-    let mut link_text = String::new();
-    let mut in_pre = false;
-
-    while i < cleaned.len() {
-        if bytes[i] == b'<' {
-            if let Some(rel_end) = cleaned[i..].find('>') {
-                let tag_raw = &cleaned[i + 1..i + rel_end];
-                let tag_trim = tag_raw.trim();
-                let is_close = tag_trim.starts_with('/');
-                let tag_name = tag_trim
-                    .trim_start_matches('/')
-                    .split(|c: char| c.is_whitespace() || c == '/')
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-
-                match (tag_name.as_str(), is_close) {
-                    ("h1", false) => out.push_str("\n# "),
-                    ("h2", false) => out.push_str("\n## "),
-                    ("h3", false) => out.push_str("\n### "),
-                    ("h4", false) => out.push_str("\n#### "),
-                    ("h5", false) => out.push_str("\n##### "),
-                    ("h6", false) => out.push_str("\n###### "),
-                    (
-                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "div" | "section"
-                        | "article" | "blockquote",
-                        true,
-                    ) => {
-                        out.push('\n');
-                    }
-                    ("p" | "div" | "br" | "tr", false) => out.push('\n'),
-                    ("li", false) => out.push_str("\n- "),
-                    ("pre", false) => {
-                        in_pre = true;
-                        out.push_str("\n```\n");
-                    }
-                    ("pre", true) => {
-                        in_pre = false;
-                        out.push_str("\n```\n");
-                    }
-                    ("code", false) if !in_pre => out.push('`'),
-                    ("code", true) if !in_pre => out.push('`'),
-                    ("strong" | "b", _) => out.push_str("**"),
-                    ("em" | "i", _) => out.push('*'),
-                    ("a", false) if include_links => {
-                        link_href = extract_attr(tag_raw, "href");
-                        link_text.clear();
-                    }
-                    ("a", true) if include_links => {
-                        if let Some(href) = link_href.take() {
-                            let label = link_text.trim().to_string();
-                            if !label.is_empty() && !href.is_empty() {
-                                links.push((label.clone(), href.clone()));
-                                out.push_str(&format!("[{label}]({href})"));
-                            } else {
-                                out.push_str(&label);
-                            }
-                            link_text.clear();
-                        }
-                    }
-                    _ => {}
-                }
-                i += rel_end + 1;
-                continue;
-            }
-        }
-
-        let next_tag = cleaned[i..]
-            .find('<')
-            .map(|p| i + p)
-            .unwrap_or(cleaned.len());
-        let chunk = decode_html_entities(&cleaned[i..next_tag]);
-        if link_href.is_some() {
-            link_text.push_str(&chunk);
-        } else if in_pre {
-            out.push_str(&chunk);
-        } else {
-            let collapsed = collapse_inline_whitespace(&chunk);
-            if !collapsed.is_empty() {
-                if !out.ends_with(['\n', ' ', '`', '*'])
-                    && !collapsed.starts_with([' ', '.', ',', ':', ';', '!', '?'])
-                {
-                    out.push(' ');
-                }
-                out.push_str(&collapsed);
-            }
-        }
-        i = next_tag;
-    }
-
-    let normalized = normalize_markdown_newlines(&out);
+    let page = fabushi_harness::web_search::html_to_markdown(html, include_links);
     ExtractedWebPage {
-        title,
-        markdown: normalized,
-        links,
+        title: page.title,
+        markdown: page.markdown,
+        links: page.links,
     }
-}
-
-fn extract_tag_inner(html: &str, tag: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let start = lower.find(&open)?;
-    let after_open = html[start..].find('>')? + start + 1;
-    let end = lower[after_open..].find(&close)? + after_open;
-    Some(html[after_open..end].to_string())
-}
-
-fn strip_tag_blocks(html: &str, tag: &str) -> String {
-    let lower = html.to_ascii_lowercase();
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let mut out = String::with_capacity(html.len());
-    let mut idx = 0;
-    while idx < html.len() {
-        if let Some(rel) = lower[idx..].find(&open) {
-            let start = idx + rel;
-            out.push_str(&html[idx..start]);
-            if let Some(close_rel) = lower[start..].find(&close) {
-                idx = start + close_rel + close.len();
-            } else {
-                break;
-            }
-        } else {
-            out.push_str(&html[idx..]);
-            break;
-        }
-    }
-    out
-}
-
-fn extract_attr(tag_raw: &str, attr: &str) -> Option<String> {
-    let lower = tag_raw.to_ascii_lowercase();
-    let needle = format!("{attr}=");
-    let pos = lower.find(&needle)?;
-    let rest = tag_raw[pos + needle.len()..].trim_start();
-    if let Some(stripped) = rest.strip_prefix('"') {
-        stripped.split('"').next().map(ToString::to_string)
-    } else if let Some(stripped) = rest.strip_prefix('\'') {
-        stripped.split('\'').next().map(ToString::to_string)
-    } else {
-        rest.split_whitespace().next().map(ToString::to_string)
-    }
-}
-
-fn decode_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-}
-
-fn collapse_inline_whitespace(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_ws = false;
-    for ch in s.chars() {
-        if ch.is_whitespace() {
-            if !prev_ws {
-                out.push(' ');
-                prev_ws = true;
-            }
-        } else {
-            out.push(ch);
-            prev_ws = false;
-        }
-    }
-    out
-}
-
-fn normalize_markdown_newlines(s: &str) -> String {
-    let mut lines = Vec::new();
-    let mut blank_run = 0usize;
-    for line in s.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            blank_run += 1;
-            if blank_run <= 1 && !lines.is_empty() {
-                lines.push(String::new());
-            }
-        } else {
-            blank_run = 0;
-            lines.push(trimmed.to_string());
-        }
-    }
-    lines.join("\n").trim().to_string()
-}
-
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
-            out.push(*b as char);
-        } else if *b == b' ' {
-            out.push('+');
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
 }
 
 // ----------------------------------------------------------------------------

@@ -7,8 +7,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{FromRequestParts, Path as AxumPath, Query, Request, State};
 use axum::http::request::Parts;
@@ -69,6 +70,23 @@ pub struct FabushiServerState {
     pub http: reqwest::Client,
     pub sdk_js_cache: RwLock<Option<String>>,
     pub config: FabushiServerConfig,
+    loop_notify: Arc<tokio::sync::Notify>,
+    loop_shutdown: Arc<AtomicBool>,
+    loop_worker_started: AtomicBool,
+}
+
+impl Drop for FabushiServerState {
+    fn drop(&mut self) {
+        self.loop_shutdown.store(true, Ordering::Release);
+        self.loop_notify.notify_one();
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
 }
 
 impl FabushiServerState {
@@ -103,12 +121,101 @@ impl FabushiServerState {
             http,
             sdk_js_cache: RwLock::new(None),
             config,
+            loop_notify: Arc::new(tokio::sync::Notify::new()),
+            loop_shutdown: Arc::new(AtomicBool::new(false)),
+            loop_worker_started: AtomicBool::new(false),
         })
     }
 
     fn db_lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// Processes all currently due persistent background Dharma loop jobs once and sends final
+/// cumulative Bot API DM receipts for any jobs that reached `max_rounds`.
+pub async fn process_due_loop_jobs_once(state: &FabushiServerState) -> usize {
+    let now_ms = now_epoch_ms();
+    let due_jobs = {
+        let conn = state.db_lock();
+        storage::list_due_dharma_loop_jobs(&conn, now_ms, 50).unwrap_or_default()
+    };
+    let mut processed = 0usize;
+    for due in due_jobs {
+        let advanced = {
+            let conn = state.db_lock();
+            storage::advance_dharma_loop_job_round(&conn, due.id)
+        };
+        match advanced {
+            Ok(Some((job, tr, just_completed))) => {
+                processed = processed.saturating_add(1);
+                if just_completed {
+                    let targets_label = format_targets_label(&job.target_countries);
+                    let receipt = format!(
+                        "🌍 **全球法布施后台循环功德圆满**\n• 布施内容：《{}》\n• 送达节点：{}\n• 完成轮次：共 {} 轮（{} 束法光，本次累计 {}）\n• 账户总法布施：{}（共 {} 次）\n愿法音遍传十方，一切有情同沾法喜 🙏",
+                        job.content_title,
+                        targets_label,
+                        job.completed_rounds,
+                        job.total_session_beams,
+                        format_leaderboard_bytes(job.total_session_bytes),
+                        format_leaderboard_bytes(tr.total_transfer_bytes),
+                        tr.total_transfer_count,
+                    );
+                    send_bot_api_dm_receipt(state, job.user_id, &receipt).await;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(job_id = due.id, error = %err, "Failed advancing background Dharma loop job");
+            }
+        }
+    }
+    processed
+}
+
+/// Idempotently spawns the lightweight background Tokio loop worker for `fabushi_loop_jobs`.
+/// Uses a `Weak<FabushiServerState>` so dropping the server state cleanly terminates the worker.
+pub fn spawn_background_loop_worker(state: &Arc<FabushiServerState>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    if state
+        .loop_worker_started
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let weak: Weak<FabushiServerState> = Arc::downgrade(state);
+    let notify = Arc::clone(&state.loop_notify);
+    let shutdown = Arc::clone(&state.loop_shutdown);
+    tokio::spawn(async move {
+        while !shutdown.load(Ordering::Acquire) {
+            let Some(st) = weak.upgrade() else {
+                break;
+            };
+            let _ = process_due_loop_jobs_once(&st).await;
+            let next_due_opt = {
+                let conn = st.db_lock();
+                storage::next_active_loop_due_ms(&conn).ok().flatten()
+            };
+            drop(st);
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let sleep_dur = match next_due_opt {
+                Some(due_ms) => {
+                    let delta_ms = due_ms.saturating_sub(now_epoch_ms()).clamp(50, 30_000);
+                    Duration::from_millis(delta_ms as u64)
+                }
+                None => Duration::from_secs(30),
+            };
+            tokio::select! {
+                _ = notify.notified() => {},
+                _ = tokio::time::sleep(sleep_dur) => {},
+            }
+        }
+    });
 }
 
 const SHA256_K: [u32; 64] = [
@@ -1267,32 +1374,128 @@ fn arg_u32(args: &Value, keys: &[&str]) -> Option<u32> {
     })
 }
 
+fn arg_u64(args: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| {
+        args.get(*k).and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+    })
+}
+
+fn derive_custom_sutra_title(
+    explicit_title: Option<&str>,
+    sutra_hint: Option<&str>,
+    text: &str,
+) -> String {
+    if let Some(t) = explicit_title
+        .map(normalize_scripture_query)
+        .filter(|s| !s.is_empty())
+    {
+        return t;
+    }
+    if let Some(s) = sutra_hint
+        .map(normalize_scripture_query)
+        .filter(|s| !s.is_empty())
+    {
+        return s;
+    }
+    let trimmed = text.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let mut chars = trimmed.chars();
+        let short: String = chars.by_ref().take(60).collect();
+        return if chars.next().is_some() {
+            format!("{short}…")
+        } else {
+            short
+        };
+    }
+    let head_window: String = trimmed.chars().take(120).collect();
+    if let (Some(start), Some(end)) = (head_window.find('《'), head_window.find('》')) {
+        if end > start + '《'.len_utf8() {
+            let inner = normalize_scripture_query(&head_window[start + '《'.len_utf8()..end]);
+            if !inner.is_empty() {
+                return inner;
+            }
+        }
+    }
+    let mut chars = trimmed.chars();
+    let short: String = chars.by_ref().take(36).collect();
+    if short.is_empty() {
+        "自定义经文".to_string()
+    } else if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+#[allow(clippy::type_complexity)]
 fn query_user_status_snapshot(
     state: &FabushiServerState,
     auth: &FabushiInitDataAuth,
-) -> Result<(UserProfileDto, Option<LockedPractice>, crate::state::PracticeStatsDto, Value), String> {
+) -> Result<
+    (
+        UserProfileDto,
+        Option<LockedPractice>,
+        crate::state::PracticeStatsDto,
+        Option<storage::DharmaLoopJobDto>,
+        Value,
+    ),
+    String,
+> {
     let profile = ensure_fabushi_user(state, auth)?;
-    let (locked_practice, practice_stats, online_global, online_zen) = {
+    let (locked_practice, practice_stats, active_loop, online_global, online_zen) = {
         let conn = state.db_lock();
         let lp = storage::get_locked_practice(&conn, auth.user_id).map_err(|e| e.to_string())?;
         let stats = storage::compute_practice_stats(&conn, auth.user_id).map_err(|e| e.to_string())?;
+        let active = storage::get_active_dharma_loop_job(&conn, auth.user_id)
+            .map_err(|e| e.to_string())?;
         let og = storage::get_online_count(&conn, "global_sending").unwrap_or(1);
         let oz = storage::get_online_count(&conn, "zen_room").unwrap_or(1);
-        (lp, stats, og, oz)
+        (lp, stats, active, og, oz)
     };
     let transfer_fmt = format_leaderboard_bytes(profile.total_transfer_bytes);
-    let status_text = format!(
-        "累计法布施 {}（{} 次）· 禅室共修 {} 次 / {} 遍 / 连续 {} 天",
-        transfer_fmt,
-        profile.total_transfer_count,
-        profile.total_practice_sessions,
-        profile.total_practice_chants,
-        profile.consecutive_days,
-    );
+    let status_text = if let Some(ref job) = active_loop {
+        let targets_label = format_targets_label(&job.target_countries);
+        let rounds_suffix = if job.max_rounds > 0 {
+            format!("第 {}/{} 轮", job.completed_rounds, job.max_rounds)
+        } else {
+            format!("第 {} 轮（持续循环）", job.completed_rounds)
+        };
+        format!(
+            "后台循环法布施进行中：《{}》 → {} · {}（每 {} 秒）· 累计法布施 {}（{} 次）",
+            job.content_title,
+            targets_label,
+            rounds_suffix,
+            job.interval_secs,
+            transfer_fmt,
+            profile.total_transfer_count,
+        )
+    } else {
+        format!(
+            "累计法布施 {}（{} 次）· 禅室共修 {} 次 / {} 遍 / 连续 {} 天",
+            transfer_fmt,
+            profile.total_transfer_count,
+            profile.total_practice_sessions,
+            profile.total_practice_chants,
+            profile.consecutive_days,
+        )
+    };
     let state_summary = json!({
         "active_tab": "headless",
         "execution_surface": "server_action",
-        "is_transferring": false,
+        "is_transferring": active_loop.is_some(),
+        "is_looping": active_loop.is_some(),
+        "loop_job_id": active_loop.as_ref().map(|j| j.id),
+        "loop_count": active_loop.as_ref().map(|j| j.completed_rounds).unwrap_or(0),
+        "interval_secs": active_loop.as_ref().map(|j| j.interval_secs).unwrap_or(0),
+        "max_rounds": active_loop.as_ref().map(|j| j.max_rounds).unwrap_or(0),
+        "current_sending_scripture": active_loop.as_ref().map(|j| j.content_title.as_str()).unwrap_or(""),
+        "current_sending_country": active_loop
+            .as_ref()
+            .map(|j| format_targets_label(&j.target_countries))
+            .unwrap_or_default(),
         "is_in_session": false,
         "locked_practice": locked_practice,
         "total_transfer_bytes": profile.total_transfer_bytes,
@@ -1306,7 +1509,7 @@ fn query_user_status_snapshot(
         "online_zen_room_count": online_zen,
         "status_text": status_text,
     });
-    Ok((profile, locked_practice, practice_stats, state_summary))
+    Ok((profile, locked_practice, practice_stats, active_loop, state_summary))
 }
 
 fn build_sutras_catalog_json() -> Value {
@@ -1389,7 +1592,7 @@ async fn agent_action_handler(
                     Err(resp) => return resp,
                 };
                 match query_user_status_snapshot(&state, &auth) {
-                    Ok((profile, locked_practice, practice_stats, state_summary)) => {
+                    Ok((profile, locked_practice, practice_stats, active_loop, state_summary)) => {
                         let status_text = state_summary["status_text"]
                             .as_str()
                             .unwrap_or("已读取用户状态")
@@ -1403,6 +1606,7 @@ async fn agent_action_handler(
                                 "profile": profile,
                                 "locked_practice": locked_practice,
                                 "practice_stats": practice_stats,
+                                "active_loop_job": active_loop,
                             }),
                             Some(state_summary),
                             vec![open_miniapp_button(&state, "🪷 打开 全球法布施")],
@@ -1508,9 +1712,26 @@ async fn agent_action_handler(
                 Err(resp) => return resp,
             };
             match query_user_status_snapshot(&state, &auth) {
-                Ok((profile, locked_practice, practice_stats, state_summary)) => {
+                Ok((profile, locked_practice, practice_stats, active_loop, state_summary)) => {
+                    let loop_note = active_loop
+                        .as_ref()
+                        .map(|job| {
+                            let rounds_desc = if job.max_rounds > 0 {
+                                format!("第 {}/{} 轮", job.completed_rounds, job.max_rounds)
+                            } else {
+                                format!("第 {} 轮（持续循环）", job.completed_rounds)
+                            };
+                            format!(
+                                "；后台循环法布施进行中：《{}》 → {}（{}，每 {} 秒一轮）",
+                                job.content_title,
+                                format_targets_label(&job.target_countries),
+                                rounds_desc,
+                                job.interval_secs,
+                            )
+                        })
+                        .unwrap_or_default();
                     let summary = format!(
-                        "当前修行档案（@{}）：累计法布施 {}（共 {} 次），禅室共修 {} 次（累计 {} 遍、{} 分钟，连续 {} 天）{}。",
+                        "当前修行档案（@{}）：累计法布施 {}（共 {} 次），禅室共修 {} 次（累计 {} 遍、{} 分钟，连续 {} 天）{}{}。",
                         profile.username,
                         format_leaderboard_bytes(profile.total_transfer_bytes),
                         profile.total_transfer_count,
@@ -1522,6 +1743,7 @@ async fn agent_action_handler(
                             .as_ref()
                             .map(|lp| format!("，一门深入主修《{}》", lp.title))
                             .unwrap_or_default(),
+                        loop_note,
                     );
                     rich_tool_response(
                         StatusCode::OK,
@@ -1531,6 +1753,8 @@ async fn agent_action_handler(
                             "profile": profile,
                             "locked_practice": locked_practice,
                             "practice_stats": practice_stats,
+                            "active_loop_job": active_loop,
+                            "is_looping": active_loop.is_some(),
                             "execution_surface": "server_action",
                         }),
                         Some(state_summary),
@@ -1561,18 +1785,26 @@ async fn agent_action_handler(
 
             let pkg_arg = arg_str(&req.arguments, &["dharma_package", "package", "package_key"]);
             let custom_text_arg = arg_str(&req.arguments, &["custom_text", "text", "url"]);
+            let custom_title_arg = arg_str(&req.arguments, &["custom_title", "title"]);
             let sutra_arg = arg_str(&req.arguments, &["sutra", "title", "scripture"]);
             let looping = req
                 .arguments
                 .get("looping")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let interval_secs = arg_u64(&req.arguments, &["interval_secs", "interval"])
+                .unwrap_or(60)
+                .clamp(5, 86_400);
+            let max_rounds = arg_u64(&req.arguments, &["max_rounds", "rounds"])
+                .unwrap_or(0)
+                .min(100_000);
 
-            let (content_title, content_kind, unit_bytes, resolved_id): (
+            let (content_title, content_kind, unit_bytes, resolved_id, loop_content_text): (
                 String,
                 &'static str,
                 u64,
                 Option<String>,
+                String,
             ) = if let Some(pkg_q) = pkg_arg {
                 let Some(pkg) = find_dharma_package_fuzzy(pkg_q) else {
                     let avail: Vec<&str> = all_dharma_packages()
@@ -1595,22 +1827,27 @@ async fn agent_action_handler(
                     "素材文件",
                     pkg.size_bytes.max(1024),
                     Some(pkg.key.clone()),
+                    pkg.display_name.clone(),
                 )
             } else if let Some(text) = custom_text_arg {
                 let is_url = text.starts_with("http://") || text.starts_with("https://");
-                let kind = if is_url { "链接" } else { "文本" };
-                let title = if is_url {
-                    text.to_string()
+                let sutra_hint = arg_str(&req.arguments, &["sutra", "scripture"]);
+                let has_named_title = custom_title_arg.is_some() || sutra_hint.is_some();
+                let kind = if is_url {
+                    "链接"
+                } else if has_named_title {
+                    "佛典经文"
                 } else {
-                    let mut chars = text.chars();
-                    let short: String = chars.by_ref().take(36).collect();
-                    if chars.next().is_some() {
-                        format!("{short}…")
-                    } else {
-                        short
-                    }
+                    "文本"
                 };
-                (title, kind, (text.len() as u64).max(256), None)
+                let title = derive_custom_sutra_title(custom_title_arg, sutra_hint, text);
+                (
+                    title,
+                    kind,
+                    (text.len() as u64).max(256),
+                    None,
+                    text.to_string(),
+                )
             } else if let Some(sutra_q) = sutra_arg {
                 let Some(sutra) = find_sutra_fuzzy(sutra_q) else {
                     let avail: Vec<&str> = all_sutras().iter().map(|s| s.title.as_str()).collect();
@@ -1618,7 +1855,7 @@ async fn agent_action_handler(
                         StatusCode::OK,
                         "sutra_not_found",
                         format!(
-                            "未找到内置经典「{sutra_q}」。全球法布施目前支持 8 部规范佛经：{}；如需法布施其他经文或回向词，可使用 custom_text 参数。",
+                            "未找到内置经典「{sutra_q}」。全球法布施内置 8 部规范佛经：{}；如需发送其他经典（如《僧伽吒经》），请改用 custom_title + custom_text 参数传入经名与正文。",
                             avail.join("、")
                         ),
                         json!({
@@ -1633,6 +1870,7 @@ async fn agent_action_handler(
                     "佛典经文",
                     (sutra.content.len() as u64).max(1024),
                     Some(sutra.id.clone()),
+                    sutra.title.clone(),
                 )
             } else {
                 let default_sutra = sutra_by_title("心经").unwrap_or(&all_sutras()[0]);
@@ -1641,6 +1879,7 @@ async fn agent_action_handler(
                     "佛典经文",
                     (default_sutra.content.len() as u64).max(1024),
                     Some(default_sutra.id.clone()),
+                    default_sutra.title.clone(),
                 )
             };
 
@@ -1700,25 +1939,107 @@ async fn agent_action_handler(
                     let targets_label = format_targets_label(&targets);
                     let bytes_fmt = format_leaderboard_bytes(bytes);
                     let total_fmt = format_leaderboard_bytes(tr.total_transfer_bytes);
-                    let receipt = format!(
-                        "🌍 **全球法布施功德回执**\n• 布施内容：《{}》\n• 送达节点：{}（{} 束法光，本次 {}）\n• 累计法布施：{}（共 {} 次）\n愿法音遍传十方，一切有情同沾法喜 🙏",
-                        content_title, targets_label, beams, bytes_fmt, total_fmt, tr.total_transfer_count
-                    );
+
+                    let loop_job_opt = if looping {
+                        let started_job = {
+                            let conn = state.db_lock();
+                            storage::start_dharma_loop_job(
+                                &conn,
+                                auth.user_id,
+                                &content_title,
+                                content_kind,
+                                &loop_content_text,
+                                &targets,
+                                unit_bytes,
+                                beams,
+                                interval_secs,
+                                max_rounds,
+                                bytes,
+                                beams,
+                            )
+                        };
+                        match started_job {
+                            Ok(job) => {
+                                if job.status == "active" {
+                                    spawn_background_loop_worker(&state);
+                                    state.loop_notify.notify_one();
+                                }
+                                Some(job)
+                            }
+                            Err(e) => {
+                                return rich_tool_error(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "internal_error",
+                                    format!("启动后台循环法布施任务失败: {e}"),
+                                    json!({ "error": "internal_error" }),
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    let is_loop_active = loop_job_opt
+                        .as_ref()
+                        .is_some_and(|j| j.status == "active");
+
+                    let (receipt, summary) =
+                        if let Some(job) = loop_job_opt.as_ref().filter(|j| j.status == "active") {
+                        let rounds_label = if job.max_rounds > 0 {
+                            format!("共计划 {} 轮", job.max_rounds)
+                        } else {
+                            "持续无限循环直至停止".to_string()
+                        };
+                        let rcpt = format!(
+                            "🌍 **全球法布施后台循环已启动**\n• 布施内容：《{}》\n• 送达节点：{}（首轮 {} 束法光 / {}）\n• 循环策略：每 {} 秒自动循环（{}）\n• 累计法布施：{}（共 {} 次）\n随时可发送“停止法布施”结束循环并结算功德 🙏",
+                            content_title,
+                            targets_label,
+                            beams,
+                            bytes_fmt,
+                            job.interval_secs,
+                            rounds_label,
+                            total_fmt,
+                            tr.total_transfer_count
+                        );
+                        let sum = format!(
+                            "已启动全球法布施后台循环：《{}》 → {}（第 1 轮已送出 {} 束法光 / {}；每 {} 秒自动循环，{}；累计法布施 {}，共 {} 次；可随时调用 fabushi_stop_dharma 停止）。",
+                            content_title,
+                            targets_label,
+                            beams,
+                            bytes_fmt,
+                            job.interval_secs,
+                            rounds_label,
+                            total_fmt,
+                            tr.total_transfer_count
+                        );
+                        (rcpt, sum)
+                    } else {
+                        let rcpt = format!(
+                            "🌍 **全球法布施功德回执**\n• 布施内容：《{}》\n• 送达节点：{}（{} 束法光，本次 {}）\n• 累计法布施：{}（共 {} 次）\n愿法音遍传十方，一切有情同沾法喜 🙏",
+                            content_title, targets_label, beams, bytes_fmt, total_fmt, tr.total_transfer_count
+                        );
+                        let sum = format!(
+                            "已完成全球法布施：《{}》已向 {} 送出（{} 束法光，本次 {}），累计法布施 {}（共 {} 次）。",
+                            content_title,
+                            targets_label,
+                            beams,
+                            bytes_fmt,
+                            total_fmt,
+                            tr.total_transfer_count
+                        );
+                        (rcpt, sum)
+                    };
                     send_bot_api_dm_receipt(&state, auth.user_id, &receipt).await;
 
-                    let summary = format!(
-                        "已完成全球法布施：《{}》已向 {} 送出（{} 束法光，本次 {}），累计法布施 {}（共 {} 次）。",
-                        content_title,
-                        targets_label,
-                        beams,
-                        bytes_fmt,
-                        total_fmt,
-                        tr.total_transfer_count
-                    );
                     let state_summary = json!({
                         "active_tab": "headless",
                         "execution_surface": "server_action",
-                        "is_transferring": false,
+                        "is_transferring": is_loop_active,
+                        "is_looping": is_loop_active,
+                        "loop_job_id": loop_job_opt.as_ref().map(|j| j.id),
+                        "loop_count": loop_job_opt.as_ref().map(|j| j.completed_rounds).unwrap_or(0),
+                        "interval_secs": loop_job_opt.as_ref().map(|j| j.interval_secs).unwrap_or(0),
+                        "max_rounds": loop_job_opt.as_ref().map(|j| j.max_rounds).unwrap_or(0),
                         "current_sending_scripture": content_title,
                         "current_sending_country": targets_label,
                         "global_sent_count": beams,
@@ -1742,6 +2063,12 @@ async fn agent_action_handler(
                             "bytes_sent": bytes,
                             "bytes_sent_formatted": bytes_fmt,
                             "looping": looping,
+                            "background_loop_active": is_loop_active,
+                            "loop_job_id": loop_job_opt.as_ref().map(|j| j.id),
+                            "loop_status": loop_job_opt.as_ref().map(|j| j.status.as_str()),
+                            "loop_count": loop_job_opt.as_ref().map(|j| j.completed_rounds).unwrap_or(1),
+                            "interval_secs": loop_job_opt.as_ref().map(|j| j.interval_secs).unwrap_or(0),
+                            "max_rounds": loop_job_opt.as_ref().map(|j| j.max_rounds).unwrap_or(0),
                             "total_transfer_bytes": tr.total_transfer_bytes,
                             "total_transfer_bytes_formatted": total_fmt,
                             "total_transfer_count": tr.total_transfer_count,
@@ -1881,23 +2208,89 @@ async fn agent_action_handler(
                 Ok(a) => a,
                 Err(resp) => return resp,
             };
+            let stopped_job_res = {
+                let conn = state.db_lock();
+                storage::stop_active_dharma_loop_jobs(&conn, auth.user_id)
+            };
+            let stopped_job = match stopped_job_res {
+                Ok(job) => job,
+                Err(e) => {
+                    return rich_tool_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        e.to_string(),
+                        json!({ "error": "internal_error" }),
+                    );
+                }
+            };
+            if stopped_job.is_some() {
+                state.loop_notify.notify_one();
+            }
             match query_user_status_snapshot(&state, &auth) {
-                Ok((profile, _, _, state_summary)) => {
-                    let summary = "当前运行在无头服务端模式（server_action），没有进行中的前台循环法布施任务；若前台小程序仍在循环发送，请在小程序界面点击停止。";
-                    rich_tool_response(
-                        StatusCode::OK,
-                        true,
-                        summary,
-                        json!({
-                            "stopped": false,
-                            "foreground_loop_active": false,
-                            "execution_surface": "server_action",
-                            "total_transfer_bytes": profile.total_transfer_bytes,
-                            "total_transfer_count": profile.total_transfer_count,
-                        }),
-                        Some(state_summary),
-                        vec![open_miniapp_button(&state, "🪷 打开 全球法布施")],
-                    )
+                Ok((profile, _, _, _, state_summary)) => {
+                    if let Some(job) = stopped_job {
+                        let targets_label = format_targets_label(&job.target_countries);
+                        let session_bytes_fmt = format_leaderboard_bytes(job.total_session_bytes);
+                        let total_fmt = format_leaderboard_bytes(profile.total_transfer_bytes);
+                        let receipt = format!(
+                            "🛑 **全球法布施后台循环已停止并结算**\n• 布施内容：《{}》\n• 送达节点：{}\n• 本次循环完成：{} 轮（{} 束法光，累计 {}）\n• 账户总法布施：{}（共 {} 次）\n愿以此功德普及一切众生 🙏",
+                            job.content_title,
+                            targets_label,
+                            job.completed_rounds,
+                            job.total_session_beams,
+                            session_bytes_fmt,
+                            total_fmt,
+                            profile.total_transfer_count,
+                        );
+                        send_bot_api_dm_receipt(&state, auth.user_id, &receipt).await;
+                        let summary = format!(
+                            "已停止《{}》的后台循环法布施：本次共完成 {} 轮（{} 束法光 / {}），账户累计法布施 {}（共 {} 次）。",
+                            job.content_title,
+                            job.completed_rounds,
+                            job.total_session_beams,
+                            session_bytes_fmt,
+                            total_fmt,
+                            profile.total_transfer_count,
+                        );
+                        rich_tool_response(
+                            StatusCode::OK,
+                            true,
+                            summary,
+                            json!({
+                                "stopped": true,
+                                "background_loop_stopped": true,
+                                "foreground_loop_active": false,
+                                "loop_job_id": job.id,
+                                "content_title": job.content_title,
+                                "completed_rounds": job.completed_rounds,
+                                "total_session_bytes": job.total_session_bytes,
+                                "total_session_bytes_formatted": session_bytes_fmt,
+                                "total_session_beams": job.total_session_beams,
+                                "execution_surface": "server_action",
+                                "total_transfer_bytes": profile.total_transfer_bytes,
+                                "total_transfer_count": profile.total_transfer_count,
+                            }),
+                            Some(state_summary),
+                            vec![open_miniapp_button(&state, "🪷 打开 全球法布施")],
+                        )
+                    } else {
+                        let summary = "当前没有正在进行的后台循环法布施任务；若前台小程序窗口仍在循环发送，请在小程序界面点击停止。";
+                        rich_tool_response(
+                            StatusCode::OK,
+                            true,
+                            summary,
+                            json!({
+                                "stopped": false,
+                                "background_loop_stopped": false,
+                                "foreground_loop_active": false,
+                                "execution_surface": "server_action",
+                                "total_transfer_bytes": profile.total_transfer_bytes,
+                                "total_transfer_count": profile.total_transfer_count,
+                            }),
+                            Some(state_summary),
+                            vec![open_miniapp_button(&state, "🪷 打开 全球法布施")],
+                        )
+                    }
                 }
                 Err(e) => rich_tool_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1957,6 +2350,7 @@ async fn permissive_cors(req: Request, next: Next) -> Response {
 }
 
 pub fn build_router(state: Arc<FabushiServerState>) -> Router {
+    spawn_background_loop_worker(&state);
     Router::new()
         .route("/health", get(health_handler))
         .route("/", get(serve_index))
@@ -2316,5 +2710,172 @@ mod tests {
         .await;
         assert_eq!(stop_ok["ok"], true);
         assert_eq!(stop_ok["data"]["foreground_loop_active"], false);
+    }
+
+    #[tokio::test]
+    async fn headless_custom_sutra_background_loop_starts_advances_and_stops() {
+        let token = "777099:AAFabushiLoopTestToken";
+        let state = Arc::new(
+            FabushiServerState::open(FabushiServerConfig {
+                im_server_url: "http://127.0.0.1:9".to_string(),
+                bot_token: token.to_string(),
+                bot_username: "fabushi_bot".to_string(),
+                short_name: "fabushi".to_string(),
+                db_path: PathBuf::from(":memory:"),
+                ai_base_url: None,
+                ai_api_key: None,
+                ai_model: None,
+            })
+            .expect("open in-memory server state"),
+        );
+
+        let init_data = sign_test_init_data(token, 55_667, "sutra_looper");
+        let mut tma_headers = HeaderMap::new();
+        tma_headers.insert(
+            "x-telegram-init-data",
+            HeaderValue::from_str(&init_data).unwrap(),
+        );
+
+        // 1. Start background loop for downloaded non-built-in sutra 《僧伽吒经》
+        let (_, started) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_send_dharma".to_string(),
+                    arguments: json!({
+                        "custom_title": "《僧伽吒经》",
+                        "custom_text": "如是我闻。一时婆伽婆住王舍城灵鹫山中，共大比丘众六万二千人俱。",
+                        "target_country": "CN,JP",
+                        "looping": true,
+                        "interval_secs": 15,
+                        "max_rounds": 5
+                    }),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(started["ok"], true);
+        assert_eq!(started["data"]["content_title"], "僧伽吒经");
+        assert_eq!(started["data"]["content_kind"], "佛典经文");
+        assert_eq!(started["data"]["looping"], true);
+        assert_eq!(started["data"]["background_loop_active"], true);
+        assert_eq!(started["data"]["loop_count"], 1);
+        assert_eq!(started["data"]["interval_secs"], 15);
+        assert_eq!(started["data"]["max_rounds"], 5);
+        assert_eq!(started["state_summary"]["is_transferring"], true);
+        assert_eq!(started["state_summary"]["is_looping"], true);
+        let job_id = started["data"]["loop_job_id"].as_i64().expect("loop_job_id");
+
+        // 2. Status and miniapp://fabushi/state reflect the active background loop
+        let (_, status_active) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_get_status".to_string(),
+                    arguments: json!({}),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status_active["ok"], true);
+        assert_eq!(status_active["data"]["is_looping"], true);
+        assert_eq!(status_active["state_summary"]["is_transferring"], true);
+        assert_eq!(status_active["state_summary"]["loop_count"], 1);
+        assert_eq!(
+            status_active["state_summary"]["current_sending_scripture"],
+            "僧伽吒经"
+        );
+
+        let (_, res_state) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "read_resource".to_string(),
+                    arguments: json!({}),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: Some("miniapp://fabushi/state".to_string()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(res_state["ok"], true);
+        assert_eq!(res_state["data"]["active_loop_job"]["id"], job_id);
+
+        // 3. Deterministically advance one scheduled background round
+        {
+            let conn = state.db_lock();
+            conn.execute(
+                "UPDATE fabushi_loop_jobs SET next_run_at_ms = 0 WHERE id = ?1",
+                rusqlite::params![job_id],
+            )
+            .expect("make job due");
+        }
+        let processed = process_due_loop_jobs_once(&state).await;
+        assert_eq!(processed, 1);
+
+        let (_, status_round2) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_get_status".to_string(),
+                    arguments: json!({}),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status_round2["state_summary"]["loop_count"], 2);
+        assert_eq!(status_round2["state_summary"]["total_transfer_count"], 2);
+
+        // 4. Stop the active background loop cleanly and verify cumulative totals
+        let (_, stopped) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_stop_dharma".to_string(),
+                    arguments: json!({}),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(stopped["ok"], true);
+        assert_eq!(stopped["data"]["stopped"], true);
+        assert_eq!(stopped["data"]["background_loop_stopped"], true);
+        assert_eq!(stopped["data"]["content_title"], "僧伽吒经");
+        assert_eq!(stopped["data"]["completed_rounds"], 2);
+        assert_eq!(stopped["state_summary"]["is_transferring"], false);
+        assert_eq!(stopped["state_summary"]["is_looping"], false);
     }
 }

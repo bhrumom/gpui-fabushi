@@ -30,6 +30,7 @@ pub mod storage;
 mod storage_pool;
 pub mod tools;
 pub mod vault;
+pub mod web_search;
 pub mod workflows;
 pub mod workspace;
 

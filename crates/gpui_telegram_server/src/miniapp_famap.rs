@@ -262,10 +262,43 @@ pub fn sanitize_proto_resources(
 // DB Record Parsers, Merged Capability Views & Bound Context Builder
 // ============================================================================
 
+/// Returns `true` when `app` identifies the official first-party 全球法布施 (`@fabushi_bot/fabushi`)
+/// Mini App record.
+pub fn is_first_party_fabushi_miniapp(app: &MiniAppRecord) -> bool {
+    let clean_bot = app.bot_username.trim().trim_start_matches('@');
+    let clean_short = app.short_name.trim();
+    app.app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID
+        || (clean_bot.eq_ignore_ascii_case("fabushi_bot")
+            && (clean_short
+                .eq_ignore_ascii_case(fabushi_miniapp::manifest::FABUSHI_MINIAPP_SHORT_NAME)
+                || clean_short
+                    .eq_ignore_ascii_case(fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_SLUG)))
+}
+
+/// Auto-hydrates the canonical FAMAP v1 manifest for legacy (pre-v2.8.0) first-party
+/// `@fabushi_bot/fabushi` DB rows whose `capability_manifest_json` column is still empty,
+/// inferring `server_action_url` from an external `app.web_url` origin when present.
+pub fn hydrate_first_party_fabushi_manifest(
+    app: &MiniAppRecord,
+) -> Option<proto::MiniAppCapabilityManifest> {
+    if !is_first_party_fabushi_miniapp(app) {
+        return None;
+    }
+    let inferred_base =
+        if is_external_miniapp_url(&app.web_url, &app.bot_username, &app.short_name) {
+            hm::extract_canonical_origin(&app.web_url).ok()
+        } else {
+            None
+        };
+    let raw_val = fabushi_miniapp::fabushi_miniapp_capability_manifest(inferred_base.as_deref());
+    let parsed = serde_json::from_value::<proto::MiniAppCapabilityManifest>(raw_val).ok()?;
+    Some(sanitize_proto_manifest(&parsed))
+}
+
 pub fn parse_record_manifest(app: &MiniAppRecord) -> Option<proto::MiniAppCapabilityManifest> {
     let trimmed = app.capability_manifest_json.trim();
     if trimmed.is_empty() {
-        return None;
+        return hydrate_first_party_fabushi_manifest(app);
     }
     let parsed = serde_json::from_str::<proto::MiniAppCapabilityManifest>(trimmed).ok()?;
     Some(sanitize_proto_manifest(&parsed))

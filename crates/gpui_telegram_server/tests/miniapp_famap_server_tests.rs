@@ -683,3 +683,182 @@ async fn serve_miniapp_html_locks_origin_and_telegram_web_app_js_serves_bridge_v
         "unexpected error: {ssrf_err}"
     );
 }
+
+#[tokio::test]
+async fn legacy_first_party_fabushi_row_auto_hydrates_manifest_while_external_keeps_safe_fallback() {
+    use fabushi_harness::miniapp::{match_bound_miniapps_for_turn, project_bound_miniapp_tools};
+    use gpui_telegram_server::miniapp_famap::parse_record_manifest;
+
+    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let app = build_router_with_state(Arc::clone(&state));
+    let (owner_uid, owner_tok) = register_user(&app, "legacy_fabushi_owner").await;
+
+    // 1. Legacy pre-v2.8.0 `@fabushi_bot/fabushi` DB row with empty `capability_manifest_json`
+    //    and external hosted `web_url` -> auto-hydrates full FAMAP manifest & infers server_action_url!
+    let fabushi_bot = state
+        .db
+        .create_registered_bot(
+            owner_uid as i64,
+            "fabushi_bot",
+            "全球法布施",
+            "官方全球法布施伴生助手",
+            "全球法布施",
+            "全球法布施官方 AI",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create fabushi_bot");
+    let legacy_row = state
+        .db
+        .create_or_upsert_mini_app(
+            fabushi_bot.bot_user_id,
+            &fabushi_bot.username,
+            "fabushi",
+            "全球法布施",
+            "全球法布施与净心禅室",
+            "lifestyle",
+            "🪷",
+            Some("https://dharma.fabushi.app/miniapp?v=1"),
+            "{}",
+            true,
+            true,
+            false,
+        )
+        .expect("create legacy fabushi miniapp row");
+    assert_eq!(
+        legacy_row.capability_manifest_json, "",
+        "pre-v2.8.0 DB row starts with empty capability_manifest_json"
+    );
+
+    let hydrated =
+        parse_record_manifest(&legacy_row).expect("legacy @fabushi_bot/fabushi must auto-hydrate");
+    assert_eq!(hydrated.routing_policy, MiniAppRoutingPolicy::PrimaryDomainSurface);
+    assert_eq!(
+        hydrated.server_action_url.as_deref(),
+        Some("https://dharma.fabushi.app/api/v1/fabushi-miniapp/agent-action")
+    );
+    assert!(hydrated.tools.iter().any(|t| t.name == "fabushi_send_dharma"));
+    assert!(hydrated.tools.iter().any(|t| t.name == "fabushi_stop_dharma"));
+    assert!(hydrated.tools.iter().any(|t| t.name == "fabushi_get_status"));
+    assert!(
+        hydrated
+            .resources
+            .iter()
+            .any(|r| r.uri == "miniapp://fabushi/sutras")
+    );
+
+    let resolved = resolve_server_action_endpoint(
+        &legacy_row,
+        "call_tool",
+        Some("fabushi_send_dharma"),
+    );
+    assert_eq!(
+        resolved.as_ref().map(|(url, _)| url.as_str()),
+        Some("https://dharma.fabushi.app/api/v1/fabushi-miniapp/agent-action")
+    );
+
+    // Canonical GET /api/v1/fabushi/miniapps/fabushi_bot/fabushi/manifest serves auto-hydrated tools.
+    let (st, manifest_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/fabushi/miniapps/fabushi_bot/fabushi/manifest",
+        Some(&owner_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "manifest GET failed: {manifest_body}");
+    let served_tools: Vec<&str> = manifest_body["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(served_tools.contains(&"fabushi_send_dharma"));
+    assert!(served_tools.contains(&"fabushi_stop_dharma"));
+
+    // BoundMiniAppContext matches "你网络上下载僧伽吒经，然后循环发送" and projects first-class tool.
+    let bound = build_bound_miniapp_contexts(
+        &state,
+        owner_uid as i64,
+        Some(&fabushi_bot),
+        &[legacy_row.clone()],
+    );
+    assert_eq!(bound.len(), 1);
+    assert!(bound[0].manifest.is_some());
+    let intent = match_bound_miniapps_for_turn("你网络上下载僧伽吒经，然后循环发送", &bound);
+    assert!(intent.should_activate_miniapp_scene);
+    assert!(intent.requires_tool_grounded_response);
+    assert_eq!(intent.matched_apps[0].short_name, "fabushi");
+    assert_eq!(intent.matched_tools[0].tool_name, "fabushi_send_dharma");
+    let projected = project_bound_miniapp_tools(&bound);
+    assert!(
+        projected
+            .iter()
+            .any(|p| p.projected_name == "miniapp__fabushi__fabushi_send_dharma")
+    );
+
+    // 2. Legacy `@fabushi_bot/fabushi` without external web_url still hydrates tools/resources
+    //    without synthesizing a bogus server_action_url.
+    let mut internal_row = legacy_row;
+    internal_row.web_url = "/miniapps/fabushi_bot/fabushi".to_string();
+    let internal_hydrated =
+        parse_record_manifest(&internal_row).expect("internal fabushi row still hydrates");
+    assert!(internal_hydrated.server_action_url.is_none());
+    assert!(
+        internal_hydrated
+            .tools
+            .iter()
+            .any(|t| t.name == "fabushi_send_dharma")
+    );
+
+    // 3. External third-party MiniApp with empty `capability_manifest_json` preserves safe None fallback.
+    let ext_bot = state
+        .db
+        .create_registered_bot(
+            owner_uid as i64,
+            "thirdparty_shop_bot",
+            "ThirdParty Shop",
+            "External shop",
+            "About",
+            "Persona",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create external bot");
+    let ext_row = state
+        .db
+        .create_or_upsert_mini_app(
+            ext_bot.bot_user_id,
+            &ext_bot.username,
+            "shop",
+            "External Shop",
+            "Third-party app without manifest",
+            "shopping",
+            "🛍️",
+            Some("https://shop.thirdparty.example/app"),
+            "{}",
+            true,
+            true,
+            false,
+        )
+        .expect("create external miniapp");
+    assert_eq!(ext_row.capability_manifest_json, "");
+    assert!(
+        parse_record_manifest(&ext_row).is_none(),
+        "external MiniApp with empty capability_manifest_json must keep None fallback"
+    );
+    let ext_bound = build_bound_miniapp_contexts(
+        &state,
+        owner_uid as i64,
+        Some(&ext_bot),
+        &[ext_row],
+    );
+    assert_eq!(ext_bound.len(), 1);
+    assert!(ext_bound[0].manifest.is_none());
+}

@@ -1,5 +1,58 @@
 [
   {
+    "version": "2.10.1",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.10.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "新增零配置多引擎网络搜索与网页正文抓取能力（`crates/fabushi_harness/src/web_search/*`）：`web_search` 默认启用 `auto` 免密钥级联（DuckDuckGo HTML/Lite -> Bing HTML 反诱饵解析 -> 维基媒体中文/英文维基文库与维基百科 JSON API -> DuckDuckGo Instant），同时新增 `web_fetch` 别名与支持 GB2312/GBK/GB18030 自动解码及 SSRF 安全策略的 `web_extract`，无需配置任何第三方 API Key 即可稳定检索并下载中文经文与网页全文。",
+            "「全球法布施 (@fabushi_bot)」小程序全面支持任意下载经文的自定义标题/全文法布施与真·后台持续循环发送：`fabushi_send_dharma` 新增 `custom_title`、`custom_text`、`looping`、`interval_secs` 与 `max_rounds` 参数；前台 WASM 引擎支持跨标签页持续循环与隐藏 WebView 心跳保活，无头服务端（`server_action`）新增 SQLite + Tokio 后台循环调度器（`fabushi_loop_jobs`），可通过 `fabushi_get_status` 实时查询轮次并通过 `fabushi_stop_dharma` 随时停止并回传累计功德回执。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面升级离线 `.fapp` 与存量服务端小程序的 FAMAP v1 能力清单自动补全与中文意图匹配：桌面离线 `.fapp` 与 v2.8.0 之前写入的服务端 `@fabushi_bot/fabushi` 记录现自动注入完整能力清单（同步修复时间戳秒/毫秒单位对齐以免覆盖实时发现工具），扩展中文循环发送/下载关键词与自适应 `action` 工具集（保留 `Web` 与 `Cronjob`），确保首轮即正确投影并调用 `miniapp__fabushi__*` 工具。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复未配置 `TAVILY_API_KEY`（或 Brave/Perplexity/SearXNG 密钥）时 `web_search` 在 1ms 内直接报错失败以及 DuckDuckGo 针对中文长查询返回空结果的问题：缺少密钥时自动优雅降级至免密钥多引擎级联，并修复 HTML5 `<header>` 误截断正文、未闭合 `<` 死循环与 CJK 多字节 UTF-8 切片边界问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added zero-config multi-engine web search and web extraction (`crates/fabushi_harness/src/web_search/*`): `web_search` defaults to a keyless `auto` cascade (DuckDuckGo HTML/Lite -> Bing HTML with anti-decoy guard -> Wikimedia Chinese/English Wikisource & Wikipedia JSON API -> DuckDuckGo Instant), alongside a `web_fetch` alias and SSRF-enforced `web_extract` with automatic GB2312/GBK/GB18030 charset decoding for reliable Chinese & English full-text retrieval without API keys.",
+            "Upgraded the Global Dharma (`@fabushi_bot`) Mini App to support arbitrary downloaded sutra text (`custom_title`, `custom_text`) and real continuous background loop-sending (`looping`, `interval_secs`, `max_rounds`) across both WebView/WASM (tab-independent ticking + hidden-WebView interval heartbeat) and headless `server_action` via a durable SQLite + Tokio background loop worker (`fabushi_loop_jobs`) with live status (`fabushi_get_status`) and instant stop/receipt (`fabushi_stop_dharma`)."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Enabled automatic FAMAP v1 capability manifest hydration for offline `.fapp` bundles and pre-v2.8.0 Server DB `@fabushi_bot/fabushi` rows (with Unix-second `capabilities_updated_at` parity so live WebView capabilities are preserved), expanded Chinese download/loop intent matching, and included `Web`/`Cronjob` tools in the adaptive `action` tier for reliable turn-1 projection."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed `web_search` failing immediately when `TAVILY_API_KEY` (or Brave/Perplexity/SearXNG credentials) was unconfigured and returning empty results on Chinese DuckDuckGo queries by auto-falling back to the keyless cascade, and resolved HTML5 `<header>` body truncation, unterminated `<` loops, and CJK UTF-8 char-boundary slicing edge cases."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.10.0",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.10.0",

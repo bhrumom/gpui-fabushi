@@ -2318,6 +2318,22 @@ impl StreamConsumerState {
                                     && s.status == StepStatus::Ok
                             })
                     }
+                    "launch_miniapp" => {
+                        if step.status == StepStatus::Err || step.page_error.is_some() {
+                            !self.tool_steps.iter().any(|s| {
+                                s.idx > step.idx
+                                    && (s.tool_name == "launch_miniapp"
+                                        || s.tool_name.starts_with("webmcp_")
+                                        || s.tool_name.starts_with(
+                                            fabushi_harness::miniapp::PROJECTED_TOOL_PREFIX,
+                                        ))
+                                    && s.status == StepStatus::Ok
+                                    && s.page_error.is_none()
+                            })
+                        } else {
+                            false
+                        }
+                    }
                     "webmcp_discover" => {
                         if step.status == StepStatus::Err {
                             !has_any_webmcp_ok

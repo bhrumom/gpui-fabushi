@@ -275,10 +275,16 @@ impl AppShell {
             .map(|t| t.instance_id.clone())
         {
             if let Some((_, tab)) = self.bot_fusion.detach_miniapp_tab_any_chat(&inst_id) {
-                tab.webview.update(cx, |w, wcx| {
+                let queued_cmds = tab.webview.update(cx, |w, wcx| {
+                    let queued = w.take_pending_webmcp_commands();
                     w.close();
                     wcx.notify();
+                    queued
                 });
+                self.fail_local_webmcp_waiters_for_commands(
+                    &queued_cmds,
+                    "Mini App tab was closed before command completed",
+                );
             }
             self.sync_floating_counts_to_sidebar(cx);
             self.sync_local_miniapp_bridge_snapshot(cx);
@@ -304,18 +310,32 @@ impl AppShell {
         self.miniapps.bump_launch_generation();
         self.miniapps.is_miniapp_minimized = false;
         self.miniapps.floating_pip_status = None;
-        if self
+        let queued_cmds = if self
             .miniapps
             .miniapp_overlay
             .as_ref()
             .is_some_and(|ov| ov.entity_id() == target_eid)
         {
             if let Some(ov) = self.miniapps.miniapp_overlay.take() {
-                ov.update(cx, |w, _| w.close());
+                ov.update(cx, |w, _| {
+                    let queued = w.take_pending_webmcp_commands();
+                    w.close();
+                    queued
+                })
+            } else {
+                Vec::new()
             }
         } else {
-            overlay.update(cx, |w, _| w.close());
-        }
+            overlay.update(cx, |w, _| {
+                let queued = w.take_pending_webmcp_commands();
+                w.close();
+                queued
+            })
+        };
+        self.fail_local_webmcp_waiters_for_commands(
+            &queued_cmds,
+            "Mini App overlay was closed before command completed",
+        );
         let active_cid = self.stage.read(cx).active_chat_id;
         self.miniapps.miniapp_overlay = self
             .bot_fusion

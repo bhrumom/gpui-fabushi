@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.13.1",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.13.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复 Bot 无法自动打开并操控小程序（如「全球法布施」）导致的 `webmcp_discover` 18 秒超时问题：服务端与桌面端本地 `launch_miniapp` 工具现在都会真实下发桌面端 `MiniAppWebMcpCommand` 打开小程序并发现实时 WebMCP 工具，默认自动解析当前伴生 Bot 的主小程序并兼容 `global-dharma` / `com.fabushi.global-dharma` 别名与 `app_id`。",
+            "修复 `v2.11.2` 引入的 WebSocket 60 秒心跳与服务端 60 秒空闲超时边界碰撞导致的掉线问题：将客户端心跳调整为 `45s`、服务端默认 `ws_inactivity_timeout_secs` 提升至 `150s`，并在 `GatewayHub::has_connected_user` 与 `MiniAppWebMcpBroker::dispatch_to_client` 中精确过滤已关闭连接，避免对断链死等。",
+            "修复桌面端 AI 自动启动小程序的多重阻塞：`launch_miniapp_with_url_inner` 在 `load_context` 后保留 `disclaimer_accepted = true`，消除未点同意面板导致的 `WKWebView` 永不挂载；`launch_miniapp_for_webmcp` 在当前对话自动切换至聊天面板并将目标小程序标签页或悬浮窗拉至前台（避免被「动态」标签遮挡或被休眠节流，同时完整保持 `v2.12.0` 多 Bot 右侧栏隔离与 `v2.13.0` 离线 `.fapp` 能力）。",
+            "修复关闭小程序残留旧 `launch_context`、0-FPS 静置下漏探就绪态（`LoadingChanged` 自动触发 `probe_webmcp_ready` 并唤醒宿主功耗态），以及桌面端启动失败/关闭标签页/第三方无桥接网页未回传服务端 `MiniAppWebMcpResult` 导致的干等超时；WebMCP RPC 默认超时同步提升至 `30s` 以兼容冷启动 WASM 下载。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed bots failing to automatically open and control Mini Apps (such as Global Dharma) and timing out after 18s on `webmcp_discover`: both server and local desktop `launch_miniapp` tools now dispatch a real live `MiniAppWebMcpCommand` to open the desktop Mini App window and discover live WebMCP tools, defaulting to the companion bot's primary Mini App with `global-dharma` / `com.fabushi.global-dharma` alias and `app_id` support.",
+            "Fixed the `v2.11.2` WebSocket 60s heartbeat vs. 60s server inactivity timeout boundary collision that dropped idle desktop sockets: reduced client `WS_HEARTBEAT_PING_INTERVAL` to `45s`, raised default server `ws_inactivity_timeout_secs` to `150s`, and pruned closed senders in `GatewayHub::has_connected_user` and `MiniAppWebMcpBroker::dispatch_to_client`.",
+            "Fixed desktop AI Mini App auto-launch blockers: `launch_miniapp_with_url_inner` now preserves `disclaimer_accepted = true` after `load_context` so `WKWebView` mounts immediately; `launch_miniapp_for_webmcp` activates the Chats workspace and brings the active chat's Mini App tab (even behind the Feed tab) or floating window visibly to the foreground while preserving `v2.12.0` per-bot right-sidebar isolation and `v2.13.0` offline `.fapp` / direct file sending.",
+            "Fixed stale `launch_context`/`bot_username` remaining after `BotAttachWebView::close()`, added `probe_webmcp_ready()` on `LoadingChanged { is_loading: false }` plus host lifecycle wake for 0-FPS idle windows, ensured failed/cancelled/closed/bridge-disabled desktop launches immediately report `MiniAppWebMcpResult` back to the server instead of hanging, and raised WebMCP RPC timeouts to `30s` for cold-start WASM loads."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.13.0",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.13.0",

@@ -2015,7 +2015,9 @@ impl AppShell {
         guard.installed_fapp_ids = installed_fapp_ids;
     }
 
-    /// Fails any in-process Local Fabushi Bot WebMCP waiters whose queued commands were dropped.
+    /// Fails any in-process Local Fabushi Bot WebMCP waiters AND notifies the server WebMCP broker
+    /// (for server-originated commands) whenever queued commands are dropped, cancelled, or fail
+    /// before reaching a live WebView.
     pub fn fail_local_webmcp_waiters_for_commands(
         &mut self,
         cmds: &[MiniAppWebMcpCommand],
@@ -2024,6 +2026,17 @@ impl AppShell {
         for cmd in cmds {
             if let Some(waiter) = self.miniapps.local_webmcp_waiters.remove(&cmd.request_id) {
                 let _ = waiter.send(MiniAppWebMcpResponse {
+                    request_id: cmd.request_id.clone(),
+                    ok: false,
+                    error: Some(err_msg.to_string()),
+                    control_mode: MiniAppControlMode::Idle,
+                    ..Default::default()
+                });
+            } else if self.is_authenticated
+                && cmd.operation != "request_takeover"
+                && !cmd.request_id.trim().is_empty()
+            {
+                let _ = self.client.send_webmcp_result(MiniAppWebMcpResponse {
                     request_id: cmd.request_id.clone(),
                     ok: false,
                     error: Some(err_msg.to_string()),
@@ -2216,20 +2229,36 @@ impl AppShell {
                 let has_ctx = w.active_bot.is_some()
                     || w.launch_context.is_some()
                     || w.fapp_offline_mode;
-                (!w.is_loading || has_ctx, w.is_loading && !has_ctx)
+                (!w.is_loading && has_ctx, w.is_loading && !has_ctx)
             };
             let target_eid = ov.entity_id();
-            let active_chat_id = self.stage.read(cx).active_chat_id;
-            if want_takeover {
-                if let Some((win_id, win_chat_id)) = self
-                    .floating_tabs
-                    .windows
-                    .iter()
-                    .find(|fw| {
-                        matches!(&fw.content, FloatingTabContent::MiniApp(t) if t.webview.entity_id() == target_eid)
-                    })
-                    .map(|fw| (fw.id.clone(), fw.bound_chat_id))
-                {
+            let active_chat_id = resolve_active_target_chat_id(
+                self.stage.read(cx).active_chat_id,
+                self.sidebar.read(cx).active_chat_id,
+            );
+            let is_for_active_chat = preferred_chat.is_none() || preferred_chat == active_chat_id;
+
+            // Always activate the matched MiniApp visibly in the active chat (never stuck behind
+            // `动态` or throttled in background power mode), while keeping background-chat bots
+            // scoped to their own chat's side panel without hijacking the currently viewed chat.
+            if is_for_active_chat && self.active_panel != ActiveWorkspacePanel::Chats {
+                self.leave_browser_panel_if_active(cx);
+                self.active_panel = ActiveWorkspacePanel::Chats;
+                self.nav_rail.update(cx, |nr, ncx| {
+                    nr.select(NavDestination::Chats);
+                    ncx.notify();
+                });
+            }
+            if let Some((win_id, win_chat_id)) = self
+                .floating_tabs
+                .windows
+                .iter()
+                .find(|fw| {
+                    matches!(&fw.content, FloatingTabContent::MiniApp(t) if t.webview.entity_id() == target_eid)
+                })
+                .map(|fw| (fw.id.clone(), fw.bound_chat_id))
+            {
+                if active_chat_id == Some(win_chat_id) {
                     if let Some(fw) = self
                         .floating_tabs
                         .windows
@@ -2239,39 +2268,56 @@ impl AppShell {
                         fw.collapsed = false;
                     }
                     self.floating_tabs.bring_to_front(&win_id);
-                    if active_chat_id == Some(win_chat_id) {
-                        self.bring_floating_window_native_front(&win_id, cx);
-                    }
-                } else if let Some(inst_id) = self
-                    .bot_fusion
-                    .side_panel
-                    .miniapp_tabs
-                    .iter()
-                    .find(|t| t.webview.entity_id() == target_eid)
-                    .map(|t| t.instance_id.clone())
+                    self.miniapps.miniapp_overlay = Some(ov.clone());
+                    self.miniapps.is_miniapp_minimized = false;
+                    self.bring_floating_window_native_front(&win_id, cx);
+                } else if is_for_active_chat {
+                    self.dock_floating_window_to_side_panel(&win_id, cx);
+                } else if let Some(fw) = self
+                    .floating_tabs
+                    .windows
+                    .iter_mut()
+                    .find(|w| w.id == win_id)
                 {
-                    if preferred_chat.is_none() || preferred_chat == active_chat_id {
-                        self.select_side_panel_miniapp_tab(inst_id, cx);
-                    }
-                } else if let Some(cid) = preferred_chat {
-                    if let Some(sp) = self.bot_fusion.side_panel_by_chat.get_mut(&cid) {
-                        if let Some(inst_id) = sp
-                            .miniapp_tabs
-                            .iter()
-                            .find(|t| t.webview.entity_id() == target_eid)
-                            .map(|t| t.instance_id.clone())
-                        {
-                            sp.select_miniapp_tab(&inst_id);
-                        }
+                    fw.collapsed = false;
+                }
+            } else if let Some(inst_id) = self
+                .bot_fusion
+                .side_panel
+                .miniapp_tabs
+                .iter()
+                .find(|t| t.webview.entity_id() == target_eid)
+                .map(|t| t.instance_id.clone())
+            {
+                if is_for_active_chat {
+                    self.miniapps.is_miniapp_minimized = false;
+                    self.select_side_panel_miniapp_tab(inst_id, cx);
+                }
+            } else if let Some(cid) = preferred_chat {
+                if let Some(sp) = self.bot_fusion.side_panel_by_chat.get_mut(&cid) {
+                    if let Some(inst_id) = sp
+                        .miniapp_tabs
+                        .iter()
+                        .find(|t| t.webview.entity_id() == target_eid)
+                        .map(|t| t.instance_id.clone())
+                    {
+                        sp.select_miniapp_tab(&inst_id);
                     }
                 }
+            } else if is_for_active_chat {
+                self.miniapps.miniapp_overlay = Some(ov.clone());
+                self.miniapps.is_miniapp_minimized = false;
             }
             if is_ready {
                 ov.update(cx, |w, wcx| {
                     w.disclaimer_accepted = true;
                     w.is_open = true;
                     w.is_floating_pip = false;
+                    if w.last_load_error.is_some() {
+                        w.reload_webview();
+                    }
                     w.dispatch_webmcp_command(cmd);
+                    w.probe_webmcp_ready();
                     wcx.notify();
                 });
                 cx.notify();
@@ -2281,6 +2327,8 @@ impl AppShell {
                 self.miniapps.pending_webmcp_commands.push_back(cmd);
                 ov.update(cx, |w, wcx| {
                     w.disclaimer_accepted = true;
+                    w.is_open = true;
+                    w.is_floating_pip = false;
                     wcx.notify();
                 });
                 cx.notify();
@@ -2291,6 +2339,13 @@ impl AppShell {
         let bot_un = cmd.bot_username.clone();
         let short = cmd.short_name.clone();
         let src_chat = (cmd.chat_id > 0).then_some(cmd.chat_id as u64);
+        let start_param = cmd
+            .arguments
+            .get("start_param")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         self.miniapps.pending_webmcp_commands.push_back(cmd);
 
         if let Some((fapp_id, is_offline_only)) =
@@ -2350,7 +2405,7 @@ impl AppShell {
             &short,
             src_chat,
             MiniAppLaunchMode::CompactSheet,
-            None,
+            start_param,
             None,
             false,
             true,
@@ -2485,7 +2540,7 @@ impl AppShell {
         let (has_existing_ctx, actual_bot, actual_short) = {
             let w = ov.read(cx);
             (
-                w.active_bot.is_some() || w.launch_context.is_some(),
+                w.active_bot.is_some() || w.launch_context.is_some() || w.fapp_offline_mode,
                 w.bot_username.trim().trim_start_matches('@').to_string(),
                 w.current_short_name(),
             )
@@ -2504,9 +2559,13 @@ impl AppShell {
         } else {
             Vec::new()
         };
+        let has_queued_cmds = !queued_cmds.is_empty();
         ov.update(cx, |w, w_cx| {
             w.is_open = true;
             w.is_floating_pip = false;
+            if has_queued_cmds {
+                w.disclaimer_accepted = true;
+            }
             w.menu_open = false;
             w.confirm_close_open = false;
             if w.last_load_error.is_some() {
@@ -2949,6 +3008,17 @@ impl AppShell {
         let target_eid = ov.entity_id();
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !fence.preflight_ui(&weak, app).await {
+                let _ = weak.update(app, |shell, cx| {
+                    let dropped = shell.take_matching_pending_webmcp_commands(&bot_un, &short);
+                    shell.fail_local_webmcp_waiters_for_commands(
+                        &dropped,
+                        "Mini App launch cancelled before starting",
+                    );
+                    if let Some(ov_ent) = ov_weak.upgrade() {
+                        shell.close_miniapp_entity(&ov_ent, cx);
+                    }
+                    cx.notify();
+                });
                 return;
             }
             let res = fence
@@ -2966,6 +3036,14 @@ impl AppShell {
                 .await;
             let _ = weak.update(app, |shell, cx| {
                 if !fence.is_valid(shell) {
+                    let dropped = shell.take_matching_pending_webmcp_commands(&bot_un, &short);
+                    shell.fail_local_webmcp_waiters_for_commands(
+                        &dropped,
+                        "Mini App launch cancelled (session changed)",
+                    );
+                    if let Some(ov_ent) = ov_weak.upgrade() {
+                        shell.close_miniapp_entity(&ov_ent, cx);
+                    }
                     return;
                 }
                 let still_mounted = shell
@@ -3060,13 +3138,40 @@ impl AppShell {
                         let has_takeover = queued_cmds
                             .iter()
                             .any(|c| c.operation == "request_takeover");
+                        let auto_accept_disclaimer =
+                            start_minimized || has_takeover || !queued_cmds.is_empty();
+                        if auto_accept_disclaimer && !launch_in_background_chat {
+                            if shell.active_panel != ActiveWorkspacePanel::Chats {
+                                shell.leave_browser_panel_if_active(cx);
+                                shell.active_panel = ActiveWorkspacePanel::Chats;
+                                shell.nav_rail.update(cx, |nr, ncx| {
+                                    nr.select(NavDestination::Chats);
+                                    ncx.notify();
+                                });
+                            }
+                            if let Some(inst_id) = shell
+                                .bot_fusion
+                                .side_panel
+                                .miniapp_tabs
+                                .iter()
+                                .find(|t| t.webview.entity_id() == target_eid)
+                                .map(|t| t.instance_id.clone())
+                            {
+                                if shell.bot_fusion.side_panel.active_miniapp_tab_id.as_deref()
+                                    != Some(inst_id.as_str())
+                                    || !shell.bot_fusion.side_panel.state.open
+                                {
+                                    shell.select_side_panel_miniapp_tab(inst_id, cx);
+                                }
+                            }
+                        }
                         let _ = ov_weak.update(cx, |w, w_cx| {
                             let keep_mode = w.presentation_mode;
                             w.load_context(ctx);
                             w.presentation_mode = keep_mode;
                             w.is_open = true;
                             w.is_floating_pip = false;
-                            if has_takeover {
+                            if auto_accept_disclaimer {
                                 w.disclaimer_accepted = true;
                             }
                             for cmd in queued_cmds {

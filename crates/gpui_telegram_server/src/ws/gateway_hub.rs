@@ -290,7 +290,7 @@ impl GatewayHub {
         self.subscribers
             .read()
             .get(&user_id)
-            .is_some_and(|entries| !entries.is_empty())
+            .is_some_and(|entries| entries.iter().any(|e| !e.sender.is_closed()))
     }
 
     pub fn set_session_revoked_handler(&self, handler: Arc<dyn Fn(u64, &str) + Send + Sync>) {
@@ -801,15 +801,37 @@ impl GatewayHub {
             .sum()
     }
 
-    /// Local-only broadcast frame to all active device sockets belonging to a user on this process
-    pub fn broadcast_to_user_local(&self, user_id: UserId, frame: WsServerFrame) {
+    /// Returns whether a cross-node event bus is attached to this hub.
+    pub fn has_event_bus(&self) -> bool {
+        self.event_bus.read().is_some()
+    }
+
+    /// Local-only broadcast frame to all active device sockets belonging to a user on this process,
+    /// returning the number of live local sockets that accepted the frame.
+    pub fn broadcast_to_user_local_counted(&self, user_id: UserId, frame: WsServerFrame) -> usize {
         let mut subs = self.subscribers.write();
         if let Some(entries) = subs.get_mut(&user_id) {
-            entries.retain(|e| e.sender.send(frame.clone()).is_ok());
+            let mut delivered = 0usize;
+            entries.retain(|e| {
+                if e.sender.send(frame.clone()).is_ok() {
+                    delivered += 1;
+                    true
+                } else {
+                    false
+                }
+            });
             if entries.is_empty() {
                 subs.remove(&user_id);
             }
+            delivered
+        } else {
+            0
         }
+    }
+
+    /// Local-only broadcast frame to all active device sockets belonging to a user on this process
+    pub fn broadcast_to_user_local(&self, user_id: UserId, frame: WsServerFrame) {
+        let _ = self.broadcast_to_user_local_counted(user_id, frame);
     }
 
     fn publish_to_event_bus(&self, channel: String, frame: &WsServerFrame) {
@@ -831,10 +853,17 @@ impl GatewayHub {
         }
     }
 
+    /// Broadcast frame to all active device sockets belonging to a user (local sockets + CrossNodeEventBus),
+    /// returning the number of live local sockets that accepted the frame.
+    pub fn broadcast_to_user_counted(&self, user_id: UserId, frame: WsServerFrame) -> usize {
+        let delivered = self.broadcast_to_user_local_counted(user_id, frame.clone());
+        self.publish_to_event_bus(format!("user:{}", user_id.0), &frame);
+        delivered
+    }
+
     /// Broadcast frame to all active device sockets belonging to a user (local sockets + CrossNodeEventBus)
     pub fn broadcast_to_user(&self, user_id: UserId, frame: WsServerFrame) {
-        self.broadcast_to_user_local(user_id, frame.clone());
-        self.publish_to_event_bus(format!("user:{}", user_id.0), &frame);
+        let _ = self.broadcast_to_user_counted(user_id, frame);
     }
 
     /// Broadcast frame to all connected authenticated users (local sockets + CrossNodeEventBus).

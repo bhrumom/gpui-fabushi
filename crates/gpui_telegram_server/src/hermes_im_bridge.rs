@@ -321,10 +321,24 @@ impl ServerPlatformImBridge {
         };
 
         let app = if let (Some(bot_un), Some(short)) = (&explicit_bot, &explicit_short) {
-            self.db
+            if let Some(exact) = self
+                .db
                 .get_mini_app(bot_un, short)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("MiniApp '{bot_un}/{short}' not found"))?
+            {
+                exact
+            } else if bot_un.eq_ignore_ascii_case("fabushi_bot")
+                && (short.eq_ignore_ascii_case("global-dharma")
+                    || short.eq_ignore_ascii_case("com.fabushi.global-dharma")
+                    || short.eq_ignore_ascii_case("app"))
+            {
+                self.db
+                    .get_mini_app(bot_un, "fabushi")
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("MiniApp '{bot_un}/{short}' not found"))?
+            } else {
+                return Err(format!("MiniApp '{bot_un}/{short}' not found"));
+            }
         } else if let Some(bot_un) = &explicit_bot {
             let bot = self
                 .db
@@ -375,7 +389,14 @@ impl ServerPlatformImBridge {
                 .map_err(|e| e.to_string())?;
             if let Some(short) = &explicit_short {
                 apps.into_iter()
-                    .find(|a| a.short_name.eq_ignore_ascii_case(short))
+                    .find(|a| {
+                        a.short_name.eq_ignore_ascii_case(short)
+                            || (a.bot_username.eq_ignore_ascii_case("fabushi_bot")
+                                && a.short_name.eq_ignore_ascii_case("fabushi")
+                                && (short.eq_ignore_ascii_case("global-dharma")
+                                    || short.eq_ignore_ascii_case("com.fabushi.global-dharma")
+                                    || short.eq_ignore_ascii_case("app")))
+                    })
                     .or_else(|| crate::miniapp_famap::find_miniapp_by_fapp_app_id(&self.db, short))
                     .ok_or_else(|| format!("MiniApp '{short}' not found on caller bot {bot_id}"))?
             } else {
@@ -2335,33 +2356,13 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     )
                 }
                 "launch_miniapp" => {
-                    let bot_username = args
-                        .get("bot_username")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "'bot_username' is required".to_string())?;
-                    let short_name = args
-                        .get("short_name")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "'short_name' is required".to_string())?;
-                    let app = self
-                        .db
-                        .get_mini_app(bot_username, short_name)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| {
-                            format!("MiniApp '{bot_username}/{short_name}' not found")
-                        })?;
-                    let chat_id = if let Some(pinned) = caller.chat_id {
-                        Self::reject_cross_chat_arg(args, pinned)?;
-                        pinned
-                    } else {
-                        args.get("chat_id").and_then(|v| v.as_i64()).unwrap_or(0)
-                    };
-                    if chat_id > 0 {
-                        let _ = self.check_membership(ChatId(chat_id), caller_uid)?;
-                    }
+                    let (app, target_chat) =
+                        self.resolve_target_miniapp(args, &caller, caller_uid)?;
+                    let chat_id = target_chat.map(|c| c.0).unwrap_or(0);
                     let start_param = args
                         .get("start_param")
                         .and_then(|v| v.as_str())
+                        .map(str::trim)
                         .unwrap_or("");
                     let query_id = format!("ma_{}", Uuid::new_v4().simple());
                     let session = self
@@ -2398,9 +2399,109 @@ impl PlatformImBridge for ServerPlatformImBridge {
                         ui_schema,
                     };
                     let agent_manifest = manifest.to_agent_manifest();
+
+                    if let Some(broker) = self.webmcp_broker.upgrade() {
+                        let mut cmd_args = json!({ "open_in_ui": true });
+                        if !start_param.is_empty() {
+                            if let Some(obj) = cmd_args.as_object_mut() {
+                                obj.insert("start_param".to_string(), json!(start_param));
+                            }
+                        }
+                        let cmd = MiniAppWebMcpCommand {
+                            request_id: format!("wmcp_{}", Uuid::new_v4().simple()),
+                            bot_username: app.bot_username.clone(),
+                            short_name: app.short_name.clone(),
+                            chat_id,
+                            bot_user_id: app.bot_user_id,
+                            app_title: app.title.clone(),
+                            operation: "discover".to_string(),
+                            tool_name: None,
+                            arguments: cmd_args,
+                            status_message: Some(format!(
+                                "正在为您打开「{}」小程序...",
+                                app.title
+                            )),
+                            resource_uri: None,
+                        };
+                        if let Some(resp) = broker
+                            .dispatch_to_client(caller_uid, cmd, DEFAULT_WEBMCP_RPC_TIMEOUT)
+                            .await
+                            .map_err(|rpc_err| {
+                                format!(
+                                    "小程序「{}」桌面窗口未在超时时间内响应（{rpc_err}），请确认桌面端网络连接正常后重试",
+                                    app.title
+                                )
+                            })?
+                        {
+                            crate::miniapp_famap::cache_live_webmcp_response(
+                                &self.db,
+                                caller_uid.0 as i64,
+                                &app,
+                                &resp,
+                            );
+                            if resp.ok {
+                                let page_error =
+                                    extract_webmcp_page_error(resp.state_summary.as_ref());
+                                let mut payload = json!({
+                                    "success": true,
+                                    "mode": "live_webmcp",
+                                    "execution_surface": "web_mcp",
+                                    "webview_opened": true,
+                                    "webview_connected": true,
+                                    "observed_origin": resp.observed_origin,
+                                    "iframe_origin": resp.iframe_origin,
+                                    "registered_web_url": app.web_url,
+                                    "takeover_triggered": false,
+                                    "app_ready": resp.app_ready,
+                                    "app_id": app.app_id,
+                                    "bot_username": app.bot_username,
+                                    "short_name": app.short_name,
+                                    "app_title": app.title,
+                                    "query_id": session.query_id,
+                                    "session": session,
+                                    "manifest": manifest,
+                                    "agent_manifest": agent_manifest,
+                                    "tools": resp.tools,
+                                    "resources": resp.resources.unwrap_or_default(),
+                                    "state_summary": resp.state_summary,
+                                });
+                                if let Some(err) = page_error {
+                                    if let Some(obj) = payload.as_object_mut() {
+                                        obj.insert(
+                                            "warning".to_string(),
+                                            json!(format!(
+                                                "Mini App page reported an error: {err}. Do NOT claim Mini App actions succeeded; report this exact error to the user."
+                                            )),
+                                        );
+                                        obj.insert("page_error".to_string(), json!(err));
+                                    }
+                                }
+                                return Ok(payload);
+                            }
+                            if !crate::miniapp_famap::is_desktop_webview_unavailable_error(
+                                resp.error.as_deref(),
+                            ) {
+                                return Err(resp.error.unwrap_or_else(|| {
+                                    format!("打开小程序「{}」桌面窗口失败", app.title)
+                                }));
+                            }
+                        }
+                    }
+
                     Ok(json!({
                         "success": true,
+                        "mode": "headless_fallback",
+                        "execution_surface": "web_mcp",
+                        "webview_opened": false,
+                        "webview_connected": false,
+                        "observed_origin": Value::Null,
+                        "iframe_origin": Value::Null,
+                        "registered_web_url": app.web_url,
+                        "takeover_triggered": false,
                         "app_id": app.app_id,
+                        "bot_username": app.bot_username,
+                        "short_name": app.short_name,
+                        "app_title": app.title,
                         "query_id": session.query_id,
                         "session": session,
                         "manifest": manifest,
@@ -2642,7 +2743,18 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     let (app, target_chat) =
                         self.resolve_target_miniapp(args, &caller, caller_uid)?;
                     let chat_id = target_chat.map(|c| c.0).unwrap_or(0);
+                    let start_param = args
+                        .get("start_param")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     if let Some(broker) = self.webmcp_broker.upgrade() {
+                        let mut cmd_args = json!({ "open_in_ui": true });
+                        if let Some(sp) = start_param {
+                            if let Some(obj) = cmd_args.as_object_mut() {
+                                obj.insert("start_param".to_string(), json!(sp));
+                            }
+                        }
                         let cmd = MiniAppWebMcpCommand {
                             request_id: format!("wmcp_{}", Uuid::new_v4().simple()),
                             bot_username: app.bot_username.clone(),
@@ -2652,7 +2764,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             app_title: app.title.clone(),
                             operation: "discover".to_string(),
                             tool_name: None,
-                            arguments: json!({}),
+                            arguments: cmd_args,
                             status_message: Some(format!(
                                 "正在发现 {} 的 WebMCP 工具...",
                                 app.title

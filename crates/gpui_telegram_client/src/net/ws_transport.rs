@@ -89,7 +89,7 @@ impl ConnectionStatus {
     }
 }
 
-pub const WS_HEARTBEAT_PING_INTERVAL: Duration = Duration::from_secs(60);
+pub const WS_HEARTBEAT_PING_INTERVAL: Duration = Duration::from_secs(45);
 
 pub struct WsTransport {
     server_url: String,
@@ -613,8 +613,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ws_transport_heartbeat_is_60s_and_set_token_wakes_immediately() {
-        assert_eq!(WS_HEARTBEAT_PING_INTERVAL, Duration::from_secs(60));
+    async fn ws_transport_heartbeat_is_45s_and_set_token_wakes_immediately() {
+        assert_eq!(WS_HEARTBEAT_PING_INTERVAL, Duration::from_secs(45));
+        assert!(WS_HEARTBEAT_PING_INTERVAL < Duration::from_secs(60));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");

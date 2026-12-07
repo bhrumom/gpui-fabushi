@@ -679,6 +679,13 @@ impl AppShell {
                                fallback_app_id: Option<&str>|
          -> bool {
             let w = ov.read(cx);
+            let is_live = w.active_bot.is_some()
+                || w.launch_context.is_some()
+                || w.fapp_offline_mode
+                || w.is_loading;
+            if !is_live {
+                return false;
+            }
             let w_bot = if !w.bot_username.trim().is_empty() {
                 w.bot_username.trim().trim_start_matches('@')
             } else {
@@ -1405,10 +1412,16 @@ impl AppShell {
         match fw.content {
             FloatingTabContent::MiniApp(tab) => {
                 let closing_eid = tab.webview.entity_id();
-                tab.webview.update(cx, |w, w_cx| {
+                let queued_cmds = tab.webview.update(cx, |w, w_cx| {
+                    let queued = w.take_pending_webmcp_commands();
                     w.close();
                     w_cx.notify();
+                    queued
                 });
+                self.fail_local_webmcp_waiters_for_commands(
+                    &queued_cmds,
+                    "Mini App floating window was closed before command completed",
+                );
                 if self
                     .miniapps
                     .miniapp_overlay

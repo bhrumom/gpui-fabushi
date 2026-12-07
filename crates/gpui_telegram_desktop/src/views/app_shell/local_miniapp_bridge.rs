@@ -37,7 +37,7 @@ use crate::components::bots::fapp_host::{
 use crate::views::app_shell::shell_state::{LocalMiniAppBridgeState, miniapp_cache_key};
 
 /// Timeout for in-process Local Fabushi Bot WebMCP RPCs (`discover`, `call_tool`, `read_resource`).
-pub const LOCAL_WEBMCP_RPC_TIMEOUT: Duration = Duration::from_secs(18);
+pub const LOCAL_WEBMCP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout waiting for user takeover completion on `miniapp_request_takeover`.
 pub const LOCAL_TAKEOVER_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -761,7 +761,13 @@ impl LocalDesktopMiniAppBridge {
             }
         }
         if let Some(short) = req_short {
+            let is_flagship_alias = app_bot.eq_ignore_ascii_case("fabushi_bot")
+                && app_short.eq_ignore_ascii_case("fabushi")
+                && (short.eq_ignore_ascii_case("global-dharma")
+                    || short.eq_ignore_ascii_case("com.fabushi.global-dharma")
+                    || short.eq_ignore_ascii_case("app"));
             let short_matches = (!app_short.is_empty() && app_short.eq_ignore_ascii_case(short))
+                || is_flagship_alias
                 || app.app_id.trim().eq_ignore_ascii_case(short)
                 || app_fapp_id.as_deref().is_some_and(|fid| {
                     fid.eq_ignore_ascii_case(short)
@@ -792,6 +798,20 @@ impl LocalDesktopMiniAppBridge {
                 && a.short_name.eq_ignore_ascii_case(short)
         }) {
             return Some(found.clone());
+        }
+        if bot.eq_ignore_ascii_case("fabushi_bot")
+            && (short.eq_ignore_ascii_case("global-dharma")
+                || short.eq_ignore_ascii_case("com.fabushi.global-dharma")
+                || short.eq_ignore_ascii_case("app"))
+        {
+            if let Some(found) = guard.miniapps.iter().find(|a| {
+                a.bot_username
+                    .trim_start_matches('@')
+                    .eq_ignore_ascii_case("fabushi_bot")
+                    && a.short_name.eq_ignore_ascii_case("fabushi")
+            }) {
+                return Some(found.clone());
+            }
         }
         guard
             .miniapps
@@ -1103,7 +1123,8 @@ impl LocalDesktopMiniAppBridge {
                 "小程序「{app_title}」桌面窗口已关闭，无法完成 WebMCP 调用"
             )),
             Err(_) => Err(format!(
-                "小程序「{app_title}」桌面窗口未在 18 秒超时时间内响应，请确认页面加载正常后重试"
+                "小程序「{app_title}」桌面窗口未在 {} 秒超时时间内响应，请确认页面加载正常后重试",
+                LOCAL_WEBMCP_RPC_TIMEOUT.as_secs()
             )),
         }
     }
@@ -1209,8 +1230,20 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         "has_live_client": has_live_client,
                     }))
                 }
-                "webmcp_discover" => {
+                "launch_miniapp" | "webmcp_discover" => {
+                    let is_launch = tool_name == "launch_miniapp";
                     let app = self.resolve_target_miniapp(args, &caller)?;
+                    let start_param = args
+                        .get("start_param")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let mut cmd_args = json!({ "open_in_ui": true });
+                    if let Some(sp) = start_param {
+                        if let Some(obj) = cmd_args.as_object_mut() {
+                            obj.insert("start_param".to_string(), json!(sp));
+                        }
+                    }
                     let cmd = MiniAppWebMcpCommand {
                         request_id: format!("local_wmcp_{}", Uuid::new_v4().simple()),
                         bot_username: app.bot_username.clone(),
@@ -1220,15 +1253,23 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         app_title: app.title.clone(),
                         operation: "discover".to_string(),
                         tool_name: None,
-                        arguments: json!({}),
-                        status_message: Some(format!("正在发现 {} 的 WebMCP 工具...", app.title)),
+                        arguments: cmd_args,
+                        status_message: Some(if is_launch {
+                            format!("正在为您打开「{}」小程序...", app.title)
+                        } else {
+                            format!("正在发现 {} 的 WebMCP 工具...", app.title)
+                        }),
                         resource_uri: None,
                     };
                     let resp = self.dispatch_webmcp(cmd).await?;
                     if !resp.ok {
-                        return Err(resp
-                            .error
-                            .unwrap_or_else(|| "WebMCP discover failed".to_string()));
+                        return Err(resp.error.unwrap_or_else(|| {
+                            if is_launch {
+                                format!("打开小程序「{}」桌面窗口失败", app.title)
+                            } else {
+                                "WebMCP discover failed".to_string()
+                            }
+                        }));
                     }
                     let (fapp_app_id, runtime_mode) =
                         self.resolve_runtime_meta(&app, caller_chat_id);
@@ -1237,6 +1278,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         "success": true,
                         "mode": "live_webmcp",
                         "execution_surface": "web_mcp",
+                        "webview_opened": true,
                         "webview_connected": true,
                         "app_id": app.app_id,
                         "fapp_app_id": fapp_app_id,
@@ -1475,7 +1517,8 @@ impl CompositeDesktopPlatformImBridge {
     pub fn is_miniapp_webmcp_tool(tool_name: &str) -> bool {
         matches!(
             tool_name,
-            "webmcp_list_miniapps"
+            "launch_miniapp"
+                | "webmcp_list_miniapps"
                 | "webmcp_discover"
                 | "webmcp_call_tool"
                 | "webmcp_read_resource"
@@ -2649,6 +2692,106 @@ mod tests {
             drop(bridge);
             drop(state);
             let _ = responder.await;
+        });
+    }
+
+    #[test]
+    fn test_local_desktop_miniapp_bridge_supports_launch_miniapp_and_flagship_alias() {
+        assert!(CompositeDesktopPlatformImBridge::is_miniapp_webmcp_tool(
+            "launch_miniapp"
+        ));
+        assert!(LOCAL_WEBMCP_RPC_TIMEOUT >= Duration::from_secs(30));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+                MiniAppWebMcpCommand,
+                tokio::sync::oneshot::Sender<MiniAppWebMcpResponse>,
+            )>();
+            let state = Arc::new(SyncRwLock::new(LocalMiniAppBridgeState {
+                miniapps: vec![MiniAppEntry {
+                    app_id: "com.fabushi.global-dharma".to_string(),
+                    bot_user_id: OFFICIAL_DEFAULT_BOT_USER_ID,
+                    bot_username: "fabushi_bot".to_string(),
+                    short_name: "fabushi".to_string(),
+                    title: "全球法布施".to_string(),
+                    web_url: "https://fabushi.app/".to_string(),
+                    is_main_app: true,
+                    ..Default::default()
+                }],
+                webmcp_tx: Some(tx),
+                ..Default::default()
+            }));
+            let bridge = LocalDesktopMiniAppBridge::new_shared(state);
+            let caller = PlatformImCaller {
+                user_id: Some(100_001),
+                chat_id: Some(700_000_001),
+                bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+                bound_agent_id: None,
+                session_id: "sess_local_launch".to_string(),
+            };
+
+            let responder = tokio::spawn(async move {
+                let mut seen = Vec::new();
+                while let Some((cmd, resp_tx)) = rx.recv().await {
+                    let req_id = cmd.request_id.clone();
+                    seen.push(cmd);
+                    let _ = resp_tx.send(MiniAppWebMcpResponse {
+                        request_id: req_id,
+                        ok: true,
+                        tools: vec![WebMcpToolDescriptor::basic(
+                            "fabushi_get_status",
+                            "获取状态",
+                            json!({ "type": "object" }),
+                            true,
+                        )],
+                        observed_origin: Some("https://connect.ombhrum.com".to_string()),
+                        iframe_origin: Some("https://fabushi.app".to_string()),
+                        app_ready: true,
+                        control_mode: MiniAppControlMode::AiControlling,
+                        ..Default::default()
+                    });
+                }
+                seen
+            });
+
+            let launched = bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({ "start_param": "chapter_1" }),
+                    caller.clone(),
+                )
+                .await
+                .expect("local launch_miniapp");
+            assert_eq!(launched["success"], true);
+            assert_eq!(launched["webview_opened"], true);
+            assert_eq!(launched["webview_connected"], true);
+            assert_eq!(launched["bot_username"], "fabushi_bot");
+            assert_eq!(launched["short_name"], "fabushi");
+            assert_eq!(launched["tools"].as_array().map(Vec::len), Some(1));
+
+            let aliased = bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({ "bot_username": "fabushi_bot", "short_name": "global-dharma" }),
+                    caller,
+                )
+                .await
+                .expect("alias launch_miniapp");
+            assert_eq!(aliased["short_name"], "fabushi");
+            assert_eq!(aliased["webview_opened"], true);
+
+            drop(bridge);
+            let seen = responder.await.expect("responder join");
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].operation, "discover");
+            assert_eq!(seen[0].arguments["open_in_ui"], true);
+            assert_eq!(seen[0].arguments["start_param"], "chapter_1");
+            assert_eq!(seen[1].short_name, "fabushi");
         });
     }
 }

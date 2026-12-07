@@ -2670,8 +2670,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "launch_miniapp",
             ToolsetId::PlatformIm,
-            "Launch a registered MiniApp session and retrieve its state & AgentManifest.",
-            json!({"type": "object", "properties": {"bot_username": {"type": "string"}, "short_name": {"type": "string"}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}, "required": ["bot_username", "short_name"]}),
+            "Launch a MiniApp session, open it live in the user's desktop window when connected (online or installed offline .fapp), and retrieve its live WebMCP tools, state & AgentManifest.",
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID."}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}}),
             ToolRiskLevel::Low,
             false,
         ),

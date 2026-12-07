@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
-pub const DEFAULT_WEBMCP_RPC_TIMEOUT: Duration = Duration::from_secs(18);
+pub const DEFAULT_WEBMCP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_TAKEOVER_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
 type TakeoverKey = (i64, String, String);
@@ -290,10 +290,14 @@ impl MiniAppWebMcpBroker {
             },
         );
 
-        hub.broadcast_to_user(
+        let delivered = hub.broadcast_to_user_counted(
             user_id,
             WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)),
         );
+        if delivered == 0 && !hub.has_event_bus() {
+            self.pending_rpcs.write().remove(&request_id);
+            return Ok(None);
+        }
 
         let wait_res = tokio::time::timeout(timeout, rx).await;
         self.pending_rpcs.write().remove(&request_id);

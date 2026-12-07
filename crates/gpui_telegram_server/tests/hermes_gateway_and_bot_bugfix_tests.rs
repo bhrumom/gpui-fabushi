@@ -947,6 +947,7 @@ async fn test_numeric_named_bot_reply_uses_display_name_without_debug_banner() {
     let bot_chat_id = created_bot["chat_id"].as_i64().unwrap();
     let bot_uid_str = bot_uid.to_string();
 
+    let mut msgs = Vec::new();
     for (idx, prompt) in ["你好", "你可以做什么", "1"].iter().enumerate() {
         let (st, _) = api(
             &app,
@@ -957,9 +958,8 @@ async fn test_numeric_named_bot_reply_uses_display_name_without_debug_banner() {
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
+        msgs = poll_chat_messages_until(&app, &tok, bot_chat_id, 1 + (idx + 1) * 2).await;
     }
-
-    let msgs = poll_chat_messages_until(&app, &tok, bot_chat_id, 7).await;
     let bot_replies: Vec<&str> = msgs
         .iter()
         .filter(|m| m["is_bot_sender"] == true && m["sender_id"].as_u64() == Some(bot_uid))
@@ -1328,7 +1328,8 @@ async fn test_miniapp_sdk_preserves_early_webmcp_shim_and_bridges_webview_events
         "SDK must expose window.Telegram.WebView.receiveEvent for native MainButton/BackButton/theme events"
     );
     assert!(
-        sdk_js.contains("if (existing._isHostWrapper || existing._isEarlyShim)"),
+        sdk_js.contains("if (existing._isHostWrapper || (existing._isEarlyShim && existing._version >= 3))")
+            || sdk_js.contains("if (existing._isHostWrapper || existing._isEarlyShim)"),
         "SDK must never clobber native WKWebView early WebMCP shim or host wrapper"
     );
     assert!(
@@ -1635,3 +1636,239 @@ async fn test_bot_rename_propagates_to_chats_list_detail_contacts_members_and_se
         .unwrap();
     assert_eq!(raw_chat.title, "法布施宝典 Pro");
 }
+
+#[tokio::test]
+async fn test_launch_miniapp_opens_live_desktop_webview_and_dead_socket_fast_fallback() {
+    use gpui_telegram_agent::hermes::toolsets::{PlatformImBridge, PlatformImCaller};
+    use gpui_telegram_core::types::UserId;
+    use gpui_telegram_proto::miniapp_contracts::{
+        MiniAppControlMode, MiniAppWebMcpCommand, MiniAppWebMcpResponse, WebMcpToolDescriptor,
+    };
+    use gpui_telegram_proto::sync::UpdateEvent;
+    use gpui_telegram_proto::ws::WsServerFrame;
+    use gpui_telegram_server::hermes_im_bridge::ServerPlatformImBridge;
+    use std::sync::{OnceLock, Weak};
+
+    // 1. Server WS inactivity timeout must leave comfortable margin above client heartbeat pings.
+    assert!(
+        ServerConfig::default().ws_inactivity_timeout_secs >= 150,
+        "default ws_inactivity_timeout_secs must exceed 60s to prevent premature disconnect of idle desktop clients"
+    );
+
+    let dir = TempDirGuard::new("launch_miniapp_live_open");
+    let (state, app) = open_durable(&dir);
+    let (uid, _tok) = reg(&app, "miniapp_live_user").await;
+    let user_id = UserId(uid);
+
+    // 2. Dead/closed WS receivers must NOT be treated as connected, and dispatch_to_client must
+    //    return Ok(None) immediately instead of hanging for 30s.
+    {
+        let (dead_tx, dead_rx) = tokio::sync::mpsc::unbounded_channel();
+        state.gateway_hub.register(user_id, dead_tx);
+        assert!(state.gateway_hub.has_connected_user(user_id));
+        drop(dead_rx);
+        assert!(
+            !state.gateway_hub.has_connected_user(user_id),
+            "closed WS sender must not report has_connected_user == true"
+        );
+        let started = std::time::Instant::now();
+        let res = state
+            .webmcp_broker
+            .dispatch_to_client(
+                user_id,
+                MiniAppWebMcpCommand {
+                    request_id: "wmcp_dead_sock_1".to_string(),
+                    bot_username: "fabushi_bot".to_string(),
+                    short_name: "fabushi".to_string(),
+                    operation: "discover".to_string(),
+                    ..Default::default()
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("dead socket dispatch returns Ok(None)");
+        assert!(res.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "dead socket dispatch must return immediately, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    // Seed companion bot + flagship MiniApp (`fabushi_bot/fabushi`).
+    let bot = state
+        .db
+        .create_registered_bot(
+            uid as i64,
+            "fabushi_bot",
+            "全球法布施",
+            "Global Dharma Bot",
+            "About",
+            "Persona",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create fabushi_bot");
+    state
+        .db
+        .create_or_upsert_mini_app_with_options(
+            bot.bot_user_id,
+            "fabushi_bot",
+            "fabushi",
+            "全球法布施",
+            "Global Dharma Mini App",
+            "community",
+            "🪷",
+            Some("https://fabushi.app/"),
+            "{}",
+            true,
+            true,
+            false,
+            "",
+            "",
+            None,
+            false,
+        )
+        .expect("seed fabushi miniapp");
+
+    let bridge = ServerPlatformImBridge::new(
+        state.db.clone(),
+        state.message_pipeline.clone(),
+        state.pts_engine.clone(),
+        Arc::downgrade(&state.gateway_hub),
+        Weak::new(),
+        Weak::new(),
+        Arc::downgrade(&state.webmcp_broker),
+        Weak::new(),
+        Weak::new(),
+        Arc::new(OnceLock::new()),
+    );
+    let caller = PlatformImCaller {
+        user_id: Some(uid),
+        chat_id: None,
+        bot_id: Some(bot.bot_user_id),
+        bound_agent_id: None,
+        session_id: "sess_launch_test".to_string(),
+    };
+
+    // 3. Headless fallback when no client socket is connected.
+    let headless = bridge
+        .execute_im_tool("launch_miniapp", &json!({}), caller.clone())
+        .await
+        .expect("headless launch_miniapp succeeds");
+    assert_eq!(headless["success"], true);
+    assert_eq!(headless["mode"], "headless_fallback");
+    assert_eq!(headless["webview_opened"], false);
+    assert_eq!(headless["bot_username"], "fabushi_bot");
+    assert_eq!(headless["short_name"], "fabushi");
+
+    // 4. Connected desktop client: launch_miniapp (even with omitted bot_username/short_name)
+    //    must dispatch MiniAppWebMcpCommand(operation="discover", arguments.open_in_ui=true)
+    //    and return webview_opened == true + live tools.
+    let (live_tx, mut live_rx) = tokio::sync::mpsc::unbounded_channel();
+    state.gateway_hub.register(user_id, live_tx);
+
+    let broker_for_client = state.webmcp_broker.clone();
+    let client_responder = tokio::spawn(async move {
+        let mut received_cmds = Vec::new();
+        while let Some(frame) = live_rx.recv().await {
+            if let WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)) = frame {
+                let fail_case = cmd
+                    .arguments
+                    .get("start_param")
+                    .and_then(|v| v.as_str())
+                    == Some("simulate_fail");
+                let req_id = cmd.request_id.clone();
+                received_cmds.push(cmd);
+                let resp = if fail_case {
+                    MiniAppWebMcpResponse {
+                        request_id: req_id,
+                        ok: false,
+                        error: Some("Mini App launch failed: 502 Bad Gateway".to_string()),
+                        control_mode: MiniAppControlMode::Idle,
+                        ..Default::default()
+                    }
+                } else {
+                    MiniAppWebMcpResponse {
+                        request_id: req_id,
+                        ok: true,
+                        tools: vec![WebMcpToolDescriptor::basic(
+                            "fabushi_send_dharma",
+                            "发送法布施经文",
+                            json!({ "type": "object" }),
+                            false,
+                        )],
+                        state_summary: Some(json!({ "status_text": "已打开全球法布施" })),
+                        observed_origin: Some("https://connect.ombhrum.com".to_string()),
+                        iframe_origin: Some("https://fabushi.app".to_string()),
+                        app_ready: true,
+                        control_mode: MiniAppControlMode::AiControlling,
+                        ..Default::default()
+                    }
+                };
+                assert!(broker_for_client.resolve_rpc_response(user_id, resp));
+                if received_cmds.len() == 3 {
+                    break;
+                }
+            }
+        }
+        received_cmds
+    });
+
+    let live_res = bridge
+        .execute_im_tool(
+            "launch_miniapp",
+            &json!({ "start_param": "sutra_diamond" }),
+            caller.clone(),
+        )
+        .await
+        .expect("live launch_miniapp succeeds");
+    assert_eq!(live_res["success"], true);
+    assert_eq!(live_res["mode"], "live_webmcp");
+    assert_eq!(live_res["webview_opened"], true);
+    assert_eq!(live_res["webview_connected"], true);
+    assert_eq!(live_res["iframe_origin"], "https://fabushi.app");
+    assert_eq!(live_res["tools"].as_array().map(Vec::len), Some(1));
+    assert!(live_res["session"].is_object());
+    assert!(live_res["agent_manifest"].is_object());
+
+    // 5. Flagship alias `global-dharma` resolves cleanly to `fabushi_bot/fabushi`.
+    let alias_res = bridge
+        .execute_im_tool(
+            "launch_miniapp",
+            &json!({ "bot_username": "fabushi_bot", "short_name": "global-dharma" }),
+            caller.clone(),
+        )
+        .await
+        .expect("flagship alias launch_miniapp succeeds");
+    assert_eq!(alias_res["webview_opened"], true);
+    assert_eq!(alias_res["short_name"], "fabushi");
+
+    // 6. Desktop failure reported via MiniAppWebMcpResult surfaces immediately as Err.
+    let fail_err = bridge
+        .execute_im_tool(
+            "launch_miniapp",
+            &json!({ "start_param": "simulate_fail" }),
+            caller,
+        )
+        .await
+        .expect_err("desktop launch failure must return Err");
+    assert!(
+        fail_err.contains("502 Bad Gateway"),
+        "expected exact desktop failure message, got: {fail_err}"
+    );
+
+    let cmds = tokio::time::timeout(Duration::from_secs(3), client_responder)
+        .await
+        .expect("responder finished")
+        .expect("responder join");
+    assert_eq!(cmds.len(), 3);
+    assert_eq!(cmds[0].operation, "discover");
+    assert_eq!(cmds[0].arguments["open_in_ui"], true);
+    assert_eq!(cmds[0].arguments["start_param"], "sutra_diamond");
+    assert_eq!(cmds[1].short_name, "fabushi");
+}
+

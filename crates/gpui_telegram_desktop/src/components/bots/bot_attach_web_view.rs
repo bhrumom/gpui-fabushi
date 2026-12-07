@@ -1416,9 +1416,16 @@ impl BotAttachWebView {
         self.launch_context = Some(ctx);
     }
 
+    /// Drains any queued WebMCP commands before closing so callers can immediately fail
+    /// both local and server RPC waiters instead of letting them time out.
+    pub fn take_pending_webmcp_commands(&mut self) -> Vec<MiniAppWebMcpCommand> {
+        self.pending_webmcp_queue.drain(..).collect()
+    }
+
     pub fn close(&mut self) {
         self.destroy_native_webview();
         self.is_open = false;
+        self.is_loading = false;
         self.is_floating_pip = false;
         self.pip_live_preview = true;
         self.control_mode = MiniAppControlMode::Idle;
@@ -1437,6 +1444,9 @@ impl BotAttachWebView {
         self.webmcp_app_ready = false;
         self.last_capabilities_sync_fingerprint = None;
         self.active_bot = None;
+        self.launch_context = None;
+        self.bot_id = 0;
+        self.bot_username.clear();
         self.url.clear();
         self.app_id = None;
         self.active_fapp_id = None;
@@ -2530,6 +2540,29 @@ impl BotAttachWebView {
             .push_back(BotWebViewPendingAction::CapabilitiesSynced(payload));
     }
 
+    /// Probes the attached native `WKWebView` for WebMCP readiness (`window.__GPUI_WEBMCP__.checkReady()`),
+    /// ensuring already-loaded documents or iframe wrappers respond immediately even when the UI is idle.
+    pub fn probe_webmcp_ready(&mut self) {
+        if !self.should_inject_webview_bridge()
+            || self.webmcp_page_ready
+            || self.last_load_error.is_some()
+        {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if MacOsWkWebView::is_headless_or_offline_test_env() {
+                return;
+            }
+            if let Some(ref wv) = self.macos_webview {
+                self.webmcp_ready_probe_sent = true;
+                wv.evaluate_js(
+                    "try{window.__GPUI_WEBMCP__&&typeof window.__GPUI_WEBMCP__.checkReady==='function'&&window.__GPUI_WEBMCP__.checkReady();}catch(_){}",
+                );
+            }
+        }
+    }
+
     /// Enqueues or immediately executes a server or local WebMCP command against this Mini App WebView.
     pub fn dispatch_webmcp_command(&mut self, cmd: MiniAppWebMcpCommand) {
         if cmd.operation == "request_takeover" {
@@ -2543,6 +2576,39 @@ impl BotAttachWebView {
             self.is_open = true;
             self.is_floating_pip = false;
             self.disclaimer_accepted = true;
+            self.sync_host_lifecycle_state();
+            return;
+        }
+
+        if self.hosted_url_mode && !self.should_inject_webview_bridge() {
+            self.active_webmcp_tool = None;
+            self.control_mode = MiniAppControlMode::Idle;
+            self.control_status_text = "第三方网页小程序未启用 WebMCP 桥接".to_string();
+            self.pending_actions
+                .push_back(BotWebViewPendingAction::WebMcpResponseReady(
+                    MiniAppWebMcpResponse {
+                        request_id: cmd.request_id,
+                        ok: false,
+                        result: serde_json::json!({
+                            "unavailable": true,
+                            "reason": "hosted_bridge_disabled",
+                            "operation": cmd.operation,
+                            "tool_name": cmd.tool_name,
+                            "resource_uri": cmd.resource_uri,
+                        }),
+                        error: Some(
+                            "该第三方网页小程序已禁用宿主桥接脚本，不支持 WebMCP 自动化操控"
+                                .to_string(),
+                        ),
+                        tools: Vec::new(),
+                        resources: None,
+                        state_summary: self.last_webmcp_state_summary.clone(),
+                        control_mode: MiniAppControlMode::Idle,
+                        observed_origin: self.observed_origin.clone(),
+                        iframe_origin: self.iframe_origin.clone(),
+                        app_ready: self.webmcp_app_ready,
+                    },
+                ));
             return;
         }
 
@@ -2550,6 +2616,7 @@ impl BotAttachWebView {
             self.set_native_webview_allow_focus(false);
         }
         self.control_mode = MiniAppControlMode::AiControlling;
+        self.sync_host_lifecycle_state();
         self.active_webmcp_tool = cmd
             .tool_name
             .clone()
@@ -2580,6 +2647,9 @@ impl BotAttachWebView {
             });
         self.pending_webmcp_queue.push_back(cmd);
         self.flush_pending_webmcp_queue();
+        if !self.pending_webmcp_queue.is_empty() && !self.webmcp_page_ready && !self.is_loading {
+            self.probe_webmcp_ready();
+        }
     }
 
     /// Flushes queued WebMCP commands into the live `WKWebView`, or returns an honest structured
@@ -2944,6 +3014,15 @@ impl BotAttachWebView {
                             self.snapshot_dirty = true;
                             self.last_emitted_host_lifecycle = None;
                             self.sync_host_lifecycle_state();
+                            if self.should_inject_webview_bridge()
+                                && !self.webmcp_page_ready
+                                && self.last_load_error.is_none()
+                            {
+                                self.probe_webmcp_ready();
+                                if !self.pending_webmcp_queue.is_empty() {
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                     WkWebViewEvent::NavigationChanged { url, .. } => {
@@ -4216,5 +4295,64 @@ mod tests {
         assert!(!is_native_surface_effectively_visible(true, true, 400.0, 600.0));
         assert!(is_native_surface_effectively_visible(true, false, 2.0, 2.0));
         assert!(is_native_surface_effectively_visible(true, false, 420.0, 780.0));
+    }
+
+    #[test]
+    fn test_close_clears_launch_context_and_hosted_bridge_disabled_fails_fast() {
+        let mut wv = BotAttachWebView::new();
+        wv.bot_id = 9001;
+        wv.bot_username = "fabushi_bot".to_string();
+        wv.launching_short_name = "fabushi".to_string();
+        wv.is_loading = true;
+        wv.launch_context = Some(MiniAppLaunchContext {
+            app: gpui_telegram_proto::miniapp_contracts::MiniAppEntry {
+                app_id: "app_fabushi".to_string(),
+                bot_user_id: 9001,
+                bot_username: "fabushi_bot".to_string(),
+                short_name: "fabushi".to_string(),
+                title: "全球法布施".to_string(),
+                web_url: "https://fabushi.app/".to_string(),
+                ..Default::default()
+            },
+            companion_chat_id: 42,
+            source_chat_id: Some(42),
+            ..Default::default()
+        });
+        wv.pending_webmcp_queue.push_back(MiniAppWebMcpCommand {
+            request_id: "wmcp_before_close".to_string(),
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            operation: "discover".to_string(),
+            ..Default::default()
+        });
+
+        let drained = wv.take_pending_webmcp_commands();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].request_id, "wmcp_before_close");
+
+        wv.close();
+        assert!(wv.launch_context.is_none());
+        assert!(wv.active_bot.is_none());
+        assert!(wv.bot_username.is_empty());
+        assert_eq!(wv.bot_id, 0);
+        assert!(!wv.is_loading);
+
+        // Hosted URL app with bridge_injection == None must fail WebMCP fast instead of queuing forever.
+        wv.hosted_url_mode = true;
+        wv.bridge_injection = HostedWebBridgeMode::None;
+        wv.dispatch_webmcp_command(MiniAppWebMcpCommand {
+            request_id: "wmcp_hosted_no_bridge".to_string(),
+            operation: "discover".to_string(),
+            ..Default::default()
+        });
+        assert!(wv.pending_webmcp_queue.is_empty());
+        let actions = wv.take_pending_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            BotWebViewPendingAction::WebMcpResponseReady(r)
+                if r.request_id == "wmcp_hosted_no_bridge"
+                    && !r.ok
+                    && r.result["reason"] == "hosted_bridge_disabled"
+        )));
     }
 }

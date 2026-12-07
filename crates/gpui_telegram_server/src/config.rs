@@ -142,7 +142,7 @@ impl Default for ServerConfig {
             media_storage_path: "data/media".into(),
             session_timeout_secs: 30 * 24 * 3600, // 30 days
             ws_heartbeat_interval_secs: 30,
-            ws_inactivity_timeout_secs: 60,
+            ws_inactivity_timeout_secs: 150,
             default_agent_model: default_agent_model(),
             allow_deterministic_bot_fallback: false,
             public_base_url: default_public_base_url(),

@@ -868,3 +868,50 @@ fn test_miniapp_defers_native_load_handles_nav_failure_fragment_reload_and_web_a
     );
 }
 
+#[test]
+fn test_webmcp_auto_launch_and_foreground_activation_invariants() {
+    use gpui_telegram_client::net::ws_transport::WS_HEARTBEAT_PING_INTERVAL;
+    use std::time::Duration;
+
+    // 1. Client WS keepalive ping must stay safely below 60s inactivity/proxy limits.
+    assert!(
+        WS_HEARTBEAT_PING_INTERVAL < Duration::from_secs(60),
+        "WS_HEARTBEAT_PING_INTERVAL ({WS_HEARTBEAT_PING_INTERVAL:?}) must be < 60s"
+    );
+
+    let root = desktop_src_root();
+
+    // 2. shell_miniapp_catalog.rs invariants:
+    //    - fail_local_webmcp_waiters_for_commands also notifies server via send_webmcp_result
+    //    - launch_miniapp_for_webmcp always brings matched tab to foreground & forwards start_param
+    //    - launch_miniapp_with_url_inner preserves disclaimer_accepted after load_context for AI launches
+    let catalog_src =
+        std::fs::read_to_string(root.join("views/app_shell/shell_miniapp_catalog.rs")).unwrap();
+    assert!(catalog_src.contains("self.client.send_webmcp_result(MiniAppWebMcpResponse"));
+    assert!(catalog_src.contains("let auto_accept_disclaimer ="));
+    assert!(catalog_src.contains("self.dock_floating_window_to_side_panel(&win_id, cx)"));
+    assert!(catalog_src.contains("w.probe_webmcp_ready();"));
+
+    // 3. shell_floating_tabs.rs & shell_bot_fusion.rs invariants:
+    //    - find_miniapp_entity_for_target skips dead/closed entities and supports fapp_matches_miniapp
+    //    - closing side-panel tab or floating window drains & fails pending WebMCP commands
+    let float_src =
+        std::fs::read_to_string(root.join("views/app_shell/shell_floating_tabs.rs")).unwrap();
+    assert!(float_src.contains("fapp_matches_miniapp("));
+    assert!(float_src.contains("take_pending_webmcp_commands()"));
+
+    let fusion_src =
+        std::fs::read_to_string(root.join("views/app_shell/shell_bot_fusion.rs")).unwrap();
+    assert!(fusion_src.contains("take_pending_webmcp_commands()"));
+
+    // 4. bot_attach_web_view.rs invariants:
+    //    - LoadingChanged { is_loading: false } probes WebMCP readiness even at 0-FPS idle
+    //    - load_fapp_offline does not prematurely mark webmcp_page_ready = true
+    let wv_src =
+        std::fs::read_to_string(root.join("components/bots/bot_attach_web_view.rs")).unwrap();
+    assert!(wv_src.contains("pub fn probe_webmcp_ready(&mut self)"));
+    assert!(wv_src.contains("self.probe_webmcp_ready();"));
+    assert!(!wv_src.contains("self.webmcp_page_ready = true;\n        self.launch(entry, spec.entry_uri.clone());"));
+}
+
+

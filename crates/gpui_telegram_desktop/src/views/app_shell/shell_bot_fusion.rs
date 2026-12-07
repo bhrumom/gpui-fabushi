@@ -7364,10 +7364,16 @@ impl AppShell {
     pub fn close_side_panel_miniapp_tab(&mut self, instance_id: String, cx: &mut Context<Self>) {
         if let Some((_, tab)) = self.bot_fusion.detach_miniapp_tab_any_chat(&instance_id) {
             let closing_eid = tab.webview.entity_id();
-            tab.webview.update(cx, |w, w_cx| {
+            let queued_cmds = tab.webview.update(cx, |w, w_cx| {
+                let queued = w.take_pending_webmcp_commands();
                 w.close();
                 w_cx.notify();
+                queued
             });
+            self.fail_local_webmcp_waiters_for_commands(
+                &queued_cmds,
+                "Mini App tab was closed before command completed",
+            );
             if self
                 .miniapps
                 .miniapp_overlay

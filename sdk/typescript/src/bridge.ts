@@ -220,6 +220,344 @@ export class FabushiBridgeError extends Error {
   }
 }
 
+export interface WebMcpFileAttachment {
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256?: string;
+  encoding: 'base64' | 'utf8' | 'metadata_only';
+  content_base64?: string | null;
+  text_preview?: string | null;
+  inline_content_available: boolean;
+}
+
+export interface WebMcpToolDescriptor {
+  name: string;
+  title?: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  annotations?: Record<string, unknown>;
+  execute: (args: Record<string, unknown>) => Promise<unknown> | unknown;
+}
+
+export interface WebMcpRegistryLike {
+  modelContext?: WebMcpRegistryLike;
+  registerTool?: (tool: WebMcpToolDescriptor) => void;
+  unregisterTool?: (name: string) => void;
+  reportStatus?: (state: Record<string, unknown>) => void;
+  setStateProvider?: (provider: () => Record<string, unknown>) => void;
+  notifyReady?: () => void;
+}
+
+export interface FileInputElementLike {
+  tagName?: string;
+  type?: string;
+  files: unknown;
+  dispatchEvent(event: Event): boolean;
+}
+
+export interface AttachFilesEnv {
+  document?: {
+    querySelector(selector: string): unknown;
+  };
+  DataTransfer?: new () => {
+    items: { add(file: File): void };
+    files: unknown;
+  };
+  Event?: typeof Event;
+}
+
+function decodeBase64Strict(raw: string): Uint8Array {
+  const clean = raw.replace(/\s+/g, '');
+  if (clean.length === 0) return new Uint8Array(0);
+  if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) {
+    throw new Error('Invalid base64 file content encoding');
+  }
+  const binary = atob(clean);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function sanitizeAttachmentFileName(raw: string): string {
+  const stripped = raw.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  if (!stripped) return '';
+  const parts = stripped.split(/[\\/]+/).filter(Boolean);
+  const base = parts.length > 0 ? (parts[parts.length - 1] ?? stripped) : stripped;
+  return base.trim().slice(0, 255);
+}
+
+/**
+ * Decodes a host-injected `WebMcpFileAttachment` into raw bytes.
+ * Fails closed if inline bytes are unavailable (`metadata_only`).
+ */
+export function attachmentToBytes(att: WebMcpFileAttachment): Uint8Array {
+  if (typeof att.content_base64 === 'string' && att.content_base64.trim().length > 0) {
+    return decodeBase64Strict(att.content_base64);
+  }
+  if (att.inline_content_available && typeof att.text_preview === 'string') {
+    return new TextEncoder().encode(att.text_preview);
+  }
+  throw new Error(
+    `Inline file bytes unavailable for "${att.file_name || 'attachment'}" (encoding=${att.encoding}, size=${att.size_bytes})`,
+  );
+}
+
+/**
+ * Converts a `WebMcpFileAttachment` into a standard Web `File` instance
+ * ready for `<input type="file">`, `FormData`, or WASM ingestion.
+ */
+export function attachmentToFile(att: WebMcpFileAttachment): File {
+  const bytes = attachmentToBytes(att);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const fileName = sanitizeAttachmentFileName(att.file_name) || 'attachment';
+  const mimeType = (att.mime_type || '').trim() || 'application/octet-stream';
+  return new File([copy], fileName, { type: mimeType });
+}
+
+function normalizeRawAttachment(raw: Record<string, unknown>): WebMcpFileAttachment | null {
+  const rawName =
+    typeof raw.file_name === 'string'
+      ? raw.file_name
+      : typeof raw.fileName === 'string'
+        ? raw.fileName
+        : typeof raw.name === 'string'
+          ? raw.name
+          : '';
+  const fileName = sanitizeAttachmentFileName(rawName);
+  const contentBase64 =
+    typeof raw.content_base64 === 'string'
+      ? raw.content_base64
+      : typeof raw.contentBase64 === 'string'
+        ? raw.contentBase64
+        : null;
+  const textPreview =
+    typeof raw.text_preview === 'string'
+      ? raw.text_preview
+      : typeof raw.textPreview === 'string'
+        ? raw.textPreview
+        : null;
+  if (!fileName && !contentBase64 && textPreview === null) {
+    return null;
+  }
+  const mimeType =
+    typeof raw.mime_type === 'string' && raw.mime_type.trim()
+      ? raw.mime_type.trim()
+      : typeof raw.mimeType === 'string' && raw.mimeType.trim()
+        ? raw.mimeType.trim()
+        : textPreview !== null && !contentBase64
+          ? 'text/plain; charset=utf-8'
+          : 'application/octet-stream';
+  const rawEnc = typeof raw.encoding === 'string' ? raw.encoding : '';
+  const encoding: 'base64' | 'utf8' | 'metadata_only' =
+    rawEnc === 'base64' || rawEnc === 'utf8' || rawEnc === 'metadata_only'
+      ? rawEnc
+      : contentBase64
+        ? 'base64'
+        : textPreview !== null
+          ? 'utf8'
+          : 'metadata_only';
+  const inlineAvailable =
+    typeof raw.inline_content_available === 'boolean'
+      ? raw.inline_content_available
+      : encoding !== 'metadata_only' && (Boolean(contentBase64) || textPreview !== null);
+  const explicitSize =
+    typeof raw.size_bytes === 'number' && Number.isFinite(raw.size_bytes) && raw.size_bytes >= 0
+      ? Math.round(raw.size_bytes)
+      : typeof raw.sizeBytes === 'number' && Number.isFinite(raw.sizeBytes) && raw.sizeBytes >= 0
+        ? Math.round(raw.sizeBytes)
+        : null;
+  let sizeBytes = explicitSize ?? 0;
+  if (explicitSize === null) {
+    if (contentBase64) {
+      sizeBytes = decodeBase64Strict(contentBase64).byteLength;
+    } else if (textPreview !== null) {
+      sizeBytes = new TextEncoder().encode(textPreview).byteLength;
+    }
+  }
+  const sha256 = typeof raw.sha256 === 'string' && raw.sha256.trim() ? raw.sha256.trim() : undefined;
+  return {
+    file_name: fileName || 'attachment',
+    mime_type: mimeType,
+    size_bytes: sizeBytes,
+    ...(sha256 ? { sha256 } : {}),
+    encoding,
+    content_base64: contentBase64,
+    text_preview: textPreview,
+    inline_content_available: inlineAvailable,
+  };
+}
+
+/**
+ * Extracts normalized `WebMcpFileAttachment` items from WebMCP tool arguments:
+ * supports host-injected `_fabushi_files`, `files`/`file` attachment objects,
+ * and top-level inline `file_name` + (`file_base64` | `file_text` | `file_size_bytes`).
+ */
+export function extractWebMcpFiles(
+  args: Record<string, unknown> | null | undefined,
+): WebMcpFileAttachment[] {
+  if (!args || typeof args !== 'object') return [];
+  const out: WebMcpFileAttachment[] = [];
+
+  const pushArray = (list: unknown) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const norm = normalizeRawAttachment(item as Record<string, unknown>);
+        if (norm) out.push(norm);
+      }
+    }
+  };
+
+  if (Array.isArray(args._fabushi_files) && args._fabushi_files.length > 0) {
+    pushArray(args._fabushi_files);
+    return out;
+  }
+  if (Array.isArray(args.files) && args.files.length > 0) {
+    pushArray(args.files);
+    if (out.length > 0) return out;
+  }
+  if (args.file && typeof args.file === 'object' && !Array.isArray(args.file)) {
+    const norm = normalizeRawAttachment(args.file as Record<string, unknown>);
+    if (norm) return [norm];
+  }
+
+  const rawName =
+    typeof args.file_name === 'string'
+      ? args.file_name
+      : typeof args.fileName === 'string'
+        ? args.fileName
+        : '';
+  const rawBase64 =
+    typeof args.file_base64 === 'string'
+      ? args.file_base64
+      : typeof args.fileBase64 === 'string'
+        ? args.fileBase64
+        : null;
+  const rawText =
+    typeof args.file_text === 'string'
+      ? args.file_text
+      : typeof args.fileText === 'string'
+        ? args.fileText
+        : null;
+  const rawMime =
+    typeof args.file_mime_type === 'string'
+      ? args.file_mime_type
+      : typeof args.fileMimeType === 'string'
+        ? args.fileMimeType
+        : typeof args.mime_type === 'string'
+          ? args.mime_type
+          : typeof args.mimeType === 'string'
+            ? args.mimeType
+            : '';
+  const rawSize =
+    typeof args.file_size_bytes === 'number'
+      ? args.file_size_bytes
+      : typeof args.fileSizeBytes === 'number'
+        ? args.fileSizeBytes
+        : null;
+
+  if (rawBase64 !== null && rawBase64.trim() !== '') {
+    const bytes = decodeBase64Strict(rawBase64);
+    const fileName = sanitizeAttachmentFileName(rawName) || 'attachment.bin';
+    return [
+      {
+        file_name: fileName,
+        mime_type: rawMime.trim() || 'application/octet-stream',
+        size_bytes: bytes.byteLength,
+        encoding: 'base64',
+        content_base64: rawBase64.replace(/\s+/g, ''),
+        text_preview: null,
+        inline_content_available: true,
+      },
+    ];
+  }
+  if (rawText !== null) {
+    const bytes = new TextEncoder().encode(rawText);
+    const fileName = sanitizeAttachmentFileName(rawName) || 'custom_file.txt';
+    return [
+      {
+        file_name: fileName,
+        mime_type: rawMime.trim() || 'text/plain; charset=utf-8',
+        size_bytes: bytes.byteLength,
+        encoding: 'utf8',
+        content_base64: null,
+        text_preview: rawText,
+        inline_content_available: true,
+      },
+    ];
+  }
+  if (rawName.trim() !== '' && rawSize !== null && Number.isFinite(rawSize) && rawSize >= 0) {
+    return [
+      {
+        file_name: sanitizeAttachmentFileName(rawName) || 'local_file',
+        mime_type: rawMime.trim() || 'application/octet-stream',
+        size_bytes: Math.round(rawSize),
+        encoding: 'metadata_only',
+        content_base64: null,
+        text_preview: null,
+        inline_content_available: false,
+      },
+    ];
+  }
+  return [];
+}
+
+/**
+ * Populates an `<input type="file">` element programmatically via `DataTransfer`
+ * and dispatches real `input` + `change` events without opening an OS File Picker.
+ */
+export function attachFilesToInput(
+  selectorOrEl: string | FileInputElementLike | null | undefined,
+  files: ReadonlyArray<WebMcpFileAttachment | File>,
+  env?: AttachFilesEnv,
+): File[] {
+  const g = globalThis as unknown as AttachFilesEnv;
+  const doc = env?.document ?? g.document;
+  const el: FileInputElementLike | null =
+    typeof selectorOrEl === 'string'
+      ? ((doc?.querySelector(selectorOrEl) as FileInputElementLike | null) ?? null)
+      : (selectorOrEl ?? null);
+
+  if (!el) {
+    throw new Error(
+      typeof selectorOrEl === 'string'
+        ? `File input element not found for selector "${selectorOrEl}"`
+        : 'Target file input element is null or undefined',
+    );
+  }
+  if (el.tagName && el.tagName.toUpperCase() === 'INPUT' && el.type && el.type.toLowerCase() !== 'file') {
+    throw new Error(`Target input element has type="${el.type}", expected type="file"`);
+  }
+  if (!files || files.length === 0) {
+    throw new Error('At least one file attachment is required');
+  }
+
+  const converted: File[] = files.map((item) =>
+    typeof File !== 'undefined' && item instanceof File
+      ? item
+      : attachmentToFile(item as WebMcpFileAttachment),
+  );
+
+  const DataTransferCtor = env?.DataTransfer ?? g.DataTransfer;
+  if (typeof DataTransferCtor !== 'function') {
+    throw new Error('DataTransfer API is unavailable in this runtime environment');
+  }
+  const dt = new DataTransferCtor();
+  for (const file of converted) {
+    dt.items.add(file);
+  }
+  el.files = dt.files;
+
+  const EventCtor = env?.Event ?? g.Event ?? Event;
+  el.dispatchEvent(new EventCtor('input', { bubbles: true }));
+  el.dispatchEvent(new EventCtor('change', { bubbles: true }));
+  return converted;
+}
+
 interface GlobalBridgeEnv {
   webkit?: {
     messageHandlers?: {
@@ -240,6 +578,10 @@ interface GlobalBridgeEnv {
   __fabushiHostReceive?: (raw: unknown) => void;
   Telegram?: {
     WebApp?: Record<string, unknown>;
+  };
+  FabushiMiniApp?: WebMcpRegistryLike;
+  navigator?: {
+    modelContext?: WebMcpRegistryLike;
   };
 }
 
@@ -396,6 +738,8 @@ export interface FabushiHostClientOptions {
   appId: string;
   transport?: HostBridgeTransport;
   timeoutMs?: number;
+  /** Optional global runtime object override (defaults to `globalThis`) used for WebMCP mirroring. */
+  globalEnv?: GlobalBridgeEnv;
 }
 
 type EventListener = (payload: Record<string, unknown>) => void;
@@ -448,6 +792,7 @@ export class FabushiHostClient {
   readonly appId: string;
   readonly transport: HostBridgeTransport;
   private readonly timeoutMs: number;
+  private readonly globalEnv: GlobalBridgeEnv;
   private seq = 0;
   private readonly pending = new Map<
     string,
@@ -459,6 +804,9 @@ export class FabushiHostClient {
   >();
   private readonly eventListeners = new Map<string, Set<EventListener>>();
   private readonly aiToolHandlers = new Map<string, AiToolExecutor>();
+  private readonly mirroredWebMcpTools = new Set<string>();
+  private lastEmittedState: Record<string, unknown> = {};
+  private webMcpStateProviderAttached = false;
   private cachedCapabilities: HostCapabilitiesSnapshot | null = null;
   private readonly unsubscribeTransport: () => void;
 
@@ -517,7 +865,8 @@ export class FabushiHostClient {
 
   constructor(options: FabushiHostClientOptions) {
     this.appId = options.appId;
-    this.transport = options.transport ?? detectTransport();
+    this.globalEnv = options.globalEnv ?? (globalThis as unknown as GlobalBridgeEnv);
+    this.transport = options.transport ?? detectTransport(this.globalEnv);
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.unsubscribeTransport = this.transport.subscribe((incoming) => this.handleIncoming(incoming));
 
@@ -585,15 +934,20 @@ export class FabushiHostClient {
             this.aiToolHandlers.set(tool.name, executor);
           }
         }
+        this.mirrorRegisterToolsToWebMcp(tools, executor);
         return this.call<{ registered: string[] }>('ai.registerTools', { tools });
       },
       unregisterTools: async (names) => {
         for (const name of names) {
           this.aiToolHandlers.delete(name);
         }
+        this.mirrorUnregisterToolsFromWebMcp(names);
         return this.call<{ unregistered: string[] }>('ai.unregisterTools', { names });
       },
-      emitState: (state) => this.call('ai.emitState', { state }),
+      emitState: (state) => {
+        this.mirrorStateToWebMcp(state);
+        return this.call('ai.emitState', { state });
+      },
     };
 
     this.workflow = {
@@ -601,8 +955,117 @@ export class FabushiHostClient {
     };
   }
 
+  private resolveWebMcpRegistries(): WebMcpRegistryLike[] {
+    const out: WebMcpRegistryLike[] = [];
+    const seen = new Set<WebMcpRegistryLike>();
+    const add = (candidate: WebMcpRegistryLike | undefined) => {
+      if (!candidate || typeof candidate !== 'object') return;
+      const target =
+        candidate.modelContext && typeof candidate.modelContext === 'object'
+          ? candidate.modelContext
+          : candidate;
+      if (seen.has(target)) return;
+      if (
+        typeof target.registerTool === 'function' ||
+        typeof target.unregisterTool === 'function' ||
+        typeof target.reportStatus === 'function'
+      ) {
+        seen.add(target);
+        out.push(target);
+      }
+    };
+    add(this.globalEnv.FabushiMiniApp);
+    add(this.globalEnv.navigator?.modelContext);
+    return out;
+  }
+
+  private mirrorRegisterToolsToWebMcp(tools: AiToolContribution[], executor?: AiToolExecutor): void {
+    const registries = this.resolveWebMcpRegistries();
+    if (registries.length === 0) return;
+    let mirroredAny = false;
+    for (const reg of registries) {
+      if (typeof reg.registerTool !== 'function') continue;
+      if (!this.webMcpStateProviderAttached && typeof reg.setStateProvider === 'function') {
+        this.webMcpStateProviderAttached = true;
+        reg.setStateProvider(() => ({ appId: this.appId, ...this.lastEmittedState }));
+      }
+      for (const tool of tools) {
+        const handler = executor ?? this.aiToolHandlers.get(tool.name);
+        if (!handler) continue;
+        this.mirroredWebMcpTools.add(tool.name);
+        mirroredAny = true;
+        reg.registerTool({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+          annotations: {
+            requires_approval: tool.requiresApproval ? 'always' : 'never',
+            destructiveHint: tool.riskLevel === 'high' || tool.riskLevel === 'critical',
+          },
+          execute: (args) =>
+            handler(tool.name, args && typeof args === 'object' ? args : {}),
+        });
+      }
+      if (mirroredAny && typeof reg.notifyReady === 'function') {
+        try {
+          reg.notifyReady();
+        } catch {
+          // Isolate bridge hook failures
+        }
+      }
+    }
+  }
+
+  private mirrorUnregisterToolsFromWebMcp(names: string[]): void {
+    const registries = this.resolveWebMcpRegistries();
+    for (const name of names) {
+      this.mirroredWebMcpTools.delete(name);
+      for (const reg of registries) {
+        if (typeof reg.unregisterTool === 'function') {
+          try {
+            reg.unregisterTool(name);
+          } catch {
+            // Isolate bridge hook failures
+          }
+        }
+      }
+    }
+  }
+
+  private mirrorStateToWebMcp(state: Record<string, unknown>): void {
+    if (!state || typeof state !== 'object') return;
+    const keys = Object.keys(state);
+    if (keys.length === 1 && keys[0] === '__aiToolResult') {
+      return;
+    }
+    const publicState: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(state)) {
+      if (k !== '__aiToolResult') {
+        publicState[k] = v;
+      }
+    }
+    this.lastEmittedState = { ...this.lastEmittedState, ...publicState };
+    const registries = this.resolveWebMcpRegistries();
+    for (const reg of registries) {
+      if (!this.webMcpStateProviderAttached && typeof reg.setStateProvider === 'function') {
+        this.webMcpStateProviderAttached = true;
+        reg.setStateProvider(() => ({ appId: this.appId, ...this.lastEmittedState }));
+      }
+      if (typeof reg.reportStatus === 'function') {
+        try {
+          reg.reportStatus(publicState);
+        } catch {
+          // Isolate bridge hook failures
+        }
+      }
+    }
+  }
+
   dispose(): void {
     this.unsubscribeTransport();
+    if (this.mirroredWebMcpTools.size > 0) {
+      this.mirrorUnregisterToolsFromWebMcp([...this.mirroredWebMcpTools]);
+    }
     for (const entry of this.pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(
@@ -778,10 +1241,18 @@ export class FabushiHostClient {
 
   private async handleAiToolInvoke(payload: Record<string, unknown>): Promise<void> {
     const callId = typeof payload.callId === 'string' ? payload.callId : undefined;
-    const toolName = typeof payload.toolName === 'string' ? payload.toolName : '';
+    const toolName =
+      typeof payload.toolName === 'string'
+        ? payload.toolName
+        : typeof payload.name === 'string'
+          ? payload.name
+          : typeof payload.tool === 'string'
+            ? payload.tool
+            : '';
+    const rawArgs = payload.arguments ?? payload.args ?? payload.params;
     const args =
-      payload.arguments && typeof payload.arguments === 'object'
-        ? (payload.arguments as Record<string, unknown>)
+      rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+        ? (rawArgs as Record<string, unknown>)
         : {};
     const executor = this.aiToolHandlers.get(toolName);
     if (!executor || !callId) return;

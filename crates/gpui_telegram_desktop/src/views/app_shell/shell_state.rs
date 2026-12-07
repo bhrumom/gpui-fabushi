@@ -482,6 +482,14 @@ pub struct LocalMiniAppBridgeState {
     /// MiniApp cache keys (`bot_username/short_name`) explicitly dragged into each chat as floating
     /// windows (granting that chat's bot visibility & WebMCP access).
     pub floating_miniapps_by_chat: HashMap<u64, HashSet<String>>,
+    /// Per-chat currently open offline `.fapp` tabs mapped from `chat_id` -> (`miniapp_cache_key` -> reverse-DNS `app_id`).
+    pub open_offline_fapp_ids_by_chat: HashMap<u64, HashMap<String, String>>,
+    /// All currently open Mini-App overlay keys (`bot_username/short_name`, lowercased).
+    pub open_overlay_keys: HashSet<String>,
+    /// Currently open offline `.fapp` tabs mapped from `miniapp_cache_key` -> reverse-DNS `app_id`.
+    pub open_offline_fapp_ids: HashMap<String, String>,
+    /// Active installed offline `.fapp` packages mapped from `miniapp_cache_key` -> reverse-DNS `app_id`.
+    pub installed_fapp_ids: HashMap<String, String>,
     pub webmcp_tx: Option<LocalWebMcpDispatchTx>,
     pub takeover_tx: Option<LocalTakeoverDispatchTx>,
 }

@@ -116,7 +116,7 @@ pub fn list_flagship_tools_json() -> Value {
         "tools": [
             {
                 "name": "dedicate_merit",
-                "description": "向全球或指定国家/地区节点发起经典、法宝包或任意自定义经文的法布施与持续循环回向",
+                "description": "向全球或指定国家/地区节点发起经典、法宝包、本机/自定义文件（filePath/fileName+fileText/fileBase64）或任意自定义经文的法布施与持续循环回向",
                 "riskLevel": "low",
                 "requiresApproval": false
             },
@@ -223,6 +223,483 @@ fn cap_preview_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+const MAX_FILE_PREVIEW_BYTES: usize = 65_536;
+
+#[derive(Debug, Clone)]
+struct BridgeFilePayload {
+    file_name: String,
+    mime_type: String,
+    size_bytes: u64,
+    sha256: Option<String>,
+    preview_text: Option<String>,
+}
+
+fn json_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn json_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| {
+        obj.get(*k).and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+    })
+}
+
+fn sanitize_bridge_file_name(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let base = trimmed
+        .split(['/', '\\'])
+        .rfind(|seg| !seg.trim().is_empty())
+        .unwrap_or(trimmed)
+        .trim();
+    base.chars().take(255).collect()
+}
+
+fn infer_bridge_mime_type(
+    file_name: &str,
+    explicit: Option<&str>,
+    has_text_fallback: bool,
+) -> String {
+    if let Some(m) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_string();
+    }
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        "text/markdown; charset=utf-8"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".csv") {
+        "text/csv; charset=utf-8"
+    } else if lower.ends_with(".xml") {
+        "application/xml"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".zip") {
+        "application/zip"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if has_text_fallback {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+    .to_string()
+}
+
+fn is_binary_file(file_name: &str, mime_type: &str) -> bool {
+    let base_mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !base_mime.is_empty() && base_mime != "image/svg+xml" {
+        if base_mime.starts_with("image/")
+            || base_mime.starts_with("audio/")
+            || base_mime.starts_with("video/")
+            || matches!(
+                base_mime.as_str(),
+                "application/pdf"
+                    | "application/zip"
+                    | "application/x-zip-compressed"
+                    | "application/gzip"
+                    | "application/x-tar"
+                    | "application/x-7z-compressed"
+                    | "application/wasm"
+                    | "application/octet-stream"
+            )
+        {
+            return true;
+        }
+    }
+    let lower = file_name.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    lower.contains('.')
+        && matches!(
+            ext,
+            "pdf"
+                | "zip"
+                | "gz"
+                | "tgz"
+                | "tar"
+                | "7z"
+                | "rar"
+                | "bz2"
+                | "xz"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "bmp"
+                | "ico"
+                | "tif"
+                | "tiff"
+                | "avif"
+                | "mp3"
+                | "wav"
+                | "flac"
+                | "ogg"
+                | "m4a"
+                | "aac"
+                | "opus"
+                | "mp4"
+                | "mov"
+                | "avi"
+                | "mkv"
+                | "webm"
+                | "wasm"
+                | "exe"
+                | "dll"
+                | "so"
+                | "dylib"
+                | "dmg"
+                | "pkg"
+                | "apk"
+                | "ipa"
+                | "doc"
+                | "docx"
+                | "xls"
+                | "xlsx"
+                | "ppt"
+                | "pptx"
+                | "epub"
+                | "bin"
+                | "dat"
+        )
+}
+
+fn is_text_like_file(file_name: &str, mime_type: &str) -> bool {
+    if is_binary_file(file_name, mime_type) {
+        return false;
+    }
+    let base_mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if base_mime.starts_with("text/")
+        || matches!(
+            base_mime.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-yaml"
+                | "application/toml"
+                | "image/svg+xml"
+        )
+        || base_mime.ends_with("+json")
+        || base_mime.ends_with("+xml")
+    {
+        return true;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    lower.contains('.')
+        && matches!(
+            ext,
+            "txt"
+                | "md"
+                | "markdown"
+                | "json"
+                | "csv"
+                | "tsv"
+                | "xml"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "ini"
+                | "log"
+                | "html"
+                | "htm"
+                | "css"
+                | "js"
+                | "ts"
+                | "rs"
+                | "py"
+                | "sh"
+                | "sql"
+                | "srt"
+                | "vtt"
+                | "lrc"
+        )
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn decode_base64_strict(raw: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    if cleaned.len() % 4 != 0 {
+        return Err("无效的 Base64 文件内容编码（长度必须为 4 的倍数）".to_string());
+    }
+    let decode_val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    let total_chunks = cleaned.len() / 4;
+    for (idx, chunk) in cleaned.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let v0 = decode_val(chunk[0]).ok_or_else(|| "无效的 Base64 文件内容编码".to_string())?;
+        let v1 = decode_val(chunk[1]).ok_or_else(|| "无效的 Base64 文件内容编码".to_string())?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if (pad2 || pad3) && !is_last {
+            return Err("无效的 Base64 填充位置".to_string());
+        }
+        if pad2 && !pad3 {
+            return Err("无效的 Base64 末尾填充格式".to_string());
+        }
+        out.push((v0 << 2) | (v1 >> 4));
+        if !pad2 {
+            let v2 =
+                decode_val(chunk[2]).ok_or_else(|| "无效的 Base64 文件内容编码".to_string())?;
+            out.push((v1 << 4) | (v2 >> 2));
+            if !pad3 {
+                let v3 = decode_val(chunk[3])
+                    .ok_or_else(|| "无效的 Base64 文件内容编码".to_string())?;
+                out.push((v2 << 6) | v3);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn preview_from_bytes(file_name: &str, mime_type: &str, bytes: &[u8]) -> Option<String> {
+    if !is_text_like_file(file_name, mime_type) || bytes.is_empty() {
+        return None;
+    }
+    let check_len = bytes.len().min(8192);
+    if bytes[..check_len].contains(&0) {
+        return None;
+    }
+    let slice_len = bytes.len().min(MAX_FILE_PREVIEW_BYTES);
+    let lossy = String::from_utf8_lossy(&bytes[..slice_len]);
+    Some(truncate_utf8_bytes(&lossy, MAX_FILE_PREVIEW_BYTES))
+}
+
+fn resolve_bridge_file_payload(args: &Value) -> Result<Option<BridgeFilePayload>, String> {
+    let top_file_name = json_str(args, &["fileName", "file_name"]);
+    let top_file_mime = json_str(
+        args,
+        &["fileMimeType", "file_mime_type", "mimeType", "mime_type"],
+    );
+
+    let att_opt = args
+        .get("_fabushi_files")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            args.get("files")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .filter(|v| v.is_object())
+        })
+        .or_else(|| args.get("file").filter(|v| v.is_object()));
+
+    if let Some(att) = att_opt {
+        let raw_name = json_str(att, &["file_name", "fileName", "name"])
+            .or(top_file_name)
+            .unwrap_or("未命名文件");
+        let file_name = {
+            let s = sanitize_bridge_file_name(raw_name);
+            if s.is_empty() {
+                "未命名文件".to_string()
+            } else {
+                s
+            }
+        };
+        let att_preview = att
+            .get("text_preview")
+            .or_else(|| att.get("textPreview"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let decoded_opt = match json_str(att, &["content_base64", "contentBase64"]) {
+            Some(b64) => Some(decode_base64_strict(b64)?),
+            None => None,
+        };
+        let mime_type = infer_bridge_mime_type(
+            &file_name,
+            json_str(att, &["mime_type", "mimeType"]).or(top_file_mime),
+            att_preview.is_some(),
+        );
+        let size_bytes = json_u64(att, &["size_bytes", "sizeBytes", "size"])
+            .or_else(|| decoded_opt.as_ref().map(|b| b.len() as u64))
+            .or_else(|| att_preview.map(|p| p.len() as u64))
+            .unwrap_or(0);
+        let sha256 = json_str(att, &["sha256"]).map(ToString::to_string);
+        let preview_text = if is_text_like_file(&file_name, &mime_type) {
+            if let Some(p) = att_preview {
+                Some(truncate_utf8_bytes(p, MAX_FILE_PREVIEW_BYTES))
+            } else if let Some(ref bytes) = decoded_opt {
+                preview_from_bytes(&file_name, &mime_type, bytes)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        return Ok(Some(BridgeFilePayload {
+            file_name,
+            mime_type,
+            size_bytes,
+            sha256,
+            preview_text,
+        }));
+    }
+
+    let inline_b64 = json_str(args, &["fileBase64", "file_base64"]);
+    let inline_text = args
+        .get("fileText")
+        .or_else(|| args.get("file_text"))
+        .and_then(Value::as_str);
+    let inline_size = json_u64(args, &["fileSizeBytes", "file_size_bytes"]);
+    let fallback_title = json_str(args, &["customTitle", "custom_title", "title"]);
+
+    if top_file_name.is_some()
+        || inline_b64.is_some()
+        || inline_text.is_some()
+        || inline_size.is_some()
+    {
+        if let Some(b64) = inline_b64 {
+            let decoded = decode_base64_strict(b64)?;
+            let raw_name = top_file_name.or(fallback_title).unwrap_or("attachment.bin");
+            let file_name = {
+                let s = sanitize_bridge_file_name(raw_name);
+                if s.is_empty() {
+                    "attachment.bin".to_string()
+                } else {
+                    s
+                }
+            };
+            let mime_type = infer_bridge_mime_type(&file_name, top_file_mime, false);
+            let size_bytes = decoded.len() as u64;
+            let preview_text = preview_from_bytes(&file_name, &mime_type, &decoded);
+            return Ok(Some(BridgeFilePayload {
+                file_name,
+                mime_type,
+                size_bytes,
+                sha256: None,
+                preview_text,
+            }));
+        }
+
+        let effective_text = inline_text.or_else(|| {
+            if top_file_name.is_some() && inline_size.is_none() {
+                args.get("customText")
+                    .or_else(|| args.get("custom_text"))
+                    .or_else(|| args.get("text"))
+                    .and_then(Value::as_str)
+            } else {
+                None
+            }
+        });
+
+        if let Some(txt) = effective_text {
+            let raw_name = top_file_name.or(fallback_title).unwrap_or("custom_file.txt");
+            let file_name = {
+                let s = sanitize_bridge_file_name(raw_name);
+                if s.is_empty() {
+                    "custom_file.txt".to_string()
+                } else {
+                    s
+                }
+            };
+            let mime_type = infer_bridge_mime_type(&file_name, top_file_mime, true);
+            let size_bytes = txt.len() as u64;
+            let preview_text = if is_text_like_file(&file_name, &mime_type) {
+                Some(truncate_utf8_bytes(txt, MAX_FILE_PREVIEW_BYTES))
+            } else {
+                None
+            };
+            return Ok(Some(BridgeFilePayload {
+                file_name,
+                mime_type,
+                size_bytes,
+                sha256: None,
+                preview_text,
+            }));
+        }
+
+        if let Some(sz) = inline_size {
+            let raw_name = top_file_name.or(fallback_title).unwrap_or("local_file");
+            let file_name = {
+                let s = sanitize_bridge_file_name(raw_name);
+                if s.is_empty() {
+                    "local_file".to_string()
+                } else {
+                    s
+                }
+            };
+            let mime_type = infer_bridge_mime_type(&file_name, top_file_mime, false);
+            return Ok(Some(BridgeFilePayload {
+                file_name,
+                mime_type,
+                size_bytes: sz,
+                sha256: None,
+                preview_text: None,
+            }));
+        }
+
+        return Err(
+            "已提供 fileName/file_name 但缺少文件内容，请传入 fileText、fileBase64 或 fileSizeBytes，或通过宿主 WebMCP 注入 _fabushi_files。".to_string(),
+        );
+    }
+
+    if json_str(args, &["filePath", "file_path"]).is_some() {
+        return Err(
+            "未收到宿主解析后的文件附件（_fabushi_files）；WASM 沙箱无法直接读取本机路径，请通过宿主 WebMCP 传入 file_path 或提供 fileName + fileText/fileBase64。".to_string(),
+        );
+    }
+
+    Ok(None)
+}
+
 fn select_country_code(state: &mut FabushiClientState, raw_code: &str) -> String {
     let code = raw_code.trim().to_ascii_uppercase();
     if code.is_empty() || code == "ALL" || code == "GLOBAL" {
@@ -276,6 +753,8 @@ pub fn invoke_tool(
             }))
         }
         "dedicate_merit" | "fabushi_send_dharma" => {
+            let file_payload = resolve_bridge_file_payload(&args)?;
+
             state.dispatch(UiCommand::SelectTab { tab: AppTab::Home });
             state.dispatch(UiCommand::ActivateDharmaMode);
             state.dispatch(UiCommand::SetComposerText {
@@ -310,30 +789,50 @@ pub fn invoke_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
 
-            let content_label = if let Some(pkg_q) = pkg_raw {
-                let (key, display_name) = resolve_package_key(state, pkg_q)
-                    .ok_or_else(|| format!("未找到 R2 法宝包「{pkg_q}」"))?;
-                state.dispatch(UiCommand::SelectDharmaPackage { key });
-                display_name
-            } else if let Some(custom_text) = custom_text_raw {
-                let title = derive_custom_title(custom_title_raw, sutra_raw, custom_text);
-                let byte_len = custom_text.len() as u64;
-                state.dispatch(UiCommand::AttachCustomFile {
-                    name: title.clone(),
-                    size_bytes: byte_len,
-                    preview_text: Some(cap_preview_chars(custom_text, 4096)),
-                });
-                title
-            } else {
-                let sutra = resolve_sutra_title(state, sutra_raw.unwrap_or("心经"));
-                state.dispatch(UiCommand::SelectDharmaSutra {
-                    title: sutra.clone(),
-                });
-                if state.selected_content.is_none() {
-                    return Err(format!("未找到内置经典「{sutra}」，请改用 customText + customTitle 发送自定义经文"));
-                }
-                sutra
-            };
+            let (content_label, content_kind, bytes_size): (String, &'static str, u64) =
+                if let Some(ref file) = file_payload {
+                    state.dispatch(UiCommand::AttachCustomFile {
+                        name: file.file_name.clone(),
+                        size_bytes: file.size_bytes,
+                        preview_text: file.preview_text.clone(),
+                    });
+                    (file.file_name.clone(), "本机文件", file.size_bytes)
+                } else if let Some(pkg_q) = pkg_raw {
+                    let (key, display_name) = resolve_package_key(state, pkg_q)
+                        .ok_or_else(|| format!("未找到 R2 法宝包「{pkg_q}」"))?;
+                    state.dispatch(UiCommand::SelectDharmaPackage { key });
+                    let sz = state
+                        .selected_content
+                        .as_ref()
+                        .map(|c| c.size_bytes)
+                        .unwrap_or(0);
+                    (display_name, "素材文件", sz)
+                } else if let Some(custom_text) = custom_text_raw {
+                    let title = derive_custom_title(custom_title_raw, sutra_raw, custom_text);
+                    let byte_len = custom_text.len() as u64;
+                    state.dispatch(UiCommand::AttachCustomFile {
+                        name: title.clone(),
+                        size_bytes: byte_len,
+                        preview_text: Some(cap_preview_chars(custom_text, 4096)),
+                    });
+                    (title, "佛典经文", byte_len)
+                } else {
+                    let sutra = resolve_sutra_title(state, sutra_raw.unwrap_or("心经"));
+                    state.dispatch(UiCommand::SelectDharmaSutra {
+                        title: sutra.clone(),
+                    });
+                    if state.selected_content.is_none() {
+                        return Err(format!(
+                            "未找到内置经典「{sutra}」，请改用 customText + customTitle 发送自定义经文或通过 filePath/fileName 发送文件"
+                        ));
+                    }
+                    let sz = state
+                        .selected_content
+                        .as_ref()
+                        .map(|c| c.size_bytes)
+                        .unwrap_or(0);
+                    (sutra, "佛典经文", sz)
+                };
 
             let target_code = if let Some(code) = args
                 .get("targetCountry")
@@ -351,7 +850,7 @@ pub fn invoke_tool(
                     state.dispatch(UiCommand::ToggleLooping);
                 }
             }
-            if custom_text_raw.is_none() {
+            if file_payload.is_none() && custom_text_raw.is_none() {
                 if let Some(note) = args.get("note").and_then(|v| v.as_str()) {
                     if !note.trim().is_empty() && state.selected_content.is_none() {
                         state.dispatch(UiCommand::SetComposerText {
@@ -366,6 +865,18 @@ pub fn invoke_tool(
             Ok(json!({
                 "dispatched": vm.is_transferring,
                 "sutra": content_label,
+                "contentKind": content_kind,
+                "content_kind": content_kind,
+                "fileName": file_payload.as_ref().map(|f| f.file_name.as_str()),
+                "file_name": file_payload.as_ref().map(|f| f.file_name.as_str()),
+                "fileMimeType": file_payload.as_ref().map(|f| f.mime_type.as_str()),
+                "file_mime_type": file_payload.as_ref().map(|f| f.mime_type.as_str()),
+                "fileSizeBytes": file_payload.as_ref().map(|f| f.size_bytes),
+                "file_size_bytes": file_payload.as_ref().map(|f| f.size_bytes),
+                "fileSha256": file_payload.as_ref().and_then(|f| f.sha256.as_deref()),
+                "file_sha256": file_payload.as_ref().and_then(|f| f.sha256.as_deref()),
+                "bytesSize": bytes_size,
+                "bytes_size": bytes_size,
                 "targetCountry": target_code,
                 "looping": vm.is_looping,
                 "globalSentCount": vm.global_sent_count,
@@ -773,5 +1284,135 @@ mod tests {
         let ui = export_ui_schema(&st.snapshot(), "main");
         assert!(!ui.to_string().contains("药师经"));
         assert!(ui.to_string().contains("维摩诘经"));
+    }
+
+    #[test]
+    fn dedicate_merit_supports_fabushi_files_and_inline_files() {
+        let mut st = FabushiClientState::new(20_000.0);
+
+        // 1. Host-injected `_fabushi_files` binary metadata-only PDF (preview_text must be None -> 本机文件)
+        let pdf_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let pdf_res = invoke_tool(
+            &mut st,
+            ToolInvocationRequest {
+                tool: "dedicate_merit".to_string(),
+                args: json!({
+                    "_fabushi_files": [{
+                        "file_name": "法华经注疏.pdf",
+                        "mime_type": "application/pdf",
+                        "size_bytes": 10_485_760u64,
+                        "sha256": pdf_sha,
+                        "encoding": "metadata_only",
+                        "content_base64": null,
+                        "text_preview": null,
+                        "inline_content_available": false
+                    }],
+                    "targetCountry": "JP",
+                    "looping": true
+                }),
+            },
+        )
+        .expect("binary _fabushi_files invoke");
+        assert_eq!(pdf_res["dispatched"], true);
+        assert_eq!(pdf_res["sutra"], "法华经注疏.pdf");
+        assert_eq!(pdf_res["contentKind"], "本机文件");
+        assert_eq!(pdf_res["fileName"], "法华经注疏.pdf");
+        assert_eq!(pdf_res["fileMimeType"], "application/pdf");
+        assert_eq!(pdf_res["fileSizeBytes"], 10_485_760u64);
+        assert_eq!(pdf_res["fileSha256"], pdf_sha);
+        assert_eq!(pdf_res["bytesSize"], 10_485_760u64);
+        assert_eq!(pdf_res["looping"], true);
+        assert!(st.is_transferring);
+        assert_eq!(st.current_sending_scripture, "法华经注疏.pdf");
+        assert_eq!(
+            st.selected_content.as_ref().map(|c| c.kind.as_str()),
+            Some("本机文件")
+        );
+
+        // 2. Inline `fileName` + `fileText` UTF-8 text file
+        let txt = "观自在菩萨，行深般若波罗蜜多时。";
+        let txt_res = invoke_tool(
+            &mut st,
+            ToolInvocationRequest {
+                tool: "fabushi_send_dharma".to_string(),
+                args: json!({
+                    "fileName": "心经摘录.txt",
+                    "fileText": txt,
+                    "target_country": "CN",
+                    "looping": false
+                }),
+            },
+        )
+        .expect("inline fileName + fileText invoke");
+        assert_eq!(txt_res["dispatched"], true);
+        assert_eq!(txt_res["file_name"], "心经摘录.txt");
+        assert_eq!(txt_res["content_kind"], "本机文件");
+        assert_eq!(txt_res["file_size_bytes"], txt.len() as u64);
+        assert_eq!(txt_res["looping"], false);
+        assert!(st
+            .selected_content
+            .as_ref()
+            .unwrap()
+            .preview_text
+            .contains("观自在菩萨"));
+
+        // 3. Inline `fileName` + `fileBase64` binary `.zip` -> preview suppressed (本机文件)
+        let b64_res = invoke_tool(
+            &mut st,
+            ToolInvocationRequest {
+                tool: "dedicate_merit".to_string(),
+                args: json!({
+                    "fileName": "dharma_pack.zip",
+                    "fileBase64": "SGVsbG8gRGhhcm1hIQ==",
+                    "targetCountry": "ALL"
+                }),
+            },
+        )
+        .expect("inline fileBase64 zip invoke");
+        assert_eq!(b64_res["dispatched"], true);
+        assert_eq!(b64_res["fileSizeBytes"], 13);
+        assert_eq!(b64_res["fileMimeType"], "application/zip");
+        assert_eq!(
+            st.selected_content.as_ref().map(|c| c.kind.as_str()),
+            Some("本机文件")
+        );
+
+        // 4. Inline `fileName` + `fileSizeBytes` metadata-only
+        let sz_res = invoke_tool(
+            &mut st,
+            ToolInvocationRequest {
+                tool: "dedicate_merit".to_string(),
+                args: json!({
+                    "fileName": "audio_chant.mp3",
+                    "fileSizeBytes": 4_194_304u64
+                }),
+            },
+        )
+        .expect("inline fileSizeBytes invoke");
+        assert_eq!(sz_res["dispatched"], true);
+        assert_eq!(sz_res["fileSizeBytes"], 4_194_304u64);
+        assert_eq!(sz_res["fileMimeType"], "audio/mpeg");
+
+        // 5. Invalid base64 & unresolved bare `filePath` return honest errors
+        let bad_b64 = invoke_tool(
+            &mut st,
+            ToolInvocationRequest {
+                tool: "dedicate_merit".to_string(),
+                args: json!({
+                    "fileName": "bad.bin",
+                    "fileBase64": "@@invalid@@"
+                }),
+            },
+        );
+        assert!(bad_b64.is_err());
+
+        let raw_path = invoke_tool(
+            &mut st,
+            ToolInvocationRequest {
+                tool: "dedicate_merit".to_string(),
+                args: json!({ "filePath": "/etc/hosts" }),
+            },
+        );
+        assert!(raw_path.is_err());
     }
 }

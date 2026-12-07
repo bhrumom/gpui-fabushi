@@ -9,12 +9,14 @@ use crate::opencode::tool_io::{ToolInputRepair, ToolOutputSpiller, format_tool_r
 use crate::talk::TalkCoordinator;
 use fabushi_harness::group_coord::GroupWorkspaceBridge;
 use fabushi_harness::miniapp::{
-    BoundMiniAppContext, MiniAppApprovalMode, MiniAppApprovalPolicy, MiniAppExecutionSurface,
-    MiniAppHostFactsInput, MiniAppToolAnnotations, MiniAppToolPolicyDecision,
-    MiniAppToolPolicyRequest, MiniAppToolRiskLevel, ProjectedMiniAppTool,
-    evaluate_miniapp_tool_call, format_miniapp_host_facts, is_valid_resource_uri,
+    BoundMiniAppContext, DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES, MiniAppApprovalMode,
+    MiniAppApprovalPolicy, MiniAppExecutionSurface, MiniAppHostFactsInput, MiniAppToolAnnotations,
+    MiniAppToolPolicyDecision, MiniAppToolPolicyRequest, MiniAppToolRiskLevel,
+    ProjectedMiniAppTool, WebMcpFileResolutionPolicy, evaluate_miniapp_tool_call,
+    extract_canonical_fapp_origin, format_miniapp_host_facts, is_valid_resource_uri,
     match_bound_miniapps_for_turn, merge_capabilities, miniapp_approval_ledger_key,
-    project_bound_miniapp_tools, resolve_projected_tool, validate_miniapp_origin,
+    project_bound_miniapp_tools, resolve_projected_tool, resolve_webmcp_file_arguments,
+    validate_miniapp_origin_with_fapp,
 };
 use fabushi_harness::sanitize_tool_arguments;
 use fabushi_harness::tools::catalog::{
@@ -2692,24 +2694,24 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "webmcp_discover",
             ToolsetId::PlatformIm,
-            "Open or attach any Mini App in the user's real-time floating window, discover all live WebMCP tools (navigator.modelContext + universal page controls), and read its current live state.",
-            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name; defaults to the bot's primary Mini App."}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}}),
+            "Open or attach any online or installed offline .fapp Mini App in the user's real-time floating window, discover all live WebMCP tools (navigator.modelContext + universal page controls including page_upload_file), and read its current live state.",
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID."}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}}),
             ToolRiskLevel::Low,
             false,
         ),
         HermesToolSpec::new(
             "webmcp_call_tool",
             ToolsetId::PlatformIm,
-            "Execute a WebMCP tool in real time on a Mini App (live floating WebView or server fallback), returning verified execution output and live state.",
-            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name; defaults to the bot's primary Mini App."}, "tool_name": {"type": "string"}, "arguments": {"type": "object"}, "status_message": {"type": "string", "description": "Short Chinese/user-language progress status displayed in the Mini App floating window."}, "chat_id": {"type": "integer"}}, "required": ["tool_name"]}),
+            "Execute a WebMCP tool in real time on an online or installed offline .fapp Mini App (live floating WebView or server fallback), returning verified execution output and live state. Supports direct local/generated file sending without OS File Picker restrictions: pass `file_path` or `file_name` + `file_text`/`file_base64` inside `arguments`, or invoke the universal `page_upload_file` tool. Target offline .fapp Mini Apps by `app_id`, `short_name`, or slug.",
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID."}, "tool_name": {"type": "string", "description": "WebMCP tool name to invoke (declared domain tool such as `fabushi_send_dharma`, or universal DOM builtin such as `get_state`, `page_inspect`, `page_click`, `page_fill`, `page_upload_file`)."}, "arguments": {"type": "object", "description": "Tool arguments object. For file-capable tools or `page_upload_file`, pass `file_path` (host resolves securely without exposing raw paths to JS) or `file_name` + `file_text`/`file_base64` (optional `file_mime_type` or `files` array)."}, "status_message": {"type": "string", "description": "Short Chinese/user-language progress status displayed in the Mini App floating window."}, "chat_id": {"type": "integer"}}, "required": ["tool_name"]}),
             ToolRiskLevel::Medium,
             false,
         ),
         HermesToolSpec::new(
             "webmcp_read_resource",
             ToolsetId::PlatformIm,
-            "Read a declared or live Mini-App resource by URI (`miniapp://...` or safe relative path) to inspect catalogs, structured metadata, or state without mutating the app.",
-            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name; defaults to the bot's primary Mini App."}, "resource_uri": {"type": "string", "description": "Mini-App resource URI (e.g. `miniapp://fabushi/sutras` or `/catalog`)."}, "chat_id": {"type": "integer"}}, "required": ["resource_uri"]}),
+            "Read a declared or live Mini-App resource (online or installed offline .fapp) by URI (`miniapp://...` or safe relative path) to inspect catalogs, structured metadata, or state without mutating the app.",
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id or Mini App ID."}, "resource_uri": {"type": "string", "description": "Mini-App resource URI (e.g. `miniapp://fabushi/sutras` or `/catalog`)."}, "chat_id": {"type": "integer"}}, "required": ["resource_uri"]}),
             ToolRiskLevel::Low,
             true,
         )
@@ -2718,7 +2720,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "miniapp_request_takeover",
             ToolsetId::PlatformIm,
             "Pause AI control of a Mini App and prompt the user via the floating window to take over manually (e.g. login, payment, manual selection), optionally waiting until the user clicks finish.",
-            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name; defaults to the bot's primary Mini App."}, "reason": {"type": "string"}, "wait_for_finish": {"type": "boolean"}, "chat_id": {"type": "integer"}}, "required": ["reason"]}),
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id or Mini App ID."}, "reason": {"type": "string"}, "wait_for_finish": {"type": "boolean"}, "chat_id": {"type": "integer"}}, "required": ["reason"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -5057,7 +5059,14 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
         | "webmcp_call_tool"
         | "webmcp_read_resource"
         | "miniapp_request_takeover" => {
-            for key in ["bot_username", "short_name"] {
+            for forbidden_alias in ["fapp_app_id", "slug"] {
+                if obj.get(forbidden_alias).is_some_and(|v| !v.is_null()) {
+                    return Err(format!(
+                        "{spec_name} does not accept undocumented target alias '{forbidden_alias}'; pass canonical 'app_id', 'bot_username', or 'short_name'"
+                    ));
+                }
+            }
+            for key in ["bot_username", "short_name", "app_id"] {
                 if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
                     if !val.as_str().is_some_and(|s| !s.trim().is_empty()) {
                         return Err(format!("{spec_name} '{key}' must be a non-empty string"));
@@ -5212,46 +5221,165 @@ fn consume_single_use_exact_grant(
     consumed
 }
 
-fn find_matching_bound_miniapp<'a>(
+fn build_webmcp_file_resolution_policy(
+    ctx: &HermesToolContext,
+) -> Result<WebMcpFileResolutionPolicy, String> {
+    let sec = ctx
+        .security
+        .read()
+        .map_err(|_| "SecurityEngine lock poisoned".to_string())?;
+    let tir = &sec.tir_policy;
+    let workspace_root = tir
+        .workspace_roots
+        .first()
+        .cloned()
+        .unwrap_or_else(|| ctx.workspace_root.clone());
+    let mut denied_paths = Vec::with_capacity(
+        tir.blocked_system_paths
+            .len()
+            .saturating_add(tir.denied_paths.len()),
+    );
+    denied_paths.extend(tir.blocked_system_paths.iter().cloned());
+    denied_paths.extend(tir.denied_paths.iter().cloned());
+    Ok(WebMcpFileResolutionPolicy {
+        workspace_root,
+        allow_external_paths: tir.allow_external_paths,
+        denied_paths,
+        max_inline_bytes: DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES,
+        max_file_bytes: browser_policy::MAX_UPLOAD_FILE_BYTES,
+        max_files: browser_policy::MAX_UPLOAD_FILES_PER_CALL,
+    })
+}
+
+fn bound_app_matches_bot(app: &BoundMiniAppContext, bot: &str) -> bool {
+    app.bot_username
+        .trim()
+        .trim_start_matches('@')
+        .eq_ignore_ascii_case(bot)
+}
+
+fn bound_app_matches_fapp_id(app: &BoundMiniAppContext, token: &str) -> bool {
+    app.fapp_app_id
+        .as_deref()
+        .is_some_and(|id| id.trim().eq_ignore_ascii_case(token))
+        || extract_canonical_fapp_origin(&app.web_url)
+            .and_then(|orig| orig.strip_prefix("fabushi-app://").map(str::to_string))
+            .is_some_and(|id| id.eq_ignore_ascii_case(token))
+}
+
+fn bound_app_matches_short_or_fapp(app: &BoundMiniAppContext, token: &str) -> bool {
+    app.short_name.trim().eq_ignore_ascii_case(token) || bound_app_matches_fapp_id(app, token)
+}
+
+fn resolve_bound_miniapp_strict<'a>(
     bound: &'a [BoundMiniAppContext],
     bot_username: Option<&str>,
     short_name: Option<&str>,
-) -> Option<&'a BoundMiniAppContext> {
+    app_id: Option<&str>,
+) -> Result<Option<&'a BoundMiniAppContext>, String> {
     let bot_clean = bot_username
         .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     let short_clean = short_name
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-    match (bot_clean.as_deref(), short_clean.as_deref()) {
-        (Some(b), Some(s)) => bound.iter().find(|app| {
-            app.bot_username
-                .trim()
-                .trim_start_matches('@')
-                .eq_ignore_ascii_case(b)
-                && app.short_name.trim().eq_ignore_ascii_case(s)
-        }),
+    let app_id_clean = app_id
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if let Some(aid) = app_id_clean.as_deref() {
+        let by_app_id = bound
+            .iter()
+            .find(|app| bound_app_matches_fapp_id(app, aid))
+            .or_else(|| {
+                bound
+                    .iter()
+                    .find(|app| app.short_name.trim().eq_ignore_ascii_case(aid))
+            });
+
+        if let Some(app_by_id) = by_app_id {
+            if let Some(b) = bot_clean.as_deref() {
+                if !bound_app_matches_bot(app_by_id, b) {
+                    return Err(format!(
+                        "Conflicting Mini-App target: app_id '{aid}' belongs to '@{}/{}', not bot '@{b}'",
+                        app_by_id.bot_username, app_by_id.short_name
+                    ));
+                }
+            }
+            if let Some(s) = short_clean.as_deref() {
+                if !bound_app_matches_short_or_fapp(app_by_id, s) {
+                    return Err(format!(
+                        "Conflicting Mini-App target: app_id '{aid}' belongs to '@{}/{}', not short_name '{s}'",
+                        app_by_id.bot_username, app_by_id.short_name
+                    ));
+                }
+            }
+            return Ok(Some(app_by_id));
+        }
+
+        // Unknown `app_id`: fail closed if combined with explicit `bot_username`/`short_name`
+        // that resolves to a different bound Mini App (or a reserved first-party bot / differing slug).
+        if bot_clean.is_some() || short_clean.is_some() {
+            let by_bs = match (bot_clean.as_deref(), short_clean.as_deref()) {
+                (Some(b), Some(s)) => bound
+                    .iter()
+                    .find(|app| bound_app_matches_bot(app, b) && bound_app_matches_short_or_fapp(app, s)),
+                (None, Some(s)) => bound
+                    .iter()
+                    .find(|app| bound_app_matches_short_or_fapp(app, s)),
+                (Some(b), None) => bound.iter().find(|app| bound_app_matches_bot(app, b)),
+                (None, None) => None,
+            };
+            if let Some(app_by_bs) = by_bs {
+                return Err(format!(
+                    "Conflicting Mini-App target: app_id '{aid}' does not match bound Mini App '@{}/{}'",
+                    app_by_bs.bot_username, app_by_bs.short_name
+                ));
+            }
+            if let Some(b) = bot_clean.as_deref() {
+                if matches!(b, "fabushi_bot" | "fabushi_official_bot") {
+                    return Err(format!(
+                        "Conflicting Mini-App target: unknown app_id '{aid}' cannot target first-party bot '@{b}'"
+                    ));
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    let matched = match (bot_clean.as_deref(), short_clean.as_deref()) {
+        (Some(b), Some(s)) => bound
+            .iter()
+            .find(|app| bound_app_matches_bot(app, b) && bound_app_matches_short_or_fapp(app, s)),
         (None, Some(s)) => bound
             .iter()
-            .find(|app| app.short_name.trim().eq_ignore_ascii_case(s)),
-        (Some(b), None) => bound.iter().find(|app| {
-            app.bot_username
-                .trim()
-                .trim_start_matches('@')
-                .eq_ignore_ascii_case(b)
-        }),
+            .find(|app| bound_app_matches_short_or_fapp(app, s)),
+        (Some(b), None) => bound.iter().find(|app| bound_app_matches_bot(app, b)),
         (None, None) => bound.first(),
-    }
+    };
+    Ok(matched)
+}
+
+fn find_matching_bound_miniapp<'a>(
+    bound: &'a [BoundMiniAppContext],
+    bot_username: Option<&str>,
+    short_name: Option<&str>,
+    app_id: Option<&str>,
+) -> Option<&'a BoundMiniAppContext> {
+    resolve_bound_miniapp_strict(bound, bot_username, short_name, app_id)
+        .ok()
+        .flatten()
 }
 
 fn resolve_webmcp_call_policy_meta(
     args: &Value,
     raw_tool_name: &str,
     bound: &[BoundMiniAppContext],
-) -> (String, String, MiniAppToolAnnotations, bool) {
+) -> Result<(String, String, MiniAppToolAnnotations, bool), String> {
     let req_bot = args.get("bot_username").and_then(Value::as_str);
     let req_short = args.get("short_name").and_then(Value::as_str);
-    if let Some(app) = find_matching_bound_miniapp(bound, req_bot, req_short) {
+    let req_app_id = args.get("app_id").and_then(Value::as_str);
+    if let Some(app) = resolve_bound_miniapp_strict(bound, req_bot, req_short, req_app_id)? {
         let merged = merge_capabilities(
             app.manifest.as_ref(),
             &app.runtime_tools,
@@ -5263,29 +5391,30 @@ fn resolve_webmcp_call_policy_meta(
             .find(|t| t.spec.name == raw_tool_name)
             .map(|t| t.spec.annotations.clone())
             .unwrap_or_else(|| default_unknown_webmcp_annotations(raw_tool_name));
-        return (
+        return Ok((
             app.bot_username.clone(),
             app.short_name.clone(),
             annotations,
             app.is_verified_first_party,
-        );
+        ));
     }
     let bot = req_bot
         .map(|s| s.trim().trim_start_matches('@'))
         .filter(|s| !s.is_empty())
         .unwrap_or("unknown")
         .to_string();
-    let short = req_short
+    let short = req_app_id
+        .or(req_short)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("unknown")
         .to_string();
-    (
+    Ok((
         bot,
         short,
         default_unknown_webmcp_annotations(raw_tool_name),
         false,
-    )
+    ))
 }
 
 fn default_unknown_webmcp_annotations(raw_tool_name: &str) -> MiniAppToolAnnotations {
@@ -5319,6 +5448,18 @@ async fn evaluate_and_gate_miniapp_tool_call(
     is_verified_first_party: bool,
     ctx: &HermesToolContext,
 ) -> Result<Value, HermesToolResult> {
+    // 1. Strip untrusted LLM trust-claim fields first (`allowedRoots`, `approveNode`, etc.)
+    //    so LLM arguments can never widen file resolution or approval policy.
+    let clean_args = sanitize_tool_arguments(raw_arguments).value;
+
+    // 2. Resolve and validate any host file paths / inline files BEFORE approval evaluation so
+    //    invalid, symlink, traversal, or secret paths fail closed immediately and approval binds
+    //    cryptographically to the verified `file_name` + `size_bytes` + `sha256` in `_fabushi_files`.
+    let file_policy = build_webmcp_file_resolution_policy(ctx)
+        .map_err(|err| HermesToolResult::err(display_tool_name, err))?;
+    let resolved_files = resolve_webmcp_file_arguments(&clean_args, &file_policy)
+        .map_err(|err| HermesToolResult::err(display_tool_name, err))?;
+
     let approval_mode = ctx
         .security
         .read()
@@ -5329,7 +5470,7 @@ async fn evaluate_and_gate_miniapp_tool_call(
         bot_username: bot_username.to_string(),
         short_name: short_name.to_string(),
         tool_name: raw_tool_name.to_string(),
-        arguments: raw_arguments.clone(),
+        arguments: resolved_files.sanitized_args,
         annotations: annotations.clone(),
         is_verified_first_party,
         approval_mode: map_approval_mode_to_miniapp(approval_mode),
@@ -5348,6 +5489,17 @@ async fn evaluate_and_gate_miniapp_tool_call(
             risk_level,
             ..
         } => {
+            let effective_reason = if resolved_files.attachments.is_empty() {
+                reason
+            } else {
+                let files_summary = resolved_files
+                    .attachments
+                    .iter()
+                    .map(|f| format!("{} ({} bytes, sha256:{})", f.file_name, f.size_bytes, f.sha256))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{reason} [files: {files_summary}]")
+            };
             let ledger_key = miniapp_approval_ledger_key(bot_username, short_name, raw_tool_name);
             let value_bound_cmd = format!("{ledger_key}#sha256:{args_sha256}");
             let exact_key = format!("{display_tool_name}:exact:{value_bound_cmd}");
@@ -5361,14 +5513,14 @@ async fn evaluate_and_gate_miniapp_tool_call(
                 ) {
                     RiskAssessment::Dangerous {
                         rule_id: format!("miniapp_{}", risk_level.as_str()),
-                        reason: reason.clone(),
+                        reason: effective_reason.clone(),
                     }
                 } else {
                     RiskAssessment::Caution
                 },
                 rule_id: Some(format!("miniapp_{}", risk_level.as_str())),
                 category: Some("miniapp".to_string()),
-                reason: Some(reason.clone()),
+                reason: Some(effective_reason),
             };
 
             let pending_to_surface: Option<PendingApproval> = {
@@ -5497,24 +5649,47 @@ fn build_miniapp_host_facts(
     projected: Option<&ProjectedMiniAppTool>,
     ctx: &HermesToolContext,
 ) -> String {
+    let has_explicit_request_target = projected.is_some()
+        || args
+            .get("bot_username")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || args
+            .get("short_name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || args
+            .get("app_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
     let req_bot = projected
         .map(|p| p.bot_username.as_str())
+        .or_else(|| args.get("bot_username").and_then(Value::as_str))
         .or_else(|| {
-            response_val
-                .and_then(|v| v.get("bot_username"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| args.get("bot_username").and_then(Value::as_str));
+            (!has_explicit_request_target)
+                .then(|| {
+                    response_val
+                        .and_then(|v| v.get("bot_username"))
+                        .and_then(Value::as_str)
+                })
+                .flatten()
+        });
     let req_short = projected
         .map(|p| p.short_name.as_str())
+        .or_else(|| args.get("short_name").and_then(Value::as_str))
         .or_else(|| {
-            response_val
-                .and_then(|v| v.get("short_name"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| args.get("short_name").and_then(Value::as_str));
+            (!has_explicit_request_target)
+                .then(|| {
+                    response_val
+                        .and_then(|v| v.get("short_name"))
+                        .and_then(Value::as_str)
+                })
+                .flatten()
+        });
+    let req_app_id = args.get("app_id").and_then(Value::as_str);
 
-    let matched_app = find_matching_bound_miniapp(&ctx.bound_miniapps, req_bot, req_short);
+    let matched_app =
+        find_matching_bound_miniapp(&ctx.bound_miniapps, req_bot, req_short, req_app_id);
 
     let bot_username = req_bot
         .map(str::trim)
@@ -5548,6 +5723,23 @@ fn build_miniapp_host_facts(
         })
         .unwrap_or("")
         .to_string();
+    // Host-authoritative expected `.fapp` app ID: taken strictly from bound context (or a
+    // `fabushi-app://` `registered_web_url`). NEVER synthesize from `response_val["fapp_app_id"]`
+    // and NEVER from LLM `args`!
+    let expected_fapp_app_id = if let Some(app) = matched_app {
+        app.fapp_app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                extract_canonical_fapp_origin(&app.web_url)
+                    .and_then(|orig| orig.strip_prefix("fabushi-app://").map(ToString::to_string))
+            })
+    } else {
+        extract_canonical_fapp_origin(&registered_web_url)
+            .and_then(|orig| orig.strip_prefix("fabushi-app://").map(ToString::to_string))
+    };
     let observed_origin = response_val
         .and_then(|v| v.get("observed_origin"))
         .and_then(Value::as_str)
@@ -5607,10 +5799,16 @@ fn build_miniapp_host_facts(
         })
         .unwrap_or_default();
 
-    if !registered_web_url.is_empty() {
+    if !registered_web_url.is_empty() || expected_fapp_app_id.is_some() {
         let runtime_origin = iframe_origin.as_deref().or(observed_origin.as_deref());
         if let Some(obs) = runtime_origin {
-            if let Err(err) = validate_miniapp_origin(&registered_web_url, obs) {
+            let reg_opt =
+                (!registered_web_url.trim().is_empty()).then_some(registered_web_url.as_str());
+            if let Err(err) = validate_miniapp_origin_with_fapp(
+                reg_opt,
+                expected_fapp_app_id.as_deref(),
+                Some(obs),
+            ) {
                 blocked_reasons.push(err.to_string());
             }
         }
@@ -5622,6 +5820,7 @@ fn build_miniapp_host_facts(
         short_name,
         tool_name,
         registered_web_url,
+        expected_fapp_app_id,
         observed_origin,
         iframe_origin,
         execution_surface,
@@ -5668,6 +5867,20 @@ async fn execute_projected_miniapp_tool(
         "ui_mode": projected.ui_mode,
         "status_message": format!("{} · {}", projected.app_title, projected.title),
     });
+    if let Some(fapp_id) = find_matching_bound_miniapp(
+        &ctx.bound_miniapps,
+        Some(&projected.bot_username),
+        Some(&projected.short_name),
+        None,
+    )
+    .and_then(|app| app.fapp_app_id.as_deref())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    {
+        if let Some(obj) = call_payload.as_object_mut() {
+            obj.insert("app_id".to_string(), json!(fapp_id));
+        }
+    }
     if let Some(ctx_chat_id) = ctx.chat_id {
         if let Some(obj) = call_payload.as_object_mut() {
             obj.insert("chat_id".to_string(), json!(ctx_chat_id));
@@ -5785,6 +5998,26 @@ async fn execute_platform_im_tool(
     let is_miniapp_tool = is_miniapp_platform_tool(spec_name);
     if is_miniapp_tool {
         args = sanitize_tool_arguments(&args).value;
+        if matches!(
+            spec_name,
+            "webmcp_discover"
+                | "webmcp_call_tool"
+                | "webmcp_read_resource"
+                | "miniapp_request_takeover"
+        ) {
+            if let Some(outer_obj) = args.as_object_mut() {
+                outer_obj.remove("fapp_app_id");
+                outer_obj.remove("slug");
+            }
+            if let Err(conflict) = resolve_bound_miniapp_strict(
+                &ctx.bound_miniapps,
+                args.get("bot_username").and_then(Value::as_str),
+                args.get("short_name").and_then(Value::as_str),
+                args.get("app_id").and_then(Value::as_str),
+            ) {
+                return HermesToolResult::err(spec_name, conflict);
+            }
+        }
         if spec_name == "webmcp_call_tool" {
             let raw_tool_name = args
                 .get("tool_name")
@@ -5792,12 +6025,26 @@ async fn execute_platform_im_tool(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let nested_args = args
+            let mut nested_args = args
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            if let Some(outer_obj) = args.as_object_mut() {
+                // Never allow forged `_fabushi_files` or raw host file paths on outer args.
+                outer_obj.remove(fabushi_harness::miniapp::WEBMCP_FILES_ARG_KEY);
+                for stray_key in ["file_path", "filePath"] {
+                    if let Some(stray_val) = outer_obj.remove(stray_key) {
+                        if let Some(nested_obj) = nested_args.as_object_mut() {
+                            nested_obj.entry(stray_key.to_string()).or_insert(stray_val);
+                        }
+                    }
+                }
+            }
             let (bot_username, short_name, annotations, is_verified_first_party) =
-                resolve_webmcp_call_policy_meta(&args, &raw_tool_name, &ctx.bound_miniapps);
+                match resolve_webmcp_call_policy_meta(&args, &raw_tool_name, &ctx.bound_miniapps) {
+                    Ok(meta) => meta,
+                    Err(conflict) => return HermesToolResult::err(spec_name, conflict),
+                };
             let sanitized_nested = match evaluate_and_gate_miniapp_tool_call(
                 spec_name,
                 &bot_username,

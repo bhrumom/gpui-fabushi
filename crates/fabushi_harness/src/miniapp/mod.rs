@@ -6,13 +6,24 @@
 //! approval & SSRF/origin security policy, Channel-B `[BROWSER_HOST_FACTS]` formatting,
 //! random-nonce output fencing, and the idempotent v2 WebMCP JS bridge + origin-locked iframe relay.
 
+pub mod file_attachment;
+mod file_attachment_policy;
+#[cfg(test)]
+mod file_attachment_tests;
 mod intent;
 pub mod manifest;
+pub mod origin;
 pub mod policy;
 pub mod projection;
 pub mod sdk_js;
 mod sdk_relay_js;
 
+pub use file_attachment::{
+    DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES, DEFAULT_REMOTE_MAX_INLINE_FILE_BYTES,
+    MAX_TEXT_PREVIEW_BYTES, ResolvedWebMcpFileArgs, WEBMCP_FILES_ARG_KEY, WebMcpFileAttachment,
+    WebMcpFileResolutionPolicy, has_resolved_webmcp_files, resolve_webmcp_file_arguments,
+    strip_oversized_inline_content,
+};
 pub use intent::{
     MatchedMiniApp, MatchedMiniAppTool, MiniAppIntentMatch, match_bound_miniapps_for_turn,
 };
@@ -25,13 +36,16 @@ pub use manifest::{
     MiniAppUiMode, is_dom_fallback_tool, is_valid_resource_uri, is_valid_tool_name,
     merge_capabilities, sanitize_manifest, sanitize_untrusted_text,
 };
+pub use origin::{
+    MiniAppOriginVerdict, MiniAppUrlPolicyError, extract_canonical_fapp_origin,
+    extract_canonical_miniapp_origin, extract_canonical_origin, validate_manifest_fetch_url,
+    validate_miniapp_origin, validate_miniapp_origin_with_fapp,
+};
 pub use policy::{
     MiniAppApprovalMode, MiniAppHostFactsInput, MiniAppToolPolicyDecision,
-    MiniAppToolPolicyRequest, MiniAppToolRiskLevel, MiniAppUrlPolicyError,
-    classify_miniapp_tool_risk, evaluate_miniapp_tool_call,
-    evaluate_miniapp_tool_call_with_ledger, extract_canonical_origin, fence_miniapp_output,
-    format_miniapp_host_facts, miniapp_approval_ledger_key, validate_manifest_fetch_url,
-    validate_miniapp_origin,
+    MiniAppToolPolicyRequest, MiniAppToolRiskLevel, classify_miniapp_tool_risk,
+    evaluate_miniapp_tool_call, evaluate_miniapp_tool_call_with_ledger, fence_miniapp_output,
+    format_miniapp_host_facts, miniapp_approval_ledger_key,
 };
 pub use projection::{
     MAX_PROJECTED_TOOL_NAME_LEN, PROJECTED_TOOL_PREFIX, ProjectedMiniAppTool,

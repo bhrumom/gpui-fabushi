@@ -441,31 +441,38 @@ impl DesktopFappHost {
 
     /// Installs the bundled official flagship `.fapp` (`com.fabushi.global-dharma` v1.4.0) via
     /// `fabushi_miniapp::build_flagship_fapp_bytes()` if not already installed, and transparently
-    /// refreshes stale bundled installs when `ui/web/app.js` is missing, `integrity.sha256` differs,
-    /// or any bundled runtime asset (`ui/web/index.html`, `ui/web/app.js`, `logic/plugin.wasm`) digest differs.
+    /// refreshes stale bundled installs when `ui/web/app.js` is missing, `integrity.sha256` or the
+    /// embedded package SHA-256 differs, or any bundled runtime asset (`ui/web/index.html`,
+    /// `ui/web/app.js`, `logic/plugin.wasm`) digest differs.
     pub fn ensure_flagship_installed(&self) -> Result<InstalledAppRecord, String> {
         let app_id = fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID;
+        let bundled_bytes = fabushi_miniapp::build_flagship_fapp_bytes()?;
+        let expected_sha = fabushi_harness::apps::sha256_hex(&bundled_bytes);
         if let Some(rec) = self.installer.get_installed(app_id) {
             let bundled_integrity = Self::bundled_flagship_integrity_sha256();
             let needs_bundle_refresh = rec.version
                 == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION
                 && (rec.integrity_sha256 != bundled_integrity
+                    || !rec.package_sha256.eq_ignore_ascii_case(&expected_sha)
                     || self
                         .installer
                         .resolve_verified_asset(app_id, "ui/web/app.js")
                         .is_err()
                     || fabushi_miniapp::flagship_fapp::flagship_runtime_asset_digests()
                         .iter()
-                        .any(|(path, expected_sha)| {
+                        .any(|(path, asset_sha)| {
                             rec.file_hashes.get(*path).map(String::as_str)
-                                != Some(expected_sha.as_str())
+                                != Some(asset_sha.as_str())
                         }));
             if !needs_bundle_refresh {
                 let _ = self.dispatcher.activate_app_contributions(app_id);
                 return Ok(rec);
             }
         }
-        match self.install_flagship_package()? {
+        match self
+            .install_package_with_gate(&bundled_bytes, true)
+            .map_err(|e| e.to_string())?
+        {
             DesktopFappInstallResult::Installed(outcome) => Ok(outcome.record),
             DesktopFappInstallResult::PendingPermissionDiff(gate) => {
                 if gate.app_id != app_id {
@@ -784,20 +791,7 @@ impl DesktopFappHost {
         let ui_schema = self.load_verified_ui_schema(&rec)?;
         let _ = self.dispatcher.activate_app_contributions(&rec.app_id);
 
-        let compat_bot_username = rec
-            .manifest
-            .compat
-            .as_ref()
-            .and_then(|c| c.bot_username.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| rec.slug.clone());
-        let compat_short_name = rec
-            .manifest
-            .compat
-            .as_ref()
-            .and_then(|c| c.short_name.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| rec.slug.clone());
+        let (compat_bot_username, compat_short_name) = sanitized_fapp_compat_bot_and_short(&rec);
 
         Ok(DesktopFappLaunchSpec {
             app_id: rec.app_id.clone(),
@@ -1038,6 +1032,58 @@ pub fn merge_available_fapp_catalog(
     items
 }
 
+/// Returns `true` when `raw` names a reserved first-party Fabushi bot username that untrusted
+/// or non-official third-party `.fapp` manifests must never impersonate via `compat.botUsername`.
+pub fn is_reserved_first_party_bot_username(raw: &str) -> bool {
+    let clean = raw.trim().trim_start_matches('@');
+    clean.eq_ignore_ascii_case("fabushi_bot")
+        || clean.eq_ignore_ascii_case("fabushi_official_bot")
+        || clean.eq_ignore_ascii_case("fabushi")
+}
+
+/// Returns `true` ONLY when `rec` is the cryptographically verified Official flagship `.fapp`
+/// (`com.fabushi.global-dharma` with `AppTrustTier::Official`).
+pub fn is_official_flagship_record(rec: &InstalledAppRecord) -> bool {
+    rec.app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID
+        && rec.trust_tier == AppTrustTier::Official
+}
+
+/// Returns sanitized `(bot_username, short_name)` for an installed `.fapp` record, ignoring
+/// reserved first-party `compat` claims on non-official packages (falling back to `rec.slug`).
+pub fn sanitized_fapp_compat_bot_and_short(rec: &InstalledAppRecord) -> (String, String) {
+    let is_official_flagship = is_official_flagship_record(rec);
+    let raw_bot = rec
+        .manifest
+        .compat
+        .as_ref()
+        .and_then(|c| c.bot_username.as_deref())
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty());
+    let bot_username = match raw_bot {
+        Some(b) if is_official_flagship || !is_reserved_first_party_bot_username(b) => {
+            b.to_string()
+        }
+        _ => rec.slug.clone(),
+    };
+    let raw_short = rec
+        .manifest
+        .compat
+        .as_ref()
+        .and_then(|c| c.short_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let short_name = match raw_short {
+        Some(s)
+            if is_official_flagship
+                || !s.eq_ignore_ascii_case(fabushi_miniapp::manifest::FABUSHI_MINIAPP_SHORT_NAME) =>
+        {
+            s.to_string()
+        }
+        _ => rec.slug.clone(),
+    };
+    (bot_username, short_name)
+}
+
 /// Canonical dual-mode matcher between a `.fapp` package (`app_id` + optional `compat` bot/short)
 /// and an online Mini App (`bot_username`, `short_name`).
 pub fn fapp_matches_miniapp(
@@ -1049,9 +1095,11 @@ pub fn fapp_matches_miniapp(
 ) -> bool {
     let want_bot = bot_username.trim().trim_start_matches('@');
     let want_short = short_name.trim();
+    let is_flagship_id = app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID;
     if let Some(cb) = compat_bot_username
         .map(|s| s.trim().trim_start_matches('@'))
         .filter(|s| !s.is_empty())
+        .filter(|s| is_flagship_id || !is_reserved_first_party_bot_username(s))
     {
         if !want_bot.is_empty() && cb.eq_ignore_ascii_case(want_bot) {
             if let Some(cs) = compat_short_name.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1066,7 +1114,7 @@ pub fn fapp_matches_miniapp(
             }
         }
     }
-    if app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID
+    if is_flagship_id
         && want_bot.eq_ignore_ascii_case("fabushi_bot")
         && (want_short.is_empty()
             || want_short.eq_ignore_ascii_case("fabushi")
@@ -1084,17 +1132,38 @@ pub fn fapp_record_matches_miniapp(
     bot_username: &str,
     short_name: &str,
 ) -> bool {
-    let cb = rec
+    let is_official_flagship = is_official_flagship_record(rec);
+    let raw_cb = rec
         .manifest
         .compat
         .as_ref()
-        .and_then(|c| c.bot_username.as_deref());
-    let cs = rec
+        .and_then(|c| c.bot_username.as_deref())
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+        .filter(|s| is_official_flagship || !is_reserved_first_party_bot_username(s));
+    let raw_cs = rec
         .manifest
         .compat
         .as_ref()
-        .and_then(|c| c.short_name.as_deref());
-    fapp_matches_miniapp(&rec.app_id, cb, cs, bot_username, short_name)
+        .and_then(|c| c.short_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            is_official_flagship
+                || !s.eq_ignore_ascii_case(fabushi_miniapp::manifest::FABUSHI_MINIAPP_SHORT_NAME)
+        });
+    if fapp_matches_miniapp(&rec.app_id, raw_cb, raw_cs, bot_username, short_name) {
+        return true;
+    }
+    let want_bot = bot_username.trim().trim_start_matches('@');
+    let want_short = short_name.trim();
+    if !want_bot.is_empty() && rec.app_id.eq_ignore_ascii_case(want_bot) {
+        return true;
+    }
+    let bot_compatible = want_bot.is_empty()
+        || want_bot.eq_ignore_ascii_case(&rec.slug)
+        || raw_cb.is_some_and(|b| b.eq_ignore_ascii_case(want_bot));
+    bot_compatible && !want_short.is_empty() && rec.slug.eq_ignore_ascii_case(want_short)
 }
 
 /// Returns `true` if `.fapp` catalog item `item` corresponds to `(bot_username, short_name)`.

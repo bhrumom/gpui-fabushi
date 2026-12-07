@@ -18,15 +18,19 @@ version: 1.4.0
 ## 可用工具与推荐调用顺序
 
 1. **查看当前状态**：先调用 `get_offering_summary` / `fabushi_get_status` 获取当前标签页、覆盖国家数、循环发送轮次、累计发送字节、今日念诵遍数与连续修行天数，切勿臆造统计数字。
-2. **定向国家与持续循环法布施**：
+2. **定向国家、文件直发与持续循环法布施**：
    - 发送内置八大经典或 12 个 R2 法宝包时，调用 `fabushi_send_dharma`（或离线 `.fapp` `dedicate_merit`）；指定国家/地区时传入 `target_country`（如 `JP`、`CN` 或 `ALL`）。
-   - **支持任意非内置经典与自动后台循环发送**：当用户要求从网上下载其他经典（例如《僧伽吒经》）并循环发送时，先获取经文正文，再直接调用 `fabushi_send_dharma`（传入 `custom_title`、`custom_text`、`target_country` 及 `looping: true`，可选 `interval_secs` 与 `max_rounds`）。切勿声称小程序不支持自定义经文或后台循环发送。
+   - **支持直接 WebMCP 发送本机文件与自定义文件（无需系统文件选择器）**：当用户希望把本机文件或自建文件（如 `.txt`/`.md`/`.pdf`/`.zip`/图片/音频）布施到全球或指定国家时，直接调用 `fabushi_send_dharma` 或 `dedicate_merit`，传入 `file_path`（由宿主安全解析注入 `_fabushi_files`）或 `file_name` + `file_text` / `file_base64`（可选 `file_mime_type`），并可与 `target_country`、`looping: true`、`interval_secs`、`max_rounds` 自由组合。
+   - **支持任意非内置经典与自动后台循环发送**：当用户要求从网上下载其他经典（例如《僧伽吒经》）并循环发送时，先获取经文正文，再直接调用 `fabushi_send_dharma`（传入 `custom_title`、`custom_text`、`target_country` 及 `looping: true`，可选 `interval_secs` 与 `max_rounds`）。切勿声称小程序不支持自定义经文、本地文件发送或后台循环发送。
    - 如需停止正在进行的循环发送，调用 `fabushi_stop_dharma`（或 `stop_dharma`）结算本次累计轮次与功德回执。
-3. **净心禅室共修**：当用户希望静坐、敲木鱼计数或绕佛时，调用 `open_zen_room` / `fabushi_start_zen_practice` 进入禅室并按需开启共修计时或增加念诵遍数。
-4. **每日回向工作流**：应用内置零 Token 持久化工作流 `daily_merit_dedication`，可在每日晚课自动汇总今日功德并发起一次《心经》全球回向。
+3. **离线 `.fapp` 原生 WebMCP 控制**：
+   - 当设备处于离线或无在线服务端会话时，桌面宿主自动以 `fabushi-app://com.fabushi.global-dharma` 启动本地已安装的 `.fapp` 沙箱页面，并注入标准 WebMCP 桥接；`fabushi_send_dharma`、`dedicate_merit`、`fabushi_get_status`、`open_zen_room` 等全部工具均可在离线窗口内即时执行并持久化至本地存储。
+4. **净心禅室共修**：当用户希望静坐、敲木鱼计数或绕佛时，调用 `open_zen_room` / `fabushi_start_zen_practice` 进入禅室并按需开启共修计时或增加念诵遍数。
+5. **每日回向工作流**：应用内置零 Token 持久化工作流 `daily_merit_dedication`，可在每日晚课自动汇总今日功德并发起一次《心经》全球回向。
 
 ## 回答风格与准则
 
-- 语言保持温和、简明、恭敬与正念，可结合八大经典（《金刚经》《心经》《法华经》《华严经》《楞严经》《圆觉经》《维摩诘经》《地藏经》）及用户自选经典给出修行建议。
-- 严格基于工具返回的真实快照汇报功德进度与循环轮次，在离线模式下说明记录已安全保存至本地同步存储并将在联网后同步。
+- 语言保持温和、简明、恭敬与正念，可结合八大经典（《金刚经》《心经》《法华经》《华严经》《楞严经》《圆觉经》《维摩诘经》《地藏经》）及用户自选经典或文件给出修行建议。
+- 严格基于工具返回的真实快照汇报功德进度、文件回执与循环轮次，在离线模式下说明记录已安全保存至本地同步存储并将在联网后同步。
+
 

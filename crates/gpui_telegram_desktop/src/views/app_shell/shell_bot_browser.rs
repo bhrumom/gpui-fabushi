@@ -5924,78 +5924,106 @@ impl AppShell {
                     .map(|u| u.trim().trim_start_matches('@').to_string())
                     .filter(|s| !s.is_empty())
             });
-        let floating_for_chat = self.floating_miniapp_entities_for_chat(chat_id);
-        let preferred_miniapp_entity = bot_username_resolved
-            .as_deref()
-            .and_then(|target_un| {
-                // 1) Floating MiniApps explicitly dragged into THIS chat matching this bot.
-                floating_for_chat
-                    .iter()
-                    .find(|ov| {
-                        ov.read(cx)
-                            .bot_username
+        let target_is_first_party_bot = bot_user_id
+            == gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID
+            || bot_username_resolved.as_deref().is_some_and(|u| {
+                u.trim()
+                    .trim_start_matches('@')
+                    .eq_ignore_ascii_case("fabushi_bot")
+            });
+        let mut seen_overlay_eids = std::collections::HashSet::new();
+        let mut scoped_overlay_entities = Vec::new();
+        // 1) All floating MiniApps explicitly dragged into THIS chat (user-authorized for this bot).
+        for ov in self.floating_miniapp_entities_for_chat(chat_id) {
+            if seen_overlay_eids.insert(ov.entity_id()) {
+                scoped_overlay_entities.push(ov);
+            }
+        }
+        // 2) Within THIS chat's OWN right sidebar only (never other chats):
+        //    - This bot's own companion MiniApp tab(s), AND
+        //    - For the primary first-party assistant (`@fabushi_bot`), any offline `.fapp` tab
+        //      currently open in THIS chat's right sidebar.
+        if let Some(sp) = self.bot_fusion.side_panel_for_chat(chat_id) {
+            for tab in &sp.miniapp_tabs {
+                let (w_bot, is_offline_fapp) = {
+                    let w = tab.webview.read(cx);
+                    (w.bot_username.clone(), w.fapp_offline_mode)
+                };
+                let eff_bot = if !w_bot.trim().is_empty() {
+                    w_bot.trim().trim_start_matches('@')
+                } else {
+                    tab.bot_username.trim().trim_start_matches('@')
+                };
+                let matches_companion = bot_username_resolved
+                    .as_deref()
+                    .is_some_and(|target_un| eff_bot.eq_ignore_ascii_case(target_un));
+                if (matches_companion || (target_is_first_party_bot && is_offline_fapp))
+                    && seen_overlay_eids.insert(tab.webview.entity_id())
+                {
+                    scoped_overlay_entities.push(tab.webview.clone());
+                }
+            }
+        }
+        // 3) Legacy ModalSheet overlay only if explicitly bound to THIS chat and bot (or offline
+        //    `.fapp` for `@fabushi_bot`).
+        if let Some(ref ov) = self.miniapps.miniapp_overlay {
+            let eligible = {
+                let w = ov.read(cx);
+                let matches_companion =
+                    bot_username_resolved.as_deref().is_some_and(|target_un| {
+                        w.bot_username
                             .trim()
                             .trim_start_matches('@')
                             .eq_ignore_ascii_case(target_un)
-                    })
-                    .cloned()
-            })
-            // 2) Any other MiniApp explicitly dragged into THIS chat by the user.
-            .or_else(|| floating_for_chat.into_iter().next())
-            // 3) This bot's OWN companion MiniApp inside THIS chat's right sidebar (never other chats).
-            .or_else(|| {
-                let target_un = bot_username_resolved.as_deref()?;
-                let sp = self.bot_fusion.side_panel_for_chat(chat_id)?;
-                sp.miniapp_tabs
-                    .iter()
-                    .find(|tab| {
-                        let w_bot = tab.webview.read(cx).bot_username.clone();
-                        let eff_bot = if !w_bot.trim().is_empty() {
-                            w_bot.trim().trim_start_matches('@')
-                        } else {
-                            tab.bot_username.trim().trim_start_matches('@')
-                        };
-                        eff_bot.eq_ignore_ascii_case(target_un)
-                    })
-                    .map(|tab| tab.webview.clone())
-            })
-            // 4) Legacy ModalSheet overlay only if explicitly bound to THIS chat and bot.
-            .or_else(|| {
-                let target_un = bot_username_resolved.as_deref()?;
-                self.miniapps
-                    .miniapp_overlay
-                    .as_ref()
-                    .filter(|ov| {
-                        let w = ov.read(cx);
-                        w.presentation_mode
-                            == crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet
-                            && w.target_chat_i64() == Some(chat_id as i64)
-                            && w.bot_username
-                                .trim()
-                                .trim_start_matches('@')
-                                .eq_ignore_ascii_case(target_un)
-                    })
-                    .cloned()
-            });
-        let active_overlay_owned = preferred_miniapp_entity.as_ref().map(|ov| {
+                    });
+                w.presentation_mode
+                    == crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet
+                    && w.target_chat_i64() == Some(chat_id as i64)
+                    && (matches_companion || (target_is_first_party_bot && w.fapp_offline_mode))
+            };
+            if eligible && seen_overlay_eids.insert(ov.entity_id()) {
+                scoped_overlay_entities.push(ov.clone());
+            }
+        }
+        let mut active_overlays_owned = Vec::new();
+        for ov in scoped_overlay_entities {
             let w = ov.read(cx);
-            (
-                w.bot_username.trim().trim_start_matches('@').to_string(),
-                w.current_short_name(),
+            let bot_un = w.bot_username.trim().trim_start_matches('@').to_string();
+            let short = w.current_short_name();
+            if bot_un.is_empty() && short.trim().is_empty() && w.active_fapp_id.is_none() {
+                continue;
+            }
+            let app_id = w
+                .active_fapp_id
+                .clone()
+                .or_else(|| w.paired_fapp_app_id.clone())
+                .or_else(|| w.app_id.clone());
+            active_overlays_owned.push((
+                bot_un,
+                short,
+                app_id,
+                w.fapp_offline_mode,
                 w.last_webmcp_state_summary.clone(),
                 w.webmcp_discovered_tools.clone(),
                 w.webmcp_discovered_resources.clone(),
+            ));
+        }
+        let active_overlays_snap: Vec<ActiveOverlayMiniAppSnapshot<'_>> = active_overlays_owned
+            .iter()
+            .map(
+                |(bot_un, short, app_id, fapp_offline_mode, state_snap, tools, resources)| {
+                    ActiveOverlayMiniAppSnapshot {
+                        bot_username: bot_un.as_str(),
+                        short_name: short.as_str(),
+                        app_id: app_id.as_deref(),
+                        fapp_offline_mode: *fapp_offline_mode,
+                        live_state_summary: state_snap.as_ref(),
+                        discovered_tools: tools.as_slice(),
+                        discovered_resources: resources.as_slice(),
+                    }
+                },
             )
-        });
-        let active_overlay_snap = active_overlay_owned.as_ref().map(
-            |(bot_un, short, state_snap, tools, resources)| ActiveOverlayMiniAppSnapshot {
-                bot_username: bot_un.as_str(),
-                short_name: short.as_str(),
-                live_state_summary: state_snap.as_ref(),
-                discovered_tools: tools.as_slice(),
-                discovered_resources: resources.as_slice(),
-            },
-        );
+            .collect();
         let bound_miniapps = build_bound_miniapp_contexts_for_bot(
             bot_user_id,
             bot_username_resolved.as_deref(),
@@ -6003,7 +6031,7 @@ impl AppShell {
             &self.miniapps.installed_miniapps,
             &self.miniapps.recent_mini_apps,
             &self.miniapps.live_state_summaries,
-            active_overlay_snap,
+            &active_overlays_snap,
         );
         let miniapp_titles_by_short: HashMap<String, String> = bound_miniapps
             .iter()

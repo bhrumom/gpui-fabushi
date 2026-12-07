@@ -113,29 +113,113 @@
     "aiTools": [
       {
         "name": "dedicate_merit",
-        "description": "向全球或指定国家/地区节点发起经典法布施与功德回向（支持 8 部内置经典、12 个 R2 法宝包、任意自定义/网上下载经文及持续循环模式，离线本地可立即执行并排队同步）",
+        "description": "向全球或指定国家/地区节点发起经典、法宝包、本机/自定义文件（支持 filePath/file_path 或 fileName/file_name + fileText/fileBase64 直发，无需系统文件选择器）或任意自定义经文的法布施与持续循环回向（离线 .fapp 本地通过 WebMCP 即时执行并排队同步）",
         "inputSchema": {
           "type": "object",
           "properties": {
             "sutra": {
               "type": "string",
-              "description": "8 部内置经典名称：金刚经、心经、法华经、华严经、楞严经、圆觉经、维摩诘经、地藏经（发送其他经文请使用 customTitle + customText）"
+              "description": "8 部内置经典名称：金刚经、心经、法华经、华严经、楞严经、圆觉经、维摩诘经、地藏经（发送其他经文请使用 customTitle + customText，发送文件请使用 filePath 或 fileName）"
             },
             "dharmaPackage": {
               "type": "string",
               "description": "可选 R2 法宝包名称或对象键"
             },
+            "dharma_package": {
+              "type": "string",
+              "description": "可选 R2 法宝包名称或对象键（snake_case 别名）"
+            },
             "customTitle": {
               "type": "string",
               "description": "自定义或网上下载经文的经名/标题（如 僧伽吒经，与 customText 搭配使用）"
+            },
+            "custom_title": {
+              "type": "string",
+              "description": "自定义或网上下载经文的经名/标题（snake_case 别名）"
             },
             "customText": {
               "type": "string",
               "description": "自定义或网上下载的完整/节选经文文本、佛号或链接"
             },
+            "custom_text": {
+              "type": "string",
+              "description": "自定义或网上下载的完整/节选经文文本（snake_case 别名）"
+            },
+            "filePath": {
+              "type": "string",
+              "description": "要直接法布施的本机文件路径（由宿主安全解析并注入 _fabushi_files，无需系统文件选择器，支持与 targetCountry / looping 组合）"
+            },
+            "file_path": {
+              "type": "string",
+              "description": "Local host file path resolved securely by Fabushi host into _fabushi_files without OS File Picker"
+            },
+            "fileName": {
+              "type": "string",
+              "description": "内联/自定义文件名（如 经文.txt、法宝.pdf；与 fileText / fileBase64 / fileSizeBytes 搭配使用）"
+            },
+            "file_name": {
+              "type": "string",
+              "description": "Inline or custom file name (pair with file_text / file_base64 / file_size_bytes)"
+            },
+            "fileText": {
+              "type": "string",
+              "description": "内联 UTF-8 文本文件内容（与 fileName 搭配作为文件直接法布施）"
+            },
+            "file_text": {
+              "type": "string",
+              "description": "Inline UTF-8 file text content (pair with file_name)"
+            },
+            "fileBase64": {
+              "type": "string",
+              "description": "内联 Base64 文件字节内容（与 fileName 及可选 fileMimeType 搭配）"
+            },
+            "file_base64": {
+              "type": "string",
+              "description": "Inline Base64-encoded file bytes (pair with file_name and optional file_mime_type)"
+            },
+            "fileMimeType": {
+              "type": "string",
+              "description": "可选文件 MIME 类型（如 text/plain、application/pdf、application/zip、image/png、audio/mpeg）"
+            },
+            "file_mime_type": {
+              "type": "string",
+              "description": "Optional MIME type for inline or custom file sending"
+            },
+            "fileSizeBytes": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "可选文件字节数（无内联内容时用于大文件元数据法布施）"
+            },
+            "file_size_bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Optional file size in bytes for metadata-only file sending"
+            },
+            "_fabushi_files": {
+              "type": "array",
+              "description": "宿主安全解析并注入的标准文件附件数组（由 Fabushi 宿主自动填充）",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "file_name": { "type": "string" },
+                  "mime_type": { "type": "string" },
+                  "size_bytes": { "type": "integer", "minimum": 0 },
+                  "sha256": { "type": "string" },
+                  "encoding": { "type": "string", "enum": ["base64", "utf8", "metadata_only"] },
+                  "content_base64": { "type": ["string", "null"] },
+                  "text_preview": { "type": ["string", "null"] },
+                  "inline_content_available": { "type": "boolean" }
+                },
+                "additionalProperties": false
+              }
+            },
             "targetCountry": {
               "type": "string",
               "description": "目标国家/地区 ISO 代码（如 CN、US、JP）或 ALL 表示全球 249+ 节点"
+            },
+            "target_country": {
+              "type": "string",
+              "description": "目标国家/地区 ISO 代码或 ALL（snake_case 别名）"
             },
             "looping": {
               "type": "boolean",
@@ -147,11 +231,23 @@
               "maximum": 86400,
               "description": "后台循环发送每轮间隔秒数（默认 60）"
             },
+            "interval_secs": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 86400,
+              "description": "后台循环发送每轮间隔秒数（snake_case 别名）"
+            },
             "maxRounds": {
               "type": "integer",
               "minimum": 0,
               "maximum": 100000,
               "description": "循环最大轮次（0 表示无限持续循环直至停止）"
+            },
+            "max_rounds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000,
+              "description": "循环最大轮次（snake_case 别名）"
             },
             "note": {
               "type": "string",
@@ -166,6 +262,12 @@
           "properties": {
             "dispatched": { "type": "boolean" },
             "sutra": { "type": "string" },
+            "contentKind": { "type": "string" },
+            "fileName": { "type": ["string", "null"] },
+            "fileMimeType": { "type": ["string", "null"] },
+            "fileSizeBytes": { "type": ["integer", "null"] },
+            "fileSha256": { "type": ["string", "null"] },
+            "bytesSize": { "type": "integer" },
             "targetCountry": { "type": "string" },
             "looping": { "type": "boolean" },
             "globalSentCount": { "type": "integer" },

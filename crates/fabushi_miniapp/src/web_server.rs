@@ -11,13 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{FromRequestParts, Path as AxumPath, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as AxumPath, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+
+const AGENT_ACTION_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1449,6 +1451,341 @@ fn derive_custom_sutra_title(
     }
 }
 
+#[derive(Debug, Clone)]
+struct HeadlessFilePayload {
+    file_name: String,
+    mime_type: String,
+    size_bytes: u64,
+    sha256: Option<String>,
+    loop_content_text: String,
+}
+
+fn sanitize_headless_file_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let base = trimmed
+        .split(['/', '\\'])
+        .rfind(|seg| !seg.trim().is_empty())
+        .unwrap_or(trimmed)
+        .trim();
+    base.chars().take(255).collect()
+}
+
+fn infer_headless_mime_type(
+    file_name: &str,
+    explicit: Option<&str>,
+    has_text_fallback: bool,
+) -> String {
+    if let Some(m) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_string();
+    }
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        "text/markdown; charset=utf-8"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".csv") {
+        "text/csv; charset=utf-8"
+    } else if lower.ends_with(".xml") {
+        "application/xml"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".zip") {
+        "application/zip"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if has_text_fallback {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+    .to_string()
+}
+
+fn decode_base64_strict(raw: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    if cleaned.len() % 4 != 0 {
+        return Err("无效的 Base64 文件内容编码（长度必须为 4 的倍数）".to_string());
+    }
+    let decode_val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    let total_chunks = cleaned.len() / 4;
+    for (idx, chunk) in cleaned.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let v0 = decode_val(chunk[0]).ok_or_else(|| "无效的 Base64 文件内容编码".to_string())?;
+        let v1 = decode_val(chunk[1]).ok_or_else(|| "无效的 Base64 文件内容编码".to_string())?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if (pad2 || pad3) && !is_last {
+            return Err("无效的 Base64 填充位置".to_string());
+        }
+        if pad2 && !pad3 {
+            return Err("无效的 Base64 末尾填充格式".to_string());
+        }
+        out.push((v0 << 2) | (v1 >> 4));
+        if !pad2 {
+            let v2 =
+                decode_val(chunk[2]).ok_or_else(|| "无效的 Base64 文件内容编码".to_string())?;
+            out.push((v1 << 4) | (v2 >> 2));
+            if !pad3 {
+                let v3 = decode_val(chunk[3])
+                    .ok_or_else(|| "无效的 Base64 文件内容编码".to_string())?;
+                out.push((v2 << 6) | v3);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn resolve_headless_file_payload(
+    args: &Value,
+) -> Result<Option<HeadlessFilePayload>, (&'static str, String)> {
+    let top_file_name = arg_str(args, &["file_name", "fileName"]);
+    let top_file_mime = arg_str(args, &["file_mime_type", "fileMimeType", "mime_type", "mimeType"]);
+
+    let att_opt = args
+        .get("_fabushi_files")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            args.get("files")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .filter(|v| v.is_object())
+        })
+        .or_else(|| args.get("file").filter(|v| v.is_object()));
+
+    if let Some(att) = att_opt {
+        let raw_name = arg_str(att, &["file_name", "fileName", "name"])
+            .or(top_file_name)
+            .unwrap_or("未命名文件");
+        let file_name = {
+            let s = sanitize_headless_file_name(raw_name);
+            if s.is_empty() {
+                "未命名文件".to_string()
+            } else {
+                s
+            }
+        };
+        let preview_opt = att
+            .get("text_preview")
+            .or_else(|| att.get("textPreview"))
+            .and_then(Value::as_str);
+        let b64_opt = arg_str(att, &["content_base64", "contentBase64"]);
+        let decoded_opt = match b64_opt {
+            Some(b64) => Some(
+                decode_base64_strict(b64)
+                    .map_err(|msg| ("invalid_file_base64", msg))?,
+            ),
+            None => None,
+        };
+        let mime_type = infer_headless_mime_type(
+            &file_name,
+            arg_str(att, &["mime_type", "mimeType"]).or(top_file_mime),
+            preview_opt.is_some(),
+        );
+        let size_bytes = arg_u64(att, &["size_bytes", "sizeBytes", "size"])
+            .or_else(|| decoded_opt.as_ref().map(|b| b.len() as u64))
+            .or_else(|| preview_opt.map(|p| p.len() as u64))
+            .unwrap_or(0);
+        let sha256 = arg_str(att, &["sha256"])
+            .map(ToString::to_string)
+            .or_else(|| {
+                decoded_opt
+                    .as_ref()
+                    .map(|b| bytes_to_lower_hex(&sha256_slices(&[b.as_slice()])))
+            })
+            .or_else(|| {
+                let inline_avail = att
+                    .get("inline_content_available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let encoding = arg_str(att, &["encoding"]).unwrap_or("");
+                if inline_avail && encoding == "utf8" {
+                    preview_opt
+                        .map(|p| bytes_to_lower_hex(&sha256_slices(&[p.as_bytes()])))
+                } else {
+                    None
+                }
+            });
+        let loop_content_text = preview_opt
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| truncate_chars(s, 4096))
+            .unwrap_or_else(|| format!("file:{file_name} ({size_bytes} bytes)"));
+        return Ok(Some(HeadlessFilePayload {
+            file_name,
+            mime_type,
+            size_bytes,
+            sha256,
+            loop_content_text,
+        }));
+    }
+
+    let inline_b64 = arg_str(args, &["file_base64", "fileBase64"]);
+    let inline_text = args
+        .get("file_text")
+        .or_else(|| args.get("fileText"))
+        .and_then(Value::as_str);
+    let inline_size = arg_u64(args, &["file_size_bytes", "fileSizeBytes"]);
+    let fallback_title = arg_str(args, &["custom_title", "customTitle", "title"]);
+
+    if top_file_name.is_some()
+        || inline_b64.is_some()
+        || inline_text.is_some()
+        || inline_size.is_some()
+    {
+        if let Some(b64) = inline_b64 {
+            let decoded = decode_base64_strict(b64)
+                .map_err(|msg| ("invalid_file_base64", msg))?;
+            let raw_name = top_file_name.or(fallback_title).unwrap_or("attachment.bin");
+            let file_name = {
+                let s = sanitize_headless_file_name(raw_name);
+                if s.is_empty() {
+                    "attachment.bin".to_string()
+                } else {
+                    s
+                }
+            };
+            let mime_type = infer_headless_mime_type(&file_name, top_file_mime, false);
+            let size_bytes = decoded.len() as u64;
+            let sha256 = Some(bytes_to_lower_hex(&sha256_slices(&[decoded.as_slice()])));
+            let loop_content_text = if mime_type.starts_with("text/") {
+                std::str::from_utf8(&decoded)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| truncate_chars(s, 4096))
+                    .unwrap_or_else(|| format!("file:{file_name} ({size_bytes} bytes)"))
+            } else {
+                format!("file:{file_name} ({size_bytes} bytes)")
+            };
+            return Ok(Some(HeadlessFilePayload {
+                file_name,
+                mime_type,
+                size_bytes,
+                sha256,
+                loop_content_text,
+            }));
+        }
+
+        let effective_text = inline_text.or_else(|| {
+            if top_file_name.is_some() && inline_size.is_none() {
+                args.get("custom_text")
+                    .or_else(|| args.get("customText"))
+                    .or_else(|| args.get("text"))
+                    .and_then(Value::as_str)
+            } else {
+                None
+            }
+        });
+
+        if let Some(txt) = effective_text {
+            let raw_name = top_file_name.or(fallback_title).unwrap_or("custom_file.txt");
+            let file_name = {
+                let s = sanitize_headless_file_name(raw_name);
+                if s.is_empty() {
+                    "custom_file.txt".to_string()
+                } else {
+                    s
+                }
+            };
+            let mime_type = infer_headless_mime_type(&file_name, top_file_mime, true);
+            let size_bytes = txt.len() as u64;
+            let sha256 = Some(bytes_to_lower_hex(&sha256_slices(&[txt.as_bytes()])));
+            let loop_content_text = if txt.trim().is_empty() {
+                format!("file:{file_name} ({size_bytes} bytes)")
+            } else {
+                truncate_chars(txt, 4096)
+            };
+            return Ok(Some(HeadlessFilePayload {
+                file_name,
+                mime_type,
+                size_bytes,
+                sha256,
+                loop_content_text,
+            }));
+        }
+
+        if let Some(sz) = inline_size {
+            let raw_name = top_file_name.or(fallback_title).unwrap_or("local_file");
+            let file_name = {
+                let s = sanitize_headless_file_name(raw_name);
+                if s.is_empty() {
+                    "local_file".to_string()
+                } else {
+                    s
+                }
+            };
+            let mime_type = infer_headless_mime_type(&file_name, top_file_mime, false);
+            return Ok(Some(HeadlessFilePayload {
+                file_name: file_name.clone(),
+                mime_type,
+                size_bytes: sz,
+                sha256: None,
+                loop_content_text: format!("file:{file_name} ({sz} bytes)"),
+            }));
+        }
+
+        return Err((
+            "missing_file_content",
+            "已提供 file_name 但缺少文件内容；请传入 file_text、file_base64 或 file_size_bytes，或通过宿主 WebMCP 传入 file_path。".to_string(),
+        ));
+    }
+
+    if arg_str(args, &["file_path", "filePath"]).is_some() {
+        return Err((
+            "unresolved_file_path",
+            "无头服务端无法直接读取宿主本地路径，请通过宿主 WebMCP 解析注入 `_fabushi_files`，或直接提供 `file_name` + `file_text` / `file_base64`。".to_string(),
+        ));
+    }
+
+    Ok(None)
+}
+
 #[allow(clippy::type_complexity)]
 fn query_user_status_snapshot(
     state: &FabushiServerState,
@@ -1788,7 +2125,7 @@ async fn agent_action_handler(
                 ),
             }
         }
-        "fabushi_send_dharma" => {
+        "fabushi_send_dharma" | "dedicate_merit" => {
             let auth = match require_agent_user(auth_opt) {
                 Ok(a) => a,
                 Err(resp) => return resp,
@@ -1802,19 +2139,37 @@ async fn agent_action_handler(
                 );
             }
 
-            let pkg_arg = arg_str(&req.arguments, &["dharma_package", "package", "package_key"]);
-            let custom_text_arg = arg_str(&req.arguments, &["custom_text", "text", "url"]);
-            let custom_title_arg = arg_str(&req.arguments, &["custom_title", "title"]);
+            let file_payload = match resolve_headless_file_payload(&req.arguments) {
+                Ok(f) => f,
+                Err((code, msg)) => {
+                    return rich_tool_error(
+                        StatusCode::OK,
+                        code,
+                        msg.clone(),
+                        json!({ "error": code, "message": msg }),
+                    );
+                }
+            };
+
+            let pkg_arg = arg_str(
+                &req.arguments,
+                &["dharma_package", "dharmaPackage", "package", "package_key"],
+            );
+            let custom_text_arg =
+                arg_str(&req.arguments, &["custom_text", "customText", "text", "url"]);
+            let custom_title_arg =
+                arg_str(&req.arguments, &["custom_title", "customTitle", "title"]);
             let sutra_arg = arg_str(&req.arguments, &["sutra", "title", "scripture"]);
             let looping = req
                 .arguments
                 .get("looping")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let interval_secs = arg_u64(&req.arguments, &["interval_secs", "interval"])
-                .unwrap_or(60)
-                .clamp(5, 86_400);
-            let max_rounds = arg_u64(&req.arguments, &["max_rounds", "rounds"])
+            let interval_secs =
+                arg_u64(&req.arguments, &["interval_secs", "intervalSecs", "interval"])
+                    .unwrap_or(60)
+                    .clamp(5, 86_400);
+            let max_rounds = arg_u64(&req.arguments, &["max_rounds", "maxRounds", "rounds"])
                 .unwrap_or(0)
                 .min(100_000);
 
@@ -1824,7 +2179,15 @@ async fn agent_action_handler(
                 u64,
                 Option<String>,
                 String,
-            ) = if let Some(pkg_q) = pkg_arg {
+            ) = if let Some(ref file) = file_payload {
+                (
+                    file.file_name.clone(),
+                    "本机文件",
+                    file.size_bytes.max(1),
+                    None,
+                    file.loop_content_text.clone(),
+                )
+            } else if let Some(pkg_q) = pkg_arg {
                 let Some(pkg) = find_dharma_package_fuzzy(pkg_q) else {
                     let avail: Vec<&str> = all_dharma_packages()
                         .iter()
@@ -1902,9 +2265,10 @@ async fn agent_action_handler(
                 )
             };
 
-            let raw_target_owned: String = if let Some(s) =
-                arg_str(&req.arguments, &["target_country", "country", "region"])
-            {
+            let raw_target_owned: String = if let Some(s) = arg_str(
+                &req.arguments,
+                &["target_country", "targetCountry", "country", "region"],
+            ) {
                 s.to_string()
             } else if let Some(arr) = req.arguments.get("target_countries").and_then(Value::as_array) {
                 arr.iter()
@@ -1938,7 +2302,11 @@ async fn agent_action_handler(
             } else {
                 targets.len().max(1) as u32
             };
-            let bytes = unit_bytes.saturating_mul(beams as u64).max(1024);
+            let bytes = if file_payload.is_some() {
+                unit_bytes.saturating_mul(beams as u64).max(1)
+            } else {
+                unit_bytes.saturating_mul(beams as u64).max(1024)
+            };
 
             let recorded = {
                 let conn = state.db_lock();
@@ -2073,9 +2441,15 @@ async fn agent_action_handler(
                         true,
                         summary,
                         json!({
+                            "dispatched": true,
                             "content_title": content_title,
                             "content_kind": content_kind,
                             "resolved_id": resolved_id,
+                            "file_name": file_payload.as_ref().map(|f| f.file_name.as_str()),
+                            "file_mime_type": file_payload.as_ref().map(|f| f.mime_type.as_str()),
+                            "file_size_bytes": file_payload.as_ref().map(|f| f.size_bytes),
+                            "file_sha256": file_payload.as_ref().and_then(|f| f.sha256.as_deref()),
+                            "unit_bytes": unit_bytes,
                             "target_countries": targets,
                             "target_label": targets_label,
                             "beam_count": beams,
@@ -2376,7 +2750,10 @@ pub fn build_router(state: Arc<FabushiServerState>) -> Router {
         .route("/index.html", get(serve_index))
         .route("/.well-known/fabushi-miniapp.json", get(serve_capability_manifest))
         .route("/api/v1/fabushi-miniapp/manifest.json", get(serve_capability_manifest))
-        .route("/api/v1/fabushi-miniapp/agent-action", post(agent_action_handler))
+        .route(
+            "/api/v1/fabushi-miniapp/agent-action",
+            post(agent_action_handler).layer(DefaultBodyLimit::max(AGENT_ACTION_MAX_BODY_BYTES)),
+        )
         .route("/js/telegram-web-app.js", get(serve_telegram_sdk_proxy))
         .route("/api/v1/fabushi-miniapp/app.wasm", get(serve_app_wasm))
         .route("/api/v1/fabushi-miniapp/assets/{*name}", get(serve_asset))
@@ -2896,5 +3273,218 @@ mod tests {
         assert_eq!(stopped["data"]["completed_rounds"], 2);
         assert_eq!(stopped["state_summary"]["is_transferring"], false);
         assert_eq!(stopped["state_summary"]["is_looping"], false);
+    }
+
+    #[tokio::test]
+    async fn headless_file_sending_supports_fabushi_files_inline_text_and_looping() {
+        let token = "777108:AAFabushiFileSendTestToken";
+        let state = Arc::new(
+            FabushiServerState::open(FabushiServerConfig {
+                im_server_url: "http://127.0.0.1:9".to_string(),
+                bot_token: token.to_string(),
+                bot_username: "fabushi_bot".to_string(),
+                short_name: "fabushi".to_string(),
+                db_path: PathBuf::from(":memory:"),
+                ai_base_url: None,
+                ai_api_key: None,
+                ai_model: None,
+            })
+            .expect("open in-memory server state"),
+        );
+
+        let init_data = sign_test_init_data(token, 66_778, "file_sender");
+        let mut tma_headers = HeaderMap::new();
+        tma_headers.insert(
+            "x-telegram-init-data",
+            HeaderValue::from_str(&init_data).unwrap(),
+        );
+
+        // 1. Metadata-only large binary file via host-injected `_fabushi_files`
+        let pdf_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let (_, pdf_res) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_send_dharma".to_string(),
+                    arguments: json!({
+                        "_fabushi_files": [{
+                            "file_name": "金刚经讲记.pdf",
+                            "mime_type": "application/pdf",
+                            "size_bytes": 12_582_912u64,
+                            "sha256": pdf_sha,
+                            "encoding": "metadata_only",
+                            "content_base64": null,
+                            "text_preview": null,
+                            "inline_content_available": false
+                        }],
+                        "target_country": "CN"
+                    }),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(pdf_res["ok"], true);
+        assert_eq!(pdf_res["data"]["dispatched"], true);
+        assert_eq!(pdf_res["data"]["content_title"], "金刚经讲记.pdf");
+        assert_eq!(pdf_res["data"]["content_kind"], "本机文件");
+        assert_eq!(pdf_res["data"]["file_name"], "金刚经讲记.pdf");
+        assert_eq!(pdf_res["data"]["file_mime_type"], "application/pdf");
+        assert_eq!(pdf_res["data"]["file_size_bytes"], 12_582_912u64);
+        assert_eq!(pdf_res["data"]["file_sha256"], pdf_sha);
+        assert_eq!(pdf_res["data"]["unit_bytes"], 12_582_912u64);
+        assert_eq!(pdf_res["data"]["bytes_sent"], 12_582_912u64);
+
+        // 2. Base64-encoded file via `_fabushi_files` computes exact bytes & sha256
+        let expected_sha = bytes_to_lower_hex(&sha256_slices(&[b"Hello Dharma!"]));
+        let (_, b64_res) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_send_dharma".to_string(),
+                    arguments: json!({
+                        "_fabushi_files": [{
+                            "file_name": "notes.txt",
+                            "mime_type": "text/plain",
+                            "encoding": "base64",
+                            "content_base64": "SGVsbG8gRGhhcm1hIQ==",
+                            "text_preview": "Hello Dharma!",
+                            "inline_content_available": true
+                        }],
+                        "target_country": "CN,JP"
+                    }),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(b64_res["ok"], true);
+        assert_eq!(b64_res["data"]["content_kind"], "本机文件");
+        assert_eq!(b64_res["data"]["file_size_bytes"], 13);
+        assert_eq!(b64_res["data"]["unit_bytes"], 13);
+        assert_eq!(b64_res["data"]["bytes_sent"], 26);
+        assert_eq!(b64_res["data"]["file_sha256"], expected_sha);
+
+        // 3. Inline `file_name` + `file_text` with `looping: true` starts & advances background loop
+        let file_text = "愿以此功德，普及于一切，我等与众生，皆共成佛道。";
+        let expected_text_len = file_text.len() as u64;
+        let (_, loop_res) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_send_dharma".to_string(),
+                    arguments: json!({
+                        "file_name": "回向偈.txt",
+                        "file_text": file_text,
+                        "target_country": "JP",
+                        "looping": true,
+                        "interval_secs": 15,
+                        "max_rounds": 3
+                    }),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(loop_res["ok"], true);
+        assert_eq!(loop_res["data"]["content_title"], "回向偈.txt");
+        assert_eq!(loop_res["data"]["content_kind"], "本机文件");
+        assert_eq!(loop_res["data"]["file_size_bytes"], expected_text_len);
+        assert_eq!(loop_res["data"]["unit_bytes"], expected_text_len);
+        assert_eq!(loop_res["data"]["background_loop_active"], true);
+        let job_id = loop_res["data"]["loop_job_id"].as_i64().expect("loop_job_id");
+
+        {
+            let conn = state.db_lock();
+            conn.execute(
+                "UPDATE fabushi_loop_jobs SET next_run_at_ms = 0 WHERE id = ?1",
+                rusqlite::params![job_id],
+            )
+            .expect("make file loop job due");
+        }
+        assert_eq!(process_due_loop_jobs_once(&state).await, 1);
+
+        let (_, stop_res) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_stop_dharma".to_string(),
+                    arguments: json!({}),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(stop_res["ok"], true);
+        assert_eq!(stop_res["data"]["completed_rounds"], 2);
+        assert_eq!(stop_res["data"]["content_title"], "回向偈.txt");
+
+        // 4. Invalid base64 & unresolved raw `file_path` fail closed honestly
+        let (_, bad_b64) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_send_dharma".to_string(),
+                    arguments: json!({
+                        "file_name": "broken.bin",
+                        "file_base64": "!!!not-base64!!!"
+                    }),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(bad_b64["ok"], false);
+        assert_eq!(bad_b64["error"], "invalid_file_base64");
+
+        let (_, raw_path) = response_json(
+            agent_action_handler(
+                tma_headers,
+                State(state),
+                Json(AgentActionRequest {
+                    tool: "fabushi_send_dharma".to_string(),
+                    arguments: json!({ "file_path": "/tmp/sutra.txt" }),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(raw_path["ok"], false);
+        assert_eq!(raw_path["error"], "unresolved_file_path");
     }
 }

@@ -409,9 +409,187 @@ pub fn is_verified_first_party_bot(state: &AppState, bot: Option<&BotRegistryRec
     false
 }
 
+fn is_reserved_first_party_bot_record(
+    app: &MiniAppRecord,
+    owning_bot: Option<&BotRegistryRecord>,
+) -> bool {
+    let clean_bot = app.bot_username.trim().trim_start_matches('@');
+    is_first_party_fabushi_miniapp(app)
+        || clean_bot.eq_ignore_ascii_case("fabushi_bot")
+        || clean_bot.eq_ignore_ascii_case("fabushi_official_bot")
+        || (777_000..778_000).contains(&app.bot_user_id)
+        || owning_bot.is_some_and(|b| {
+            let b_un = b.username.trim().trim_start_matches('@');
+            b.is_official
+                || (777_000..778_000).contains(&b.bot_user_id)
+                || b_un.eq_ignore_ascii_case("fabushi_bot")
+                || b_un.eq_ignore_ascii_case("fabushi_official_bot")
+        })
+}
+
+fn is_authorized_fapp_compat_pairing(
+    db: &ServerDatabase,
+    pkg: &crate::db::fapp_store::FappPackageMeta,
+    app: &MiniAppRecord,
+) -> bool {
+    use gpui_telegram_proto::miniapp_package_contracts::AppTrustTier;
+
+    let owning_bot = db.get_bot_by_user_id(app.bot_user_id).ok().flatten();
+    if is_reserved_first_party_bot_record(app, owning_bot.as_ref()) {
+        return pkg.trust_tier == AppTrustTier::Official;
+    }
+    if matches!(
+        pkg.trust_tier,
+        AppTrustTier::Official | AppTrustTier::Verified
+    ) {
+        return true;
+    }
+    owning_bot.is_some_and(|b| b.owner_user_id > 0 && pkg.publisher_user_id == b.owner_user_id)
+}
+
+fn match_fapp_meta_for_miniapp(
+    db: &ServerDatabase,
+    packages: &[crate::db::fapp_store::FappPackageMeta],
+    app: &MiniAppRecord,
+) -> Option<String> {
+    if is_first_party_fabushi_miniapp(app) {
+        return Some(fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID.to_string());
+    }
+    if let Some(orig) = hm::extract_canonical_fapp_origin(&app.web_url) {
+        if let Some(id) = orig.strip_prefix("fabushi-app://") {
+            return Some(id.to_string());
+        }
+    }
+    let clean_app_id = app.app_id.trim();
+    if fabushi_harness::apps::is_valid_app_id(clean_app_id) {
+        return Some(clean_app_id.to_string());
+    }
+    let want_bot = app.bot_username.trim().trim_start_matches('@');
+    let want_short = app.short_name.trim();
+    for pkg in packages {
+        if !fabushi_harness::apps::is_valid_app_id(&pkg.app_id) {
+            continue;
+        }
+        if !is_authorized_fapp_compat_pairing(db, pkg, app) {
+            continue;
+        }
+        if pkg.app_id.eq_ignore_ascii_case(clean_app_id)
+            || (!want_short.is_empty() && pkg.app_id.eq_ignore_ascii_case(want_short))
+        {
+            return Some(pkg.app_id.clone());
+        }
+        if let Ok(manifest) = serde_json::from_str::<
+            gpui_telegram_proto::miniapp_package_contracts::FabushiAppManifestV1,
+        >(&pkg.manifest_json)
+        {
+            if let Some(compat) = manifest.compat.as_ref() {
+                if let Some(cb) = compat
+                    .bot_username
+                    .as_deref()
+                    .map(|s| s.trim().trim_start_matches('@'))
+                    .filter(|s| !s.is_empty())
+                {
+                    if !want_bot.is_empty() && cb.eq_ignore_ascii_case(want_bot) {
+                        let short_matches = compat
+                            .short_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|cs| {
+                                want_short.is_empty()
+                                    || cs.eq_ignore_ascii_case(want_short)
+                                    || want_short.eq_ignore_ascii_case("app")
+                            });
+                        if short_matches {
+                            return Some(pkg.app_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the paired/first-party `.fapp` reverse-DNS `app_id` for a `MiniAppRecord`
+/// from first-party flagship metadata, `fabushi-app://` `web_url`, or authorized `.fapp` store rows.
+pub fn resolve_paired_fapp_app_id(db: &ServerDatabase, app: &MiniAppRecord) -> Option<String> {
+    if is_first_party_fabushi_miniapp(app) {
+        return Some(fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID.to_string());
+    }
+    if let Some(orig) = hm::extract_canonical_fapp_origin(&app.web_url) {
+        if let Some(id) = orig.strip_prefix("fabushi-app://") {
+            return Some(id.to_string());
+        }
+    }
+    let clean_app_id = app.app_id.trim();
+    if fabushi_harness::apps::is_valid_app_id(clean_app_id) {
+        return Some(clean_app_id.to_string());
+    }
+    let packages = db.list_fapp_packages_meta().unwrap_or_default();
+    match_fapp_meta_for_miniapp(db, &packages, app)
+}
+
+/// Looks up a registered `MiniAppRecord` legitimately paired with a `.fapp` reverse-DNS `app_id`.
+pub fn find_miniapp_by_fapp_app_id(db: &ServerDatabase, fapp_app_id: &str) -> Option<MiniAppRecord> {
+    let want = fapp_app_id.trim();
+    if want.is_empty() {
+        return None;
+    }
+    if want.eq_ignore_ascii_case(fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID) {
+        if let Ok(Some(rec)) = db.get_mini_app("fabushi_bot", "fabushi") {
+            return Some(rec);
+        }
+    }
+    let packages = db.list_fapp_packages_meta().ok()?;
+    for pkg in packages {
+        if !pkg.app_id.eq_ignore_ascii_case(want) {
+            continue;
+        }
+        if let Ok(manifest) = serde_json::from_str::<
+            gpui_telegram_proto::miniapp_package_contracts::FabushiAppManifestV1,
+        >(&pkg.manifest_json)
+        {
+            if let Some(compat) = manifest.compat.as_ref() {
+                if let Some(cb) = compat
+                    .bot_username
+                    .as_deref()
+                    .map(|s| s.trim().trim_start_matches('@'))
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(cs) = compat
+                        .short_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Ok(Some(rec)) = db.get_mini_app(cb, cs) {
+                            if is_authorized_fapp_compat_pairing(db, &pkg, &rec) {
+                                return Some(rec);
+                            }
+                            continue;
+                        }
+                    }
+                    if let Ok(Some(bot)) = db.get_bot_by_username(cb) {
+                        if let Ok(apps) = db.list_mini_apps_for_bot(bot.bot_user_id) {
+                            if let Some(first) = apps
+                                .into_iter()
+                                .find(|rec| is_authorized_fapp_compat_pairing(db, &pkg, rec))
+                            {
+                                return Some(first);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Builds Layer-1 `BoundMiniAppContext` entries for all Mini Apps bound to a bot, including
-/// declared manifests, cached discovered tools/resources, and per-user live state for ALL apps
-/// (including external/WASM Mini Apps).
+/// declared manifests, cached discovered tools/resources, paired `.fapp` IDs, and per-user live
+/// state for ALL apps (including external/WASM Mini Apps).
 pub fn build_bound_miniapp_contexts(
     state: &AppState,
     user_id: i64,
@@ -419,6 +597,7 @@ pub fn build_bound_miniapp_contexts(
     apps: &[MiniAppRecord],
 ) -> Vec<hm::BoundMiniAppContext> {
     let is_first_party = is_verified_first_party_bot(state, bot);
+    let fapp_packages = state.db.list_fapp_packages_meta().unwrap_or_default();
     let mut out = Vec::with_capacity(apps.len());
     for app in apps {
         let manifest = parse_record_manifest(app).map(|m| proto_manifest_to_harness(&m));
@@ -441,6 +620,7 @@ pub fn build_bound_miniapp_contexts(
             .webmcp_broker
             .current_mode(user_id, &app.bot_username, &app.short_name)
             != proto::MiniAppControlMode::Idle;
+        let fapp_app_id = match_fapp_meta_for_miniapp(&state.db, &fapp_packages, app);
 
         out.push(hm::BoundMiniAppContext {
             bot_username: app.bot_username.clone(),
@@ -454,6 +634,7 @@ pub fn build_bound_miniapp_contexts(
             runtime_resources,
             live_state_summary,
             is_open,
+            fapp_app_id,
         });
     }
     out
@@ -463,22 +644,95 @@ pub fn build_bound_miniapp_contexts(
 // Proactive Capability & Live State Persistence
 // ============================================================================
 
-fn verify_sync_origin(
+/// Validates a capability sync / live WebMCP response origin against the Mini App's
+/// registered `web_url` and (when known) its paired/first-party `.fapp` `app_id`.
+///
+/// Permits verified `fabushi-app://<app_id>` origins for paired/first-party `.fapp` apps
+/// (including dual-mode apps with an HTTPS `web_url`), while rejecting mismatched `.fapp`
+/// origins, spoofed HTTP(S) origins, and opaque `"null"`/`"*"` origins.
+pub fn verify_sync_origin_with_fapp(
+    app: &MiniAppRecord,
+    paired_fapp_app_id: Option<&str>,
+    observed_origin: Option<&str>,
+    iframe_origin: Option<&str>,
+) -> Result<(), String> {
+    let clean_iframe = iframe_origin.map(str::trim).filter(|s| !s.is_empty());
+    let clean_observed = observed_origin.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_empty = clean_iframe.is_none()
+        && clean_observed.is_none()
+        && (iframe_origin.is_some() || observed_origin.is_some());
+
+    let is_external = is_external_miniapp_url(&app.web_url, &app.bot_username, &app.short_name);
+    let web_fapp_origin = hm::extract_canonical_fapp_origin(&app.web_url);
+    let is_fapp_url = web_fapp_origin.is_some();
+
+    let effective_fapp_id: Option<String> = paired_fapp_app_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            web_fapp_origin
+                .as_deref()
+                .and_then(|o| o.strip_prefix("fabushi-app://").map(ToString::to_string))
+        })
+        .or_else(|| {
+            is_first_party_fabushi_miniapp(app)
+                .then(|| fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID.to_string())
+        });
+
+    let Some(obs) = clean_iframe.or(clean_observed) else {
+        if explicit_empty && (is_external || is_fapp_url) {
+            return Err(
+                hm::MiniAppUrlPolicyError::MissingOrigin { raw: String::new() }.to_string(),
+            );
+        }
+        return Ok(());
+    };
+
+    if obs.eq_ignore_ascii_case("null") || obs == "*" {
+        return Err(hm::MiniAppUrlPolicyError::MissingOrigin {
+            raw: obs.to_string(),
+        }
+        .to_string());
+    }
+
+    if obs.to_ascii_lowercase().starts_with("fabushi-app:") {
+        let canonical_obs = hm::extract_canonical_fapp_origin(obs).ok_or_else(|| {
+            hm::MiniAppUrlPolicyError::InvalidUrl {
+                url: obs.to_string(),
+                reason: "expected canonical fabushi-app://<app_id> origin".to_string(),
+            }
+            .to_string()
+        })?;
+        let reg_opt = (!app.web_url.trim().is_empty()).then_some(app.web_url.as_str());
+        hm::validate_miniapp_origin_with_fapp(
+            reg_opt,
+            effective_fapp_id.as_deref(),
+            Some(&canonical_obs),
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    if !is_external && !is_fapp_url {
+        return Ok(());
+    }
+
+    let reg_opt = (!app.web_url.trim().is_empty()).then_some(app.web_url.as_str());
+    hm::validate_miniapp_origin_with_fapp(reg_opt, effective_fapp_id.as_deref(), Some(obs))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Validates sync origin using both the `MiniAppRecord` and paired `.fapp` store lookup.
+pub fn verify_sync_origin(
+    db: &ServerDatabase,
     app: &MiniAppRecord,
     observed_origin: Option<&str>,
     iframe_origin: Option<&str>,
 ) -> Result<(), String> {
-    if !is_external_miniapp_url(&app.web_url, &app.bot_username, &app.short_name) {
-        return Ok(());
-    }
-    let clean_iframe = iframe_origin.map(str::trim).filter(|s| !s.is_empty());
-    let clean_observed = observed_origin.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(ifr) = clean_iframe {
-        hm::validate_miniapp_origin(&app.web_url, ifr).map_err(|e| e.to_string())?;
-    } else if let Some(obs) = clean_observed {
-        hm::validate_miniapp_origin(&app.web_url, obs).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    let paired_fapp_id = resolve_paired_fapp_app_id(db, app);
+    verify_sync_origin_with_fapp(app, paired_fapp_id.as_deref(), observed_origin, iframe_origin)
 }
 
 /// Validates origin, sanitizes tools/resources/state, and persists a `MiniAppCapabilitiesSyncPayload`.
@@ -501,6 +755,7 @@ pub fn apply_capabilities_sync(
     };
 
     verify_sync_origin(
+        db,
         &app,
         payload.observed_origin.as_deref(),
         payload.iframe_origin.as_deref(),
@@ -526,6 +781,7 @@ pub fn cache_live_webmcp_response(
     resp: &proto::MiniAppWebMcpResponse,
 ) {
     if let Err(err) = verify_sync_origin(
+        db,
         app,
         resp.observed_origin.as_deref(),
         resp.iframe_origin.as_deref(),
@@ -856,6 +1112,29 @@ pub fn sign_server_action_init_data(
     raw_init_data
 }
 
+/// Builds the bounded JSON body sent to a headless Mini-App `ServerAction` HTTP endpoint.
+///
+/// Enforces `DEFAULT_REMOTE_MAX_INLINE_FILE_BYTES` (1 MiB) on `_fabushi_files` entries so remote
+/// ServerAction calls never blow Axum/proxy body limits while preserving verified `file_name`,
+/// `mime_type`, `size_bytes`, `sha256`, and bounded `text_preview`.
+pub fn build_server_action_request_body(
+    tool_name: &str,
+    arguments: &Value,
+    resource_uri: Option<&str>,
+    caller_uid: UserId,
+    chat_id: i64,
+) -> Value {
+    let bounded_arguments =
+        hm::strip_oversized_inline_content(arguments, hm::DEFAULT_REMOTE_MAX_INLINE_FILE_BYTES);
+    json!({
+        "tool_name": tool_name,
+        "arguments": bounded_arguments,
+        "resource_uri": resource_uri,
+        "user_id": caller_uid.0,
+        "chat_id": chat_id,
+    })
+}
+
 /// Executes a headless `ServerAction` / `Hybrid` Mini-App tool call or resource read over HTTP
 /// with strict SSRF validation, fresh `WebAppData` HMAC `X-Telegram-Init-Data`, 10s timeout,
 /// and 256 KiB bounded body reading.
@@ -878,13 +1157,8 @@ pub async fn invoke_miniapp_server_action(
             .map_err(|e| format!("Failed building SSRF-safe ServerAction client: {e}"))?;
 
     let init_data = sign_server_action_init_data(db, caller_uid, bot, chat_id);
-    let body_payload = json!({
-        "tool_name": tool_name,
-        "arguments": arguments,
-        "resource_uri": resource_uri,
-        "user_id": caller_uid.0,
-        "chat_id": chat_id,
-    });
+    let body_payload =
+        build_server_action_request_body(tool_name, arguments, resource_uri, caller_uid, chat_id);
 
     let resp = client
         .post(validated.url.clone())
@@ -963,7 +1237,7 @@ pub async fn invoke_miniapp_server_action(
         }
     }
 
-    Ok(json!({
+    let mut payload = json!({
         "success": true,
         "mode": "server_action",
         "execution_surface": "server_action",
@@ -979,7 +1253,13 @@ pub async fn invoke_miniapp_server_action(
         "summary": rich.summary,
         "result": rich,
         "state_summary": rich.state_summary,
-    }))
+    });
+    if let Some(fapp_id) = resolve_paired_fapp_app_id(db, app) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("fapp_app_id".to_string(), json!(fapp_id));
+        }
+    }
+    Ok(payload)
 }
 
 /// Finds an inline resource preview from a Mini App's declared manifest or cached discovered

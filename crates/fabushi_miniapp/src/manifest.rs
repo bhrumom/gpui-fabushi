@@ -238,17 +238,20 @@ fn build_domain_keywords() -> Vec<String> {
     let mut keywords = Vec::new();
     // Stay strictly within FAMAP `MAX_MANIFEST_KEYWORDS = 64` so `sanitize_manifest`
     // never truncates any canonical sutra or R2 package:
-    // 36 core/loop terms + 8 sutra titles + 8 Chinese full-title aliases + 12 R2 packages = 64.
+    // 36 core/loop/file terms + 8 sutra titles + 8 Chinese full-title aliases + 12 R2 packages = 64.
     for base in [
         "全球法布施",
         "法布施",
         "布施",
         "佛经",
         "经文",
-        "经书",
         "经典",
         "传经",
-        "发经",
+        "发送文件",
+        "发文件",
+        "发送本地文件",
+        "布施文件",
+        "上传文件",
         "循环发送",
         "循环布施",
         "持续发送",
@@ -256,24 +259,21 @@ fn build_domain_keywords() -> Vec<String> {
         "批量发送",
         "僧伽吒经",
         "诵经",
-        "读经",
         "弘法",
-        "普渡",
         "禅室",
         "禅修",
         "共修",
         "木鱼",
         "功德",
         "法宝",
-        "法宝包",
         "一门深入",
         "藏经阁",
-        "修行记录",
         "转经轮",
         "dharma",
         "sutra",
         "fabushi",
         "zen",
+        "send file",
         "loop send",
         "auto broadcast",
     ] {
@@ -328,9 +328,9 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
     let tools = json!([
         {
             "name": "fabushi_send_dharma",
-            "title": "发起全球法布施（支持任意自定义经文与持续循环发送）",
+            "title": "发起全球法布施（支持内置经典、本机/自定义文件、自定义经文与持续循环发送）",
             "description": format!(
-                "向全球 249+ 国家/地区节点或指定国家发送佛经法布施，支持：1) 8 部内置规范佛经（{}）；2) 12 个 R2 法宝包；3) 任意网上下载或用户提供的非内置经文（通过 custom_title + custom_text，如《僧伽吒经》）；4) 持续自动循环发送（looping=true，可选 interval_secs 与 max_rounds）。在前台 WebView 打开时驱动地球光束并后台保活循环，无前台时由服务端后台循环任务持续执行并累计功德回执。",
+                "向全球 249+ 国家/地区节点或指定国家发送佛经或文件法布施，支持：1) 8 部内置规范佛经（{}）；2) 12 个 R2 法宝包；3) 直接发送本机文件或内联构造文件（通过 file_path 或 file_name + file_text / file_base64，无需弹出系统文件选择器，支持 .txt/.md/.pdf/.zip/图片/音频等，在线 WebView、离线 .fapp 与无头服务端均可用）；4) 任意网上下载或用户提供的非内置经文（custom_title + custom_text，如《僧伽吒经》）；5) 持续自动循环发送（looping=true，可选 interval_secs 与 max_rounds）。",
                 sutra_titles_joined
             ),
             "input_schema": {
@@ -338,13 +338,33 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                 "properties": {
                     "sutra": {
                         "type": "string",
-                        "description": format!("要布施的 8 部内置规范佛经名称（与 dharma_package / custom_text 三选一，默认 心经）。可选：{}。若要布施内置 8 部以外的经典（如《僧伽吒经》），请使用 custom_title + custom_text 参数。", sutra_titles_joined),
+                        "description": format!("要布施的 8 部内置规范佛经名称（与 dharma_package / file_path / file_name / custom_text 择一，默认 心经）。可选：{}。若要布施内置 8 部以外的经典（如《僧伽吒经》），请使用 custom_title + custom_text 或直接发送文件。", sutra_titles_joined),
                         "enum": sutra_titles
                     },
                     "dharma_package": {
                         "type": "string",
                         "description": "要布施的 12 种 R2 法宝包名称或对象键（可选）",
                         "enum": package_names
+                    },
+                    "file_path": {
+                        "type": "string",
+                        "description": "要直接法布施的本机文件路径（Direct local host file path resolved securely by Fabushi host without OS File Picker; supports .txt/.md/.pdf/.zip/images/audio and combines with target_country, looping, interval_secs, max_rounds）"
+                    },
+                    "file_name": {
+                        "type": "string",
+                        "description": "直接构造/发送自定义文件时的文件名（Inline/custom file name, e.g. 经文.txt or 法宝.pdf; pair with file_text or file_base64 without OS File Picker）"
+                    },
+                    "file_text": {
+                        "type": "string",
+                        "description": "内联 UTF-8 文本文件内容（Inline UTF-8 text content paired with file_name, combinable with target_country & looping）"
+                    },
+                    "file_base64": {
+                        "type": "string",
+                        "description": "内联二进制或文本文件的 Base64 内容（Inline Base64-encoded file bytes paired with file_name and optional file_mime_type, without OS File Picker）"
+                    },
+                    "file_mime_type": {
+                        "type": "string",
+                        "description": "可选文件 MIME 类型（Optional MIME type, e.g. text/plain, application/pdf, application/zip, image/png, audio/mpeg）"
                     },
                     "custom_title": {
                         "type": "string",
@@ -395,17 +415,17 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                 "布施佛经",
                 "全球法布施",
                 "发送经文",
+                "发送文件",
+                "发文件",
+                "发送本地文件",
+                "布施文件",
+                "上传文件",
                 "循环发送",
                 "循环布施",
                 "持续发送",
                 "自动发送",
-                "批量发送",
-                "传经",
-                "法布施",
-                "send sutra",
-                "send dharma",
-                "loop send",
-                "auto broadcast"
+                "send file",
+                "send dharma"
             ],
             "examples": [
                 "发送金刚经",
@@ -413,8 +433,8 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
                 "布施地藏经到中国",
                 "循环向全球发送法华经",
                 "下载僧伽吒经然后循环发送",
-                "循环发送僧伽吒经",
-                "把下载的经文持续循环法布施到全球",
+                "把本地经文.txt发送到全球",
+                "把这个本地文件循环发送到日本",
                 "法布施一字大佛顶轮王咒"
             ]
         },
@@ -788,9 +808,10 @@ pub fn fabushi_miniapp_capability_manifest(base_url: Option<&str>) -> Value {
     let prompt_guidance = format!(
         "你是「全球法布施 (@fabushi_bot)」小程序的官方 AI 伴生助手。\
          1) 当用户要求发送、布施或向全球/指定国家传递任何内置佛经（{}）或 R2 法宝包时，必须直接调用 `fabushi_send_dharma` 工具执行，切勿仅用纯文本回复或编造已发送的功德回执。\
-         2) **任意非内置经典与自动循环发送完全原生支持**：当用户要求从网上下载或发送 8 部内置经典以外的经文（例如《僧伽吒经》）并循环发送时，先获取经文文本（如通过 `web_search` + `web_extract` 下载或由用户提供），然后直接调用 `fabushi_send_dharma`，传入 `custom_title`（经名）、`custom_text`（经文正文）、`target_country`（默认 `ALL`）与 `looping: true`（可选 `interval_secs`、`max_rounds`）。切勿声称「全球法布施」不支持自定义经文或不支持后台循环发送！\
-         3) 当用户查询个人法布施进度、后台循环轮次或累计功德时调用 `fabushi_get_status`；停止前台或后台循环发送时调用 `fabushi_stop_dharma`；诵读内置经典调用 `fabushi_read_sutra` / `fabushi_list_sutras`；进入禅室共修调用 `fabushi_start_zen_practice`；补录/打卡诵经功课调用 `fabushi_record_practice`。\
-         4) 严禁伪造未执行的法布施或功德数据；仅在无法获取正文文本时如实告知原因，获取文本后立即通过 `fabushi_send_dharma` 的 `custom_title` + `custom_text` + `looping` 参数发起。",
+         2) **本机文件与自定义文件直发完全原生支持（无需系统文件选择器）**：当用户要求发送本机文件或自建文件（如 `.txt`/`.md`/`.pdf`/`.zip`/图片/音频）到全球或指定国家时，直接调用 `fabushi_send_dharma`，传入 `file_path`（由宿主安全解析注入）或 `file_name` + `file_text` / `file_base64`（可选 `file_mime_type`），并可自由组合 `target_country`、`looping: true`、`interval_secs`、`max_rounds`；在线 WebView、离线 `.fapp` 与无头服务端均完整支持，切勿声称受限于系统 File Picker 无法发送文件！\
+         3) **任意非内置经典与自动循环发送完全原生支持**：当用户要求从网上下载或发送 8 部内置经典以外的经文（例如《僧伽吒经》）并循环发送时，先获取经文文本（如通过 `web_search` + `web_extract` 下载或由用户提供），然后直接调用 `fabushi_send_dharma`，传入 `custom_title`（经名）、`custom_text`（经文正文）、`target_country`（默认 `ALL`）与 `looping: true`（可选 `interval_secs`、`max_rounds`）。切勿声称「全球法布施」不支持自定义经文或不支持后台循环发送！\
+         4) 当用户查询个人法布施进度、后台循环轮次或累计功德时调用 `fabushi_get_status`；停止前台或后台循环发送时调用 `fabushi_stop_dharma`；诵读内置经典调用 `fabushi_read_sutra` / `fabushi_list_sutras`；进入禅室共修调用 `fabushi_start_zen_practice`；补录/打卡诵经功课调用 `fabushi_record_practice`。\
+         5) 严禁伪造未执行的法布施或功德数据；仅在文件不可读取或无法获取正文文本时如实告知原因。",
         sutra_titles_joined
     );
 
@@ -913,11 +934,23 @@ mod tests {
         let send_props = &send_tool["input_schema"]["properties"];
         assert!(send_props["custom_title"].is_object());
         assert!(send_props["custom_text"].is_object());
+        assert!(send_props["file_path"].is_object());
+        assert!(send_props["file_name"].is_object());
+        assert!(send_props["file_text"].is_object());
+        assert!(send_props["file_base64"].is_object());
+        assert!(send_props["file_mime_type"].is_object());
         assert!(send_props["looping"].is_object());
         assert_eq!(send_props["interval_secs"]["default"], 60);
         assert_eq!(send_props["interval_secs"]["minimum"], 5);
         assert_eq!(send_props["interval_secs"]["maximum"], 86400);
         assert_eq!(send_props["max_rounds"]["default"], 0);
+        let send_examples: Vec<&str> = send_tool["examples"]
+            .as_array()
+            .expect("examples")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(send_examples.contains(&"把本地经文.txt发送到全球"));
         let pkg_enum: Vec<String> = send_props["dharma_package"]["enum"]
             .as_array()
             .expect("dharma_package enum array")
@@ -958,7 +991,7 @@ mod tests {
             );
         }
 
-        // Verify domain_keywords fits within MAX_MANIFEST_KEYWORDS=64 and contains every sutra, package, and loop term.
+        // Verify domain_keywords fits within MAX_MANIFEST_KEYWORDS=64 and contains every sutra, package, loop, and file term.
         let keywords: Vec<&str> = manifest["domain_keywords"]
             .as_array()
             .expect("domain_keywords array")
@@ -991,10 +1024,22 @@ mod tests {
         ] {
             assert!(keywords.contains(&loop_kw), "missing loop keyword {loop_kw}");
         }
+        for file_kw in [
+            "发送文件",
+            "发文件",
+            "发送本地文件",
+            "布施文件",
+            "上传文件",
+            "send file",
+        ] {
+            assert!(keywords.contains(&file_kw), "missing file keyword {file_kw}");
+        }
 
         let guidance = manifest["prompt_guidance"].as_str().expect("prompt_guidance");
         assert!(guidance.contains("custom_title"));
         assert!(guidance.contains("custom_text"));
+        assert!(guidance.contains("file_path"));
+        assert!(guidance.contains("file_name"));
         assert!(guidance.contains("looping: true"));
         assert!(guidance.contains("fabushi_stop_dharma"));
 

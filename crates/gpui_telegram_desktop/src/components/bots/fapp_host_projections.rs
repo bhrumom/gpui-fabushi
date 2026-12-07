@@ -445,20 +445,19 @@ impl DesktopFappHost {
                 let ui_schema = self
                     .load_verified_ui_schema(&rec)
                     .unwrap_or_else(|_| synthesize_fallback_schema(&rec.manifest, None));
-                let bot_username = rec
-                    .manifest
-                    .compat
-                    .as_ref()
-                    .and_then(|c| c.bot_username.clone())
-                    .unwrap_or_else(|| rec.slug.clone());
-                let short_name = rec
-                    .manifest
-                    .compat
-                    .as_ref()
-                    .and_then(|c| c.short_name.clone())
-                    .unwrap_or_else(|| rec.slug.clone());
-                let capability_manifest =
-                    build_fapp_capability_manifest(&rec, &bot_username, &short_name);
+                let (bot_username, short_name) =
+                    super::sanitized_fapp_compat_bot_and_short(&rec);
+                let capability_manifest = build_fapp_capability_manifest(
+                    self.installer(),
+                    &rec,
+                    &bot_username,
+                    &short_name,
+                );
+                let bot_user_id = if super::is_official_flagship_record(&rec) {
+                    gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID
+                } else {
+                    0
+                };
                 let updated_at = rec.updated_at_ms / 1000;
                 let capabilities_updated_at =
                     if capability_manifest.is_some() && rec.updated_at_ms > 0 {
@@ -468,7 +467,7 @@ impl DesktopFappHost {
                     };
                 MiniAppEntry {
                     app_id: rec.app_id.clone(),
-                    bot_user_id: stable_app_color_seed(&rec.app_id) as i64,
+                    bot_user_id,
                     bot_username,
                     bot_display_name: rec.name.clone(),
                     short_name,
@@ -675,27 +674,69 @@ pub(super) fn synthesize_fallback_schema(
     }
 }
 
-fn is_flagship_dharma_fapp(
+fn is_flagship_dharma_fapp(rec: &InstalledAppRecord) -> bool {
+    super::is_official_flagship_record(rec)
+}
+
+fn load_bundled_fapp_famap_manifest(
+    installer: &fabushi_harness::apps::FabushiAppInstaller,
     rec: &InstalledAppRecord,
-    bot_username: &str,
     short_name: &str,
-) -> bool {
-    let clean_bot = bot_username.trim().trim_start_matches('@');
-    let clean_short = short_name.trim();
-    rec.app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID
-        || (clean_bot.eq_ignore_ascii_case("fabushi_bot")
-            && (clean_short
-                .eq_ignore_ascii_case(fabushi_miniapp::manifest::FABUSHI_MINIAPP_SHORT_NAME)
-                || clean_short
-                    .eq_ignore_ascii_case(fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_SLUG)))
+) -> Option<MiniAppCapabilityManifest> {
+    const CANDIDATE_PATHS: &[&str] = &[
+        "ui/web/.well-known/fabushi-miniapp.json",
+        "famap.json",
+        ".well-known/fabushi-miniapp.json",
+    ];
+    for rel_path in CANDIDATE_PATHS {
+        let Ok(asset) = installer.resolve_verified_asset(&rec.app_id, rel_path) else {
+            continue;
+        };
+        let Ok(mut parsed) = serde_json::from_slice::<MiniAppCapabilityManifest>(&asset.bytes)
+        else {
+            continue;
+        };
+        if parsed.app_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            parsed.app_id = Some(rec.app_id.clone());
+        }
+        if parsed
+            .short_name
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            parsed.short_name = Some(short_name.to_string());
+        }
+        if parsed.title.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            let clean_title = sanitize_untrusted_text(&rec.name, 120);
+            if !clean_title.is_empty() {
+                parsed.title = Some(clean_title);
+            }
+        }
+        if parsed
+            .description
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            let clean_desc = sanitize_untrusted_text(&rec.manifest.description, 512);
+            if !clean_desc.is_empty() {
+                parsed.description = Some(clean_desc);
+            }
+        }
+        if parsed.schema_version == 0 {
+            parsed.schema_version = FAMAP_MANIFEST_SCHEMA_VERSION;
+        }
+        return Some(parsed);
+    }
+    None
 }
 
 fn build_fapp_capability_manifest(
+    installer: &fabushi_harness::apps::FabushiAppInstaller,
     rec: &InstalledAppRecord,
-    bot_username: &str,
+    _bot_username: &str,
     short_name: &str,
 ) -> Option<MiniAppCapabilityManifest> {
-    if is_flagship_dharma_fapp(rec, bot_username, short_name) {
+    if is_flagship_dharma_fapp(rec) {
         let base_origin = rec
             .manifest
             .entry
@@ -711,8 +752,15 @@ fn build_fapp_capability_manifest(
             {
                 parsed.short_name = Some(short_name.to_string());
             }
+            if parsed.app_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                parsed.app_id = Some(rec.app_id.clone());
+            }
             return Some(parsed);
         }
+    }
+
+    if let Some(bundled) = load_bundled_fapp_famap_manifest(installer, rec, short_name) {
+        return Some(bundled);
     }
 
     synthesize_fapp_capability_manifest(rec, short_name)

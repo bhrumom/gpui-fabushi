@@ -673,7 +673,11 @@ impl AppShell {
     ) -> Option<Entity<BotAttachWebView>> {
         let want_bot = bot_username.trim().trim_start_matches('@');
         let want_short = short_name.trim();
-        let matches_webview = |ov: &Entity<BotAttachWebView>, fallback_bot: &str, fallback_short: &str| -> bool {
+        let matches_webview = |ov: &Entity<BotAttachWebView>,
+                               fallback_bot: &str,
+                               fallback_short: &str,
+                               fallback_app_id: Option<&str>|
+         -> bool {
             let w = ov.read(cx);
             let w_bot = if !w.bot_username.trim().is_empty() {
                 w.bot_username.trim().trim_start_matches('@')
@@ -690,10 +694,57 @@ impl AppShell {
                     fallback_short.to_string()
                 }
             };
-            w_bot.eq_ignore_ascii_case(want_bot) && owned_short.eq_ignore_ascii_case(want_short)
+            if !want_bot.is_empty()
+                && !want_short.is_empty()
+                && w_bot.eq_ignore_ascii_case(want_bot)
+                && owned_short.eq_ignore_ascii_case(want_short)
+            {
+                return true;
+            }
+            let fapp_id = w
+                .active_fapp_id
+                .as_deref()
+                .or(fallback_app_id)
+                .or(w.app_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(aid) = fapp_id {
+                if (!want_short.is_empty() && aid.eq_ignore_ascii_case(want_short))
+                    || (!want_bot.is_empty() && aid.eq_ignore_ascii_case(want_bot))
+                {
+                    return true;
+                }
+                if crate::components::bots::fapp_host::fapp_matches_miniapp(
+                    aid,
+                    (!w_bot.is_empty()).then_some(w_bot),
+                    (!owned_short.is_empty()).then_some(owned_short.as_str()),
+                    want_bot,
+                    want_short,
+                ) {
+                    return true;
+                }
+                if let Some(rec) = self
+                    .miniapps
+                    .fapp_installed_records
+                    .iter()
+                    .find(|r| r.app_id.eq_ignore_ascii_case(aid))
+                {
+                    if crate::components::bots::fapp_host::fapp_record_matches_miniapp(
+                        rec, want_bot, want_short,
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            false
         };
         let matches_tab = |tab: &SidePanelMiniAppTab| -> bool {
-            matches_webview(&tab.webview, &tab.bot_username, &tab.short_name)
+            matches_webview(
+                &tab.webview,
+                &tab.bot_username,
+                &tab.short_name,
+                tab.app_id.as_deref(),
+            )
         };
 
         if let Some(cid) = preferred_chat_id {
@@ -717,7 +768,7 @@ impl AppShell {
                     w.presentation_mode == MiniAppPresentationMode::ModalSheet
                         && w.target_chat_i64() == Some(cid as i64)
                 };
-                if is_eligible_modal && matches_webview(ov, "", "") {
+                if is_eligible_modal && matches_webview(ov, "", "", None) {
                     return Some(ov.clone());
                 }
             }
@@ -739,6 +790,11 @@ impl AppShell {
         for tab in self.bot_fusion.all_side_panel_miniapp_tabs() {
             if matches_tab(tab) {
                 return Some(tab.webview.clone());
+            }
+        }
+        if let Some(ref ov) = self.miniapps.miniapp_overlay {
+            if matches_webview(ov, "", "", None) {
+                return Some(ov.clone());
             }
         }
         None

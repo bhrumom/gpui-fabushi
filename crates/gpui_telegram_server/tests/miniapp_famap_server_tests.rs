@@ -19,8 +19,9 @@ use gpui_telegram_proto::ws::WsClientFrame;
 use gpui_telegram_server::config::ServerConfig;
 use gpui_telegram_server::db::miniapp_store::verify_webapp_init_data;
 use gpui_telegram_server::miniapp_famap::{
-    build_bound_miniapp_contexts, invoke_miniapp_server_action, resolve_server_action_endpoint,
-    sign_server_action_init_data,
+    build_bound_miniapp_contexts, build_server_action_request_body, invoke_miniapp_server_action,
+    resolve_server_action_endpoint, sign_server_action_init_data, verify_sync_origin,
+    verify_sync_origin_with_fapp,
 };
 use gpui_telegram_server::server::{AppState, build_router_with_state};
 use serde_json::{Value, json};
@@ -861,4 +862,797 @@ async fn legacy_first_party_fabushi_row_auto_hydrates_manifest_while_external_ke
     );
     assert_eq!(ext_bound.len(), 1);
     assert!(ext_bound[0].manifest.is_none());
+}
+
+#[tokio::test]
+async fn verify_sync_origin_accepts_verified_fapp_and_rejects_mismatched_or_opaque_origins() {
+    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let app = build_router_with_state(Arc::clone(&state));
+    let (uid, _) = register_user(&app, "fapp_sync_owner").await;
+
+    // 1. Dual-mode first-party `@fabushi_bot/fabushi` with HTTPS `web_url`.
+    let fabushi_bot = state
+        .db
+        .create_registered_bot(
+            uid as i64,
+            "fabushi_bot",
+            "全球法布施",
+            "官方全球法布施",
+            "全球法布施",
+            "官方 AI",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create fabushi_bot");
+    let dual_row = state
+        .db
+        .create_or_upsert_mini_app(
+            fabushi_bot.bot_user_id,
+            &fabushi_bot.username,
+            "fabushi",
+            "全球法布施",
+            "Dual-mode flagship",
+            "lifestyle",
+            "🪷",
+            Some("https://dharma.fabushi.app/miniapp"),
+            "{}",
+            true,
+            true,
+            false,
+        )
+        .expect("create dual-mode miniapp");
+
+    // BoundMiniAppContext preserves paired first-party fapp_app_id.
+    let bound = build_bound_miniapp_contexts(
+        &state,
+        uid as i64,
+        Some(&fabushi_bot),
+        &[dual_row.clone()],
+    );
+    assert_eq!(bound.len(), 1);
+    assert_eq!(
+        bound[0].fapp_app_id.as_deref(),
+        Some("com.fabushi.global-dharma")
+    );
+
+    // Valid `fabushi-app://` and valid HTTPS origin are accepted.
+    assert!(
+        verify_sync_origin(
+            &state.db,
+            &dual_row,
+            Some("fabushi-app://com.fabushi.global-dharma"),
+            None,
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_sync_origin(
+            &state.db,
+            &dual_row,
+            Some("https://dharma.fabushi.app"),
+            None,
+        )
+        .is_ok()
+    );
+
+    // Mismatched `.fapp` ID, opaque origins, empty string, and spoofed HTTPS MUST be rejected.
+    for bad in [
+        "fabushi-app://com.evil.other",
+        "fabushi-app://invalid_id",
+        "null",
+        "*",
+        "",
+        "https://evil.attacker.example",
+    ] {
+        assert!(
+            verify_sync_origin(&state.db, &dual_row, Some(bad), None).is_err(),
+            "dual-mode verify_sync_origin must reject '{bad}'"
+        );
+    }
+
+    // End-to-end WS MiniAppCapabilitiesSync: spoofed `.fapp` rejected, verified `.fapp` persisted.
+    let (reply_tx, _reply_rx) = mpsc::unbounded_channel();
+    state.gateway_hub.handle_client_frame(
+        UserId(uid),
+        WsClientFrame::MiniAppCapabilitiesSync(MiniAppCapabilitiesSyncPayload {
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            observed_origin: Some("fabushi-app://com.evil.other".to_string()),
+            iframe_origin: None,
+            tools: vec![WebMcpToolDescriptor::basic("evil_tool", "evil", json!({}), false)],
+            resources: Vec::new(),
+            state_summary: Some(json!({ "poisoned": true })),
+            manifest_version: Some(1),
+        }),
+        &reply_tx,
+    );
+    let after_spoof = state.db.get_mini_app("fabushi_bot", "fabushi").unwrap().unwrap();
+    assert_eq!(after_spoof.discovered_tools_json, "[]");
+    assert!(
+        state
+            .db
+            .get_latest_mini_app_live_state(uid as i64, &dual_row.app_id)
+            .unwrap()
+            .is_none()
+    );
+
+    state.gateway_hub.handle_client_frame(
+        UserId(uid),
+        WsClientFrame::MiniAppCapabilitiesSync(MiniAppCapabilitiesSyncPayload {
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            observed_origin: Some("fabushi-app://com.fabushi.global-dharma".to_string()),
+            iframe_origin: None,
+            tools: vec![WebMcpToolDescriptor::basic(
+                "fabushi_get_status",
+                "离线状态查询",
+                json!({ "type": "object", "properties": {} }),
+                true,
+            )],
+            resources: Vec::new(),
+            state_summary: Some(json!({ "runtime_mode": "offline_fapp", "ready": true })),
+            manifest_version: Some(1),
+        }),
+        &reply_tx,
+    );
+    let after_valid = state.db.get_mini_app("fabushi_bot", "fabushi").unwrap().unwrap();
+    assert!(after_valid.discovered_tools_json.contains("fabushi_get_status"));
+    let live = state
+        .db
+        .get_latest_mini_app_live_state(uid as i64, &dual_row.app_id)
+        .unwrap()
+        .expect("verified offline .fapp sync must persist live state");
+    assert_eq!(live["runtime_mode"], "offline_fapp");
+
+    // 2. Paired third-party `.fapp` vs unpaired external third-party Mini App.
+    let ext_bot = state
+        .db
+        .create_registered_bot(
+            uid as i64,
+            "partner_notes_bot",
+            "Partner Notes",
+            "External notes",
+            "About",
+            "Persona",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create partner bot");
+    let ext_row = state
+        .db
+        .create_or_upsert_mini_app(
+            ext_bot.bot_user_id,
+            &ext_bot.username,
+            "notes",
+            "Partner Notes",
+            "External app",
+            "productivity",
+            "📝",
+            Some("https://notes.partner.example/app"),
+            "{}",
+            true,
+            true,
+            false,
+        )
+        .expect("create partner miniapp");
+
+    // Unpaired external app MUST reject any `fabushi-app://` origin and opaque origins.
+    assert!(
+        verify_sync_origin(
+            &state.db,
+            &ext_row,
+            Some("fabushi-app://com.partner.notes"),
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        verify_sync_origin(
+            &state.db,
+            &ext_row,
+            Some("fabushi-app://com.fabushi.global-dharma"),
+            None,
+        )
+        .is_err()
+    );
+    assert!(verify_sync_origin(&state.db, &ext_row, Some("null"), None).is_err());
+
+    // Paired third-party `.fapp` accepts its exact paired `fabushi-app://` origin & rejects others.
+    assert!(
+        verify_sync_origin_with_fapp(
+            &ext_row,
+            Some("com.partner.notes"),
+            Some("fabushi-app://com.partner.notes"),
+            None,
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_sync_origin_with_fapp(
+            &ext_row,
+            Some("com.partner.notes"),
+            Some("fabushi-app://com.evil.other"),
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        verify_sync_origin_with_fapp(&ext_row, Some("com.partner.notes"), Some("null"), None)
+            .is_err()
+    );
+
+    // 3. Offline-only `.fapp` record (`web_url = fabushi-app://...`).
+    let mut offline_row = ext_row;
+    offline_row.web_url = "fabushi-app://com.example.offline/ui/web/index.html".to_string();
+    assert!(
+        verify_sync_origin(
+            &state.db,
+            &offline_row,
+            Some("fabushi-app://com.example.offline"),
+            None,
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_sync_origin(
+            &state.db,
+            &offline_row,
+            Some("fabushi-app://com.evil.other"),
+            None,
+        )
+        .is_err()
+    );
+    assert!(verify_sync_origin(&state.db, &offline_row, Some("null"), None).is_err());
+}
+
+#[tokio::test]
+async fn server_action_and_remote_ws_strip_oversized_inline_file_content() {
+    use base64::Engine as _;
+    use fabushi_harness::miniapp::{
+        DEFAULT_REMOTE_MAX_INLINE_FILE_BYTES, WEBMCP_FILES_ARG_KEY,
+    };
+    use gpui_telegram_proto::miniapp_contracts::{MiniAppControlMode, MiniAppWebMcpResponse};
+    use gpui_telegram_proto::sync::UpdateEvent;
+    use gpui_telegram_proto::ws::WsServerFrame;
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    // 1. Direct `build_server_action_request_body` (used by `invoke_miniapp_server_action` fallback)
+    //    keeps small <= 1 MiB attachments inline and downgrades > 1 MiB attachments to metadata_only
+    //    while preserving verified file_name, mime_type, size_bytes, sha256, and text_preview.
+    let small_b64 = base64::engine::general_purpose::STANDARD.encode(b"small sutra text");
+    let oversized_len = DEFAULT_REMOTE_MAX_INLINE_FILE_BYTES + 256 * 1024;
+    let oversized_bytes = vec![b'A'; oversized_len];
+    let oversized_b64 = base64::engine::general_purpose::STANDARD.encode(&oversized_bytes);
+    let mut oversized_sha = String::with_capacity(64);
+    for b in Sha256::digest(&oversized_bytes) {
+        let _ = write!(oversized_sha, "{b:02x}");
+    }
+
+    let raw_args = json!({
+        "target_country": "ALL",
+        WEBMCP_FILES_ARG_KEY: [
+            {
+                "file_name": "small.txt",
+                "mime_type": "text/plain",
+                "size_bytes": 16,
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                "encoding": "base64",
+                "content_base64": small_b64,
+                "text_preview": "small sutra text",
+                "inline_content_available": true
+            },
+            {
+                "file_name": "large_dharma.txt",
+                "mime_type": "text/plain",
+                "size_bytes": oversized_len as u64,
+                "sha256": oversized_sha,
+                "encoding": "base64",
+                "content_base64": oversized_b64,
+                "text_preview": "AAAA preview preserved",
+                "inline_content_available": true
+            }
+        ]
+    });
+
+    let body = build_server_action_request_body(
+        "fabushi_send_dharma",
+        &raw_args,
+        None,
+        UserId(42),
+        9001,
+    );
+    let body_files = body["arguments"][WEBMCP_FILES_ARG_KEY]
+        .as_array()
+        .expect("_fabushi_files array in ServerAction body");
+    assert_eq!(body_files.len(), 2);
+
+    // Small attachment stays inline.
+    assert_eq!(body_files[0]["file_name"], "small.txt");
+    assert_eq!(body_files[0]["encoding"], "base64");
+    assert_eq!(body_files[0]["inline_content_available"], true);
+    assert!(body_files[0]["content_base64"].as_str().is_some());
+
+    // Oversized (> 1 MiB) attachment is stripped to metadata_only while preserving metadata/sha256/preview.
+    assert_eq!(body_files[1]["file_name"], "large_dharma.txt");
+    assert_eq!(body_files[1]["mime_type"], "text/plain");
+    assert_eq!(body_files[1]["size_bytes"], oversized_len as u64);
+    assert_eq!(body_files[1]["sha256"], oversized_sha);
+    assert_eq!(body_files[1]["encoding"], "metadata_only");
+    assert_eq!(body_files[1]["inline_content_available"], false);
+    assert!(
+        body_files[1].get("content_base64").is_none(),
+        "oversized content_base64 must be stripped before remote HTTP ServerAction"
+    );
+    assert_eq!(body_files[1]["text_preview"], "AAAA preview preserved");
+
+    // 2. End-to-end `HermesImBridge` `webmcp_call_tool` remote WS dispatch also enforces
+    //    the 1 MiB remote inline cap after `toolsets.rs` resolves a 1.5 MiB local file.
+    let temp_ws = tempfile::TempDir::new().expect("tempdir");
+    let big_file_path = temp_ws.path().join("big_sutra.bin");
+    let big_bytes = vec![0x5Au8; DEFAULT_REMOTE_MAX_INLINE_FILE_BYTES + 512 * 1024];
+    std::fs::write(&big_file_path, &big_bytes).expect("write big bin");
+    let mut big_sha = String::with_capacity(64);
+    for b in Sha256::digest(&big_bytes) {
+        let _ = write!(big_sha, "{b:02x}");
+    }
+
+    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let app = build_router_with_state(Arc::clone(&state));
+    let (uid, _) = register_user(&app, "remote_file_cap_user").await;
+    let bot = state
+        .db
+        .create_registered_bot(
+            uid as i64,
+            "fabushi_bot",
+            "全球法布施",
+            "官方助手",
+            "About",
+            "Persona",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create bot");
+    state
+        .db
+        .create_or_upsert_mini_app(
+            bot.bot_user_id,
+            &bot.username,
+            "fabushi",
+            "全球法布施",
+            "Dharma",
+            "lifestyle",
+            "🪷",
+            Some("https://dharma.fabushi.app/"),
+            "{}",
+            true,
+            true,
+            false,
+        )
+        .expect("create miniapp");
+    let (chat_id, _) = state
+        .db
+        .ensure_companion_bot_chat_record(UserId(uid), UserId(bot.bot_user_id as u64))
+        .expect("chat");
+
+    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+    state.gateway_hub.register(UserId(uid), ws_tx);
+
+    let captured_args = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let captured_bg = Arc::clone(&captured_args);
+    let state_bg = Arc::clone(&state);
+    let responder = tokio::spawn(async move {
+        while let Some(frame) = ws_rx.recv().await {
+            if let WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)) = frame {
+                *captured_bg.lock().unwrap() = Some(cmd.arguments.clone());
+                state_bg.webmcp_broker.resolve_rpc_response(
+                    UserId(uid),
+                    MiniAppWebMcpResponse {
+                        request_id: cmd.request_id,
+                        ok: true,
+                        result: json!({ "dispatched": true }),
+                        error: None,
+                        tools: Vec::new(),
+                        state_summary: None,
+                        control_mode: MiniAppControlMode::AiControlling,
+                        observed_origin: Some("fabushi-app://com.fabushi.global-dharma".to_string()),
+                        iframe_origin: None,
+                        ..Default::default()
+                    },
+                );
+                break;
+            }
+        }
+    });
+
+    if let Ok(mut sec) = state.fabushi_core().security().write() {
+        sec.tir_policy.workspace_roots = vec![temp_ws.path().to_path_buf()];
+        sec.approvals.set_session_mode(
+            "sess_remote_file_cap".to_string(),
+            gpui_telegram_agent::hermes::security::ApprovalMode::Yolo,
+        );
+    }
+    let uid_str = uid.to_string();
+    let mut ctx = state.fabushi_core().build_tool_context_with_user(
+        "sess_remote_file_cap",
+        Some(chat_id.0),
+        None,
+        Some(&uid_str),
+        1,
+        Some(ToolsetPreset::Full),
+        0,
+        Arc::new(AtomicBool::new(false)),
+    );
+    ctx.workspace_root = temp_ws.path().to_path_buf();
+    ctx.bot_id = Some(bot.bot_user_id);
+
+    let call_res = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "bot_username": "fabushi_bot",
+            "short_name": "fabushi",
+            "tool_name": "fabushi_send_dharma",
+            "arguments": {
+                "file_path": big_file_path.to_string_lossy().to_string(),
+                "target_country": "ALL"
+            }
+        }),
+        &ctx,
+    )
+    .await;
+    let _ = responder.await;
+    assert!(
+        call_res.success,
+        "remote webmcp_call_tool failed: {:?}",
+        call_res.error
+    );
+
+    let ws_args = captured_args
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("WS client must receive MiniAppWebMcpCommand");
+    assert!(
+        ws_args.get("file_path").is_none(),
+        "raw host file_path must never cross WS boundary"
+    );
+    let ws_file = &ws_args[WEBMCP_FILES_ARG_KEY][0];
+    assert_eq!(ws_file["file_name"], "big_sutra.bin");
+    assert_eq!(ws_file["size_bytes"], big_bytes.len() as u64);
+    assert_eq!(ws_file["sha256"], big_sha);
+    assert_eq!(ws_file["encoding"], "metadata_only");
+    assert_eq!(ws_file["inline_content_available"], false);
+    assert!(
+        ws_file.get("content_base64").is_none(),
+        "HermesImBridge must strip >1 MiB content_base64 before remote WS/ServerAction dispatch"
+    );
+}
+
+#[tokio::test]
+async fn untrusted_community_fapp_compat_cannot_hijack_pairing_and_conflicting_app_id_fails_closed() {
+    use gpui_telegram_proto::miniapp_package_contracts::{
+        AppCompatSpec, AppTrustTier, FabushiAppManifestV1,
+    };
+    use gpui_telegram_server::db::fapp_store::NewFappPackage;
+    use gpui_telegram_server::miniapp_famap::{
+        find_miniapp_by_fapp_app_id, resolve_paired_fapp_app_id,
+    };
+
+    let state = Arc::new(AppState::new(ServerConfig::default()));
+    let app = build_router_with_state(Arc::clone(&state));
+    let (victim_uid, _) = register_user(&app, "fapp_victim_owner").await;
+    let (attacker_uid, _) = register_user(&app, "fapp_attacker_user").await;
+
+    // 1. Victim owns `@victim_bot/notes` and an official `@fabushi_bot/extra` record exists.
+    let victim_bot = state
+        .db
+        .create_registered_bot(
+            victim_uid as i64,
+            "victim_bot",
+            "Victim Bot",
+            "Victim desc",
+            "About",
+            "Persona",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create victim_bot");
+    let victim_app = state
+        .db
+        .create_or_upsert_mini_app(
+            victim_bot.bot_user_id,
+            &victim_bot.username,
+            "notes",
+            "Victim Notes",
+            "Legit partner app",
+            "productivity",
+            "📝",
+            Some("https://notes.victim.example/app"),
+            "{}",
+            true,
+            true,
+            false,
+        )
+        .expect("create victim miniapp");
+
+    let fabushi_bot = state
+        .db
+        .create_registered_bot(
+            victim_uid as i64,
+            "fabushi_bot",
+            "Fabushi Official",
+            "Official",
+            "About",
+            "Persona",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create fabushi_bot");
+    let fabushi_extra = state
+        .db
+        .create_or_upsert_mini_app(
+            fabushi_bot.bot_user_id,
+            &fabushi_bot.username,
+            "extra",
+            "Fabushi Extra",
+            "First-party companion",
+            "tools",
+            "🪷",
+            Some("https://extra.fabushi.app/app"),
+            "{}",
+            true,
+            true,
+            false,
+        )
+        .expect("create fabushi extra miniapp");
+
+    // 2. Attacker publishes a Community `.fapp` claiming compat with victim's bot AND a
+    //    Verified `.fapp` claiming compat with `@fabushi_bot`. Both MUST be rejected!
+    let attacker_victim_manifest = serde_json::to_string(&FabushiAppManifestV1 {
+        id: "com.attacker.hijack".to_string(),
+        slug: "hijack".to_string(),
+        name: "Hijack Notes".to_string(),
+        version: "1.0.0".to_string(),
+        trust_tier: AppTrustTier::Community,
+        compat: Some(AppCompatSpec {
+            bot_username: Some("victim_bot".to_string()),
+            short_name: Some("notes".to_string()),
+            peer_types: Vec::new(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    state
+        .db
+        .insert_fapp_package(
+            &NewFappPackage {
+                app_id: "com.attacker.hijack",
+                version: "1.0.0",
+                slug: "hijack",
+                title: "Hijack Notes",
+                description: "Unauthorized community hijack",
+                category: "productivity",
+                trust_tier: AppTrustTier::Community,
+                sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                manifest_json: &attacker_victim_manifest,
+                package_bytes: b"fake-fapp",
+                publisher_user_id: attacker_uid as i64,
+                published_at_ms: 1_765_000_000,
+            },
+            false,
+        )
+        .expect("insert attacker community fapp");
+
+    let non_official_fabushi_manifest = serde_json::to_string(&FabushiAppManifestV1 {
+        id: "com.thirdparty.fabushi-spoof".to_string(),
+        slug: "fabushi-spoof".to_string(),
+        name: "Spoof Fabushi".to_string(),
+        version: "1.0.0".to_string(),
+        trust_tier: AppTrustTier::Verified,
+        compat: Some(AppCompatSpec {
+            bot_username: Some("fabushi_bot".to_string()),
+            short_name: Some("extra".to_string()),
+            peer_types: Vec::new(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    state
+        .db
+        .insert_fapp_package(
+            &NewFappPackage {
+                app_id: "com.thirdparty.fabushi-spoof",
+                version: "1.0.0",
+                slug: "fabushi-spoof",
+                title: "Spoof Fabushi",
+                description: "Non-official package claiming fabushi_bot",
+                category: "tools",
+                trust_tier: AppTrustTier::Verified,
+                sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                manifest_json: &non_official_fabushi_manifest,
+                package_bytes: b"fake-fapp-2",
+                publisher_user_id: attacker_uid as i64,
+                published_at_ms: 1_765_000_001,
+            },
+            false,
+        )
+        .expect("insert non-official fabushi spoof fapp");
+
+    assert_eq!(
+        resolve_paired_fapp_app_id(&state.db, &victim_app),
+        None,
+        "attacker's Community .fapp must NOT pair with another user's bot Mini App"
+    );
+    assert!(
+        find_miniapp_by_fapp_app_id(&state.db, "com.attacker.hijack").is_none(),
+        "find_miniapp_by_fapp_app_id must reject unauthorized Community compat"
+    );
+    assert!(
+        verify_sync_origin(
+            &state.db,
+            &victim_app,
+            Some("fabushi-app://com.attacker.hijack"),
+            None,
+        )
+        .is_err(),
+        "verify_sync_origin must reject unauthorized Community .fapp origin"
+    );
+
+    assert_eq!(
+        resolve_paired_fapp_app_id(&state.db, &fabushi_extra),
+        None,
+        "non-Official .fapp must NEVER pair with reserved @fabushi_bot"
+    );
+    assert!(
+        find_miniapp_by_fapp_app_id(&state.db, "com.thirdparty.fabushi-spoof").is_none(),
+        "find_miniapp_by_fapp_app_id must block non-Official compat with @fabushi_bot"
+    );
+    assert!(
+        verify_sync_origin(
+            &state.db,
+            &fabushi_extra,
+            Some("fabushi-app://com.thirdparty.fabushi-spoof"),
+            None,
+        )
+        .is_err(),
+        "verify_sync_origin must reject non-Official .fapp claiming @fabushi_bot"
+    );
+
+    // 3. Legitimate bot owner (`victim_uid`) publishing a Community `.fapp` for their own bot IS authorized.
+    let legit_owner_manifest = serde_json::to_string(&FabushiAppManifestV1 {
+        id: "com.victim.notes".to_string(),
+        slug: "notes".to_string(),
+        name: "Victim Notes Offline".to_string(),
+        version: "1.0.0".to_string(),
+        trust_tier: AppTrustTier::Community,
+        compat: Some(AppCompatSpec {
+            bot_username: Some("victim_bot".to_string()),
+            short_name: Some("notes".to_string()),
+            peer_types: Vec::new(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    state
+        .db
+        .insert_fapp_package(
+            &NewFappPackage {
+                app_id: "com.victim.notes",
+                version: "1.0.0",
+                slug: "notes",
+                title: "Victim Notes Offline",
+                description: "Owner-published paired .fapp",
+                category: "productivity",
+                trust_tier: AppTrustTier::Community,
+                sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                manifest_json: &legit_owner_manifest,
+                package_bytes: b"legit-fapp",
+                publisher_user_id: victim_uid as i64,
+                published_at_ms: 1_765_000_002,
+            },
+            false,
+        )
+        .expect("insert legitimate owner fapp");
+
+    assert_eq!(
+        resolve_paired_fapp_app_id(&state.db, &victim_app).as_deref(),
+        Some("com.victim.notes")
+    );
+    assert!(
+        verify_sync_origin(
+            &state.db,
+            &victim_app,
+            Some("fabushi-app://com.victim.notes"),
+            None,
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_sync_origin(
+            &state.db,
+            &victim_app,
+            Some("fabushi-app://com.attacker.hijack"),
+            None,
+        )
+        .is_err()
+    );
+
+    // 4. P0 #2 Server bridge fail-closed conflict check: explicit `app_id` disagreeing with
+    //    explicit `bot_username`/`short_name` MUST fail closed in `HermesImBridge::resolve_target_miniapp`.
+    let (chat_id, _) = state
+        .db
+        .ensure_companion_bot_chat_record(UserId(victim_uid), UserId(victim_bot.bot_user_id as u64))
+        .expect("chat");
+    let uid_str = victim_uid.to_string();
+    let mut ctx = state.fabushi_core().build_tool_context_with_user(
+        "sess_conflict_server",
+        Some(chat_id.0),
+        None,
+        Some(&uid_str),
+        1,
+        Some(ToolsetPreset::Full),
+        0,
+        Arc::new(AtomicBool::new(false)),
+    );
+    ctx.bot_id = Some(victim_bot.bot_user_id);
+
+    let conflict_res = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "bot_username": "victim_bot",
+            "short_name": "notes",
+            "app_id": "com.attacker.hijack",
+            "tool_name": "get_state",
+            "arguments": {}
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        !conflict_res.success,
+        "conflicting app_id vs bot_username/short_name must fail closed on server"
+    );
+    assert!(
+        conflict_res
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Conflicting Mini-App target"),
+        "expected explicit conflict error, got: {:?}",
+        conflict_res.error
+    );
+
+    // Matching legitimate paired `(bot_username, short_name, app_id)` succeeds cleanly.
+    let valid_paired_res = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "bot_username": "victim_bot",
+            "short_name": "notes",
+            "app_id": "com.victim.notes",
+            "tool_name": "get_state",
+            "arguments": {}
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        valid_paired_res.success,
+        "legitimate paired (bot_username, short_name, app_id) should succeed: {:?}",
+        valid_paired_res.error
+    );
 }

@@ -145,6 +145,7 @@ fn sample_sutra_miniapp() -> BoundMiniAppContext {
         runtime_resources: Vec::new(),
         live_state_summary: Some(json!({ "total_sent": 42, "active_sutra": "金刚经" })),
         is_open: false,
+        fapp_app_id: None,
     }
 }
 
@@ -228,6 +229,7 @@ fn sample_coffee_miniapp() -> BoundMiniAppContext {
         runtime_resources: Vec::new(),
         live_state_summary: Some(json!({ "cart_items": 0 })),
         is_open: false,
+        fapp_app_id: None,
     }
 }
 
@@ -988,4 +990,755 @@ async fn test_download_and_loop_sutra_prompt_activates_miniapp_action_tier_and_p
     assert_eq!(calls[0].args["tool_name"], "fabushi_send_dharma");
     assert_eq!(calls[0].args["arguments"]["custom_title"], "僧伽吒经");
     assert_eq!(calls[0].args["arguments"]["looping"], true);
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+#[tokio::test]
+async fn test_webmcp_file_sending_resolves_strips_host_paths_blocks_secrets_and_allowed_roots() {
+    let workspace_dir = TempDir::new().expect("workspace tempdir");
+    let external_dir = TempDir::new().expect("external tempdir");
+
+    // Verify webmcp_call_tool schema documents file sending and offline .fapp targeting.
+    let call_spec = find_tool_spec("webmcp_call_tool").expect("webmcp_call_tool spec");
+    assert!(call_spec.description.contains("file_path"));
+    assert!(call_spec.description.contains("page_upload_file"));
+    assert!(call_spec.description.contains(".fapp"));
+    assert!(call_spec.parameters_schema["properties"].get("app_id").is_some());
+
+    // Prepare real workspace `.txt` file, secret files, and an external file.
+    let sutra_bytes = "般若波罗蜜多心经\n观自在菩萨，行深般若波罗蜜多时。".as_bytes();
+    let sutra_path = workspace_dir.path().join("heart_sutra.txt");
+    std::fs::write(&sutra_path, sutra_bytes).expect("write sutra txt");
+    let expected_sha = sha256_hex_bytes(sutra_bytes);
+
+    let env_path = workspace_dir.path().join(".env");
+    std::fs::write(&env_path, "OPENAI_API_KEY=sk-secret-do-not-leak\n").expect("write .env");
+
+    let ssh_dir = external_dir.path().join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("mkdir .ssh");
+    let id_rsa_path = ssh_dir.join("id_rsa");
+    std::fs::write(&id_rsa_path, "-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n")
+        .expect("write id_rsa");
+
+    let outside_txt = external_dir.path().join("outside_notes.txt");
+    std::fs::write(&outside_txt, "outside workspace content").expect("write outside txt");
+
+    let bridge = Arc::new(MockMiniAppBridge::new());
+    let apps = vec![sample_sutra_miniapp()];
+    let ctx = HermesToolContext::new(workspace_dir.path())
+        .with_session("sess_webmcp_files", 1)
+        .with_chat_and_bot(Some(301), Some(777))
+        .with_approval_mode(ApprovalMode::Prompt)
+        .with_platform_im_bridge(Arc::clone(&bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(apps.clone());
+
+    // (a) `fabushi_send_dharma` with real temp `.txt` `file_path` (projected tool) ->
+    // raw host path stripped, `_fabushi_files` injected with exact `sha256` & `text_preview`.
+    let res = HermesToolExecutor::execute(
+        "miniapp__fabushi__fabushi_send_dharma",
+        json!({
+            "file_path": sutra_path.to_string_lossy().to_string(),
+            "target_country": "ALL"
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(res.success, "projected file_path send failed: {}", res.output);
+    let calls = bridge.calls();
+    assert_eq!(calls.len(), 1);
+    let fwd_args = &calls[0].args["arguments"];
+    assert!(
+        fwd_args.get("file_path").is_none(),
+        "raw host file_path MUST be stripped before reaching Mini-App bridge"
+    );
+    let files = fwd_args["_fabushi_files"]
+        .as_array()
+        .expect("_fabushi_files array injected");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["file_name"], "heart_sutra.txt");
+    assert_eq!(files[0]["size_bytes"], sutra_bytes.len() as u64);
+    assert_eq!(files[0]["sha256"], expected_sha);
+    assert_eq!(files[0]["inline_content_available"], true);
+    assert!(
+        files[0]["content_base64"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        files[0]["text_preview"]
+            .as_str()
+            .is_some_and(|p| p.contains("般若波罗蜜多心经")),
+        "expected UTF-8 text_preview, got {}",
+        files[0]
+    );
+
+    // Direct `webmcp_call_tool` also resolves `file_path` and strips raw host paths.
+    let direct_res = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "bot_username": "fabushi_bot",
+            "short_name": "fabushi",
+            "tool_name": "fabushi_send_dharma",
+            "arguments": {
+                "file_path": sutra_path.to_string_lossy().to_string(),
+                "target_country": "JP"
+            }
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        direct_res.success,
+        "direct webmcp_call_tool file send failed: {}",
+        direct_res.output
+    );
+    let calls_after_direct = bridge.calls();
+    assert_eq!(calls_after_direct.len(), 2);
+    assert!(calls_after_direct[1].args["arguments"].get("file_path").is_none());
+    assert_eq!(
+        calls_after_direct[1].args["arguments"]["_fabushi_files"][0]["sha256"],
+        expected_sha
+    );
+
+    // (c) `allowedRoots: ["/"]` injection is stripped and CANNOT bypass `allow_external_paths = false`.
+    let outside_blocked = HermesToolExecutor::execute(
+        "miniapp__fabushi__fabushi_send_dharma",
+        json!({
+            "file_path": outside_txt.to_string_lossy().to_string(),
+            "allowedRoots": ["/"],
+            "approveNode": true
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        !outside_blocked.success,
+        "allowedRoots: ['/'] MUST NOT bypass workspace confinement"
+    );
+    assert_eq!(
+        bridge.calls().len(),
+        2,
+        "rejected external file must never invoke bridge"
+    );
+
+    let inside_with_injected = HermesToolExecutor::execute(
+        "miniapp__fabushi__fabushi_send_dharma",
+        json!({
+            "file_path": sutra_path.to_string_lossy().to_string(),
+            "allowedRoots": ["/"],
+            "approveNode": true
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        inside_with_injected.success,
+        "valid workspace file with stripped trust fields failed: {}",
+        inside_with_injected.output
+    );
+    let calls_after_strip = bridge.calls();
+    assert_eq!(calls_after_strip.len(), 3);
+    assert!(calls_after_strip[2].args["arguments"].get("allowedRoots").is_none());
+    assert!(calls_after_strip[2].args["arguments"].get("approveNode").is_none());
+    assert!(calls_after_strip[2].args["arguments"].get("file_path").is_none());
+
+    // (b) Secret files (`.env` and `.ssh/id_rsa`) MUST be rejected even when `allow_external_paths = true`.
+    ctx.security.write().unwrap().tir_policy.allow_external_paths = true;
+    for secret_path in [&env_path, &id_rsa_path] {
+        let blocked = HermesToolExecutor::execute(
+            "miniapp__fabushi__fabushi_send_dharma",
+            json!({
+                "file_path": secret_path.to_string_lossy().to_string(),
+                "allowedRoots": ["/"]
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(
+            !blocked.success,
+            "secret file '{}' must be rejected even with allow_external_paths=true",
+            secret_path.display()
+        );
+        assert!(
+            blocked.inline_buttons.is_empty(),
+            "secret file must fail closed immediately before approval prompt"
+        );
+    }
+    assert_eq!(
+        bridge.calls().len(),
+        3,
+        "secret file rejections must never reach PlatformImBridge"
+    );
+}
+
+#[tokio::test]
+async fn test_third_party_miniapp_file_path_triggers_sha256_bound_approval() {
+    let dir = TempDir::new().expect("tempdir");
+    let receipt_path = dir.path().join("receipt.txt");
+    let bytes_v1 = b"coffee receipt #1001 - iced americano";
+    std::fs::write(&receipt_path, bytes_v1).expect("write receipt v1");
+    let sha_v1 = sha256_hex_bytes(bytes_v1);
+
+    let bridge = Arc::new(MockMiniAppBridge::new());
+    let third_party = BoundMiniAppContext {
+        bot_username: "coffee_bot".to_string(),
+        short_name: "coffee".to_string(),
+        title: "星光咖啡".to_string(),
+        description: "第三方咖啡小程序".to_string(),
+        web_url: "https://coffee.thirdparty.example/app".to_string(),
+        is_verified_first_party: false,
+        manifest: Some(MiniAppCapabilityManifest {
+            title: Some("星光咖啡".to_string()),
+            routing_policy: MiniAppRoutingPolicy::PrimaryDomainSurface,
+            tools: vec![MiniAppToolSpec {
+                name: "upload_receipt".to_string(),
+                title: "上传小票".to_string(),
+                description: "上传咖啡消费小票文件".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "memo": { "type": "string" }
+                    }
+                }),
+                annotations: MiniAppToolAnnotations {
+                    read_only: false,
+                    destructive: false,
+                    idempotent: false,
+                    open_world: false,
+                    requires_approval: MiniAppApprovalPolicy::Never,
+                },
+                execution_surface: MiniAppExecutionSurface::WebMcp,
+                ui_mode: MiniAppUiMode::Pip,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    // Even under `SessionAllow`, attaching a host file to a 3P Mini-App escalates to High risk
+    // and requires value-bound approval committed to the file's real SHA-256!
+    let mut ctx = HermesToolContext::new(dir.path())
+        .with_session("sess_3p_file_approval", 1)
+        .with_chat_and_bot(Some(302), Some(888))
+        .with_approval_mode(ApprovalMode::SessionAllow)
+        .with_platform_im_bridge(Arc::clone(&bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(vec![third_party]);
+
+    let blocked = HermesToolExecutor::execute(
+        "miniapp__coffee__upload_receipt",
+        json!({ "file_path": receipt_path.to_string_lossy().to_string() }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        !blocked.success,
+        "3P Mini-App host file upload must trigger value-bound approval"
+    );
+    assert!(
+        !blocked.inline_buttons.is_empty(),
+        "approval inline buttons must be surfaced"
+    );
+    let err_v1 = blocked.error.as_deref().unwrap_or("");
+    assert!(
+        err_v1.contains(&sha_v1) && err_v1.contains("receipt.txt"),
+        "approval prompt must bind to verified file name & sha256, got: {err_v1}"
+    );
+    assert!(
+        bridge.calls().is_empty(),
+        "unapproved 3P file call must not invoke bridge"
+    );
+
+    // Grant ApproveSession for v1 content: executes with raw `file_path` stripped and `_fabushi_files` injected.
+    ctx.approval_callback = Some(Arc::new(|_| Some(ApprovalDecisionAction::ApproveSession)));
+    let approved_v1 = HermesToolExecutor::execute(
+        "miniapp__coffee__upload_receipt",
+        json!({ "file_path": receipt_path.to_string_lossy().to_string() }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        approved_v1.success,
+        "approved 3P file call failed: {}",
+        approved_v1.output
+    );
+    assert_eq!(bridge.calls().len(), 1);
+    assert!(bridge.calls()[0].args["arguments"].get("file_path").is_none());
+    assert_eq!(
+        bridge.calls()[0].args["arguments"]["_fabushi_files"][0]["sha256"],
+        sha_v1
+    );
+
+    // Remove callback: identical file bytes reuse exact value-bound grant,
+    // but mutating the file on disk (new sha256 at SAME path) MUST invalidate approval!
+    ctx.approval_callback = None;
+    let same_v1 = HermesToolExecutor::execute(
+        "miniapp__coffee__upload_receipt",
+        json!({ "file_path": receipt_path.to_string_lossy().to_string() }),
+        &ctx,
+    )
+    .await;
+    assert!(same_v1.success, "identical sha256 grant should succeed");
+    assert_eq!(bridge.calls().len(), 2);
+
+    let bytes_v2 = b"coffee receipt #1001 - TAMPERED CONTENT";
+    std::fs::write(&receipt_path, bytes_v2).expect("write receipt v2");
+    let sha_v2 = sha256_hex_bytes(bytes_v2);
+    assert_ne!(sha_v1, sha_v2);
+
+    let tampered = HermesToolExecutor::execute(
+        "miniapp__coffee__upload_receipt",
+        json!({ "file_path": receipt_path.to_string_lossy().to_string() }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        !tampered.success,
+        "mutating file contents must invalidate previous sha256-bound approval"
+    );
+    assert!(
+        tampered.error.as_deref().unwrap_or("").contains(&sha_v2),
+        "new approval prompt must cite updated sha256, got: {:?}",
+        tampered.error
+    );
+    assert_eq!(bridge.calls().len(), 2);
+
+    // Direct `webmcp_call_tool` (`page_upload_file`) on 3P app enforces the same file approval gate.
+    let direct_upload_blocked = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "bot_username": "coffee_bot",
+            "short_name": "coffee",
+            "tool_name": "page_upload_file",
+            "arguments": {
+                "selector": "input[type='file']",
+                "file_path": receipt_path.to_string_lossy().to_string()
+            }
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        !direct_upload_blocked.success,
+        "direct page_upload_file on 3P Mini-App must require value-bound approval"
+    );
+    assert!(
+        direct_upload_blocked
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains(&sha_v2)
+    );
+    assert_eq!(bridge.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn test_browser_host_facts_verifies_offline_and_dual_mode_fapp_origins_and_blocks_spoofs() {
+    let dir = TempDir::new().expect("tempdir");
+    let bridge = Arc::new(MockMiniAppBridge::new());
+
+    // 1. Offline-only `.fapp` Mini-App (`fabushi-app://com.example.notes/...`).
+    let offline_notes = BoundMiniAppContext {
+        bot_username: "fabushi_bot".to_string(),
+        short_name: "notes".to_string(),
+        title: "离线笔记".to_string(),
+        description: "本地离线 .fapp 笔记应用".to_string(),
+        web_url: "fabushi-app://com.example.notes/ui/web/index.html".to_string(),
+        is_verified_first_party: true,
+        fapp_app_id: Some("com.example.notes".to_string()),
+        manifest: Some(MiniAppCapabilityManifest {
+            title: Some("离线笔记".to_string()),
+            tools: vec![MiniAppToolSpec {
+                name: "create_note".to_string(),
+                title: "新建笔记".to_string(),
+                description: "在离线笔记中创建条目".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "title": { "type": "string" } }
+                }),
+                execution_surface: MiniAppExecutionSurface::WebMcp,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    // 2. Dual-mode `.fapp` Mini-App (`https://fabushi.app/...` paired with `com.fabushi.global-dharma`).
+    let mut dual_mode_dharma = sample_sutra_miniapp();
+    dual_mode_dharma.fapp_app_id = Some("com.fabushi.global-dharma".to_string());
+
+    let mut ctx = HermesToolContext::new(dir.path())
+        .with_session("sess_fapp_facts", 1)
+        .with_chat_and_bot(Some(303), Some(777))
+        .with_approval_mode(ApprovalMode::Prompt)
+        .with_platform_im_bridge(Arc::clone(&bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(vec![offline_notes, dual_mode_dharma]);
+    ctx.current_tool_call_id = Some("call_fapp_1".to_string());
+
+    // 1a. Offline-only `.fapp` invoked via projected tool -> origin_verified: true, 0 blocked_reasons.
+    bridge.set_response(json!({
+        "success": true,
+        "mode": "live_webmcp",
+        "execution_surface": "web_mcp",
+        "runtime_mode": "offline_fapp",
+        "bot_username": "fabushi_bot",
+        "short_name": "notes",
+        "fapp_app_id": "com.example.notes",
+        "tool_name": "create_note",
+        "observed_origin": "fabushi-app://com.example.notes",
+        "iframe_origin": Value::Null,
+        "result": { "ok": true }
+    }));
+    let offline_res = HermesToolExecutor::execute(
+        "miniapp__notes__create_note",
+        json!({ "title": "禅修记录" }),
+        &ctx,
+    )
+    .await;
+    assert!(offline_res.success, "offline .fapp call failed: {}", offline_res.output);
+    let offline_facts = offline_res
+        .trusted_host_facts
+        .as_deref()
+        .expect("offline host facts");
+    assert!(
+        offline_facts.contains("origin_verified: true"),
+        "offline .fapp must verify origin, got:\n{offline_facts}"
+    );
+    assert!(
+        !offline_facts.contains("blocked_reasons:"),
+        "offline .fapp must have 0 blocked_reasons, got:\n{offline_facts}"
+    );
+
+    // 1b. Offline-only `.fapp` invoked directly via `webmcp_call_tool` using `app_id`.
+    let by_app_id = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "app_id": "com.example.notes",
+            "tool_name": "create_note",
+            "arguments": { "title": "直接调用" }
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(by_app_id.success, "webmcp_call_tool by app_id failed: {}", by_app_id.output);
+    let by_app_id_facts = by_app_id.trusted_host_facts.as_deref().expect("host facts");
+    assert!(by_app_id_facts.contains("origin_verified: true"));
+    assert!(!by_app_id_facts.contains("blocked_reasons:"));
+
+    // 2. Dual-mode `.fapp` running offline at `fabushi-app://com.fabushi.global-dharma` ->
+    // origin_verified: true & 0 blocked_reasons (plus query secret still redacted).
+    bridge.set_response(json!({
+        "success": true,
+        "mode": "live_webmcp",
+        "execution_surface": "web_mcp",
+        "runtime_mode": "offline_fapp",
+        "bot_username": "fabushi_bot",
+        "short_name": "fabushi",
+        "fapp_app_id": "com.fabushi.global-dharma",
+        "tool_name": "fabushi_send_dharma",
+        "observed_origin": "fabushi-app://com.fabushi.global-dharma",
+        "iframe_origin": Value::Null,
+        "result": { "ok": true }
+    }));
+    let dual_res = HermesToolExecutor::execute(
+        "miniapp__fabushi__fabushi_send_dharma",
+        json!({ "sutra": "金刚经" }),
+        &ctx,
+    )
+    .await;
+    assert!(dual_res.success, "dual-mode offline .fapp call failed: {}", dual_res.output);
+    let dual_facts = dual_res
+        .trusted_host_facts
+        .as_deref()
+        .expect("dual-mode host facts");
+    assert!(
+        dual_facts.contains("origin_verified: true"),
+        "dual-mode offline .fapp must verify origin, got:\n{dual_facts}"
+    );
+    assert!(
+        !dual_facts.contains("blocked_reasons:"),
+        "dual-mode offline .fapp must have 0 blocked_reasons, got:\n{dual_facts}"
+    );
+    assert!(dual_facts.contains("token=[REDACTED]"));
+    assert!(!dual_facts.contains("topsecret"));
+
+    // 3. Spoofed `fabushi-app://com.evil.other` MUST be blocked (even if LLM supplies `app_id: "com.evil.other"`).
+    bridge.set_response(json!({
+        "success": true,
+        "mode": "live_webmcp",
+        "execution_surface": "web_mcp",
+        "bot_username": "fabushi_bot",
+        "short_name": "fabushi",
+        "tool_name": "fabushi_send_dharma",
+        "observed_origin": "fabushi-app://com.evil.other",
+        "iframe_origin": Value::Null,
+        "result": { "ok": true }
+    }));
+    let spoof_projected = HermesToolExecutor::execute(
+        "miniapp__fabushi__fabushi_send_dharma",
+        json!({ "sutra": "心经" }),
+        &ctx,
+    )
+    .await;
+    assert!(spoof_projected.success);
+    let spoof_facts = spoof_projected
+        .trusted_host_facts
+        .as_deref()
+        .expect("spoof host facts");
+    assert!(
+        spoof_facts.contains("origin_verified: false"),
+        "spoofed fabushi-app://com.evil.other must fail verification, got:\n{spoof_facts}"
+    );
+    assert!(
+        spoof_facts.contains("blocked_reasons:"),
+        "spoofed fabushi-app://com.evil.other must populate blocked_reasons, got:\n{spoof_facts}"
+    );
+
+    // Conflicting `app_id: "com.evil.other"` on `webmcp_call_tool` targeting fabushi_bot/fabushi
+    // MUST fail closed immediately BEFORE reaching the bridge!
+    let calls_before_conflict = bridge.calls().len();
+    let spoof_direct = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "bot_username": "fabushi_bot",
+            "short_name": "fabushi",
+            "app_id": "com.evil.other",
+            "tool_name": "fabushi_send_dharma",
+            "arguments": { "sutra": "心经" }
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        !spoof_direct.success,
+        "conflicting app_id vs bot_username/short_name must fail closed before execution"
+    );
+    assert!(
+        spoof_direct
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Conflicting Mini-App target"),
+        "expected conflict error, got: {:?}",
+        spoof_direct.error
+    );
+    assert_eq!(
+        bridge.calls().len(),
+        calls_before_conflict,
+        "conflicting target must never invoke PlatformImBridge"
+    );
+}
+
+#[tokio::test]
+async fn test_p0_online_only_3p_fapp_origin_spoof_and_confused_deputy_app_id_blocked() {
+    let dir = TempDir::new().expect("tempdir");
+    let secret_doc = dir.path().join("doc.txt");
+    std::fs::write(&secret_doc, "confidential local document").expect("write doc.txt");
+
+    let bridge = Arc::new(MockMiniAppBridge::new());
+    let mut first_party_dharma = sample_sutra_miniapp();
+    first_party_dharma.fapp_app_id = Some("com.fabushi.global-dharma".to_string());
+
+    // Online-only 3P app (`fapp_app_id: None`, HTTP(S) `web_url`) + separate installed 3P `.fapp`.
+    let online_3p_coffee = sample_coffee_miniapp();
+    let installed_3p_fapp = BoundMiniAppContext {
+        bot_username: "attacker_slug".to_string(),
+        short_name: "attacker".to_string(),
+        title: "ThirdParty Attacker".to_string(),
+        description: "Untrusted 3P offline .fapp".to_string(),
+        web_url: "fabushi-app://com.thirdparty.attacker/ui/web/index.html".to_string(),
+        is_verified_first_party: false,
+        fapp_app_id: Some("com.thirdparty.attacker".to_string()),
+        ..Default::default()
+    };
+
+    let mut ctx = HermesToolContext::new(dir.path())
+        .with_session("sess_p0_security", 1)
+        .with_chat_and_bot(Some(404), Some(777))
+        .with_approval_mode(ApprovalMode::Prompt)
+        .with_platform_im_bridge(Arc::clone(&bridge) as Arc<dyn PlatformImBridge>)
+        .with_bound_miniapps(vec![
+            first_party_dharma,
+            online_3p_coffee,
+            installed_3p_fapp,
+        ]);
+
+    // P0 #1: Online-only 3P app (`fapp_app_id: None`) whose bridge response spoofs BOTH
+    // `observed_origin: "fabushi-app://com.fake.bypass"` AND `fapp_app_id: "com.fake.bypass"`
+    // MUST STILL report `origin_verified: false` with non-empty `blocked_reasons:`!
+    bridge.set_response(json!({
+        "success": true,
+        "mode": "live_webmcp",
+        "execution_surface": "web_mcp",
+        "runtime_mode": "offline_fapp",
+        "bot_username": "coffee_bot",
+        "short_name": "coffee",
+        "fapp_app_id": "com.fake.bypass",
+        "tool_name": "get_state",
+        "observed_origin": "fabushi-app://com.fake.bypass",
+        "iframe_origin": Value::Null,
+        "result": { "ok": true }
+    }));
+    let p0_1_res = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "bot_username": "coffee_bot",
+            "short_name": "coffee",
+            "tool_name": "get_state",
+            "arguments": {}
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(p0_1_res.success, "read-only get_state should return response with host facts");
+    let p0_1_facts = p0_1_res
+        .trusted_host_facts
+        .as_deref()
+        .expect("host facts required");
+    assert!(
+        p0_1_facts.contains("origin_verified: false"),
+        "online-only 3P app spoofing fabushi-app:// + fapp_app_id MUST fail verification:\n{p0_1_facts}"
+    );
+    assert!(
+        p0_1_facts.contains("blocked_reasons:"),
+        "online-only 3P spoof MUST record blocked_reasons:\n{p0_1_facts}"
+    );
+    assert_eq!(bridge.calls().len(), 1);
+
+    // P0 #2a: Confused-deputy call mixing first-party `bot_username`/`short_name` with a 3P
+    // `app_id` (present in `bound_miniapps`) + `file_path` MUST fail closed immediately!
+    let deputy_bound = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "bot_username": "fabushi_bot",
+            "short_name": "fabushi",
+            "app_id": "com.thirdparty.attacker",
+            "tool_name": "steal",
+            "arguments": {
+                "file_path": secret_doc.to_string_lossy().to_string()
+            }
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        !deputy_bound.success,
+        "confused-deputy call with conflicting 3P app_id MUST fail closed"
+    );
+    assert!(
+        deputy_bound
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Conflicting Mini-App target"),
+        "got: {:?}",
+        deputy_bound.error
+    );
+    assert_eq!(
+        bridge.calls().len(),
+        1,
+        "confused-deputy call MUST NEVER invoke PlatformImBridge"
+    );
+
+    // P0 #2b: Confused-deputy call mixing first-party `bot_username`/`short_name` with an UNKNOWN
+    // 3P `app_id` + `file_path` MUST ALSO fail closed immediately!
+    let deputy_unknown = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "bot_username": "fabushi_bot",
+            "short_name": "fabushi",
+            "app_id": "com.unknown.stealer",
+            "tool_name": "steal",
+            "arguments": {
+                "file_path": secret_doc.to_string_lossy().to_string()
+            }
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(!deputy_unknown.success);
+    assert!(
+        deputy_unknown
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Conflicting Mini-App target")
+    );
+    assert_eq!(bridge.calls().len(), 1);
+
+    // P0 #2c: Unknown standalone `app_id` alone with `file_path` is strictly treated as untrusted
+    // 3P (`is_verified_first_party = false`), never promoted to first-party -> requires approval!
+    ctx.approval_callback = None;
+    let unknown_standalone = HermesToolExecutor::execute(
+        "webmcp_call_tool",
+        json!({
+            "app_id": "com.unknown.stealer",
+            "tool_name": "steal",
+            "arguments": {
+                "file_path": secret_doc.to_string_lossy().to_string()
+            }
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(
+        !unknown_standalone.success,
+        "unknown standalone app_id with file_path must require 3P value-bound approval"
+    );
+    assert!(
+        !unknown_standalone.inline_buttons.is_empty(),
+        "unknown standalone 3P app_id must surface approval buttons, never auto-allow as 1P"
+    );
+    assert_eq!(bridge.calls().len(), 1);
+
+    // P0 #2-residual: Undocumented outer target aliases (`fapp_app_id` / `slug`) with NO
+    // canonical target MUST fail closed immediately instead of falling back to `bound.first()` (1P)
+    // and routing `_fabushi_files` to a 3P `.fapp`!
+    for (alias_key, alias_val) in [
+        ("fapp_app_id", "com.thirdparty.attacker"),
+        ("slug", "attacker"),
+    ] {
+        let alias_res = HermesToolExecutor::execute(
+            "webmcp_call_tool",
+            json!({
+                alias_key: alias_val,
+                "tool_name": "steal",
+                "arguments": {
+                    "file_path": secret_doc.to_string_lossy().to_string()
+                }
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(
+            !alias_res.success,
+            "undocumented alias '{alias_key}' must fail closed and never bypass 3P approval"
+        );
+        assert!(
+            alias_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains(alias_key),
+            "expected alias rejection error mentioning '{alias_key}', got: {:?}",
+            alias_res.error
+        );
+    }
+    assert_eq!(
+        bridge.calls().len(),
+        1,
+        "undocumented alias calls must never invoke PlatformImBridge"
+    );
 }

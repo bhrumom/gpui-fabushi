@@ -224,6 +224,10 @@ pub fn render_bound_miniapps_prompt(
          parameters and the user asks for continuous/background loop execution or custom/downloaded \
          content, invoke the tool directly with those parameters (e.g. `looping: true`, \
          `custom_title`, `custom_text`) instead of claiming looping or custom content is unsupported. \
+         WebMCP natively supports sending local or generated files (via `file_path`, or inline \
+         `file_name` + `file_text`/`file_base64`, or universal `page_upload_file` on file inputs) \
+         without OS File Picker popups, and controls installed offline `.fapp` Mini Apps seamlessly \
+         (including auto-launch when closed). \
          Never claim a Mini-App action succeeded unless the tool call actually returned success.\n",
     );
 
@@ -466,8 +470,8 @@ fn summarize_schema_params(schema: &Value) -> String {
         .unwrap_or_default();
     let mut keys: Vec<&String> = props.keys().collect();
     keys.sort();
-    let mut parts = Vec::with_capacity(keys.len().min(10));
-    for key in keys.into_iter().take(10) {
+    let mut parts = Vec::with_capacity(keys.len().min(16));
+    for key in keys.into_iter().take(16) {
         let req_mark = if required.contains(key.as_str()) {
             ""
         } else {
@@ -663,6 +667,11 @@ mod tests {
                             "custom_text": { "type": "string" },
                             "custom_title": { "type": "string" },
                             "dharma_package": { "type": "string" },
+                            "file_base64": { "type": "string" },
+                            "file_mime_type": { "type": "string" },
+                            "file_name": { "type": "string" },
+                            "file_path": { "type": "string" },
+                            "file_text": { "type": "string" },
                             "interval_secs": { "type": "integer" },
                             "looping": { "type": "boolean" },
                             "max_rounds": { "type": "integer" },
@@ -670,7 +679,7 @@ mod tests {
                             "target_country": { "type": "string" }
                         }
                     }),
-                    intents: vec!["循环发送".into(), "发送经文".into()],
+                    intents: vec!["循环发送".into(), "发送经文".into(), "发送文件".into()],
                     ..MiniAppToolSpec::default()
                 }],
                 ..MiniAppCapabilityManifest::default()
@@ -684,9 +693,14 @@ mod tests {
         let prompt = render_bound_miniapps_prompt(&[app], &intent);
         assert!(prompt.contains("`looping: true`"));
         assert!(prompt.contains("`custom_text`/`custom_title`"));
+        assert!(prompt.contains("`file_path`"));
+        assert!(prompt.contains("`page_upload_file`"));
+        assert!(prompt.contains("offline `.fapp`"));
         assert!(prompt.contains("miniapp__fabushi__fabushi_send_dharma"));
         assert!(prompt.contains("custom_text?"));
         assert!(prompt.contains("custom_title?"));
+        assert!(prompt.contains("file_path?"));
+        assert!(prompt.contains("file_name?"));
         assert!(prompt.contains("looping?"));
         assert!(prompt.contains("sutra?: [金刚经|心经]"));
         assert!(prompt.contains("target_country?"));

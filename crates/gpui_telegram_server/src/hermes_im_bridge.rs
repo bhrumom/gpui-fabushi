@@ -300,6 +300,25 @@ impl ServerPlatformImBridge {
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let explicit_app_id = args
+            .get("app_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let app_from_id = if let Some(app_id) = &explicit_app_id {
+            if let Some(rec) = self
+                .db
+                .get_mini_app_by_id(app_id)
+                .map_err(|e| e.to_string())?
+            {
+                Some(rec)
+            } else {
+                crate::miniapp_famap::find_miniapp_by_fapp_app_id(&self.db, app_id)
+            }
+        } else {
+            None
+        };
 
         let app = if let (Some(bot_un), Some(short)) = (&explicit_bot, &explicit_short) {
             self.db
@@ -312,12 +331,43 @@ impl ServerPlatformImBridge {
                 .get_bot_by_username(bot_un)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("Bot '@{bot_un}' not found"))?;
-            self.db
+            let apps = self
+                .db
                 .list_mini_apps_for_bot(bot.bot_user_id)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .next()
-                .ok_or_else(|| format!("Bot '@{bot_un}' has no attached Mini App"))?
+                .map_err(|e| e.to_string())?;
+            if let Some(ref by_id) = app_from_id {
+                if let Some(matched) = apps.iter().find(|a| a.app_id == by_id.app_id) {
+                    matched.clone()
+                } else {
+                    return Err(format!(
+                        "Conflicting Mini-App target: app_id '{}' does not belong to bot '@{bot_un}'",
+                        explicit_app_id.as_deref().unwrap_or("")
+                    ));
+                }
+            } else {
+                apps.into_iter()
+                    .next()
+                    .ok_or_else(|| format!("Bot '@{bot_un}' has no attached Mini App"))?
+            }
+        } else if let Some(app_id) = &explicit_app_id {
+            let rec = app_from_id
+                .clone()
+                .ok_or_else(|| format!("MiniApp '{app_id}' not found"))?;
+            if let Some(short) = &explicit_short {
+                let paired = crate::miniapp_famap::resolve_paired_fapp_app_id(&self.db, &rec);
+                let short_matches = rec.short_name.eq_ignore_ascii_case(short)
+                    || rec.app_id.eq_ignore_ascii_case(short)
+                    || paired
+                        .as_deref()
+                        .is_some_and(|fid| fid.eq_ignore_ascii_case(short));
+                if !short_matches {
+                    return Err(format!(
+                        "Conflicting Mini-App target: app_id '{app_id}' belongs to '{}/{}', not short_name '{short}'",
+                        rec.bot_username, rec.short_name
+                    ));
+                }
+            }
+            rec
         } else if let Some(bot_id) = caller.bot_id.filter(|&id| id > 0) {
             let apps = self
                 .db
@@ -326,15 +376,36 @@ impl ServerPlatformImBridge {
             if let Some(short) = &explicit_short {
                 apps.into_iter()
                     .find(|a| a.short_name.eq_ignore_ascii_case(short))
+                    .or_else(|| crate::miniapp_famap::find_miniapp_by_fapp_app_id(&self.db, short))
                     .ok_or_else(|| format!("MiniApp '{short}' not found on caller bot {bot_id}"))?
             } else {
                 apps.into_iter()
                     .next()
                     .ok_or_else(|| format!("Caller bot {bot_id} has no attached Mini App"))?
             }
+        } else if let Some(short) = &explicit_short {
+            crate::miniapp_famap::find_miniapp_by_fapp_app_id(&self.db, short)
+                .ok_or_else(|| format!("MiniApp '{short}' not found"))?
         } else {
             return Err("'bot_username' and 'short_name' are required".to_string());
         };
+
+        if let Some(aid) = &explicit_app_id {
+            let paired = crate::miniapp_famap::resolve_paired_fapp_app_id(&self.db, &app);
+            let id_matches = app.app_id.eq_ignore_ascii_case(aid)
+                || paired
+                    .as_deref()
+                    .is_some_and(|fid| fid.eq_ignore_ascii_case(aid))
+                || app_from_id
+                    .as_ref()
+                    .is_some_and(|rec| rec.app_id == app.app_id);
+            if !id_matches {
+                return Err(format!(
+                    "Conflicting Mini-App target: app_id '{aid}' does not match '{}/{}'",
+                    app.bot_username, app.short_name
+                ));
+            }
+        }
 
         let explicit_chat = args
             .get("chat_id")
@@ -2690,7 +2761,12 @@ impl PlatformImBridge for ServerPlatformImBridge {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| "'tool_name' is required".to_string())?;
-                    let tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    let raw_tool_args =
+                        args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    let tool_args = fabushi_harness::miniapp::strip_oversized_inline_content(
+                        &raw_tool_args,
+                        fabushi_harness::miniapp::DEFAULT_REMOTE_MAX_INLINE_FILE_BYTES,
+                    );
                     let status_msg = args
                         .get("status_message")
                         .and_then(|v| v.as_str())
@@ -2698,6 +2774,8 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     let (app, target_chat) =
                         self.resolve_target_miniapp(args, &caller, caller_uid)?;
                     let chat_id = target_chat.map(|c| c.0).unwrap_or(0);
+                    let paired_fapp_app_id =
+                        crate::miniapp_famap::resolve_paired_fapp_app_id(&self.db, &app);
                     let force_server_action =
                         crate::miniapp_famap::is_server_action_only_tool(&app, tool);
 
@@ -2763,6 +2841,11 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                         "result": resp.result,
                                         "state_summary": resp.state_summary,
                                     });
+                                    if let Some(ref fapp_id) = paired_fapp_app_id {
+                                        if let Some(obj) = payload.as_object_mut() {
+                                            obj.insert("fapp_app_id".to_string(), json!(fapp_id));
+                                        }
+                                    }
                                     if let Some(err) = page_error {
                                         if let Some(obj) = payload.as_object_mut() {
                                             obj.insert(

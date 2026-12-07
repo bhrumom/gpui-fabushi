@@ -3398,3 +3398,38 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).
+
+
+---
+
+### 2026-12-07 — Fabushi v2.13.0: WebMCP Direct File Sending & Offline `.fapp` WebMCP Control (Append-Only)
+
+- **Scope & Capabilities Delivered (rebased cleanly atop `v2.12.2` `4fae3ef3`)**:
+  1. **WebMCP Native Direct File Sending (`crates/fabushi_harness/src/miniapp/{file_attachment.rs, file_attachment_policy.rs, file_attachment_tests.rs, policy.rs, sdk_js.rs}`, `gpui_telegram_agent/src/hermes/toolsets.rs`, `gpui_telegram_server/src/{miniapp_famap.rs, hermes_im_bridge.rs}`)**:
+     - Added Layer 1 unified file attachment resolution & fail-closed security policy supporting local host files (`file_path`, `files: [{ path }]`, max 8 files/call, 25 MiB hard cap) and inline synthesized files (`file_name` + `file_text`/`file_base64`, optional `file_mime_type`) injected as standardized `arguments._fabushi_files` while stripping raw host paths prior to approval and transport.
+     - Enforced tiered inline base64 limits (4 MiB local desktop WebView / 1 MiB remote WS & headless `server_action`, clean `metadata_only` downgrade above cap, 64 KiB UTF-8 text preview cap, `null` for binaries), unconditional blocking of traversal, symlinks, non-regular files, UNC/Device/AutoFS paths, and secret paths (`.env*`, `.ssh/`, `.aws/`, `.gnupg/`, `.kube/`, `*.pem`/`*.key`, `.fabushi/vault*`, `Keychains/`), plus `>= High` risk escalation with SHA-256 value-bound `ConfirmOnce` approval for third-party Mini-Apps.
+     - Upgraded Bridge v3 (`sdk_js.rs`) with built-in generic DOM uploader `page_upload_file` (DataTransfer injection into `<input type="file">` with `input` + `change` dispatch, zero OS File Picker blocking) and `window.FabushiMiniApp.{getFiles, toFile, attachFilesToInput}` helpers.
+  2. **Offline Installable `.fapp` WebMCP Control & Auto-Launch (`crates/fabushi_harness/src/miniapp/origin.rs`, `crates/gpui_telegram_desktop/src/components/bots/{bot_attach_web_view.rs, fapp_host.rs, fapp_host_projections.rs}`, `crates/gpui_telegram_desktop/src/views/app_shell/{local_miniapp_bridge.rs, shell_bot_browser.rs, shell_fapp_host.rs, shell_floating_tabs.rs, shell_miniapp_catalog.rs, shell_state.rs}`)**:
+     - Implemented host-authoritative `fabushi-app://<app_id>` custom-scheme origin verification (`origin_verified: true` in `[BROWSER_HOST_FACTS]`, rejecting spoofed cross-app and opaque `"null"` origins and stripping guest-reported `fabushi-app:` origin claims).
+     - Wired chat-scoped `launch_installed_fapp_offline_for_chat` auto-launch fallback & `__gpui_webmcp_page_ready`-gated command queue draining on cold start, offline/unauthenticated sessions, or online `/launch` failures, plus `@fabushi_bot` multi-tab & standalone offline `.fapp` discovery while strictly preserving `v2.12.0` per-chat sidebar isolation, drag-to-share visibility gating for third-party Mini-Apps, fail-closed target conflict detection, `v2.12.1` focus hygiene & 22-export energy optimizations, and `v2.12.2` `DesktopCompositeFeedDriver`.
+  3. **Flagship Global Dharma `.fapp`, `@fabushi/app-sdk` & Documentation (`crates/fabushi_miniapp/*`, `crates/fabushi_miniapp_wasm/*`, `sdk/typescript/*`, `docs/MINIAPP_AI_ECOSYSTEM_SDK.md`)**:
+     - Extended flagship `dedicate_merit` (kept at `.fapp` `"1.4.0"`) to send local and inline files directly (with large-file metadata fallback) across both hosted and offline `.fapp` modes (`1,023,939` bytes WASM, 22 C-ABI exports, `hosted_bundle.html == host_shell.html` byte-identical, 1 `<script>` block, `node --check` PASS).
+     - Added typed `extractWebMcpFiles`, `attachmentToFile`, `attachFilesToInput` helpers and automatic `FabushiHostClient.ai.{registerTools, unregisterTools, emitState}` mirroring onto `window.FabushiMiniApp` / `navigator.modelContext` in `@fabushi/app-sdk`, documented in `docs/MINIAPP_AI_ECOSYSTEM_SDK.md` (§3.5 & §3.6).
+- **Automated Verification Results (`145 / 145 PASS`, `0` failures)**:
+  - `fabushi_harness --lib miniapp`: **20 / 20 PASS**.
+  - `fabushi_miniapp_wasm`: **7 / 7 PASS** (plus `scripts/build_fabushi_miniapp_wasm.py`: `1,023,939` bytes, 22 exports verified, `hosted_bundle.html == host_shell.html`, `node --check` PASS).
+  - `fabushi_miniapp --all-features`: **33 / 33 PASS** (32 lib + 1 `publish_fabushi_miniapp`).
+  - `gpui_telegram_agent --test miniapp_famap_tests`: **11 / 11 PASS**.
+  - `gpui_telegram_server --test miniapp_famap_server_tests`: **8 / 8 PASS**.
+  - `gpui_telegram_desktop --lib fapp_host` (post-rebase atop `v2.12.2` at `v2.13.0`): **22 / 22 PASS**.
+  - `gpui_telegram_desktop --lib local_miniapp_bridge` (post-rebase atop `v2.12.2` at `v2.13.0`): **7 / 7 PASS** (incl. `v2.12.0` drag-to-share isolation & P0/P1 security invariants).
+  - `gpui_telegram_desktop --test hermes_desktop_bugfix_tests`: **8 / 8 PASS**.
+  - `sdk/typescript` (`npm test`): **24 / 24 PASS**.
+  - `gpui_telegram_desktop --test desktop_autoupdate_e2e_tests` (post-rebase atop `v2.12.2` at `v2.13.0`): **5 / 5 PASS**.
+  - 3-binary release check (`cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli` atop `v2.12.2` at `v2.13.0`): **PASS** (0 errors).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.13.0` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy`, flagship `.fapp` `"1.4.0"`, and `inherited/*` untouched), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (bilingual JSON validated, `2.13.0` at index `0`, `2.12.2` preserved at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).

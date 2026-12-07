@@ -29,6 +29,7 @@ pub const BUILTIN_DOM_FALLBACK_TOOLS: &[&str] = &[
     "page_inspect",
     "page_click",
     "page_fill",
+    "page_upload_file",
     "page_press_main_button",
     "page_press_secondary_button",
 ];
@@ -250,6 +251,8 @@ pub struct BoundMiniAppContext {
     pub runtime_resources: Vec<MiniAppResourceSpec>,
     pub live_state_summary: Option<Value>,
     pub is_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fapp_app_id: Option<String>,
 }
 
 /// Merged tool entry tracking both declarative and live runtime provenance.

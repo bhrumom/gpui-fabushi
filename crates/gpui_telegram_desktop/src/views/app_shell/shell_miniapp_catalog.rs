@@ -1776,8 +1776,9 @@ impl AppShell {
         self.sync_local_miniapp_bridge_snapshot(cx);
     }
 
-    /// Publishes the latest cached Mini Apps, live state summaries, observed origins, and active
-    /// overlay identity into `self.miniapps.local_bridge_state` for in-process Local Fabushi Bots.
+    /// Publishes the latest cached Mini Apps, live state summaries, observed origins, open overlay
+    /// keys, and installed/active offline `.fapp` IDs into `self.miniapps.local_bridge_state` for
+    /// in-process Local Fabushi Bots.
     pub fn sync_local_miniapp_bridge_snapshot(&self, cx: &gpui::App) {
         let mut merged: Vec<MiniAppEntry> = Vec::new();
         let mut by_key: HashMap<String, usize> = HashMap::new();
@@ -1809,12 +1810,15 @@ impl AppShell {
                 if dst.web_url.trim().is_empty() && !entry.web_url.trim().is_empty() {
                     dst.web_url = entry.web_url.clone();
                 }
+                if dst.app_id.trim().is_empty() && !entry.app_id.trim().is_empty() {
+                    dst.app_id = entry.app_id.clone();
+                }
             } else {
                 by_key.insert(key, merged.len());
                 merged.push(entry.clone());
             }
         }
-        let extract_tab_key = |tab: &SidePanelMiniAppTab| -> Option<String> {
+        let extract_tab_meta = |tab: &SidePanelMiniAppTab| -> Option<(String, Option<String>)> {
             let w = tab.webview.read(cx);
             let b = if !w.bot_username.trim().is_empty() {
                 w.bot_username.trim().trim_start_matches('@')
@@ -1829,33 +1833,82 @@ impl AppShell {
             } else {
                 tab.short_name.trim()
             };
-            (!b.is_empty() && !s.is_empty()).then(|| miniapp_cache_key(b, s))
+            if b.is_empty() || s.is_empty() {
+                return None;
+            }
+            let key = miniapp_cache_key(b, s);
+            let offline_fapp = w
+                .fapp_offline_mode
+                .then(|| {
+                    w.active_fapp_id
+                        .as_deref()
+                        .or(tab.app_id.as_deref())
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(ToString::to_string)
+                })
+                .flatten();
+            Some((key, offline_fapp))
         };
 
         let mut open_miniapps_by_chat: HashMap<u64, std::collections::HashSet<String>> =
             HashMap::new();
         let mut floating_miniapps_by_chat: HashMap<u64, std::collections::HashSet<String>> =
             HashMap::new();
+        let mut open_offline_fapp_ids_by_chat: HashMap<u64, HashMap<String, String>> =
+            HashMap::new();
+        let mut open_overlay_keys: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut open_offline_fapp_ids: HashMap<String, String> = HashMap::new();
+
         if let Some(active_cid) = self.bot_fusion.active_side_panel_chat_id {
             for tab in &self.bot_fusion.side_panel.miniapp_tabs {
-                if let Some(key) = extract_tab_key(tab) {
+                if let Some((key, offline_fapp)) = extract_tab_meta(tab) {
                     open_miniapps_by_chat
                         .entry(active_cid)
                         .or_default()
-                        .insert(key);
+                        .insert(key.clone());
+                    open_overlay_keys.insert(key.clone());
+                    if let Some(fid) = offline_fapp {
+                        open_offline_fapp_ids_by_chat
+                            .entry(active_cid)
+                            .or_default()
+                            .insert(key.clone(), fid.clone());
+                        open_offline_fapp_ids.insert(key, fid);
+                    }
+                }
+            }
+        } else {
+            for tab in &self.bot_fusion.side_panel.miniapp_tabs {
+                if let Some((key, offline_fapp)) = extract_tab_meta(tab) {
+                    open_overlay_keys.insert(key.clone());
+                    if let Some(fid) = offline_fapp {
+                        open_offline_fapp_ids.insert(key, fid);
+                    }
                 }
             }
         }
         for (&cid, sp) in &self.bot_fusion.side_panel_by_chat {
             for tab in &sp.miniapp_tabs {
-                if let Some(key) = extract_tab_key(tab) {
-                    open_miniapps_by_chat.entry(cid).or_default().insert(key);
+                if let Some((key, offline_fapp)) = extract_tab_meta(tab) {
+                    open_miniapps_by_chat
+                        .entry(cid)
+                        .or_default()
+                        .insert(key.clone());
+                    open_overlay_keys.insert(key.clone());
+                    if let Some(fid) = offline_fapp {
+                        open_offline_fapp_ids_by_chat
+                            .entry(cid)
+                            .or_default()
+                            .insert(key.clone(), fid.clone());
+                        open_offline_fapp_ids.insert(key, fid);
+                    }
                 }
             }
         }
         for fw in &self.floating_tabs.windows {
             if let FloatingTabContent::MiniApp(ref tab) = fw.content {
-                if let Some(key) = extract_tab_key(tab) {
+                if let Some((key, offline_fapp)) = extract_tab_meta(tab) {
                     open_miniapps_by_chat
                         .entry(fw.bound_chat_id)
                         .or_default()
@@ -1863,7 +1916,55 @@ impl AppShell {
                     floating_miniapps_by_chat
                         .entry(fw.bound_chat_id)
                         .or_default()
-                        .insert(key);
+                        .insert(key.clone());
+                    open_overlay_keys.insert(key.clone());
+                    if let Some(fid) = offline_fapp {
+                        open_offline_fapp_ids_by_chat
+                            .entry(fw.bound_chat_id)
+                            .or_default()
+                            .insert(key.clone(), fid.clone());
+                        open_offline_fapp_ids.insert(key, fid);
+                    }
+                }
+            }
+        }
+        if let Some(ref ov) = self.miniapps.miniapp_overlay {
+            let w = ov.read(cx);
+            if w.presentation_mode == MiniAppPresentationMode::ModalSheet {
+                let b = w.bot_username.trim().trim_start_matches('@');
+                let s = w.current_short_name();
+                if !b.is_empty() && !s.trim().is_empty() {
+                    let key = miniapp_cache_key(b, &s);
+                    let offline_fapp = w
+                        .fapp_offline_mode
+                        .then(|| {
+                            w.active_fapp_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|id| !id.is_empty())
+                                .map(ToString::to_string)
+                        })
+                        .flatten();
+                    open_overlay_keys.insert(key.clone());
+                    if let Some(cid) = w
+                        .target_chat_i64()
+                        .filter(|&id| id > 0)
+                        .map(|id| id as u64)
+                    {
+                        open_miniapps_by_chat
+                            .entry(cid)
+                            .or_default()
+                            .insert(key.clone());
+                        if let Some(ref fid) = offline_fapp {
+                            open_offline_fapp_ids_by_chat
+                                .entry(cid)
+                                .or_default()
+                                .insert(key.clone(), fid.clone());
+                        }
+                    }
+                    if let Some(fid) = offline_fapp {
+                        open_offline_fapp_ids.insert(key, fid);
+                    }
                 }
             }
         }
@@ -1872,7 +1973,7 @@ impl AppShell {
             .bot_fusion
             .side_panel
             .active_miniapp_tab()
-            .and_then(extract_tab_key)
+            .and_then(|tab| extract_tab_meta(tab).map(|(k, _)| k))
             .or_else(|| {
                 let cid = self.stage.read(cx).active_chat_id?;
                 self.floating_miniapp_entities_for_chat(cid)
@@ -1885,6 +1986,22 @@ impl AppShell {
                     })
             });
 
+        let mut installed_fapp_ids: HashMap<String, String> = HashMap::new();
+        for rec in &self.miniapps.fapp_installed_records {
+            if rec.status != fabushi_harness::apps::InstalledAppStatus::Active {
+                continue;
+            }
+            let (bot, short) =
+                crate::components::bots::fapp_host::sanitized_fapp_compat_bot_and_short(rec);
+            installed_fapp_ids.insert(miniapp_cache_key(&bot, &short), rec.app_id.clone());
+            if crate::components::bots::fapp_host::is_official_flagship_record(rec) {
+                installed_fapp_ids.insert(
+                    miniapp_cache_key("fabushi_bot", "fabushi"),
+                    rec.app_id.clone(),
+                );
+            }
+        }
+
         let mut guard = self.miniapps.local_bridge_state.write();
         guard.miniapps = merged;
         guard.live_state_summaries = self.miniapps.live_state_summaries.clone();
@@ -1892,6 +2009,10 @@ impl AppShell {
         guard.active_overlay_key = active_key;
         guard.open_miniapps_by_chat = open_miniapps_by_chat;
         guard.floating_miniapps_by_chat = floating_miniapps_by_chat;
+        guard.open_offline_fapp_ids_by_chat = open_offline_fapp_ids_by_chat;
+        guard.open_overlay_keys = open_overlay_keys;
+        guard.open_offline_fapp_ids = open_offline_fapp_ids;
+        guard.installed_fapp_ids = installed_fapp_ids;
     }
 
     /// Fails any in-process Local Fabushi Bot WebMCP waiters whose queued commands were dropped.
@@ -1936,6 +2057,102 @@ impl AppShell {
         }
         self.miniapps.pending_webmcp_commands = remaining;
         matched
+    }
+
+    /// Drains queued WebMCP commands targeting an installed offline `.fapp` by `(bot_username,
+    /// short_name)`, reverse-DNS `app_id`, `slug`, or `fapp_matches_miniapp`.
+    pub(crate) fn take_matching_pending_webmcp_commands_for_fapp(
+        &mut self,
+        bot_username: &str,
+        short_name: &str,
+        app_id: &str,
+        slug: &str,
+    ) -> Vec<gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand> {
+        let target_bot = bot_username.trim().trim_start_matches('@');
+        let target_short = short_name.trim();
+        let clean_app_id = app_id.trim();
+        let clean_slug = slug.trim();
+        let mut matched = Vec::new();
+        let mut remaining = std::collections::VecDeque::new();
+        while let Some(c) = self.miniapps.pending_webmcp_commands.pop_front() {
+            let c_bot = c.bot_username.trim().trim_start_matches('@');
+            let c_short = c.short_name.trim();
+            let exact_match = !target_bot.is_empty()
+                && !target_short.is_empty()
+                && c_bot.eq_ignore_ascii_case(target_bot)
+                && c_short.eq_ignore_ascii_case(target_short);
+            let fapp_match = !clean_app_id.is_empty()
+                && (c_short.eq_ignore_ascii_case(clean_app_id)
+                    || c_bot.eq_ignore_ascii_case(clean_app_id)
+                    || crate::components::bots::fapp_host::fapp_matches_miniapp(
+                        clean_app_id,
+                        (!target_bot.is_empty()).then_some(target_bot),
+                        (!target_short.is_empty()).then_some(target_short),
+                        c_bot,
+                        c_short,
+                    ));
+            let slug_match = !clean_slug.is_empty()
+                && c_short.eq_ignore_ascii_case(clean_slug)
+                && (c_bot.is_empty()
+                    || c_bot.eq_ignore_ascii_case(clean_slug)
+                    || (!target_bot.is_empty() && c_bot.eq_ignore_ascii_case(target_bot)));
+            if exact_match || fapp_match || slug_match {
+                matched.push(c);
+            } else {
+                remaining.push_back(c);
+            }
+        }
+        self.miniapps.pending_webmcp_commands = remaining;
+        matched
+    }
+
+    /// Resolves an active locally installed `.fapp` matching `(bot_username, short_name)` and
+    /// reports `(fapp_app_id, is_offline_only)` for offline-first WebMCP launch & fallback.
+    pub(crate) fn resolve_installed_fapp_for_webmcp(
+        &self,
+        bot_username: &str,
+        short_name: &str,
+    ) -> Option<(String, bool)> {
+        let bot_un = bot_username.trim().trim_start_matches('@');
+        let short = short_name.trim();
+        if bot_un.is_empty() && short.is_empty() {
+            return None;
+        }
+        let records_owned;
+        let records: &[fabushi_harness::apps::InstalledAppRecord] =
+            if !self.miniapps.fapp_installed_records.is_empty() {
+                &self.miniapps.fapp_installed_records
+            } else if let Some(ref host) = self.miniapps.fapp_host {
+                records_owned = host.list_installed();
+                &records_owned
+            } else {
+                &[]
+            };
+        let rec = records.iter().find(|r| {
+            r.status == fabushi_harness::apps::InstalledAppStatus::Active
+                && fapp_record_matches_miniapp(r, bot_un, short)
+        })?;
+        let has_online_url = self
+            .miniapps
+            .catalog_miniapps
+            .iter()
+            .chain(self.miniapps.installed_miniapps.iter())
+            .any(|e| {
+                !e.web_url.trim().is_empty()
+                    && !is_fabushi_app_uri(&e.web_url)
+                    && ((e
+                        .bot_username
+                        .trim()
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(bot_un)
+                        && e.short_name.trim().eq_ignore_ascii_case(short))
+                        || fapp_record_matches_miniapp(rec, &e.bot_username, &e.short_name))
+            });
+        let has_fallback_online = fapp_record_online_target(rec)
+            .and_then(|(_, _, url)| url)
+            .is_some();
+        let is_offline_only = !has_online_url && !has_fallback_online;
+        Some((rec.app_id.clone(), is_offline_only))
     }
 
     pub fn launch_miniapp_for_webmcp(
@@ -1996,7 +2213,9 @@ impl AppShell {
         if let Some(ov) = matched_ov {
             let (is_ready, is_loading_without_ctx) = {
                 let w = ov.read(cx);
-                let has_ctx = w.active_bot.is_some() || w.launch_context.is_some();
+                let has_ctx = w.active_bot.is_some()
+                    || w.launch_context.is_some()
+                    || w.fapp_offline_mode;
                 (!w.is_loading || has_ctx, w.is_loading && !has_ctx)
             };
             let target_eid = ov.entity_id();
@@ -2073,6 +2292,59 @@ impl AppShell {
         let short = cmd.short_name.clone();
         let src_chat = (cmd.chat_id > 0).then_some(cmd.chat_id as u64);
         self.miniapps.pending_webmcp_commands.push_back(cmd);
+
+        if let Some((fapp_id, is_offline_only)) =
+            self.resolve_installed_fapp_for_webmcp(&bot_un, &short)
+        {
+            let explicit_fapp_target = short.trim().eq_ignore_ascii_case(&fapp_id)
+                || bot_un
+                    .trim()
+                    .trim_start_matches('@')
+                    .eq_ignore_ascii_case(&fapp_id)
+                || is_fabushi_app_uri(&short);
+            let host_offline = self
+                .miniapps
+                .fapp_host
+                .as_ref()
+                .is_some_and(|h| h.is_offline_mode());
+            let no_server_session = !self.is_authenticated || self.capture_client_fence().is_none();
+            if is_offline_only || explicit_fapp_target || host_offline || no_server_session {
+                if self.launch_installed_fapp_offline_for_chat(&fapp_id, src_chat, false, cx) {
+                    return;
+                }
+                if is_offline_only || no_server_session {
+                    let dropped = self.take_matching_pending_webmcp_commands_for_fapp(
+                        &bot_un, &short, &fapp_id, &short,
+                    );
+                    self.fail_local_webmcp_waiters_for_commands(
+                        &dropped,
+                        &format!("无法启动离线小程序 {fapp_id}"),
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        } else if !self.is_authenticated || self.capture_client_fence().is_none() {
+            let dropped = self.take_matching_pending_webmcp_commands(&bot_un, &short);
+            self.fail_local_webmcp_waiters_for_commands(
+                &dropped,
+                "离线模式下未找到对应的已安装 .fapp 小程序",
+            );
+            cx.notify();
+            return;
+        } else if bot_un.trim().trim_start_matches('@').is_empty() || short.trim().is_empty() {
+            let dropped = self.take_matching_pending_webmcp_commands(&bot_un, &short);
+            self.fail_local_webmcp_waiters_for_commands(
+                &dropped,
+                &format!(
+                    "未找到本地已安装的 .fapp 小程序「{}」，且缺少在线 bot_username/short_name",
+                    short.trim()
+                ),
+            );
+            cx.notify();
+            return;
+        }
+
         self.launch_miniapp_with_url_inner(
             &bot_un,
             &short,
@@ -2480,10 +2752,36 @@ impl AppShell {
                 return;
             }
         }
+        let bg_target_chat = start_minimized.then_some(source_chat_id).flatten();
         if bot_un.is_empty() || short.is_empty() {
+            if let Some((fapp_id, _)) = self.resolve_installed_fapp_for_webmcp(&bot_un, &short) {
+                if self.launch_installed_fapp_offline_for_chat(&fapp_id, bg_target_chat, false, cx)
+                {
+                    return;
+                }
+            }
+            let dropped = self.take_matching_pending_webmcp_commands(&bot_un, &short);
+            if !dropped.is_empty() {
+                self.fail_local_webmcp_waiters_for_commands(
+                    &dropped,
+                    "未找到对应的本地已安装 .fapp 小程序，且缺少在线目标标识",
+                );
+                cx.notify();
+            }
             return;
         }
         let Some(fence) = self.capture_client_fence() else {
+            if let Some((fapp_id, _)) = self.resolve_installed_fapp_for_webmcp(&bot_un, &short) {
+                if self.launch_installed_fapp_offline_for_chat(&fapp_id, bg_target_chat, false, cx)
+                {
+                    return;
+                }
+            }
+            let dropped = self.take_matching_pending_webmcp_commands(&bot_un, &short);
+            self.fail_local_webmcp_waiters_for_commands(
+                &dropped,
+                "未连接服务器且未找到对应的本地已安装 .fapp 小程序",
+            );
             return;
         };
         let captured_panel = self.active_panel;
@@ -2784,6 +3082,21 @@ impl AppShell {
                     }
                     Err(e) => {
                         let err_msg = format!("Mini App launch failed: {}", e);
+                        if let Some((fapp_id, _)) =
+                            shell.resolve_installed_fapp_for_webmcp(&bot_un, &short)
+                        {
+                            if let Some(ov_ent) = ov_weak.upgrade() {
+                                shell.close_miniapp_entity(&ov_ent, cx);
+                            }
+                            if shell.launch_installed_fapp_offline_for_chat(
+                                &fapp_id,
+                                bg_target_chat,
+                                false,
+                                cx,
+                            ) {
+                                return;
+                            }
+                        }
                         let dropped =
                             shell.take_matching_pending_webmcp_commands(&bot_un, &short);
                         shell.fail_local_webmcp_waiters_for_commands(&dropped, &err_msg);

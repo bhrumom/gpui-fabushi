@@ -1,19 +1,20 @@
-//! Canonical idempotent v2 Fabushi WebMCP JS bridge (`FABUSHI_WEBMCP_BRIDGE_JS`).
+//! Canonical idempotent v3 Fabushi WebMCP JS bridge (`FABUSHI_WEBMCP_BRIDGE_JS`).
 //!
-//! Solves the WKWebView `AtDocumentStart` vs `/js/telegram-web-app.js` shim overwrite bug,
-//! the cold-start `discover` race, and missing MCP resource registration/reading.
+//! Provides idempotent `navigator.modelContext` + `window.FabushiMiniApp` + `window.__GPUI_WEBMCP__`,
+//! `fabushi-app://` custom-scheme origin derivation, CSP-safe file attachment decoding & `DataTransfer`
+//! `<input type="file">` injection (`page_upload_file`), and legacy `host.aiToolInvoke` fallback.
 
 pub use super::sdk_relay_js::render_iframe_host_relay_js;
 
 /// Monotonic version of the canonical Fabushi WebMCP browser bridge.
-pub const FABUSHI_WEBMCP_BRIDGE_VERSION: u32 = 2;
+pub const FABUSHI_WEBMCP_BRIDGE_VERSION: u32 = 3;
 
-/// Idempotent v2 WebMCP + `window.FabushiMiniApp` + `navigator.modelContext` +
+/// Idempotent v3 WebMCP + `window.FabushiMiniApp` + `navigator.modelContext` +
 /// `window.__GPUI_WEBMCP__` browser bridge shared across native WebView boot injection
 /// and `/js/telegram-web-app.js`.
 pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
-  if (window.__FABUSHI_WEBMCP_BRIDGE_V__ && window.__FABUSHI_WEBMCP_BRIDGE_V__ >= 2) return;
-  window.__FABUSHI_WEBMCP_BRIDGE_V__ = 2;
+  if (window.__FABUSHI_WEBMCP_BRIDGE_V__ && window.__FABUSHI_WEBMCP_BRIDGE_V__ >= 3) return;
+  window.__FABUSHI_WEBMCP_BRIDGE_V__ = 3;
 
   var isTopFrame = (window === window.top);
   function hasTgAppFrame() {
@@ -26,7 +27,16 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
   }
   function currentOrigin() {
     try {
-      var o = String((window.location && window.location.origin) || '');
+      var loc = window.location;
+      if (loc && String(loc.protocol || '').toLowerCase() === 'fabushi-app:') {
+        var host = String(loc.host || loc.hostname || '').trim();
+        if (!host && loc.href) {
+          var m = String(loc.href).match(/^fabushi-app:\/\/([^\/?#]+)/i);
+          if (m && m[1]) host = m[1];
+        }
+        if (host) return 'fabushi-app://' + host.toLowerCase();
+      }
+      var o = String((loc && loc.origin) || '');
       return (o && o !== 'null') ? o : '';
     } catch (_) { return ''; }
   }
@@ -48,7 +58,7 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
   }
 
   var existing = window.__GPUI_WEBMCP__ || {};
-  if (existing._isHostWrapper || existing._isEarlyShim) {
+  if (existing._isHostWrapper || (existing._isEarlyShim && existing._version >= 3)) {
     return;
   }
   var toolsMap = Object.create(null);
@@ -62,12 +72,164 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
   var stateProvider = typeof existing._stateProvider === 'function' ? existing._stateProvider : null;
   var pageErrors = Array.isArray(existing._pageErrors) ? existing._pageErrors : [];
   var pendingToolWaiters = [], pendingResourceWaiters = [], readyWaiters = [];
+  var pendingHostToolCalls = Object.create(null);
   var toolsChangedTimer = null, appReady = false;
   var domReadyAt = (document.readyState === 'interactive' || document.readyState === 'complete') ? Date.now() : 0;
   var BUILTIN_NAMES = {
     get_state: true, page_inspect: true, page_click: true, page_fill: true,
-    page_press_main_button: true, page_press_secondary_button: true
+    page_upload_file: true, page_press_main_button: true, page_press_secondary_button: true
   };
+
+  function toBytes(att) {
+    if (!att || typeof att !== 'object') throw new Error('无效的文件附件对象');
+    if (att.inline_content_available === false) {
+      throw new Error('文件体积超出 WebMCP 内联字节上限，未携带完整内容: ' + String(att.file_name || att.name || 'file'));
+    }
+    if (att.content_base64 != null) {
+      var b64 = String(att.content_base64);
+      if (b64 !== '') {
+        var bin = atob(b64);
+        var bytes = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes;
+      }
+      if (att.inline_content_available === true && String(att.encoding || '') === 'base64') {
+        return new Uint8Array(0);
+      }
+    }
+    var txt = att.text_preview != null ? String(att.text_preview) : (att.file_text != null ? String(att.file_text) : null);
+    if (txt != null) {
+      if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(txt);
+      var out = new Uint8Array(txt.length);
+      for (var j = 0; j < txt.length; j++) out[j] = txt.charCodeAt(j) & 0xff;
+      return out;
+    }
+    throw new Error('文件附件缺少可解码内容: ' + String(att.file_name || att.name || 'file'));
+  }
+  function toFile(att) {
+    var bytes = toBytes(att);
+    var name = String((att && (att.file_name || att.name)) || 'attachment.bin');
+    var mime = String((att && (att.mime_type || att.type)) || 'application/octet-stream');
+    if (typeof File === 'function') return new File([bytes], name, { type: mime });
+    var blob = new Blob([bytes], { type: mime });
+    try { blob.name = name; } catch (_) {}
+    return blob;
+  }
+  function wrapAttachment(raw) {
+    var item = Object.assign({}, raw);
+    item.toBytes = function () { return toBytes(item); };
+    item.toFile = function () { return toFile(item); };
+    return item;
+  }
+  function getFiles(args) {
+    var a = (args && typeof args === 'object') ? args : {};
+    var out = [];
+    var pushRaw = function (item) {
+      if (!item || typeof item !== 'object') return;
+      var name = item.file_name || item.fileName || item.name;
+      var b64 = item.content_base64 != null ? item.content_base64 : (item.file_base64 != null ? item.file_base64 : item.fileBase64);
+      var txt = item.text_preview != null ? item.text_preview : (item.file_text != null ? item.file_text : item.fileText);
+      if (!name && b64 == null && txt == null) return;
+      out.push(wrapAttachment({
+        file_name: String(name || 'attachment.bin'),
+        mime_type: String(item.mime_type || item.file_mime_type || item.fileMimeType || item.type || 'application/octet-stream'),
+        size_bytes: Number(item.size_bytes != null ? item.size_bytes : (item.file_size_bytes != null ? item.file_size_bytes : 0)),
+        sha256: item.sha256 ? String(item.sha256) : '',
+        encoding: String(item.encoding || (b64 != null ? 'base64' : (txt != null ? 'utf8' : 'metadata_only'))),
+        content_base64: b64 != null ? String(b64) : null,
+        text_preview: txt != null ? String(txt) : null,
+        inline_content_available: item.inline_content_available !== false && (b64 != null || txt != null)
+      }));
+    };
+    if (Array.isArray(a._fabushi_files)) {
+      for (var i = 0; i < a._fabushi_files.length; i++) pushRaw(a._fabushi_files[i]);
+    }
+    if (!out.length && Array.isArray(a.files)) {
+      for (var j = 0; j < a.files.length; j++) pushRaw(a.files[j]);
+    }
+    if (!out.length && a.file && typeof a.file === 'object') pushRaw(a.file);
+    if (!out.length && (a.file_name || a.fileName || a.file_base64 || a.fileBase64 || a.file_text || a.fileText)) pushRaw(a);
+    return out;
+  }
+  function attachFilesToInput(selectorOrEl, files) {
+    var inp = (typeof selectorOrEl === 'string' && selectorOrEl.trim())
+      ? document.querySelector(selectorOrEl.trim())
+      : (selectorOrEl && selectorOrEl.nodeType === 1 ? selectorOrEl : document.querySelector('input[type="file"]'));
+    if (!inp || String(inp.tagName || '').toLowerCase() !== 'input' || String(inp.type || '').toLowerCase() !== 'file') {
+      throw new Error('未找到可用的文件上传控件 (input[type="file"])');
+    }
+    var list = Array.isArray(files) ? files : [files];
+    if (!list.length) throw new Error('未提供要附加的文件');
+    if (typeof DataTransfer !== 'function') throw new Error('当前 WebView 不支持 DataTransfer 文件注入');
+    var dt = new DataTransfer();
+    var uploaded = [];
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i];
+      var f = (typeof File === 'function' && item instanceof File) ? item : toFile(item);
+      dt.items.add(f);
+      uploaded.push({ name: f.name || '', size: f.size || 0, type: f.type || 'application/octet-stream' });
+    }
+    inp.files = dt.files;
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    inp.dispatchEvent(new Event('change', { bubbles: true }));
+    return { uploaded: uploaded, target: inp.id || 'input[type=file]' };
+  }
+
+  function observeHostEmitState(msg) {
+    try {
+      var parsed = typeof msg === 'string' ? JSON.parse(msg) : msg;
+      if (!parsed || parsed.method !== 'ai.emitState' || !parsed.params) return;
+      var p = parsed.params;
+      var res = (p.state && p.state.__aiToolResult) || p.lastToolResult || null;
+      if (!res || typeof res !== 'object') return;
+      var cid = String(res.callId || res.id || '');
+      var entry = cid ? pendingHostToolCalls[cid] : null;
+      if (!entry) return;
+      delete pendingHostToolCalls[cid];
+      if (entry.timer) clearTimeout(entry.timer);
+      if (res.ok === false) entry.resolve({ ok: false, result: {}, error: String(res.error || 'Legacy host tool execution failed') });
+      else entry.resolve({ ok: true, result: res.output !== undefined ? res.output : (res.result !== undefined ? res.result : {}), error: null });
+    } catch (_) {}
+  }
+  function installLegacyHostResultObserver() {
+    try {
+      var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.fabushiHost;
+      if (h && typeof h.postMessage === 'function' && !h.__fabushiObserved) {
+        var origPost = h.postMessage.bind(h);
+        h.postMessage = function (msg) { observeHostEmitState(msg); return origPost(msg); };
+        h.__fabushiObserved = true;
+      }
+      var ab = window.FabushiNativeBridge;
+      if (ab && typeof ab.postMessage === 'function' && !ab.__fabushiObserved) {
+        var origAb = ab.postMessage.bind(ab);
+        ab.postMessage = function (msg) { observeHostEmitState(msg); return origAb(msg); };
+        ab.__fabushiObserved = true;
+      }
+    } catch (_) {}
+  }
+  function invokeLegacyHostTool(toolName, args) {
+    if (typeof window.__fabushiHostReceive !== 'function') return Promise.resolve(null);
+    installLegacyHostResultObserver();
+    var cid = 'wmcp_host_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    return new Promise(function (resolve) {
+      var timer = setTimeout(function () {
+        delete pendingHostToolCalls[cid];
+        resolve(null);
+      }, 6000);
+      pendingHostToolCalls[cid] = { resolve: resolve, timer: timer };
+      try {
+        window.__fabushiHostReceive({
+          protocol: 'fabushi.host.v1',
+          event: 'host.aiToolInvoke',
+          payload: { callId: cid, toolName: toolName, name: toolName, tool: toolName, arguments: args, args: args, params: args }
+        });
+      } catch (_) {
+        clearTimeout(timer);
+        delete pendingHostToolCalls[cid];
+        resolve(null);
+      }
+    });
+  }
 
   function pushPageError(msg) {
     var clean = String(msg || '').replace(/\s+/g, ' ').trim().slice(0, 240);
@@ -182,6 +344,24 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
           return { filled: inp.id || inp.tagName, value: inp.value, state: readStateSummary() };
         }
       },
+      page_upload_file: {
+        name: 'page_upload_file', description: '通过 DataTransfer 向页面 input[type="file"] 注入文件（无需系统文件弹窗）',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            selector: { type: 'string' }, file_path: { type: 'string' }, file_name: { type: 'string' },
+            file_text: { type: 'string' }, file_base64: { type: 'string' }, mime_type: { type: 'string' },
+            files: { type: 'array', items: {} }
+          }
+        },
+        execute: function (args) {
+          var a = args || {};
+          var items = getFiles(a);
+          if (!items.length) throw new Error('page_upload_file 缺少有效文件参数（请提供 file_path 或 file_name + file_text/file_base64）');
+          var res = attachFilesToInput(a.selector || null, items);
+          return { uploaded: res.uploaded, target: res.target, count: res.uploaded.length, state: readStateSummary() };
+        }
+      },
       page_press_main_button: {
         name: 'page_press_main_button', description: '触发 MainButton 点击',
         inputSchema: { type: 'object', properties: {} },
@@ -277,8 +457,11 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
   function waitForTool(toolName, maxWaitMs) {
     var existingTool = toolsMap[toolName] || builtins()[toolName];
     if (existingTool && typeof existingTool.execute === 'function') return Promise.resolve(existingTool);
+    if (appReady) return Promise.resolve(null);
     var budget = Number(maxWaitMs || 2500);
-    if (domReadyAt > 0 && document.readyState === 'complete' && (Date.now() - domReadyAt) > 1200) budget = Math.min(budget, 1200);
+    if (domReadyAt > 0 && document.readyState === 'complete' && (Date.now() - domReadyAt) > 1200) {
+      budget = Math.min(budget, 1200);
+    }
     return new Promise(function (resolve) {
       var entry = { toolName: String(toolName || ''), resolve: resolve, timer: null };
       entry.timer = setTimeout(function () {
@@ -381,7 +564,7 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
   function notifyReady() { appReady = true; wakeReadyWaiters(); emitReadySignal(); }
 
   var mc = {
-    version: 2, registerTool: registerTool, registerTools: registerTools, unregisterTool: unregisterTool,
+    version: 3, registerTool: registerTool, registerTools: registerTools, unregisterTool: unregisterTool,
     registerResource: registerResource, unregisterResource: unregisterResource,
     provideContext: function (c) {
       clearObjectInPlace(toolsMap);
@@ -398,7 +581,8 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
       scheduleToolsChanged();
     },
     clearContext: function () { clearObjectInPlace(toolsMap); clearObjectInPlace(resourcesMap); setStateProvider(null); scheduleToolsChanged(); },
-    setStateProvider: setStateProvider, reportStatus: reportStatus, notifyReady: notifyReady
+    setStateProvider: setStateProvider, reportStatus: reportStatus, notifyReady: notifyReady,
+    toFile: toFile, toBytes: toBytes, getFiles: getFiles, attachFilesToInput: attachFilesToInput
   };
   try {
     if (!navigator.modelContext) Object.defineProperty(navigator, 'modelContext', { value: mc, configurable: true });
@@ -406,16 +590,17 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
   } catch (_) {}
 
   window.FabushiMiniApp = Object.assign(window.FabushiMiniApp || {}, {
-    version: 2, modelContext: mc, registerTool: registerTool, registerTools: registerTools,
+    version: 3, modelContext: mc, registerTool: registerTool, registerTools: registerTools,
     unregisterTool: unregisterTool, provideContext: mc.provideContext, clearContext: mc.clearContext,
     registerResource: registerResource, unregisterResource: unregisterResource,
     setStateProvider: setStateProvider, reportStatus: reportStatus, notifyReady: notifyReady,
-    listTools: listDescriptors, listResources: listResourceDescriptors, getState: readStateSummary
+    listTools: listDescriptors, listResources: listResourceDescriptors, getState: readStateSummary,
+    toFile: toFile, toBytes: toBytes, getFiles: getFiles, attachFilesToInput: attachFilesToInput
   });
 
   if (!window.__GPUI_WEBMCP__ || !window.__GPUI_WEBMCP__._isHostWrapper) {
     window.__GPUI_WEBMCP__ = {
-      _version: 2, _isEarlyShim: true, _tools: toolsMap, _resources: resourcesMap,
+      _version: 3, _isEarlyShim: true, _tools: toolsMap, _resources: resourcesMap,
       _stateProvider: stateProvider, _pageErrors: pageErrors,
       discover: listDescriptors, listResources: listResourceDescriptors, readState: readStateSummary,
       checkReady: emitReadySignal, isAppReady: function () { return appReady; },
@@ -465,7 +650,17 @@ pub const FABUSHI_WEBMCP_BRIDGE_JS: &str = r#"(function () {
           }
           var t = toolsMap[toolName] || builtins()[toolName];
           var execTool = function (tool) {
-            if (!tool || typeof tool.execute !== 'function') { reply(false, {}, '未注册的 WebMCP 工具: ' + String(toolName || '')); return; }
+            if (!tool || typeof tool.execute !== 'function') {
+              if (toolName) {
+                invokeLegacyHostTool(String(toolName), args || {}).then(function (legacyRes) {
+                  if (legacyRes) reply(legacyRes.ok, legacyRes.result, legacyRes.error);
+                  else reply(false, {}, '未注册的 WebMCP 工具: ' + String(toolName || ''));
+                });
+                return;
+              }
+              reply(false, {}, '未注册的 WebMCP 工具: ' + String(toolName || ''));
+              return;
+            }
             try {
               Promise.resolve(tool.execute(args || {})).then(function (r) { reply(true, r, null); })
                 .catch(function (e) { reply(false, {}, e && e.message ? e.message : String(e)); });
@@ -519,9 +714,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bridge_js_contains_idempotency_guard_fabushi_sdk_and_resources() {
-        assert_eq!(FABUSHI_WEBMCP_BRIDGE_VERSION, 2);
-        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("__FABUSHI_WEBMCP_BRIDGE_V__ >= 2"));
+    fn bridge_js_v3_contains_file_helpers_upload_builtin_fapp_origin_and_legacy_fallback() {
+        assert_eq!(FABUSHI_WEBMCP_BRIDGE_VERSION, 3);
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("__FABUSHI_WEBMCP_BRIDGE_V__ >= 3"));
         assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("window.FabushiMiniApp"));
         assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("navigator.modelContext"));
         assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("registerResource"));
@@ -529,6 +724,26 @@ mod tests {
         assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("notifyReady"));
         assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("waitForDiscoveryReady(1200)"));
         assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("observed_origin"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("'fabushi-app:'"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("page_upload_file"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("toFile: toFile"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("toBytes: toBytes"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("getFiles: getFiles"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("attachFilesToInput: attachFilesToInput"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("new DataTransfer()"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("host.aiToolInvoke"));
+        assert!(FABUSHI_WEBMCP_BRIDGE_JS.contains("new Uint8Array(0)"));
+        assert!(!FABUSHI_WEBMCP_BRIDGE_JS.contains("Math.min(budget, 150)"));
+        let avail_idx = FABUSHI_WEBMCP_BRIDGE_JS
+            .find("att.inline_content_available === false")
+            .expect("inline_content_available guard present");
+        let b64_idx = FABUSHI_WEBMCP_BRIDGE_JS
+            .find("if (att.content_base64 != null)")
+            .expect("content_base64 decode branch present");
+        assert!(
+            avail_idx < b64_idx,
+            "inline_content_available === false must be checked before content_base64"
+        );
         assert!(render_iframe_host_relay_js("https://example.com").contains("EXPECTED_ORIGIN"));
     }
 }

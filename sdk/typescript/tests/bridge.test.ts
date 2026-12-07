@@ -361,4 +361,210 @@ describe('fabushi.host.v1 bridge RPC round-trip & capability degradation', () =>
 
     client.dispose();
   });
+
+  it('extracts WebMCP file attachments, converts to File, and injects into <input type="file"> without OS picker', async () => {
+    const sdk = await import('../src/index.ts');
+
+    // 1. Host-injected `_fabushi_files` base64 attachment
+    const extracted = sdk.extractWebMcpFiles({
+      _fabushi_files: [
+        {
+          file_name: '/unsafe/dir/sutra.txt',
+          mime_type: 'text/plain; charset=utf-8',
+          size_bytes: 13,
+          sha256: 'abc123',
+          encoding: 'base64',
+          content_base64: 'SGVsbG8gRGhhcm1hIQ==',
+          text_preview: 'Hello Dharma!',
+          inline_content_available: true,
+        },
+      ],
+    });
+    assert.equal(extracted.length, 1);
+    assert.equal(extracted[0]?.file_name, 'sutra.txt');
+    assert.equal(extracted[0]?.sha256, 'abc123');
+
+    const file = sdk.attachmentToFile(extracted[0]!);
+    assert.equal(file.name, 'sutra.txt');
+    assert.equal(file.size, 13);
+    assert.equal(await file.text(), 'Hello Dharma!');
+
+    // 2. Inline `file_name` + `file_text`
+    const inlineFiles = sdk.extractWebMcpFiles({
+      file_name: '回向.md',
+      file_text: '愿以此功德，普及于一切。',
+      file_mime_type: 'text/markdown',
+    });
+    assert.equal(inlineFiles.length, 1);
+    assert.equal(inlineFiles[0]?.encoding, 'utf8');
+    const inlineFile = sdk.attachmentToFile(inlineFiles[0]!);
+    assert.equal(inlineFile.name, '回向.md');
+    assert.equal(await inlineFile.text(), '愿以此功德，普及于一切。');
+
+    // 3. Metadata-only large file extracts cleanly but fails closed on attachmentToFile()
+    const metaOnly = sdk.extractWebMcpFiles({
+      _fabushi_files: [
+        {
+          file_name: 'archive.zip',
+          mime_type: 'application/zip',
+          size_bytes: 20 * 1024 * 1024,
+          sha256: 'deadbeef',
+          encoding: 'metadata_only',
+          content_base64: null,
+          text_preview: null,
+          inline_content_available: false,
+        },
+      ],
+    });
+    assert.equal(metaOnly.length, 1);
+    assert.equal(metaOnly[0]?.inline_content_available, false);
+    assert.throws(() => sdk.attachmentToFile(metaOnly[0]!), /Inline file bytes unavailable/);
+
+    // 4. attachFilesToInput populates files via DataTransfer and fires input + change events
+    class FakeDataTransfer {
+      private readonly list: File[] = [];
+      readonly items = {
+        add: (f: File) => {
+          this.list.push(f);
+        },
+      };
+      get files(): File[] {
+        return this.list;
+      }
+    }
+    const dispatchedEvents: string[] = [];
+    const fakeInput = {
+      tagName: 'INPUT',
+      type: 'file',
+      files: null as unknown,
+      dispatchEvent(ev: Event) {
+        dispatchedEvents.push(ev.type);
+        return true;
+      },
+    };
+    const attached = sdk.attachFilesToInput('#file-picker', extracted, {
+      document: {
+        querySelector: (sel: string) => (sel === '#file-picker' ? fakeInput : null),
+      },
+      DataTransfer: FakeDataTransfer,
+      Event,
+    });
+    assert.equal(attached.length, 1);
+    assert.equal((fakeInput.files as File[]).length, 1);
+    assert.equal((fakeInput.files as File[])[0]?.name, 'sutra.txt');
+    assert.deepEqual(dispatchedEvents, ['input', 'change']);
+
+    // Fails closed on non-file input or missing selector
+    assert.throws(
+      () =>
+        sdk.attachFilesToInput('#missing', extracted, {
+          document: { querySelector: () => null },
+          DataTransfer: FakeDataTransfer,
+        }),
+      /not found/,
+    );
+    assert.throws(
+      () =>
+        sdk.attachFilesToInput(
+          { tagName: 'INPUT', type: 'text', files: null, dispatchEvent: () => true },
+          extracted,
+          { DataTransfer: FakeDataTransfer },
+        ),
+      /expected type="file"/,
+    );
+  });
+
+  it('automatically mirrors FabushiHostClient.ai tools and state into window.FabushiMiniApp / navigator.modelContext', async () => {
+    const host = createMockHost();
+    const mirroredTools = new Map<string, { description: string; execute: (args: Record<string, unknown>) => unknown }>();
+    const reportedStatuses: Array<Record<string, unknown>> = [];
+    let stateProvider: (() => Record<string, unknown>) | null = null;
+    let readyCount = 0;
+
+    const sharedModelContext = {
+      registerTool(def: { name: string; description: string; execute: (args: Record<string, unknown>) => unknown }) {
+        mirroredTools.set(def.name, def);
+      },
+      unregisterTool(name: string) {
+        mirroredTools.delete(name);
+      },
+      reportStatus(state: Record<string, unknown>) {
+        reportedStatuses.push(state);
+      },
+      setStateProvider(fn: () => Record<string, unknown>) {
+        stateProvider = fn;
+      },
+      notifyReady() {
+        readyCount += 1;
+      },
+    };
+
+    const fakeEnv = {
+      FabushiMiniApp: { modelContext: sharedModelContext },
+      navigator: { modelContext: sharedModelContext },
+    };
+
+    const client = new FabushiHostClient({
+      appId: 'com.example.offline-notes',
+      transport: host.mem.transport,
+      globalEnv: fakeEnv,
+    });
+
+    await client.ai.registerTools(
+      [
+        {
+          name: 'import_document',
+          description: 'Import a file via WebMCP',
+          inputSchema: { type: 'object', properties: { file_path: { type: 'string' } } },
+          outputSchema: { type: 'object' },
+          riskLevel: 'low',
+          requiresApproval: false,
+        },
+        {
+          name: 'clear_notes',
+          description: 'Delete all notes',
+          inputSchema: { type: 'object' },
+          outputSchema: { type: 'object' },
+          riskLevel: 'high',
+          requiresApproval: true,
+        },
+      ],
+      async (toolName, args) => ({ ok: true, toolName, fileCount: Array.isArray(args._fabushi_files) ? args._fabushi_files.length : 0 }),
+    );
+
+    // Deduplicated across FabushiMiniApp.modelContext === navigator.modelContext
+    assert.equal(readyCount, 1);
+    assert.ok(mirroredTools.has('import_document'));
+    assert.ok(mirroredTools.has('clear_notes'));
+
+    // Host WebMCP invocation runs the registered SDK executor seamlessly
+    const webMcpResult = (await mirroredTools.get('import_document')!.execute({
+      _fabushi_files: [{ file_name: 'a.txt', mime_type: 'text/plain', size_bytes: 3, encoding: 'utf8', text_preview: 'abc', inline_content_available: true }],
+    })) as Record<string, unknown>;
+    assert.deepEqual(webMcpResult, { ok: true, toolName: 'import_document', fileCount: 1 });
+
+    // emitState mirrors to reportStatus & stateProvider
+    await client.ai.emitState({ activeTab: 'notes', noteCount: 5 });
+    assert.equal(reportedStatuses.length, 1);
+    assert.deepEqual(reportedStatuses[0], { activeTab: 'notes', noteCount: 5 });
+    assert.deepEqual(stateProvider?.(), { appId: 'com.example.offline-notes', activeTab: 'notes', noteCount: 5 });
+
+    // Internal host.aiToolInvoke __aiToolResult does NOT pollute WebMCP reportStatus
+    host.mem.emitEvent('host.aiToolInvoke', {
+      callId: 'c1',
+      toolName: 'import_document',
+      arguments: { _fabushi_files: [] },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(reportedStatuses.length, 1);
+
+    // unregisterTools removes from WebMCP registry
+    await client.ai.unregisterTools(['import_document']);
+    assert.equal(mirroredTools.has('import_document'), false);
+    assert.equal(mirroredTools.has('clear_notes'), true);
+
+    // dispose cleans up any remaining mirrored tools
+    client.dispose();
+    assert.equal(mirroredTools.size, 0);
+  });
 });

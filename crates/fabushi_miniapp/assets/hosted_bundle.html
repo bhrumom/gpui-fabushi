@@ -1617,7 +1617,7 @@
           h('span', { class: 'chip', text: '🙏 法布施 ×', onClick: () => dispatch({ type: 'clear_dharma_mode' }) }),
           h('span', { class: 'chip', text: `🌐 地区 ${vm.region_summary}`, onClick: () => dispatch({ type: 'open_region_selector', open: true }) }),
           h('span', { class: 'chip', text: `🔁 ${vm.is_looping ? '循环' : '单轮'}`, onClick: () => dispatch({ type: 'toggle_looping' }) }),
-          vm.selected_content && h('span', { class: 'chip', text: `📖 ${vm.selected_content.title} ×`, onClick: () => dispatch({ type: 'clear_selected_content' }) })
+          vm.selected_content && h('span', { class: 'chip', text: `${vm.selected_content.kind === '本机文件' ? '📎' : '📖'} ${vm.selected_content.title} ×`, onClick: () => dispatch({ type: 'clear_selected_content' }) })
         ),
         h('div', { class: 'composer row' },
           h('button', { id: 'btn-plus', class: 'icon-btn', text: '+', onClick: () => dispatch({ type: 'toggle_plus_menu', open: null }) }), inp,
@@ -1949,6 +1949,232 @@
     return trimmed.length > 36 ? trimmed.slice(0, 36) + '…' : (trimmed || '自定义经文');
   }
 
+  const MAX_FILE_PREVIEW_BYTES = 65536;
+  const BINARY_FILE_EXT_RE = /\.(pdf|zip|gz|tgz|tar|7z|rar|bz2|xz|png|jpe?g|gif|webp|bmp|ico|tiff?|avif|mp3|wav|flac|ogg|m4a|aac|opus|mp4|mov|avi|mkv|webm|wasm|exe|dll|so|dylib|dmg|pkg|apk|ipa|doc|docx|xls|xlsx|ppt|pptx|epub|bin|dat)$/i;
+  const TEXT_FILE_EXT_RE = /\.(txt|md|markdown|json|csv|tsv|xml|ya?ml|toml|ini|conf|cfg|log|html?|css|js|mjs|cjs|ts|tsx|jsx|rs|py|sh|bash|zsh|sql|srt|vtt|lrc|tex|rst)$/i;
+
+  function sanitizeFileName(raw) {
+    const str = String(raw == null ? '' : raw).replace(/[\x00-\x1f\x7f]/g, '').trim();
+    if (!str) return '';
+    const parts = str.split(/[\\/]+/).filter(Boolean);
+    return (parts.length ? parts[parts.length - 1] : str).trim().slice(0, 255);
+  }
+
+  function inferFileMimeType(fileName, explicitMime, hasTextFallback) {
+    const cleanMime = String(explicitMime == null ? '' : explicitMime).trim();
+    if (cleanMime) return cleanMime;
+    const lower = String(fileName || '').toLowerCase();
+    if (lower.endsWith('.txt')) return 'text/plain; charset=utf-8';
+    if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown; charset=utf-8';
+    if (lower.endsWith('.json')) return 'application/json';
+    if (lower.endsWith('.csv')) return 'text/csv; charset=utf-8';
+    if (lower.endsWith('.xml')) return 'application/xml';
+    if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html';
+    if (lower.endsWith('.pdf')) return 'application/pdf';
+    if (lower.endsWith('.zip')) return 'application/zip';
+    if (lower.endsWith('.png')) return 'image/png';
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.gif')) return 'image/gif';
+    if (lower.endsWith('.svg')) return 'image/svg+xml';
+    if (lower.endsWith('.mp3')) return 'audio/mpeg';
+    if (lower.endsWith('.wav')) return 'audio/wav';
+    if (lower.endsWith('.mp4')) return 'video/mp4';
+    return hasTextFallback ? 'text/plain; charset=utf-8' : 'application/octet-stream';
+  }
+
+  function isBinaryFile(fileName, mimeType) {
+    const m = String(mimeType || '').split(';')[0].trim().toLowerCase();
+    if (m && m !== 'image/svg+xml') {
+      if (m.startsWith('image/') || m.startsWith('audio/') || m.startsWith('video/')) return true;
+      if (m === 'application/pdf' || m === 'application/zip' || m === 'application/x-zip-compressed' || m === 'application/gzip' || m === 'application/x-tar' || m === 'application/x-7z-compressed' || m === 'application/wasm' || m === 'application/octet-stream') {
+        return true;
+      }
+    }
+    return BINARY_FILE_EXT_RE.test(String(fileName || ''));
+  }
+
+  function isTextLikeFile(fileName, mimeType) {
+    if (isBinaryFile(fileName, mimeType)) return false;
+    const m = String(mimeType || '').split(';')[0].trim().toLowerCase();
+    if (m.startsWith('text/') || m === 'application/json' || m === 'application/xml' || m === 'application/javascript' || m === 'application/x-yaml' || m === 'application/toml' || m === 'image/svg+xml' || m.endsWith('+json') || m.endsWith('+xml')) {
+      return true;
+    }
+    return TEXT_FILE_EXT_RE.test(String(fileName || ''));
+  }
+
+  function truncateUtf8Bytes(str, maxBytes) {
+    const raw = String(str == null ? '' : str);
+    const encoded = enc.encode(raw);
+    if (encoded.byteLength <= maxBytes) return raw;
+    let end = maxBytes;
+    while (end > 0 && (encoded[end] & 0xc0) === 0x80) end--;
+    return dec.decode(encoded.subarray(0, end));
+  }
+
+  function decodeBase64ToBytes(b64Raw) {
+    const clean = String(b64Raw == null ? '' : b64Raw).replace(/\s+/g, '');
+    if (!clean) return new Uint8Array(0);
+    if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) {
+      throw new Error('无效的 Base64 文件内容编码');
+    }
+    const bin = atob(clean);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+
+  async function sha256HexFromBytes(bytes) {
+    if (!bytes) return null;
+    try {
+      if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+        const digest = await crypto.subtle.digest('SHA-256', bytes);
+        return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function formatBytesShort(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+    return n + ' B';
+  }
+
+  function hasNulByte(bytes) {
+    if (!bytes) return false;
+    const lim = Math.min(bytes.byteLength, 8192);
+    for (let i = 0; i < lim; i++) {
+      if (bytes[i] === 0) return true;
+    }
+    return false;
+  }
+
+  async function resolveSendFilePayload(rawArgs) {
+    const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+    const rawFilePath = args.file_path != null ? args.file_path : args.filePath;
+    const rawFileName = args.file_name != null ? args.file_name : args.fileName;
+    const rawFileText = args.file_text != null ? args.file_text : args.fileText;
+    const rawFileBase64 = args.file_base64 != null ? args.file_base64 : args.fileBase64;
+    const rawFileMime = args.file_mime_type != null ? args.file_mime_type : (args.fileMimeType != null ? args.fileMimeType : (args.mime_type != null ? args.mime_type : args.mimeType));
+    const rawFileSize = args.file_size_bytes != null ? args.file_size_bytes : args.fileSizeBytes;
+
+    let att = null;
+    if (Array.isArray(args._fabushi_files) && args._fabushi_files.length > 0) {
+      try {
+        const helperList = window.FabushiMiniApp && typeof window.FabushiMiniApp.getFiles === 'function'
+          ? window.FabushiMiniApp.getFiles({ _fabushi_files: args._fabushi_files })
+          : null;
+        att = (Array.isArray(helperList) && helperList[0]) || args._fabushi_files[0];
+      } catch (_) {
+        att = args._fabushi_files[0];
+      }
+    } else if (Array.isArray(args.files) && args.files.length > 0 && args.files[0] && typeof args.files[0] === 'object') {
+      att = args.files[0];
+    } else if (args.file && typeof args.file === 'object') {
+      att = args.file;
+    }
+
+    if (att && typeof att === 'object') {
+      const name = sanitizeFileName(att.file_name || att.fileName || att.name || rawFileName || '未命名文件') || '未命名文件';
+      const hasPreviewStr = typeof att.text_preview === 'string' && att.text_preview.length > 0;
+      const mime_type = inferFileMimeType(name, att.mime_type || att.mimeType || rawFileMime, hasPreviewStr);
+      let decodedBytes = null;
+      if (typeof att.content_base64 === 'string' && att.content_base64.trim() !== '') {
+        try {
+          decodedBytes = decodeBase64ToBytes(att.content_base64);
+        } catch (err) {
+          return { ok: false, error: err && err.message ? err.message : '无效的附件 Base64 编码' };
+        }
+      } else if (typeof att.toBytes === 'function' && att.inline_content_available) {
+        try { decodedBytes = att.toBytes(); } catch (_) {}
+      }
+      const explicitSize = Number(att.size_bytes != null ? att.size_bytes : (att.sizeBytes != null ? att.sizeBytes : att.size));
+      const size_bytes = Number.isFinite(explicitSize) && explicitSize >= 0
+        ? Math.round(explicitSize)
+        : (decodedBytes ? decodedBytes.byteLength : (hasPreviewStr ? enc.encode(att.text_preview).byteLength : 0));
+      let sha256 = (typeof att.sha256 === 'string' && att.sha256.trim()) ? att.sha256.trim() : null;
+      if (!sha256) {
+        if (decodedBytes) sha256 = await sha256HexFromBytes(decodedBytes);
+        else if (hasPreviewStr && att.inline_content_available && att.encoding === 'utf8') sha256 = await sha256HexFromBytes(enc.encode(att.text_preview));
+      }
+      let preview_text = null;
+      if (isTextLikeFile(name, mime_type)) {
+        if (hasPreviewStr) {
+          preview_text = truncateUtf8Bytes(att.text_preview, MAX_FILE_PREVIEW_BYTES);
+        } else if (decodedBytes && decodedBytes.byteLength > 0 && !hasNulByte(decodedBytes)) {
+          preview_text = truncateUtf8Bytes(dec.decode(decodedBytes.subarray(0, MAX_FILE_PREVIEW_BYTES)), MAX_FILE_PREVIEW_BYTES);
+        }
+      }
+      return { ok: true, file: { name, mime_type, size_bytes, sha256, preview_text } };
+    }
+
+    const hasInlineName = rawFileName != null && String(rawFileName).trim() !== '';
+    const hasInlineText = rawFileText != null;
+    const hasInlineBase64 = rawFileBase64 != null && String(rawFileBase64).trim() !== '';
+    const hasInlineSize = rawFileSize != null && rawFileSize !== '' && Number.isFinite(Number(rawFileSize)) && Number(rawFileSize) >= 0;
+
+    if (hasInlineName || hasInlineText || hasInlineBase64 || hasInlineSize) {
+      if (hasInlineBase64) {
+        let decodedBytes;
+        try {
+          decodedBytes = decodeBase64ToBytes(rawFileBase64);
+        } catch (err) {
+          return { ok: false, error: err && err.message ? err.message : '无效的 file_base64 编码' };
+        }
+        const name = sanitizeFileName(rawFileName || args.custom_title || args.customTitle || 'attachment.bin') || 'attachment.bin';
+        const mime_type = inferFileMimeType(name, rawFileMime, false);
+        const size_bytes = decodedBytes.byteLength;
+        const sha256 = await sha256HexFromBytes(decodedBytes);
+        let preview_text = null;
+        if (isTextLikeFile(name, mime_type) && decodedBytes.byteLength > 0 && !hasNulByte(decodedBytes)) {
+          preview_text = truncateUtf8Bytes(dec.decode(decodedBytes.subarray(0, MAX_FILE_PREVIEW_BYTES)), MAX_FILE_PREVIEW_BYTES);
+        }
+        return { ok: true, file: { name, mime_type, size_bytes, sha256, preview_text } };
+      }
+
+      const fallbackText = hasInlineText
+        ? String(rawFileText)
+        : (hasInlineName && !hasInlineSize && (args.custom_text != null || args.customText != null || args.text != null)
+          ? String(args.custom_text != null ? args.custom_text : (args.customText != null ? args.customText : args.text))
+          : null);
+
+      if (fallbackText != null) {
+        const name = sanitizeFileName(rawFileName || args.custom_title || args.customTitle || 'custom_file.txt') || 'custom_file.txt';
+        const mime_type = inferFileMimeType(name, rawFileMime, true);
+        const textBytes = enc.encode(fallbackText);
+        const size_bytes = textBytes.byteLength;
+        const sha256 = await sha256HexFromBytes(textBytes);
+        const preview_text = isTextLikeFile(name, mime_type)
+          ? truncateUtf8Bytes(fallbackText, MAX_FILE_PREVIEW_BYTES)
+          : null;
+        return { ok: true, file: { name, mime_type, size_bytes, sha256, preview_text } };
+      }
+
+      if (hasInlineSize) {
+        const name = sanitizeFileName(rawFileName || args.custom_title || args.customTitle || 'local_file') || 'local_file';
+        const mime_type = inferFileMimeType(name, rawFileMime, false);
+        const size_bytes = Math.round(Number(rawFileSize));
+        return { ok: true, file: { name, mime_type, size_bytes, sha256: null, preview_text: null } };
+      }
+
+      return {
+        ok: false,
+        error: '已提供 file_name 但缺少文件内容；请传入 file_text、file_base64、file_size_bytes，或通过宿主 WebMCP 传入 file_path。',
+      };
+    }
+
+    if (rawFilePath != null && String(rawFilePath).trim() !== '') {
+      return {
+        ok: false,
+        error: '未收到宿主解析后的文件附件（_fabushi_files）；沙箱 WebView 无法直接读取本机路径，请通过宿主 WebMCP 传入 file_path 或显式提供 file_name + file_text / file_base64。',
+      };
+    }
+
+    return { ok: true, file: null };
+  }
+
   async function executeSendDharma(rawArgs = {}) {
     await ensureReady();
     const {
@@ -1976,6 +2202,18 @@
     const availableSutras = (lastVm.sutras || []).map(su => su.title);
     const availablePackages = (lastVm.dharma_packages || []).map(p => p.display_name);
 
+    const fileRes = await resolveSendFilePayload(rawArgs);
+    if (!fileRes.ok) {
+      return {
+        ok: false,
+        dispatched: false,
+        error: fileRes.error,
+        summary: fileRes.error,
+        state_summary: snapshotSummary(),
+      };
+    }
+    const resolvedFile = fileRes.file;
+
     let matchedSutra = null;
     let matchedPkg = null;
     let cleanCustom = '';
@@ -1990,7 +2228,9 @@
     const hasCustom = customTextArg != null && String(customTextArg).trim() !== '';
     const hasSutra = sutra != null && String(sutra).trim() !== '';
 
-    if (hasPkg) {
+    if (resolvedFile) {
+      // File sending takes priority when host-resolved `_fabushi_files` or inline file args are present.
+    } else if (hasPkg) {
       matchedPkg = matchDharmaPackage(pkgArg);
       if (!matchedPkg) {
         return {
@@ -2013,7 +2253,7 @@
           dispatched: false,
           error: `未找到该经典: ${String(sutra)}`,
           available_sutras: availableSutras,
-          summary: `未找到经典「${String(sutra)}」。全球法布施内置 8 部规范佛经：${availableSutras.join('、')}；如需发送其他经典（如《僧伽吒经》），请改用 custom_title + custom_text 传入经名与正文。`,
+          summary: `未找到经典「${String(sutra)}」。全球法布施内置 8 部规范佛经：${availableSutras.join('、')}；如需发送其他经典（如《僧伽吒经》），请改用 custom_title + custom_text 传入经名与正文，或通过 file_path / file_name 直接发送文件。`,
           state_summary: snapshotSummary(),
         };
       }
@@ -2052,13 +2292,26 @@
 
     let contentLabel = '';
     let contentBytes = 0;
-    if (matchedPkg) {
+    let contentKind = '佛典经文';
+    if (resolvedFile) {
+      contentLabel = resolvedFile.name;
+      contentBytes = resolvedFile.size_bytes;
+      contentKind = '本机文件';
+      dispatch({
+        type: 'attach_custom_file',
+        name: resolvedFile.name,
+        size_bytes: resolvedFile.size_bytes,
+        preview_text: resolvedFile.preview_text,
+      });
+    } else if (matchedPkg) {
       dispatch({ type: 'select_dharma_package', key: matchedPkg.key });
       contentLabel = matchedPkg.display_name;
       contentBytes = matchedPkg.size_bytes || 0;
+      contentKind = '素材文件';
     } else if (cleanCustom) {
       contentLabel = resolvedCustomTitle;
       contentBytes = enc.encode(cleanCustom).length;
+      contentKind = '佛典经文';
       const previewCap = cleanCustom.length > 4096 ? cleanCustom.slice(0, 4096) + '…' : cleanCustom;
       dispatch({
         type: 'attach_custom_file',
@@ -2070,6 +2323,7 @@
       dispatch({ type: 'select_dharma_sutra', title: matchedSutra.title });
       contentLabel = matchedSutra.title;
       contentBytes = enc.encode(matchedSutra.content || '').length;
+      contentKind = '佛典经文';
     }
 
     // Use idempotent `apply_region_selection` instead of `toggle_region_country` so repeating e.g. "CN" never unselects it.
@@ -2114,7 +2368,9 @@
     const loopLabel = lastVm.is_looping
       ? (activeLoopMaxRounds > 0 ? `（循环模式 · 上限 ${activeLoopMaxRounds} 轮）` : '（持续循环模式）')
       : '';
-    const summary = `已启动全球法布施：《${contentLabel}》 → ${lastVm.region_summary || resolvedTarget}${loopLabel}`;
+    const summary = resolvedFile
+      ? `已启动全球法布施：本机文件「${contentLabel}」（${formatBytesShort(contentBytes)}） → ${lastVm.region_summary || resolvedTarget}${loopLabel}`
+      : `已启动全球法布施：《${contentLabel}》 → ${lastVm.region_summary || resolvedTarget}${loopLabel}`;
     return {
       ok: true,
       dispatched: true,
@@ -2122,12 +2378,25 @@
       dharma_package: matchedPkg ? matchedPkg.display_name : null,
       custom_title: cleanCustom ? contentLabel : null,
       content_title: contentLabel,
+      content_kind: contentKind,
+      contentKind: contentKind,
+      file_name: resolvedFile ? resolvedFile.name : null,
+      fileName: resolvedFile ? resolvedFile.name : null,
+      file_mime_type: resolvedFile ? resolvedFile.mime_type : null,
+      fileMimeType: resolvedFile ? resolvedFile.mime_type : null,
+      file_size_bytes: resolvedFile ? resolvedFile.size_bytes : null,
+      fileSizeBytes: resolvedFile ? resolvedFile.size_bytes : null,
+      file_sha256: resolvedFile ? resolvedFile.sha256 : null,
+      fileSha256: resolvedFile ? resolvedFile.sha256 : null,
       bytes_size: contentBytes,
+      bytesSize: contentBytes,
       target_country: resolvedTarget,
       targetCountry: resolvedTarget,
       looping: !!lastVm.is_looping,
       max_rounds: activeLoopMaxRounds,
+      maxRounds: activeLoopMaxRounds,
       interval_secs: activeLoopIntervalSecs,
+      intervalSecs: activeLoopIntervalSecs,
       globalSentCount: lastVm.global_sent_count || 0,
       statusText: (snap && snap.status_text) || summary,
       summary,
@@ -2163,7 +2432,7 @@
   const flagshipTools = [
     {
       name: 'dedicate_merit',
-      description: '向全球或指定国家/地区节点发起经典、法宝包或任意自定义经文的法布施与持续循环回向（离线优先）',
+      description: '向全球或指定国家/地区节点发起经典、法宝包、本机/自定义文件（支持 file_path 或 file_name + file_text/file_base64 直发，无需系统文件选择器）或任意自定义经文的法布施与持续循环回向（离线优先）',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2171,6 +2440,16 @@
           dharmaPackage: { type: 'string' },
           customTitle: { type: 'string' },
           customText: { type: 'string' },
+          filePath: { type: 'string', description: '本机文件路径（Host local file path，宿主安全注入，无需 OS File Picker）' },
+          file_path: { type: 'string', description: 'Local host file path resolved by Fabushi host without OS File Picker' },
+          fileName: { type: 'string', description: '内联/自定义文件名（Inline file name，如 经文.txt / 法宝.pdf）' },
+          file_name: { type: 'string', description: 'Inline or custom file name (combine with file_text / file_base64)' },
+          fileText: { type: 'string', description: '内联 UTF-8 文本文件内容（Inline UTF-8 file text）' },
+          file_text: { type: 'string', description: 'Inline UTF-8 text content to send directly as a file' },
+          fileBase64: { type: 'string', description: '内联 Base64 文件字节（Inline Base64-encoded file bytes）' },
+          file_base64: { type: 'string', description: 'Inline Base64-encoded binary/text file bytes' },
+          fileMimeType: { type: 'string', description: '可选文件 MIME 类型（Optional MIME type）' },
+          file_mime_type: { type: 'string', description: 'Optional file MIME type (e.g. text/plain, application/pdf)' },
           targetCountry: { type: 'string' },
           looping: { type: 'boolean' },
           intervalSecs: { type: 'integer' },
@@ -2278,7 +2557,7 @@
     },
     {
       name: 'fabushi_send_dharma',
-      description: `直接在小程序界面选择指定内置经典（${CANONICAL_SUTRAS.join('、')}）、R2 法宝包或自定义/下载经文（custom_title + custom_text）与目标国家/全球节点（ALL），并发起单轮或持续循环法布施传输`,
+      description: `直接在小程序界面选择指定内置经典（${CANONICAL_SUTRAS.join('、')}）、R2 法宝包、本机/自定义文件（file_path 或 file_name + file_text/file_base64，无需系统文件选择器）或自定义/下载经文（custom_title + custom_text）与目标国家/全球节点（ALL），并发起单轮或持续循环法布施传输`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -2286,6 +2565,11 @@
           dharma_package: { type: 'string' },
           custom_title: { type: 'string' },
           custom_text: { type: 'string' },
+          file_path: { type: 'string', description: '本机文件路径（Direct local file path resolved by host without OS File Picker; combinable with target_country / looping / interval_secs / max_rounds）' },
+          file_name: { type: 'string', description: '自定义/内联文件名（Custom/inline file name, e.g. 经文.txt / 法宝.pdf; pair with file_text or file_base64）' },
+          file_text: { type: 'string', description: '内联 UTF-8 文本文件内容（Inline UTF-8 file text sent directly without OS File Picker）' },
+          file_base64: { type: 'string', description: '内联 Base64 文件内容（Inline Base64-encoded file bytes sent directly without OS File Picker）' },
+          file_mime_type: { type: 'string', description: '可选文件 MIME 类型（Optional MIME type, e.g. text/plain, application/pdf, application/zip）' },
           target_country: { type: 'string' },
           looping: { type: 'boolean' },
           interval_secs: { type: 'integer' },
@@ -2462,15 +2746,20 @@
       },
       {
         name: 'fabushi_send_dharma',
-        title: '发起全球法布施（支持任意自定义经文与持续循环发送）',
-        description: `在小程序界面选择指定内置经典（${sutrasDesc}）、R2 法宝包或任意网上下载/自定义经文（custom_title + custom_text）与目标国家/全球节点（ALL），并发起单轮或持续循环法布施传输`,
+        title: '发起全球法布施（支持内置经典、本机/自定义文件、自定义经文与持续循环发送）',
+        description: `在小程序界面选择指定内置经典（${sutrasDesc}）、R2 法宝包、本机/自定义文件（file_path 或 file_name + file_text / file_base64 直发，无需系统文件选择器）或任意网上下载/自定义经文（custom_title + custom_text）与目标国家/全球节点（ALL），并发起单轮或持续循环法布施传输`,
         inputSchema: {
           type: 'object',
           properties: {
-            sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要布施的 8 部内置规范佛经（${sutrasDesc}；发送其他经典请使用 custom_title + custom_text，默认 心经）` },
+            sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要布施的 8 部内置规范佛经（${sutrasDesc}；发送其他经典请使用 custom_title + custom_text，发送文件请使用 file_path 或 file_name，默认 心经）` },
             dharma_package: { type: 'string', description: '要布施的 12 种 R2 法宝包名称或对象键（可选）' },
             custom_title: { type: 'string', description: '自定义或网上下载经文的经名/标题（如 僧伽吒经，与 custom_text 搭配使用）' },
             custom_text: { type: 'string', description: '自定义或网上下载的完整/节选经文文本、佛号或链接（可选）' },
+            file_path: { type: 'string', description: '要直接法布施的本机文件路径（Direct local file path resolved by host without OS File Picker; supports .txt/.md/.pdf/.zip/images/audio, combinable with target_country, looping, interval_secs, max_rounds）' },
+            file_name: { type: 'string', description: '内联/自定义文件名（Custom/inline file name, e.g. 经文.txt or 法宝.pdf; pair with file_text or file_base64 to send directly without OS File Picker）' },
+            file_text: { type: 'string', description: '内联 UTF-8 文本文件内容（Inline UTF-8 text content paired with file_name, combinable with target_country & looping）' },
+            file_base64: { type: 'string', description: '内联二进制或文本文件的 Base64 内容（Inline Base64-encoded file bytes paired with file_name, without OS File Picker）' },
+            file_mime_type: { type: 'string', description: '可选文件 MIME 类型（Optional MIME type, e.g. text/plain, application/pdf, application/zip, image/png, audio/mpeg）' },
             target_country: { type: 'string', description: '目标地区 ISO 代码或中文名，ALL 代表全球（默认 ALL，如 CN / US / JP）' },
             looping: { type: 'boolean', description: '是否开启持续循环布施（默认 false）' },
             interval_secs: { type: 'integer', minimum: 5, maximum: 86400, description: '后台循环每轮间隔秒数（默认 60）' },
@@ -2480,8 +2769,8 @@
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         execution_surface: 'hybrid',
         ui_mode: 'pip',
-        intents: ['发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '发送经文', '循环发送', '循环布施', '持续发送', '自动发送', '弘法传递'],
-        examples: ['发送金刚经', '向全球发送心经', '布施地藏经到中国', '循环发送僧伽吒经'],
+        intents: ['发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '发送经文', '发送文件', '发文件', '发送本地文件', '布施文件', '上传文件', '循环发送', '循环布施', '持续发送', '自动发送', 'send file', 'send dharma'],
+        examples: ['发送金刚经', '向全球发送心经', '布施地藏经到中国', '循环发送僧伽吒经', '把本地经文.txt发送到全球'],
         execute: executeSendDharma,
       },
       {
@@ -2724,13 +3013,25 @@
   }
 
   hostBridge.on('host.aiToolInvoke', async payload => {
-    const tool = toolMap.get(payload?.name || payload?.tool);
+    const toolName = payload?.toolName || payload?.name || payload?.tool;
+    const tool = toolMap.get(toolName);
     if (!tool) return;
+    const invokeArgs = payload?.arguments || payload?.args || payload?.params || {};
+    const callId = payload?.callId;
     try {
-      const result = await withFocusRestoreSuppressed(() => tool.execute(payload?.args || payload?.params || {}));
-      hostBridge.call('ai.emitState', { state: snapshotSummary(), lastToolResult: { id: payload?.callId, tool: tool.name, ok: true, result } }, 800).catch(() => {});
+      const result = await withFocusRestoreSuppressed(() => tool.execute(invokeArgs));
+      const snap = snapshotSummary();
+      hostBridge.call('ai.emitState', {
+        state: Object.assign({}, snap || {}, { __aiToolResult: { callId, toolName: tool.name, ok: true, output: result } }),
+        lastToolResult: { id: callId, tool: tool.name, ok: true, result },
+      }, 800).catch(() => {});
     } catch (err) {
-      hostBridge.call('ai.emitState', { state: snapshotSummary(), lastToolResult: { id: payload?.callId, tool: tool.name, ok: false, error: String(err) } }, 800).catch(() => {});
+      const errStr = err && err.message ? err.message : String(err);
+      const snap = snapshotSummary();
+      hostBridge.call('ai.emitState', {
+        state: Object.assign({}, snap || {}, { __aiToolResult: { callId, toolName: tool.name, ok: false, error: errStr } }),
+        lastToolResult: { id: callId, tool: tool.name, ok: false, error: errStr },
+      }, 800).catch(() => {});
     }
   });
   hostBridge.on('host.themeChanged', payload => {

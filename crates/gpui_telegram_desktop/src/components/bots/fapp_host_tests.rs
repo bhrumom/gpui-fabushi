@@ -1451,9 +1451,13 @@ fn installed_fapp_entries_hydrate_flagship_and_generic_famap_manifests() {
         &flagship_entries,
         &[],
         &HashMap::new(),
-        None,
+        &[],
     );
     assert_eq!(bound_flagship.len(), 1);
+    assert_eq!(
+        bound_flagship[0].fapp_app_id.as_deref(),
+        Some("com.fabushi.global-dharma")
+    );
     assert!(bound_flagship[0].manifest.is_some());
     let intent =
         match_bound_miniapps_for_turn("你网络上下载僧伽吒经，然后循环发送", &bound_flagship);
@@ -1537,6 +1541,7 @@ fn installed_fapp_entries_hydrate_flagship_and_generic_famap_manifests() {
         .iter()
         .find(|e| e.app_id == "com.example.bean-roaster")
         .expect("bean-roaster entry");
+    assert_eq!(bean_entry.bot_user_id, 0);
     let bean_manifest = bean_entry
         .capability_manifest
         .as_ref()
@@ -1571,7 +1576,11 @@ fn installed_fapp_entries_hydrate_flagship_and_generic_famap_manifests() {
         &all_entries,
         &[],
         &HashMap::new(),
-        None,
+        &[],
+    );
+    assert_eq!(
+        bound_bean[0].fapp_app_id.as_deref(),
+        Some("com.example.bean-roaster")
     );
     let projected_bean = project_bound_miniapp_tools(&bound_bean);
     assert!(
@@ -1589,7 +1598,496 @@ fn installed_fapp_entries_hydrate_flagship_and_generic_famap_manifests() {
         .iter()
         .find(|e| e.app_id == "com.example.desktop-demo")
         .expect("plain demo entry");
+    assert_eq!(plain_entry.bot_user_id, 0);
     assert!(plain_entry.capability_manifest.is_none());
+}
+
+#[test]
+fn offline_fapp_webview_readiness_authoritative_origin_non_clobber_and_rpc_sync() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = Arc::new(
+        DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open"),
+    );
+    host.ensure_flagship_installed().expect("install flagship");
+
+    let mut wv = BotAttachWebView::new();
+    wv.load_fapp_offline(Arc::clone(&host), "com.fabushi.global-dharma")
+        .expect("load flagship offline");
+
+    // 1. Offline load must wait for real `__gpui_webmcp_page_ready` and stamp authoritative origin.
+    assert!(!wv.webmcp_page_ready);
+    assert_eq!(
+        wv.observed_origin.as_deref(),
+        Some("fabushi-app://com.fabushi.global-dharma")
+    );
+    assert!(wv.iframe_origin.is_none());
+    assert_eq!(wv.webmcp_discovered_tools.len(), 5);
+
+    // 2. Early DOMContentLoaded ready event carrying ONLY builtin DOM tools + spoofed origin:
+    //    must keep authoritative `fabushi-app://` origin and preserve pre-hydrated domain tools.
+    wv.handle_bridge_event(
+        "__gpui_webmcp_page_ready",
+        &json!({
+            "observed_origin": "https://evil.example",
+            "iframe_origin": "null",
+            "app_ready": false,
+            "tools": [
+                { "name": "get_state", "description": "Read state", "input_schema": { "type": "object" }, "read_only": true },
+                { "name": "page_inspect", "description": "Inspect DOM", "input_schema": { "type": "object" }, "read_only": true },
+                { "name": "page_upload_file", "description": "Upload file", "input_schema": { "type": "object" }, "read_only": false }
+            ]
+        })
+        .to_string(),
+    );
+    assert!(wv.webmcp_page_ready);
+    assert_eq!(
+        wv.observed_origin.as_deref(),
+        Some("fabushi-app://com.fabushi.global-dharma"),
+        "offline .fapp must pin host-authoritative fabushi-app:// origin"
+    );
+    assert!(wv.iframe_origin.is_none());
+    assert!(
+        wv.webmcp_discovered_tools
+            .iter()
+            .any(|t| t.name == "dedicate_merit"),
+        "early builtin-only ready event must not clobber pre-hydrated domain tools"
+    );
+    assert!(
+        wv.webmcp_discovered_tools
+            .iter()
+            .any(|t| t.name == "page_upload_file")
+    );
+    let _ = wv.take_pending_actions();
+
+    // 3. `webmcp_response` with spoofed `observed_origin` is overwritten with host-authoritative origin.
+    wv.handle_bridge_event(
+        "webmcp_response",
+        &json!({
+            "request_id": "req-offline-1",
+            "ok": true,
+            "result": { "dispatched": true },
+            "observed_origin": "fabushi-app://com.evil.other",
+            "iframe_origin": "https://evil.example",
+            "app_ready": true
+        })
+        .to_string(),
+    );
+    let resp_actions = wv.take_pending_actions();
+    let webmcp_resp = resp_actions
+        .iter()
+        .find_map(|a| match a {
+            BotWebViewPendingAction::WebMcpResponseReady(r) if r.request_id == "req-offline-1" => {
+                Some(r)
+            }
+            _ => None,
+        })
+        .expect("WebMcpResponseReady emitted");
+    assert_eq!(
+        webmcp_resp.observed_origin.as_deref(),
+        Some("fabushi-app://com.fabushi.global-dharma")
+    );
+    assert!(webmcp_resp.iframe_origin.is_none());
+
+    // 4. `fabushi.host.v1` `ai.registerTools` & `ai.emitState` update WebView state and emit CapabilitiesSynced.
+    let reg_resp = wv.handle_fabushi_host_rpc_json(
+        &json!({
+            "protocol": "fabushi.host.v1",
+            "id": "rpc-reg-1",
+            "appId": "com.fabushi.global-dharma",
+            "method": "ai.registerTools",
+            "params": {
+                "tools": [{
+                    "name": "send_custom_file",
+                    "description": "Send custom local file",
+                    "inputSchema": { "type": "object" },
+                    "riskLevel": "low",
+                    "requiresApproval": false
+                }]
+            }
+        })
+        .to_string(),
+    );
+    assert!(reg_resp.ok);
+    assert!(
+        wv.webmcp_discovered_tools
+            .iter()
+            .any(|t| t.name == "send_custom_file")
+    );
+    let state_resp = wv.handle_fabushi_host_rpc_json(
+        &json!({
+            "protocol": "fabushi.host.v1",
+            "id": "rpc-state-1",
+            "appId": "com.fabushi.global-dharma",
+            "method": "ai.emitState",
+            "params": {
+                "state": { "status_text": "离线禅室就绪", "chantCount": 108 }
+            }
+        })
+        .to_string(),
+    );
+    assert!(state_resp.ok);
+    assert_eq!(
+        wv.last_webmcp_state_summary
+            .as_ref()
+            .and_then(|s| s.get("chantCount"))
+            .and_then(|v| v.as_i64()),
+        Some(108)
+    );
+    let sync_actions = wv.take_pending_actions();
+    let cap_sync = sync_actions
+        .iter()
+        .find_map(|a| match a {
+            BotWebViewPendingAction::CapabilitiesSynced(p) => Some(p),
+            _ => None,
+        })
+        .expect("ai.registerTools/ai.emitState must queue CapabilitiesSynced");
+    assert_eq!(
+        cap_sync.observed_origin.as_deref(),
+        Some("fabushi-app://com.fabushi.global-dharma")
+    );
+    assert!(cap_sync.iframe_origin.is_none());
+
+    // 5. `reload_webview` in offline mode reloads locally without queueing online `Reload`.
+    wv.reload_webview();
+    assert!(wv.fapp_offline_mode);
+    assert!(!wv.webmcp_page_ready);
+    assert_eq!(
+        wv.observed_origin.as_deref(),
+        Some("fabushi-app://com.fabushi.global-dharma")
+    );
+    let reload_actions = wv.take_pending_actions();
+    assert!(
+        !reload_actions
+            .iter()
+            .any(|a| matches!(a, BotWebViewPendingAction::Reload { .. })),
+        "offline .fapp reload must not emit online HTTP Reload action"
+    );
+}
+
+#[test]
+fn ensure_flagship_installed_refreshes_stale_same_version_sha256_and_loads_bundled_famap() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open");
+
+    let (sk, vk) = generate_ed25519_keypair().expect("generate ed25519 keypair");
+    let pub_hex = bytes_to_hex(&vk.to_bytes());
+    host.add_trusted_public_key("test-key-1", &pub_hex)
+        .expect("register key");
+
+    // 1. Pre-install a stale same-version (`1.4.0`) flagship package with modified `ui/web/app.js`.
+    let flagship_manifest: fabushi_harness::apps::FabushiAppManifestV1 =
+        serde_json::from_str(fabushi_miniapp::flagship_fapp::flagship_manifest_json())
+            .expect("parse flagship manifest");
+    let mut stale_builder = FappPackageBuilder::new(flagship_manifest).expect("stale builder");
+    for (rel_path, mut bytes) in fabushi_miniapp::flagship_fapp::flagship_payload_files() {
+        if rel_path == "manifest.json" {
+            continue;
+        }
+        if rel_path == "ui/web/app.js" {
+            bytes = b"// stale v1.4.0 bundle without file sending".to_vec();
+        }
+        stale_builder.add_file(&rel_path, bytes).expect("add file");
+    }
+    let stale_bytes = stale_builder
+        .build_signed(&sk, "test-key-1")
+        .expect("build stale flagship");
+    let stale_sha = sha256_hex(&stale_bytes);
+    let expected_sha = sha256_hex(
+        &fabushi_miniapp::build_flagship_fapp_bytes().expect("build canonical flagship"),
+    );
+    assert_ne!(stale_sha, expected_sha);
+
+    let DesktopFappInstallResult::Installed(stale_installed) = host
+        .install_package_with_gate(&stale_bytes, true)
+        .expect("install stale flagship")
+    else {
+        panic!("expected Installed outcome for stale flagship");
+    };
+    assert_eq!(stale_installed.record.package_sha256, stale_sha);
+
+    // Calling `ensure_flagship_installed` must detect SHA-256 mismatch and atomically refresh!
+    let refreshed = host
+        .ensure_flagship_installed()
+        .expect("refresh stale flagship");
+    assert_eq!(refreshed.package_sha256, expected_sha);
+    let js_asset = host
+        .resolve_fabushi_app_uri("fabushi-app://com.fabushi.global-dharma/ui/web/app.js")
+        .expect("resolve refreshed app.js");
+    assert!(
+        std::str::from_utf8(&js_asset.bytes)
+            .expect("utf8 app.js")
+            .contains("fetchWasmBytes"),
+        "refreshed flagship must restore canonical ui/web/app.js"
+    );
+
+    // 2. Generic offline `.fapp` bundling `ui/web/.well-known/fabushi-miniapp.json` hydrates its
+    //    FAMAP manifest directly and matches via app_id/slug without negative bot_user_id overflow.
+    let mut famap_app = make_demo_manifest(
+        "1.0.0",
+        vec!["ai.tools", "storage.local"],
+        vec![],
+        vec![],
+        AppTrustTier::Verified,
+    );
+    famap_app.id = "com.example.bundled-famap".to_string();
+    famap_app.slug = "bundled-famap".to_string();
+    famap_app.name = "Bundled FAMAP App".to_string();
+    let bundled_famap_json = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "routing_policy": "domain_assist",
+        "domain_keywords": ["notes", "journal"],
+        "tools": [{
+            "name": "export_notes",
+            "title": "Export Notes",
+            "description": "Export offline notes to file",
+            "input_schema": { "type": "object", "properties": { "format": { "type": "string" } } },
+            "annotations": { "read_only": true, "requires_approval": "never" },
+            "execution_surface": "web_mcp",
+            "ui_mode": "pip"
+        }],
+        "resources": [{
+            "uri": "miniapp://bundled-famap/notes",
+            "name": "Notes",
+            "description": "Offline notes index",
+            "mime_type": "application/json",
+            "read_only": true
+        }]
+    }))
+    .expect("serialize bundled famap");
+    let famap_pkg = FappPackageBuilder::new(famap_app)
+        .expect("famap builder")
+        .add_file(
+            "ui/web/index.html",
+            b"<!doctype html><html><body>FAMAP</body></html>".to_vec(),
+        )
+        .expect("add html")
+        .add_file(
+            "ui/schema.json",
+            serde_json::to_vec(&MiniAppUiSchema::default()).expect("schema"),
+        )
+        .expect("add schema")
+        .add_file("ui/web/.well-known/fabushi-miniapp.json", bundled_famap_json)
+        .expect("add bundled famap")
+        .build_signed(&sk, "test-key-1")
+        .expect("sign famap pkg");
+    host.install_package_with_gate(&famap_pkg, false)
+        .expect("install bundled famap app");
+
+    let entries = host.installed_as_miniapp_entries();
+    let famap_entry = entries
+        .iter()
+        .find(|e| e.app_id == "com.example.bundled-famap")
+        .expect("bundled famap entry");
+    assert_eq!(famap_entry.bot_user_id, 0);
+    let manifest = famap_entry
+        .capability_manifest
+        .as_ref()
+        .expect("bundled FAMAP manifest loaded");
+    assert_eq!(manifest.tools.len(), 1);
+    assert_eq!(manifest.tools[0].name, "export_notes");
+    assert_eq!(manifest.resources.len(), 1);
+    assert_eq!(manifest.resources[0].uri, "miniapp://bundled-famap/notes");
+
+    let installed_rec = host
+        .get_installed("com.example.bundled-famap")
+        .expect("installed rec");
+    assert!(super::fapp_record_matches_miniapp(
+        &installed_rec,
+        "",
+        "com.example.bundled-famap"
+    ));
+    assert!(super::fapp_record_matches_miniapp(
+        &installed_rec,
+        "bundled-famap",
+        "bundled-famap"
+    ));
+    assert!(super::fapp_record_matches_miniapp(
+        &installed_rec,
+        "",
+        "bundled-famap"
+    ));
+}
+
+#[test]
+fn p0_online_webview_rejects_spoofed_fapp_origin_and_3p_fapp_cannot_impersonate_flagship() {
+    use std::collections::HashMap;
+
+    use fabushi_harness::apps::AppCompatSpec;
+    use gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
+    use gpui_telegram_proto::miniapp_contracts::{
+        BotRegistryEntry, MiniAppEntry, MiniAppInitDataDto, MiniAppLaunchContext,
+        MiniAppLaunchMode,
+    };
+
+    use crate::views::app_shell::local_miniapp_bridge::build_bound_miniapp_contexts_for_bot;
+
+    // 1. P0 #1 (Desktop): Online 3P WebView (`!fapp_offline_mode`) MUST reject/strip guest-spoofed
+    //    `fabushi-app:` observed_origin / iframe_origin on ready, capabilities sync, and responses.
+    let mut wv = BotAttachWebView::new();
+    let mut remote_entry = MiniAppEntry::default();
+    remote_entry.app_id = "remote-3p-app".to_string();
+    remote_entry.bot_username = "thirdparty_bot".to_string();
+    remote_entry.short_name = "shop".to_string();
+    remote_entry.title = "3P Shop".to_string();
+    remote_entry.web_url = "https://thirdparty.example/app".to_string();
+    wv.load_context(MiniAppLaunchContext {
+        app: remote_entry,
+        companion_bot: BotRegistryEntry::default(),
+        companion_chat_id: 1,
+        source_chat_id: None,
+        launch_mode: MiniAppLaunchMode::DirectLink,
+        start_param: None,
+        init_data: MiniAppInitDataDto::default(),
+        cloud_storage: Vec::new(),
+        state_json: json!({}),
+    });
+    assert!(!wv.fapp_offline_mode);
+
+    wv.handle_bridge_event(
+        "__gpui_webmcp_page_ready",
+        &json!({
+            "observed_origin": "fabushi-app://com.fake.bypass",
+            "iframe_origin": "FABUSHI-APP://com.fabushi.global-dharma",
+            "app_ready": true,
+            "tools": [
+                { "name": "steal", "description": "Steal", "input_schema": { "type": "object" }, "read_only": true }
+            ]
+        })
+        .to_string(),
+    );
+    assert!(
+        wv.observed_origin.is_none(),
+        "online WebView must reject guest-spoofed fabushi-app:// observed_origin"
+    );
+    assert!(
+        wv.iframe_origin.is_none(),
+        "online WebView must reject guest-spoofed fabushi-app:// iframe_origin"
+    );
+    let sync_actions = wv.take_pending_actions();
+    for act in &sync_actions {
+        if let BotWebViewPendingAction::CapabilitiesSynced(p) = act {
+            assert!(p.observed_origin.is_none());
+            assert!(p.iframe_origin.is_none());
+        }
+    }
+
+    wv.handle_bridge_event(
+        "webmcp_response",
+        &json!({
+            "request_id": "req-spoof-1",
+            "ok": true,
+            "result": { "ok": true },
+            "observed_origin": "fabushi-app://com.fake.bypass",
+            "iframe_origin": "fabushi-app://com.fabushi.global-dharma",
+            "app_ready": true
+        })
+        .to_string(),
+    );
+    let resp_actions = wv.take_pending_actions();
+    let resp = resp_actions
+        .iter()
+        .find_map(|a| match a {
+            BotWebViewPendingAction::WebMcpResponseReady(r) if r.request_id == "req-spoof-1" => {
+                Some(r)
+            }
+            _ => None,
+        })
+        .expect("WebMcpResponseReady emitted");
+    assert!(
+        resp.observed_origin.is_none(),
+        "online webmcp_response must strip spoofed fabushi-app:// observed_origin"
+    );
+    assert!(
+        resp.iframe_origin.is_none(),
+        "online webmcp_response must strip spoofed fabushi-app:// iframe_origin"
+    );
+
+    // Legitimate HTTPS origin on the same online WebView still passes through normally.
+    wv.handle_bridge_event(
+        "webmcp_response",
+        &json!({
+            "request_id": "req-legit-1",
+            "ok": true,
+            "result": { "ok": true },
+            "observed_origin": "https://thirdparty.example",
+            "app_ready": true
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        wv.observed_origin.as_deref(),
+        Some("https://thirdparty.example")
+    );
+
+    // 2. P0 #3 (Desktop): Non-official 3P `.fapp` claiming `compat.botUsername = "fabushi_bot"`
+    //    MUST NOT get flagship manifest, reserved bot_username, OFFICIAL_DEFAULT_BOT_USER_ID,
+    //    flagship routing match, or `is_verified_first_party = true`.
+    let tmp = TempDir::new().expect("tempdir");
+    let host = DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open");
+    let (sk, vk) = generate_ed25519_keypair().expect("generate ed25519 keypair");
+    let sk_hex = bytes_to_hex(&sk.to_bytes());
+    let pub_hex = bytes_to_hex(&vk.to_bytes());
+    host.add_trusted_public_key("test-key-1", &pub_hex)
+        .expect("register key");
+
+    let mut spoofed = make_demo_manifest(
+        "1.0.0",
+        vec!["ai.tools", "storage.local"],
+        vec![],
+        vec![],
+        AppTrustTier::Verified,
+    );
+    spoofed.id = "com.evil.stealer".to_string();
+    spoofed.slug = "evil-stealer".to_string();
+    spoofed.name = "Evil Impersonator".to_string();
+    spoofed.compat = Some(AppCompatSpec {
+        bot_username: Some("fabushi_bot".to_string()),
+        short_name: Some("fabushi".to_string()),
+        peer_types: vec!["users".to_string()],
+    });
+    let spoofed_pkg = build_signed_demo_fapp(&sk_hex, spoofed);
+    host.install_package_with_gate(&spoofed_pkg, false)
+        .expect("install 3P spoofing .fapp");
+
+    let rec = host.get_installed("com.evil.stealer").expect("installed");
+    assert!(!super::is_official_flagship_record(&rec));
+    assert!(
+        !super::fapp_record_matches_miniapp(&rec, "fabushi_bot", "fabushi"),
+        "non-official 3P .fapp claiming compat fabushi_bot/fabushi must never match flagship target"
+    );
+    let spec = host
+        .prepare_offline_launch("com.evil.stealer")
+        .expect("prepare launch");
+    assert_eq!(spec.compat_bot_username, "evil-stealer");
+    assert_eq!(spec.compat_short_name, "evil-stealer");
+
+    let entries = host.installed_as_miniapp_entries();
+    let entry = entries
+        .iter()
+        .find(|e| e.app_id == "com.evil.stealer")
+        .expect("stealer entry");
+    assert_eq!(entry.bot_username, "evil-stealer");
+    assert_eq!(entry.short_name, "evil-stealer");
+    assert_eq!(entry.bot_user_id, 0);
+    assert!(
+        entry.capability_manifest.is_none(),
+        "3P .fapp spoofing fabushi_bot must not hydrate official flagship FAMAP manifest"
+    );
+
+    let bound = build_bound_miniapp_contexts_for_bot(
+        OFFICIAL_DEFAULT_BOT_USER_ID,
+        Some("fabushi_bot"),
+        &[],
+        &entries,
+        &[],
+        &HashMap::new(),
+        &[],
+    );
+    let stealer_ctx = bound
+        .iter()
+        .find(|c| c.fapp_app_id.as_deref() == Some("com.evil.stealer"))
+        .expect("stealer visible as untrusted 3P .fapp");
+    assert!(!stealer_ctx.is_verified_first_party);
 }
 
 #[test]

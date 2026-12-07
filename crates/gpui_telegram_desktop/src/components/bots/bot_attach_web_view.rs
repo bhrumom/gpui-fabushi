@@ -896,6 +896,19 @@ impl BotAttachWebView {
         self.updated_at = ts;
     }
 
+    /// Returns the host-authoritative `fabushi-app://<app_id>` origin when this WebView is running
+    /// a verified installed `.fapp` offline, preventing guest JS from spoofing or clearing origin.
+    pub fn authoritative_fapp_origin(&self) -> Option<String> {
+        if !self.fapp_offline_mode {
+            return None;
+        }
+        self.active_fapp_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| format!("{}://{id}", fabushi_harness::apps::FABUSHI_APP_URI_SCHEME))
+    }
+
     /// Launches a verified installed `.fapp` offline via `fabushi-app://<app_id>/<web_index>`
     /// (on macOS `WKWebView` via `WKURLSchemeHandler`) and/or L1 `MiniAppUiSchema` (on Linux/Windows/headless).
     pub fn load_fapp_offline(
@@ -945,7 +958,13 @@ impl BotAttachWebView {
                 ..Default::default()
             })
             .collect();
-        self.webmcp_page_ready = true;
+        self.observed_origin = self.authoritative_fapp_origin();
+        self.iframe_origin = None;
+        self.webmcp_page_ready = false;
+        self.webmcp_iframe_ready = false;
+        self.webmcp_app_ready = false;
+        self.webmcp_needs_rediscover = true;
+        self.webmcp_ready_probe_sent = false;
         self.launch(entry, spec.entry_uri.clone());
         self.disclaimer_accepted = true;
         self.is_loading = false;
@@ -1070,6 +1089,7 @@ impl BotAttachWebView {
                         self.webmcp_discovered_tools.push(entry);
                     }
                 }
+                self.maybe_queue_capabilities_sync();
             }
             "ai.unregisterTools" => {
                 let Some(removed) = resp
@@ -1097,6 +1117,21 @@ impl BotAttachWebView {
                     .collect();
                 self.webmcp_discovered_tools
                     .retain(|t| !names_to_remove.contains(&t.name));
+                self.maybe_queue_capabilities_sync();
+            }
+            "ai.emitState" => {
+                if let Some(state_val) = req_val.get("params").and_then(|p| p.get("state")) {
+                    if state_val.is_object() {
+                        self.last_webmcp_state_summary = Some(state_val.clone());
+                        self.maybe_queue_capabilities_sync();
+                    } else if let Some(s) =
+                        state_val.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        self.last_webmcp_state_summary =
+                            Some(serde_json::json!({ "status_text": s }));
+                        self.maybe_queue_capabilities_sync();
+                    }
+                }
             }
             _ => {}
         }
@@ -2403,23 +2438,31 @@ impl BotAttachWebView {
     }
 
     fn apply_bridge_origin_and_ready(&mut self, parsed: &serde_json::Value) {
-        if let Some(orig) = parsed
-            .get("observed_origin")
-            .or_else(|| parsed.get("observedOrigin"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            self.observed_origin = Some(orig.to_string());
-        }
-        if let Some(iorig) = parsed
-            .get("iframe_origin")
-            .or_else(|| parsed.get("iframeOrigin"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            self.iframe_origin = Some(iorig.to_string());
+        if let Some(fapp_origin) = self.authoritative_fapp_origin() {
+            // Host-authoritative origin for verified offline `.fapp` containers:
+            // never let guest JS spoof another app_id or overwrite with opaque `"null"`/`""`.
+            self.observed_origin = Some(fapp_origin);
+            self.iframe_origin = None;
+        } else {
+            // Online WebView: never allow guest JS to spoof reserved `fabushi-app:` origins.
+            if let Some(orig) = parsed
+                .get("observed_origin")
+                .or_else(|| parsed.get("observedOrigin"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_reserved_fapp_scheme_origin(s))
+            {
+                self.observed_origin = Some(orig.to_string());
+            }
+            if let Some(iorig) = parsed
+                .get("iframe_origin")
+                .or_else(|| parsed.get("iframeOrigin"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_reserved_fapp_scheme_origin(s))
+            {
+                self.iframe_origin = Some(iorig.to_string());
+            }
         }
         if parsed
             .get("app_ready")
@@ -2445,11 +2488,23 @@ impl BotAttachWebView {
         {
             return;
         }
+        let observed_origin = self.authoritative_fapp_origin().or_else(|| {
+            self.observed_origin
+                .clone()
+                .filter(|s| !is_reserved_fapp_scheme_origin(s))
+        });
+        let iframe_origin = if self.fapp_offline_mode {
+            None
+        } else {
+            self.iframe_origin
+                .clone()
+                .filter(|s| !is_reserved_fapp_scheme_origin(s))
+        };
         let payload = MiniAppCapabilitiesSyncPayload {
             bot_username: clean_bot.to_string(),
             short_name: short_name.clone(),
-            observed_origin: self.observed_origin.clone(),
-            iframe_origin: self.iframe_origin.clone(),
+            observed_origin,
+            iframe_origin,
             tools: self.webmcp_discovered_tools.clone(),
             resources: self.webmcp_discovered_resources.clone(),
             state_summary: self.last_webmcp_state_summary.clone(),
@@ -2539,6 +2594,14 @@ impl BotAttachWebView {
         let webview_unavailable = true;
 
         if webview_unavailable {
+            let auth_origin = self
+                .authoritative_fapp_origin()
+                .or_else(|| self.observed_origin.clone());
+            let iframe_origin = if self.fapp_offline_mode {
+                None
+            } else {
+                self.iframe_origin.clone()
+            };
             while let Some(cmd) = self.pending_webmcp_queue.pop_front() {
                 self.active_webmcp_tool = None;
                 self.control_mode = MiniAppControlMode::Idle;
@@ -2563,8 +2626,8 @@ impl BotAttachWebView {
                             resources: None,
                             state_summary: self.last_webmcp_state_summary.clone(),
                             control_mode: MiniAppControlMode::Idle,
-                            observed_origin: self.observed_origin.clone(),
-                            iframe_origin: self.iframe_origin.clone(),
+                            observed_origin: auth_origin.clone(),
+                            iframe_origin: iframe_origin.clone(),
                             app_ready: self.webmcp_app_ready,
                         },
                     ));
@@ -2611,7 +2674,8 @@ impl BotAttachWebView {
         }
     }
 
-    /// Reloads the live `WKWebView` when attached, or queues an HTTP reload action in headless mode.
+    /// Reloads the live `WKWebView` when attached, re-loads offline `.fapp` locally when in
+    /// offline mode without an attached WebView, or queues an HTTP reload action otherwise.
     pub fn reload_webview(&mut self) {
         self.last_load_error = None;
         self.webmcp_page_ready = false;
@@ -2622,7 +2686,7 @@ impl BotAttachWebView {
         self.snapshot_dirty = true;
         self.last_emitted_host_lifecycle = None;
         self.webmcp_discovered_resources.clear();
-        self.observed_origin = None;
+        self.observed_origin = self.authoritative_fapp_origin();
         self.iframe_origin = None;
         self.webmcp_app_ready = false;
         self.last_capabilities_sync_fingerprint = None;
@@ -2643,9 +2707,21 @@ impl BotAttachWebView {
             self.is_loading = false;
             return;
         }
-        // Standalone `hostedUrl` and offline `.fapp` containers do NOT use legacy
+        // Offline `.fapp` containers reload locally via `load_fapp_offline` (never legacy online RPC).
+        if self.fapp_offline_mode {
+            if let (Some(host), Some(app_id)) = (self.fapp_host.clone(), self.active_fapp_id.clone())
+            {
+                let keep_mode = self.presentation_mode;
+                if self.load_fapp_offline(host, &app_id).is_ok() {
+                    self.presentation_mode = keep_mode;
+                }
+            }
+            self.is_loading = false;
+            return;
+        }
+        // Standalone `hostedUrl` containers do NOT use legacy
         // `/api/v1/miniapps/{bot}/{short}/launch` reload RPCs.
-        if self.hosted_url_mode || self.fapp_offline_mode {
+        if self.hosted_url_mode {
             self.is_loading = false;
             return;
         }
@@ -3402,11 +3478,22 @@ impl BotAttachWebView {
                 self.webmcp_ready_probe_sent = false;
                 self.snapshot_dirty = true;
                 self.apply_bridge_origin_and_ready(&parsed);
+                let mut incoming_has_domain_tools = false;
                 if let Some(tools_val) = parsed.get("tools") {
                     if let Ok(tools) =
                         serde_json::from_value::<Vec<WebMcpToolDescriptor>>(tools_val.clone())
                     {
-                        self.webmcp_discovered_tools = tools;
+                        incoming_has_domain_tools = has_non_builtin_webmcp_tools(&tools);
+                        if !incoming_has_domain_tools
+                            && has_non_builtin_webmcp_tools(&self.webmcp_discovered_tools)
+                        {
+                            self.webmcp_discovered_tools = merge_webmcp_tools_preserving_existing(
+                                &self.webmcp_discovered_tools,
+                                tools,
+                            );
+                        } else if !tools.is_empty() || self.webmcp_app_ready {
+                            self.webmcp_discovered_tools = tools;
+                        }
                     }
                 }
                 if let Some(res_val) = parsed.get("resources") {
@@ -3422,7 +3509,8 @@ impl BotAttachWebView {
                 self.request_page_text_snapshot();
                 self.maybe_queue_capabilities_sync();
 
-                let tools_arrived = !self.webmcp_discovered_tools.is_empty();
+                let tools_arrived = incoming_has_domain_tools
+                    || (self.webmcp_app_ready && !self.webmcp_discovered_tools.is_empty());
                 let has_pending_discover = self
                     .pending_webmcp_queue
                     .iter()
@@ -3466,7 +3554,18 @@ impl BotAttachWebView {
                     if let Ok(tools) =
                         serde_json::from_value::<Vec<WebMcpToolDescriptor>>(tools_val.clone())
                     {
-                        self.webmcp_discovered_tools = tools;
+                        if self.fapp_offline_mode
+                            && !self.webmcp_app_ready
+                            && !has_non_builtin_webmcp_tools(&tools)
+                            && has_non_builtin_webmcp_tools(&self.webmcp_discovered_tools)
+                        {
+                            self.webmcp_discovered_tools = merge_webmcp_tools_preserving_existing(
+                                &self.webmcp_discovered_tools,
+                                tools,
+                            );
+                        } else {
+                            self.webmcp_discovered_tools = tools;
+                        }
                     }
                 }
                 if let Some(res_val) = parsed.get("resources") {
@@ -3550,37 +3649,62 @@ impl BotAttachWebView {
             "webmcp_response" => {
                 if let Ok(mut resp) = serde_json::from_str::<MiniAppWebMcpResponse>(event_data) {
                     if !resp.tools.is_empty() {
-                        self.webmcp_discovered_tools = resp.tools.clone();
+                        if self.fapp_offline_mode
+                            && !has_non_builtin_webmcp_tools(&resp.tools)
+                            && has_non_builtin_webmcp_tools(&self.webmcp_discovered_tools)
+                        {
+                            self.webmcp_discovered_tools = merge_webmcp_tools_preserving_existing(
+                                &self.webmcp_discovered_tools,
+                                resp.tools.clone(),
+                            );
+                        } else {
+                            self.webmcp_discovered_tools = resp.tools.clone();
+                        }
                     }
                     if let Some(ref resources) = resp.resources {
                         if !resources.is_empty() {
                             self.webmcp_discovered_resources = resources.clone();
                         }
                     }
-                    if let Some(orig) = resp
-                        .observed_origin
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        self.observed_origin = Some(orig.to_string());
-                    }
-                    if let Some(iorig) = resp
-                        .iframe_origin
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        self.iframe_origin = Some(iorig.to_string());
+                    if let Some(fapp_origin) = self.authoritative_fapp_origin() {
+                        self.observed_origin = Some(fapp_origin.clone());
+                        self.iframe_origin = None;
+                        resp.observed_origin = Some(fapp_origin);
+                        resp.iframe_origin = None;
+                    } else {
+                        // Online WebView: strip and reject any guest-spoofed `fabushi-app:` origin.
+                        let safe_orig = resp
+                            .observed_origin
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !is_reserved_fapp_scheme_origin(s))
+                            .map(ToString::to_string);
+                        if let Some(ref orig) = safe_orig {
+                            self.observed_origin = Some(orig.clone());
+                        }
+                        resp.observed_origin = safe_orig.or_else(|| {
+                            self.observed_origin
+                                .clone()
+                                .filter(|s| !is_reserved_fapp_scheme_origin(s))
+                        });
+
+                        let safe_iorig = resp
+                            .iframe_origin
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !is_reserved_fapp_scheme_origin(s))
+                            .map(ToString::to_string);
+                        if let Some(ref iorig) = safe_iorig {
+                            self.iframe_origin = Some(iorig.clone());
+                        }
+                        resp.iframe_origin = safe_iorig.or_else(|| {
+                            self.iframe_origin
+                                .clone()
+                                .filter(|s| !is_reserved_fapp_scheme_origin(s))
+                        });
                     }
                     if resp.app_ready {
                         self.webmcp_app_ready = true;
-                    }
-                    if resp.observed_origin.is_none() {
-                        resp.observed_origin = self.observed_origin.clone();
-                    }
-                    if resp.iframe_origin.is_none() {
-                        resp.iframe_origin = self.iframe_origin.clone();
                     }
                     if resp.resources.is_none() && !self.webmcp_discovered_resources.is_empty() {
                         resp.resources = Some(self.webmcp_discovered_resources.clone());
@@ -3608,6 +3732,40 @@ impl BotAttachWebView {
             _ => {}
         }
     }
+}
+
+fn is_reserved_fapp_scheme_origin(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    is_fabushi_app_uri(trimmed)
+        || trimmed
+            .as_bytes()
+            .get(..12)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"fabushi-app:"))
+}
+
+fn is_builtin_webmcp_tool_name(name: &str) -> bool {
+    let clean = name.trim();
+    clean == "get_state"
+        || fabushi_harness::miniapp::BUILTIN_DOM_FALLBACK_TOOLS
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(clean))
+}
+
+fn has_non_builtin_webmcp_tools(tools: &[WebMcpToolDescriptor]) -> bool {
+    tools.iter().any(|t| !is_builtin_webmcp_tool_name(&t.name))
+}
+
+fn merge_webmcp_tools_preserving_existing(
+    existing: &[WebMcpToolDescriptor],
+    incoming: Vec<WebMcpToolDescriptor>,
+) -> Vec<WebMcpToolDescriptor> {
+    let mut out = incoming;
+    for prev in existing {
+        if !is_builtin_webmcp_tool_name(&prev.name) && !out.iter().any(|t| t.name == prev.name) {
+            out.push(prev.clone());
+        }
+    }
+    out
 }
 
 fn apply_setup_button_json(slot: &mut Option<MiniAppActionButton>, parsed: &serde_json::Value) {

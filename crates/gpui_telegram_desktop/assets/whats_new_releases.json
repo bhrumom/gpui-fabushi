@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.13.0",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.13.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面上线 WebMCP 原生文件直发（Direct File Sending，无需 OS File Picker）：新增 Layer 1 文件解析与安全策略引擎（`fabushi_harness::miniapp::file_attachment`）、Bridge v3 内建 `page_upload_file` 通用 DOM 上传工具与 `window.FabushiMiniApp.{getFiles, toFile, attachFilesToInput}` 辅助 API，AI 代理现可通过 `file_path` / `files` 直接投递本机文件，或通过 `file_name` + `file_text`/`file_base64` 投递内联文件至任意在线小程序、离线 `.fapp` 与无头 `server_action`。",
+            "全面打通离线可安装 `.fapp` 小程序 WebMCP 控制与自动镜像：新增宿主权威自定义协议原点校验（`fabushi-app://<app_id>`，绝不信任页面 JS 自报原点）、冷启动/离线/未登录/在线 `/launch` 失败时自动调用本地 `launch_installed_fapp_offline_for_chat` 并在页面就绪后排空待执行指令队列，以及主助手多标签与已安装独立离线 `.fapp` 自动发现与路由（完整保留 `v2.12.0` 每 Bot 独立右侧栏与第三方小程序显式拖拽可见隔离）。",
+            "升级旗舰「全球法布施 / 禅房」离线 `.fapp` 与 `@fabushi/app-sdk`：旗舰 `dedicate_merit` 原生支持直发本机文件与内联生成文件（含大文件元数据安全回退）；`@fabushi/app-sdk` 新增类型安全的 `extractWebMcpFiles` / `attachmentToFile` / `attachFilesToInput` 工具函数，并将 `FabushiHostClient.ai.{registerTools, unregisterTools, emitState}` 自动镜像至 `window.FabushiMiniApp` / `navigator.modelContext`，让任意第三方 `.fapp` 零样板代码即享完整 WebMCP 与文件直发能力。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "强化 WebMCP 文件投递与离线 `.fapp` 多层安全边界（Fail-Closed）：宿主在审批与传输前剥离原始本机路径，无条件拦截路径穿越、符号链接、非普通文件及敏感机密路径（`.env*`、`.ssh/`、`.aws/`、`.gnupg/`、`.kube/`、`*.pem`/`*.key`、`.fabushi/vault*`、`Keychains/` 等）；第三方小程序读取本机文件自动提级至 `>= High` 并强制执行绑定文件 `sha256` 的一次性值绑定审批（`ConfirmOnce`）；超出内联上限的大文件（本地 4 MiB / 远端 1 MiB，单文件硬上限 25 MiB）安全降级为 `metadata_only`；严格拦截跨应用伪造 `fabushi-app://` 原点与冲突的目标标识。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced native WebMCP Direct File Sending (zero OS File Picker blocking): added the Layer 1 `fabushi_harness::miniapp::file_attachment` resolver & policy engine, Bridge v3 built-in `page_upload_file` generic DOM uploader, and `window.FabushiMiniApp.{getFiles, toFile, attachFilesToInput}` helpers so AI agents can deliver local host files (`file_path` / `files`) or inline synthesized files (`file_name` + `file_text`/`file_base64`) directly to online Mini-Apps, offline `.fapp` packages, and headless `server_action` endpoints.",
+            "Enabled full offline installable `.fapp` WebMCP control and auto-launch: added host-authoritative custom-scheme origin verification (`fabushi-app://<app_id>`, never trusting guest-reported origins), automatic local `launch_installed_fapp_offline_for_chat` fallback with ready-gated command queue draining on cold start, offline/unauthenticated sessions, or online `/launch` failures, plus multi-tab & standalone installed `.fapp` discovery for `@fabushi_bot` while preserving `v2.12.0` per-chat sidebar isolation and drag-to-share visibility gating for third-party Mini-Apps.",
+            "Upgraded the flagship Global Dharma `.fapp` and `@fabushi/app-sdk`: flagship `dedicate_merit` now supports direct local and inline file sending (with metadata-only fallback for oversized files), and `@fabushi/app-sdk` adds typed `extractWebMcpFiles` / `attachmentToFile` / `attachFilesToInput` helpers plus automatic `FabushiHostClient.ai.{registerTools, unregisterTools, emitState}` mirroring onto `window.FabushiMiniApp` / `navigator.modelContext` for zero-boilerplate third-party `.fapp` WebMCP integration."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Hardened WebMCP file delivery and offline `.fapp` trust boundaries (fail-closed): strips raw host file paths prior to approval and transport, unconditionally blocks path traversal, symlinks, non-regular files, and secret paths (`.env*`, `.ssh/`, `.aws/`, `.gnupg/`, `.kube/`, `*.pem`/`*.key`, `.fabushi/vault*`, `Keychains/`), escalates third-party Mini-App host file reads to `>= High` with SHA-256 value-bound `ConfirmOnce` approval, degrades files above inline caps (4 MiB local / 1 MiB remote, 25 MiB hard max) cleanly to `metadata_only`, and rejects spoofed `fabushi-app://` origins and conflicting target identifiers."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.12.2",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.12.2",

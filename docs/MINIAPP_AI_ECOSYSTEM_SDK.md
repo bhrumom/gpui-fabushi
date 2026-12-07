@@ -247,17 +247,17 @@ https://<your-miniapp-domain>/.well-known/fabushi-miniapp.json
 
 ### 3.1 引入官方桥接脚本
 
-在小程序 HTML `<head>` 中引入 Fabushi 提供的标准 SDK（与 `window.Telegram.WebApp` 100% 兼容，内置 **Bridge v2 幂等单例**，在桌面 `WKWebView` 与浏览器 iframe 两种环境下绝不互相覆盖）：
+在小程序 HTML `<head>` 中引入 Fabushi 提供的标准 SDK（与 `window.Telegram.WebApp` 100% 兼容，内置 **Bridge v3 幂等单例**，完全向后兼容 v2，在桌面 `WKWebView`、离线 `.fapp` `fabushi-app://` 与浏览器 iframe 环境下绝不互相覆盖）：
 
 ```html
 <script src="https://<your-fabushi-im-host>/js/telegram-web-app.js"></script>
 ```
 
-> 你的自托管服务也可直接反向代理 `/js/telegram-web-app.js` 到对应的 Fabushi IM 服务端，使小程序页面直接使用 `<script src="/js/telegram-web-app.js"></script>`。
+> 你的自托管服务也可直接反向代理 `/js/telegram-web-app.js` 到对应的 Fabushi IM 服务端，使小程序页面直接使用 `<script src="/js/telegram-web-app.js"></script>`。对于离线 `.fapp` 包，桌面宿主会在 `AtDocumentStart` 自动通过 `WKUserScript` 注入 Bridge v3，无需外网脚本请求。
 
-### 3.2 前端 Bridge v2 API 参考
+### 3.2 前端 Bridge v3 API 参考
 
-SDK 同时暴露 W3C 对齐的 **`navigator.modelContext`** 与规范品牌别名 **`window.FabushiMiniApp`**（二者共享同一套底层注册表）：
+SDK 同时暴露 W3C 对齐的 **`navigator.modelContext`** 与规范品牌别名 **`window.FabushiMiniApp`**（二者共享同一套底层注册表，并内置 7 个通用 DOM 内建工具：`get_state`、`page_inspect`、`page_click`、`page_fill`、`page_upload_file`、`page_press_main_button`、`page_press_secondary_button`）：
 
 | 方法 | 签名 | 说明 |
 |---|---|---|
@@ -271,6 +271,10 @@ SDK 同时暴露 W3C 对齐的 **`navigator.modelContext`** 与规范品牌别�
 | `setStateProvider(fn)` | `() => object` | 注册同步/轻量状态摘要提供函数，供 PiP 状态卡与上下文感知读取 |
 | `reportStatus(state)` | `object` | 业务状态变化时主动向宿主推送最新状态摘要 |
 | `notifyReady()` | `()` | **强烈推荐**：在异步数据/WASM 初始化与所有工具注册完成后调用，立即唤醒宿主 `discover` 消除冷启动等待 |
+| `getFiles(args)` | `(args) => WebMcpFileAttachment[]` | 从工具入参（`_fabushi_files` / `files` / `file` / 内联 `file_name`+`file_base64`/`file_text`）提取规范文件附件数组 |
+| `toBytes(att)` | `(att) => Uint8Array` | 将单个附件解码为原始字节；若 `inline_content_available === false` 则 fail-closed 抛错，绝不伪造空字节 |
+| `toFile(att)` | `(att) => File` | 将单个附件转换为标准 Web `File` 实例（供 `FormData`、`<input type="file">` 或 WASM 读取） |
+| `attachFilesToInput(selectorOrEl, files)` | `(string \| HTMLInputElement, Array<att \| File>) => File[]` | 通过 `DataTransfer` 直接填充 `<input type="file">` 并触发真实 `input` + `change` 事件，无需弹出系统 OS File Picker |
 
 ### 3.3 完整可复制前端实现示例（`CloudBrew Coffee`）
 
@@ -480,6 +484,124 @@ SDK 同时暴露 W3C 对齐的 **`navigator.modelContext`** 与规范品牌别�
 2. **所有状态写入尽量幂等**：例如设置地区/门店/选项时使用 `set_selection(value)` 而非 `toggle(value)`，防止 AI 重试时把已选状态反选取消；
 3. **异步启动务必调用 `notifyReady()`**：若你的页面需要异步加载 WASM、拉取初始配置或挂载 React/Vue 应用，请先完成工具注册再调用 `navigator.modelContext.notifyReady()`；
 4. **返回结构化 `MiniAppRichToolResult`**：统一返回 `{ ok, summary, data, state_summary, buttons? }`，其中 `summary` 简明陈述事实，`data` 保留结构化字段，供聊天回复与状态缓存双向复用。
+
+### 3.5 WebMCP 原生文件发送（Direct File Sending，无需 OS File Picker）
+
+沙箱化的 WebView 与 iframe 无法直接访问 `file://`，且调用 `<input type="file">.click()` 会被系统文件选择器阻塞。Fabushi **Bridge v3 + Layer 1 文件解析引擎**提供统一的宿主安全文件投递通道，支持任意在线小程序、离线 `.fapp` 与无头 `server_action` 直接接收本机文件或内联生成文件：
+
+#### 1. 宿主解析线协议（`arguments._fabushi_files`）
+
+当 LLM 调用任意投影工具或 `webmcp_call_tool` 并传入以下任一形式的参数时，Fabushi 宿主会在**进入审批门禁之前**完成安全校验、剥离原始本机路径（`file_path` / `files[].path` 绝不泄露给前端或远端服务器），并注入标准化的 `arguments._fabushi_files` 数组：
+
+- **宿主本机文件**：传入 `file_path`（单文件）或 `files: [{ path }]`（最多 8 个文件）；
+- **内联构造文件（不落盘）**：直接传入 `file_name` + `file_text`（UTF-8 文本）或 `file_name` + `file_base64`（可选 `file_mime_type`）。
+
+每个 `WebMcpFileAttachment` 条目的规范结构如下：
+
+```json
+{
+  "file_name": "经文.txt",
+  "mime_type": "text/plain; charset=utf-8",
+  "size_bytes": 4096,
+  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "encoding": "base64",
+  "content_base64": "5Y2X5peg6Zi/5byl6ZmA5L2b...",
+  "text_preview": "南无阿弥陀佛...",
+  "inline_content_available": true
+}
+```
+
+#### 2. 分级体积限制与安全策略（Fail-Closed）
+
+| 约束维度 | 规范上限 / 行为 |
+|---|---|
+| 单次调用文件数 | 最多 **8 个**（`MAX_UPLOAD_FILES_PER_CALL = 8`） |
+| 单文件体积上限 | 最大 **25 MiB**（`MAX_UPLOAD_FILE_BYTES = 25 MiB`） |
+| 内联 `content_base64` 上限 | 本地桌面 WebView **4 MiB**；远端 WebSocket / HTTP `server_action` **1 MiB**（无头后端推荐将 JSON body 上限设为 4 MiB） |
+| `text_preview` 上限 | 仅针对 UTF-8 文本类文件截取前 **64 KiB**；二进制文件（`.pdf`/`.zip`/`.png`/`.mp3` 等）固定为 `null` |
+| 超内联阈值大文件（`inline_cap < size <= 25 MiB`） | 自动降级为 `encoding: "metadata_only"` + `inline_content_available: false`（保留真实 `size_bytes`、`sha256` 与可选文本预览）；需要真实字节的 DOM 上传工具（如 `page_upload_file`、`toFile()`）会诚实报错，绝不伪造空文件或截断文件 |
+| 路径与机密文件强拦截 | 复用 `TirPolicy` 与 `browser_policy`：拦截路径穿越（`../`）、任意级符号链接、非普通文件（目录/FIFO/设备）、UNC/Device/AutoFS 路径；**即使桌面端开启 `allow_external_paths: true`，也无条件拒绝 `.env*`、`.ssh/`、`id_rsa`、`id_ed25519`、`*.pem`、`*.key`、`.aws/`、`.gnupg/`、`.kube/`、`.fabushi/vault*`、`Keychains/` 等机密路径** |
+| 第三方小程序风险提级 | 非一方认证小程序接收宿主 `file_path` 时，有效风险自动提升至 `>= High` 并强制触发**绑定文件 `sha256` 的值绑定审批（`ConfirmOnce`）**；修改文件内容或更换路径均无法复用旧批准 |
+
+#### 3. 两种接入方式：通用 DOM 内建工具 `page_upload_file` vs 业务工具 SDK
+
+- **零改造成本（通用 DOM 页面）**：任何含 `<input type="file">` 的页面无需编写任何 JS，AI 可直接调用第 7 个内建工具 `page_upload_file`（参数 `{ selector?, file_path?, file_name?, file_text?, file_base64?, mime_type?, files? }`），Bridge v3 自动通过 `DataTransfer` 赋值 `input.files` 并派发 `input` + `change` 事件。
+- **业务工具原生集成（Bridge v3 或 `@fabushi/app-sdk`）**：
+
+```typescript
+import {
+  attachmentToFile,
+  attachFilesToInput,
+  extractWebMcpFiles,
+  type WebMcpFileAttachment,
+} from '@fabushi/app-sdk';
+
+// 在你的 WebMCP 工具 execute(args) 中：
+async function handleUploadTool(args: Record<string, unknown>) {
+  // 方式 A：浏览器内直接调用 window.FabushiMiniApp.getFiles(args) / toFile(att) / attachFilesToInput(...)
+  // 方式 B：使用 @fabushi/app-sdk 的类型安全工具函数
+  const attachments: WebMcpFileAttachment[] = extractWebMcpFiles(args);
+  if (attachments.length === 0) {
+    return { ok: false, summary: '未收到有效文件附件' };
+  }
+  const first = attachments[0]!;
+  if (first.inline_content_available) {
+    const webFile = attachmentToFile(first); // 标准 Web File 实例
+    attachFilesToInput('#file-picker', [webFile]);
+  }
+  return {
+    ok: true,
+    summary: `已接收文件 ${first.file_name}（${first.size_bytes} B）`,
+    data: { file_name: first.file_name, size_bytes: first.size_bytes, sha256: first.sha256 },
+  };
+}
+```
+
+### 3.6 离线可安装 `.fapp` 小程序的 WebMCP 控制与自动镜像
+
+Fabushi 支持将小程序打包为自包含 Ed25519 签名的 **`.fapp` 离线应用包**（`fabushi.app/v1` + `fabushi.host.v1`），并让 AI 代理像操控在线小程序一样无缝操控本地离线 `.fapp`：
+
+1. **宿主权威原点 `fabushi-app://<app_id>` 与 `[BROWSER_HOST_FACTS]`**：
+   - 离线 `.fapp` 在受严格 CSP 保护的自定义协议源 `fabushi-app://<app_id>/ui/web/index.html` 中运行（由 `split_flagship_web_entry` 或构建脚本将脚本抽离至 `/ui/web/app.js`，零 `'unsafe-inline'`）；
+   - 桌面宿主从已验签安装的 `.fapp` 元数据中权威注入 `expected_fapp_app_id` 与 `observed_origin = "fabushi-app://<app_id>"`（绝不轻信页面 JS 自报或 WebKit 不透明 `"null"` 原点），Layer 1 校验通过后在 `[BROWSER_HOST_FACTS]` 中输出 `origin_verified: true` 且零误报 `blocked_reasons`，同时严格拦截伪造的跨应用 `fabushi-app://com.evil.other` 原点。
+2. **自动离线拉起与无缝容灾**：
+   - 当 AI 调用尚未打开的离线专用 `.fapp`、或用户当前离线/未登录、或双模应用在线 `/launch` 失败时，桌面端自动调用本地 `launch_installed_fapp_offline()` 启动已安装的 `.fapp` 沙箱，等待页面就绪事件（`__gpui_webmcp_page_ready`）后再安全排空待执行 WebMCP 指令队列，彻底消除冷启动竞态与在线依赖。
+   - 主助手对话自动发现已安装的独立第三方 `.fapp` 与已打开的多标签离线窗口，支持按 `app_id`（如 `com.fabushi.global-dharma`）、`slug` 或 `short_name` 解析路由。
+3. **`@fabushi/app-sdk` 自动 WebMCP 镜像（第三方 `.fapp` 零样板代码）**：
+   - 使用 `@fabushi/app-sdk` 的 `FabushiHostClient` 时，调用 `client.ai.registerTools(tools, executor)`、`client.ai.unregisterTools(names)` 与 `client.ai.emitState(state)` 会**自动同步镜像**到宿主注入的 `window.FabushiMiniApp` / `navigator.modelContext`（自动绑定 `execute`、`setStateProvider`、`reportStatus` 并在注册后触发 `notifyReady()`），任何第三方离线 `.fapp` 无需手写两套注册代码即可立即获得完整 WebMCP 与文件发送能力：
+
+```typescript
+import { FabushiHostClient, extractWebMcpFiles } from '@fabushi/app-sdk';
+
+const client = new FabushiHostClient({ appId: 'com.example.offline-notes' });
+
+await client.ai.registerTools(
+  [
+    {
+      name: 'import_markdown',
+      description: '将本机或内联 Markdown 文件导入离线笔记库',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          file_path: { type: 'string', description: '本机 .md 文件路径' },
+          file_name: { type: 'string' },
+          file_text: { type: 'string' },
+        },
+      },
+      outputSchema: { type: 'object' },
+      riskLevel: 'low',
+      requiresApproval: false,
+    },
+  ],
+  async (_toolName, args) => {
+    const [file] = extractWebMcpFiles(args);
+    if (!file) return { ok: false, summary: '缺少待导入文件' };
+    await client.storage.local.set({ [`note:${file.file_name}`]: file.text_preview ?? '' });
+    await client.ai.emitState({ lastImported: file.file_name });
+    return { ok: true, summary: `已离线导入 ${file.file_name}` };
+  },
+);
+```
 
 ---
 
@@ -691,11 +813,12 @@ curl -sS "https://<fabushi-server>/api/v1/fabushi/miniapps/cloudbrew_bot/cloudbr
 
 为了保障终端用户安全，Fabushi 对所有第三方小程序强制执行以下**不可绕过**的宿主安全策略：
 
-1. **严格公网 HTTPS 与防 SSRF**：`manifest_url` 与 `server_action_url` 必须指向公网可路由地址；解析至环回（`127.0.0.0/8`、`::1`）、RFC 1918 私网、云元数据（`169.254.169.254`）或 302 跳转至内网的请求将被 `SafeHttpPolicy` 直接拦截。
-2. **原点锁定（Origin-Locked Bridge & Channel-B 验证）**：iframe 宿主中继严格校验 `ev.origin === registeredOrigin`，禁止跨源伪造；每次执行结果均由宿主注入独立系统级 `[BROWSER_HOST_FACTS]` 核对真实原点，页面不可跳转至无关域名后冒充原小程序。
-3. **分层风险与值绑定审批**：
+1. **严格公网 HTTPS 与防 SSRF**：`manifest_url` 与 `server_action_url` 必须指向公网可路由地址；解析至环回（`127.0.0.0/8`、`::1`）、RFC 1918 私网、云元数据（`169.254.169.254`）或 302 跳转至内网的请求将被 `SafeHttpPolicy` 直接拦截（`fabushi-app://` 仅限已验签安装的本地 `.fapp` 运行时原点，严禁作为远程清单抓取地址）。
+2. **原点锁定（Origin-Locked Bridge & Channel-B 验证）**：iframe 宿主中继严格校验 `ev.origin === registeredOrigin`，禁止跨源伪造；离线 `.fapp` 由宿主权威注入 `fabushi-app://<app_id>` 并核对 `expected_fapp_app_id`；每次执行结果均由宿主注入独立系统级 `[BROWSER_HOST_FACTS]` 核对真实原点，页面不可跳转至无关域名或伪造其他 `.fapp` ID 冒充原小程序。
+3. **分层风险、文件安全与值绑定审批**：
    - 只读工具（`annotations.read_only: true` 且 `requires_approval: "never"`）可无缝静默执行；
-   - 第三方非只读操作在 `Prompt` 模式下默认触发用户确认；标记 `destructive: true` 或 `requires_approval: "always"` 的高危工具（支付、退款、删数据）**每次均须显式值绑定确认（绑定 `args_sha256`）**，且单次批准不可被复用到不同参数。
+   - 第三方非只读操作在 `Prompt` 模式下默认触发用户确认；标记 `destructive: true` 或 `requires_approval: "always"` 的高危工具（支付、退款、删数据）**每次均须显式值绑定确认（绑定 `args_sha256`）**，且单次批准不可被复用到不同参数；
+   - 第三方小程序接收宿主 `file_path` 时强制先过 `TirPolicy` + 机密文件黑名单（拒绝 `.env*`、`.ssh/`、`*.pem`/`*.key`、`.fabushi/vault*`、符号链接等），剥离本机路径并提级为绑定文件 `sha256` 的值绑定审批。
 4. **不可信数据随机 Nonce 围栏与入参清洗**：
    - 所有 3P 清单描述、资源内容、工具输出与实时状态在送回模型前均会被施加 **128-bit 随机 nonce 围栏**，防止间接提示词注入操控用户本地工具或窃取隐私；
    - 宿主会自动递归剥离 LLM 入参中的特权字段（如 `allowedRoots`、`approveNode`、`walletBalance`、`costCredits`、`userControlled`），请勿在业务工具 Schema 中使用这些保留字段名。
@@ -704,34 +827,41 @@ curl -sS "https://<fabushi-server>/api/v1/fabushi/miniapps/cloudbrew_bot/cloudbr
 
 ## 7. 本地调试、验证与上线前检查清单
 
-### 7.1 浏览器控制台快速自测（Bridge v2）
+### 7.1 浏览器控制台快速自测（Bridge v3）
 
-在桌面端打开小程序或用本地浏览器打开托管页后，可在 DevTools Console 直接调用底层桥接验证注册结果与执行返回值：
+在桌面端打开在线小程序或离线 `.fapp` 窗口后，可在 DevTools Console 直接调用底层桥接验证注册结果、文件辅助 API 与执行返回值：
 
 ```javascript
-// 1. 确认 Bridge 版本（必须 >= 2）
+// 1. 确认 Bridge 版本（Bridge v3 >= 3，向下兼容 v2）
 console.log('Bridge Version:', window.__FABUSHI_WEBMCP_BRIDGE_V__);
 
-// 2. 模拟宿主执行 discover（应立即返回业务工具与资源，而非仅 6 个通用 DOM 工具）
-window.__GPUI_WEBMCP__.invoke({
-  request_id: 'dev_discover_1',
-  operation: 'discover',
-});
+// 2. 模拟宿主执行 discover（应立即返回业务工具与资源，以及 7 个内建 DOM 工具含 page_upload_file）
+window.__GPUI_WEBMCP__.invoke('dev_discover_1', 'discover', '', {});
 
 // 3. 模拟宿主调用业务工具
-window.__GPUI_WEBMCP__.invoke({
-  request_id: 'dev_call_1',
-  operation: 'call_tool',
-  tool_name: 'place_order',
-  arguments: { drink: '燕麦拿铁', ice: '少冰', sugar: '无糖' },
+window.__GPUI_WEBMCP__.invoke('dev_call_1', 'call_tool', 'place_order', {
+  drink: '燕麦拿铁',
+  ice: '少冰',
+  sugar: '无糖',
 });
 
-// 4. 模拟宿主读取已注册资源
-window.__GPUI_WEBMCP__.invoke({
-  request_id: 'dev_res_1',
-  operation: 'read_resource',
-  resource_uri: 'miniapp://cloudbrew/menu',
+// 4. 模拟宿主调用 page_upload_file 或向业务工具注入 _fabushi_files
+window.__GPUI_WEBMCP__.invoke('dev_upload_1', 'call_tool', 'page_upload_file', {
+  selector: '#file-picker',
+  _fabushi_files: [{
+    file_name: 'demo.txt',
+    mime_type: 'text/plain; charset=utf-8',
+    size_bytes: 5,
+    sha256: '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824',
+    encoding: 'base64',
+    content_base64: 'aGVsbG8=',
+    text_preview: 'hello',
+    inline_content_available: true,
+  }],
 });
+
+// 5. 模拟宿主读取已注册资源
+window.__GPUI_WEBMCP__.invoke('dev_res_1', 'read_resource', 'miniapp://cloudbrew/menu', {});
 ```
 
 ### 7.2 静态清单与 `server_action` 命令行验证
@@ -745,23 +875,25 @@ curl -fsS "https://miniapp.cloudbrew.example.com/.well-known/fabushi-miniapp.jso
 ### 7.3 上线前验收清单（Pre-Publish Checklist）
 
 - [ ] `GET /.well-known/fabushi-miniapp.json` 返回 `200 OK`，`schema_version === 1`，所有有限集合参数已填写精确 `enum`。
-- [ ] 前端正确加载 `/js/telegram-web-app.js` 并在初始化后调用 `navigator.modelContext.notifyReady()`。
+- [ ] 前端正确加载 `/js/telegram-web-app.js`（或离线 `.fapp` 通过 `@fabushi/app-sdk` 自动镜像）并在初始化后调用 `navigator.modelContext.notifyReady()`。
+- [ ] 接收文件的工具同时兼容 `_fabushi_files` 与内联 `file_name`+`file_text`/`file_base64`，且对大文件 `metadata_only` 与非法 Base64 诚实报错。
 - [ ] 所有工具在参数无效时诚实返回 `{ ok: false, summary, data }`，无静默假成功、无 toggle 反选陷阱。
 - [ ] 所有 `server_action` / `hybrid` 后端接口已实现常量时间 `WebAppData` HMAC-SHA256 验签与 `auth_date` 防重放检查。
 - [ ] **Turn 1 实测**：在从未手动打开小程序的冷会话中直接发送自然语言业务指令（不提及“小程序”三字），验证 Bot 在首轮即直接调用 `miniapp__<short>__<tool>` 并返回真实执行结果。
-- [ ] **审批与接管实测**：验证 `confirm_once`/`always` 写操作弹出值绑定审批卡；验证桌面端 PiP 实时联动期间可点击「接管控制」并「完成接管恢复 AI」。
-- [ ] **离线容灾实测**：关闭桌面 WebView 后验证 `hybrid` 工具无缝降级至 `server_action` 正常完成。
+- [ ] **审批与接管实测**：验证 `confirm_once`/`always` 写操作与 3P 宿主文件传输弹出值绑定审批卡；验证桌面端 PiP 实时联动期间可点击「接管控制」并「完成接管恢复 AI」。
+- [ ] **离线容灾实测**：关闭桌面 WebView 后验证 `hybrid` 工具无缝降级至 `server_action`，断网状态下验证已安装 `.fapp` 自动以 `fabushi-app://<app_id>` 离线启动并完成 WebMCP 调用。
 
 ---
 
-## 8. 仓库一方旗舰参考实现：`全球法布施`（`@fabushi_bot/fabushi`）
+## 8. 仓库一方旗舰参考实现：`全球法布施`（`@fabushi_bot/fabushi` / `com.fabushi.global-dharma`）
 
-本仓库内置的旗舰小程序 **「全球法布施」** 是 FAMAP v1 的完整端到端参考样板，开发者可直接对照阅读以下源码文件：
+本仓库内置的旗舰小程序 **「全球法布施」** 是 FAMAP v1、WebMCP 文件发送与离线 `.fapp` 双模运行的完整端到端参考样板，开发者可直接对照阅读以下源码文件：
 
 | 参考模块 | 仓库源码路径 | 学习要点 |
 |---|---|---|
-| **动态声明式清单（零漂移）** | `crates/fabushi_miniapp/src/manifest.rs`<br>`crates/fabushi_miniapp/src/sutras.rs` | 直接从 `sutras::all_sutras()`（8 部权威经典：`金刚经`、`心经`、`法华经`、`华严经`、`楞严经`、`圆觉经`、`维摩诘经`、`地藏经`）与 `all_dharma_packages()`（12 个法宝包）动态生成 JSON Schema `enum`、`domain_keywords` 与 `miniapp://fabushi/*` 资源预览，以单元测试强制零漂移。 |
-| **Well-Known 清单 & 无头 `server_action`** | `crates/fabushi_miniapp/src/web_server.rs` | 暴露 `GET /.well-known/fabushi-miniapp.json` 与 `POST /api/v1/fabushi-miniapp/agent-action`；复用 `verify_telegram_init_data`（常量时间 `WebAppData` HMAC-SHA256）驱动 6 个 `hybrid` 工具直连真实 SQLite 存储并发送 Bot API DM 回执。 |
-| **WASM 前端 Bridge v2 集成** | `crates/fabushi_miniapp_wasm/host_shell.html`<br>`crates/fabushi_miniapp/assets/hosted_bundle.html` | 演示异步 WASM 实例化、全部 9 个工具与 3 个资源注册、书名号清洗、非法经文诚实报错、幂等 `apply_region_selection` 地区设置以及 `navigator.modelContext.notifyReady()` 调用。 |
+| **动态声明式清单（零漂移）** | `crates/fabushi_miniapp/src/manifest.rs`<br>`crates/fabushi_miniapp/src/sutras.rs` | 直接从 `sutras::all_sutras()`（8 部权威经典：`金刚经`、`心经`、`法华经`、`华严经`、`楞严经`、`圆觉经`、`维摩诘经`、`地藏经`）与 `all_dharma_packages()`（12 个法宝包）动态生成 JSON Schema `enum`、文件发送参数（`file_path` / `file_name` / `file_text` / `file_base64` / `file_mime_type`）、`domain_keywords` 与 `miniapp://fabushi/*` 资源预览，以单元测试强制零漂移。 |
+| **Well-Known 清单 & 无头 `server_action`** | `crates/fabushi_miniapp/src/web_server.rs` | 暴露 `GET /.well-known/fabushi-miniapp.json` 与 `POST /api/v1/fabushi-miniapp/agent-action`（4 MiB body 上限）；复用 `verify_telegram_init_data`（常量时间 `WebAppData` HMAC-SHA256）驱动 `hybrid` 工具及无头文件法布施（`_fabushi_files` + 内联文件 + 后台循环）直连真实 SQLite 存储并发送 Bot API DM 回执。 |
+| **WASM 前端 Bridge v3 & 离线 `.fapp` 集成** | `crates/fabushi_miniapp_wasm/host_shell.html`<br>`crates/fabushi_miniapp/assets/hosted_bundle.html`<br>`crates/fabushi_miniapp_wasm/src/bridge_v1.rs`<br>`crates/fabushi_miniapp/fapp/manifest.json` | 在线与离线 `.fapp`（`split_flagship_web_entry` 零 `'unsafe-inline'` CSP）字节一致：演示异步 WASM 实例化、文件直发（`_fabushi_files` + 内联文本/Base64/元数据，二进制文件免预览、文本 <= 64 KiB 预览）、`dedicate_merit`/`fabushi_send_dharma` 双入口与 `host.aiToolInvoke` 兼容。 |
+| **TypeScript SDK（`@fabushi/app-sdk`）** | `sdk/typescript/src/bridge.ts`<br>`sdk/typescript/src/index.ts` | 提供 `WebMcpFileAttachment`、`attachmentToFile`、`extractWebMcpFiles`、`attachFilesToInput` 以及 `FabushiHostClient.ai` 自动镜像至 `window.FabushiMiniApp` / `navigator.modelContext`。 |
 | **自动化发布脚本** | `crates/fabushi_miniapp/src/bin/publish_fabushi_miniapp.rs` | 演示如何通过 `POST /api/v1/bots`、`POST /bot{token}/publishMiniApp`（同时携带 `capability_manifest` 与 `manifest_url`）及 `setChatMenuButton` 一键完成小程序与 AI 能力的上线配置。 |
-| **平台 Layer 1 协议内核** | `crates/fabushi_harness/src/miniapp/{manifest,projection,policy,sdk_js}.rs` | 可直接查阅 Fabushi 宿主侧的清单净化规则、零硬编码意图匹配算法、安全策略评估器与 Bridge v2 权威 JS 源码。 |
+| **平台 Layer 1 协议内核** | `crates/fabushi_harness/src/miniapp/{manifest,file_attachment,projection,policy,sdk_js}.rs` | 可直接查阅 Fabushi 宿主侧的清单净化规则、宿主文件安全解析器、零硬编码意图匹配算法、`fabushi-app://` 原点校验策略与 Bridge v3 权威 JS 源码。 |

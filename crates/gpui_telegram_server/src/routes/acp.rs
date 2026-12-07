@@ -641,13 +641,19 @@ pub async fn computer_lease_acquire(
     let device_id = payload
         .get("device_id")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("desktop_local");
     let agent_id = format!("agent_{}", auth.user_id.raw());
-    match state
-        .computer_lease_broker
-        .write()
-        .acquire_lease(&agent_id, device_id)
-    {
+    let key = (auth.user_id, device_id.to_string());
+    let acquired = {
+        let mut brokers = state.computer_lease_brokers.write();
+        let broker = brokers
+            .entry(key)
+            .or_insert_with(gpui_telegram_agent::ComputerLeaseBroker::new);
+        broker.acquire_lease(&agent_id, device_id)
+    };
+    match acquired {
         Some(lease) => {
             let _ = state.db.upsert_computer_lease(
                 &lease.lease_id,
@@ -674,12 +680,47 @@ pub async fn computer_lease_acquire(
 pub async fn computer_lease_emergency_takeover(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
+    body: Bytes,
 ) -> Json<Value> {
-    let new_gen = state.computer_lease_broker.write().emergency_takeover();
+    let requested_device = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("device_id").and_then(|d| d.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+    };
+
+    let (new_gen, target_device_label) = {
+        let mut brokers = state.computer_lease_brokers.write();
+        if let Some(dev_id) = requested_device {
+            let broker = brokers
+                .entry((auth.user_id, dev_id.clone()))
+                .or_insert_with(gpui_telegram_agent::ComputerLeaseBroker::new);
+            (broker.emergency_takeover(), Some(dev_id))
+        } else {
+            let mut max_gen = 0u64;
+            let mut touched = false;
+            for ((uid, _), broker) in brokers.iter_mut() {
+                if *uid == auth.user_id {
+                    let g = broker.emergency_takeover();
+                    max_gen = max_gen.max(g);
+                    touched = true;
+                }
+            }
+            if !touched {
+                let broker = brokers
+                    .entry((auth.user_id, "desktop_local".to_string()))
+                    .or_insert_with(gpui_telegram_agent::ComputerLeaseBroker::new);
+                max_gen = broker.emergency_takeover();
+            }
+            (max_gen, None)
+        }
+    };
+
     let _ = state.db.upsert_computer_lease(
-        &format!("takeover_{new_gen}"),
+        &format!("takeover_{}_{}", auth.user_id.0, new_gen),
         auth.user_id.0,
-        None,
+        target_device_label.as_deref(),
         "preempted",
         &json!([]),
         Utc::now().timestamp_millis(),

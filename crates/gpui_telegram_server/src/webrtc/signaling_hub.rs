@@ -13,7 +13,14 @@ use parking_lot::RwLock;
 use sha1::Sha1;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration as StdDuration, Instant};
 use tokio::sync::{broadcast, mpsc};
+
+const ENDED_CALL_TTL: StdDuration = StdDuration::from_secs(300);
+const STALE_CALL_TTL: StdDuration = StdDuration::from_secs(3600);
+const MAX_TRACKED_CALLS: usize = 4_096;
+const MAX_SIGNAL_HISTORY_PER_CALL: usize = 128;
 
 /// Identifies a specific signaling endpoint by `(UserId, device_id)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -22,16 +29,24 @@ pub struct DevicePeer {
     pub device_id: String,
 }
 
+#[derive(Debug, Clone)]
+struct DeviceChannelEntry {
+    conn_gen: u64,
+    tx: mpsc::Sender<SignalingFrame>,
+}
+
 /// WebRTC Call Signaling Hub managing 1-on-1 calls, same-account multi-device routing,
 /// SFU conference rooms, peer routing, and ephemeral STUN/TURN credential generation.
 #[derive(Debug, Default, Clone)]
 pub struct SignalingHub {
     sessions: Arc<RwLock<HashMap<String, ServerCallSession>>>,
     user_channels: Arc<RwLock<HashMap<UserId, mpsc::Sender<SignalingFrame>>>>,
-    device_channels: Arc<RwLock<HashMap<(UserId, String), mpsc::Sender<SignalingFrame>>>>,
+    device_channels: Arc<RwLock<HashMap<(UserId, String), DeviceChannelEntry>>>,
     device_routes: Arc<RwLock<HashMap<String, (DevicePeer, DevicePeer)>>>,
     sfu_bridge: Arc<RwLock<SfuBridge>>,
     active_calls: Arc<RwLock<HashMap<String, Vec<SignalingFrame>>>>,
+    call_timestamps: Arc<RwLock<HashMap<String, (Instant, Option<Instant>)>>>,
+    next_conn_gen: Arc<AtomicU64>,
 }
 
 impl SignalingHub {
@@ -58,12 +73,150 @@ impl SignalingHub {
         device_id: impl Into<String>,
         tx: mpsc::Sender<SignalingFrame>,
     ) {
+        let _ = self.register_device_client_gen(user_id, device_id, tx);
+    }
+
+    /// Registers a device-addressed client channel and returns a monotonic connection generation
+    /// token for race-free unregistration on WebSocket disconnect.
+    pub fn register_device_client_gen(
+        &self,
+        user_id: UserId,
+        device_id: impl Into<String>,
+        tx: mpsc::Sender<SignalingFrame>,
+    ) -> u64 {
+        let conn_gen = self.next_conn_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let dev = device_id.into().trim().to_string();
         if dev.is_empty() {
             self.register_client(user_id, tx);
+            return conn_gen;
+        }
+        self.device_channels
+            .write()
+            .insert((user_id, dev), DeviceChannelEntry { conn_gen, tx });
+        conn_gen
+    }
+
+    /// Unregisters a device-addressed client channel upon disconnect. If `expected_gen` is
+    /// provided, only removes the entry when its generation matches (avoiding clobbering a
+    /// newer reconnected WebSocket).
+    pub fn unregister_device_client(
+        &self,
+        user_id: UserId,
+        device_id: &str,
+        expected_gen: Option<u64>,
+    ) {
+        let dev = device_id.trim();
+        if dev.is_empty() {
             return;
         }
-        self.device_channels.write().insert((user_id, dev), tx);
+        let key = (user_id, dev.to_string());
+        let mut channels = self.device_channels.write();
+        let should_remove = match (channels.get(&key), expected_gen) {
+            (Some(entry), Some(conn_gen)) => entry.conn_gen == conn_gen,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if should_remove {
+            channels.remove(&key);
+        }
+    }
+
+    /// Returns true if `(user_id, device_id)` currently has an active signaling channel.
+    pub fn is_device_registered(&self, user_id: UserId, device_id: &str) -> bool {
+        let dev = device_id.trim();
+        if dev.is_empty() {
+            return false;
+        }
+        self.device_channels
+            .read()
+            .get(&(user_id, dev.to_string()))
+            .is_some_and(|e| !e.tx.is_closed())
+    }
+
+    /// Returns true if `call_id` currently routes to or from `(expected_user_id, expected_device_id)`.
+    pub fn is_device_call_bound_to_peer(
+        &self,
+        call_id: &str,
+        expected_user_id: UserId,
+        expected_device_id: &str,
+    ) -> bool {
+        let target = DevicePeer {
+            user_id: expected_user_id,
+            device_id: expected_device_id.trim().to_string(),
+        };
+        self.device_routes
+            .read()
+            .get(call_id)
+            .is_some_and(|(caller, callee)| *caller == target || *callee == target)
+    }
+
+    /// Evicts ended calls past `ENDED_CALL_TTL`, stale calls past `STALE_CALL_TTL`, and bounds
+    /// total tracked calls to `MAX_TRACKED_CALLS`.
+    pub fn prune_expired_calls(&self) {
+        self.prune_expired_calls_with_ttl(ENDED_CALL_TTL, STALE_CALL_TTL);
+    }
+
+    pub fn prune_expired_calls_with_ttl(
+        &self,
+        ended_ttl: StdDuration,
+        stale_ttl: StdDuration,
+    ) {
+        let now = Instant::now();
+        let mut to_evict: Vec<String> = {
+            let ts = self.call_timestamps.read();
+            ts.iter()
+                .filter_map(|(cid, (touched, ended))| {
+                    let is_expired = ended
+                        .is_some_and(|e| now.saturating_duration_since(e) >= ended_ttl)
+                        || now.saturating_duration_since(*touched) >= stale_ttl;
+                    if is_expired {
+                        Some(cid.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        let total_sessions = self.sessions.read().len();
+        if total_sessions.saturating_sub(to_evict.len()) >= MAX_TRACKED_CALLS {
+            let mut entries: Vec<(String, Instant, bool)> = self
+                .call_timestamps
+                .read()
+                .iter()
+                .map(|(k, (t, e))| (k.clone(), *t, e.is_some()))
+                .collect();
+            // Evict ended calls first, then oldest touched.
+            entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+            let need = (total_sessions + 1).saturating_sub(MAX_TRACKED_CALLS);
+            for (cid, _, _) in entries.into_iter().take(need) {
+                to_evict.push(cid);
+            }
+        }
+
+        if to_evict.is_empty() {
+            return;
+        }
+        let mut sessions = self.sessions.write();
+        let mut routes = self.device_routes.write();
+        let mut history = self.active_calls.write();
+        let mut ts = self.call_timestamps.write();
+        for cid in to_evict {
+            sessions.remove(&cid);
+            routes.remove(&cid);
+            history.remove(&cid);
+            ts.remove(&cid);
+        }
+    }
+
+    fn touch_call(&self, call_id: &str, ended: bool) {
+        let now = Instant::now();
+        let mut ts = self.call_timestamps.write();
+        let entry = ts.entry(call_id.to_string()).or_insert((now, None));
+        entry.0 = now;
+        if ended {
+            entry.1 = Some(now);
+        }
     }
 
     /// Dispatches a device-addressed signaling frame supporting same-account multi-device WebRTC.
@@ -113,15 +266,29 @@ impl SignalingHub {
                     ));
                 }
 
+                self.prune_expired_calls();
+
                 let target_peer = DevicePeer {
                     user_id: to_user,
                     device_id: target_dev,
                 };
-                let session = ServerCallSession::new(call_id.clone(), from_user, to_user, is_video);
-                self.sessions.write().insert(call_id.clone(), session);
-                self.device_routes
-                    .write()
-                    .insert(call_id.clone(), (sender_peer, target_peer.clone()));
+                {
+                    let mut sessions = self.sessions.write();
+                    if let Some(existing) = sessions.get(call_id) {
+                        if existing.state() != CallState::Ended {
+                            return Err(TelegramError::PermissionDenied(format!(
+                                "Call session `{call_id}` is already active and cannot be hijacked"
+                            )));
+                        }
+                    }
+                    let session =
+                        ServerCallSession::new(call_id.clone(), from_user, to_user, is_video);
+                    sessions.insert(call_id.clone(), session);
+                    self.device_routes
+                        .write()
+                        .insert(call_id.clone(), (sender_peer, target_peer.clone()));
+                }
+                self.touch_call(call_id, false);
                 self.record_signal(call_id, frame.clone());
                 self.relay_to_device(&target_peer, frame).await?;
             }
@@ -147,6 +314,7 @@ impl SignalingHub {
                     session.transition_to(CallState::Ringing)?;
                     caller_peer
                 };
+                self.touch_call(call_id, false);
                 self.record_signal(call_id, frame.clone());
                 self.relay_to_device(&target, frame).await?;
             }
@@ -172,6 +340,7 @@ impl SignalingHub {
                     session.transition_to(CallState::Connecting)?;
                     caller_peer
                 };
+                self.touch_call(call_id, false);
                 self.record_signal(call_id, frame.clone());
                 self.relay_to_device(&target, frame).await?;
             }
@@ -196,6 +365,7 @@ impl SignalingHub {
                     session.sdp_offer = Some(sdp.clone());
                     other
                 };
+                self.touch_call(call_id, false);
                 self.record_signal(call_id, frame.clone());
                 self.relay_to_device(&target, frame).await?;
             }
@@ -221,6 +391,7 @@ impl SignalingHub {
                     session.transition_to(CallState::Connected)?;
                     other
                 };
+                self.touch_call(call_id, false);
                 self.record_signal(call_id, frame.clone());
                 self.relay_to_device(&target, frame).await?;
             }
@@ -236,6 +407,7 @@ impl SignalingHub {
                         })?;
                     counterpart_device(&caller_peer, &callee_peer, &sender_peer)?
                 };
+                self.touch_call(call_id, false);
                 self.record_signal(call_id, frame.clone());
                 self.relay_to_device(&target, frame).await?;
             }
@@ -257,10 +429,12 @@ impl SignalingHub {
                         None
                     }
                 };
+                self.touch_call(call_id, true);
                 self.record_signal(call_id, frame.clone());
                 if let Some(peer) = target {
                     let _ = self.relay_to_device(&peer, frame).await;
                 }
+                self.prune_expired_calls();
             }
         }
         Ok(())
@@ -284,8 +458,21 @@ impl SignalingHub {
                     return Err(TelegramError::Validation("Cannot call self".into()));
                 }
 
-                let session = ServerCallSession::new(call_id.clone(), from_user, to_user, is_video);
-                self.sessions.write().insert(call_id.clone(), session);
+                self.prune_expired_calls();
+                {
+                    let mut sessions = self.sessions.write();
+                    if let Some(existing) = sessions.get(call_id) {
+                        if existing.state() != CallState::Ended {
+                            return Err(TelegramError::PermissionDenied(format!(
+                                "Call session `{call_id}` is already active"
+                            )));
+                        }
+                    }
+                    let session =
+                        ServerCallSession::new(call_id.clone(), from_user, to_user, is_video);
+                    sessions.insert(call_id.clone(), session);
+                }
+                self.touch_call(call_id, false);
                 self.record_signal(call_id, frame.clone());
 
                 self.relay_to_user(to_user, frame).await?;
@@ -304,6 +491,7 @@ impl SignalingHub {
                     session.transition_to(CallState::Ringing)?;
                     session.caller()
                 };
+                self.touch_call(call_id, false);
                 self.record_signal(call_id, frame.clone());
                 self.relay_to_user(caller, frame).await?;
             }
@@ -321,6 +509,7 @@ impl SignalingHub {
                     session.transition_to(CallState::Connecting)?;
                     session.caller()
                 };
+                self.touch_call(call_id, false);
                 self.record_signal(call_id, frame.clone());
                 self.relay_to_user(caller, frame).await?;
             }
@@ -336,6 +525,7 @@ impl SignalingHub {
                     session.sdp_offer = Some(sdp.clone());
                     session.peer_of(sender_id)?
                 };
+                self.touch_call(call_id, false);
                 self.record_signal(call_id, frame.clone());
                 self.relay_to_user(peer, frame).await?;
             }
@@ -352,6 +542,7 @@ impl SignalingHub {
                     session.transition_to(CallState::Connected)?;
                     session.peer_of(sender_id)?
                 };
+                self.touch_call(call_id, false);
                 self.record_signal(call_id, frame.clone());
                 self.relay_to_user(peer, frame).await?;
             }
@@ -363,6 +554,7 @@ impl SignalingHub {
                     })?;
                     session.peer_of(sender_id)?
                 };
+                self.touch_call(call_id, false);
                 self.record_signal(call_id, frame.clone());
                 self.relay_to_user(peer, frame).await?;
             }
@@ -380,22 +572,25 @@ impl SignalingHub {
                         None
                     }
                 };
+                self.touch_call(call_id, true);
                 self.record_signal(call_id, frame.clone());
                 if let Some(peer_id) = peer {
                     let _ = self.relay_to_user(peer_id, frame).await;
                 }
+                self.prune_expired_calls();
             }
         }
         Ok(())
     }
 
-    /// Records signaling history for a call ID (retains backward compatibility).
+    /// Records signaling history for a call ID (retains backward compatibility, bounded).
     pub fn record_signal(&self, call_id: &str, frame: SignalingFrame) {
-        self.active_calls
-            .write()
-            .entry(call_id.to_string())
-            .or_default()
-            .push(frame);
+        let mut active = self.active_calls.write();
+        let vec = active.entry(call_id.to_string()).or_default();
+        if vec.len() >= MAX_SIGNAL_HISTORY_PER_CALL {
+            vec.remove(0);
+        }
+        vec.push(frame);
     }
 
     /// Retrieves session snapshot if existing.
@@ -481,8 +676,8 @@ impl SignalingHub {
                     self.device_channels
                         .read()
                         .iter()
-                        .find(|((uid, _), _)| *uid == target_user)
-                        .map(|(_, sender)| sender.clone())
+                        .find(|((uid, _), entry)| *uid == target_user && !entry.tx.is_closed())
+                        .map(|(_, entry)| entry.tx.clone())
                 })
         };
         if let Some(sender) = tx {
@@ -503,7 +698,7 @@ impl SignalingHub {
             self.device_channels
                 .read()
                 .get(&(target.user_id, target.device_id.clone()))
-                .cloned()
+                .map(|entry| entry.tx.clone())
         };
         if let Some(sender) = tx {
             sender.send(frame).await.map_err(|_| {

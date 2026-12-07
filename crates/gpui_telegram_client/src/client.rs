@@ -42,6 +42,8 @@ use crate::net::{
     UserVaultEnvelopeResponse, UserVaultKeyEnvelopeDto, UserVaultSyncPullResponse, WsChannel,
     WsTransport,
 };
+use crate::net::api_computers::RemoteWebRtcSignalRequest;
+use crate::net::tailnet::PeerTransportTelemetry;
 use crate::outbox::{
     NetworkState, NetworkStatusListener, OutboxStore, OutboxWorker, TokenProvider,
 };
@@ -49,6 +51,9 @@ use crate::sync::ClientSyncCoordinator;
 use gpui_telegram_core::error::Result;
 use gpui_telegram_core::types::{ChatId, MessageId, UserId};
 use gpui_telegram_proto::message::{MessageContent, MessageItem};
+use gpui_telegram_proto::remote_control_contracts::{
+    RemoteAssistRespondRequest, RemoteAuditListResponse, RemoteSessionTelemetryDto,
+};
 use gpui_telegram_proto::ws::{WsClientFrame, WsServerFrame};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashSet;
@@ -146,7 +151,8 @@ impl TelegramClient {
             Some(handle.clone()),
             config.proxy.clone(),
         );
-        http_client.set_device_id(tailnet_identity.device_id.clone());
+        let initial_device_id = tailnet_identity.device_id.clone();
+        http_client.set_device_id(initial_device_id.clone());
         let tailnet = TailnetEngine::new(tailnet_identity);
         let hermes = HermesClient::new(http_client.clone());
         let ws_channel = WsChannel::new();
@@ -155,7 +161,8 @@ impl TelegramClient {
             ws_channel.clone(),
             Some(handle),
         )
-        .with_proxy(config.proxy.clone());
+        .with_proxy(config.proxy.clone())
+        .with_device_id(Some(initial_device_id));
 
         let auth_session: Arc<RwLock<Option<AuthResponse>>> = Arc::new(RwLock::new(None));
         let auth_token: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
@@ -319,6 +326,7 @@ impl TelegramClient {
         let trimmed = id.into().trim().to_string();
         if !trimmed.is_empty() {
             self.http_client.set_device_id(&trimmed);
+            self.ws_transport.set_device_id(Some(trimmed.clone()));
             self.tailnet.set_device_id_override(Some(trimmed));
         }
     }
@@ -329,6 +337,7 @@ impl TelegramClient {
         let id = TailnetIdentity::load_or_create(dir.as_ref());
         let next_device_id = id.device_id.clone();
         self.http_client.set_device_id(next_device_id.clone());
+        self.ws_transport.set_device_id(Some(next_device_id.clone()));
         self.tailnet.bind_identity(id);
         if was_running && prev_device_id != next_device_id {
             self.tailnet.stop();
@@ -356,6 +365,14 @@ impl TelegramClient {
 
     pub fn tailnet_status(&self) -> TailnetNodeStatus {
         self.tailnet.status()
+    }
+
+    pub fn tailnet_peer_telemetry(&self, node_id: &str) -> Option<PeerTransportTelemetry> {
+        self.tailnet.peer_transport_telemetry(node_id)
+    }
+
+    pub fn set_tailnet_stun_servers(&self, servers: Vec<String>) {
+        self.tailnet.set_stun_servers(servers);
     }
 
     pub fn tailnet_pending_approvals(&self) -> Vec<PendingComputerCommandDto> {
@@ -1162,9 +1179,26 @@ impl TelegramClient {
     }
 
     pub fn test_computer_connection(&self, node_id: &str) -> Result<RemoteComputerCommandResult> {
-        let token = self.require_token()?;
+        let (expected_epoch, token) = self.snapshot_pinned_session()?;
+        let token_for_check = token.clone();
+        let tailnet = Arc::clone(&self.tailnet);
         let http = self.http_client.clone();
-        self.block_on_http(async move { http.test_computer_connection(&token, node_id).await })
+        let p2p_req = RemoteComputerCommandRequest {
+            node_id: node_id.to_string(),
+            caller_device_id: Some(self.device_id()),
+            caller_bot_id: None,
+            caller_label: format!("Device {}", self.device_id()),
+            operation: RemoteComputerOp::TestConnection,
+        };
+        let node_owned = node_id.to_string();
+        let res = self.block_on_http(async move {
+            if let Some(p2p_res) = tailnet.execute_peer_op(&p2p_req).await {
+                return Ok(p2p_res);
+            }
+            http.test_computer_connection(&token, &node_owned).await
+        })?;
+        self.ensure_pinned_session(expected_epoch, &token_for_check)?;
+        Ok(res)
     }
 
     pub async fn test_computer_connection_with_token(
@@ -1204,13 +1238,41 @@ impl TelegramClient {
         }
     }
 
+    /// Executes a remote computer operation synchronously, preferring Tailnet P2P / DERP
+    /// before falling back to HTTP `/api/v1/computers/exec` (unified with async path).
     pub fn execute_remote_computer_op(
         &self,
         req: &RemoteComputerCommandRequest,
     ) -> Result<RemoteComputerCommandResult> {
-        let token = self.require_token()?;
+        let (expected_epoch, token) = self.snapshot_pinned_session()?;
+        let token_for_check = token.clone();
+        let tailnet = Arc::clone(&self.tailnet);
         let http = self.http_client.clone();
-        self.block_on_http(async move { http.execute_remote_computer_op(&token, req).await })
+        let req_owned = req.clone();
+        let res = self.block_on_http(async move {
+            if let Some(p2p_res) = tailnet.execute_peer_op(&req_owned).await {
+                return Ok(p2p_res);
+            }
+            http.execute_remote_computer_op(&token, &req_owned).await
+        })?;
+        self.ensure_pinned_session(expected_epoch, &token_for_check)?;
+        Ok(res)
+    }
+
+    /// Executes a remote computer operation using a Remote Assist `temp_relay_token` (`fbrelay_*`)
+    /// or explicit Bearer token without requiring an account session epoch match.
+    pub async fn execute_remote_computer_op_with_assist_token(
+        &self,
+        assist_relay_token: &str,
+        req: &RemoteComputerCommandRequest,
+    ) -> Result<RemoteComputerCommandResult> {
+        if let Some(res) = self.tailnet.execute_peer_op(req).await {
+            return Ok(res);
+        }
+        Ok(self
+            .http_client
+            .execute_remote_computer_op(assist_relay_token, req)
+            .await?)
     }
 
     pub fn get_bot_computer_profile(&self, bot_id: u64) -> Result<BotComputerProfileDto> {
@@ -1479,6 +1541,254 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.disconnect_all_remote_sessions_with_token(&token, expected_epoch)
+                .await
+        }
+    }
+
+    pub fn notify_device_offline(&self, node_id: &str) -> Result<()> {
+        let token = self.require_token()?;
+        let http = self.http_client.clone();
+        self.block_on_http(async move { http.notify_device_offline(&token, node_id).await })
+    }
+
+    pub async fn notify_device_offline_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        node_id: &str,
+    ) -> Result<()> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        Ok(self.http_client.notify_device_offline(token, node_id).await?)
+    }
+
+    pub fn notify_device_offline_async<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'a {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.notify_device_offline_with_token(&token, expected_epoch, node_id)
+                .await
+        }
+    }
+
+    pub fn respond_remote_assist(
+        &self,
+        session_id: &str,
+        req: &RemoteAssistRespondRequest,
+    ) -> Result<serde_json::Value> {
+        let token = self.require_token()?;
+        let http = self.http_client.clone();
+        self.block_on_http(async move { http.respond_remote_assist(&token, session_id, req).await })
+    }
+
+    pub async fn respond_remote_assist_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        session_id: &str,
+        req: &RemoteAssistRespondRequest,
+    ) -> Result<serde_json::Value> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        Ok(self
+            .http_client
+            .respond_remote_assist(token, session_id, req)
+            .await?)
+    }
+
+    pub fn respond_remote_assist_async<'a>(
+        &'a self,
+        session_id: &'a str,
+        req: &'a RemoteAssistRespondRequest,
+    ) -> impl std::future::Future<Output = Result<serde_json::Value>> + Send + 'a {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.respond_remote_assist_with_token(&token, expected_epoch, session_id, req)
+                .await
+        }
+    }
+
+    pub fn report_remote_session_telemetry(
+        &self,
+        session_id: &str,
+        telemetry: &RemoteSessionTelemetryDto,
+    ) -> Result<()> {
+        let token = self.require_token()?;
+        let http = self.http_client.clone();
+        self.block_on_http(async move {
+            http.report_remote_session_telemetry(&token, session_id, telemetry)
+                .await
+        })
+    }
+
+    pub async fn report_remote_session_telemetry_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        session_id: &str,
+        telemetry: &RemoteSessionTelemetryDto,
+    ) -> Result<()> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        Ok(self
+            .http_client
+            .report_remote_session_telemetry(token, session_id, telemetry)
+            .await?)
+    }
+
+    pub fn report_remote_session_telemetry_async<'a>(
+        &'a self,
+        session_id: &'a str,
+        telemetry: &'a RemoteSessionTelemetryDto,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'a {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.report_remote_session_telemetry_with_token(
+                &token,
+                expected_epoch,
+                session_id,
+                telemetry,
+            )
+            .await
+        }
+    }
+
+    pub fn send_remote_webrtc_signal(
+        &self,
+        req: &RemoteWebRtcSignalRequest,
+    ) -> Result<serde_json::Value> {
+        let token = self.require_token()?;
+        let http = self.http_client.clone();
+        self.block_on_http(async move { http.send_remote_webrtc_signal(&token, req).await })
+    }
+
+    pub async fn send_remote_webrtc_signal_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        req: &RemoteWebRtcSignalRequest,
+    ) -> Result<serde_json::Value> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        Ok(self
+            .http_client
+            .send_remote_webrtc_signal(token, req)
+            .await?)
+    }
+
+    /// Sends a WebRTC signaling frame using an explicit Bearer or Assist `fbrelay_*` token.
+    pub async fn send_remote_webrtc_signal_with_bearer_token(
+        &self,
+        bearer_or_relay_token: &str,
+        req: &RemoteWebRtcSignalRequest,
+    ) -> Result<serde_json::Value> {
+        Ok(self
+            .http_client
+            .send_remote_webrtc_signal(bearer_or_relay_token, req)
+            .await?)
+    }
+
+    pub fn send_remote_webrtc_signal_async<'a>(
+        &'a self,
+        req: &'a RemoteWebRtcSignalRequest,
+    ) -> impl std::future::Future<Output = Result<serde_json::Value>> + Send + 'a {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.send_remote_webrtc_signal_with_token(&token, expected_epoch, req)
+                .await
+        }
+    }
+
+    pub fn get_webrtc_ice_servers(&self) -> Result<serde_json::Value> {
+        let token = self.require_token()?;
+        let http = self.http_client.clone();
+        self.block_on_http(async move { http.get_webrtc_ice_servers(&token).await })
+    }
+
+    pub async fn get_webrtc_ice_servers_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+    ) -> Result<serde_json::Value> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        Ok(self.http_client.get_webrtc_ice_servers(token).await?)
+    }
+
+    pub async fn get_webrtc_ice_servers_with_bearer_token(
+        &self,
+        bearer_or_relay_token: &str,
+    ) -> Result<serde_json::Value> {
+        Ok(self
+            .http_client
+            .get_webrtc_ice_servers(bearer_or_relay_token)
+            .await?)
+    }
+
+    pub fn get_webrtc_ice_servers_async(
+        &self,
+    ) -> impl std::future::Future<Output = Result<serde_json::Value>> + Send + '_ {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.get_webrtc_ice_servers_with_token(&token, expected_epoch)
+                .await
+        }
+    }
+
+    pub fn list_remote_audit(&self, limit: Option<usize>) -> Result<RemoteAuditListResponse> {
+        let token = self.require_token()?;
+        let http = self.http_client.clone();
+        self.block_on_http(async move { http.list_remote_audit(&token, limit).await })
+    }
+
+    pub async fn list_remote_audit_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        limit: Option<usize>,
+    ) -> Result<RemoteAuditListResponse> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        Ok(self.http_client.list_remote_audit(token, limit).await?)
+    }
+
+    pub fn list_remote_audit_async(
+        &self,
+        limit: Option<usize>,
+    ) -> impl std::future::Future<Output = Result<RemoteAuditListResponse>> + Send + '_ {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.list_remote_audit_with_token(&token, expected_epoch, limit)
+                .await
+        }
+    }
+
+    pub fn fetch_device_thumbnail(&self, node_id: &str) -> Result<Option<String>> {
+        let token = self.require_token()?;
+        let http = self.http_client.clone();
+        self.block_on_http(async move { http.fetch_device_thumbnail(&token, node_id).await })
+    }
+
+    pub async fn fetch_device_thumbnail_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        node_id: &str,
+    ) -> Result<Option<String>> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        Ok(self.http_client.fetch_device_thumbnail(token, node_id).await?)
+    }
+
+    pub fn fetch_device_thumbnail_async<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> impl std::future::Future<Output = Result<Option<String>>> + Send + 'a {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.fetch_device_thumbnail_with_token(&token, expected_epoch, node_id)
                 .await
         }
     }

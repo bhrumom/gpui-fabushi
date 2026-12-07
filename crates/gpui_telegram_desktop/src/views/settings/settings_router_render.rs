@@ -13,7 +13,7 @@ use gpui::{
     ParentElement, Render, StatefulInteractiveElement, Styled, Window,
 };
 
-struct SettingsNavGroup {
+pub(crate) struct SettingsNavGroup {
     zh: Option<&'static str>,
     en: Option<&'static str>,
     sections: &'static [SettingsSectionType],
@@ -661,12 +661,7 @@ impl SettingsRouter {
         } else {
             Vec::new()
         };
-        let show_page_heading = !is_subpage
-            && !matches!(
-                current,
-                SettingsSectionType::AiProviders | SettingsSectionType::Computers
-            );
-        let is_computers = current == SettingsSectionType::Computers;
+        let show_page_heading = !is_subpage && current != SettingsSectionType::AiProviders;
 
         div()
             .flex_1()
@@ -834,19 +829,11 @@ impl SettingsRouter {
                             .child(
                                 div()
                                     .w_full()
-                                    .when(!is_computers, |el| {
-                                        el.max_w(px(page_layout.content_max_px))
-                                            .mx_auto()
-                                            .px(px(28.0))
-                                            .pt(px(if is_subpage { 14.0 } else { 4.0 }))
-                                            .pb(px(36.0))
-                                    })
-                                    .when(is_computers, |el| {
-                                        el.max_w(px(page_layout.content_max_px))
-                                            .mx_auto()
-                                            .px(px(16.0))
-                                            .pb(px(24.0))
-                                    })
+                                    .max_w(px(page_layout.content_max_px))
+                                    .mx_auto()
+                                    .px(px(28.0))
+                                    .pt(px(if is_subpage { 14.0 } else { 4.0 }))
+                                    .pb(px(36.0))
                                     .flex()
                                     .flex_col()
                                     .gap(px(18.0))

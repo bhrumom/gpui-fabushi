@@ -5,14 +5,24 @@
 use gpui_telegram_core::error::Result;
 use serde::{Deserialize, Serialize};
 
-/// Canonical tray action identifiers shared across macOS/Windows system trays and `AppShell`.
+/// Canonical tray action identifiers shared across macOS/Windows/Linux system trays and `AppShell`.
 pub mod tray_action_ids {
     pub const SHOW_FABUSHI: &str = "show_fabushi";
+    pub const OPEN_REMOTE_COMPUTERS: &str = "open_remote_computers";
     pub const OPEN_ALIAS: &str = "open";
     pub const DISCONNECT_ALL: &str = "disconnect_all";
     pub const TOGGLE_ALLOW_REMOTE: &str = "toggle_allow_remote";
     pub const COPY_ASSIST: &str = "copy_assist";
+    pub const CONNECT_DEVICE_PREFIX: &str = "connect_device:";
     pub const QUIT: &str = "quit";
+}
+
+/// Online device summary surfaced in the system tray Quick Connect submenu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayQuickDevice {
+    pub node_id: String,
+    pub display_name: String,
+    pub transport_label: String,
 }
 
 /// Action item on macOS system menu bar tray.
@@ -46,6 +56,9 @@ pub struct TrayMacMac {
     pub assist_code: Option<String>,
     #[serde(default = "default_lang_en")]
     pub language_id: String,
+    #[serde(default)]
+    pub online_devices: Vec<TrayQuickDevice>,
+    #[cfg(target_os = "macos")]
     #[serde(skip)]
     native_slot_id: u64,
 }
@@ -84,6 +97,8 @@ impl TrayMacMac {
             assist_id: String::new(),
             assist_code: None,
             language_id: "en".to_string(),
+            online_devices: Vec::new(),
+            #[cfg(target_os = "macos")]
             native_slot_id: 0,
         }
     }
@@ -153,10 +168,25 @@ impl TrayMacMac {
         if let Some(pos) = self.actions.iter().position(|a| a.id == id && a.is_enabled) {
             let act_id = self.actions[pos].id.clone();
             self.last_action_triggered = Some(act_id);
-            Ok(true)
-        } else {
-            Ok(false)
+            return Ok(true);
         }
+        if let Some(node_id) = id.strip_prefix(tray_action_ids::CONNECT_DEVICE_PREFIX) {
+            if self.online_devices.iter().any(|d| d.node_id == node_id) {
+                self.last_action_triggered = Some(id.to_string());
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Updates online devices shown in the Quick Connect submenu only when changed.
+    pub fn set_online_quick_devices(&mut self, devices: Vec<TrayQuickDevice>) {
+        if self.online_devices == devices {
+            return;
+        }
+        self.online_devices = devices;
+        let lang = self.language_id.clone();
+        self.configure_fabushi_remote_menu(&lang);
     }
 
     /// Rebuilds the standard Fabushi remote-control & app tray menu in `lang`.
@@ -176,6 +206,12 @@ impl TrayMacMac {
                 format!("● 本机被控中 · {} 台设备", self.controlled_count)
             } else {
                 format!("● Controlled · {} device(s)", self.controlled_count)
+            }
+        } else if !self.allow_remote_control {
+            if is_zh {
+                "○ 远控已暂停".to_string()
+            } else {
+                "○ Remote Paused".to_string()
             }
         } else if self.is_online {
             if is_zh {
@@ -207,6 +243,16 @@ impl TrayMacMac {
                 "显示 Fabushi 主窗口".to_string()
             } else {
                 "Show Fabushi".to_string()
+            },
+            is_separator: false,
+            is_enabled: true,
+        });
+        self.actions.push(MacTrayAction {
+            id: tray_action_ids::OPEN_REMOTE_COMPUTERS.to_string(),
+            title: if is_zh {
+                "打开 Fabushi 远程控制".to_string()
+            } else {
+                "Open Fabushi Remote".to_string()
             },
             is_separator: false,
             is_enabled: true,
@@ -321,31 +367,25 @@ impl TrayMacMac {
         self.configure_fabushi_remote_menu(lang);
     }
 
-    /// Computes concise status bar title and tooltip reflecting online/controlled/unread state.
+    /// Computes concise status bar title and tooltip reflecting online/controlled/paused/unread state.
     pub fn status_bar_title_and_tooltip(&self) -> (String, String) {
         let is_zh = self.language_id.starts_with("zh");
         let title = if self.controlled_count > 0 {
             if self.controlled_by_ai {
                 if is_zh {
-                    format!("Fabushi · AI被控({})", self.controlled_count)
+                    format!("AI被控({})", self.controlled_count)
                 } else {
-                    format!("Fabushi · AI Ctrl({})", self.controlled_count)
+                    format!("AI Ctrl({})", self.controlled_count)
                 }
             } else if is_zh {
-                format!("Fabushi · 被控({})", self.controlled_count)
+                format!("被控({})", self.controlled_count)
             } else {
-                format!("Fabushi · Ctrl({})", self.controlled_count)
+                format!("Ctrl({})", self.controlled_count)
             }
         } else if self.unread_count > 0 {
-            format!("Fabushi ({})", self.unread_count)
-        } else if !self.is_online {
-            if is_zh {
-                "Fabushi (离线)".to_string()
-            } else {
-                "Fabushi (Offline)".to_string()
-            }
+            format!("{}", self.unread_count)
         } else {
-            "Fabushi".to_string()
+            String::new()
         };
 
         let tooltip = if self.controlled_count > 0 {
@@ -360,11 +400,17 @@ impl TrayMacMac {
                     self.controlled_count
                 )
             }
+        } else if !self.allow_remote_control {
+            if is_zh {
+                "Fabushi - 远控已暂停".to_string()
+            } else {
+                "Fabushi - Remote Paused".to_string()
+            }
         } else if self.is_online {
             if is_zh {
-                "Fabushi - 在线".to_string()
+                "Fabushi - 在线 · 远控服务就绪".to_string()
             } else {
-                "Fabushi - Online".to_string()
+                "Fabushi - Online · Remote Ready".to_string()
             }
         } else if is_zh {
             "Fabushi - 离线".to_string()
@@ -418,7 +464,17 @@ impl TrayMacMac {
         #[cfg(target_os = "macos")]
         {
             let (title, tooltip) = self.status_bar_title_and_tooltip();
-            mac_native::sync_status_item(&mut self.native_slot_id, &title, &tooltip, &self.actions);
+            let is_zh = self.language_id.starts_with("zh");
+            mac_native::sync_status_item(
+                &mut self.native_slot_id,
+                &title,
+                &tooltip,
+                self.controlled_count > 0,
+                self.allow_remote_control && self.is_online,
+                is_zh,
+                &self.actions,
+                &self.online_devices,
+            );
         }
     }
 }
@@ -432,7 +488,7 @@ impl Default for TrayMacMac {
 #[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)]
 mod mac_native {
-    use super::MacTrayAction;
+    use super::{MacTrayAction, TrayQuickDevice, tray_action_ids};
     use objc::declare::ClassDecl;
     use objc::rc::autoreleasepool;
     use objc::runtime::{BOOL, Class, NO, Object, Sel, YES};
@@ -504,36 +560,87 @@ mod mac_native {
         let Some(cls) = Class::get("NSString") else {
             return std::ptr::null_mut();
         };
-        let alloc: *mut Object = msg_send![cls, alloc];
-        if alloc.is_null() {
-            return std::ptr::null_mut();
+        unsafe {
+            let alloc: *mut Object = msg_send![cls, alloc];
+            if alloc.is_null() {
+                return std::ptr::null_mut();
+            }
+            let bytes = s.as_ptr() as *const c_void;
+            let obj: *mut Object =
+                msg_send![alloc, initWithBytes:bytes length:s.len() encoding:4usize];
+            let _: *mut Object = msg_send![obj, autorelease];
+            obj
         }
-        let bytes = s.as_ptr() as *const c_void;
-        let obj: *mut Object = msg_send![alloc, initWithBytes:bytes length:s.len() encoding:4usize];
-        let _: *mut Object = msg_send![obj, autorelease];
-        obj
+    }
+
+    unsafe fn make_template_status_image(controlled: bool, ready: bool) -> *mut Object {
+        let Some(ns_image) = Class::get("NSImage") else {
+            return std::ptr::null_mut();
+        };
+        unsafe {
+            let responds: BOOL = msg_send![
+                ns_image,
+                respondsToSelector: sel!(imageWithSystemSymbolName:accessibilityDescription:)
+            ];
+            if responds == NO {
+                return std::ptr::null_mut();
+            }
+            let symbol_name = if controlled {
+                "dot.radiowaves.left.and.right"
+            } else if ready {
+                "desktopcomputer"
+            } else {
+                "desktopcomputer.trianglebadge.exclamationmark"
+            };
+            let ns_sym = ns_string(symbol_name);
+            let ns_desc = ns_string("Fabushi Remote");
+            let mut img: *mut Object = msg_send![
+                ns_image,
+                imageWithSystemSymbolName: ns_sym
+                accessibilityDescription: ns_desc
+            ];
+            if img.is_null() {
+                let fallback = ns_string("desktopcomputer");
+                img = msg_send![
+                    ns_image,
+                    imageWithSystemSymbolName: fallback
+                    accessibilityDescription: ns_desc
+                ];
+            }
+            if !img.is_null() {
+                let _: () = msg_send![img, setTemplate: YES];
+            }
+            img
+        }
     }
 
     unsafe fn is_main_thread_with_appkit() -> bool {
         let Some(ns_thread) = Class::get("NSThread") else {
             return false;
         };
-        let is_main: BOOL = msg_send![ns_thread, isMainThread];
-        if is_main == NO {
-            return false;
+        unsafe {
+            let is_main: BOOL = msg_send![ns_thread, isMainThread];
+            if is_main == NO {
+                return false;
+            }
+            let Some(ns_app) = Class::get("NSApplication") else {
+                return false;
+            };
+            let shared: *mut Object = msg_send![ns_app, sharedApplication];
+            !shared.is_null()
         }
-        let Some(ns_app) = Class::get("NSApplication") else {
-            return false;
-        };
-        let shared: *mut Object = msg_send![ns_app, sharedApplication];
-        !shared.is_null()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_status_item(
         slot_id: &mut u64,
-        title: &str,
+        compact_badge: &str,
         tooltip: &str,
+        controlled: bool,
+        ready: bool,
+        is_zh: bool,
         actions: &[MacTrayAction],
+        online_devices: &[TrayQuickDevice],
     ) {
         if !native_allowed() {
             return;
@@ -581,9 +688,31 @@ mod mac_native {
 
                 let button: *mut Object = msg_send![item_ptr, button];
                 if !button.is_null() {
-                    let ns_title = ns_string(title);
-                    if !ns_title.is_null() {
-                        let _: () = msg_send![button, setTitle: ns_title];
+                    let template_img = make_template_status_image(controlled, ready);
+                    if !template_img.is_null() {
+                        let _: () = msg_send![button, setImage: template_img];
+                        let title_text = if compact_badge.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {compact_badge}")
+                        };
+                        let ns_title = ns_string(&title_text);
+                        if !ns_title.is_null() {
+                            let _: () = msg_send![button, setTitle: ns_title];
+                        }
+                        // NSImageOnly (1) when no badge text, NSImageLeft (2) when compact badge is shown.
+                        let pos: usize = if compact_badge.is_empty() { 1 } else { 2 };
+                        let _: () = msg_send![button, setImagePosition: pos];
+                    } else {
+                        let fallback_title = if compact_badge.is_empty() {
+                            "Fabushi".to_string()
+                        } else {
+                            format!("Fabushi · {compact_badge}")
+                        };
+                        let ns_title = ns_string(&fallback_title);
+                        if !ns_title.is_null() {
+                            let _: () = msg_send![button, setTitle: ns_title];
+                        }
                     }
                     let ns_tip = ns_string(tooltip);
                     if !ns_tip.is_null() {
@@ -605,7 +734,8 @@ mod mac_native {
                 let _: () = msg_send![menu, setAutoenablesItems: NO];
 
                 let target = ensure_target_instance();
-                let mut tag_map = Vec::with_capacity(actions.len());
+                let mut tag_map = Vec::with_capacity(actions.len() + online_devices.len());
+                let mut inserted_devices_submenu = false;
 
                 for act in actions {
                     if act.is_separator {
@@ -636,6 +766,65 @@ mod mac_native {
                         let _: () = msg_send![mi, setEnabled: enabled_flag];
                         let _: () = msg_send![menu, addItem: mi];
                         let _: () = msg_send![mi, release];
+                    }
+
+                    // Insert Quick Connect online devices submenu right after Open Fabushi Remote.
+                    if !inserted_devices_submenu
+                        && act.id == tray_action_ids::OPEN_REMOTE_COMPUTERS
+                        && !online_devices.is_empty()
+                    {
+                        inserted_devices_submenu = true;
+                        let sub_title = ns_string(if is_zh {
+                            "快速连接在线设备"
+                        } else {
+                            "Quick Connect Devices"
+                        });
+                        let empty_k = ns_string("");
+                        let parent_mi: *mut Object = msg_send![ns_item_cls, alloc];
+                        let parent_mi: *mut Object = msg_send![
+                            parent_mi,
+                            initWithTitle: sub_title
+                            action: Sel::from_ptr(std::ptr::null())
+                            keyEquivalent: empty_k
+                        ];
+                        let submenu: *mut Object = msg_send![ns_menu_cls, new];
+                        if !parent_mi.is_null() && !submenu.is_null() {
+                            let _: () = msg_send![submenu, setAutoenablesItems: NO];
+                            for dev in online_devices {
+                                let dev_tag = tag_map.len();
+                                tag_map.push(format!(
+                                    "{}{}",
+                                    tray_action_ids::CONNECT_DEVICE_PREFIX,
+                                    dev.node_id
+                                ));
+                                let label = if dev.transport_label.trim().is_empty() {
+                                    format!("● {}", dev.display_name)
+                                } else {
+                                    format!("● {} ({})", dev.display_name, dev.transport_label)
+                                };
+                                let ns_lbl = ns_string(&label);
+                                let dev_mi: *mut Object = msg_send![ns_item_cls, alloc];
+                                let dev_mi: *mut Object = msg_send![
+                                    dev_mi,
+                                    initWithTitle: ns_lbl
+                                    action: sel!(onTrayMenuItem:)
+                                    keyEquivalent: empty_k
+                                ];
+                                if !dev_mi.is_null() {
+                                    if !target.is_null() {
+                                        let _: () = msg_send![dev_mi, setTarget: target];
+                                    }
+                                    let _: () = msg_send![dev_mi, setTag: dev_tag as isize];
+                                    let _: () = msg_send![dev_mi, setEnabled: YES];
+                                    let _: () = msg_send![submenu, addItem: dev_mi];
+                                    let _: () = msg_send![dev_mi, release];
+                                }
+                            }
+                            let _: () = msg_send![parent_mi, setSubmenu: submenu];
+                            let _: () = msg_send![menu, addItem: parent_mi];
+                            let _: () = msg_send![submenu, release];
+                            let _: () = msg_send![parent_mi, release];
+                        }
                     }
                 }
 
@@ -682,5 +871,43 @@ mod mac_native {
         }
         let mut guard = PENDING_ACTIONS.lock();
         guard.as_mut().and_then(|q| q.pop_front())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tray_mac_paused_status_open_remote_and_quick_connect_devices() {
+        let mut tray = TrayMacMac::new();
+        tray.set_remote_control_status(
+            true,
+            0,
+            false,
+            false,
+            "482910375",
+            Some("Pass2026".to_string()),
+            "zh-CN",
+        );
+        assert!(tray.actions.iter().any(|a| a.title.contains("远控已暂停")));
+        assert!(tray
+            .actions
+            .iter()
+            .any(|a| a.id == tray_action_ids::OPEN_REMOTE_COMPUTERS && a.is_enabled));
+        let (badge, tooltip) = tray.status_bar_title_and_tooltip();
+        assert!(badge.is_empty());
+        assert!(tooltip.contains("远控已暂停"));
+
+        tray.set_online_quick_devices(vec![TrayQuickDevice {
+            node_id: "local:1:studio".to_string(),
+            display_name: "Studio Mac".to_string(),
+            transport_label: "P2P 8ms".to_string(),
+        }]);
+        assert!(tray.trigger_action("connect_device:local:1:studio").unwrap());
+        assert_eq!(
+            tray.last_action_triggered.as_deref(),
+            Some("connect_device:local:1:studio")
+        );
     }
 }

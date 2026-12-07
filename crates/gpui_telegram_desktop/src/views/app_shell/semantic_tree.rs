@@ -39,6 +39,7 @@ fn active_panel_label(panel: ActiveWorkspacePanel) -> String {
         ActiveWorkspacePanel::OrcaBots => "OrcaBots".to_string(),
         ActiveWorkspacePanel::OrcaIde => "OrcaIde".to_string(),
         ActiveWorkspacePanel::Settings => "Settings".to_string(),
+        ActiveWorkspacePanel::RemoteComputers => "RemoteComputers".to_string(),
         ActiveWorkspacePanel::OpenBot => "OpenBot".to_string(),
         ActiveWorkspacePanel::ContentHub(section) => format!("ContentHub({section:?})"),
     }

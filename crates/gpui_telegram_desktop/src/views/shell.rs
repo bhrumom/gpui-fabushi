@@ -50,10 +50,9 @@ use crate::views::apple_sidebar::{
 };
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::chat_sidebar::{
-    BotGrokAvatarVisual, DialogDeliveryStatus, DialogItemModel, PendingCreateGroupRequest,
+    DialogDeliveryStatus, DialogItemModel, PendingCreateGroupRequest,
 };
 use crate::views::composer::BotKeyboard;
-use crate::views::composer::field_autocomplete::MentionRow;
 use crate::views::composer::limit_tray::{
     LimitTrayEvent, SessionFreeLimitPanel, SessionGoLimitTray,
 };
@@ -117,6 +116,7 @@ pub enum ActiveWorkspacePanel {
     OrcaBots,
     OrcaIde,
     Settings,
+    RemoteComputers,
     OpenBot,
     ContentHub(ContentHubSection),
 }
@@ -1996,6 +1996,7 @@ impl AppShell {
             ActiveWorkspacePanel::OrcaBots => NavDestination::OrcaBots,
             ActiveWorkspacePanel::OrcaIde => NavDestination::OrcaIde,
             ActiveWorkspacePanel::OpenBot => NavDestination::OpenBot,
+            ActiveWorkspacePanel::RemoteComputers => NavDestination::RemoteComputer,
             ActiveWorkspacePanel::Settings => {
                 let sr = self.settings_router.read(cx);
                 if sr.standalone_computers_mode
@@ -2060,10 +2061,12 @@ impl AppShell {
         if !self.overlays.is_passcode_locked {
             self.clear_all_ime_preedits(cx);
         }
+        self.on_remote_workbench_closing(cx);
         self.overlays.computer_overlay = None;
-        let hub_open = self.active_panel == ActiveWorkspacePanel::Settings
-            && self.settings_router.read(cx).settings_section == SettingsSectionType::Computers
-            && self.settings_router.read(cx).standalone_computers_mode;
+        let hub_open = self.active_panel == ActiveWorkspacePanel::RemoteComputers
+            || (self.active_panel == ActiveWorkspacePanel::Settings
+                && self.settings_router.read(cx).settings_section == SettingsSectionType::Computers
+                && self.settings_router.read(cx).standalone_computers_mode);
         if !hub_open {
             self.reset_nav_destination_if(&[NavDestination::RemoteComputer], cx);
         }
@@ -3940,6 +3943,7 @@ impl AppShell {
                     | ActiveWorkspacePanel::OrcaBots
                     | ActiveWorkspacePanel::OrcaIde
                     | ActiveWorkspacePanel::OpenBot
+                    | ActiveWorkspacePanel::RemoteComputers
                     | ActiveWorkspacePanel::ContentHub(_)
             )
             || self.is_publish_review_modal_active(cx)
@@ -4034,12 +4038,15 @@ impl AppShell {
             )
     }
 
-    /// Returns `true` when `Settings` (Z #9) is the active workspace panel and NOT occluded
+    /// Returns `true` when `Settings` (Z #9) or standalone `RemoteComputers` (which hosts
+    /// `settings_router`'s computers workspace) is the active workspace panel and NOT occluded
     /// by any strictly higher-Z layer (Z #17..#12: `AuthWizard`, `PasscodeLock`,
     /// `ComputerWorkbench`, `PublishReviewModal`, `ModalContainer`, `AccountPopover`).
     pub(crate) fn is_settings_unoccluded(&self, cx: &App) -> bool {
-        self.active_panel == ActiveWorkspacePanel::Settings
-            && self.is_account_popover_unoccluded(cx)
+        matches!(
+            self.active_panel,
+            ActiveWorkspacePanel::Settings | ActiveWorkspacePanel::RemoteComputers
+        ) && self.is_account_popover_unoccluded(cx)
             && !self.sidebar.read(cx).is_account_popover_open
     }
 
@@ -4053,6 +4060,7 @@ impl AppShell {
                 ActiveWorkspacePanel::McpTools
                     | ActiveWorkspacePanel::TaskCenter
                     | ActiveWorkspacePanel::Settings
+                    | ActiveWorkspacePanel::RemoteComputers
                     | ActiveWorkspacePanel::Calls
             )
     }
@@ -5541,6 +5549,7 @@ impl Render for AppShell {
                 | ActiveWorkspacePanel::OrcaBots
                 | ActiveWorkspacePanel::OrcaIde
                 | ActiveWorkspacePanel::OpenBot
+                | ActiveWorkspacePanel::RemoteComputers
         );
         let show_chat_sidebar = !in_content_hub && !in_full_workspace;
         let want_external_topbar = show_chat_sidebar && !is_narrow_viewport && pal.is_apple_style();
@@ -6063,6 +6072,30 @@ impl Render for AppShell {
                         }),
                 )
             })
+            .when(self.active_panel == ActiveWorkspacePanel::RemoteComputers, |row| {
+                let comp = self.settings_router.update(cx, |sr, scx| {
+                    sr.standalone_computers_mode = true;
+                    sr.settings_section = SettingsSectionType::Computers;
+                    let c = sr.ensure_computers(scx);
+                    if !c.read(scx).standalone_mode {
+                        c.update(scx, |view, _| {
+                            view.standalone_mode = true;
+                        });
+                    }
+                    c
+                });
+                row.child(
+                    div()
+                        .id("app-shell-remote-computers-slot")
+                        .flex_1()
+                        .size_full()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .flex()
+                        .overflow_hidden()
+                        .child(comp),
+                )
+            })
             .when(show_chat_sidebar, |row| {
                 row.when(!effective_sidebar_hidden, |r| r.child(self.sidebar.clone()))
                     .when(show_chat_pane, |r| {
@@ -6504,6 +6537,10 @@ impl Render for AppShell {
                 }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.try_route_computer_desktop_key_down(event, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let key = event.keystroke.key.as_str();
                 let mods = event.keystroke.modifiers;
                 let cmd = mods.platform || mods.control;
@@ -6540,6 +6577,40 @@ impl Render for AppShell {
                         this.close_global_search_palette(cx);
                         cx.stop_propagation();
                         return;
+                    }
+                    if this.active_panel == ActiveWorkspacePanel::RemoteComputers
+                        && this.overlays.computer_overlay.is_none()
+                    {
+                        let consumed = this.settings_router.update(cx, |sr, scx| {
+                            if let Some(ref sc) = sr.settings_computers {
+                                sc.update(scx, |view, vcx| {
+                                    if view.permission_modal_open {
+                                        view.permission_modal_open = false;
+                                        vcx.notify();
+                                        return true;
+                                    }
+                                    if view.page
+                                        != crate::views::settings::sections::SettingsComputersPage::Overview
+                                    {
+                                        view.open_overview();
+                                        vcx.notify();
+                                        return true;
+                                    }
+                                    if view.is_input_active() {
+                                        view.handle_non_char_key("escape", false, false, vcx);
+                                        return true;
+                                    }
+                                    false
+                                })
+                            } else {
+                                false
+                            }
+                        });
+                        if consumed {
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
                     }
                     if this.active_panel == ActiveWorkspacePanel::Chats {
                         if this.inspector.read(cx).avatar_editor_open {
@@ -6773,6 +6844,11 @@ impl Render for AppShell {
                     }
                 }
                 this.handle_window_key_down(event, window, cx);
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                if this.try_route_computer_desktop_key_up(event, cx) {
+                    cx.stop_propagation();
+                }
             }))
             .relative()
             .size_full()
@@ -7217,10 +7293,33 @@ impl Render for AppShell {
                 el.child(self.render_whats_new_overlay(effective_vp_w, effective_vp_h, cx))
             })
             .when(!self.overlays.is_passcode_locked, |el| {
-                el.when_some(
+                let mut merged_sessions = self.computers.active_sessions.clone();
+                for local_s in shared_remote_engine().hub.list_sessions() {
+                    if !merged_sessions.iter().any(|s| s.session_id == local_s.session_id) {
+                        merged_sessions.push(local_s);
+                    }
+                }
+                let mut controlled_sessions = Vec::new();
+                let mut pending_consents = Vec::new();
+                for sess in merged_sessions {
+                    if sess.consent_status.as_deref() == Some("pending_host_consent") {
+                        pending_consents.push(sess);
+                    } else {
+                        controlled_sessions.push(sess);
+                    }
+                }
+                let first_consent = pending_consents.first().cloned();
+                let consent_total = pending_consents.len();
+                el.when(!controlled_sessions.is_empty(), |el| {
+                    el.child(self.render_host_being_controlled_banner(&controlled_sessions, cx))
+                })
+                .when_some(
                     self.computers.pending_approvals.first().cloned(),
                     |el, pending| el.child(self.render_pending_computer_approval_banner(&pending, cx)),
                 )
+                .when_some(first_consent, |el, consent| {
+                    el.child(self.render_pending_assist_consent_banner(&consent, consent_total, cx))
+                })
                 .when(
                     self.bot_browser.first_creation_banner_open
                         && self.bot_browser.last_recovery_key_notice.is_some(),

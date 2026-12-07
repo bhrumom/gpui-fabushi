@@ -386,11 +386,8 @@ impl LocalIpcServer {
 
         #[cfg(windows)]
         {
-            use tokio::net::windows::named_pipe::ServerOptions;
             let pipe_name = endpoint.to_string_lossy().to_string();
-            let first_server = ServerOptions::new()
-                .first_pipe_instance(true)
-                .create(&pipe_name)?;
+            let first_server = win_pipe_acl::create_restricted_pipe(&pipe_name, true)?;
 
             tokio::spawn(async move {
                 let mut current = first_server;
@@ -408,10 +405,10 @@ impl LocalIpcServer {
                             match res {
                                 Ok(()) => {
                                     let connected_pipe = current;
-                                    match ServerOptions::new().create(&pipe_name) {
+                                    match win_pipe_acl::create_restricted_pipe(&pipe_name, false) {
                                         Ok(next) => current = next,
                                         Err(err) => {
-                                            tracing::warn!(error = %err, "failed to create next Windows named pipe instance");
+                                            tracing::warn!(error = %err, "failed to create next restricted Windows named pipe instance");
                                             let h = Arc::clone(&handler);
                                             handle_pipe_stream(connected_pipe, h).await;
                                             break;
@@ -474,6 +471,187 @@ impl Drop for LocalIpcServer {
         if self.cleanup_unix_socket {
             let _ = std::fs::remove_file(&self.endpoint);
         }
+    }
+}
+
+#[cfg(windows)]
+mod win_pipe_acl {
+    use crate::error::{EngineResult, RemoteEngineError};
+    use std::ffi::c_void;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_INFO_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+    }
+
+    fn current_user_sid_string() -> EngineResult<String> {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+            || token.is_null()
+        {
+            return Err(RemoteEngineError::Io(std::io::Error::last_os_error()));
+        }
+        let mut needed: u32 = 0;
+        unsafe {
+            let _ = GetTokenInformation(
+                token,
+                TOKEN_USER_INFO_CLASS,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed == 0 {
+            unsafe {
+                let _ = CloseHandle(token);
+            }
+            return Err(RemoteEngineError::Io(std::io::Error::last_os_error()));
+        }
+        const _: () = assert!(std::mem::align_of::<u64>() >= std::mem::align_of::<TokenUser>());
+        let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+        let buf_len_bytes =
+            match u32::try_from(buf.len().saturating_mul(std::mem::size_of::<u64>())) {
+                Ok(len) => len,
+                Err(_) => {
+                    unsafe {
+                        let _ = CloseHandle(token);
+                    }
+                    return Err(RemoteEngineError::Ipc(
+                        "TokenUser buffer length overflow".to_string(),
+                    ));
+                }
+            };
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_INFO_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf_len_bytes,
+                &mut needed,
+            )
+        };
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        if ok == 0 {
+            return Err(RemoteEngineError::Io(std::io::Error::last_os_error()));
+        }
+        if (needed as usize) < std::mem::size_of::<TokenUser>()
+            || (buf_len_bytes as usize) < std::mem::size_of::<TokenUser>()
+        {
+            return Err(RemoteEngineError::Ipc(format!(
+                "GetTokenInformation returned truncated TokenUser ({needed} bytes)"
+            )));
+        }
+        let token_user = unsafe { &*(buf.as_ptr().cast::<TokenUser>()) };
+        if token_user.user.sid.is_null() {
+            return Err(RemoteEngineError::Ipc(
+                "GetTokenInformation returned null user SID".to_string(),
+            ));
+        }
+        let mut sid_wptr: *mut u16 = std::ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(token_user.user.sid, &mut sid_wptr) } == 0
+            || sid_wptr.is_null()
+        {
+            return Err(RemoteEngineError::Io(std::io::Error::last_os_error()));
+        }
+        let mut len = 0usize;
+        unsafe {
+            while *sid_wptr.add(len) != 0 {
+                len += 1;
+            }
+        }
+        let sid_str = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_wptr, len) });
+        unsafe {
+            let _ = LocalFree(sid_wptr.cast::<c_void>());
+        }
+        Ok(sid_str)
+    }
+
+    pub fn create_restricted_pipe(
+        pipe_name: &str,
+        first_instance: bool,
+    ) -> EngineResult<NamedPipeServer> {
+        let user_sid = current_user_sid_string()?;
+        // Protected DACL granting Generic All ONLY to the current process user SID and LocalSystem.
+        let sddl = format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)");
+        let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        } == 0
+            || sd.is_null()
+        {
+            return Err(RemoteEngineError::Io(std::io::Error::last_os_error()));
+        }
+        let mut sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd,
+            b_inherit_handle: 0,
+        };
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(first_instance)
+            .reject_remote_clients(true);
+        let res = unsafe {
+            opts.create_with_security_attributes_raw(pipe_name, (&mut sa as *mut SecurityAttributes).cast::<c_void>())
+        };
+        unsafe {
+            let _ = LocalFree(sd);
+        }
+        res.map_err(RemoteEngineError::Io)
     }
 }
 

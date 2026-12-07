@@ -1,14 +1,19 @@
 use crate::net::http_client::{HttpClient, HttpClientError};
-use crate::net::http_helpers::percent_encode_rfc3986;
+use crate::net::http_helpers::{extract_api_error, percent_encode_rfc3986};
 use base64::Engine as _;
 use fabushi_remote_engine::accessibility::AccessibilityEngine;
-use fabushi_remote_engine::audio::AudioPipeline;
-use fabushi_remote_engine::capture::{CaptureFormat, ScreenCaptureEngine};
+use fabushi_remote_engine::audio::{AudioPipeline, RemoteSpeakerMuteGuard};
+use fabushi_remote_engine::capture::{AdaptiveCaptureRequest, CaptureFormat, ScreenCaptureEngine};
 use fabushi_remote_engine::clipboard::ClipboardSyncEngine;
-use fabushi_remote_engine::control_lease::RemoteControlHub;
+use fabushi_remote_engine::control_lease::{ControlHubEvent, RemoteControlHub};
 use fabushi_remote_engine::display_privacy::DisplayPrivacyManager;
-use fabushi_remote_engine::file_transfer::DEFAULT_CHUNK_SIZE;
-use fabushi_remote_engine::input::{KeyboardActionParams, MouseActionParams, NativeInputEngine};
+use fabushi_remote_engine::file_transfer::{
+    DEFAULT_CHUNK_SIZE, FileChunkFrame, FileTransferManager, MAX_TRANSFER_BYTES,
+};
+use fabushi_remote_engine::input::{
+    KeyboardActionParams, MouseActionParams, NativeInputEngine, effective_logical_dimensions,
+    map_normalized_to_display,
+};
 use fabushi_remote_engine::power::PowerManager;
 use fabushi_remote_engine::terminal::PtyMuxServer;
 use gpui_telegram_proto::computer_contracts::{
@@ -18,21 +23,55 @@ use gpui_telegram_proto::computer_contracts::{
     UpdateComputerPolicyRequest, UpsertCloudComputerRequest,
 };
 use gpui_telegram_proto::remote_control_contracts::{
-    AccessibilityNodeDto, AssistAllowRequest, AssistSetCodeRequest, AssistStartRequest,
-    AssistStartResponse, ClipboardPayloadDto, DisplayInfoDto, McpOAuthGrantsResponse,
-    RemoteAssistConfigDto, RemoteSessionDisconnectRequest, RemoteSessionsResponse,
+    AssistAllowRequest, AssistSetCodeRequest, AssistStartRequest, AssistStartResponse,
+    ClipboardPayloadDto, FileConflictPolicy, McpOAuthGrantsResponse, RemoteAssistConfigDto,
+    RemoteAssistRespondRequest, RemoteAuditListResponse, RemoteSessionDisconnectRequest,
+    RemoteSessionTelemetryDto, RemoteSessionsResponse,
 };
 use gpui_telegram_proto::tailnet_contracts::{
     TailnetNetMap, TailnetRegisterRequest, TailnetStunResponse,
 };
+use parking_lot::Mutex;
 use reqwest::Method;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::broadcast;
 
 const MAX_LOCAL_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_SHELL_TIMEOUT_MS: u64 = 20_000;
+const MAX_SHELL_TIMEOUT_MS: u64 = 300_000;
+const MAX_LIST_DIR_ENTRIES: usize = 5_000;
+const MAX_FILE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FILE_OFFSET_BYTES: u64 = MAX_TRANSFER_BYTES;
+
+/// Wire payload for `POST /api/v1/fabushi/remote/webrtc/signal` (and legacy `/api/v1/remote/webrtc/signal`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteWebRtcSignalRequest {
+    pub sender_device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub frame: serde_json::Value,
+}
+
+fn resolve_transfers_state_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("FABUSHI_HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("transfers");
+        }
+    }
+    if let Some(home) = gpui_telegram_core::shell_env::user_home_dir() {
+        return home.join(".fabushi").join("transfers");
+    }
+    std::env::temp_dir().join("fabushi-transfers")
+}
 
 /// Shared local remote-control engine instances powered by `fabushi_remote_engine`.
 pub struct LocalRemoteEngine {
@@ -44,25 +83,139 @@ pub struct LocalRemoteEngine {
     pub display_privacy: Arc<DisplayPrivacyManager>,
     pub accessibility: Arc<AccessibilityEngine>,
     pub audio: Arc<AudioPipeline>,
+    pub file_transfers: Arc<FileTransferManager>,
+    relative_mouse_active: AtomicBool,
+    remote_control_enabled: AtomicBool,
+    kill_switch_engaged: AtomicBool,
+    kill_switch_epoch: AtomicU64,
+    hub_events_rx: Mutex<broadcast::Receiver<ControlHubEvent>>,
+    speaker_mute_guard: Mutex<Option<RemoteSpeakerMuteGuard>>,
+}
+
+impl LocalRemoteEngine {
+    fn new_shared() -> Self {
+        let hub = RemoteControlHub::shared();
+        let hub_events_rx = Mutex::new(hub.subscribe_events());
+        let transfers_dir = resolve_transfers_state_dir();
+        let file_transfers = FileTransferManager::new(transfers_dir.clone()).unwrap_or_else(|_| {
+            let fallback = std::env::temp_dir().join("fabushi-transfers-fallback");
+            FileTransferManager::new(fallback)
+                .expect("Failed to initialize fallback FileTransferManager")
+        });
+        Self {
+            hub,
+            pty_mux: Arc::new(PtyMuxServer::new()),
+            capture: Arc::new(ScreenCaptureEngine::new()),
+            input: Arc::new(NativeInputEngine::new()),
+            clipboard: Arc::new(ClipboardSyncEngine::new(format!(
+                "host-{}",
+                std::process::id()
+            ))),
+            display_privacy: Arc::new(DisplayPrivacyManager::new()),
+            accessibility: Arc::new(AccessibilityEngine),
+            audio: Arc::new(AudioPipeline::new()),
+            file_transfers: Arc::new(file_transfers),
+            relative_mouse_active: AtomicBool::new(false),
+            remote_control_enabled: AtomicBool::new(true),
+            kill_switch_engaged: AtomicBool::new(false),
+            kill_switch_epoch: AtomicU64::new(0),
+            hub_events_rx,
+            speaker_mute_guard: Mutex::new(None),
+        }
+    }
+
+    /// Drains any pending `RemoteControlHub` lifecycle events so kill-switch invocations
+    /// (`hub.disconnect_all()`) immediately halt all P2P, DERP, WebRTC, MCP, and HTTP commands.
+    pub fn poll_kill_switch_events(&self) {
+        let mut rx = self.hub_events_rx.lock();
+        loop {
+            match rx.try_recv() {
+                Ok(ControlHubEvent::AllDisconnected { override_epoch, .. }) => {
+                    self.kill_switch_epoch
+                        .store(override_epoch, Ordering::Release);
+                    self.kill_switch_engaged.store(true, Ordering::Release);
+                    let _ = self.input.release_all_modifiers();
+                    self.speaker_mute_guard.lock().take();
+                }
+                Ok(ControlHubEvent::SessionStarted(_)) => {
+                    self.kill_switch_engaged.store(false, Ordering::Release);
+                }
+                Ok(ControlHubEvent::SessionDisconnected { .. }) => {
+                    let _ = self.input.release_all_modifiers();
+                }
+                Ok(ControlHubEvent::SessionUpdated(_)) => {}
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    // Conservatively engage kill switch if events lagged after an epoch bump.
+                    let epoch = self.hub.override_epoch();
+                    if epoch > self.kill_switch_epoch.load(Ordering::Acquire) {
+                        self.kill_switch_epoch.store(epoch, Ordering::Release);
+                        self.kill_switch_engaged.store(true, Ordering::Release);
+                        let _ = self.input.release_all_modifiers();
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Empty)
+                | Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+    }
+
+    pub fn set_remote_control_enabled(&self, enabled: bool) {
+        self.remote_control_enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            let _ = self.hub.disconnect_all();
+            self.poll_kill_switch_events();
+            self.kill_switch_engaged.store(true, Ordering::Release);
+            let _ = self.input.release_all_modifiers();
+            self.speaker_mute_guard.lock().take();
+        } else {
+            self.kill_switch_engaged.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn is_remote_control_enabled(&self) -> bool {
+        self.remote_control_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn is_kill_switch_engaged(&self) -> bool {
+        self.poll_kill_switch_events();
+        self.kill_switch_engaged.load(Ordering::Acquire)
+    }
+
+    pub fn engage_kill_switch(&self) {
+        let _ = self.hub.disconnect_all();
+        self.poll_kill_switch_events();
+        self.kill_switch_engaged.store(true, Ordering::Release);
+        let _ = self.input.release_all_modifiers();
+        self.speaker_mute_guard.lock().take();
+    }
+
+    pub fn reset_kill_switch(&self) {
+        self.poll_kill_switch_events();
+        self.kill_switch_engaged.store(false, Ordering::Release);
+        self.remote_control_enabled.store(true, Ordering::Release);
+    }
+
+    /// Transitions relative-mouse mode ONLY when state actually changes, avoiding unnecessary
+    /// `CGAssociateMouseAndMouseCursorPosition` calls on normal absolute pointer events.
+    fn sync_relative_mouse_mode(&self, desired_relative: bool) -> Result<(), String> {
+        let current = self.relative_mouse_active.load(Ordering::Acquire);
+        if current == desired_relative {
+            return Ok(());
+        }
+        self.input
+            .set_relative_mouse(desired_relative)
+            .map_err(|e| e.to_string())?;
+        self.relative_mouse_active
+            .store(desired_relative, Ordering::Release);
+        Ok(())
+    }
 }
 
 /// Returns the process-wide `LocalRemoteEngine` singleton shared across `gpui_telegram_client`
 /// and `gpui_telegram_desktop` IPC / UI runtime.
 pub fn shared_remote_engine() -> &'static LocalRemoteEngine {
     static ENGINE: OnceLock<LocalRemoteEngine> = OnceLock::new();
-    ENGINE.get_or_init(|| LocalRemoteEngine {
-        hub: RemoteControlHub::shared(),
-        pty_mux: Arc::new(PtyMuxServer::new()),
-        capture: Arc::new(ScreenCaptureEngine::new()),
-        input: Arc::new(NativeInputEngine::new()),
-        clipboard: Arc::new(ClipboardSyncEngine::new(format!(
-            "host-{}",
-            std::process::id()
-        ))),
-        display_privacy: Arc::new(DisplayPrivacyManager::new()),
-        accessibility: Arc::new(AccessibilityEngine),
-        audio: Arc::new(AudioPipeline::new()),
-    })
+    ENGINE.get_or_init(LocalRemoteEngine::new_shared)
 }
 
 fn sanitize_hostname_candidate(raw: &str) -> Option<String> {
@@ -82,11 +235,8 @@ fn sanitize_hostname_candidate(raw: &str) -> Option<String> {
 pub fn detect_local_hostname() -> String {
     #[cfg(target_os = "macos")]
     if std::env::var_os("GPUI_OFFLINE_TEST").is_none() && !cfg!(test) {
-        use std::sync::OnceLock;
-        use std::time::{Duration, Instant};
-        static HOSTNAME_CACHE: OnceLock<parking_lot::Mutex<Option<(Instant, String)>>> =
-            OnceLock::new();
-        let cache = HOSTNAME_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
+        static HOSTNAME_CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+        let cache = HOSTNAME_CACHE.get_or_init(|| Mutex::new(None));
         {
             let guard = cache.lock();
             if let Some((ts, ref cached)) = *guard {
@@ -305,7 +455,53 @@ pub fn detect_real_lan_ips() -> Vec<String> {
     out
 }
 
-/// Detects `(ip_address, os_name, resolution)` for the local host machine.
+fn detect_real_primary_display_resolution() -> String {
+    for var in ["FABUSHI_SCREEN_RESOLUTION", "GPUI_SCREEN_RESOLUTION"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+
+    static RES_CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+    let cache = RES_CACHE.get_or_init(|| Mutex::new(None));
+    if !cfg!(test) {
+        let guard = cache.lock();
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_secs(30) && !cached.is_empty() {
+                return cached.clone();
+            }
+        }
+    }
+
+    let detected = shared_remote_engine()
+        .capture
+        .list_displays()
+        .ok()
+        .and_then(|displays| {
+            let primary = displays
+                .iter()
+                .find(|d| d.is_primary)
+                .or_else(|| displays.first())?;
+            if primary.width > 0 && primary.height > 0 {
+                Some(format!("{}x{}", primary.width, primary.height))
+            } else {
+                let (lw, lh) = effective_logical_dimensions(primary);
+                (lw > 0 && lh > 0).then(|| format!("{lw}x{lh}"))
+            }
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+
+    if !cfg!(test) && detected != "unknown" {
+        *cache.lock() = Some((Instant::now(), detected.clone()));
+    }
+    detected
+}
+
+/// Detects `(ip_address, os_name, resolution)` for the local host machine using real display
+/// enumeration from `ScreenCaptureEngine::list_displays()`.
 pub fn detect_local_host_info() -> (String, String, String) {
     let real_ips = detect_real_lan_ips();
     let has_non_bridge_lan = real_ips.iter().any(|ip| {
@@ -341,11 +537,7 @@ pub fn detect_local_host_info() -> (String, String, String) {
     };
     let hostname = detect_local_hostname();
     let os_name = format!("{} {} ({})", os_pretty, std::env::consts::ARCH, hostname);
-    let resolution = std::env::var("GPUI_SCREEN_RESOLUTION")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "1440x900".to_string());
+    let resolution = detect_real_primary_display_resolution();
 
     (ip, os_name, resolution)
 }
@@ -370,151 +562,6 @@ fn truncate_bytes_lossy(bytes: &[u8], max_bytes: usize) -> String {
     format!("{}\n...[truncated]", lossy)
 }
 
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= input.len() {
-        let b0 = input[i] as usize;
-        let b1 = input[i + 1] as usize;
-        let b2 = input[i + 2] as usize;
-        out.push(TABLE[b0 >> 2] as char);
-        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
-        out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
-        out.push(TABLE[b2 & 0x3f] as char);
-        i += 3;
-    }
-    match input.len() - i {
-        1 => {
-            let b0 = input[i] as usize;
-            out.push(TABLE[b0 >> 2] as char);
-            out.push(TABLE[(b0 & 0x03) << 4] as char);
-            out.push('=');
-            out.push('=');
-        }
-        2 => {
-            let b0 = input[i] as usize;
-            let b1 = input[i + 1] as usize;
-            out.push(TABLE[b0 >> 2] as char);
-            out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
-            out.push(TABLE[(b1 & 0x0f) << 2] as char);
-            out.push('=');
-        }
-        _ => {}
-    }
-    out
-}
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    const MOD_ADLER: u32 = 65521;
-    let mut a = 1u32;
-    let mut b = 0u32;
-    for &byte in data {
-        a = (a + byte as u32) % MOD_ADLER;
-        b = (b + a) % MOD_ADLER;
-    }
-    (b << 16) | a
-}
-
-fn zlib_stored_compress(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len() + 32);
-    out.push(0x78);
-    out.push(0x01);
-    if raw.is_empty() {
-        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
-    } else {
-        let mut offset = 0;
-        while offset < raw.len() {
-            let end = (offset + 65535).min(raw.len());
-            let chunk = &raw[offset..end];
-            let is_last = end == raw.len();
-            let len = chunk.len() as u16;
-            let nlen = !len;
-            out.push(if is_last { 0x01 } else { 0x00 });
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(&nlen.to_le_bytes());
-            out.extend_from_slice(chunk);
-            offset = end;
-        }
-    }
-    out.extend_from_slice(&adler32(raw).to_be_bytes());
-    out
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    let crc_start = out.len();
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let crc = crc32_ieee(&out[crc_start..]);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn generate_fallback_screen_png_bytes(width: u32, height: u32) -> Vec<u8> {
-    let row_bytes = 1 + (width as usize) * 3;
-    let mut raw = Vec::with_capacity(row_bytes * (height as usize));
-    for y in 0..height {
-        raw.push(0); // Filter type None
-        for x in 0..width {
-            let is_top_bar = y < 12;
-            let is_window_card =
-                x >= 14 && x < width.saturating_sub(14) && y >= 20 && y < height.saturating_sub(12);
-            let is_border = is_window_card
-                && (x == 14
-                    || x + 1 == width.saturating_sub(14)
-                    || y == 20
-                    || y + 1 == height.saturating_sub(12));
-            let (r, g, b) = if is_top_bar {
-                (36u8, 129u8, 204u8)
-            } else if is_border {
-                (71u8, 85u8, 105u8)
-            } else if is_window_card {
-                (30u8, 41u8, 59u8)
-            } else {
-                let grad = ((y * 24) / height.max(1)) as u8;
-                (
-                    15u8.saturating_add(grad / 2),
-                    23u8.saturating_add(grad / 2),
-                    42u8.saturating_add(grad),
-                )
-            };
-            raw.push(r);
-            raw.push(g);
-            raw.push(b);
-        }
-    }
-
-    let mut png = Vec::with_capacity(raw.len() + 128);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(2); // color type: RGB
-    ihdr.push(0); // compression
-    ihdr.push(0); // filter
-    ihdr.push(0); // interlace
-    push_png_chunk(&mut png, b"IHDR", &ihdr);
-
-    let idat = zlib_stored_compress(&raw);
-    push_png_chunk(&mut png, b"IDAT", &idat);
-    push_png_chunk(&mut png, b"IEND", &[]);
-    png
-}
-
 fn hex_sha256(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -528,96 +575,114 @@ fn hex_sha256(bytes: &[u8]) -> String {
     out
 }
 
-fn is_headless_or_unit_test() -> bool {
-    cfg!(test)
-        || std::env::var_os("GPUI_OFFLINE_TEST").is_some()
-        || fabushi_remote_engine::is_headless_test_env()
-}
+/// Validates and normalizes a host file path (rejects empty/NUL paths, expands leading `~`,
+/// and canonicalizes the existing path or parent directory to prevent symlink confusion).
+fn resolve_safe_host_path(raw: &str, must_exist: bool) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("File path must not be empty".to_string());
+    }
+    if trimmed.bytes().any(|b| b == 0) {
+        return Err("File path contains forbidden NUL byte".to_string());
+    }
+    let expanded = gpui_telegram_core::shell_env::expand_leading_tilde(trimmed);
+    let path = PathBuf::from(&expanded);
 
-fn headless_clipboard_slot() -> &'static parking_lot::RwLock<ClipboardPayloadDto> {
-    static CLIP: OnceLock<parking_lot::RwLock<ClipboardPayloadDto>> = OnceLock::new();
-    CLIP.get_or_init(|| {
-        parking_lot::RwLock::new(ClipboardPayloadDto {
-            mime_type: "text/plain".to_string(),
-            text: Some(String::new()),
-            image_b64: None,
-            origin_id: "headless-init".to_string(),
-            seq: 1,
-        })
-    })
-}
+    if must_exist {
+        return std::fs::canonicalize(&path)
+            .map_err(|e| format!("Failed to resolve path '{}': {e}", path.display()));
+    }
 
-async fn capture_screen_png_data_url(
-    force_fallback: bool,
-) -> (String, &'static str, Option<String>) {
-    let mut capture_error: Option<(bool, String)> = None;
-    if !force_fallback
-        && !is_headless_or_unit_test()
-        && std::env::var_os("GPUI_SKIP_NATIVE_SCREENCAPTURE").is_none()
-    {
-        let engine = shared_remote_engine();
-        let display_idx = engine.display_privacy.active_display_index();
-        let capture_res = tokio::task::spawn_blocking(move || {
-            engine
-                .capture
-                .capture_screen(display_idx, CaptureFormat::Png)
-        })
-        .await;
+    if path.exists() {
+        return std::fs::canonicalize(&path)
+            .map_err(|e| format!("Failed to resolve path '{}': {e}", path.display()));
+    }
 
-        match capture_res {
-            Ok(Ok(frame))
-                if frame.data.len() > 8
-                    && (frame.data.starts_with(b"\x89PNG\r\n\x1a\n")
-                        || frame.data.starts_with(b"\xff\xd8\xff")) =>
-            {
-                return (frame.to_data_url(), "fabushi_remote_engine", None);
-            }
-            Ok(Ok(_)) => {
-                capture_error = Some((
-                    false,
-                    "screen capture returned an empty or invalid frame".to_string(),
-                ));
-            }
-            Ok(Err(err)) => {
-                let is_perm = matches!(
-                    err,
-                    fabushi_remote_engine::RemoteEngineError::PermissionDenied(_)
-                );
-                capture_error = Some((is_perm, err.to_string()));
-            }
-            Err(join_err) => {
-                capture_error = Some((
-                    false,
-                    format!("screen capture worker join error: {join_err}"),
-                ));
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && parent.exists() {
+            let canon_parent = std::fs::canonicalize(parent)
+                .map_err(|e| format!("Failed to resolve parent '{}': {e}", parent.display()))?;
+            if let Some(file_name) = path.file_name() {
+                return Ok(canon_parent.join(file_name));
             }
         }
     }
 
-    let png_bytes = generate_fallback_screen_png_bytes(160, 90);
-    let b64 = encode_base64(&png_bytes);
-    let data_url = format!("data:image/png;base64,{}", b64);
-    match capture_error {
-        Some((true, msg)) => (data_url, "fallback_png_permission_denied", Some(msg)),
-        Some((false, msg)) => (data_url, "fallback_png_error", Some(msg)),
-        None => (data_url, "fallback_png", None),
+    Ok(path)
+}
+
+/// Reads from an async stream up to `max_bytes + 1` bytes in RAM while draining any excess
+/// into a tiny scratch buffer so noisy subprocesses cannot OOM the host or block on full pipes.
+async fn read_bounded_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let cap = max_bytes.saturating_add(1);
+    let mut kept = Vec::with_capacity(cap.min(8192));
+    let mut scratch = [0u8; 4096];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut scratch).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() < cap {
+                    let take = (cap - kept.len()).min(n);
+                    kept.extend_from_slice(&scratch[..take]);
+                    if take < n || kept.len() > max_bytes {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if kept.len() > max_bytes {
+        kept.truncate(max_bytes);
+        truncated = true;
+    }
+    (kept, truncated)
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: Option<u32>) {
+    if let Some(p) = pid {
+        if let Ok(pgid) = libc::pid_t::try_from(p) {
+            if pgid > 0 {
+                unsafe {
+                    let _ = libc::killpg(pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: Option<u32>) {}
+
+fn remap_single_key_for_host(key: &str, client_os: &str, host_os: &str, enabled: bool) -> String {
+    if !enabled || client_os.eq_ignore_ascii_case(host_os) {
+        return key.to_string();
+    }
+    let low = key.trim().to_ascii_lowercase();
+    if host_os.eq_ignore_ascii_case("macos") && matches!(low.as_str(), "ctrl" | "control") {
+        "cmd".to_string()
+    } else if !host_os.eq_ignore_ascii_case("macos")
+        && matches!(low.as_str(), "cmd" | "command" | "meta")
+    {
+        "ctrl".to_string()
+    } else {
+        key.to_string()
     }
 }
 
 /// Executes a `RemoteComputerOp` directly on the local host machine via `fabushi_remote_engine`.
+/// Enforces `RemoteControlHub` kill-switch / `USER_OVERRIDE_EPOCH` preemption before and during execution.
 pub async fn execute_local_computer_op(
     node_id: &str,
     command_id: &str,
     op: &RemoteComputerOp,
-) -> RemoteComputerCommandResult {
-    execute_local_computer_op_inner(node_id, command_id, op, false).await
-}
-
-async fn execute_local_computer_op_inner(
-    node_id: &str,
-    command_id: &str,
-    op: &RemoteComputerOp,
-    force_fallback_capture: bool,
 ) -> RemoteComputerCommandResult {
     let started = Instant::now();
     let executed_by = format!("local-host:{}", detect_local_hostname());
@@ -636,6 +701,30 @@ async fn execute_local_computer_op_inner(
         duration_ms: 0,
     };
 
+    // Enforce RemoteControlHub kill-switch and USER_OVERRIDE_EPOCH lease checks BEFORE executing any op.
+    engine.poll_kill_switch_events();
+    if !engine.is_remote_control_enabled() || engine.is_kill_switch_engaged() {
+        result.exit_code = 499;
+        result.stderr = format!(
+            "preempted: remote control halted by local user kill switch (override_epoch={})",
+            engine.hub.override_epoch()
+        );
+        result.duration_ms = started.elapsed().as_millis() as u64;
+        return result;
+    }
+
+    let current_epoch = engine.hub.override_epoch();
+    if !engine.hub.list_sessions().is_empty() {
+        if let Err(err) = engine.hub.verify_control_lease(None, Some(current_epoch)) {
+            let _ = engine.input.release_all_modifiers();
+            result.exit_code = 499;
+            result.stderr = format!("preempted: {err}");
+            result.duration_ms = started.elapsed().as_millis() as u64;
+            return result;
+        }
+    }
+    let mut preemption = engine.hub.preemption_token();
+
     match op {
         RemoteComputerOp::ShellExec {
             command,
@@ -648,7 +737,6 @@ async fn execute_local_computer_op_inner(
             for (k, v) in gpui_telegram_core::shell_env::launch_env_pairs(None, &[]) {
                 cmd.env(k, v);
             }
-
             if let Some(dir) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let expanded = gpui_telegram_core::shell_env::expand_leading_tilde(dir);
                 cmd.current_dir(expanded);
@@ -657,21 +745,96 @@ async fn execute_local_computer_op_inner(
                     cmd.current_dir(home);
                 }
             }
+            cmd.stdin(Stdio::null());
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
             cmd.kill_on_drop(true);
+            #[cfg(unix)]
+            {
+                cmd.process_group(0);
+            }
 
-            let wait_ms = timeout_ms.unwrap_or(DEFAULT_SHELL_TIMEOUT_MS).max(100);
-            match tokio::time::timeout(Duration::from_millis(wait_ms), cmd.output()).await {
-                Ok(Ok(output)) => {
-                    result.exit_code = output.status.code().unwrap_or(-1);
-                    result.ok = output.status.success();
-                    result.stdout = truncate_bytes_lossy(&output.stdout, MAX_LOCAL_OUTPUT_BYTES);
-                    result.stderr = truncate_bytes_lossy(&output.stderr, MAX_LOCAL_OUTPUT_BYTES);
+            let wait_ms = timeout_ms
+                .unwrap_or(DEFAULT_SHELL_TIMEOUT_MS)
+                .clamp(100, MAX_SHELL_TIMEOUT_MS);
+
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    let child_pid = child.id();
+                    let stdout_pipe = child.stdout.take();
+                    let stderr_pipe = child.stderr.take();
+
+                    let stdout_task = tokio::spawn(async move {
+                        match stdout_pipe {
+                            Some(p) => read_bounded_stream(p, MAX_LOCAL_OUTPUT_BYTES).await,
+                            None => (Vec::new(), false),
+                        }
+                    });
+                    let stderr_task = tokio::spawn(async move {
+                        match stderr_pipe {
+                            Some(p) => read_bounded_stream(p, MAX_LOCAL_OUTPUT_BYTES).await,
+                            None => (Vec::new(), false),
+                        }
+                    });
+
+                    enum WaitOutcome {
+                        Exited(std::io::Result<std::process::ExitStatus>),
+                        TimedOut,
+                        Preempted,
+                    }
+
+                    let outcome = tokio::select! {
+                        status = child.wait() => WaitOutcome::Exited(status),
+                        _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => WaitOutcome::TimedOut,
+                        _ = preemption.cancelled() => WaitOutcome::Preempted,
+                    };
+
+                    match outcome {
+                        WaitOutcome::Exited(Ok(status)) => {
+                            let (out_bytes, out_trunc) = stdout_task.await.unwrap_or_default();
+                            let (err_bytes, err_trunc) = stderr_task.await.unwrap_or_default();
+                            result.exit_code = status.code().unwrap_or(-1);
+                            result.ok = status.success();
+                            result.stdout = String::from_utf8_lossy(&out_bytes).into_owned();
+                            if out_trunc {
+                                result.stdout.push_str("\n...[truncated]");
+                            }
+                            result.stderr = String::from_utf8_lossy(&err_bytes).into_owned();
+                            if err_trunc {
+                                result.stderr.push_str("\n...[truncated]");
+                            }
+                        }
+                        WaitOutcome::Exited(Err(err)) => {
+                            kill_process_group(child_pid);
+                            let _ = child.kill().await;
+                            stdout_task.abort();
+                            stderr_task.abort();
+                            result.stderr = format!("Failed waiting on command: {err}");
+                        }
+                        WaitOutcome::TimedOut => {
+                            kill_process_group(child_pid);
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            stdout_task.abort();
+                            stderr_task.abort();
+                            result.exit_code = 124;
+                            result.stderr = format!("Command timed out after {} ms", wait_ms);
+                        }
+                        WaitOutcome::Preempted => {
+                            kill_process_group(child_pid);
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            stdout_task.abort();
+                            stderr_task.abort();
+                            result.exit_code = 499;
+                            result.stderr =
+                                "preempted: command terminated by local user kill switch"
+                                    .to_string();
+                        }
+                    }
                 }
-                Ok(Err(err)) => {
+                Err(err) => {
                     result.stderr = format!("Failed to spawn command: {}", err);
-                }
-                Err(_) => {
-                    result.stderr = format!("Command timed out after {} ms", wait_ms);
                 }
             }
         }
@@ -679,15 +842,31 @@ async fn execute_local_computer_op_inner(
             let limit = max_bytes
                 .unwrap_or(MAX_LOCAL_OUTPUT_BYTES)
                 .clamp(1, 1024 * 1024);
-            match tokio::fs::read(path).await {
-                Ok(bytes) => {
-                    result.ok = true;
-                    result.exit_code = 0;
-                    result.stdout = truncate_bytes_lossy(&bytes, limit);
-                }
+            match resolve_safe_host_path(path, true) {
+                Ok(resolved) => match tokio::fs::File::open(&resolved).await {
+                    Ok(file) => {
+                        let mut buf = Vec::with_capacity((limit + 1).min(64 * 1024));
+                        let mut limited = file.take((limit + 1) as u64);
+                        match limited.read_to_end(&mut buf).await {
+                            Ok(_) => {
+                                result.ok = true;
+                                result.exit_code = 0;
+                                result.stdout = truncate_bytes_lossy(&buf, limit);
+                            }
+                            Err(err) => {
+                                result.exit_code = 1;
+                                result.stderr = format!("Failed to read '{}': {}", path, err);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = format!("Failed to open '{}': {}", path, err);
+                    }
+                },
                 Err(err) => {
                     result.exit_code = 1;
-                    result.stderr = format!("Failed to read '{}': {}", path, err);
+                    result.stderr = err;
                 }
             }
         }
@@ -695,68 +874,162 @@ async fn execute_local_computer_op_inner(
             path,
             content,
             create_dirs,
-        } => {
-            if *create_dirs {
-                if let Some(parent) = Path::new(path).parent() {
-                    if !parent.as_os_str().is_empty() {
-                        if let Err(err) = tokio::fs::create_dir_all(parent).await {
-                            result.exit_code = 1;
-                            result.stderr = format!(
-                                "Failed to create parent directories for '{}': {}",
-                                path, err
-                            );
-                            result.duration_ms = started.elapsed().as_millis() as u64;
-                            return result;
+        } => match resolve_safe_host_path(path, false) {
+            Ok(resolved) => {
+                if *create_dirs {
+                    if let Some(parent) = resolved.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            if let Err(err) = tokio::fs::create_dir_all(parent).await {
+                                result.exit_code = 1;
+                                result.stderr = format!(
+                                    "Failed to create parent directories for '{}': {}",
+                                    path, err
+                                );
+                                result.duration_ms = started.elapsed().as_millis() as u64;
+                                return result;
+                            }
                         }
                     }
                 }
-            }
-            match tokio::fs::write(path, content.as_bytes()).await {
-                Ok(()) => {
-                    result.ok = true;
-                    result.exit_code = 0;
-                    result.stdout = format!("Wrote {} bytes to {}", content.len(), path);
+                match tokio::fs::write(&resolved, content.as_bytes()).await {
+                    Ok(()) => {
+                        result.ok = true;
+                        result.exit_code = 0;
+                        result.stdout = format!("Wrote {} bytes to {}", content.len(), path);
+                    }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = format!("Failed to write '{}': {}", path, err);
+                    }
                 }
-                Err(err) => {
-                    result.exit_code = 1;
-                    result.stderr = format!("Failed to write '{}': {}", path, err);
-                }
-            }
-        }
-        RemoteComputerOp::ListDir { path } => match tokio::fs::read_dir(path).await {
-            Ok(mut reader) => {
-                let mut entries = Vec::new();
-                while let Ok(Some(entry)) = reader.next_entry().await {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let is_dir = entry
-                        .file_type()
-                        .await
-                        .map(|ft| ft.is_dir())
-                        .unwrap_or(false);
-                    let tag = if is_dir { "[dir]" } else { "[file]" };
-                    entries.push(format!("{} {}", tag, name));
-                }
-                entries.sort();
-                result.ok = true;
-                result.exit_code = 0;
-                result.stdout = entries.join("\n");
-                result.entries = entries;
             }
             Err(err) => {
                 result.exit_code = 1;
-                result.stderr = format!("Failed to list directory '{}': {}", path, err);
+                result.stderr = err;
+            }
+        },
+        RemoteComputerOp::ListDir { path } => match resolve_safe_host_path(path, true) {
+            Ok(resolved) => match tokio::fs::read_dir(&resolved).await {
+                Ok(mut reader) => {
+                    let mut entries = Vec::new();
+                    while let Ok(Some(entry)) = reader.next_entry().await {
+                        if entries.len() >= MAX_LIST_DIR_ENTRIES {
+                            break;
+                        }
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let is_dir = entry
+                            .file_type()
+                            .await
+                            .map(|ft| ft.is_dir())
+                            .unwrap_or(false);
+                        let tag = if is_dir { "[dir]" } else { "[file]" };
+                        entries.push(format!("{} {}", tag, name));
+                    }
+                    entries.sort();
+                    result.ok = true;
+                    result.exit_code = 0;
+                    result.stdout = entries.join("\n");
+                    result.entries = entries;
+                }
+                Err(err) => {
+                    result.exit_code = 1;
+                    result.stderr = format!("Failed to list directory '{}': {}", path, err);
+                }
+            },
+            Err(err) => {
+                result.exit_code = 1;
+                result.stderr = err;
             }
         },
         RemoteComputerOp::CaptureScreen => {
-            let (data_url, capture_mode, capture_err) =
-                capture_screen_png_data_url(force_fallback_capture).await;
-            result.ok = true;
-            result.exit_code = 0;
-            result.stdout = format!("Captured screen frame ({})", capture_mode);
-            if let Some(err_msg) = capture_err {
-                result.stderr = err_msg;
+            let display_idx = engine.display_privacy.active_display_index();
+            let capture = Arc::clone(&engine.capture);
+            let capture_res = tokio::task::spawn_blocking(move || {
+                capture.capture_screen(display_idx, CaptureFormat::Png)
+            })
+            .await;
+
+            match capture_res {
+                Ok(Ok(frame))
+                    if frame.data.len() > 8
+                        && (frame.data.starts_with(b"\x89PNG\r\n\x1a\n")
+                            || frame.data.starts_with(b"\xff\xd8\xff")) =>
+                {
+                    result.ok = true;
+                    result.exit_code = 0;
+                    result.stdout = format!(
+                        "Captured screen frame ({}x{}, {})",
+                        frame.width, frame.height, frame.mime_type
+                    );
+                    result.frame_data_url = Some(frame.to_data_url());
+                }
+                Ok(Ok(_)) => {
+                    result.ok = false;
+                    result.exit_code = 1;
+                    result.stderr =
+                        "capture_failed: screen capture returned an empty or invalid image frame"
+                            .to_string();
+                }
+                Ok(Err(fabushi_remote_engine::RemoteEngineError::PermissionDenied(msg))) => {
+                    result.ok = false;
+                    result.exit_code = 403;
+                    result.stderr = format!("permission_denied: {msg}");
+                }
+                Ok(Err(err)) => {
+                    result.ok = false;
+                    result.exit_code = 1;
+                    result.stderr = format!("capture_failed: {err}");
+                }
+                Err(join_err) => {
+                    result.ok = false;
+                    result.exit_code = 1;
+                    result.stderr = format!("capture_failed: worker join error: {join_err}");
+                }
             }
-            result.frame_data_url = Some(data_url);
+        }
+        RemoteComputerOp::CaptureFrame {
+            display_id,
+            quality,
+            max_width,
+            max_height,
+            include_cursor,
+            last_frame_hash,
+            format,
+        } => {
+            let req = AdaptiveCaptureRequest {
+                display_id: (*display_id).or_else(|| Some(engine.display_privacy.active_display_index())),
+                quality: *quality,
+                max_width: *max_width,
+                max_height: *max_height,
+                include_cursor: include_cursor.unwrap_or(true),
+                last_frame_hash: *last_frame_hash,
+                format: format.clone(),
+            };
+            let capture = Arc::clone(&engine.capture);
+            let capture_res =
+                tokio::task::spawn_blocking(move || capture.capture_adaptive_frame(&req)).await;
+            match capture_res {
+                Ok(Ok(stream_frame)) => {
+                    result.ok = true;
+                    result.exit_code = 0;
+                    result.stdout = serde_json::to_string(&stream_frame).unwrap_or_default();
+                }
+                Ok(Err(fabushi_remote_engine::RemoteEngineError::PermissionDenied(msg))) => {
+                    result.ok = false;
+                    result.exit_code = 403;
+                    result.stderr = format!("permission_denied: {msg}");
+                }
+                Ok(Err(err)) => {
+                    result.ok = false;
+                    result.exit_code = 1;
+                    result.stderr = format!("capture_failed: {err}");
+                }
+                Err(join_err) => {
+                    result.ok = false;
+                    result.exit_code = 1;
+                    result.stderr = format!("capture_failed: worker join error: {join_err}");
+                }
+            }
         }
         RemoteComputerOp::GuiInput {
             action,
@@ -766,27 +1039,46 @@ async fn execute_local_computer_op_inner(
             key,
         } => {
             let action_lc = action.trim().to_ascii_lowercase();
-            let engine_res = if is_headless_or_unit_test() {
-                Ok(None)
-            } else if matches!(
+            let engine_res = if matches!(
                 action_lc.as_str(),
-                "click" | "move" | "double_click" | "right_click" | "down" | "up" | "scroll"
+                "click"
+                    | "move"
+                    | "double_click"
+                    | "right_click"
+                    | "middle_click"
+                    | "down"
+                    | "up"
+                    | "scroll"
             ) {
+                let button = match action_lc.as_str() {
+                    "right_click" => Some("right".to_string()),
+                    "middle_click" => Some("middle".to_string()),
+                    _ => Some("left".to_string()),
+                };
+                let clicks = if action_lc == "double_click" {
+                    Some(2)
+                } else {
+                    Some(1)
+                };
                 engine
-                    .input
-                    .execute_mouse_action(&MouseActionParams {
-                        action: action_lc.clone(),
-                        x: *x,
-                        y: *y,
-                        dx: None,
-                        dy: None,
-                        button: Some("left".to_string()),
-                        clicks: Some(1),
-                        scroll_x: None,
-                        scroll_y: None,
-                        relative: false,
+                    .sync_relative_mouse_mode(false)
+                    .and_then(|()| {
+                        engine
+                            .input
+                            .execute_mouse_action(&MouseActionParams {
+                                action: action_lc.clone(),
+                                x: *x,
+                                y: *y,
+                                dx: None,
+                                dy: None,
+                                button,
+                                clicks,
+                                scroll_x: None,
+                                scroll_y: None,
+                                relative: false,
+                            })
+                            .map_err(|e| e.to_string())
                     })
-                    .map(|_| Some("fabushi_remote_engine"))
             } else {
                 engine
                     .input
@@ -796,28 +1088,15 @@ async fn execute_local_computer_op_inner(
                         key: key.clone(),
                         modifiers: Vec::new(),
                     })
-                    .map(|_| Some("fabushi_remote_engine"))
+                    .map_err(|e| e.to_string())
             };
 
             match engine_res {
-                Ok(Some(driver)) => {
+                Ok(()) => {
                     result.ok = true;
                     result.exit_code = 0;
                     result.stdout = format!(
-                        "gui_input delivered ({}): action={} x={:?} y={:?} text_len={} key={:?}",
-                        driver,
-                        action,
-                        x,
-                        y,
-                        text.as_ref().map(|t| t.len()).unwrap_or(0),
-                        key
-                    );
-                }
-                Ok(None) => {
-                    result.ok = true;
-                    result.exit_code = 0;
-                    result.stdout = format!(
-                        "gui_input acknowledged: action={} x={:?} y={:?} text_len={} key={:?}",
+                        "gui_input delivered: action={} x={:?} y={:?} text_len={} key={:?}",
                         action,
                         x,
                         y,
@@ -828,7 +1107,7 @@ async fn execute_local_computer_op_inner(
                 Err(err) => {
                     result.ok = false;
                     result.exit_code = 1;
-                    result.stderr = err.to_string();
+                    result.stderr = err;
                 }
             }
         }
@@ -844,16 +1123,9 @@ async fn execute_local_computer_op_inner(
             scroll_y,
             relative,
         } => {
-            if is_headless_or_unit_test() {
-                result.ok = true;
-                result.exit_code = 0;
-                result.stdout = format!(
-                    "mouse_action acknowledged (headless): action={} x={:?} y={:?} relative={}",
-                    action, x, y, relative
-                );
-            } else if let Err(err) = engine.input.set_relative_mouse(*relative) {
+            if let Err(err) = engine.sync_relative_mouse_mode(*relative) {
                 result.exit_code = 1;
-                result.stderr = err.to_string();
+                result.stderr = err;
             } else if let Err(err) = engine.input.execute_mouse_action(&MouseActionParams {
                 action: action.clone(),
                 x: *x,
@@ -872,37 +1144,118 @@ async fn execute_local_computer_op_inner(
                 result.ok = true;
                 result.exit_code = 0;
                 result.stdout = format!(
-                    "mouse_action acknowledged: action={} x={:?} y={:?} relative={}",
+                    "mouse_action delivered: action={} x={:?} y={:?} relative={}",
                     action, x, y, relative
                 );
             }
         }
-        RemoteComputerOp::KeyboardAction {
+        RemoteComputerOp::PointerEvent {
             action,
-            text,
-            key,
-            modifiers,
+            button,
+            nx,
+            ny,
+            display_id,
+            dx,
+            dy,
+            modifiers: _,
         } => {
-            if is_headless_or_unit_test() {
-                result.ok = true;
-                result.exit_code = 0;
-                result.stdout = format!(
-                    "keyboard_action acknowledged (headless): action={} key={:?} modifiers={:?}",
-                    action, key, modifiers
-                );
-            } else {
-                match engine.input.execute_keyboard_action(&KeyboardActionParams {
-                    action: action.clone(),
-                    text: text.clone(),
-                    key: key.clone(),
-                    modifiers: modifiers.clone(),
-                }) {
+            let action_lc = action.trim().to_ascii_lowercase();
+            let is_relative = matches!(action_lc.as_str(), "relative_move" | "relative_delta");
+            if let Err(err) = engine.sync_relative_mouse_mode(is_relative) {
+                result.exit_code = 1;
+                result.stderr = err;
+            } else if is_relative {
+                let params = MouseActionParams {
+                    action: "move".to_string(),
+                    x: None,
+                    y: None,
+                    dx: dx.map(|v| v.round() as i32),
+                    dy: dy.map(|v| v.round() as i32),
+                    button: button.clone(),
+                    clicks: None,
+                    scroll_x: None,
+                    scroll_y: None,
+                    relative: true,
+                };
+                match engine.input.execute_mouse_action(&params) {
                     Ok(()) => {
                         result.ok = true;
                         result.exit_code = 0;
                         result.stdout = format!(
-                            "keyboard_action acknowledged: action={} key={:?} modifiers={:?}",
-                            action, key, modifiers
+                            "pointer_event delivered (relative): dx={:?} dy={:?}",
+                            params.dx, params.dy
+                        );
+                    }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
+                }
+            } else {
+                let target_display_id =
+                    (*display_id).unwrap_or_else(|| engine.display_privacy.active_display_index());
+                let display_opt = engine.capture.list_displays().ok().and_then(|displays| {
+                    displays
+                        .iter()
+                        .find(|d| {
+                            d.display_id == target_display_id
+                                || (d.native_display_id > 0
+                                    && d.native_display_id == target_display_id)
+                        })
+                        .or_else(|| displays.iter().find(|d| d.is_primary))
+                        .or_else(|| displays.first())
+                        .cloned()
+                });
+                let Some(disp) = display_opt else {
+                    result.exit_code = 1;
+                    result.stderr = "pointer_event failed: no host display available for coordinate mapping".to_string();
+                    result.duration_ms = started.elapsed().as_millis() as u64;
+                    return result;
+                };
+                let (abs_x, abs_y) = map_normalized_to_display(&disp, *nx, *ny);
+                let is_scroll = matches!(action_lc.as_str(), "scroll" | "wheel" | "scroll_wheel");
+                let normalized_action = if is_scroll {
+                    "scroll".to_string()
+                } else {
+                    action_lc.clone()
+                };
+                let effective_button = button.clone().or_else(|| match action_lc.as_str() {
+                    "right_click" => Some("right".to_string()),
+                    "middle_click" => Some("middle".to_string()),
+                    _ => Some("left".to_string()),
+                });
+                let clicks = if action_lc == "double_click" {
+                    Some(2)
+                } else {
+                    Some(1)
+                };
+                let params = MouseActionParams {
+                    action: normalized_action,
+                    x: Some(abs_x),
+                    y: Some(abs_y),
+                    dx: None,
+                    dy: None,
+                    button: effective_button,
+                    clicks,
+                    scroll_x: if is_scroll {
+                        dx.map(|v| v.round() as i32)
+                    } else {
+                        None
+                    },
+                    scroll_y: if is_scroll {
+                        dy.map(|v| v.round() as i32)
+                    } else {
+                        None
+                    },
+                    relative: false,
+                };
+                match engine.input.execute_mouse_action(&params) {
+                    Ok(()) => {
+                        result.ok = true;
+                        result.exit_code = 0;
+                        result.stdout = format!(
+                            "pointer_event delivered: action={} display={} abs=({},{})",
+                            action_lc, disp.display_id, abs_x, abs_y
                         );
                     }
                     Err(err) => {
@@ -912,18 +1265,86 @@ async fn execute_local_computer_op_inner(
                 }
             }
         }
-        RemoteComputerOp::ClipboardGet => {
-            if is_headless_or_unit_test() {
-                let payload = headless_clipboard_slot().read().clone();
+        RemoteComputerOp::KeyboardAction {
+            action,
+            text,
+            key,
+            modifiers,
+        } => match engine.input.execute_keyboard_action(&KeyboardActionParams {
+            action: action.clone(),
+            text: text.clone(),
+            key: key.clone(),
+            modifiers: modifiers.clone(),
+        }) {
+            Ok(()) => {
                 result.ok = true;
                 result.exit_code = 0;
-                result.stdout = serde_json::to_string(&payload).unwrap_or_default();
-            } else {
-                match engine.clipboard.get_local() {
-                    Ok(payload) => {
+                result.stdout = format!(
+                    "keyboard_action delivered: action={} key={:?} modifiers={:?}",
+                    action, key, modifiers
+                );
+            }
+            Err(err) => {
+                result.exit_code = 1;
+                result.stderr = err.to_string();
+            }
+        },
+        RemoteComputerOp::KeyEvent {
+            action,
+            key,
+            scancode,
+            text,
+            modifiers,
+            macos_remap,
+        } => {
+            let action_lc = action.trim().to_ascii_lowercase();
+            if action_lc == "release_all" {
+                match engine.input.release_all_modifiers() {
+                    Ok(()) => {
                         result.ok = true;
                         result.exit_code = 0;
-                        result.stdout = serde_json::to_string(&payload).unwrap_or_default();
+                        result.stdout = "key_event delivered: release_all".to_string();
+                    }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
+                }
+            } else {
+                let remap_enabled = macos_remap
+                    .unwrap_or_else(|| engine.capture.stream_settings().macos_hotkey_mapping);
+                let host_os = std::env::consts::OS;
+                let client_os = if host_os.eq_ignore_ascii_case("macos") {
+                    "other"
+                } else {
+                    "macos"
+                };
+                let remapped_mods =
+                    NativeInputEngine::remap_modifiers(modifiers, client_os, host_os, remap_enabled);
+                let mapped_action = if matches!(action_lc.as_str(), "type" | "text")
+                    || (key.is_none() && scancode.is_none() && text.is_some())
+                {
+                    "type".to_string()
+                } else {
+                    action_lc.clone()
+                };
+                let effective_key = key
+                    .as_deref()
+                    .map(|k| remap_single_key_for_host(k, client_os, host_os, remap_enabled))
+                    .or_else(|| scancode.map(|sc| sc.to_string()));
+                match engine.input.execute_keyboard_action(&KeyboardActionParams {
+                    action: mapped_action.clone(),
+                    text: text.clone(),
+                    key: effective_key.clone(),
+                    modifiers: remapped_mods.clone(),
+                }) {
+                    Ok(()) => {
+                        result.ok = true;
+                        result.exit_code = 0;
+                        result.stdout = format!(
+                            "key_event delivered: action={} key={:?} modifiers={:?}",
+                            mapped_action, effective_key, remapped_mods
+                        );
                     }
                     Err(err) => {
                         result.exit_code = 1;
@@ -932,6 +1353,61 @@ async fn execute_local_computer_op_inner(
                 }
             }
         }
+        RemoteComputerOp::SetStreamConfig { settings } => {
+            let decision = engine.capture.set_stream_settings(settings.clone());
+            let _ = engine.display_privacy.switch_display(settings.display_index);
+            let mut warnings = Vec::new();
+            if settings.mute_remote_speaker {
+                let mut guard = engine.speaker_mute_guard.lock();
+                if guard.is_none() {
+                    match engine.audio.mute_remote_speaker() {
+                        Ok(g) => *guard = Some(g),
+                        Err(e) => warnings.push(format!("mute_remote_speaker: {e}")),
+                    }
+                }
+            } else {
+                engine.speaker_mute_guard.lock().take();
+            }
+            if settings.mic_passthrough != engine.audio.is_mic_passthrough_enabled() {
+                if let Err(e) = engine.audio.set_mic_passthrough(settings.mic_passthrough) {
+                    warnings.push(format!("mic_passthrough: {e}"));
+                }
+            }
+            if settings.privacy_screen != engine.display_privacy.is_privacy_screen_enabled() {
+                if let Err(e) = engine
+                    .display_privacy
+                    .set_privacy_screen(settings.privacy_screen, None)
+                {
+                    warnings.push(format!("privacy_screen: {e}"));
+                }
+            }
+            if let Err(e) = engine.sync_relative_mouse_mode(settings.relative_mouse) {
+                warnings.push(format!("relative_mouse: {e}"));
+            }
+            result.ok = true;
+            result.exit_code = 0;
+            result.stdout = serde_json::json!({
+                "settings": settings,
+                "abr": {
+                    "target_fps": decision.target_fps,
+                    "bitrate_kbps": decision.bitrate_kbps,
+                    "downgraded": decision.downgraded,
+                },
+                "warnings": warnings,
+            })
+            .to_string();
+        }
+        RemoteComputerOp::ClipboardGet => match engine.clipboard.get_local() {
+            Ok(payload) => {
+                result.ok = true;
+                result.exit_code = 0;
+                result.stdout = serde_json::to_string(&payload).unwrap_or_default();
+            }
+            Err(err) => {
+                result.exit_code = 1;
+                result.stderr = err.to_string();
+            }
+        },
         RemoteComputerOp::ClipboardSet {
             text,
             image_b64,
@@ -946,12 +1422,61 @@ async fn execute_local_computer_op_inner(
                 origin_id: format!("remote-op:{}", command_id),
                 seq: chrono::Utc::now().timestamp_millis().max(1) as u64,
             };
-            if is_headless_or_unit_test() {
-                *headless_clipboard_slot().write() = payload;
-                result.ok = true;
-                result.exit_code = 0;
-                result.stdout = serde_json::json!({ "applied": true }).to_string();
-            } else {
+            match engine.clipboard.apply_remote(&payload) {
+                Ok(applied) => {
+                    result.ok = true;
+                    result.exit_code = 0;
+                    result.stdout = serde_json::json!({ "applied": applied }).to_string();
+                }
+                Err(err) => {
+                    result.exit_code = 1;
+                    result.stderr = err.to_string();
+                }
+            }
+        }
+        RemoteComputerOp::SyncClipboard {
+            op: clip_op,
+            text,
+            seq,
+            origin,
+        } => match clip_op.trim().to_ascii_lowercase().as_str() {
+            "get" => match engine.clipboard.get_local() {
+                Ok(payload) => {
+                    result.ok = true;
+                    result.exit_code = 0;
+                    result.stdout = serde_json::to_string(&payload).unwrap_or_default();
+                }
+                Err(err) => {
+                    result.exit_code = 1;
+                    result.stderr = err.to_string();
+                }
+            },
+            "poll" => match engine.clipboard.poll_local_change() {
+                Ok(maybe_payload) => {
+                    result.ok = true;
+                    result.exit_code = 0;
+                    result.stdout = serde_json::json!({
+                        "changed": maybe_payload.is_some(),
+                        "payload": maybe_payload,
+                    })
+                    .to_string();
+                }
+                Err(err) => {
+                    result.exit_code = 1;
+                    result.stderr = err.to_string();
+                }
+            },
+            "set" | "push" => {
+                let payload = ClipboardPayloadDto {
+                    mime_type: "text/plain".to_string(),
+                    text: text.clone(),
+                    image_b64: None,
+                    origin_id: origin
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("remote-sync:{command_id}")),
+                    seq: seq.unwrap_or_else(|| chrono::Utc::now().timestamp_millis().max(1) as u64),
+                };
                 match engine.clipboard.apply_remote(&payload) {
                     Ok(applied) => {
                         result.ok = true;
@@ -964,38 +1489,34 @@ async fn execute_local_computer_op_inner(
                     }
                 }
             }
-        }
-        RemoteComputerOp::PowerAction { action } => {
-            if is_headless_or_unit_test() {
+            "status" => {
                 result.ok = true;
                 result.exit_code = 0;
-                result.stdout = format!("headless power action acknowledged: {:?}", action);
-            } else {
-                match PowerManager::execute_power_action(action) {
-                    Ok(msg) => {
-                        result.ok = true;
-                        result.exit_code = 0;
-                        result.stdout = msg;
-                    }
-                    Err(err) => {
-                        result.exit_code = 1;
-                        result.stderr = err.to_string();
-                    }
-                }
+                result.stdout = serde_json::json!({
+                    "origin_id": engine.clipboard.origin_id(),
+                    "change_count": engine.clipboard.change_count(),
+                })
+                .to_string();
             }
-        }
-        RemoteComputerOp::DisplayList => {
-            if is_headless_or_unit_test() {
-                let mut displays = vec![DisplayInfoDto {
-                    display_id: 0,
-                    name: "Headless Virtual Display".to_string(),
-                    width: 1920,
-                    height: 1080,
-                    scale_factor_x100: 100,
-                    is_primary: true,
-                    is_virtual: false,
-                    refresh_hz: 60,
-                }];
+            other => {
+                result.exit_code = 1;
+                result.stderr = format!("Unsupported sync_clipboard op '{other}'");
+            }
+        },
+        RemoteComputerOp::PowerAction { action } => match PowerManager::execute_power_action(action)
+        {
+            Ok(msg) => {
+                result.ok = true;
+                result.exit_code = 0;
+                result.stdout = msg;
+            }
+            Err(err) => {
+                result.exit_code = 1;
+                result.stderr = err.to_string();
+            }
+        },
+        RemoteComputerOp::DisplayList => match engine.capture.list_displays() {
+            Ok(mut displays) => {
                 displays.extend(engine.display_privacy.virtual_displays());
                 result.ok = true;
                 result.exit_code = 0;
@@ -1004,27 +1525,12 @@ async fn execute_local_computer_op_inner(
                     .map(|d| format!("{}:{} ({}x{})", d.display_id, d.name, d.width, d.height))
                     .collect();
                 result.stdout = serde_json::to_string(&displays).unwrap_or_default();
-            } else {
-                match engine.capture.list_displays() {
-                    Ok(mut displays) => {
-                        displays.extend(engine.display_privacy.virtual_displays());
-                        result.ok = true;
-                        result.exit_code = 0;
-                        result.entries = displays
-                            .iter()
-                            .map(|d| {
-                                format!("{}:{} ({}x{})", d.display_id, d.name, d.width, d.height)
-                            })
-                            .collect();
-                        result.stdout = serde_json::to_string(&displays).unwrap_or_default();
-                    }
-                    Err(err) => {
-                        result.exit_code = 1;
-                        result.stderr = err.to_string();
-                    }
-                }
             }
-        }
+            Err(err) => {
+                result.exit_code = 1;
+                result.stderr = err.to_string();
+            }
+        },
         RemoteComputerOp::DisplaySwitch { display_index } => {
             match engine.display_privacy.switch_display(*display_index) {
                 Ok(idx) => {
@@ -1080,7 +1586,7 @@ async fn execute_local_computer_op_inner(
                     result.exit_code = if exists { 0 } else { 1 };
                     result.stdout = serde_json::json!({ "exists": exists }).to_string();
                 }
-                "new" => match engine.pty_mux.new_session(
+                "new" | "open" => match engine.pty_mux.new_session(
                     session_name.as_deref(),
                     shell.as_deref(),
                     cols.unwrap_or(100),
@@ -1192,20 +1698,26 @@ async fn execute_local_computer_op_inner(
                         result.exit_code = 1;
                         result.stderr = err.to_string();
                     } else {
-                        match engine
-                            .pty_mux
-                            .exec_command(target, cmd_str, timeout_ms.unwrap_or(15_000))
-                            .await
-                        {
-                            Ok(exec_res) => {
+                        let exec_outcome = tokio::select! {
+                            res = engine.pty_mux.exec_command(target, cmd_str, timeout_ms.unwrap_or(15_000)) => Some(res),
+                            _ = preemption.cancelled() => None,
+                        };
+                        match exec_outcome {
+                            Some(Ok(exec_res)) => {
                                 result.ok = !exec_res.timed_out && exec_res.exit_code == 0;
                                 result.exit_code = exec_res.exit_code;
                                 result.stdout =
                                     serde_json::to_string(&exec_res).unwrap_or_default();
                             }
-                            Err(err) => {
+                            Some(Err(err)) => {
                                 result.exit_code = 1;
                                 result.stderr = err.to_string();
+                            }
+                            None => {
+                                result.exit_code = 499;
+                                result.stderr =
+                                    "preempted: terminal exec halted by local user kill switch"
+                                        .to_string();
                             }
                         }
                     }
@@ -1216,39 +1728,48 @@ async fn execute_local_computer_op_inner(
                 }
             }
         }
+        RemoteComputerOp::TerminalStreamRead {
+            session_id,
+            since_seq,
+            max_bytes,
+        } => {
+            let capped_bytes = max_bytes.unwrap_or(MAX_LOCAL_OUTPUT_BYTES).clamp(1024, 512 * 1024);
+            match engine.pty_mux.read_output_since_bounded(
+                session_id,
+                since_seq.unwrap_or(0),
+                Some(capped_bytes),
+            ) {
+                Ok((bytes, next_seq, alive)) => {
+                    let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    result.ok = true;
+                    result.exit_code = 0;
+                    result.stdout = serde_json::json!({
+                        "session_id": session_id,
+                        "next_seq": next_seq,
+                        "alive": alive,
+                        "bytes": bytes.len(),
+                        "data_b64": data_b64,
+                        "text": text,
+                    })
+                    .to_string();
+                }
+                Err(err) => {
+                    result.exit_code = 1;
+                    result.stderr = err.to_string();
+                }
+            }
+        }
         RemoteComputerOp::AccessibilityTree { max_depth } => {
-            if is_headless_or_unit_test() {
-                let tree = AccessibilityNodeDto {
-                    element_id: "root-0".to_string(),
-                    role: "AXApplication".to_string(),
-                    name: Some("Fabushi Desktop".to_string()),
-                    value: None,
-                    bounds: Some([0, 0, 1440, 900]),
-                    actions: vec!["AXRaise".to_string()],
-                    children: vec![AccessibilityNodeDto {
-                        element_id: "win-1".to_string(),
-                        role: "AXWindow".to_string(),
-                        name: Some("Main".to_string()),
-                        value: None,
-                        bounds: Some([0, 0, 1280, 820]),
-                        actions: vec!["AXPress".to_string()],
-                        children: Vec::new(),
-                    }],
-                };
-                result.ok = true;
-                result.exit_code = 0;
-                result.stdout = serde_json::to_string(&tree).unwrap_or_default();
-            } else {
-                match engine.accessibility.capture_tree(*max_depth) {
-                    Ok(tree) => {
-                        result.ok = true;
-                        result.exit_code = 0;
-                        result.stdout = serde_json::to_string(&tree).unwrap_or_default();
-                    }
-                    Err(err) => {
-                        result.exit_code = 1;
-                        result.stderr = err.to_string();
-                    }
+            match engine.accessibility.capture_tree(*max_depth) {
+                Ok(tree) => {
+                    result.ok = true;
+                    result.exit_code = 0;
+                    result.stdout = serde_json::to_string(&tree).unwrap_or_default();
+                }
+                Err(err) => {
+                    result.exit_code = 1;
+                    result.stderr = err.to_string();
                 }
             }
         }
@@ -1256,29 +1777,20 @@ async fn execute_local_computer_op_inner(
             element_id,
             action,
             value,
-        } => {
-            if is_headless_or_unit_test() {
+        } => match engine
+            .accessibility
+            .perform_semantic_action(element_id, action, value.as_deref())
+        {
+            Ok(()) => {
                 result.ok = true;
                 result.exit_code = 0;
-                result.stdout = format!("semantic_action {action} on {element_id} (headless)");
-            } else {
-                match engine.accessibility.perform_semantic_action(
-                    element_id,
-                    action,
-                    value.as_deref(),
-                ) {
-                    Ok(()) => {
-                        result.ok = true;
-                        result.exit_code = 0;
-                        result.stdout = format!("semantic_action {action} on {element_id}");
-                    }
-                    Err(err) => {
-                        result.exit_code = 1;
-                        result.stderr = err.to_string();
-                    }
-                }
+                result.stdout = format!("semantic_action {action} on {element_id}");
             }
-        }
+            Err(err) => {
+                result.exit_code = 1;
+                result.stderr = err.to_string();
+            }
+        },
         RemoteComputerOp::FileChunkOp {
             op: chunk_op,
             transfer_id,
@@ -1287,35 +1799,359 @@ async fn execute_local_computer_op_inner(
             data_b64,
             sha256,
             total_size: _,
-        } => match chunk_op.as_str() {
-            "read_chunk" => {
-                use tokio::io::{AsyncReadExt, AsyncSeekExt};
-                match tokio::fs::File::open(path).await {
-                    Ok(mut file) => {
-                        let meta_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
-                        if let Err(err) = file.seek(std::io::SeekFrom::Start(*offset)).await {
+        } => {
+            if *offset > MAX_FILE_OFFSET_BYTES {
+                result.exit_code = 1;
+                result.stderr = format!(
+                    "File chunk offset {offset} exceeds maximum permitted offset {MAX_FILE_OFFSET_BYTES}"
+                );
+                result.duration_ms = started.elapsed().as_millis() as u64;
+                return result;
+            }
+            match chunk_op.as_str() {
+                "read_chunk" => {
+                    use tokio::io::AsyncSeekExt;
+                    match resolve_safe_host_path(path, true) {
+                        Ok(resolved) => match tokio::fs::File::open(&resolved).await {
+                            Ok(mut file) => {
+                                let meta_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+                                if let Err(err) = file.seek(std::io::SeekFrom::Start(*offset)).await
+                                {
+                                    result.exit_code = 1;
+                                    result.stderr = err.to_string();
+                                } else {
+                                    let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
+                                    match file.read(&mut buf).await {
+                                        Ok(n) => {
+                                            buf.truncate(n);
+                                            let digest = hex_sha256(&buf);
+                                            let b64 = base64::engine::general_purpose::STANDARD
+                                                .encode(&buf);
+                                            result.ok = true;
+                                            result.exit_code = 0;
+                                            result.stdout = serde_json::json!({
+                                                "transfer_id": transfer_id,
+                                                "path": path,
+                                                "offset": offset,
+                                                "size": n,
+                                                "total_size": meta_len,
+                                                "sha256": digest,
+                                                "data_b64": b64,
+                                            })
+                                            .to_string();
+                                        }
+                                        Err(err) => {
+                                            result.exit_code = 1;
+                                            result.stderr = err.to_string();
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                result.exit_code = 1;
+                                result.stderr = err.to_string();
+                            }
+                        },
+                        Err(err) => {
+                            result.exit_code = 1;
+                            result.stderr = err;
+                        }
+                    }
+                }
+                "write_chunk" | "append" | "resume" => {
+                    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+                    let b64 = data_b64.as_deref().unwrap_or("").trim();
+                    let max_b64_len = (MAX_FILE_CHUNK_BYTES * 4 / 3) + 16;
+                    if b64.len() > max_b64_len {
+                        result.exit_code = 1;
+                        result.stderr = format!(
+                            "Encoded chunk exceeds maximum permitted chunk size ({MAX_FILE_CHUNK_BYTES} bytes)"
+                        );
+                        result.duration_ms = started.elapsed().as_millis() as u64;
+                        return result;
+                    }
+                    match resolve_safe_host_path(path, false) {
+                        Ok(resolved) => {
+                            match base64::engine::general_purpose::STANDARD.decode(b64) {
+                                Ok(bytes) => {
+                                    if bytes.len() > MAX_FILE_CHUNK_BYTES {
+                                        result.exit_code = 1;
+                                        result.stderr = format!(
+                                            "Decoded chunk size {} exceeds limit {}",
+                                            bytes.len(),
+                                            MAX_FILE_CHUNK_BYTES
+                                        );
+                                        result.duration_ms = started.elapsed().as_millis() as u64;
+                                        return result;
+                                    }
+                                    let actual_sha = hex_sha256(&bytes);
+                                    if let Some(expected) =
+                                        sha256.as_deref().filter(|s| !s.is_empty())
+                                    {
+                                        if !actual_sha.eq_ignore_ascii_case(expected) {
+                                            result.exit_code = 1;
+                                            result.stderr = format!(
+                                                "SHA-256 mismatch at offset {offset}: expected {expected}, got {actual_sha}"
+                                            );
+                                            result.duration_ms =
+                                                started.elapsed().as_millis() as u64;
+                                            return result;
+                                        }
+                                    }
+                                    if let Some(parent) = resolved.parent() {
+                                        if !parent.as_os_str().is_empty() {
+                                            let _ = tokio::fs::create_dir_all(parent).await;
+                                        }
+                                    }
+                                    match tokio::fs::OpenOptions::new()
+                                        .create(true)
+                                        .write(true)
+                                        .read(true)
+                                        .open(&resolved)
+                                        .await
+                                    {
+                                        Ok(mut file) => {
+                                            if let Err(err) =
+                                                file.seek(std::io::SeekFrom::Start(*offset)).await
+                                            {
+                                                result.exit_code = 1;
+                                                result.stderr = err.to_string();
+                                            } else if let Err(err) = file.write_all(&bytes).await {
+                                                result.exit_code = 1;
+                                                result.stderr = err.to_string();
+                                            } else {
+                                                let _ = file.flush().await;
+                                                result.ok = true;
+                                                result.exit_code = 0;
+                                                result.stdout = serde_json::json!({
+                                                    "transfer_id": transfer_id,
+                                                    "path": path,
+                                                    "offset": offset,
+                                                    "bytes_written": bytes.len(),
+                                                    "sha256": actual_sha,
+                                                })
+                                                .to_string();
+                                            }
+                                        }
+                                        Err(err) => {
+                                            result.exit_code = 1;
+                                            result.stderr = err.to_string();
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    result.exit_code = 1;
+                                    result.stderr = format!("Invalid chunk base64: {err}");
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            result.exit_code = 1;
+                            result.stderr = err;
+                        }
+                    }
+                }
+                "stat" => match resolve_safe_host_path(path, true) {
+                    Ok(resolved) => match tokio::fs::metadata(&resolved).await {
+                        Ok(meta) => {
+                            result.ok = true;
+                            result.exit_code = 0;
+                            result.stdout = serde_json::json!({
+                                "transfer_id": transfer_id,
+                                "path": path,
+                                "total_size": meta.len(),
+                                "is_file": meta.is_file(),
+                            })
+                            .to_string();
+                        }
+                        Err(err) => {
                             result.exit_code = 1;
                             result.stderr = err.to_string();
-                        } else {
-                            let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
-                            match file.read(&mut buf).await {
-                                Ok(n) => {
-                                    buf.truncate(n);
-                                    let digest = hex_sha256(&buf);
-                                    let b64 =
-                                        base64::engine::general_purpose::STANDARD.encode(&buf);
+                        }
+                    },
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err;
+                    }
+                },
+                other => {
+                    result.exit_code = 1;
+                    result.stderr = format!("Unsupported file chunk_op '{other}'");
+                }
+            }
+        }
+        RemoteComputerOp::FileTransferOp {
+            op: transfer_op,
+            transfer_id,
+            local_path,
+            remote_path,
+            chunk_index,
+            chunk_b64,
+            total_size,
+            sha256_hex,
+        } => match transfer_op.trim().to_ascii_lowercase().as_str() {
+            "list" => {
+                let tasks = engine.file_transfers.list_tasks();
+                result.ok = true;
+                result.exit_code = 0;
+                result.stdout = serde_json::to_string(&tasks).unwrap_or_default();
+            }
+            "status" | "get" => {
+                let Some(tid) = transfer_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+                    result.exit_code = 1;
+                    result.stderr = "transfer_id is required".to_string();
+                    result.duration_ms = started.elapsed().as_millis() as u64;
+                    return result;
+                };
+                match engine.file_transfers.get_task(tid) {
+                    Some(task) => {
+                        let missing = engine
+                            .file_transfers
+                            .missing_offsets(tid)
+                            .unwrap_or_default();
+                        result.ok = true;
+                        result.exit_code = 0;
+                        result.stdout = serde_json::json!({
+                            "task": task,
+                            "missing_offsets": missing,
+                        })
+                        .to_string();
+                    }
+                    None => {
+                        result.exit_code = 404;
+                        result.stderr = format!("Transfer '{tid}' not found");
+                    }
+                }
+            }
+            "init_upload" | "start_upload" => {
+                // Controller is uploading a file TO this host -> create local receiver (Download) task.
+                let dest_raw = remote_path
+                    .as_deref()
+                    .or(local_path.as_deref())
+                    .unwrap_or("");
+                let total = total_size.unwrap_or(0);
+                if total > MAX_TRANSFER_BYTES {
+                    result.exit_code = 1;
+                    result.stderr =
+                        format!("total_size {total} exceeds maximum {MAX_TRANSFER_BYTES}");
+                } else {
+                    match resolve_safe_host_path(dest_raw, false) {
+                        Ok(dest_path) => {
+                            let src_label = local_path.as_deref().unwrap_or(dest_raw);
+                            match engine.file_transfers.create_download(
+                                src_label,
+                                &dest_path,
+                                total,
+                                sha256_hex.clone(),
+                                FileConflictPolicy::Overwrite,
+                            ) {
+                                Ok(dto) => {
                                     result.ok = true;
                                     result.exit_code = 0;
-                                    result.stdout = serde_json::json!({
-                                        "transfer_id": transfer_id,
-                                        "path": path,
-                                        "offset": offset,
-                                        "size": n,
-                                        "total_size": meta_len,
-                                        "sha256": digest,
-                                        "data_b64": b64,
-                                    })
-                                    .to_string();
+                                    result.stdout =
+                                        serde_json::to_string(&dto).unwrap_or_default();
+                                }
+                                Err(err) => {
+                                    result.exit_code = 1;
+                                    result.stderr = err.to_string();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            result.exit_code = 1;
+                            result.stderr = err;
+                        }
+                    }
+                }
+            }
+            "init_download" | "start_download" => {
+                // Controller is downloading a file FROM this host -> create local sender (Upload) task.
+                let src_raw = remote_path
+                    .as_deref()
+                    .or(local_path.as_deref())
+                    .unwrap_or("");
+                match resolve_safe_host_path(src_raw, true) {
+                    Ok(src_path) => {
+                        let dst_label = local_path.as_deref().unwrap_or(src_raw);
+                        match engine.file_transfers.create_upload(
+                            &src_path,
+                            dst_label,
+                            FileConflictPolicy::Overwrite,
+                        ) {
+                            Ok(dto) => {
+                                result.ok = true;
+                                result.exit_code = 0;
+                                result.stdout = serde_json::to_string(&dto).unwrap_or_default();
+                            }
+                            Err(err) => {
+                                result.exit_code = 1;
+                                result.stderr = err.to_string();
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err;
+                    }
+                }
+            }
+            "write_chunk" | "push_chunk" => {
+                let Some(tid) = transfer_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+                    result.exit_code = 1;
+                    result.stderr = "transfer_id is required".to_string();
+                    result.duration_ms = started.elapsed().as_millis() as u64;
+                    return result;
+                };
+                let Some(task) = engine.file_transfers.get_task(tid) else {
+                    result.exit_code = 404;
+                    result.stderr = format!("Transfer '{tid}' not found");
+                    result.duration_ms = started.elapsed().as_millis() as u64;
+                    return result;
+                };
+                let b64 = chunk_b64.as_deref().unwrap_or("").trim();
+                let max_b64_len = (MAX_FILE_CHUNK_BYTES * 4 / 3) + 16;
+                if b64.len() > max_b64_len {
+                    result.exit_code = 1;
+                    result.stderr = "Encoded chunk exceeds maximum permitted size".to_string();
+                    result.duration_ms = started.elapsed().as_millis() as u64;
+                    return result;
+                }
+                match base64::engine::general_purpose::STANDARD.decode(b64) {
+                    Ok(bytes) => {
+                        if bytes.len() > MAX_FILE_CHUNK_BYTES {
+                            result.exit_code = 1;
+                            result.stderr = "Decoded chunk exceeds maximum permitted size".to_string();
+                        } else {
+                            let idx = chunk_index.unwrap_or(0) as u64;
+                            let offset = idx.saturating_mul(task.chunk_size.max(1) as u64);
+                            let actual_sha = hex_sha256(&bytes);
+                            if let Some(expected) =
+                                sha256_hex.as_deref().filter(|s| !s.is_empty())
+                            {
+                                if !actual_sha.eq_ignore_ascii_case(expected) {
+                                    result.exit_code = 1;
+                                    result.stderr = format!(
+                                        "Chunk SHA-256 mismatch: expected {expected}, got {actual_sha}"
+                                    );
+                                    result.duration_ms = started.elapsed().as_millis() as u64;
+                                    return result;
+                                }
+                            }
+                            let is_last =
+                                offset.saturating_add(bytes.len() as u64) >= task.total_bytes;
+                            let frame = FileChunkFrame {
+                                transfer_id: tid.to_string(),
+                                offset,
+                                data: bytes,
+                                sha256_hex: actual_sha,
+                                is_last,
+                            };
+                            match engine.file_transfers.write_chunk(&frame) {
+                                Ok(updated) => {
+                                    result.ok = true;
+                                    result.exit_code = 0;
+                                    result.stdout =
+                                        serde_json::to_string(&updated).unwrap_or_default();
                                 }
                                 Err(err) => {
                                     result.exit_code = 1;
@@ -1326,99 +2162,186 @@ async fn execute_local_computer_op_inner(
                     }
                     Err(err) => {
                         result.exit_code = 1;
+                        result.stderr = format!("Invalid chunk_b64: {err}");
+                    }
+                }
+            }
+            "read_chunk" | "pull_chunk" => {
+                let Some(tid) = transfer_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+                    result.exit_code = 1;
+                    result.stderr = "transfer_id is required".to_string();
+                    result.duration_ms = started.elapsed().as_millis() as u64;
+                    return result;
+                };
+                let chunk_res = if let Some(idx) = chunk_index {
+                    engine.file_transfers.read_chunk_at(tid, *idx as usize).map(Some)
+                } else {
+                    engine.file_transfers.read_next_chunk(tid)
+                };
+                let task_meta = engine.file_transfers.get_task(tid);
+                match chunk_res {
+                    Ok(Some(chunk)) => {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&chunk.data);
+                        let (total_bytes, transferred_bytes) = task_meta
+                            .as_ref()
+                            .map(|t| (t.total_bytes, t.transferred_bytes))
+                            .unwrap_or((chunk.offset.saturating_add(chunk.data.len() as u64), chunk.offset.saturating_add(chunk.data.len() as u64)));
+                        result.ok = true;
+                        result.exit_code = 0;
+                        result.stdout = serde_json::json!({
+                            "transfer_id": chunk.transfer_id,
+                            "offset": chunk.offset,
+                            "size": chunk.data.len(),
+                            "total_bytes": total_bytes,
+                            "transferred_bytes": transferred_bytes,
+                            "sha256_hex": chunk.sha256_hex,
+                            "is_last": chunk.is_last,
+                            "chunk_b64": b64,
+                        })
+                        .to_string();
+                    }
+                    Ok(None) => {
+                        result.ok = true;
+                        result.exit_code = 0;
+                        result.stdout = serde_json::json!({
+                            "transfer_id": tid,
+                            "eof": true,
+                        })
+                        .to_string();
+                    }
+                    Err(err) => {
+                        result.exit_code = 1;
                         result.stderr = err.to_string();
                     }
                 }
             }
-            "write_chunk" | "append" | "resume" => {
-                use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-                let b64 = data_b64.as_deref().unwrap_or("");
-                match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-                    Ok(bytes) => {
-                        let actual_sha = hex_sha256(&bytes);
-                        if let Some(expected) = sha256.as_deref().filter(|s| !s.is_empty()) {
-                            if !actual_sha.eq_ignore_ascii_case(expected) {
-                                result.exit_code = 1;
-                                result.stderr = format!(
-                                    "SHA-256 mismatch at offset {offset}: expected {expected}, got {actual_sha}"
-                                );
-                                result.duration_ms = started.elapsed().as_millis() as u64;
-                                return result;
-                            }
-                        }
-                        if let Some(parent) = Path::new(path).parent() {
-                            if !parent.as_os_str().is_empty() {
-                                let _ = tokio::fs::create_dir_all(parent).await;
-                            }
-                        }
-                        match tokio::fs::OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .read(true)
-                            .open(path)
-                            .await
-                        {
-                            Ok(mut file) => {
-                                if let Err(err) = file.seek(std::io::SeekFrom::Start(*offset)).await
-                                {
-                                    result.exit_code = 1;
-                                    result.stderr = err.to_string();
-                                } else if let Err(err) = file.write_all(&bytes).await {
-                                    result.exit_code = 1;
-                                    result.stderr = err.to_string();
-                                } else {
-                                    let _ = file.flush().await;
-                                    result.ok = true;
-                                    result.exit_code = 0;
-                                    result.stdout = serde_json::json!({
-                                        "transfer_id": transfer_id,
-                                        "path": path,
-                                        "offset": offset,
-                                        "bytes_written": bytes.len(),
-                                        "sha256": actual_sha,
-                                    })
-                                    .to_string();
-                                }
-                            }
-                            Err(err) => {
-                                result.exit_code = 1;
-                                result.stderr = err.to_string();
-                            }
-                        }
+            "pause" => {
+                let Some(tid) = transfer_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+                    result.exit_code = 1;
+                    result.stderr = "transfer_id is required".to_string();
+                    result.duration_ms = started.elapsed().as_millis() as u64;
+                    return result;
+                };
+                match engine.file_transfers.pause_task(tid) {
+                    Ok(dto) => {
+                        result.ok = true;
+                        result.exit_code = 0;
+                        result.stdout = serde_json::to_string(&dto).unwrap_or_default();
                     }
                     Err(err) => {
                         result.exit_code = 1;
-                        result.stderr = format!("Invalid chunk base64: {err}");
+                        result.stderr = err.to_string();
                     }
                 }
             }
-            "stat" => match tokio::fs::metadata(path).await {
-                Ok(meta) => {
-                    result.ok = true;
-                    result.exit_code = 0;
-                    result.stdout = serde_json::json!({
-                        "transfer_id": transfer_id,
-                        "path": path,
-                        "total_size": meta.len(),
-                        "is_file": meta.is_file(),
-                    })
-                    .to_string();
-                }
-                Err(err) => {
+            "resume" => {
+                let Some(tid) = transfer_id.as_deref().filter(|s| !s.trim().is_empty()) else {
                     result.exit_code = 1;
-                    result.stderr = err.to_string();
+                    result.stderr = "transfer_id is required".to_string();
+                    result.duration_ms = started.elapsed().as_millis() as u64;
+                    return result;
+                };
+                match engine.file_transfers.resume_task(tid) {
+                    Ok(dto) => {
+                        let missing = engine
+                            .file_transfers
+                            .missing_offsets(tid)
+                            .unwrap_or_default();
+                        result.ok = true;
+                        result.exit_code = 0;
+                        result.stdout = serde_json::json!({
+                            "task": dto,
+                            "missing_offsets": missing,
+                        })
+                        .to_string();
+                    }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
                 }
-            },
+            }
+            "cancel" => {
+                let Some(tid) = transfer_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+                    result.exit_code = 1;
+                    result.stderr = "transfer_id is required".to_string();
+                    result.duration_ms = started.elapsed().as_millis() as u64;
+                    return result;
+                };
+                match engine.file_transfers.cancel_task(tid) {
+                    Ok(dto) => {
+                        result.ok = true;
+                        result.exit_code = 0;
+                        result.stdout = serde_json::to_string(&dto).unwrap_or_default();
+                    }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
+                }
+            }
+            "stat" => {
+                let raw = remote_path
+                    .as_deref()
+                    .or(local_path.as_deref())
+                    .unwrap_or("");
+                match resolve_safe_host_path(raw, true) {
+                    Ok(resolved) => match tokio::fs::metadata(&resolved).await {
+                        Ok(meta) => {
+                            result.ok = true;
+                            result.exit_code = 0;
+                            result.stdout = serde_json::json!({
+                                "path": raw,
+                                "total_size": meta.len(),
+                                "is_file": meta.is_file(),
+                                "is_dir": meta.is_dir(),
+                            })
+                            .to_string();
+                        }
+                        Err(err) => {
+                            result.exit_code = 1;
+                            result.stderr = err.to_string();
+                        }
+                    },
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err;
+                    }
+                }
+            }
             other => {
                 result.exit_code = 1;
-                result.stderr = format!("Unsupported file chunk_op '{other}'");
+                result.stderr = format!("Unsupported file_transfer_op '{other}'");
             }
         },
-        RemoteComputerOp::TestConnection => {
-            let (ip, os, _res) = detect_local_host_info();
+        RemoteComputerOp::GetSessionTelemetry => {
+            let active_sessions = engine.hub.list_sessions();
+            let (session_id, rtt_ms, relay_mode) = active_sessions
+                .first()
+                .map(|s| {
+                    (
+                        s.session_id.clone(),
+                        s.rtt_ms.unwrap_or(0),
+                        format!("{:?}", s.relay_mode),
+                    )
+                })
+                .unwrap_or_else(|| (command_id.to_string(), 0, "LocalHost".to_string()));
+            let snapshot: RemoteSessionTelemetryDto = engine.capture.telemetry_snapshot(
+                &session_id,
+                rtt_ms,
+                0.0,
+                0,
+                &relay_mode,
+            );
             result.ok = true;
             result.exit_code = 0;
-            result.stdout = format!("Local device reachable: {} ({})", ip, os);
+            result.stdout = serde_json::to_string(&snapshot).unwrap_or_default();
+        }
+        RemoteComputerOp::TestConnection => {
+            let (ip, os, res) = detect_local_host_info();
+            result.ok = true;
+            result.exit_code = 0;
+            result.stdout = format!("Local device reachable: {} ({}, {})", ip, os, res);
         }
     }
 
@@ -1773,5 +2696,555 @@ impl HttpClient {
         let path = format!("/api/v1/mcp/grants/{}", percent_encode_rfc3986(family_id));
         self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
             .await
+    }
+
+    /// Explicitly marks a local device offline during graceful shutdown or when remote control is toggled off.
+    pub async fn notify_device_offline(
+        &self,
+        token: &str,
+        node_id: &str,
+    ) -> Result<(), HttpClientError> {
+        let path = format!(
+            "/api/v1/fabushi/remote/devices/{}/offline",
+            percent_encode_rfc3986(node_id)
+        );
+        self.request_empty(
+            Method::POST,
+            &path,
+            Some(token),
+            Some(&serde_json::json!({})),
+        )
+        .await
+    }
+
+    /// Host responds (accept/reject + granular permissions) to an incoming Remote Assist session request.
+    pub async fn respond_remote_assist(
+        &self,
+        token: &str,
+        session_id: &str,
+        req: &RemoteAssistRespondRequest,
+    ) -> Result<serde_json::Value, HttpClientError> {
+        let path = format!(
+            "/api/v1/fabushi/remote/assist/sessions/{}/respond",
+            percent_encode_rfc3986(session_id)
+        );
+        self.request_json(Method::POST, &path, Some(token), Some(req))
+            .await
+    }
+
+    /// Reports live remote-session telemetry (RTT, FPS, bitrate, encode/decode ms, codec, relay mode).
+    pub async fn report_remote_session_telemetry(
+        &self,
+        token: &str,
+        session_id: &str,
+        telemetry: &RemoteSessionTelemetryDto,
+    ) -> Result<(), HttpClientError> {
+        let path = format!(
+            "/api/v1/fabushi/remote/sessions/{}/telemetry",
+            percent_encode_rfc3986(session_id)
+        );
+        self.request_empty(Method::POST, &path, Some(token), Some(telemetry))
+            .await
+    }
+
+    /// Sends a WebRTC signaling frame for a remote-control or Remote Assist session
+    /// (supports both account Bearer tokens and `fbrelay_*` temporary assist relay tokens).
+    pub async fn send_remote_webrtc_signal(
+        &self,
+        token: &str,
+        req: &RemoteWebRtcSignalRequest,
+    ) -> Result<serde_json::Value, HttpClientError> {
+        match self
+            .request_json(
+                Method::POST,
+                "/api/v1/fabushi/remote/webrtc/signal",
+                Some(token),
+                Some(req),
+            )
+            .await
+        {
+            Err(HttpClientError::Api {
+                status: 404 | 405, ..
+            }) => {
+                self.request_json(
+                    Method::POST,
+                    "/api/v1/remote/webrtc/signal",
+                    Some(token),
+                    Some(req),
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
+    /// Fetches ephemeral WebRTC ICE / TURN server credentials for remote-desktop P2P sessions.
+    pub async fn get_webrtc_ice_servers(
+        &self,
+        token: &str,
+    ) -> Result<serde_json::Value, HttpClientError> {
+        match self
+            .request_json(
+                Method::GET,
+                "/api/v1/fabushi/remote/ice-servers",
+                Some(token),
+                None::<&()>,
+            )
+            .await
+        {
+            Err(HttpClientError::Api {
+                status: 404 | 405, ..
+            }) => {
+                self.request_json(
+                    Method::GET,
+                    "/api/v1/webrtc/turn_credentials",
+                    Some(token),
+                    None::<&()>,
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
+    /// Fetches the remote-control command/session audit log for the current user.
+    pub async fn list_remote_audit(
+        &self,
+        token: &str,
+        limit: Option<usize>,
+    ) -> Result<RemoteAuditListResponse, HttpClientError> {
+        let path = match limit {
+            Some(n) => format!("/api/v1/fabushi/remote/audit?limit={}", n.clamp(1, 500)),
+            None => "/api/v1/fabushi/remote/audit".to_string(),
+        };
+        self.request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    /// Fetches the latest device desktop preview thumbnail as a `data:image/...;base64,...` URL
+    /// (returns `Ok(None)` on HTTP 204/404 or empty thumbnail).
+    pub async fn fetch_device_thumbnail(
+        &self,
+        token: &str,
+        node_id: &str,
+    ) -> Result<Option<String>, HttpClientError> {
+        let client = self.client.clone();
+        let path = format!(
+            "/api/v1/fabushi/remote/devices/{}/thumbnail",
+            percent_encode_rfc3986(node_id)
+        );
+        let url = self.endpoint_url(&path);
+        let bearer = token.to_string();
+        self.run_on_tokio(async move {
+            let resp = client.get(&url).bearer_auth(&bearer).send().await?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::NO_CONTENT
+            {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(extract_api_error(status, &text));
+            }
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if content_type.starts_with("image/") {
+                let mime = content_type
+                    .split(';')
+                    .next()
+                    .unwrap_or("image/jpeg")
+                    .trim();
+                let bytes = resp.bytes().await?;
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                return Ok(Some(format!("data:{mime};base64,{b64}")));
+            }
+            let text = resp.text().await?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.starts_with("data:image/") {
+                return Ok(Some(trimmed.to_string()));
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                let extracted = val
+                    .get("thumbnail_data_url")
+                    .or_else(|| val.get("frame_data_url"))
+                    .or_else(|| val.get("data_url"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if extracted.is_some() {
+                    return Ok(extracted);
+                }
+                if let Some(b64) = val
+                    .get("data_b64")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let mime = val
+                        .get("mime_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("image/jpeg");
+                    return Ok(Some(format!("data:{mime};base64,{b64}")));
+                }
+            }
+            Ok(None)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_telegram_proto::remote_control_contracts::{
+        FileTransferTaskDto, RemoteStreamFrameDto, RemoteStreamSettingsDto, StreamQuality,
+    };
+
+    fn test_engine_guard() -> parking_lot::MutexGuard<'static, ()> {
+        static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let guard = TEST_LOCK.get_or_init(|| Mutex::new(())).lock();
+        fabushi_remote_engine::set_headless_test_mode(true);
+        shared_remote_engine().reset_kill_switch();
+        guard
+    }
+
+    #[tokio::test]
+    async fn kill_switch_blocks_subsequent_and_preempts_inflight_ops() {
+        let _guard = test_engine_guard();
+        let engine = shared_remote_engine();
+
+        // Engage kill switch via hub.disconnect_all() -> subsequent op MUST be rejected with 499.
+        let _ = engine.hub.disconnect_all();
+        let blocked = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-blocked",
+            &RemoteComputerOp::TestConnection,
+        )
+        .await;
+        assert!(!blocked.ok);
+        assert_eq!(blocked.exit_code, 499);
+        assert!(
+            blocked.stderr.contains("kill switch") || blocked.stderr.contains("preempted"),
+            "unexpected stderr: {}",
+            blocked.stderr
+        );
+
+        // Reset and test mid-flight ShellExec preemption via USER_OVERRIDE_EPOCH bump.
+        engine.reset_kill_switch();
+        let task = tokio::spawn(async {
+            execute_local_computer_op(
+                "local:1:dev",
+                "cmd-inflight",
+                &RemoteComputerOp::ShellExec {
+                    command: "sleep 10".to_string(),
+                    cwd: None,
+                    timeout_ms: Some(15_000),
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = engine.hub.disconnect_all();
+        let res = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("kill switch must preempt inflight ShellExec quickly")
+            .expect("join");
+        assert!(!res.ok);
+        assert_eq!(res.exit_code, 499);
+
+        engine.reset_kill_switch();
+    }
+
+    #[tokio::test]
+    async fn read_file_is_bounded_and_shell_exec_enforces_timeout() {
+        let _guard = test_engine_guard();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file_path = tmp.path().join("big.txt");
+        let payload = "A".repeat(4096);
+        std::fs::write(&file_path, &payload).expect("write");
+
+        let read_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-read",
+            &RemoteComputerOp::ReadFile {
+                path: file_path.to_string_lossy().to_string(),
+                max_bytes: Some(128),
+            },
+        )
+        .await;
+        assert!(read_res.ok, "read failed: {}", read_res.stderr);
+        assert!(read_res.stdout.starts_with(&"A".repeat(128)));
+        assert!(read_res.stdout.contains("[truncated]"));
+
+        // Timeout test with process group cleanup.
+        let to_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-timeout",
+            &RemoteComputerOp::ShellExec {
+                command: "sleep 5".to_string(),
+                cwd: None,
+                timeout_ms: Some(150),
+            },
+        )
+        .await;
+        assert!(!to_res.ok);
+        assert_eq!(to_res.exit_code, 124);
+        assert!(to_res.stderr.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn capture_frame_dirty_skip_stream_config_clipboard_terminal_and_file_transfer() {
+        let _guard = test_engine_guard();
+        let engine = shared_remote_engine();
+        engine.reset_kill_switch();
+
+        // 1. SetStreamConfig wires directly into ScreenCaptureEngine ABR/settings.
+        let mut settings = RemoteStreamSettingsDto::default();
+        settings.quality = StreamQuality::Smooth;
+        settings.target_fps = 30;
+        let cfg_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-cfg",
+            &RemoteComputerOp::SetStreamConfig {
+                settings: settings.clone(),
+            },
+        )
+        .await;
+        assert!(cfg_res.ok, "SetStreamConfig failed: {}", cfg_res.stderr);
+        assert_eq!(engine.capture.stream_settings().target_fps, 30);
+
+        // 2. CaptureFrame (in test env backed by HeadlessMockCaptureBackend) returns valid RemoteStreamFrameDto
+        //    and skips payload when last_frame_hash matches.
+        let f1_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-cap-1",
+            &RemoteComputerOp::CaptureFrame {
+                display_id: Some(0),
+                quality: Some(70),
+                max_width: Some(640),
+                max_height: Some(360),
+                include_cursor: Some(true),
+                last_frame_hash: None,
+                format: Some("jpeg".into()),
+            },
+        )
+        .await;
+        assert!(f1_res.ok, "CaptureFrame failed: {}", f1_res.stderr);
+        let f1: RemoteStreamFrameDto =
+            serde_json::from_str(&f1_res.stdout).expect("parse RemoteStreamFrameDto");
+        assert!(!f1.unchanged);
+        assert!(!f1.data_b64.is_empty());
+        assert!(f1.frame_hash != 0);
+
+        // Passing the returned frame_hash back on an unchanged screen skips re-encoding & payload!
+        let f2_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-cap-2",
+            &RemoteComputerOp::CaptureFrame {
+                display_id: Some(0),
+                quality: Some(70),
+                max_width: Some(640),
+                max_height: Some(360),
+                include_cursor: Some(true),
+                last_frame_hash: Some(f1.frame_hash),
+                format: Some("jpeg".into()),
+            },
+        )
+        .await;
+        assert!(f2_res.ok, "CaptureFrame(skip) failed: {}", f2_res.stderr);
+        let f2: RemoteStreamFrameDto =
+            serde_json::from_str(&f2_res.stdout).expect("parse skipped RemoteStreamFrameDto");
+        assert!(f2.unchanged, "matching last_frame_hash must skip unchanged frame");
+        assert!(f2.data_b64.is_empty(), "unchanged frame must send empty data_b64");
+        assert_eq!(f2.frame_hash, f1.frame_hash);
+
+        // 3. GetSessionTelemetry returns real RemoteSessionTelemetryDto.
+        let tel_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-tel",
+            &RemoteComputerOp::GetSessionTelemetry,
+        )
+        .await;
+        assert!(tel_res.ok);
+        let tel: RemoteSessionTelemetryDto =
+            serde_json::from_str(&tel_res.stdout).expect("parse telemetry");
+        assert_eq!(tel.width, f1.width);
+        assert_eq!(tel.height, f1.height);
+
+        // 4. PointerEvent + KeyEvent + GuiInput right_click work cleanly.
+        let ptr_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-ptr",
+            &RemoteComputerOp::PointerEvent {
+                action: "right_click".into(),
+                button: None,
+                nx: 0.5,
+                ny: 0.5,
+                display_id: Some(0),
+                dx: None,
+                dy: None,
+                modifiers: vec![],
+            },
+        )
+        .await;
+        assert!(ptr_res.ok, "PointerEvent failed: {}", ptr_res.stderr);
+        assert!(ptr_res.stdout.contains("pointer_event delivered"));
+
+        let key_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-key",
+            &RemoteComputerOp::KeyEvent {
+                action: "release_all".into(),
+                key: None,
+                scancode: None,
+                text: None,
+                modifiers: vec![],
+                macos_remap: Some(true),
+            },
+        )
+        .await;
+        assert!(key_res.ok, "KeyEvent release_all failed: {}", key_res.stderr);
+
+        // 5. SyncClipboard push & get roundtrip.
+        let clip_set = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-clip-set",
+            &RemoteComputerOp::SyncClipboard {
+                op: "set".into(),
+                text: Some("fabushi-clipboard-sync-ok".into()),
+                seq: Some(10),
+                origin: Some("remote-peer-1".into()),
+            },
+        )
+        .await;
+        assert!(clip_set.ok, "SyncClipboard set failed: {}", clip_set.stderr);
+        let clip_get = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-clip-get",
+            &RemoteComputerOp::SyncClipboard {
+                op: "get".into(),
+                text: None,
+                seq: None,
+                origin: None,
+            },
+        )
+        .await;
+        assert!(clip_get.ok);
+        assert!(clip_get.stdout.contains("fabushi-clipboard-sync-ok"));
+
+        // 6. TerminalOp "open" alias + TerminalStreamRead.
+        let term_name = format!("t-open-{}", uuid::Uuid::new_v4().simple());
+        let term_open = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-term-open",
+            &RemoteComputerOp::TerminalOp {
+                op: "open".into(),
+                session_name: Some(term_name.clone()),
+                shell: None,
+                input: None,
+                command: None,
+                cols: Some(80),
+                rows: Some(24),
+                timeout_ms: None,
+                new_name: None,
+            },
+        )
+        .await;
+        assert!(term_open.ok, "TerminalOp open failed: {}", term_open.stderr);
+
+        let stream_read = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-term-read",
+            &RemoteComputerOp::TerminalStreamRead {
+                session_id: term_name.clone(),
+                since_seq: Some(0),
+                max_bytes: Some(8192),
+            },
+        )
+        .await;
+        assert!(
+            stream_read.ok,
+            "TerminalStreamRead failed: {}",
+            stream_read.stderr
+        );
+        let sr_json: serde_json::Value = serde_json::from_str(&stream_read.stdout).unwrap();
+        assert_eq!(sr_json["session_id"], term_name);
+        assert!(sr_json["next_seq"].is_u64());
+
+        let _ = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-term-kill",
+            &RemoteComputerOp::TerminalOp {
+                op: "kill".into(),
+                session_name: Some(term_name),
+                shell: None,
+                input: None,
+                command: None,
+                cols: None,
+                rows: None,
+                timeout_ms: None,
+                new_name: None,
+            },
+        )
+        .await;
+
+        // 7. FileTransferOp chunked upload + download roundtrip via FileTransferManager.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dest = tmp.path().join("uploaded.bin");
+        let body = b"hello fabushi chunked transfer payload!";
+        let sha = hex_sha256(body);
+
+        let init_up = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-ft-init",
+            &RemoteComputerOp::FileTransferOp {
+                op: "init_upload".into(),
+                transfer_id: None,
+                local_path: Some("client.bin".into()),
+                remote_path: Some(dest.to_string_lossy().to_string()),
+                chunk_index: None,
+                chunk_b64: None,
+                total_size: Some(body.len() as u64),
+                sha256_hex: Some(sha.clone()),
+            },
+        )
+        .await;
+        assert!(init_up.ok, "init_upload failed: {}", init_up.stderr);
+        let task: FileTransferTaskDto = serde_json::from_str(&init_up.stdout).expect("task dto");
+
+        let push_chunk = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-ft-chunk",
+            &RemoteComputerOp::FileTransferOp {
+                op: "write_chunk".into(),
+                transfer_id: Some(task.transfer_id.clone()),
+                local_path: None,
+                remote_path: None,
+                chunk_index: Some(0),
+                chunk_b64: Some(base64::engine::general_purpose::STANDARD.encode(body)),
+                total_size: None,
+                sha256_hex: Some(sha),
+            },
+        )
+        .await;
+        assert!(push_chunk.ok, "write_chunk failed: {}", push_chunk.stderr);
+        assert_eq!(std::fs::read(&dest).expect("read dest"), body);
+
+        // 8. detect_local_host_info must report real display resolution (not hardcoded 1440x900).
+        let (_ip, _os, res) = detect_local_host_info();
+        assert_ne!(res, "1440x900");
+        assert!(res.contains('x') || res == "unknown", "unexpected resolution: {res}");
     }
 }

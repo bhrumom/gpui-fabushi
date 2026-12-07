@@ -13,10 +13,62 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request as WsHandshakeRequest;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_tls_with_config, connect_async,
 };
 use tracing::{debug, info, warn};
+
+/// Strips query strings, fragments, and embedded credentials from a WebSocket URL
+/// so authentication tokens or secrets are never emitted to logs.
+pub(crate) fn redact_ws_url_for_log(raw_url: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw_url) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.to_string();
+    }
+    let without_query = raw_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw_url);
+    if let Some((scheme, rest)) = without_query.split_once("://") {
+        if let Some((_, host_and_path)) = rest.split_once('@') {
+            return format!("{scheme}://{host_and_path}");
+        }
+    }
+    without_query.to_string()
+}
+
+pub(crate) fn build_ws_client_request(
+    ws_url: &str,
+    bearer_token: Option<&str>,
+    device_id: Option<&str>,
+) -> Result<WsHandshakeRequest, WsConnectError> {
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| WsConnectError::Transport(format!("Invalid WebSocket request URL: {e}")))?;
+
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let auth_val = HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|_| {
+            WsConnectError::Transport("Invalid Authorization header value".to_string())
+        })?;
+        req.headers_mut().insert(AUTHORIZATION, auth_val);
+    }
+
+    if let Some(did) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let did_val = HeaderValue::from_str(did).map_err(|_| {
+            WsConnectError::Transport("Invalid X-Device-Id header value".to_string())
+        })?;
+        req.headers_mut()
+            .insert(HeaderName::from_static("x-device-id"), did_val);
+    }
+
+    Ok(req)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionStatus {
@@ -40,6 +92,7 @@ impl ConnectionStatus {
 pub struct WsTransport {
     server_url: String,
     token: Arc<RwLock<Option<String>>>,
+    device_id: Arc<RwLock<Option<String>>>,
     proxy: Arc<RwLock<Option<ClientProxyConfig>>>,
     status_tx: watch::Sender<ConnectionStatus>,
     status_rx: watch::Receiver<ConnectionStatus>,
@@ -96,6 +149,7 @@ impl WsTransport {
         Self {
             server_url,
             token: Arc::new(RwLock::new(None)),
+            device_id: Arc::new(RwLock::new(None)),
             proxy: Arc::new(RwLock::new(None)),
             status_tx,
             status_rx,
@@ -120,6 +174,22 @@ impl WsTransport {
 
     pub fn with_proxy(self, proxy: Option<ClientProxyConfig>) -> Self {
         self.set_proxy(proxy);
+        self
+    }
+
+    pub fn set_device_id(&self, device_id: Option<String>) {
+        let clean = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        *self.device_id.write() = clean;
+    }
+
+    pub fn device_id(&self) -> Option<String> {
+        self.device_id.read().clone()
+    }
+
+    pub fn with_device_id(self, device_id: Option<String>) -> Self {
+        self.set_device_id(device_id);
         self
     }
 
@@ -172,6 +242,7 @@ impl WsTransport {
 
         let server_url = self.server_url.clone();
         let token_slot = self.token.clone();
+        let device_id_slot = self.device_id.clone();
         let proxy_slot = self.proxy.clone();
         let status_tx = self.status_tx.clone();
         let ws_channel = self.ws_channel.clone();
@@ -186,7 +257,7 @@ impl WsTransport {
             while is_active() {
                 let current_token = token_slot.read().clone();
                 let token = match current_token {
-                    Some(t) if !t.is_empty() => t,
+                    Some(t) if !t.trim().is_empty() => t,
                     _ => {
                         if is_active() {
                             let _ = status_tx.send(ConnectionStatus::Offline {
@@ -201,20 +272,31 @@ impl WsTransport {
                     }
                 };
 
-                let ws_url = Self::format_ws_url(&server_url, &token);
+                let ws_url = Self::format_ws_endpoint_url(&server_url);
+                let redacted_url = redact_ws_url_for_log(&ws_url);
                 let active_proxy = proxy_slot.read().clone();
+                let active_device_id = device_id_slot.read().clone();
                 if !is_active() { break; }
                 let _ = status_tx.send(ConnectionStatus::Connecting);
 
                 let connect_res = tokio::select! {
-                    res = connect_ws_with_proxy(&ws_url, active_proxy.as_ref()) => res,
+                    res = connect_ws_with_proxy_and_headers(
+                        &ws_url,
+                        active_proxy.as_ref(),
+                        Some(&token),
+                        active_device_id.as_deref(),
+                    ) => res,
                     _ = gen_rx.changed() => break,
                 };
 
                 match connect_res {
                     Ok(ws_stream) => {
                         if !is_active() { break; }
-                        info!("WebSocket connected to {}", ws_url);
+                        info!(
+                            "WebSocket connected to {} (device_id={})",
+                            redacted_url,
+                            active_device_id.as_deref().unwrap_or("<none>")
+                        );
                         attempt = 0;
                         let _ = status_tx.send(ConnectionStatus::Connected);
 
@@ -284,9 +366,9 @@ impl WsTransport {
                         break;
                     }
                     Err(e) => {
-                        warn!("WebSocket connect failure: {e}");
+                        warn!("WebSocket connect failure for {}: {e}", redacted_url);
                         if matches!(e, WsConnectError::Proxy(_)) && is_active() {
-                            let _ = status_tx.send(ConnectionStatus::Offline { reason: e.to_string(), });
+                            let _ = status_tx.send(ConnectionStatus::Offline { reason: e.to_string() });
                         }
                     }
                 }
@@ -309,7 +391,7 @@ impl WsTransport {
                 let retry_delay = compute_jittered_delay(attempt);
                 let retry_secs = retry_delay.as_secs().max(1);
                 if !is_active() { break; }
-                let _ = status_tx.send(ConnectionStatus::Reconnecting { attempt, next_retry_in_secs: retry_secs, });
+                let _ = status_tx.send(ConnectionStatus::Reconnecting { attempt, next_retry_in_secs: retry_secs });
 
                 tokio::select! { _ = tokio::time::sleep(retry_delay) => {} _ = gen_rx.changed() => { break; } }
             }
@@ -330,7 +412,8 @@ impl WsTransport {
         });
     }
 
-    pub fn format_ws_url(http_base: &str, token: &str) -> String {
+    /// Formats the canonical WebSocket endpoint URL without embedding any auth token in the query string.
+    pub fn format_ws_endpoint_url(http_base: &str) -> String {
         let clean = http_base.trim().trim_end_matches('/');
         let base = if clean.starts_with("https://") {
             clean.replacen("https://", "wss://", 1)
@@ -339,7 +422,13 @@ impl WsTransport {
         } else {
             format!("ws://{}", clean)
         };
-        format!("{}/api/v1/ws?token={}", base, token)
+        format!("{}/api/v1/ws", base)
+    }
+
+    /// Preserved helper signature; returns the clean WebSocket endpoint URL without leaking `token`
+    /// into URL query parameters (authentication is sent via the `Authorization: Bearer` header).
+    pub fn format_ws_url(http_base: &str, _token: &str) -> String {
+        Self::format_ws_endpoint_url(http_base)
     }
 }
 
@@ -371,14 +460,25 @@ pub async fn connect_ws_with_proxy(
     ws_url: &str,
     proxy: Option<&ClientProxyConfig>,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, WsConnectError> {
+    connect_ws_with_proxy_and_headers(ws_url, proxy, None, None).await
+}
+
+pub async fn connect_ws_with_proxy_and_headers(
+    ws_url: &str,
+    proxy: Option<&ClientProxyConfig>,
+    bearer_token: Option<&str>,
+    device_id: Option<&str>,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, WsConnectError> {
     crate::ensure_rustls_crypto_provider();
     match proxy {
         None => {
-            let (stream, _) = connect_async(ws_url).await?;
+            let req = build_ws_client_request(ws_url, bearer_token, device_id)?;
+            let (stream, _) = connect_async(req).await?;
             Ok(stream)
         }
         Some(cfg) if cfg.is_direct() => {
-            let (stream, _) = connect_async(ws_url).await?;
+            let req = build_ws_client_request(ws_url, bearer_token, device_id)?;
+            let (stream, _) = connect_async(req).await?;
             Ok(stream)
         }
         Some(cfg) => {
@@ -398,17 +498,96 @@ pub async fn connect_ws_with_proxy(
             });
             match open_tunneled_tcp(&host, port, cfg).await {
                 Ok(tcp) => {
+                    let req = build_ws_client_request(ws_url, bearer_token, device_id)?;
                     let (ws_stream, _) =
-                        client_async_tls_with_config(ws_url, tcp, None, None).await?;
+                        client_async_tls_with_config(req, tcp, None, None).await?;
                     Ok(ws_stream)
                 }
                 Err(HttpClientError::Proxy(msg)) if cfg.fallback_to_direct => {
                     warn!("Proxy tunnel failed ({msg}); falling back to direct WS connection");
-                    let (stream, _) = connect_async(ws_url).await?;
+                    let req = build_ws_client_request(ws_url, bearer_token, device_id)?;
+                    let (stream, _) = connect_async(req).await?;
                     Ok(stream)
                 }
                 Err(e) => Err(WsConnectError::Proxy(e.to_string())),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_hdr_async;
+    use tokio_tungstenite::tungstenite::handshake::server::{
+        Request as ServerRequest, Response as ServerResponse,
+    };
+
+    #[test]
+    fn ws_url_formatting_and_redaction_never_expose_tokens() {
+        let url = WsTransport::format_ws_url("https://api.fabushi.example/", "super-secret-token");
+        assert_eq!(url, "wss://api.fabushi.example/api/v1/ws");
+        assert!(!url.contains("super-secret-token"));
+        assert!(!url.contains("?token="));
+
+        let redacted = redact_ws_url_for_log(
+            "wss://user:pass@relay.fabushi.example:8443/api/v1/tailnet/derp?token=secret123&foo=bar#frag",
+        );
+        assert_eq!(
+            redacted,
+            "wss://relay.fabushi.example:8443/api/v1/tailnet/derp"
+        );
+        assert!(!redacted.contains("secret123"));
+        assert!(!redacted.contains("pass"));
+    }
+
+    #[tokio::test]
+    async fn ws_connect_sends_bearer_and_device_id_headers_without_query_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let (hdr_tx, hdr_rx) = tokio::sync::oneshot::channel::<(String, Option<String>, Option<String>)>();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut tx = Some(hdr_tx);
+            let _ws = accept_hdr_async(stream, move |req: &ServerRequest, resp: ServerResponse| {
+                let uri = req.uri().to_string();
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let did = req
+                    .headers()
+                    .get("x-device-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                if let Some(ch) = tx.take() {
+                    let _ = ch.send((uri, auth, did));
+                }
+                Ok(resp)
+            })
+            .await
+            .expect("accept ws");
+        });
+
+        let ws_url = format!("ws://{addr}/api/v1/ws");
+        let _client_ws = connect_ws_with_proxy_and_headers(
+            &ws_url,
+            None,
+            Some("tok_live_98765"),
+            Some("dev-ts-abcdef0123456789"),
+        )
+        .await
+        .expect("ws connect");
+
+        let (uri, auth, did) = hdr_rx.await.expect("headers received");
+        assert_eq!(uri, "/api/v1/ws");
+        assert!(!uri.contains("tok_live_98765"));
+        assert_eq!(auth.as_deref(), Some("Bearer tok_live_98765"));
+        assert_eq!(did.as_deref(), Some("dev-ts-abcdef0123456789"));
+
+        let _ = server_task.await;
     }
 }

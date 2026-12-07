@@ -93,7 +93,7 @@ impl RemoteControlMode {
 }
 
 /// Live active remote-control session tracked by host control hub and coordinator server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RemoteSessionDto {
     pub session_id: String,
@@ -113,6 +113,16 @@ pub struct RemoteSessionDto {
     pub rtt_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_loss_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<RemoteAssistPermissionsDto>,
 }
 
 /// Verification code policy for cross-account Remote Assist.
@@ -188,7 +198,7 @@ pub struct RemoteSessionDisconnectRequest {
 }
 
 /// Response payload for `GET /api/v1/remote/sessions`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RemoteSessionsResponse {
     pub sessions: Vec<RemoteSessionDto>,
@@ -278,6 +288,16 @@ pub struct DisplayInfoDto {
     pub is_primary: bool,
     pub is_virtual: bool,
     pub refresh_hz: u32,
+    #[serde(default)]
+    pub origin_x: i32,
+    #[serde(default)]
+    pub origin_y: i32,
+    #[serde(default)]
+    pub logical_width: u32,
+    #[serde(default)]
+    pub logical_height: u32,
+    #[serde(default)]
+    pub native_display_id: u32,
 }
 
 /// Persistent PTY multiplexer session descriptor.
@@ -577,4 +597,236 @@ pub struct AccessibilityNodeDto {
     pub actions: Vec<String>,
     #[serde(default)]
     pub children: Vec<AccessibilityNodeDto>,
+}
+
+/// Cursor overlay metadata accompanying a captured remote desktop frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RemoteCursorDto {
+    pub nx: f32,
+    pub ny: f32,
+    pub visible: bool,
+    pub shape: String,
+    pub hotspot_x: i32,
+    pub hotspot_y: i32,
+}
+
+/// Changed pixel rectangle within a remote desktop frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RemoteDirtyRectDto {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Adaptive remote desktop stream frame payload returned by `RemoteComputerOp::CaptureFrame`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RemoteStreamFrameDto {
+    pub seq: u64,
+    pub timestamp_ms: i64,
+    pub display_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub codec: String,
+    pub unchanged: bool,
+    pub frame_hash: u64,
+    pub encode_ms: u32,
+    pub data_b64: String,
+    #[serde(default)]
+    pub dirty_rects: Vec<RemoteDirtyRectDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<RemoteCursorDto>,
+}
+
+/// Live streaming quality & network telemetry reported for a remote session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RemoteSessionTelemetryDto {
+    pub session_id: String,
+    pub rtt_ms: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub packet_loss_pct: f32,
+    pub encode_ms: u32,
+    pub decode_ms: u32,
+    pub codec: String,
+    pub relay_mode: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Granular permissions granted by a host when accepting a Remote Assist session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteAssistPermissionsDto {
+    pub view_only: bool,
+    pub allow_clipboard: bool,
+    pub allow_file_transfer: bool,
+    pub allow_audio: bool,
+    pub allow_terminal: bool,
+}
+
+impl Default for RemoteAssistPermissionsDto {
+    fn default() -> Self {
+        Self {
+            view_only: false,
+            allow_clipboard: true,
+            allow_file_transfer: false,
+            allow_audio: true,
+            allow_terminal: false,
+        }
+    }
+}
+
+/// Host response payload for `POST /api/v1/fabushi/remote/assist/sessions/{session_id}/respond`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RemoteAssistRespondRequest {
+    pub accept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<RemoteAssistPermissionsDto>,
+}
+
+/// Single remote control command/session audit trail entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RemoteAuditEntryDto {
+    pub command_id: String,
+    pub node_id: String,
+    pub caller_label: String,
+    pub op_summary: String,
+    pub ok: bool,
+    pub exit_code: i32,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_kind: Option<String>,
+}
+
+/// Response payload for `GET /api/v1/fabushi/remote/audit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RemoteAuditListResponse {
+    pub entries: Vec<RemoteAuditEntryDto>,
+    #[serde(default)]
+    pub total: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::computer_contracts::{ComputerNodeDto, RemoteComputerOp};
+    use crate::tailnet_contracts::{DerpClientFrame, DerpServerFrame};
+
+    #[test]
+    fn backward_compatible_deserialization_of_legacy_payloads() {
+        let display: DisplayInfoDto = serde_json::from_str(
+            r#"{"display_id":0,"name":"Main","width":2560,"height":1600,"scale_factor_x100":200,"is_primary":true,"is_virtual":false,"refresh_hz":60}"#,
+        )
+        .expect("legacy DisplayInfoDto must deserialize");
+        assert_eq!(display.origin_x, 0);
+        assert_eq!(display.logical_width, 0);
+        assert_eq!(display.native_display_id, 0);
+
+        let node: ComputerNodeDto = serde_json::from_str(
+            r#"{"node_id":"local:1:dev-1","owner_user_id":1,"display_name":"Mac","online":true}"#,
+        )
+        .expect("legacy ComputerNodeDto must deserialize");
+        assert!(!node.derp_connected);
+        assert!(node.capabilities.is_empty());
+        assert_eq!(node.tailnet_ip, None);
+
+        let hello: DerpClientFrame = serde_json::from_str(
+            r#"{"type":"hello","device_id":"dev-1","node_public_key":"pk","disco_public_key":"dk"}"#,
+        )
+        .expect("legacy DerpClientFrame::Hello must deserialize");
+        match hello {
+            DerpClientFrame::Hello {
+                signature_hex,
+                challenge_nonce_hex,
+                auth_token,
+                ..
+            } => {
+                assert!(signature_hex.is_none());
+                assert!(challenge_nonce_hex.is_none());
+                assert!(auth_token.is_none());
+            }
+            _ => panic!("expected Hello"),
+        }
+
+        let challenge: DerpServerFrame =
+            serde_json::from_str(r#"{"type":"challenge","nonce_hex":"abcd"}"#)
+                .expect("DerpServerFrame::Challenge must deserialize");
+        assert!(matches!(challenge, DerpServerFrame::Challenge { nonce_hex } if nonce_hex == "abcd"));
+    }
+
+    #[test]
+    fn new_remote_computer_ops_roundtrip_without_tag_collision() {
+        let ops = vec![
+            RemoteComputerOp::CaptureFrame {
+                display_id: Some(1),
+                quality: Some(72),
+                max_width: Some(1920),
+                max_height: Some(1080),
+                include_cursor: Some(true),
+                last_frame_hash: Some(42),
+                format: Some("jpeg".into()),
+            },
+            RemoteComputerOp::PointerEvent {
+                action: "move".into(),
+                button: None,
+                nx: 0.5,
+                ny: 0.25,
+                display_id: Some(0),
+                dx: None,
+                dy: None,
+                modifiers: vec!["shift".into()],
+            },
+            RemoteComputerOp::KeyEvent {
+                action: "down".into(),
+                key: Some("a".into()),
+                scancode: Some(0),
+                text: Some("a".into()),
+                modifiers: vec!["ctrl".into()],
+                macos_remap: Some(true),
+            },
+            RemoteComputerOp::SetStreamConfig {
+                settings: RemoteStreamSettingsDto::default(),
+            },
+            RemoteComputerOp::SyncClipboard {
+                op: "set".into(),
+                text: Some("hello".into()),
+                seq: Some(3),
+                origin: Some("peer-1".into()),
+            },
+            RemoteComputerOp::TerminalStreamRead {
+                session_id: "main".into(),
+                since_seq: Some(12),
+                max_bytes: Some(4096),
+            },
+            RemoteComputerOp::FileTransferOp {
+                op: "chunk".into(),
+                transfer_id: Some("tx-1".into()),
+                local_path: Some("/tmp/a".into()),
+                remote_path: Some("/tmp/b".into()),
+                chunk_index: Some(0),
+                chunk_b64: Some("YWJj".into()),
+                total_size: Some(3),
+                sha256_hex: None,
+            },
+            RemoteComputerOp::GetSessionTelemetry,
+        ];
+        for op in ops {
+            let json = serde_json::to_string(&op).expect("serialize RemoteComputerOp");
+            let parsed: RemoteComputerOp =
+                serde_json::from_str(&json).expect("deserialize RemoteComputerOp");
+            assert_eq!(parsed, op);
+        }
+    }
 }

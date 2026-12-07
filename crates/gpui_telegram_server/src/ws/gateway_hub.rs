@@ -2546,6 +2546,29 @@ pub async fn handle_ws_socket_with_session_weak(
     heartbeat_interval_secs: u64,
     inactivity_timeout_secs: u64,
 ) {
+    handle_ws_socket_with_session_and_device_weak(
+        socket,
+        user_id,
+        session_id,
+        None,
+        hub_weak,
+        heartbeat_interval_secs,
+        inactivity_timeout_secs,
+    )
+    .await;
+}
+
+/// Upgraded WebSocket connection handler that additionally binds a `(UserId, device_id)`
+/// signaling endpoint into `SignalingHub` for same-account multi-device & remote-assist WebRTC.
+pub async fn handle_ws_socket_with_session_and_device_weak(
+    socket: axum::extract::ws::WebSocket,
+    user_id: UserId,
+    session_id: Option<String>,
+    device_id: Option<String>,
+    hub_weak: std::sync::Weak<GatewayHub>,
+    heartbeat_interval_secs: u64,
+    inactivity_timeout_secs: u64,
+) {
     use axum::extract::ws::Message;
     use futures::{SinkExt, StreamExt};
     use std::time::Duration;
@@ -2561,6 +2584,12 @@ pub async fn handle_ws_socket_with_session_weak(
         return;
     }
 
+    let normalized_device_id = device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let (tx_raw, mut rx) = mpsc::channel::<WsServerFrame>(WS_CLIENT_OUTBOUND_QUEUE_CAP);
     let tx = ClientFrameSender::Bounded(tx_raw.clone());
@@ -2569,9 +2598,14 @@ pub async fn handle_ws_socket_with_session_weak(
     hub.register_bounded_session(user_id, session_id.clone(), tx_raw.clone());
     hub.broadcast_user_status(user_id, true);
     hub.notify_user_online(user_id);
+    let mut registered_sig_device: Option<(String, u64)> = None;
     let sig_task = if let Some(sh) = hub.signaling_hub() {
         let (sig_tx, mut sig_rx) = mpsc::channel::<SignalingFrame>(64);
-        sh.register_client(user_id, sig_tx);
+        sh.register_client(user_id, sig_tx.clone());
+        if let Some(ref dev) = normalized_device_id {
+            let conn_gen = sh.register_device_client_gen(user_id, dev.clone(), sig_tx);
+            registered_sig_device = Some((dev.clone(), conn_gen));
+        }
         let tx_sig = tx.clone();
         let mut sig_shutdown_rx = hub.subscribe_shutdown();
         Some(tokio::spawn(async move {
@@ -2752,6 +2786,11 @@ pub async fn handle_ws_socket_with_session_weak(
     drop(cleanup_guard);
     if let Some(hub) = hub_weak.upgrade() {
         hub.unregister_bounded_sender(user_id, &tx_raw);
+        if let Some((ref dev, conn_gen)) = registered_sig_device {
+            if let Some(sh) = hub.signaling_hub() {
+                sh.unregister_device_client(user_id, dev, Some(conn_gen));
+            }
+        }
         if let Some(ref sid) = session_id {
             if !hub.has_user_session(user_id, sid) {
                 if let Some(broker) = hub.coding_agent_broker.read().clone() {

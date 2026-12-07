@@ -37,6 +37,7 @@ pub mod messages;
 pub mod official_mcp;
 pub mod official_mcp_connectors;
 pub mod privacy;
+pub mod remote_api;
 pub mod remote_assist;
 pub mod social;
 pub mod sync_polls;

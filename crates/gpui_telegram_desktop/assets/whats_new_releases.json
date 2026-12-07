@@ -1,5 +1,62 @@
 [
   {
+    "version": "2.10.0",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.10.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "旗舰级「Fabushi 远程控制」工作区全面重构：全新全宽独立远程控制中心（设备总览、本机状态条、在线/离线设备卡片、设备详情与权限管理、远程协助与 AI MCP 接入中心），并深度接入 macOS / Windows / Linux 系统托盘快捷连接菜单。",
+            "实时自适应桌面推流与精确多屏操控：新增预编码脏帧跳过与脏矩形检测、Retina/多显示器逻辑坐标精确映射、完整鼠标（左/中/右/双击/拖拽/滚轮）与全键盘/修饰键/中文 IME 穿透输入、Parsec 风格可折叠悬浮 HUD、实测帧率/码率/延迟遥测与断线指数退避自动重连。",
+            "内置交互式远程终端、分片文件传输与双向剪贴板同步：支持流式增量 PTY 终端（含确定性窗口尺寸同步与持久化传输状态）、远程文件抽屉双向传输，以及跨平台原生剪贴板轮询同步（macOS NSPasteboard / Linux Wayland·X11 / Windows Win32）。",
+            "全新 9 位设备码智能粘贴远程协助与被控安全护栏：支持宿主明确同意审批弹窗、细粒度操作权限（画面/输入/剪贴板/文件/终端）与作用域受限中继令牌，并在被控端顶部常驻醒目的「正在被远程控制」安全横幅与一键断开开关。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面诚实化跨平台远控引擎能力报告：移除虚假 H.264/H.265 透传与生产环境静默假成功桩，对不支持的硬件编码、隐私屏、虚拟显示器、音频直通与 Touch ID 验证统一返回结构化不可用状态；并将 SQLite 远控架构平滑升级至 v58（与 v57 小程序能力表无冲突并存）。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "全栈远控安全加固：强制 Tailnet 注册与 DERP 中继 Ed25519 质询签名认证、WebRTC 信令与临时中继帧严格绑定会话与设备 ID、远程协助临时码静态加密存储与每 IP 防枚举限流、租户与设备级控制租约隔离、云端 SSH SSRF 校验与 Linux 沙盒收紧，以及 Windows 命名管道用户 SID DACL 与全平台 Rust 2024 FFI 安全修复。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Flagship Fabushi Remote Control workspace overhaul: brand-new full-bleed Remote Control hub (Devices Grid, This Device status strip, Online/Offline device cards, Device Detail & ACL controls, Remote Assist, and AI MCP Hub) paired with native macOS, Windows, and Linux system tray quick-connect menus.",
+            "Real-time adaptive desktop streaming & precision multi-monitor input: pre-encode dirty-frame skip and dirty-rect detection, Retina & multi-display logical coordinate mapping, complete mouse/keyboard/modifier/CJK IME forwarding, collapsible Parsec-style floating HUD, live measured FPS/bitrate/RTT telemetry, and automatic exponential-backoff reconnect.",
+            "Integrated interactive remote PTY terminal, chunked file transfer & bidirectional clipboard sync: incremental bounded PTY streaming with deterministic resize, persistent transfer state in `~/.fabushi/transfers`, remote file drawer, and native cross-platform clipboard sync (macOS NSPasteboard, Linux Wayland/X11, Windows Win32).",
+            "9-digit smart-paste Remote Assist with Host Consent & active-control guardrails: explicit host approval prompts, granular capability permissions, scoped single-use relay tokens, and a persistent Host \"Being Controlled\" safety banner with one-click kill-switch."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Honest cross-platform remote engine capabilities: eliminated synthetic H.264/H.265 pass-through and production headless fallback stubs so unsupported hardware encoding, privacy curtain, virtual displays, audio passthrough, and Touch ID report structured `Unavailable` states; upgraded server Remote Control schema cleanly via SQLite migration v58 alongside v57 Mini-App capabilities."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Full-stack Remote Control security hardening: mandatory Ed25519 challenge-response PoP for DERP and pinned Tailnet nodes, session- and device-bound WebRTC/relay signaling validation, encrypted-at-rest assist codes with per-IP anti-enumeration rate limits, tenant+device-isolated control lease brokers, SSRF-hardened cloud SSH and fail-closed Linux sandboxing, plus Windows Named Pipe user-SID DACL and Rust 2024 cross-platform FFI safety fixes."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.9.0",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.9.0",

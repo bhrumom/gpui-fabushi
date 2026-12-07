@@ -268,11 +268,14 @@ int32_t fabushi_sck_probe_access(char *err_buf, size_t err_buf_len) {
     }
 }
 
-FabushiSckCaptureResultC fabushi_sck_capture_display(
+FabushiSckCaptureResultC fabushi_sck_capture_display_ex(
     uint32_t target_display_id,
     uint32_t display_index,
     int32_t format,
-    uint8_t jpeg_quality
+    uint8_t jpeg_quality,
+    uint32_t max_width,
+    uint32_t max_height,
+    bool include_cursor
 ) {
     FabushiSckCaptureResultC out;
     memset(&out, 0, sizeof(out));
@@ -387,17 +390,26 @@ FabushiSckCaptureResultC fabushi_sck_capture_display(
                 return out;
             }
 
-            // Cap ultra-high retina width to keep remote frames crisp and fast while preserving aspect ratio
-            if (pixelW > 2560 && pixelH > 0) {
-                double scale = 2560.0 / (double)pixelW;
-                pixelW = 2560;
+            // Respect requested max_width / max_height bounds (or default 2560px retina cap)
+            // while preserving exact display aspect ratio.
+            size_t limitW = (max_width > 0) ? (size_t)max_width : 2560;
+            double scale = 1.0;
+            if (pixelW > limitW) {
+                scale = (double)limitW / (double)pixelW;
+            }
+            if (max_height > 0 && ((double)pixelH * scale) > (double)max_height) {
+                scale = (double)max_height / (double)pixelH;
+            }
+            if (scale < 1.0) {
+                pixelW = (size_t)((double)pixelW * scale);
                 pixelH = (size_t)((double)pixelH * scale);
+                if (pixelW < 1) pixelW = 1;
                 if (pixelH < 1) pixelH = 1;
             }
 
             config.width = pixelW;
             config.height = pixelH;
-            config.showsCursor = YES;
+            config.showsCursor = include_cursor ? YES : NO;
             config.scalesToFit = YES;
 
             dispatch_semaphore_t shotSem = dispatch_semaphore_create(0);
@@ -481,6 +493,23 @@ FabushiSckCaptureResultC fabushi_sck_capture_display(
         out.status = FABUSHI_SCK_UNAVAILABLE;
         return out;
     }
+}
+
+FabushiSckCaptureResultC fabushi_sck_capture_display(
+    uint32_t target_display_id,
+    uint32_t display_index,
+    int32_t format,
+    uint8_t jpeg_quality
+) {
+    return fabushi_sck_capture_display_ex(
+        target_display_id,
+        display_index,
+        format,
+        jpeg_quality,
+        2560,
+        0,
+        true
+    );
 }
 
 bool fabushi_cg_can_read_other_window_names(void) {

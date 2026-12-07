@@ -3183,3 +3183,34 @@ Verified on **2026-12-07** after cleanly rebasing **FAMAP v1 (Fabushi AI-Native 
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations).
+
+
+---
+
+## Fabushi v2.10.0 Flagship Remote Control Overhaul, Security Hardening & Cross-Platform Engine Verification (Append-Only)
+
+- **Date**: 2026-12-07
+- **Scope**:
+  1. **Protocol Contracts, Engine & Daemon (`gpui_telegram_proto`, `fabushi_remote_engine`, `fabushi_remote_daemon`)**:
+     - Added backward-compatible (`#[serde(default)]`) remote desktop, multi-monitor `DisplayInfoDto` (`origin_x/y`, `logical_width/height`, `native_display_id`), `RemoteStreamFrameDto`, `RemoteSessionTelemetryDto`, `RemoteAssistPermissionsDto`, `RemoteAuditEntryDto`, DERP Ed25519 challenge-response frames, and extended `RemoteComputerOp` (`CaptureFrame`, `PointerEvent`, `KeyEvent`, `SetStreamConfig`, `SyncClipboard`, `TerminalStreamRead`, `FileTransferOp`, `GetSessionTelemetry`).
+     - Upgraded `ScreenCaptureEngine` with pre-encode FNV-1a dirty-frame skip, dirty tile rect detection, GPU/aspect-preserving scaling, and real multi-monitor Retina geometry; removed fake H.264/H.265 passthrough & headless prod stubs across codec, input, clipboard (`NSPasteboard` autoreleasepool / Linux `wl-copy`·`xclip` `FD_CLOEXEC` / Win32), accessibility, display privacy, audio, and Touch ID; hardened WOL private-LAN validation, PTY `FD_CLOEXEC`/bounded incremental reads, Windows Named Pipe user-SID DACL (`win_pipe_acl` 8-byte aligned `TokenUser`), macOS `BOOL` ABI safety, persistent `~/.fabushi/transfers` state, and deterministic Windows CI `test_file_transfer_algorithmic_speedup_proof_over_100x`.
+  2. **Server & Client Security Hardening (`gpui_telegram_server`, `gpui_telegram_client`, `gpui_telegram_core`)**:
+     - Enforced mandatory Ed25519 challenge-response PoP on DERP and pinned Tailnet registration, fail-closed session-bound `device_id` command completion, strict `LocalDevice` matching + session/device-bound `fbrelay_*` WebRTC signaling validation, encrypted-at-rest (`enc_v1$...`) assist temp codes with per-IP anti-enumeration rate limits (`ASSIST_ID_MAX_ATTEMPTS = 5`), tenant+device-isolated `computer_lease_brokers`, SSRF-hardened cloud SSH, `bwrap --ro-bind-try /lib64` / fail-closed `nsjail` chroot guard, and SQLite migration **v58** (`MIGRATION_V58_REMOTE_CONTROL_PRO`) cleanly coexisting with v57 FAMAP capabilities.
+  3. **Desktop Full-Bleed Remote Hub, Parsec-Style Viewer & Native Trays (`gpui_telegram_desktop`)**:
+     - Added full-bleed `ActiveWorkspacePanel::RemoteComputers` hub (14 modular `remote_hub/*` submodules + 7 `remote_viewer/*` submodules, all `<= 800L`), live adaptive frame canvas with Retina/multi-display coordinate mapping, complete mouse/keyboard/modifier/CJK IME forwarding, collapsible HUD + measured telemetry + auto-reconnect, interactive PTY terminal & file transfer drawer, Host Consent prompt & persistent Host "Being Controlled" banner, macOS/Windows/Linux system tray quick-connect menus, and full `WKWebView` occlusion alignment (`build_native_occlusion_context` + `is_settings_unoccluded`) rebased cleanly atop `v2.9.0` editorial Feed (`5738a05f`).
+- **Automated Verification Results (`--offline --locked`, `CARGO_BUILD_JOBS=4`, `--test-threads=2`)**:
+  - `crates/gpui_telegram_proto`: **61 / 61 PASS** (16 unit + `api_rpc_endpoints_tests` 9 + `inherited_proto_linking_tests` 1 + `materialized_proto_api_tests` 2 + `payments_part1_tests` 8 + `payments_part2_tests` 6 + `proto_tests` 19).
+  - `crates/fabushi_remote_engine`: **21 / 21 PASS** (`engine_tests`, 0 warnings; standalone `rustc --edition 2024 -D warnings` check on `win_pipe_acl` & `macos_clipboard` 0 warnings).
+  - `crates/fabushi_remote_daemon`: **4 / 4 PASS** (0 warnings).
+  - `crates/gpui_telegram_client`: **67 / 67 PASS** (41 unit + `auth_client_tests` 8 + `bluesky_atproto_client_e2e` 10 + `community_client_tests` 8).
+  - `crates/gpui_telegram_core`: **79 / 79 PASS** (17 unit + 62 integration across 7 suites).
+  - `crates/gpui_telegram_server`: **35 / 35 PASS** (`remote_control_server_security_tests` 14/14, `mcp_oauth_official_mcp_remote_assist_tests` 10/10, `miniapp_famap_server_tests` 4/4, `--lib -- computers tailnet remote_assist signaling acp mcp migration` 7/7).
+  - `crates/gpui_telegram_desktop`: **90 / 90 PASS** (`remote_control_ui_tests` 16/16, `desktop_autoupdate_e2e_tests` 5/5, `openbot_marketplace_alignment_tests` 3/3, `openbot_avatar_theme_tests` 11/11 headless, `muse_apple_ui_alignment_tests` 14/14, `floating_tabs_miniapp_tests` 9/9, `desktop_text_input_ime_tests` 7/7, `--lib -- remote computer tray webview_occlusion text_input_display` 25/25).
+  - Post-rebase `v2.10.0` final checks: cross-crate `cargo check -p gpui_telegram_proto -p fabushi_remote_engine -p fabushi_remote_daemon -p gpui_telegram_client -p gpui_telegram_server -p gpui_telegram_desktop -p fabushi_app --offline --locked` (**PASS**, 0 errors) + `remote_control_ui_tests` (**16/16 PASS**) + `desktop_autoupdate_e2e_tests` (**5/5 PASS**).
+  - **Total Automated Tests Verified**: **357 / 357 PASS**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.10.0` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy` `0.0.1` untouched per Redline #6; 4 `inherited/*` untouched per Redline #1), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (JSON validated).
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.

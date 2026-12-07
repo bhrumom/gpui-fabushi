@@ -83,12 +83,13 @@ const LEGACY_V1_DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 5] = [
 ];
 
 /// Default pinned sections mounted directly under fixed `Chats` in the `52px` `PageRail`,
-/// placing `Workflows` first directly beneath `Chats` to match OpenBot's `PageRail` layout.
+/// placing `Workflows` first and exposing `RemoteComputer` (Fabushi Remote) in 1 click.
 /// Books, Games, and Mini-Apps (`应用商店`) now live inside the unified OpenBot Marketplace (`市场`).
-pub const DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 3] = [
+pub const DEFAULT_PINNED_SECTIONS: [AppleSidebarSection; 4] = [
     AppleSidebarSection::Workflows,
     AppleSidebarSection::Community,
     AppleSidebarSection::Music,
+    AppleSidebarSection::RemoteComputer,
 ];
 
 /// Complete ordered catalog of all 11 pinnable `RailMoreMenu` destinations

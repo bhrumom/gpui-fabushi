@@ -1163,6 +1163,7 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
                                 .method(Method::POST)
                                 .uri(format!("/api/v1/computers/commands/{}/complete", urlencoding_component(cmd_id)))
                                 .header(header::AUTHORIZATION, format!("Bearer {tok_bg}"))
+                                .header("X-Device-Id", "dev-allowed")
                                 .header(header::CONTENT_TYPE, "application/json")
                                 .body(Body::from(serde_json::to_vec(&result).unwrap()))
                                 .unwrap();
@@ -1812,7 +1813,7 @@ async fn remote_assist_codes_validation_rate_limit_and_same_account_webrtc() {
     assert_eq!(set_val["code_mode"], "custom");
     assert!(set_val["current_code"].is_null());
 
-    // 4. allow=false disables assist -> start returns 403
+    // 4. allow=false disables assist -> start returns unified 401 anti-enumeration error
     let (dis_st, _, _) = h
         .json_req_headers(
             Method::POST,
@@ -1824,7 +1825,7 @@ async fn remote_assist_codes_validation_rate_limit_and_same_account_webrtc() {
         .await;
     assert_eq!(dis_st, StatusCode::OK);
 
-    let (blocked_st, _, _) = h
+    let (blocked_st, _, blocked_val) = h
         .json_req(
             Method::POST,
             "/api/v1/remote/assist/start",
@@ -1839,9 +1840,10 @@ async fn remote_assist_codes_validation_rate_limit_and_same_account_webrtc() {
             })),
         )
         .await;
-    assert_eq!(blocked_st, StatusCode::FORBIDDEN);
+    assert_eq!(blocked_st, StatusCode::UNAUTHORIZED);
+    assert_eq!(blocked_val["error"], "invalid_assist_credentials");
 
-    // Re-enable -> start succeeds + returns temp_relay_token + shows in /remote/sessions
+    // Re-enable -> start succeeds + requires_host_confirm=true + returns temp_relay_token + shows in /remote/sessions
     let (en_st, _, _) = h
         .json_req_headers(
             Method::POST,
@@ -1869,6 +1871,7 @@ async fn remote_assist_codes_validation_rate_limit_and_same_account_webrtc() {
         )
         .await;
     assert_eq!(start_st, StatusCode::OK, "assist start failed: {start_val}");
+    assert_eq!(start_val["requires_host_confirm"], true);
     let relay_tok = start_val["temp_relay_token"].as_str().unwrap().to_string();
     let assist_sid = start_val["session_id"].as_str().unwrap().to_string();
     assert!(relay_tok.starts_with("fbrelay_"));

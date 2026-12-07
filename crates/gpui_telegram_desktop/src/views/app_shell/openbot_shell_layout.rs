@@ -244,6 +244,7 @@ pub const fn window_page_kind(panel: ActiveWorkspacePanel) -> ShellWindowPageKin
         | ActiveWorkspacePanel::Community
         | ActiveWorkspacePanel::OrcaBots
         | ActiveWorkspacePanel::OrcaIde
+        | ActiveWorkspacePanel::RemoteComputers
         | ActiveWorkspacePanel::ContentHub(_) => ShellWindowPageKind::Titled,
     }
 }
@@ -483,6 +484,7 @@ pub fn compute_openbot_shell_frame_layout(
             | ActiveWorkspacePanel::OrcaBots
             | ActiveWorkspacePanel::OrcaIde
             | ActiveWorkspacePanel::OpenBot
+            | ActiveWorkspacePanel::RemoteComputers
     );
     let show_chat_sidebar = !in_content_hub && !in_full_workspace;
 

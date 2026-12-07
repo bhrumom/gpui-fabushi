@@ -4,6 +4,64 @@ use crate::action_bus::{
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// Asynchronous dispatch hook that binds `remote_actions` to a real Fabushi
+/// remote-control client, daemon, or server runtime.
+///
+/// When no dispatcher is registered, every remote action validates its inputs
+/// and approval policy and then fails closed with an explicit `"unavailable: ..."`
+/// error rather than returning fabricated success values.
+pub trait RemoteActionDispatcher: Send + Sync + 'static {
+    fn dispatch<'a>(
+        &'a self,
+        action_name: &'static str,
+        ctx: ActionContext,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ActionError>>;
+}
+
+fn dispatcher_slot() -> &'static RwLock<Option<Arc<dyn RemoteActionDispatcher>>> {
+    static DISPATCHER: OnceLock<RwLock<Option<Arc<dyn RemoteActionDispatcher>>>> = OnceLock::new();
+    DISPATCHER.get_or_init(|| RwLock::new(None))
+}
+
+/// Attaches (or clears when `None`) the process-wide `RemoteActionDispatcher`.
+pub fn set_remote_action_dispatcher(dispatcher: Option<Arc<dyn RemoteActionDispatcher>>) {
+    if let Ok(mut guard) = dispatcher_slot().write() {
+        *guard = dispatcher;
+    }
+}
+
+/// Returns the currently attached `RemoteActionDispatcher`, if any.
+pub fn current_remote_action_dispatcher() -> Option<Arc<dyn RemoteActionDispatcher>> {
+    dispatcher_slot()
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+async fn dispatch_remote_action<I, O>(
+    action_name: &'static str,
+    ctx: ActionContext,
+    input: I,
+) -> Result<O, ActionError>
+where
+    I: Serialize,
+    O: serde::de::DeserializeOwned,
+{
+    let Some(dispatcher) = current_remote_action_dispatcher() else {
+        return Err(ActionError::ExecutionFailed(format!(
+            "unavailable: action '{action_name}' requires an attached Fabushi remote runtime dispatcher"
+        )));
+    };
+    let payload = serde_json::to_value(input)
+        .map_err(|err| ActionError::Serialization(format!("Failed to encode '{action_name}' input: {err}")))?;
+    let raw_output = dispatcher.dispatch(action_name, ctx, payload).await?;
+    serde_json::from_value(raw_output)
+        .map_err(|err| ActionError::Serialization(format!("Failed to decode '{action_name}' output: {err}")))
+}
 
 macro_rules! remote_action {
     (
@@ -16,7 +74,7 @@ macro_rules! remote_action {
         $risk:expr,
         { $( $in_field:ident : $in_ty:ty $( = $default_fn:expr )? ),* $(,)? },
         { $( $out_field:ident : $out_ty:ty ),* $(,)? },
-        $exec:expr
+        $validate:expr
     ) => {
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
         #[serde(deny_unknown_fields)]
@@ -67,7 +125,8 @@ macro_rules! remote_action {
                             self.name()
                         )));
                     }
-                    ($exec)(ctx, input)
+                    ($validate)(&input)?;
+                    dispatch_remote_action($action_name, ctx, input).await
                 })
             }
         }
@@ -85,7 +144,7 @@ remote_action!(
     ActionRiskLevel::ReadOnly,
     { online_only: Option<bool> },
     { count: u32 },
-    |_ctx: ActionContext, _input: DeviceListInput| Ok(DeviceListOutput { count: 0 })
+    |_input: &DeviceListInput| Ok(())
 );
 
 remote_action!(
@@ -98,14 +157,11 @@ remote_action!(
     ActionRiskLevel::ReadOnly,
     { node_id: String },
     { node_id: String, online: bool },
-    |_ctx: ActionContext, input: DeviceInfoInput| {
+    |input: &DeviceInfoInput| {
         if input.node_id.trim().is_empty() {
             return Err(ActionError::InvalidInput("node_id cannot be empty".into()));
         }
-        Ok(DeviceInfoOutput {
-            node_id: input.node_id,
-            online: false,
-        })
+        Ok(())
     }
 );
 
@@ -119,14 +175,11 @@ remote_action!(
     ActionRiskLevel::Low,
     { node_id: String, mode: Option<String> },
     { node_id: String, connected: bool },
-    |_ctx: ActionContext, input: DeviceConnectInput| {
+    |input: &DeviceConnectInput| {
         if input.node_id.trim().is_empty() {
             return Err(ActionError::InvalidInput("node_id cannot be empty".into()));
         }
-        Ok(DeviceConnectOutput {
-            node_id: input.node_id,
-            connected: true,
-        })
+        Ok(())
     }
 );
 
@@ -140,15 +193,13 @@ remote_action!(
     ActionRiskLevel::High,
     { node_id: String, action: String, mac_address: Option<String>, delay_minutes: Option<u32> },
     { node_id: String, action: String, dispatched: bool },
-    |_ctx: ActionContext, input: DevicePowerInput| {
+    |input: &DevicePowerInput| {
         if input.node_id.trim().is_empty() || input.action.trim().is_empty() {
-            return Err(ActionError::InvalidInput("node_id and action are required".into()));
+            return Err(ActionError::InvalidInput(
+                "node_id and action are required".into(),
+            ));
         }
-        Ok(DevicePowerOutput {
-            node_id: input.node_id,
-            action: input.action,
-            dispatched: true,
-        })
+        Ok(())
     }
 );
 
@@ -163,12 +214,11 @@ remote_action!(
     ActionRiskLevel::ReadOnly,
     { node_id: String, display_index: Option<u32> },
     { node_id: String, width: u32, height: u32 },
-    |_ctx: ActionContext, input: RemoteCaptureScreenInput| {
-        Ok(RemoteCaptureScreenOutput {
-            node_id: input.node_id,
-            width: 0,
-            height: 0,
-        })
+    |input: &RemoteCaptureScreenInput| {
+        if input.node_id.trim().is_empty() {
+            return Err(ActionError::InvalidInput("node_id cannot be empty".into()));
+        }
+        Ok(())
     }
 );
 
@@ -182,11 +232,16 @@ remote_action!(
     ActionRiskLevel::Medium,
     { node_id: String, action: String, x: Option<i32>, y: Option<i32>, button: Option<String> },
     { ok: bool },
-    |_ctx: ActionContext, input: RemoteMouseInput| {
-        if input.action.trim().is_empty() {
-            return Err(ActionError::InvalidInput("mouse action cannot be empty".into()));
+    |input: &RemoteMouseInput| {
+        if input.node_id.trim().is_empty() {
+            return Err(ActionError::InvalidInput("node_id cannot be empty".into()));
         }
-        Ok(RemoteMouseOutput { ok: true })
+        if input.action.trim().is_empty() {
+            return Err(ActionError::InvalidInput(
+                "mouse action cannot be empty".into(),
+            ));
+        }
+        Ok(())
     }
 );
 
@@ -200,11 +255,16 @@ remote_action!(
     ActionRiskLevel::Medium,
     { node_id: String, action: String, text: Option<String>, key: Option<String> },
     { ok: bool },
-    |_ctx: ActionContext, input: RemoteKeyboardInput| {
-        if input.action.trim().is_empty() {
-            return Err(ActionError::InvalidInput("keyboard action cannot be empty".into()));
+    |input: &RemoteKeyboardInput| {
+        if input.node_id.trim().is_empty() {
+            return Err(ActionError::InvalidInput("node_id cannot be empty".into()));
         }
-        Ok(RemoteKeyboardOutput { ok: true })
+        if input.action.trim().is_empty() {
+            return Err(ActionError::InvalidInput(
+                "keyboard action cannot be empty".into(),
+            ));
+        }
+        Ok(())
     }
 );
 
@@ -218,7 +278,7 @@ remote_action!(
     ActionRiskLevel::ReadOnly,
     {},
     { active_count: u32 },
-    |_ctx: ActionContext, _input: RemoteSessionsListInput| Ok(RemoteSessionsListOutput { active_count: 0 })
+    |_input: &RemoteSessionsListInput| Ok(())
 );
 
 remote_action!(
@@ -231,7 +291,7 @@ remote_action!(
     ActionRiskLevel::Low,
     {},
     { disconnected: u32 },
-    |_ctx: ActionContext, _input: RemoteDisconnectAllInput| Ok(RemoteDisconnectAllOutput { disconnected: 0 })
+    |_input: &RemoteDisconnectAllInput| Ok(())
 );
 
 // --- Terminal ---
@@ -245,7 +305,7 @@ remote_action!(
     ActionRiskLevel::ReadOnly,
     { node_id: Option<String> },
     { count: u32 },
-    |_ctx: ActionContext, _input: TerminalListInput| Ok(TerminalListOutput { count: 0 })
+    |_input: &TerminalListInput| Ok(())
 );
 
 remote_action!(
@@ -258,15 +318,16 @@ remote_action!(
     ActionRiskLevel::Medium,
     { session_name: String, command: String, timeout_ms: Option<u64> },
     { session_name: String, exit_code: i32, output: String },
-    |_ctx: ActionContext, input: TerminalExecInput| {
+    |input: &TerminalExecInput| {
+        if input.session_name.trim().is_empty() {
+            return Err(ActionError::InvalidInput(
+                "session_name cannot be empty".into(),
+            ));
+        }
         if input.command.trim().is_empty() {
             return Err(ActionError::InvalidInput("command cannot be empty".into()));
         }
-        Ok(TerminalExecOutput {
-            session_name: input.session_name,
-            exit_code: 0,
-            output: String::new(),
-        })
+        Ok(())
     }
 );
 
@@ -281,12 +342,7 @@ remote_action!(
     ActionRiskLevel::ReadOnly,
     {},
     { assist_id: String, allow_assist: bool },
-    |_ctx: ActionContext, _input: AssistInfoInput| {
-        Ok(AssistInfoOutput {
-            assist_id: "000000000".into(),
-            allow_assist: false,
-        })
-    }
+    |_input: &AssistInfoInput| Ok(())
 );
 
 remote_action!(
@@ -299,14 +355,23 @@ remote_action!(
     ActionRiskLevel::High,
     { assist_id: String, access_code: String },
     { session_id: String, accepted: bool },
-    |_ctx: ActionContext, input: AssistStartInput| {
-        if input.assist_id.trim().len() != 9 {
-            return Err(ActionError::InvalidInput("assist_id must be 9 digits".into()));
+    |input: &AssistStartInput| {
+        let digits: String = input
+            .assist_id
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if digits.len() != 9 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ActionError::InvalidInput(
+                "assist_id must be 9 digits".into(),
+            ));
         }
-        Ok(AssistStartOutput {
-            session_id: uuid::Uuid::new_v4().to_string(),
-            accepted: true,
-        })
+        if input.access_code.trim().is_empty() {
+            return Err(ActionError::InvalidInput(
+                "access_code cannot be empty".into(),
+            ));
+        }
+        Ok(())
     }
 );
 
@@ -321,7 +386,7 @@ remote_action!(
     ActionRiskLevel::ReadOnly,
     {},
     { count: u32 },
-    |_ctx: ActionContext, _input: CloudPcListInput| Ok(CloudPcListOutput { count: 0 })
+    |_input: &CloudPcListInput| Ok(())
 );
 
 remote_action!(
@@ -334,14 +399,11 @@ remote_action!(
     ActionRiskLevel::High,
     { node_id: String },
     { node_id: String, stopped: bool },
-    |_ctx: ActionContext, input: CloudPcShutdownInput| {
+    |input: &CloudPcShutdownInput| {
         if input.node_id.trim().is_empty() {
             return Err(ActionError::InvalidInput("node_id cannot be empty".into()));
         }
-        Ok(CloudPcShutdownOutput {
-            node_id: input.node_id,
-            stopped: true,
-        })
+        Ok(())
     }
 );
 
@@ -356,12 +418,7 @@ remote_action!(
     ActionRiskLevel::ReadOnly,
     {},
     { enabled: bool, protocol_version: String },
-    |_ctx: ActionContext, _input: McpStatusInput| {
-        Ok(McpStatusOutput {
-            enabled: true,
-            protocol_version: "2025-11-25".into(),
-        })
-    }
+    |_input: &McpStatusInput| Ok(())
 );
 
 remote_action!(
@@ -374,13 +431,137 @@ remote_action!(
     ActionRiskLevel::High,
     { family_id: String },
     { family_id: String, revoked: bool },
-    |_ctx: ActionContext, input: McpRevokeGrantInput| {
+    |input: &McpRevokeGrantInput| {
         if input.family_id.trim().is_empty() {
-            return Err(ActionError::InvalidInput("family_id cannot be empty".into()));
+            return Err(ActionError::InvalidInput(
+                "family_id cannot be empty".into(),
+            ));
         }
-        Ok(McpRevokeGrantOutput {
-            family_id: input.family_id,
-            revoked: true,
-        })
+        Ok(())
     }
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn test_dispatcher_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct StubDispatcher;
+
+    impl RemoteActionDispatcher for StubDispatcher {
+        fn dispatch<'a>(
+            &'a self,
+            action_name: &'static str,
+            _ctx: ActionContext,
+            input: Value,
+        ) -> BoxFuture<'a, Result<Value, ActionError>> {
+            Box::pin(async move {
+                match action_name {
+                    "device_list" => Ok(serde_json::json!({ "count": 3 })),
+                    "device_connect" => Ok(serde_json::json!({
+                        "node_id": input["node_id"].as_str().unwrap_or_default(),
+                        "connected": true,
+                    })),
+                    other => Err(ActionError::ExecutionFailed(format!(
+                        "unavailable: dispatcher does not implement '{other}'"
+                    ))),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_actions_fail_closed_when_unwired() {
+        let _guard = test_dispatcher_lock();
+        set_remote_action_dispatcher(None);
+
+        let ctx = ActionContext::new().with_user(42).with_approval(true);
+        let err = DeviceListAction
+            .execute(ctx.clone(), DeviceListInput { online_only: Some(true) })
+            .await
+            .expect_err("unwired device_list must not fake success");
+        match err {
+            ActionError::ExecutionFailed(msg) => {
+                assert!(msg.contains("unavailable:"), "unexpected message: {msg}");
+            }
+            other => panic!("expected ExecutionFailed(unavailable), got {other:?}"),
+        }
+
+        let err2 = RemoteMouseAction
+            .execute(
+                ctx.clone(),
+                RemoteMouseInput {
+                    node_id: "local:1:dev".into(),
+                    action: "click".into(),
+                    x: Some(10),
+                    y: Some(20),
+                    button: Some("left".into()),
+                },
+            )
+            .await
+            .expect_err("unwired remote_mouse_action must not fake success");
+        assert!(matches!(err2, ActionError::ExecutionFailed(ref m) if m.contains("unavailable:")));
+
+        // High-risk action without approval still returns Forbidden before dispatch.
+        let unapproved = ActionContext::new().with_user(42);
+        let err3 = AssistStartAction
+            .execute(
+                unapproved,
+                AssistStartInput {
+                    assist_id: "123456789".into(),
+                    access_code: "secret1234".into(),
+                },
+            )
+            .await
+            .expect_err("unapproved high-risk action must return Forbidden");
+        assert!(matches!(err3, ActionError::Forbidden(_)));
+
+        // Invalid input still returns InvalidInput before dispatch.
+        let err4 = AssistStartAction
+            .execute(
+                ctx,
+                AssistStartInput {
+                    assist_id: "12345".into(),
+                    access_code: "secret1234".into(),
+                },
+            )
+            .await
+            .expect_err("short assist_id must fail validation");
+        assert!(matches!(err4, ActionError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn remote_actions_dispatch_when_runtime_attached() {
+        let _guard = test_dispatcher_lock();
+        set_remote_action_dispatcher(Some(Arc::new(StubDispatcher)));
+
+        let ctx = ActionContext::new().with_user(7);
+        let list_out = DeviceListAction
+            .execute(ctx.clone(), DeviceListInput { online_only: None })
+            .await
+            .expect("wired device_list should succeed");
+        assert_eq!(list_out.count, 3);
+
+        let conn_out = DeviceConnectAction
+            .execute(
+                ctx,
+                DeviceConnectInput {
+                    node_id: "local:7:mac".into(),
+                    mode: Some("desktop".into()),
+                },
+            )
+            .await
+            .expect("wired device_connect should succeed");
+        assert_eq!(conn_out.node_id, "local:7:mac");
+        assert!(conn_out.connected);
+
+        set_remote_action_dispatcher(None);
+    }
+}

@@ -1,6 +1,9 @@
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::is_headless_test_env;
+use gpui_telegram_proto::remote_control_contracts::DisplayInfoDto;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -37,29 +40,249 @@ pub struct KeyboardActionParams {
     pub modifiers: Vec<String>,
 }
 
+/// Computes the effective logical desktop dimensions `(width, height)` for a display descriptor.
+pub fn effective_logical_dimensions(display: &DisplayInfoDto) -> (u32, u32) {
+    if display.logical_width > 0 && display.logical_height > 0 {
+        return (display.logical_width, display.logical_height);
+    }
+    let scale_x100 = display.scale_factor_x100.max(100);
+    if scale_x100 > 100 && display.width > 0 && display.height > 0 {
+        let scale = f64::from(scale_x100) / 100.0;
+        let lw = (f64::from(display.width) / scale).round().max(1.0) as u32;
+        let lh = (f64::from(display.height) / scale).round().max(1.0) as u32;
+        return (lw, lh);
+    }
+    (display.width.max(1), display.height.max(1))
+}
+
+/// Maps normalized viewport coordinates `(nx, ny)` in `[0.0, 1.0]` to host desktop logical
+/// coordinates `(x, y)` on `display`, honoring `(origin_x, origin_y)` and Retina/DPI scaling.
+pub fn map_normalized_to_display(display: &DisplayInfoDto, nx: f32, ny: f32) -> (i32, i32) {
+    let cx = if nx.is_finite() { nx.clamp(0.0, 1.0) } else { 0.0 };
+    let cy = if ny.is_finite() { ny.clamp(0.0, 1.0) } else { 0.0 };
+    let (logical_w, logical_h) = effective_logical_dimensions(display);
+    let max_x = f64::from(logical_w.saturating_sub(1));
+    let max_y = f64::from(logical_h.saturating_sub(1));
+    let x = display.origin_x.saturating_add((f64::from(cx) * max_x).round() as i32);
+    let y = display.origin_y.saturating_add((f64::from(cy) * max_y).round() as i32);
+    (x, y)
+}
+
+/// Complete macOS HIToolbox Carbon (`kVK_*`) virtual keycode lookup table covering ANSI letters,
+/// digits, punctuation, modifiers (`Command`/`Meta`/`Super`/`Shift`/`Control`/`Option`),
+/// navigation keys, and `F1`–`F20`.
+pub fn macos_virtual_keycode(raw: &str) -> Option<u16> {
+    let key = raw.trim().to_ascii_lowercase();
+    Some(match key.as_str() {
+        // ANSI Letters
+        "a" | "keya" => 0x00,
+        "s" | "keys" => 0x01,
+        "d" | "keyd" => 0x02,
+        "f" | "keyf" => 0x03,
+        "h" | "keyh" => 0x04,
+        "g" | "keyg" => 0x05,
+        "z" | "keyz" => 0x06,
+        "x" | "keyx" => 0x07,
+        "c" | "keyc" => 0x08,
+        "v" | "keyv" => 0x09,
+        "b" | "keyb" => 0x0B,
+        "q" | "keyq" => 0x0C,
+        "w" | "keyw" => 0x0D,
+        "e" | "keye" => 0x0E,
+        "r" | "keyr" => 0x0F,
+        "y" | "keyy" => 0x10,
+        "t" | "keyt" => 0x11,
+        "o" | "keyo" => 0x1F,
+        "u" | "keyu" => 0x20,
+        "i" | "keyi" => 0x22,
+        "p" | "keyp" => 0x23,
+        "l" | "keyl" => 0x25,
+        "j" | "keyj" => 0x26,
+        "k" | "keyk" => 0x28,
+        "n" | "keyn" => 0x2D,
+        "m" | "keym" => 0x2E,
+        // ANSI Digits
+        "1" | "digit1" | "!" => 0x12,
+        "2" | "digit2" | "@" => 0x13,
+        "3" | "digit3" | "#" => 0x14,
+        "4" | "digit4" | "$" => 0x15,
+        "6" | "digit6" | "^" => 0x16,
+        "5" | "digit5" | "%" => 0x17,
+        "9" | "digit9" | "(" => 0x19,
+        "7" | "digit7" | "&" => 0x1A,
+        "8" | "digit8" | "*" => 0x1C,
+        "0" | "digit0" | ")" => 0x1D,
+        // ANSI Punctuation
+        "=" | "+" | "equal" | "plus" => 0x18,
+        "-" | "_" | "minus" | "underscore" => 0x1B,
+        "]" | "}" | "bracketright" | "rightbracket" => 0x1E,
+        "[" | "{" | "bracketleft" | "leftbracket" => 0x21,
+        "'" | "\"" | "quote" | "apostrophe" => 0x27,
+        ";" | ":" | "semicolon" => 0x29,
+        "\\" | "|" | "backslash" => 0x2A,
+        "," | "<" | "comma" => 0x2B,
+        "/" | "?" | "slash" => 0x2C,
+        "." | ">" | "period" => 0x2F,
+        "`" | "~" | "grave" | "backquote" | "tilde" => 0x32,
+        // Modifiers
+        "cmd" | "command" | "meta" | "super" | "metaleft" | "commandleft" | "osleft" => 0x37,
+        "metaright" | "commandright" | "osright" => 0x36,
+        "shift" | "shiftleft" => 0x38,
+        "shiftright" => 0x3C,
+        "capslock" => 0x39,
+        "alt" | "option" | "altleft" | "optionleft" => 0x3A,
+        "altright" | "optionright" => 0x3D,
+        "ctrl" | "control" | "controlleft" => 0x3B,
+        "controlright" => 0x3E,
+        "fn" | "function" => 0x3F,
+        // Editing & Navigation
+        "return" | "enter" | "numpadenter" => 0x24,
+        "tab" => 0x30,
+        "space" | " " => 0x31,
+        "backspace" => 0x33,
+        "escape" | "esc" => 0x35,
+        "help" | "insert" => 0x72,
+        "home" => 0x73,
+        "pageup" => 0x74,
+        "delete" | "forwarddelete" => 0x75,
+        "end" => 0x77,
+        "pagedown" => 0x79,
+        "left" | "arrowleft" => 0x7B,
+        "right" | "arrowright" => 0x7C,
+        "down" | "arrowdown" => 0x7D,
+        "up" | "arrowup" => 0x7E,
+        // Function Keys F1-F20
+        "f1" => 0x7A,
+        "f2" => 0x78,
+        "f3" => 0x63,
+        "f4" => 0x76,
+        "f5" => 0x60,
+        "f6" => 0x61,
+        "f7" => 0x62,
+        "f8" => 0x64,
+        "f9" => 0x65,
+        "f10" => 0x6D,
+        "f11" => 0x67,
+        "f12" => 0x6F,
+        "f13" => 0x69,
+        "f14" => 0x6B,
+        "f15" => 0x71,
+        "f16" => 0x6A,
+        "f17" => 0x40,
+        "f18" => 0x4F,
+        "f19" => 0x50,
+        "f20" => 0x5A,
+        _ => return None,
+    })
+}
+
+/// Returns `true` when `raw` names a standalone modifier key.
+pub fn is_modifier_key(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "cmd"
+            | "command"
+            | "meta"
+            | "super"
+            | "metaleft"
+            | "metaright"
+            | "commandleft"
+            | "commandright"
+            | "osleft"
+            | "osright"
+            | "shift"
+            | "shiftleft"
+            | "shiftright"
+            | "alt"
+            | "option"
+            | "altleft"
+            | "altright"
+            | "optionleft"
+            | "optionright"
+            | "ctrl"
+            | "control"
+            | "controlleft"
+            | "controlright"
+            | "capslock"
+    )
+}
+
+fn normalize_mouse_action(action: &str, button: Option<&str>) -> (String, Option<String>) {
+    let act = action.trim().to_ascii_lowercase();
+    match act.as_str() {
+        "mouse_move" | "move" => ("move".into(), button.map(ToString::to_string)),
+        "mouse_down" | "down" => ("down".into(), button.map(ToString::to_string)),
+        "mouse_up" | "up" => ("up".into(), button.map(ToString::to_string)),
+        "left_click" | "click" => ("click".into(), button.map(ToString::to_string)),
+        "right_click" => ("click".into(), Some("right".into())),
+        "middle_click" => ("click".into(), Some("middle".into())),
+        "double_click" => ("double_click".into(), button.map(ToString::to_string)),
+        "scroll" | "scroll_wheel" => ("scroll".into(), button.map(ToString::to_string)),
+        other => (other.to_string(), button.map(ToString::to_string)),
+    }
+}
+
 pub trait NativeInputBackend: Send + Sync {
     fn execute_mouse(&self, params: &MouseActionParams) -> EngineResult<()>;
     fn execute_keyboard(&self, params: &KeyboardActionParams) -> EngineResult<()>;
     fn set_relative_mouse(&self, enabled: bool) -> EngineResult<()>;
     fn inject_gamepad(&self, frame: &GamepadStateFrame) -> EngineResult<()>;
+    fn release_all_modifiers(&self) -> EngineResult<()>;
+    fn is_available(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Default)]
-pub struct HeadlessInputBackend;
+pub struct HeadlessInputBackend {
+    held_modifiers: Mutex<HashSet<String>>,
+}
+
+impl HeadlessInputBackend {
+    pub fn held_modifiers_snapshot(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.held_modifiers.lock().iter().cloned().collect();
+        out.sort();
+        out
+    }
+}
 
 impl NativeInputBackend for HeadlessInputBackend {
     fn execute_mouse(&self, params: &MouseActionParams) -> EngineResult<()> {
-        if params.action.trim().is_empty() {
-            return Err(RemoteEngineError::InvalidArgument("mouse action empty".into()));
+        let (norm, _) = normalize_mouse_action(&params.action, params.button.as_deref());
+        match norm.as_str() {
+            "move" | "down" | "up" | "drag" | "click" | "double_click" | "scroll" => Ok(()),
+            "" => Err(RemoteEngineError::InvalidArgument("mouse action empty".into())),
+            other => Err(RemoteEngineError::InvalidArgument(format!(
+                "unsupported mouse action '{other}'"
+            ))),
         }
-        Ok(())
     }
 
     fn execute_keyboard(&self, params: &KeyboardActionParams) -> EngineResult<()> {
-        if params.action.trim().is_empty() {
+        let act = params.action.trim().to_ascii_lowercase();
+        if act.is_empty() {
             return Err(RemoteEngineError::InvalidArgument("keyboard action empty".into()));
         }
-        Ok(())
+        match act.as_str() {
+            "release_all" => self.release_all_modifiers(),
+            "type" => Ok(()),
+            "down" => {
+                if let Some(k) = params.key.as_deref().filter(|k| is_modifier_key(k)) {
+                    self.held_modifiers.lock().insert(k.trim().to_ascii_lowercase());
+                }
+                Ok(())
+            }
+            "up" => {
+                if let Some(k) = params.key.as_deref().filter(|k| is_modifier_key(k)) {
+                    self.held_modifiers.lock().remove(&k.trim().to_ascii_lowercase());
+                }
+                Ok(())
+            }
+            "press" | "hotkey" => Ok(()),
+            other => Err(RemoteEngineError::InvalidArgument(format!(
+                "unsupported keyboard action '{other}'"
+            ))),
+        }
     }
 
     fn set_relative_mouse(&self, _enabled: bool) -> EngineResult<()> {
@@ -69,13 +292,58 @@ impl NativeInputBackend for HeadlessInputBackend {
     fn inject_gamepad(&self, _frame: &GamepadStateFrame) -> EngineResult<()> {
         Ok(())
     }
+
+    fn release_all_modifiers(&self) -> EngineResult<()> {
+        self.held_modifiers.lock().clear();
+        Ok(())
+    }
+}
+
+/// Fail-closed backend used in production whenever the native OS HID driver cannot initialize.
+#[derive(Debug)]
+pub struct UnavailableInputBackend {
+    reason: String,
+}
+
+impl UnavailableInputBackend {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl NativeInputBackend for UnavailableInputBackend {
+    fn execute_mouse(&self, _params: &MouseActionParams) -> EngineResult<()> {
+        Err(RemoteEngineError::Unavailable(self.reason.clone()))
+    }
+
+    fn execute_keyboard(&self, _params: &KeyboardActionParams) -> EngineResult<()> {
+        Err(RemoteEngineError::Unavailable(self.reason.clone()))
+    }
+
+    fn set_relative_mouse(&self, _enabled: bool) -> EngineResult<()> {
+        Err(RemoteEngineError::Unavailable(self.reason.clone()))
+    }
+
+    fn inject_gamepad(&self, _frame: &GamepadStateFrame) -> EngineResult<()> {
+        Err(RemoteEngineError::Unavailable(self.reason.clone()))
+    }
+
+    fn release_all_modifiers(&self) -> EngineResult<()> {
+        Err(RemoteEngineError::Unavailable(self.reason.clone()))
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod macos_input {
     use super::*;
     use core_graphics::event::{
-        CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField, KeyCode,
+        CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
         ScrollEventUnit,
     };
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
@@ -87,9 +355,17 @@ mod macos_input {
         fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
     }
 
-    pub struct MacOsCgEventBackend;
+    pub struct MacOsCgEventBackend {
+        active_flags: Mutex<CGEventFlags>,
+    }
 
     impl MacOsCgEventBackend {
+        pub fn new() -> Self {
+            Self {
+                active_flags: Mutex::new(CGEventFlags::empty()),
+            }
+        }
+
         fn ensure_ax() -> EngineResult<()> {
             if !unsafe { AXIsProcessTrusted() } {
                 return Err(RemoteEngineError::PermissionDenied(
@@ -160,95 +436,48 @@ mod macos_input {
             Ok(())
         }
 
+        fn flag_for_modifier(m: &str) -> CGEventFlags {
+            match m.trim().to_ascii_lowercase().as_str() {
+                "ctrl" | "control" | "controlleft" | "controlright" => {
+                    CGEventFlags::CGEventFlagControl
+                }
+                "alt" | "option" | "altleft" | "altright" | "optionleft" | "optionright" => {
+                    CGEventFlags::CGEventFlagAlternate
+                }
+                "shift" | "shiftleft" | "shiftright" => CGEventFlags::CGEventFlagShift,
+                "cmd" | "command" | "meta" | "super" | "metaleft" | "metaright"
+                | "commandleft" | "commandright" | "osleft" | "osright" => {
+                    CGEventFlags::CGEventFlagCommand
+                }
+                "capslock" => CGEventFlags::CGEventFlagAlphaShift,
+                _ => CGEventFlags::empty(),
+            }
+        }
+
         fn modifier_flags(mods: &[String]) -> CGEventFlags {
             let mut flags = CGEventFlags::empty();
             for m in mods {
-                match m.trim().to_ascii_lowercase().as_str() {
-                    "ctrl" | "control" => flags |= CGEventFlags::CGEventFlagControl,
-                    "alt" | "option" => flags |= CGEventFlags::CGEventFlagAlternate,
-                    "shift" => flags |= CGEventFlags::CGEventFlagShift,
-                    "cmd" | "command" | "meta" | "super" => {
-                        flags |= CGEventFlags::CGEventFlagCommand
-                    }
-                    _ => {}
-                }
+                flags |= Self::flag_for_modifier(m);
             }
             flags
         }
 
-        fn key_code(raw: &str) -> Option<u16> {
-            Some(match raw.trim().to_ascii_lowercase().as_str() {
-                "a" => KeyCode::ANSI_A,
-                "b" => KeyCode::ANSI_B,
-                "c" => KeyCode::ANSI_C,
-                "d" => KeyCode::ANSI_D,
-                "e" => KeyCode::ANSI_E,
-                "f" => KeyCode::ANSI_F,
-                "g" => KeyCode::ANSI_G,
-                "h" => KeyCode::ANSI_H,
-                "i" => KeyCode::ANSI_I,
-                "j" => KeyCode::ANSI_J,
-                "k" => KeyCode::ANSI_K,
-                "l" => KeyCode::ANSI_L,
-                "m" => KeyCode::ANSI_M,
-                "n" => KeyCode::ANSI_N,
-                "o" => KeyCode::ANSI_O,
-                "p" => KeyCode::ANSI_P,
-                "q" => KeyCode::ANSI_Q,
-                "r" => KeyCode::ANSI_R,
-                "s" => KeyCode::ANSI_S,
-                "t" => KeyCode::ANSI_T,
-                "u" => KeyCode::ANSI_U,
-                "v" => KeyCode::ANSI_V,
-                "w" => KeyCode::ANSI_W,
-                "x" => KeyCode::ANSI_X,
-                "y" => KeyCode::ANSI_Y,
-                "z" => KeyCode::ANSI_Z,
-                "0" => KeyCode::ANSI_0,
-                "1" => KeyCode::ANSI_1,
-                "2" => KeyCode::ANSI_2,
-                "3" => KeyCode::ANSI_3,
-                "4" => KeyCode::ANSI_4,
-                "5" => KeyCode::ANSI_5,
-                "6" => KeyCode::ANSI_6,
-                "7" => KeyCode::ANSI_7,
-                "8" => KeyCode::ANSI_8,
-                "9" => KeyCode::ANSI_9,
-                "return" | "enter" => KeyCode::RETURN,
-                "tab" => KeyCode::TAB,
-                "space" | " " => KeyCode::SPACE,
-                "backspace" => KeyCode::DELETE,
-                "delete" | "forwarddelete" => KeyCode::FORWARD_DELETE,
-                "escape" | "esc" => KeyCode::ESCAPE,
-                "left" | "arrowleft" => KeyCode::LEFT_ARROW,
-                "right" | "arrowright" => KeyCode::RIGHT_ARROW,
-                "up" | "arrowup" => KeyCode::UP_ARROW,
-                "down" | "arrowdown" => KeyCode::DOWN_ARROW,
-                "home" => KeyCode::HOME,
-                "end" => KeyCode::END,
-                "pageup" => KeyCode::PAGE_UP,
-                "pagedown" => KeyCode::PAGE_DOWN,
-                "f1" => KeyCode::F1,
-                "f2" => KeyCode::F2,
-                "f3" => KeyCode::F3,
-                "f4" => KeyCode::F4,
-                "f5" => KeyCode::F5,
-                "f6" => KeyCode::F6,
-                "f7" => KeyCode::F7,
-                "f8" => KeyCode::F8,
-                "f9" => KeyCode::F9,
-                "f10" => KeyCode::F10,
-                "f11" => KeyCode::F11,
-                "f12" => KeyCode::F12,
-                _ => return None,
-            })
+        fn post_flags_changed(code: u16, flags: CGEventFlags) -> EngineResult<()> {
+            let ev = CGEvent::new_keyboard_event(Self::source()?, code, !flags.is_empty())
+                .map_err(|_| RemoteEngineError::Other("CGEvent flags_changed failed".into()))?;
+            ev.set_type(CGEventType::FlagsChanged);
+            ev.set_flags(flags);
+            ev.post(CGEventTapLocation::HID);
+            Ok(())
         }
     }
 
     impl NativeInputBackend for MacOsCgEventBackend {
         fn execute_mouse(&self, params: &MouseActionParams) -> EngineResult<()> {
             Self::ensure_ax()?;
-            let btn = Self::parse_button(params.button.as_deref());
+            let (norm_action, effective_btn) =
+                normalize_mouse_action(&params.action, params.button.as_deref());
+            let btn = Self::parse_button(effective_btn.as_deref());
             let (down_ev, drag_ev, up_ev) = Self::mouse_event_types(btn);
             let cur = Self::current_cursor()?;
             let pos = if params.relative {
@@ -268,13 +497,18 @@ mod macos_input {
                 None
             };
 
-            match params.action.to_ascii_lowercase().as_str() {
+            match norm_action.as_str() {
                 "move" => Self::post_mouse(CGEventType::MouseMoved, pos, btn, None, delta),
-                "down" => Self::post_mouse(down_ev, pos, btn, Some(1), delta),
-                "up" => Self::post_mouse(up_ev, pos, btn, Some(1), delta),
+                "down" => {
+                    if !params.relative && params.x.is_some() && params.y.is_some() {
+                        Self::post_mouse(CGEventType::MouseMoved, pos, btn, None, None)?;
+                    }
+                    Self::post_mouse(down_ev, pos, btn, Some(params.clicks.unwrap_or(1).clamp(1, 3)), delta)
+                }
+                "up" => Self::post_mouse(up_ev, pos, btn, Some(params.clicks.unwrap_or(1).clamp(1, 3)), delta),
                 "drag" => Self::post_mouse(drag_ev, pos, btn, Some(1), delta),
                 "click" | "double_click" => {
-                    let count = if params.action == "double_click" {
+                    let count = if norm_action == "double_click" {
                         2
                     } else {
                         params.clicks.unwrap_or(1).clamp(1, 3)
@@ -287,6 +521,9 @@ mod macos_input {
                     Ok(())
                 }
                 "scroll" => {
+                    if !params.relative && params.x.is_some() && params.y.is_some() {
+                        Self::post_mouse(CGEventType::MouseMoved, pos, btn, None, None)?;
+                    }
                     let ev = CGEvent::new_scroll_event(
                         Self::source()?,
                         ScrollEventUnit::LINE,
@@ -307,7 +544,8 @@ mod macos_input {
 
         fn execute_keyboard(&self, params: &KeyboardActionParams) -> EngineResult<()> {
             Self::ensure_ax()?;
-            match params.action.to_ascii_lowercase().as_str() {
+            match params.action.trim().to_ascii_lowercase().as_str() {
+                "release_all" => self.release_all_modifiers(),
                 "type" => {
                     let text = params.text.as_deref().unwrap_or("");
                     for chunk in text.chars().collect::<Vec<_>>().chunks(20) {
@@ -326,21 +564,59 @@ mod macos_input {
                     let key_str = params.key.as_deref().ok_or_else(|| {
                         RemoteEngineError::InvalidArgument("keyboard key is required".into())
                     })?;
-                    let code = Self::key_code(key_str).ok_or_else(|| {
+                    let code = macos_virtual_keycode(key_str).ok_or_else(|| {
                         RemoteEngineError::InvalidArgument(format!("unsupported key '{key_str}'"))
                     })?;
-                    let flags = Self::modifier_flags(&params.modifiers);
+                    if is_modifier_key(key_str) {
+                        let bit = Self::flag_for_modifier(key_str);
+                        let mut held = self.active_flags.lock();
+                        if act == "down" {
+                            *held |= bit;
+                            Self::post_flags_changed(code, *held)?;
+                        } else if act == "up" {
+                            held.remove(bit);
+                            Self::post_flags_changed(code, *held)?;
+                        } else {
+                            let with_bit = *held | bit;
+                            Self::post_flags_changed(code, with_bit)?;
+                            Self::post_flags_changed(code, *held)?;
+                        }
+                        return Ok(());
+                    }
+
+                    let explicit_flags = Self::modifier_flags(&params.modifiers);
+                    let base_flags = *self.active_flags.lock();
+                    let combined_flags = base_flags | explicit_flags;
+
+                    // Emit FlagsChanged transitions around explicit hotkey modifiers so apps
+                    // observing modifier state transitions (e.g. Spotlight / Cmd+Tab) respond reliably.
+                    if matches!(act, "press" | "hotkey") && !explicit_flags.is_empty() {
+                        for m in &params.modifiers {
+                            if let Some(mcode) = macos_virtual_keycode(m) {
+                                Self::post_flags_changed(mcode, combined_flags)?;
+                            }
+                        }
+                    }
+
                     if act != "up" {
                         let down = CGEvent::new_keyboard_event(Self::source()?, code, true)
                             .map_err(|_| RemoteEngineError::Other("CGEvent key down failed".into()))?;
-                        down.set_flags(flags);
+                        down.set_flags(combined_flags);
                         down.post(CGEventTapLocation::HID);
                     }
                     if act != "down" {
                         let up = CGEvent::new_keyboard_event(Self::source()?, code, false)
                             .map_err(|_| RemoteEngineError::Other("CGEvent key up failed".into()))?;
-                        up.set_flags(flags);
+                        up.set_flags(combined_flags);
                         up.post(CGEventTapLocation::HID);
+                    }
+
+                    if matches!(act, "press" | "hotkey") && !explicit_flags.is_empty() {
+                        for m in params.modifiers.iter().rev() {
+                            if let Some(mcode) = macos_virtual_keycode(m) {
+                                Self::post_flags_changed(mcode, base_flags)?;
+                            }
+                        }
                     }
                     Ok(())
                 }
@@ -363,6 +639,17 @@ mod macos_input {
         }
 
         fn inject_gamepad(&self, _frame: &GamepadStateFrame) -> EngineResult<()> {
+            Err(RemoteEngineError::Unavailable(
+                "macOS virtual HID gamepad driver is not installed on this host".to_string(),
+            ))
+        }
+
+        fn release_all_modifiers(&self) -> EngineResult<()> {
+            Self::ensure_ax()?;
+            *self.active_flags.lock() = CGEventFlags::empty();
+            for code in [0x37u16, 0x36, 0x38, 0x3C, 0x3A, 0x3D, 0x3B, 0x3E] {
+                let _ = Self::post_flags_changed(code, CGEventFlags::empty());
+            }
             Ok(())
         }
     }
@@ -372,7 +659,6 @@ mod macos_input {
 mod enigo_input {
     use super::*;
     use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
-    use parking_lot::Mutex;
 
     pub struct EnigoInputBackend {
         enigo: Mutex<Enigo>,
@@ -398,11 +684,11 @@ mod enigo_input {
         fn parse_key(raw: &str) -> Option<Key> {
             let low = raw.trim().to_ascii_lowercase();
             Some(match low.as_str() {
-                "return" | "enter" => Key::Return,
+                "return" | "enter" | "numpadenter" => Key::Return,
                 "tab" => Key::Tab,
                 "space" | " " => Key::Space,
                 "backspace" => Key::Backspace,
-                "delete" => Key::Delete,
+                "delete" | "forwarddelete" => Key::Delete,
                 "escape" | "esc" => Key::Escape,
                 "left" | "arrowleft" => Key::LeftArrow,
                 "right" | "arrowright" => Key::RightArrow,
@@ -412,10 +698,37 @@ mod enigo_input {
                 "end" => Key::End,
                 "pageup" => Key::PageUp,
                 "pagedown" => Key::PageDown,
-                "ctrl" | "control" => Key::Control,
-                "alt" | "option" => Key::Alt,
-                "shift" => Key::Shift,
-                "cmd" | "command" | "meta" | "super" => Key::Meta,
+                "capslock" => Key::CapsLock,
+                "f1" => Key::F1,
+                "f2" => Key::F2,
+                "f3" => Key::F3,
+                "f4" => Key::F4,
+                "f5" => Key::F5,
+                "f6" => Key::F6,
+                "f7" => Key::F7,
+                "f8" => Key::F8,
+                "f9" => Key::F9,
+                "f10" => Key::F10,
+                "f11" => Key::F11,
+                "f12" => Key::F12,
+                "ctrl" | "control" | "controlleft" | "controlright" => Key::Control,
+                "alt" | "option" | "altleft" | "altright" | "optionleft" | "optionright" => {
+                    Key::Alt
+                }
+                "shift" | "shiftleft" | "shiftright" => Key::Shift,
+                "cmd" | "command" | "meta" | "super" | "metaleft" | "metaright"
+                | "commandleft" | "commandright" | "osleft" | "osright" => Key::Meta,
+                "minus" => Key::Unicode('-'),
+                "equal" => Key::Unicode('='),
+                "bracketleft" | "leftbracket" => Key::Unicode('['),
+                "bracketright" | "rightbracket" => Key::Unicode(']'),
+                "backslash" => Key::Unicode('\\'),
+                "semicolon" => Key::Unicode(';'),
+                "quote" | "apostrophe" => Key::Unicode('\''),
+                "comma" => Key::Unicode(','),
+                "period" => Key::Unicode('.'),
+                "slash" => Key::Unicode('/'),
+                "grave" | "backquote" => Key::Unicode('`'),
                 s => {
                     let mut chars = s.chars();
                     match (chars.next(), chars.next()) {
@@ -430,8 +743,10 @@ mod enigo_input {
     impl NativeInputBackend for EnigoInputBackend {
         fn execute_mouse(&self, params: &MouseActionParams) -> EngineResult<()> {
             let mut enigo = self.enigo.lock();
-            let btn = Self::parse_button(params.button.as_deref());
-            match params.action.to_ascii_lowercase().as_str() {
+            let (norm_action, effective_btn) =
+                normalize_mouse_action(&params.action, params.button.as_deref());
+            let btn = Self::parse_button(effective_btn.as_deref());
+            match norm_action.as_str() {
                 "move" | "drag" => {
                     if params.relative {
                         enigo
@@ -444,11 +759,25 @@ mod enigo_input {
                     }
                 }
                 "down" => {
+                    if !params.relative {
+                        if let (Some(x), Some(y)) = (params.x, params.y) {
+                            enigo
+                                .move_mouse(x, y, Coordinate::Abs)
+                                .map_err(|e| RemoteEngineError::Other(e.to_string()))?;
+                        }
+                    }
                     enigo
                         .button(btn, Direction::Press)
                         .map_err(|e| RemoteEngineError::Other(e.to_string()))?;
                 }
                 "up" => {
+                    if !params.relative {
+                        if let (Some(x), Some(y)) = (params.x, params.y) {
+                            enigo
+                                .move_mouse(x, y, Coordinate::Abs)
+                                .map_err(|e| RemoteEngineError::Other(e.to_string()))?;
+                        }
+                    }
                     enigo
                         .button(btn, Direction::Release)
                         .map_err(|e| RemoteEngineError::Other(e.to_string()))?;
@@ -459,7 +788,7 @@ mod enigo_input {
                             .move_mouse(x, y, Coordinate::Abs)
                             .map_err(|e| RemoteEngineError::Other(e.to_string()))?;
                     }
-                    let count = if params.action == "double_click" {
+                    let count = if norm_action == "double_click" {
                         2
                     } else {
                         params.clicks.unwrap_or(1).clamp(1, 3)
@@ -471,6 +800,13 @@ mod enigo_input {
                     }
                 }
                 "scroll" => {
+                    if !params.relative {
+                        if let (Some(x), Some(y)) = (params.x, params.y) {
+                            enigo
+                                .move_mouse(x, y, Coordinate::Abs)
+                                .map_err(|e| RemoteEngineError::Other(e.to_string()))?;
+                        }
+                    }
                     if let Some(sy) = params.scroll_y.filter(|v| *v != 0) {
                         enigo
                             .scroll(sy, enigo::Axis::Vertical)
@@ -492,14 +828,16 @@ mod enigo_input {
         }
 
         fn execute_keyboard(&self, params: &KeyboardActionParams) -> EngineResult<()> {
-            let mut enigo = self.enigo.lock();
-            match params.action.to_ascii_lowercase().as_str() {
+            match params.action.trim().to_ascii_lowercase().as_str() {
+                "release_all" => return self.release_all_modifiers(),
                 "type" => {
+                    let mut enigo = self.enigo.lock();
                     enigo
                         .text(params.text.as_deref().unwrap_or(""))
                         .map_err(|e| RemoteEngineError::Other(e.to_string()))?;
                 }
                 act @ ("down" | "up" | "press" | "hotkey") => {
+                    let mut enigo = self.enigo.lock();
                     let key_str = params.key.as_deref().ok_or_else(|| {
                         RemoteEngineError::InvalidArgument("keyboard key required".into())
                     })?;
@@ -511,8 +849,10 @@ mod enigo_input {
                         .iter()
                         .filter_map(|m| Self::parse_key(m))
                         .collect();
-                    for mk in &mod_keys {
-                        let _ = enigo.key(*mk, Direction::Press);
+                    if matches!(act, "press" | "hotkey") {
+                        for mk in &mod_keys {
+                            let _ = enigo.key(*mk, Direction::Press);
+                        }
                     }
                     let dir = match act {
                         "down" => Direction::Press,
@@ -522,8 +862,10 @@ mod enigo_input {
                     enigo
                         .key(key, dir)
                         .map_err(|e| RemoteEngineError::Other(e.to_string()))?;
-                    for mk in mod_keys.iter().rev() {
-                        let _ = enigo.key(*mk, Direction::Release);
+                    if matches!(act, "press" | "hotkey") {
+                        for mk in mod_keys.iter().rev() {
+                            let _ = enigo.key(*mk, Direction::Release);
+                        }
                     }
                 }
                 other => {
@@ -540,6 +882,16 @@ mod enigo_input {
         }
 
         fn inject_gamepad(&self, _frame: &GamepadStateFrame) -> EngineResult<()> {
+            Err(RemoteEngineError::Unavailable(
+                "virtual gamepad driver (ViGEm / uinput) is not installed on this host".to_string(),
+            ))
+        }
+
+        fn release_all_modifiers(&self) -> EngineResult<()> {
+            let mut enigo = self.enigo.lock();
+            for key in [Key::Control, Key::Alt, Key::Shift, Key::Meta] {
+                let _ = enigo.key(key, Direction::Release);
+            }
             Ok(())
         }
     }
@@ -558,22 +910,27 @@ impl Default for NativeInputEngine {
 impl NativeInputEngine {
     pub fn new() -> Self {
         if is_headless_test_env() {
-            return Self::with_backend(Arc::new(HeadlessInputBackend));
+            return Self::with_backend(Arc::new(HeadlessInputBackend::default()));
         }
         #[cfg(target_os = "macos")]
         {
-            Self::with_backend(Arc::new(macos_input::MacOsCgEventBackend))
+            Self::with_backend(Arc::new(macos_input::MacOsCgEventBackend::new()))
         }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             match enigo_input::EnigoInputBackend::new() {
                 Ok(b) => Self::with_backend(Arc::new(b)),
-                Err(_) => Self::with_backend(Arc::new(HeadlessInputBackend)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "native input driver unavailable; failing closed");
+                    Self::with_backend(Arc::new(UnavailableInputBackend::new(err.to_string())))
+                }
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
-            Self::with_backend(Arc::new(HeadlessInputBackend))
+            Self::with_backend(Arc::new(UnavailableInputBackend::new(
+                "native OS input injection unavailable on this platform",
+            )))
         }
     }
 
@@ -582,7 +939,11 @@ impl NativeInputEngine {
     }
 
     pub fn headless() -> Self {
-        Self::with_backend(Arc::new(HeadlessInputBackend))
+        Self::with_backend(Arc::new(HeadlessInputBackend::default()))
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.backend.is_available()
     }
 
     pub fn remap_modifiers(
@@ -625,5 +986,9 @@ impl NativeInputEngine {
 
     pub fn inject_gamepad(&self, frame: &GamepadStateFrame) -> EngineResult<()> {
         self.backend.inject_gamepad(frame)
+    }
+
+    pub fn release_all_modifiers(&self) -> EngineResult<()> {
+        self.backend.release_all_modifiers()
     }
 }

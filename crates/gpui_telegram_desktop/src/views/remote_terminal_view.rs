@@ -918,12 +918,14 @@ pub enum RemoteTerminalAction {
 #[derive(Debug, Clone)]
 pub struct TerminalTabSession {
     pub session_id: String,
+    pub remote_session_id: Option<String>,
     pub name: String,
     pub shell: String,
     pub alive: bool,
     pub exit_code: Option<i32>,
     pub keep_alive_on_exit: bool,
     pub cwd: String,
+    pub last_output_seq: u64,
     pub screen: TerminalScreen,
 }
 
@@ -935,14 +937,30 @@ impl TerminalTabSession {
     ) -> Self {
         Self {
             session_id: session_id.into(),
+            remote_session_id: None,
             name: name.into(),
             shell: shell.into(),
             alive: true,
             exit_code: None,
             keep_alive_on_exit: true,
             cwd: "~".to_string(),
+            last_output_seq: 0,
             screen: TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS),
         }
+    }
+
+    /// Canonical identifier sent to the remote PTY multiplexer.
+    pub fn remote_target_id(&self) -> &str {
+        self.remote_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.session_id)
+    }
+
+    pub fn matches_id(&self, id: &str) -> bool {
+        self.session_id == id
+            || self.remote_session_id.as_deref() == Some(id)
+            || self.name == id
     }
 }
 
@@ -961,15 +979,24 @@ pub struct RemoteTerminalView {
     pub language_id: String,
     pub pending_actions: VecDeque<RemoteTerminalAction>,
     next_local_seq: u64,
+    viewport_bounds: std::sync::Arc<std::sync::Mutex<Option<Bounds<Pixels>>>>,
 }
 
 impl RemoteTerminalView {
     pub fn new(palette: TdesktopThemePalette, lang: &str) -> Self {
-        let mut init_tab = TerminalTabSession::new("term-1", "main", "zsh");
+        let initial_sid = "term-1".to_string();
+        let mut init_tab = TerminalTabSession::new(initial_sid.clone(), "main", "");
         init_tab.screen.feed_str(if lang.starts_with("zh") {
-            "\x1b[36mFabushi 远程持久化终端就绪\x1b[0m — 点击此区域直接输入按键，或点击「+ 新建会话」。\r\n"
+            "\x1b[36mFabushi 远程持久化终端\x1b[0m — 正在连接远程 Shell...\r\n"
         } else {
-            "\x1b[36mFabushi Persistent Remote Terminal Ready\x1b[0m — Focus and type, or click '+ New Session'.\r\n"
+            "\x1b[36mFabushi Persistent Remote Terminal\x1b[0m — Connecting to remote shell...\r\n"
+        });
+        let mut pending_actions = VecDeque::new();
+        pending_actions.push_back(RemoteTerminalAction::NewSession {
+            name: initial_sid,
+            shell: None,
+            cols: DEFAULT_COLS,
+            rows: DEFAULT_ROWS,
         });
         Self {
             tabs: vec![init_tab],
@@ -983,8 +1010,9 @@ impl RemoteTerminalView {
             dragging_selection: false,
             palette,
             language_id: lang.to_string(),
-            pending_actions: VecDeque::new(),
+            pending_actions,
             next_local_seq: 2,
+            viewport_bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -1016,6 +1044,7 @@ impl RemoteTerminalView {
             language_id: lang.to_string(),
             pending_actions: VecDeque::new(),
             next_local_seq: 2,
+            viewport_bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -1075,22 +1104,59 @@ impl RemoteTerminalView {
     pub fn open_new_tab(&mut self, custom_name: Option<String>) -> String {
         let seq = self.next_local_seq;
         self.next_local_seq += 1;
-        let name = custom_name
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("sess-{seq}"));
         let session_id = format!("term-{seq}");
-        let tab = TerminalTabSession::new(session_id.clone(), name.clone(), "zsh");
+        let display_name = custom_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("shell-{seq}"));
+        let tab = TerminalTabSession::new(session_id.clone(), display_name, "");
         self.tabs.push(tab);
         self.active_tab_index = self.tabs.len() - 1;
         self.selection = None;
         self.pending_actions
             .push_back(RemoteTerminalAction::NewSession {
-                name,
-                shell: Some("zsh".to_string()),
+                name: session_id.clone(),
+                shell: None,
                 cols: DEFAULT_COLS,
                 rows: DEFAULT_ROWS,
             });
         session_id
+    }
+
+    pub fn bind_remote_session(
+        &mut self,
+        local_id: &str,
+        remote_id: Option<String>,
+        shell: Option<String>,
+        cwd: Option<String>,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.matches_id(local_id)) {
+            if let Some(rid) = remote_id.filter(|s| !s.trim().is_empty()) {
+                tab.remote_session_id = Some(rid);
+            }
+            if let Some(sh) = shell.filter(|s| !s.trim().is_empty()) {
+                tab.shell = sh;
+            }
+            if let Some(dir) = cwd.filter(|s| !s.trim().is_empty()) {
+                tab.cwd = dir;
+            }
+            tab.alive = true;
+        }
+    }
+
+    pub fn active_remote_stream_cursor(&self) -> Option<(String, u64)> {
+        let tab = self.active_tab()?;
+        if !tab.alive {
+            return None;
+        }
+        Some((tab.remote_target_id().to_string(), tab.last_output_seq))
+    }
+
+    pub fn advance_output_seq(&mut self, session_id: &str, next_seq: u64) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.matches_id(session_id)) {
+            if next_seq > tab.last_output_seq {
+                tab.last_output_seq = next_seq;
+            }
+        }
     }
 
     pub fn begin_rename_tab(&mut self, idx: usize) {
@@ -1113,7 +1179,7 @@ impl RemoteTerminalView {
             tab.name = new_name.clone();
             self.pending_actions
                 .push_back(RemoteTerminalAction::RenameSession {
-                    session_id: tab.session_id.clone(),
+                    session_id: tab.remote_target_id().to_string(),
                     new_name,
                 });
             return true;
@@ -1128,7 +1194,7 @@ impl RemoteTerminalView {
         if force_kill || !tab.keep_alive_on_exit || !tab.alive {
             self.pending_actions
                 .push_back(RemoteTerminalAction::KillSession {
-                    session_id: tab.session_id,
+                    session_id: tab.remote_target_id().to_string(),
                 });
             if self.tabs.len() > 1 {
                 self.tabs.remove(idx);
@@ -1149,7 +1215,7 @@ impl RemoteTerminalView {
     }
 
     pub fn feed_session_output(&mut self, session_id: &str, bytes: &[u8]) {
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.session_id == session_id) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.matches_id(session_id)) {
             tab.screen.feed_bytes(bytes);
             if let Some(title) = tab.screen.title.take() {
                 if !title.trim().is_empty() {
@@ -1164,14 +1230,14 @@ impl RemoteTerminalView {
     }
 
     pub fn mark_session_exited(&mut self, session_id: &str, exit_code: i32) {
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.session_id == session_id) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.matches_id(session_id)) {
             tab.alive = false;
             tab.exit_code = Some(exit_code);
             tab.screen.feed_str(&format!(
                 "\r\n\x1b[33m[Process exited with code {exit_code}]\x1b[0m\r\n"
             ));
             if !tab.keep_alive_on_exit {
-                let idx_opt = self.tabs.iter().position(|t| t.session_id == session_id);
+                let idx_opt = self.tabs.iter().position(|t| t.matches_id(session_id));
                 if let Some(idx) = idx_opt {
                     self.close_or_kill_tab(idx, true);
                 }
@@ -1206,7 +1272,7 @@ impl RemoteTerminalView {
         if let Some(tab) = self.active_tab() {
             self.pending_actions
                 .push_back(RemoteTerminalAction::SendInput {
-                    session_id: tab.session_id.clone(),
+                    session_id: tab.remote_target_id().to_string(),
                     data: text.to_string(),
                 });
             return true;
@@ -1247,14 +1313,17 @@ impl RemoteTerminalView {
         if !self.is_focused {
             return false;
         }
-        if platform && key.eq_ignore_ascii_case("c") && self.selection.is_some() {
+        if (platform || (ctrl && shift))
+            && key.eq_ignore_ascii_case("c")
+            && self.selection.is_some()
+        {
             return self.copy_selection_to_clipboard().is_some();
         }
         if let Some(bytes) = encode_terminal_key(key, shift, ctrl, alt, key_char) {
             let data = String::from_utf8_lossy(&bytes).into_owned();
             let session_id = if let Some(tab) = self.active_tab_mut() {
                 tab.screen.scroll_offset = 0;
-                Some(tab.session_id.clone())
+                Some(tab.remote_target_id().to_string())
             } else {
                 None
             };
@@ -1273,6 +1342,17 @@ impl RemoteTerminalView {
         }
     }
 
+    fn point_to_cell(&self, pos: Point<Pixels>) -> Option<(usize, usize)> {
+        let tab = self.active_tab()?;
+        let guard = self.viewport_bounds.lock().ok()?;
+        let b = (*guard)?;
+        let rel_x = (f32::from(pos.x) - f32::from(b.origin.x) - 12.0).max(0.0);
+        let rel_y = (f32::from(pos.y) - f32::from(b.origin.y) - 12.0).max(0.0);
+        let row = ((rel_y / 16.0).floor() as usize).min((tab.screen.rows as usize).saturating_sub(1));
+        let col = ((rel_x / 7.25).floor() as usize).min((tab.screen.cols as usize).saturating_sub(1));
+        Some((row, col))
+    }
+
     fn render_grid_rows(&self, tab: &TerminalTabSession, pal: &TdesktopThemePalette) -> AnyElement {
         let rows = tab.screen.rows as usize;
         let cols = tab.screen.cols as usize;
@@ -1287,7 +1367,7 @@ impl RemoteTerminalView {
             .w_full()
             .flex()
             .flex_col()
-            .font_family("Menlo")
+            .font_family("monospace")
             .text_size(px(12.0))
             .line_height(px(16.0));
 
@@ -1614,6 +1694,17 @@ impl Render for RemoteTerminalView {
             .unwrap_or_default();
 
         let embedded = self.embedded_single_tab;
+        let vp_bounds = self.viewport_bounds.clone();
+        let bounds_tracker = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, _, _| {
+                if let Ok(mut guard) = vp_bounds.lock() {
+                    *guard = Some(bounds);
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
         div()
             .id("remote-terminal-view-root")
             .size_full()
@@ -1634,6 +1725,7 @@ impl Render for RemoteTerminalView {
             .child(
                 div()
                     .id("rtv-viewport")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.0))
                     .p(px(12.0))
@@ -1641,10 +1733,41 @@ impl Render for RemoteTerminalView {
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             this.is_focused = true;
+                            if let Some(cell) = this.point_to_cell(ev.position) {
+                                this.selection = Some((cell, cell));
+                                this.dragging_selection = true;
+                            } else {
+                                this.selection = None;
+                                this.dragging_selection = false;
+                            }
                             cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        if this.dragging_selection {
+                            if let Some(cell) = this.point_to_cell(ev.position) {
+                                if let Some((start, _)) = this.selection {
+                                    this.selection = Some((start, cell));
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.dragging_selection {
+                                this.dragging_selection = false;
+                                if let Some((a, b)) = this.selection {
+                                    if a == b {
+                                        this.selection = None;
+                                    }
+                                }
+                                cx.notify();
+                            }
                         }),
                     )
                     .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
@@ -1657,6 +1780,7 @@ impl Render for RemoteTerminalView {
                             cx.notify();
                         }
                     }))
+                    .child(bounds_tracker)
                     .child(grid_el)
                     .when_some(self.ime_preedit.as_ref(), |vp, pre| {
                         vp.child(

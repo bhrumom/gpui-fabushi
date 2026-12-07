@@ -29,12 +29,31 @@ pub fn build_wol_magic_packet(mac_address: &str) -> EngineResult<[u8; 102]> {
     Ok(packet)
 }
 
+/// Validates that a Wake-on-LAN target IPv4 address is either `255.255.255.255`
+/// or an RFC 1918 private LAN address / subnet broadcast (blocking public IPs, loopback, and IMDS).
+pub fn validate_wol_broadcast_ip(broadcast_ip: Option<&str>) -> EngineResult<std::net::Ipv4Addr> {
+    let raw = broadcast_ip.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("255.255.255.255");
+    let ip: std::net::Ipv4Addr = raw.parse().map_err(|_| {
+        RemoteEngineError::InvalidArgument(format!(
+            "invalid Wake-on-LAN IPv4 destination '{raw}': expected private LAN IPv4 or 255.255.255.255"
+        ))
+    })?;
+    if ip.is_broadcast() || ip.is_private() {
+        Ok(ip)
+    } else {
+        Err(RemoteEngineError::InvalidArgument(format!(
+            "Wake-on-LAN destination '{ip}' is forbidden: only RFC 1918 private LAN addresses/subnet broadcasts or 255.255.255.255 are permitted"
+        )))
+    }
+}
+
 pub fn send_wake_on_lan(mac_address: &str, broadcast_ip: Option<&str>) -> EngineResult<()> {
     let packet = build_wol_magic_packet(mac_address)?;
-    let target = format!("{}:9", broadcast_ip.unwrap_or("255.255.255.255"));
+    let target_ip = validate_wol_broadcast_ip(broadcast_ip)?;
+    let target = std::net::SocketAddrV4::new(target_ip, 9);
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.set_broadcast(true)?;
-    socket.send_to(&packet, &target)?;
+    socket.send_to(&packet, target)?;
     Ok(())
 }
 
@@ -269,31 +288,14 @@ impl PowerManager {
         }
     }
 
-    pub fn verify_touch_id(_reason: &str) -> EngineResult<bool> {
+    pub fn verify_touch_id(reason: &str) -> EngineResult<bool> {
         if is_headless_test_env() {
             return Ok(true);
         }
-        #[cfg(target_os = "macos")]
-        #[allow(unexpected_cfgs)]
-        {
-            #[link(name = "LocalAuthentication", kind = "framework")]
-            unsafe extern "C" {}
-            use objc::runtime::{Class, Object};
-            use objc::{msg_send, sel, sel_impl};
-            unsafe {
-                if let Some(ctx_cls) = Class::get("LAContext") {
-                    let ctx: *mut Object = msg_send![ctx_cls, new];
-                    if !ctx.is_null() {
-                        let mut err: *mut Object = std::ptr::null_mut();
-                        // LAPolicyDeviceOwnerAuthenticationWithBiometrics = 1
-                        let can_eval: bool =
-                            msg_send![ctx, canEvaluatePolicy:1i64 error:&mut err];
-                        let _: () = msg_send![ctx, release];
-                        return Ok(can_eval);
-                    }
-                }
-            }
-        }
-        Ok(false)
+        let _ = reason;
+        Err(RemoteEngineError::Unavailable(
+            "interactive biometric Touch ID verification (LAContext evaluatePolicy) is not active on this host"
+                .to_string(),
+        ))
     }
 }

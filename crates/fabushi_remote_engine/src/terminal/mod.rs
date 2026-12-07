@@ -175,7 +175,9 @@ impl PtySessionHandle {
     }
 
     fn effective_size(&self) -> Option<(u16, u16)> {
-        if let Some(size) = self.attached.values().find_map(|st| {
+        let mut entries: Vec<(&String, &AttachedClientState)> = self.attached.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        if let Some(size) = entries.iter().find_map(|(_, st)| {
             if st.is_remote && !st.ignore_size {
                 st.cols.zip(st.rows)
             } else {
@@ -184,7 +186,7 @@ impl PtySessionHandle {
         }) {
             return Some(size);
         }
-        self.attached.values().find_map(|st| {
+        entries.iter().find_map(|(_, st)| {
             if !st.ignore_size {
                 st.cols.zip(st.rows)
             } else {
@@ -193,11 +195,29 @@ impl PtySessionHandle {
         })
     }
 
-    fn read_since(&self, since_offset: u64) -> (u64, Vec<u8>, bool) {
+    fn read_since_bounded(&self, since_offset: u64, max_bytes: Option<usize>) -> (u64, Vec<u8>, bool) {
         let start = since_offset.max(self.stream_base_offset);
         let skip = (start - self.stream_base_offset) as usize;
-        let data: Vec<u8> = self.stream_bytes.iter().skip(skip).copied().collect();
-        (self.total_bytes_emitted, data, self.info.alive)
+        let data: Vec<u8> = match max_bytes {
+            Some(limit) => self
+                .stream_bytes
+                .iter()
+                .skip(skip)
+                .take(limit)
+                .copied()
+                .collect(),
+            None => self.stream_bytes.iter().skip(skip).copied().collect(),
+        };
+        let next_offset = if max_bytes.is_some() {
+            start.saturating_add(data.len() as u64).min(self.total_bytes_emitted)
+        } else {
+            self.total_bytes_emitted
+        };
+        (next_offset, data, self.info.alive)
+    }
+
+    fn read_since(&self, since_offset: u64) -> (u64, Vec<u8>, bool) {
+        self.read_since_bounded(since_offset, None)
     }
 
     fn mark_closed(&mut self, exit_code: Option<i32>) {
@@ -698,6 +718,21 @@ impl PtyMuxServer {
             .ok_or_else(|| RemoteEngineError::NotFound(format!("session '{name_or_id}' not found")))?;
         let res = handle.read().read_since(since_offset);
         Ok(res)
+    }
+
+    /// Reads up to `max_bytes` of incremental PTY output starting at byte-sequence `since_seq`,
+    /// returning `(bytes, next_seq, alive)`.
+    pub fn read_output_since_bounded(
+        &self,
+        name_or_id: &str,
+        since_seq: u64,
+        max_bytes: Option<usize>,
+    ) -> EngineResult<(Vec<u8>, u64, bool)> {
+        let handle = self
+            .find_handle(name_or_id)
+            .ok_or_else(|| RemoteEngineError::NotFound(format!("session '{name_or_id}' not found")))?;
+        let (next_seq, bytes, alive) = handle.read().read_since_bounded(since_seq, max_bytes);
+        Ok((bytes, next_seq, alive))
     }
 
     pub fn latest_osc52(&self, name_or_id: &str) -> Option<ClipboardPayloadDto> {
@@ -1297,16 +1332,29 @@ pub async fn handle_terminal_ipc_method(
             }
         }
         "lterm.read" | "term.read" => {
-            let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(since) = p.get("since_offset").and_then(|v| v.as_u64()) {
-                match mux.read_output_since(name, since) {
-                    Ok((next_offset, bytes, alive)) => {
+            let name = p
+                .get("name")
+                .or_else(|| p.get("session_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if let Some(since) = p
+                .get("since_offset")
+                .or_else(|| p.get("since_seq"))
+                .and_then(|v| v.as_u64())
+            {
+                let max_bytes = p
+                    .get("max_bytes")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                match mux.read_output_since_bounded(name, since, max_bytes) {
+                    Ok((bytes, next_offset, alive)) => {
                         use base64::Engine as _;
                         let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                         Some(LocalIpcResponse::ok(
                             req.id.clone(),
                             serde_json::json!({
                                 "next_offset": next_offset,
+                                "next_seq": next_offset,
                                 "data_b64": data_b64,
                                 "alive": alive,
                             }),

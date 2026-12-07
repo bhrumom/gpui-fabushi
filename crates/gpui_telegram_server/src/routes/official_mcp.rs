@@ -51,6 +51,10 @@ pub const SUPPORTED_MCP_VERSIONS: &[&str] = &[
 ];
 pub const DEFAULT_MCP_VERSION: &str = "2025-11-25";
 
+const MCP_SESSION_IDLE_TTL_MS: i64 = 2 * 60 * 60_000; // 2 hours
+const MCP_SESSION_MAX_ENTRIES: usize = 4_096;
+const MCP_TERMINATED_SET_MAX: usize = 8_192;
+
 #[derive(Debug, Clone)]
 pub struct McpSessionEntry {
     pub session_id: String,
@@ -60,6 +64,7 @@ pub struct McpSessionEntry {
     pub client_name: String,
     pub protocol_version: String,
     pub created_at_ms: i64,
+    pub last_used_ms: i64,
     pub terminated: bool,
     pub event_tx: broadcast::Sender<String>,
 }
@@ -77,12 +82,30 @@ impl McpSessionRegistry {
         Self::default()
     }
 
+    pub fn evict_expired(&self, now_ms: i64) {
+        let cutoff = now_ms.saturating_sub(MCP_SESSION_IDLE_TTL_MS);
+        let mut guard = self.sessions.write();
+        guard.retain(|_, entry| !entry.terminated && entry.last_used_ms >= cutoff);
+        if guard.len() > MCP_SESSION_MAX_ENTRIES {
+            let mut order: Vec<(String, i64)> = guard
+                .iter()
+                .map(|(k, v)| (k.clone(), v.last_used_ms))
+                .collect();
+            order.sort_by_key(|(_, ts)| *ts);
+            let remove_n = guard.len().saturating_sub(MCP_SESSION_MAX_ENTRIES);
+            for (k, _) in order.into_iter().take(remove_n) {
+                guard.remove(&k);
+            }
+        }
+    }
+
     pub fn record_token_seen(&self, user_id: u64, token_id: &str) {
-        self.user_seen_tokens
-            .write()
-            .entry(user_id)
-            .or_default()
-            .insert(token_id.to_string());
+        let mut guard = self.user_seen_tokens.write();
+        let set = guard.entry(user_id).or_default();
+        if set.len() >= 1_024 {
+            set.clear();
+        }
+        set.insert(token_id.to_string());
     }
 
     pub fn create_session(
@@ -90,8 +113,9 @@ impl McpSessionRegistry {
         ctx: &McpVerifiedAccessToken,
         protocol_version: &str,
     ) -> McpSessionEntry {
-        self.record_token_seen(ctx.user_id, &ctx.token_id);
         let now_ms = Utc::now().timestamp_millis();
+        self.evict_expired(now_ms);
+        self.record_token_seen(ctx.user_id, &ctx.token_id);
         let session_id = format!("mcp_sess_{}", random_hex(16));
         let (event_tx, _) = broadcast::channel(64);
         let entry = McpSessionEntry {
@@ -102,6 +126,7 @@ impl McpSessionRegistry {
             client_name: ctx.client_name.clone(),
             protocol_version: protocol_version.to_string(),
             created_at_ms: now_ms,
+            last_used_ms: now_ms,
             terminated: false,
             event_tx,
         };
@@ -110,7 +135,15 @@ impl McpSessionRegistry {
     }
 
     pub fn get_session(&self, session_id: &str) -> Option<McpSessionEntry> {
-        self.sessions.read().get(session_id).cloned()
+        let now_ms = Utc::now().timestamp_millis();
+        let mut guard = self.sessions.write();
+        let entry = guard.get_mut(session_id)?;
+        if !entry.terminated && now_ms.saturating_sub(entry.last_used_ms) > MCP_SESSION_IDLE_TTL_MS {
+            entry.terminated = true;
+            return None;
+        }
+        entry.last_used_ms = now_ms;
+        Some(entry.clone())
     }
 
     pub fn is_terminated(&self, session_id: &str, token: &McpVerifiedAccessToken) -> bool {
@@ -141,15 +174,22 @@ impl McpSessionRegistry {
                 .to_string(),
             );
         }
-        self.terminated_tokens
-            .write()
-            .insert(session_id.to_string());
+        drop(guard);
+        let mut killed = self.terminated_tokens.write();
+        if killed.len() >= MCP_TERMINATED_SET_MAX {
+            killed.clear();
+        }
+        killed.insert(session_id.to_string());
     }
 
     pub fn terminate_by_family_id(&self, family_id: &str) {
-        self.terminated_families
-            .write()
-            .insert(family_id.to_string());
+        {
+            let mut fams = self.terminated_families.write();
+            if fams.len() >= MCP_TERMINATED_SET_MAX {
+                fams.clear();
+            }
+            fams.insert(family_id.to_string());
+        }
         let mut guard = self.sessions.write();
         for entry in guard.values_mut() {
             if entry.family_id == family_id {
@@ -177,6 +217,9 @@ impl McpSessionRegistry {
         }
         if let Some(toks) = self.user_seen_tokens.read().get(&user_id) {
             let mut killed = self.terminated_tokens.write();
+            if killed.len().saturating_add(toks.len()) >= MCP_TERMINATED_SET_MAX {
+                killed.clear();
+            }
             for tid in toks {
                 killed.insert(format!("mcp_tok_{tid}"));
             }
@@ -505,6 +548,9 @@ pub async fn mcp_post(
                     relay_mode: TailnetRelayMode::default(),
                     family_id: Some(verified.family_id.clone()),
                     temp_relay_token_hash: None,
+                    token_expires_at_ms: None,
+                    consent_status: Some("approved".to_string()),
+                    permissions: None,
                 },
             );
             let instructions = build_initialize_instructions(&state, &verified);
@@ -633,7 +679,7 @@ pub async fn mcp_get_sse(headers: HeaderMap, State(state): State<Arc<AppState>>)
     };
 
     let sid = header_str(&headers, "Mcp-Session-Id");
-    let rx = if let Some(ref s) = sid {
+    let (rx, keepalive_tx) = if let Some(ref s) = sid {
         let Some(entry) = state.mcp_sessions.get_session(s) else {
             return jsonrpc_err(
                 StatusCode::NOT_FOUND,
@@ -650,7 +696,7 @@ pub async fn mcp_get_sse(headers: HeaderMap, State(state): State<Arc<AppState>>)
                 "MCP session unavailable or terminated",
             );
         }
-        entry.event_tx.subscribe()
+        (entry.event_tx.subscribe(), None)
     } else {
         let (tx, rx) = broadcast::channel(8);
         let _ = tx.send(
@@ -661,14 +707,19 @@ pub async fn mcp_get_sse(headers: HeaderMap, State(state): State<Arc<AppState>>)
             })
             .to_string(),
         );
-        rx
+        // Keep `tx` alive for the lifetime of the SSE stream so the stream stays open
+        // instead of closing immediately after the first ready event.
+        (rx, Some(tx))
     };
 
-    let stream = futures::stream::unfold(rx, |mut rx| async move {
+    let stream = futures::stream::unfold((rx, keepalive_tx), |(mut rx, keepalive_tx)| async move {
         loop {
             match rx.recv().await {
                 Ok(msg) => {
-                    return Some((Ok::<Event, Infallible>(Event::default().data(msg)), rx));
+                    return Some((
+                        Ok::<Event, Infallible>(Event::default().data(msg)),
+                        (rx, keepalive_tx),
+                    ));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return None,
@@ -746,8 +797,8 @@ async fn handle_resources_read(
         "fabushi://devices" => {
             let now_ms = Utc::now().timestamp_millis();
             let nodes = state
-                .db
-                .list_computer_nodes(verified.user_id, None, now_ms)
+                .computers
+                .list_nodes_with_presence(verified.user_id, None, now_ms)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|n| is_node_allowed(verified, &n.node_id))
@@ -802,12 +853,15 @@ fn has_scope(verified: &McpVerifiedAccessToken, required: &str) -> bool {
     verified.scopes.iter().any(|s| s == required)
 }
 
+/// Fail-closed device allowlist check: an empty `allowed_node_ids` grants access to ZERO devices.
 fn is_node_allowed(verified: &McpVerifiedAccessToken, node_id: &str) -> bool {
-    if verified.allowed_node_ids.is_empty()
-        || verified
-            .allowed_node_ids
-            .iter()
-            .any(|allowed| allowed == "*")
+    if verified.allowed_node_ids.is_empty() {
+        return false;
+    }
+    if verified
+        .allowed_node_ids
+        .iter()
+        .any(|allowed| allowed == "*")
     {
         return true;
     }
@@ -815,6 +869,35 @@ fn is_node_allowed(verified: &McpVerifiedAccessToken, node_id: &str) -> bool {
         .allowed_node_ids
         .iter()
         .any(|allowed| allowed == node_id)
+}
+
+fn is_device_control_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "list_devices"
+            | "get_device_status"
+            | "request_human_takeover"
+            | "capture_screen"
+            | "get_accessibility_tree"
+            | "semantic_ui_action"
+            | "mouse_action"
+            | "keyboard_type"
+            | "keyboard_hotkey"
+            | "terminal_list"
+            | "terminal_open"
+            | "terminal_exec"
+            | "terminal_send"
+            | "terminal_read"
+            | "terminal_kill"
+            | "file_list"
+            | "file_read"
+            | "file_write"
+            | "clipboard_get"
+            | "clipboard_set"
+            | "assist_get_info"
+            | "assist_manage"
+            | "device_power_action"
+    )
 }
 
 fn required_scope_for_tool(tool_name: &str) -> Option<&'static str> {
@@ -1065,45 +1148,58 @@ async fn handle_tools_call(
         }
     }
 
-    let (_, mut cancel_rx) = state.remote_sessions.register_or_touch(
-        state,
-        RemoteSessionCreate {
-            session_id: effective_session_id.clone(),
-            owner_user_id: verified.user_id,
-            controller_user_id: None,
-            controller_kind: RemoteControllerKind::AiMcp,
-            controller_name: verified.client_name.clone(),
-            controller_platform: "mcp".to_string(),
-            controller_id: verified.client_id.clone(),
-            target_node_id: target_node_opt.clone().unwrap_or_else(|| {
-                verified
-                    .allowed_node_ids
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "*".to_string())
-            }),
-            target_device_id: "mcp".to_string(),
-            mode: RemoteControlMode::Desktop,
-            active_tool: Some(tool_name.to_string()),
-            relay_mode: TailnetRelayMode::default(),
-            family_id: Some(verified.family_id.clone()),
-            temp_relay_token_hash: None,
-        },
-    );
-
-    if *cancel_rx.borrow() {
-        return jsonrpc_err(
-            StatusCode::GONE,
-            rpc_id,
-            -32001,
-            "Remote control session was terminated by host user kill-switch",
+    let track_remote_session = direct_connector_tool.is_none() && is_device_control_tool(tool_name);
+    let mut cancel_rx_opt = if track_remote_session {
+        let (_, cancel_rx) = state.remote_sessions.register_or_touch(
+            state,
+            RemoteSessionCreate {
+                session_id: effective_session_id.clone(),
+                owner_user_id: verified.user_id,
+                controller_user_id: None,
+                controller_kind: RemoteControllerKind::AiMcp,
+                controller_name: verified.client_name.clone(),
+                controller_platform: "mcp".to_string(),
+                controller_id: verified.client_id.clone(),
+                target_node_id: target_node_opt.clone().unwrap_or_else(|| {
+                    verified
+                        .allowed_node_ids
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "*".to_string())
+                }),
+                target_device_id: "mcp".to_string(),
+                mode: RemoteControlMode::Desktop,
+                active_tool: Some(tool_name.to_string()),
+                relay_mode: TailnetRelayMode::default(),
+                family_id: Some(verified.family_id.clone()),
+                temp_relay_token_hash: None,
+                token_expires_at_ms: None,
+                consent_status: Some("approved".to_string()),
+                permissions: None,
+            },
         );
-    }
+        if *cancel_rx.borrow() {
+            return jsonrpc_err(
+                StatusCode::GONE,
+                rpc_id,
+                -32001,
+                "Remote control session was terminated by host user kill-switch",
+            );
+        }
+        Some(cancel_rx)
+    } else {
+        None
+    };
 
     let exec_res = tokio::select! {
         biased;
-        changed = cancel_rx.changed() => {
-            let _ = changed;
+        _ = async {
+            if let Some(ref mut rx) = cancel_rx_opt {
+                let _ = rx.changed().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
             Err((
                 StatusCode::GONE,
                 -32001,
@@ -1136,9 +1232,11 @@ async fn handle_tools_call(
         } => res,
     };
 
-    state
-        .remote_sessions
-        .update_active_tool(state, &effective_session_id, None);
+    if track_remote_session {
+        state
+            .remote_sessions
+            .update_active_tool(state, &effective_session_id, None);
+    }
 
     match exec_res {
         Ok(call_result) => {
@@ -1209,14 +1307,23 @@ fn resolve_target_node_id(
         return Ok(nid.to_string());
     }
 
+    if verified.allowed_node_ids.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            -32003,
+            "No devices are authorized in this MCP token allowlist".to_string(),
+            "device_not_allowed",
+        ));
+    }
+
     if verified.allowed_node_ids.len() == 1 && verified.allowed_node_ids[0] != "*" {
         return Ok(verified.allowed_node_ids[0].clone());
     }
 
     let now_ms = Utc::now().timestamp_millis();
     let nodes = state
-        .db
-        .list_computer_nodes(verified.user_id, None, now_ms)
+        .computers
+        .list_nodes_with_presence(verified.user_id, None, now_ms)
         .unwrap_or_default()
         .into_iter()
         .filter(|n| is_node_allowed(verified, &n.node_id))
@@ -1237,11 +1344,121 @@ fn resolve_target_node_id(
     ))
 }
 
+fn resolve_allowed_assist_device_id(
+    state: &AppState,
+    verified: &McpVerifiedAccessToken,
+    args: &Value,
+    now_ms: i64,
+) -> std::result::Result<String, (StatusCode, i64, String, &'static str)> {
+    if verified.allowed_node_ids.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            -32003,
+            "No devices are authorized in this MCP token allowlist".to_string(),
+            "device_not_allowed",
+        ));
+    }
+
+    let nodes = state
+        .computers
+        .list_nodes_with_presence(verified.user_id, None, now_ms)
+        .unwrap_or_default();
+
+    if let Some(nid) = args
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_node_allowed(verified, nid) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                -32003,
+                format!("Device `{nid}` is not in the authorized device allowlist"),
+                "device_not_allowed",
+            ));
+        }
+        let dev = nodes
+            .iter()
+            .find(|n| n.node_id == nid)
+            .and_then(|n| n.device_id.clone())
+            .unwrap_or_else(|| nid.to_string());
+        return Ok(dev);
+    }
+
+    if let Some(dev) = args
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let matched_node_id = nodes
+            .iter()
+            .find(|n| n.device_id.as_deref() == Some(dev) || n.node_id == dev)
+            .map(|n| n.node_id.clone())
+            .unwrap_or_else(|| format!("local:{}:{dev}", verified.user_id));
+        if !is_node_allowed(verified, &matched_node_id) && !is_node_allowed(verified, dev) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                -32003,
+                format!("Device `{dev}` is not in the authorized device allowlist"),
+                "device_not_allowed",
+            ));
+        }
+        return Ok(dev.to_string());
+    }
+
+    if let Some(allowed_node) = nodes
+        .iter()
+        .find(|n| n.device_id.is_some() && is_node_allowed(verified, &n.node_id) && n.online)
+        .or_else(|| {
+            nodes
+                .iter()
+                .find(|n| n.device_id.is_some() && is_node_allowed(verified, &n.node_id))
+        })
+    {
+        return Ok(allowed_node
+            .device_id
+            .clone()
+            .unwrap_or_else(|| "default".to_string()));
+    }
+
+    if verified.allowed_node_ids.iter().any(|a| a == "*") {
+        return Ok("default".to_string());
+    }
+
+    Err((
+        StatusCode::FORBIDDEN,
+        -32003,
+        "Target assist device is not in the authorized device allowlist".to_string(),
+        "device_not_allowed",
+    ))
+}
+
 async fn run_device_op(
     state: &Arc<AppState>,
     verified: &McpVerifiedAccessToken,
     args: &Value,
     op: RemoteComputerOp,
+) -> std::result::Result<(String, Value), (StatusCode, i64, String, &'static str)> {
+    run_device_op_inner(state, verified, args, op, true).await
+}
+
+async fn run_device_op_enforcing_host_policy(
+    state: &Arc<AppState>,
+    verified: &McpVerifiedAccessToken,
+    args: &Value,
+    op: RemoteComputerOp,
+) -> std::result::Result<(String, Value), (StatusCode, i64, String, &'static str)> {
+    run_device_op_inner(state, verified, args, op, false).await
+}
+
+async fn run_device_op_inner(
+    state: &Arc<AppState>,
+    verified: &McpVerifiedAccessToken,
+    args: &Value,
+    op: RemoteComputerOp,
+    preauthorized: bool,
 ) -> std::result::Result<(String, Value), (StatusCode, i64, String, &'static str)> {
     let node_id = resolve_target_node_id(state, verified, args)?;
     let req = RemoteComputerCommandRequest {
@@ -1252,18 +1469,25 @@ async fn run_device_op(
         operation: op,
     };
 
-    let res = state
-        .computers
-        .execute_remote_command_preauthorized(verified.user_id, req, None)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::OK,
-                -32000,
-                format!("Device command failed: {e}"),
-                "device_command_error",
-            )
-        })?;
+    let exec_res = if preauthorized {
+        state
+            .computers
+            .execute_remote_command_preauthorized(verified.user_id, req, None)
+            .await
+    } else {
+        state
+            .computers
+            .execute_remote_command(verified.user_id, req, None)
+            .await
+    };
+    let res = exec_res.map_err(|e| {
+        (
+            StatusCode::OK,
+            -32000,
+            format!("Device command failed: {e}"),
+            "device_command_error",
+        )
+    })?;
     let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
     Ok((node_id, val))
 }
@@ -1308,8 +1532,8 @@ async fn execute_mcp_tool(
     match tool_name {
         "list_devices" => {
             let nodes = state
-                .db
-                .list_computer_nodes(verified.user_id, None, now_ms)
+                .computers
+                .list_nodes_with_presence(verified.user_id, None, now_ms)
                 .map_err(|e| {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1326,8 +1550,8 @@ async fn execute_mcp_tool(
         "get_device_status" => {
             let node_id = resolve_target_node_id(state, verified, args)?;
             let node = state
-                .db
-                .list_computer_nodes(verified.user_id, None, now_ms)
+                .computers
+                .list_nodes_with_presence(verified.user_id, None, now_ms)
                 .unwrap_or_default()
                 .into_iter()
                 .find(|n| n.node_id == node_id);
@@ -1559,7 +1783,7 @@ async fn execute_mcp_tool(
                 verified,
                 args,
                 RemoteComputerOp::TerminalOp {
-                    op: "open".to_string(),
+                    op: "new".to_string(),
                     session_name,
                     shell: args
                         .get("shell")
@@ -1803,15 +2027,10 @@ async fn execute_mcp_tool(
             Ok(text_tool_result(&val))
         }
         "assist_get_info" => {
-            let dev = args
-                .get("device_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default");
+            let dev = resolve_allowed_assist_device_id(state, verified, args, now_ms)?;
             let rec = state
                 .db
-                .get_or_init_assist_device(verified.user_id, dev, now_ms)
+                .get_or_init_assist_device(verified.user_id, &dev, now_ms)
                 .map_err(|e| {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1831,12 +2050,7 @@ async fn execute_mcp_tool(
         }
         "assist_manage" => {
             let action = extract_arg_str(args, "action")?;
-            let dev = args
-                .get("device_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default");
+            let dev = resolve_allowed_assist_device_id(state, verified, args, now_ms)?;
             let rec = match action.as_str() {
                 "allow" => {
                     let allow = args
@@ -1852,7 +2066,7 @@ async fn execute_mcp_tool(
                         })?;
                     state
                         .db
-                        .set_assist_allow(verified.user_id, dev, allow, now_ms)
+                        .set_assist_allow(verified.user_id, &dev, allow, now_ms)
                         .map_err(|e| {
                             (
                                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1864,7 +2078,7 @@ async fn execute_mcp_tool(
                 }
                 "reset_code" => state
                     .db
-                    .reset_assist_temp_code(verified.user_id, dev, now_ms)
+                    .reset_assist_temp_code(verified.user_id, &dev, now_ms)
                     .map_err(|e| {
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1885,7 +2099,7 @@ async fn execute_mcp_tool(
                     }
                     state
                         .db
-                        .set_assist_custom_code(verified.user_id, dev, &code, now_ms)
+                        .set_assist_custom_code(verified.user_id, &dev, &code, now_ms)
                         .map_err(|e| {
                             (
                                 StatusCode::BAD_REQUEST,
@@ -1938,7 +2152,9 @@ async fn execute_mcp_tool(
                     ));
                 }
             };
-            let (_, val) = run_device_op(
+            // NEVER let an LLM-supplied `confirm: true` bypass the target device's host approval
+            // policy (`AskEveryTime` / ACL). Always route through non-preauthorized execution.
+            let (_, val) = run_device_op_enforcing_host_policy(
                 state,
                 verified,
                 args,

@@ -170,6 +170,11 @@ impl DesktopLocalIpcHandler {
             relay_mode: TailnetRelayMode::DirectUdp,
             rtt_ms: Some(1),
             fps: None,
+            bitrate_kbps: None,
+            packet_loss_pct: None,
+            codec: None,
+            consent_status: None,
+            permissions: None,
         });
         let _ephemeral_guard = EphemeralSessionGuard {
             hub: &self.engine.hub,

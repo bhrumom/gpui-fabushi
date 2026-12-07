@@ -21,8 +21,10 @@ use zeroize::Zeroizing;
 
 pub const DEFAULT_SANDBOX_NODE_ID: &str = "sandbox:default";
 pub const LOCAL_NODE_HEARTBEAT_TTL_MS: i64 = 60_000;
-const COMPUTER_SECRET_ENV: &str = "GPUI_COMPUTER_SECRET_KEY";
-const COMPUTER_SECRET_FALLBACK: &[u8] = b"gpui-telegram-server-computer-control-fallback-key-v1";
+pub const MAX_THUMBNAIL_DATA_URL_BYTES: usize = 256 * 1024;
+const FABUSHI_COMPUTER_SECRET_ENV: &str = "FABUSHI_COMPUTER_SECRET_KEY";
+const LEGACY_COMPUTER_SECRET_ENV: &str = "GPUI_COMPUTER_SECRET_KEY";
+const COMPUTER_MASTER_KEY_FILENAME: &str = "computer_master.key";
 const COMPUTER_HKDF_INFO: &[u8] = b"gpui-telegram-computer-node-secret-v1";
 
 pub const MIGRATION_V28_COMPUTER_CONTROL: &str = r#"
@@ -94,6 +96,28 @@ ALTER TABLE computer_nodes ADD COLUMN disco_public_key TEXT;
 ALTER TABLE computer_nodes ADD COLUMN endpoints_json TEXT NOT NULL DEFAULT '[]';
 "#;
 
+pub const MIGRATION_V58_REMOTE_CONTROL_PRO: &str = r#"
+ALTER TABLE computer_nodes ADD COLUMN hardware_fingerprint TEXT;
+ALTER TABLE computer_nodes ADD COLUMN app_version TEXT NOT NULL DEFAULT '';
+ALTER TABLE computer_nodes ADD COLUMN capabilities_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE computer_nodes ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE computer_nodes ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE computer_nodes ADD COLUMN wol_mac_address TEXT;
+ALTER TABLE computer_nodes ADD COLUMN last_test_ok INTEGER;
+ALTER TABLE computer_nodes ADD COLUMN last_test_at_ms INTEGER;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_computer_nodes_owner_tailnet_ip
+    ON computer_nodes(owner_user_id, tailnet_ip)
+    WHERE tailnet_ip IS NOT NULL AND tailnet_ip != '';
+ALTER TABLE remote_assist_devices ADD COLUMN code_salt TEXT;
+ALTER TABLE remote_sessions ADD COLUMN consent_status TEXT NOT NULL DEFAULT 'approved';
+ALTER TABLE remote_sessions ADD COLUMN permissions_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE remote_sessions ADD COLUMN bitrate_kbps INTEGER;
+ALTER TABLE remote_sessions ADD COLUMN packet_loss_pct REAL;
+ALTER TABLE remote_sessions ADD COLUMN codec TEXT;
+ALTER TABLE remote_sessions ADD COLUMN token_expires_at_ms INTEGER;
+ALTER TABLE remote_sessions ADD COLUMN family_id TEXT;
+"#;
+
 /// Allocates a deterministic collision-free RFC 6598 CGNAT IPv4 address (`100.<64..=127>.<0..=255>.<1..=254>`).
 pub fn allocate_tailnet_ipv4(
     owner_user_id: u64,
@@ -161,11 +185,155 @@ pub struct ComputerAuditRecord {
     pub created_at_ms: i64,
 }
 
-pub fn resolve_computer_master_key() -> Zeroizing<Vec<u8>> {
-    match std::env::var(COMPUTER_SECRET_ENV) {
-        Ok(raw) if !raw.trim().is_empty() => Zeroizing::new(raw.into_bytes()),
-        _ => Zeroizing::new(COMPUTER_SECRET_FALLBACK.to_vec()),
+fn default_master_key_dir() -> Option<std::path::PathBuf> {
+    if let Ok(home) = std::env::var("FABUSHI_HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
     }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed).join(".fabushi"));
+        }
+    }
+    None
+}
+
+fn load_or_create_master_key_file(dir: &std::path::Path) -> Result<Zeroizing<Vec<u8>>> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        TelegramError::Internal(format!(
+            "Failed to create master key directory `{}`: {e}",
+            dir.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let key_path = dir.join(COMPUTER_MASTER_KEY_FILENAME);
+    if key_path.exists() {
+        let raw = std::fs::read(&key_path).map_err(|e| {
+            TelegramError::Internal(format!(
+                "Failed to read master key file `{}`: {e}",
+                key_path.display()
+            ))
+        })?;
+        let trimmed: Vec<u8> = raw
+            .iter()
+            .copied()
+            .skip_while(|b| b.is_ascii_whitespace())
+            .collect();
+        if trimmed.len() >= 16 {
+            return Ok(Zeroizing::new(trimmed));
+        }
+        return Err(TelegramError::Internal(format!(
+            "Master key file `{}` is corrupted or too short (< 16 bytes)",
+            key_path.display()
+        )));
+    }
+
+    let mut fresh = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut *fresh).map_err(|e| {
+        TelegramError::Internal(format!(
+            "CSPRNG failed while generating computer master key: {e}"
+        ))
+    })?;
+    let mut hex_key = Zeroizing::new(String::with_capacity(64));
+    for b in fresh.iter() {
+        hex_key.push_str(&format!("{b:02x}"));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&key_path) {
+        Ok(mut f) => {
+            f.write_all(hex_key.as_bytes()).map_err(|e| {
+                TelegramError::Internal(format!(
+                    "Failed to write master key file `{}`: {e}",
+                    key_path.display()
+                ))
+            })?;
+            let _ = f.sync_all();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+            }
+            Ok(Zeroizing::new(hex_key.as_bytes().to_vec()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let raw = std::fs::read(&key_path).map_err(|read_err| {
+                TelegramError::Internal(format!(
+                    "Failed to read concurrently created master key `{}`: {read_err}",
+                    key_path.display()
+                ))
+            })?;
+            if raw.len() < 16 {
+                return Err(TelegramError::Internal(
+                    "Concurrently created master key file is too short".into(),
+                ));
+            }
+            Ok(Zeroizing::new(raw))
+        }
+        Err(e) => Err(TelegramError::Internal(format!(
+            "Failed to create 0600 master key file `{}`: {e}",
+            key_path.display()
+        ))),
+    }
+}
+
+/// Fail-closed master key resolution:
+/// 1. `FABUSHI_COMPUTER_SECRET_KEY` (canonical)
+/// 2. `GPUI_COMPUTER_SECRET_KEY` (read-only legacy fallback)
+/// 3. Auto-load / persist a `0600` random key file in `data_dir` (or `$FABUSHI_HOME` / `~/.fabushi`).
+/// Never falls back to a public hardcoded constant in production.
+pub fn resolve_computer_master_key_strict(
+    data_dir: Option<&std::path::Path>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if let Ok(raw) = std::env::var(FABUSHI_COMPUTER_SECRET_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(Zeroizing::new(trimmed.as_bytes().to_vec()));
+        }
+    }
+    if let Ok(raw) = std::env::var(LEGACY_COMPUTER_SECRET_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(Zeroizing::new(trimmed.as_bytes().to_vec()));
+        }
+    }
+    if let Some(dir) = data_dir {
+        return load_or_create_master_key_file(dir);
+    }
+    if let Some(dir) = default_master_key_dir() {
+        return load_or_create_master_key_file(&dir);
+    }
+    #[cfg(test)]
+    {
+        return Ok(Zeroizing::new(
+            b"fabushi-unit-test-only-computer-master-key-v1".to_vec(),
+        ));
+    }
+    #[cfg(not(test))]
+    Err(TelegramError::Internal(
+        "Missing FABUSHI_COMPUTER_SECRET_KEY and no writable data directory for 0600 master key file"
+            .to_string(),
+    ))
+}
+
+pub fn resolve_computer_master_key() -> Zeroizing<Vec<u8>> {
+    resolve_computer_master_key_strict(None).expect(
+        "Failed to resolve computer master encryption key (set FABUSHI_COMPUTER_SECRET_KEY or ensure writable FABUSHI_HOME)",
+    )
 }
 
 fn derive_owner_key(master_secret: &[u8], owner_user_id: u64) -> Result<Zeroizing<[u8; 32]>> {
@@ -291,7 +459,7 @@ pub fn default_virtual_sandbox_dto(
         node_id: DEFAULT_SANDBOX_NODE_ID.to_string(),
         owner_user_id,
         kind: ComputerNodeKind::CloudSandbox,
-        display_name: "免费云端沙箱 (Free Sandbox)".to_string(),
+        display_name: "Fabushi Cloud Sandbox".to_string(),
         ip_address: "127.0.0.1".to_string(),
         host: Some("sandbox.local".to_string()),
         ssh_port: None,
@@ -318,6 +486,17 @@ pub fn default_virtual_sandbox_dto(
         bound_bot_ids,
         last_seen_ms: now_ms,
         latest_frame_data_url: None,
+        tailnet_ip: None,
+        derp_connected: false,
+        relay_mode: Some("local_sandbox".to_string()),
+        latency_ms: Some(0),
+        app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        capabilities: vec!["files".to_string()],
+        active_session_count: 0,
+        hardware_fingerprint: None,
+        is_favorite: false,
+        tags: vec!["sandbox".to_string()],
+        wol_mac_address: None,
     }
 }
 
@@ -349,6 +528,14 @@ struct RawComputerNodeRow {
     node_public_key: Option<String>,
     disco_public_key: Option<String>,
     endpoints_json: String,
+    hardware_fingerprint: Option<String>,
+    app_version: String,
+    capabilities_json: String,
+    tags_json: String,
+    is_favorite: bool,
+    wol_mac_address: Option<String>,
+    last_test_ok: Option<bool>,
+    last_test_at_ms: Option<i64>,
 }
 
 impl RawComputerNodeRow {
@@ -382,6 +569,18 @@ impl RawComputerNodeRow {
             endpoints_json: row
                 .get::<_, Option<String>>(25)?
                 .unwrap_or_else(|| "[]".to_string()),
+            hardware_fingerprint: row.get(26)?,
+            app_version: row.get::<_, Option<String>>(27)?.unwrap_or_default(),
+            capabilities_json: row
+                .get::<_, Option<String>>(28)?
+                .unwrap_or_else(|| "[]".to_string()),
+            tags_json: row
+                .get::<_, Option<String>>(29)?
+                .unwrap_or_else(|| "[]".to_string()),
+            is_favorite: row.get::<_, Option<i64>>(30)?.unwrap_or(0) != 0,
+            wol_mac_address: row.get(31)?,
+            last_test_ok: row.get::<_, Option<i64>>(32)?.map(|v| v != 0),
+            last_test_at_ms: row.get(33)?,
         })
     }
 
@@ -417,7 +616,9 @@ impl RawComputerNodeRow {
                     && now_ms.saturating_sub(self.last_seen_ms) < LOCAL_NODE_HEARTBEAT_TTL_MS
             }
             ComputerNodeKind::CloudSandbox => true,
-            ComputerNodeKind::CloudServer => self.last_seen_ms > 0 || has_saved_credential,
+            // CloudServer online state reflects actual verified reachability (`last_test_ok`),
+            // never merely having a saved credential.
+            ComputerNodeKind::CloudServer => self.last_test_ok == Some(true),
         };
         let bound_bot_ids = bound_bot_ids_map
             .get(&external_node_id)
@@ -440,13 +641,55 @@ impl RawComputerNodeRow {
         } else {
             self.workdir
         };
+        let tailnet_ip = self
+            .tailnet_ip
+            .clone()
+            .map(|ip| ip.trim().to_string())
+            .filter(|ip| !ip.is_empty());
         let host = if kind == ComputerNodeKind::LocalDevice {
             self.host
                 .filter(|h| !h.trim().is_empty())
-                .or_else(|| self.tailnet_ip.clone().filter(|ip| !ip.trim().is_empty()))
+                .or_else(|| tailnet_ip.clone())
         } else {
             self.host
         };
+        let latest_frame_data_url = self
+            .latest_frame_data_url
+            .filter(|f| f.len() <= MAX_THUMBNAIL_DATA_URL_BYTES);
+        let capabilities: Vec<String> =
+            serde_json::from_str(&self.capabilities_json).unwrap_or_default();
+        let tags: Vec<String> = serde_json::from_str(&self.tags_json).unwrap_or_default();
+        let app_version = {
+            let trimmed = self.app_version.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let relay_mode = match kind {
+            ComputerNodeKind::LocalDevice => {
+                if online {
+                    Some(TailnetRelayMode::HttpFallback.as_str().to_string())
+                } else {
+                    Some(TailnetRelayMode::Offline.as_str().to_string())
+                }
+            }
+            ComputerNodeKind::CloudSandbox => Some("local_sandbox".to_string()),
+            ComputerNodeKind::CloudServer => {
+                if online {
+                    Some(
+                        auth_method
+                            .map(|m| m.as_str())
+                            .unwrap_or("cloud")
+                            .to_string(),
+                    )
+                } else {
+                    Some(TailnetRelayMode::Offline.as_str().to_string())
+                }
+            }
+        };
+        let _ = self.last_test_at_ms;
 
         ComputerNodeSecretRecord {
             dto: ComputerNodeDto {
@@ -472,7 +715,18 @@ impl RawComputerNodeRow {
                 authorized_controllers,
                 bound_bot_ids,
                 last_seen_ms,
-                latest_frame_data_url: self.latest_frame_data_url,
+                latest_frame_data_url,
+                tailnet_ip,
+                derp_connected: false,
+                relay_mode,
+                latency_ms: None,
+                app_version,
+                capabilities,
+                active_session_count: 0,
+                hardware_fingerprint: self.hardware_fingerprint,
+                is_favorite: self.is_favorite,
+                tags,
+                wol_mac_address: self.wol_mac_address,
             },
             encrypted_secret: self.encrypted_secret,
             secret_nonce: self.secret_nonce,
@@ -538,8 +792,45 @@ const SELECT_NODE_COLS: &str = r#"
     ssh_username, auth_method, agent_endpoint_url, workdir, encrypted_secret,
     secret_nonce, os_name, resolution, device_id, run_policy,
     authorized_controllers_json, last_seen_ms, latest_frame_data_url, created_at_ms,
-    tailnet_ip, machine_public_key, node_public_key, disco_public_key, endpoints_json
+    tailnet_ip, machine_public_key, node_public_key, disco_public_key, endpoints_json,
+    hardware_fingerprint, app_version, capabilities_json, tags_json, is_favorite,
+    wol_mac_address, last_test_ok, last_test_at_ms
 "#;
+
+fn load_existing_tailnet_ips_in_tx(
+    conn: &rusqlite::Connection,
+    owner_user_id: u64,
+) -> Result<HashMap<String, String>> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT node_id, device_id, machine_public_key, tailnet_ip
+            FROM computer_nodes
+            WHERE owner_user_id = ?1
+              AND tailnet_ip IS NOT NULL
+              AND tailnet_ip != ''
+            "#,
+        )
+        .map_db()?;
+    let mut rows = stmt.query(params![owner_user_id as i64]).map_db()?;
+    let mut map = HashMap::new();
+    while let Some(row) = rows.next().map_db()? {
+        let nid: String = row.get(0).map_db()?;
+        let dev_id: Option<String> = row.get(1).map_db()?;
+        let mkey: Option<String> = row.get(2).map_db()?;
+        let tip: String = row.get(3).map_db()?;
+        if !tip.trim().is_empty() {
+            map.insert(nid, tip.clone());
+            if let Some(d) = dev_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                map.insert(d, tip.clone());
+            }
+            if let Some(k) = mkey.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                map.insert(k, tip);
+            }
+        }
+    }
+    Ok(map)
+}
 
 impl ServerDatabase {
     fn load_bound_bot_ids_map(&self, owner_user_id: u64) -> Result<HashMap<String, Vec<u64>>> {
@@ -685,27 +976,55 @@ impl ServerDatabase {
             .map(|rec| rec.dto))
     }
 
-    fn load_existing_tailnet_ips(&self, owner_user_id: u64) -> Result<HashMap<String, String>> {
+    pub fn get_computer_node_by_device_id(
+        &self,
+        owner_user_id: u64,
+        device_id: &str,
+        current_device_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<ComputerNodeDto>> {
+        let dev = device_id.trim();
+        if dev.is_empty() {
+            return Ok(None);
+        }
+        let bound_map = self.load_bound_bot_ids_map(owner_user_id)?;
+        let raw = self.pool.with_reader(|conn| {
+            let sql = format!(
+                "SELECT {SELECT_NODE_COLS} FROM computer_nodes WHERE owner_user_id = ?1 AND device_id = ?2 LIMIT 1"
+            );
+            conn.query_row(&sql, params![owner_user_id as i64, dev], RawComputerNodeRow::from_row)
+                .optional()
+                .map_db()
+        })?;
+        Ok(raw.map(|r| {
+            r.into_secret_record(owner_user_id, current_device_id, &bound_map, now_ms)
+                .dto
+        }))
+    }
+
+    /// Returns the pinned `machine_public_key` for `(owner_user_id, device_id)` if already set.
+    pub fn get_pinned_machine_public_key(
+        &self,
+        owner_user_id: u64,
+        device_id: &str,
+    ) -> Result<Option<String>> {
+        let dev = device_id.trim();
+        if dev.is_empty() {
+            return Ok(None);
+        }
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    r#"
-                    SELECT node_id, tailnet_ip
-                    FROM computer_nodes
-                    WHERE owner_user_id = ?1
-                      AND tailnet_ip IS NOT NULL
-                      AND tailnet_ip != ''
-                    "#,
+            let key: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT machine_public_key FROM computer_nodes WHERE owner_user_id = ?1 AND device_id = ?2 LIMIT 1",
+                    params![owner_user_id as i64, dev],
+                    |r| r.get(0),
                 )
+                .optional()
                 .map_db()?;
-            let mut rows = stmt.query(params![owner_user_id as i64]).map_db()?;
-            let mut map = HashMap::new();
-            while let Some(row) = rows.next().map_db()? {
-                let nid: String = row.get(0).map_db()?;
-                let tip: String = row.get(1).map_db()?;
-                map.insert(nid, tip);
-            }
-            Ok(map)
+            Ok(key
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()))
         })
     }
 
@@ -731,28 +1050,29 @@ impl ServerDatabase {
         let os_name = req.os_name.trim().to_string();
         let resolution = req.resolution.trim().to_string();
 
-        let existing_row: Option<(String, Option<String>)> = self.pool.with_reader(|conn| {
-            conn.query_row(
-                "SELECT node_id, tailnet_ip FROM computer_nodes WHERE owner_user_id = ?1 AND device_id = ?2 LIMIT 1",
-                params![owner_user_id as i64, device_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional().map_db()
-        })?;
+        let node_id = self.pool.with_transaction(|tx| {
+            let existing_row: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT node_id, tailnet_ip FROM computer_nodes WHERE owner_user_id = ?1 AND device_id = ?2 LIMIT 1",
+                    params![owner_user_id as i64, device_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_db()?;
 
-        let (node_id, existing_tailnet_ip) = match existing_row {
-            Some((nid, tip)) => (nid, tip.filter(|s| !s.trim().is_empty())),
-            None => (format!("local:{owner_user_id}:{device_id}"), None),
-        };
-        let tailnet_ip = match existing_tailnet_ip {
-            Some(ip) => ip,
-            None => {
-                let existing_ips = self.load_existing_tailnet_ips(owner_user_id)?;
-                allocate_tailnet_ipv4(owner_user_id, device_id, &existing_ips)
-            }
-        };
+            let (node_id, existing_tailnet_ip) = match existing_row {
+                Some((nid, tip)) => (nid, tip.filter(|s| !s.trim().is_empty())),
+                None => (format!("local:{owner_user_id}:{device_id}"), None),
+            };
+            let tailnet_ip = match existing_tailnet_ip {
+                Some(ip) => ip,
+                None => {
+                    let existing_ips = load_existing_tailnet_ips_in_tx(tx, owner_user_id)?;
+                    allocate_tailnet_ipv4(owner_user_id, device_id, &existing_ips)
+                }
+            };
 
-        self.pool.with_conn(|conn| {
-            conn.execute(
+            tx.execute(
                 r#"
                 INSERT INTO computer_nodes (
                     node_id, owner_user_id, kind, display_name, ip_address, host,
@@ -782,8 +1102,9 @@ impl ServerDatabase {
                     device_id,
                     now_ms,
                 ],
-            ).map_db()?;
-            Ok(())
+            )
+            .map_db()?;
+            Ok(node_id)
         })?;
 
         self.get_computer_node(owner_user_id, &node_id, Some(device_id), now_ms)?
@@ -794,6 +1115,16 @@ impl ServerDatabase {
         &self,
         owner_user_id: u64,
         req: &TailnetRegisterRequest,
+        now_ms: i64,
+    ) -> Result<TailnetPeerDescriptor> {
+        self.upsert_tailnet_computer_node_with_fingerprint(owner_user_id, req, None, now_ms)
+    }
+
+    pub fn upsert_tailnet_computer_node_with_fingerprint(
+        &self,
+        owner_user_id: u64,
+        req: &TailnetRegisterRequest,
+        hardware_fingerprint: Option<&str>,
         now_ms: i64,
     ) -> Result<TailnetPeerDescriptor> {
         let device_id = req.device_id.trim();
@@ -815,45 +1146,140 @@ impl ServerDatabase {
         let node_key = req.node_public_key.trim().to_string();
         let disco_key = req.disco_public_key.trim().to_string();
         let endpoints_json = serde_json::to_string(&req.endpoints)?;
+        let hw_fp = hardware_fingerprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
-        let existing_row: Option<(String, Option<String>)> = self.pool.with_reader(|conn| {
-            conn.query_row(
-                "SELECT node_id, tailnet_ip FROM computer_nodes WHERE owner_user_id = ?1 AND device_id = ?2 LIMIT 1",
-                params![owner_user_id as i64, device_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional().map_db()
-        })?;
+        let node_id = self.pool.with_transaction(|tx| {
+            // Step 1: Primary lookup by exact verified `(owner_user_id, device_id)`.
+            let existing_by_dev: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT node_id, tailnet_ip FROM computer_nodes WHERE owner_user_id = ?1 AND device_id = ?2 LIMIT 1",
+                    params![owner_user_id as i64, device_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_db()?;
 
-        let (node_id, existing_tailnet_ip) = match existing_row {
-            Some((nid, tip)) => (nid, tip.filter(|s| !s.trim().is_empty())),
-            None => (format!("local:{owner_user_id}:{device_id}"), None),
-        };
-        let tailnet_ip = match existing_tailnet_ip {
-            Some(ip) => ip,
-            None => {
-                let existing_ips = self.load_existing_tailnet_ips(owner_user_id)?;
-                let seed = if !machine_key.is_empty() {
-                    machine_key.as_str()
+            // Step 2: Safe verified-identity dedup ONLY by matching `machine_public_key` or
+            // `hardware_fingerprint` (NEVER by `os_name`, `display_name`, or `ip_address`!).
+            let matched_dup: Option<(String, Option<String>, String, String, String, i64, Option<String>)> =
+                if existing_by_dev.is_none() {
+                    if !machine_key.is_empty() {
+                        tx.query_row(
+                            r#"
+                            SELECT node_id, tailnet_ip, run_policy, authorized_controllers_json,
+                                   tags_json, is_favorite, wol_mac_address
+                            FROM computer_nodes
+                            WHERE owner_user_id = ?1
+                              AND kind = 'local_device'
+                              AND machine_public_key = ?2
+                            LIMIT 1
+                            "#,
+                            params![owner_user_id as i64, &machine_key],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                        )
+                        .optional()
+                        .map_db()?
+                    } else if let Some(ref fp) = hw_fp {
+                        tx.query_row(
+                            r#"
+                            SELECT node_id, tailnet_ip, run_policy, authorized_controllers_json,
+                                   tags_json, is_favorite, wol_mac_address
+                            FROM computer_nodes
+                            WHERE owner_user_id = ?1
+                              AND kind = 'local_device'
+                              AND hardware_fingerprint = ?2
+                              AND (machine_public_key IS NULL OR machine_public_key = '')
+                            LIMIT 1
+                            "#,
+                            params![owner_user_id as i64, fp],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                        )
+                        .optional()
+                        .map_db()?
+                    } else {
+                        None
+                    }
                 } else {
-                    device_id
+                    None
                 };
-                allocate_tailnet_ipv4(owner_user_id, seed, &existing_ips)
-            }
-        };
 
-        self.pool.with_conn(|conn| {
-            conn.execute(
+            let canonical_node_id = match existing_by_dev {
+                Some((ref nid, _)) => nid.clone(),
+                None => format!("local:{owner_user_id}:{device_id}"),
+            };
+
+            let mut preserved_policy = "ask_every_time".to_string();
+            let mut preserved_controllers = "[]".to_string();
+            let mut preserved_tags = "[]".to_string();
+            let mut preserved_fav = 0i64;
+            let mut preserved_wol: Option<String> = None;
+
+            let existing_tailnet_ip = if let Some((_, tip)) = existing_by_dev {
+                tip.filter(|s| !s.trim().is_empty())
+            } else if let Some((
+                old_nid,
+                old_tip,
+                old_policy,
+                old_ctrl,
+                old_tags,
+                old_fav,
+                old_wol,
+            )) = matched_dup
+            {
+                preserved_policy = old_policy;
+                preserved_controllers = old_ctrl;
+                preserved_tags = old_tags;
+                preserved_fav = old_fav;
+                preserved_wol = old_wol;
+                if old_nid != canonical_node_id {
+                    // Migrate bot binding and remove superseded duplicate row before inserting
+                    // so the unique tailnet_ip index stays satisfied cleanly.
+                    tx.execute(
+                        "UPDATE bot_computer_configs SET bound_node_id = ?1, updated_at_ms = ?2 WHERE owner_user_id = ?3 AND bound_node_id = ?4",
+                        params![&canonical_node_id, now_ms, owner_user_id as i64, &old_nid],
+                    )
+                    .map_db()?;
+                    tx.execute(
+                        "DELETE FROM computer_nodes WHERE owner_user_id = ?1 AND node_id = ?2",
+                        params![owner_user_id as i64, &old_nid],
+                    )
+                    .map_db()?;
+                }
+                old_tip.filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+
+            let tailnet_ip = match existing_tailnet_ip {
+                Some(ip) => ip,
+                None => {
+                    let existing_ips = load_existing_tailnet_ips_in_tx(tx, owner_user_id)?;
+                    let seed = if !machine_key.is_empty() {
+                        machine_key.as_str()
+                    } else {
+                        device_id
+                    };
+                    allocate_tailnet_ipv4(owner_user_id, seed, &existing_ips)
+                }
+            };
+
+            tx.execute(
                 r#"
                 INSERT INTO computer_nodes (
                     node_id, owner_user_id, kind, display_name, ip_address, host,
                     os_name, resolution, device_id, run_policy,
                     authorized_controllers_json, last_seen_ms, created_at_ms, updated_at_ms,
-                    tailnet_ip, machine_public_key, node_public_key, disco_public_key, endpoints_json
+                    tailnet_ip, machine_public_key, node_public_key, disco_public_key, endpoints_json,
+                    hardware_fingerprint, tags_json, is_favorite, wol_mac_address
                 ) VALUES (
                     ?1, ?2, 'local_device', ?3, ?4, ?5,
-                    ?6, ?7, ?8, 'ask_every_time',
-                    '[]', ?9, ?9, ?9,
-                    ?5, ?10, ?11, ?12, ?13
+                    ?6, ?7, ?8, ?14,
+                    ?15, ?9, ?9, ?9,
+                    ?5, ?10, ?11, ?12, ?13,
+                    ?16, ?17, ?18, ?19
                 )
                 ON CONFLICT(node_id) DO UPDATE SET
                     display_name = excluded.display_name,
@@ -865,13 +1291,14 @@ impl ServerDatabase {
                     last_seen_ms = excluded.last_seen_ms,
                     updated_at_ms = excluded.updated_at_ms,
                     tailnet_ip = excluded.tailnet_ip,
-                    machine_public_key = excluded.machine_public_key,
-                    node_public_key = excluded.node_public_key,
-                    disco_public_key = excluded.disco_public_key,
-                    endpoints_json = excluded.endpoints_json
+                    machine_public_key = COALESCE(NULLIF(excluded.machine_public_key, ''), computer_nodes.machine_public_key),
+                    node_public_key = COALESCE(NULLIF(excluded.node_public_key, ''), computer_nodes.node_public_key),
+                    disco_public_key = COALESCE(NULLIF(excluded.disco_public_key, ''), computer_nodes.disco_public_key),
+                    endpoints_json = excluded.endpoints_json,
+                    hardware_fingerprint = COALESCE(NULLIF(excluded.hardware_fingerprint, ''), computer_nodes.hardware_fingerprint)
                 "#,
                 params![
-                    &node_id,
+                    &canonical_node_id,
                     owner_user_id as i64,
                     &display_name,
                     &lan_ip,
@@ -884,48 +1311,49 @@ impl ServerDatabase {
                     &node_key,
                     &disco_key,
                     &endpoints_json,
+                    &preserved_policy,
+                    &preserved_controllers,
+                    hw_fp.as_deref(),
+                    &preserved_tags,
+                    preserved_fav,
+                    preserved_wol.as_deref(),
                 ],
-            ).map_db()?;
+            )
+            .map_db()?;
 
-            conn.execute(
-                r#"
-                UPDATE bot_computer_configs
-                SET bound_node_id = NULL, updated_at_ms = ?3
-                WHERE owner_user_id = ?1
-                  AND bound_node_id IN (
-                      SELECT node_id FROM computer_nodes
-                      WHERE owner_user_id = ?1
-                        AND kind = 'local_device'
-                        AND node_id != ?2
-                        AND (machine_public_key IS NULL OR machine_public_key = '')
-                        AND (?3 - last_seen_ms) >= 60000
-                        AND (
-                            (?4 != '' AND (ip_address = ?4 OR display_name = ?4))
-                            OR (?5 != '' AND display_name = ?5)
-                            OR (?6 != '' AND os_name = ?6)
-                        )
-                  )
-                "#,
-                params![owner_user_id as i64, &node_id, now_ms, &lan_ip, &display_name, &os_name],
-            ).map_db()?;
+            // Also clean up any other stale duplicate rows sharing the EXACT SAME non-empty
+            // verified `machine_public_key` for this user.
+            if !machine_key.is_empty() {
+                tx.execute(
+                    r#"
+                    UPDATE bot_computer_configs
+                    SET bound_node_id = ?2, updated_at_ms = ?3
+                    WHERE owner_user_id = ?1
+                      AND bound_node_id IN (
+                          SELECT node_id FROM computer_nodes
+                          WHERE owner_user_id = ?1
+                            AND kind = 'local_device'
+                            AND node_id != ?2
+                            AND machine_public_key = ?4
+                      )
+                    "#,
+                    params![owner_user_id as i64, &canonical_node_id, now_ms, &machine_key],
+                )
+                .map_db()?;
+                tx.execute(
+                    r#"
+                    DELETE FROM computer_nodes
+                    WHERE owner_user_id = ?1
+                      AND kind = 'local_device'
+                      AND node_id != ?2
+                      AND machine_public_key = ?3
+                    "#,
+                    params![owner_user_id as i64, &canonical_node_id, &machine_key],
+                )
+                .map_db()?;
+            }
 
-            conn.execute(
-                r#"
-                DELETE FROM computer_nodes
-                WHERE owner_user_id = ?1
-                  AND kind = 'local_device'
-                  AND node_id != ?2
-                  AND (machine_public_key IS NULL OR machine_public_key = '')
-                  AND (?3 - last_seen_ms) >= 60000
-                  AND (
-                      (?4 != '' AND (ip_address = ?4 OR display_name = ?4))
-                      OR (?5 != '' AND display_name = ?5)
-                      OR (?6 != '' AND os_name = ?6)
-                  )
-                "#,
-                params![owner_user_id as i64, &node_id, now_ms, &lan_ip, &display_name, &os_name],
-            ).map_db()?;
-            Ok(())
+            Ok(canonical_node_id)
         })?;
 
         let raw = self.pool.with_reader(|conn| {
@@ -1138,6 +1566,13 @@ impl ServerDatabase {
             .map(ToString::to_string);
         let default_policy = ComputerRunPolicy::default_for_kind(ComputerNodeKind::CloudServer);
 
+        let verified_ok: Option<i64> = if req.verify_connection { Some(1) } else { None };
+        let verified_at: Option<i64> = if req.verify_connection {
+            Some(now_ms)
+        } else {
+            None
+        };
+
         self.pool.with_conn(|conn| {
             conn.execute(
                 r#"
@@ -1146,13 +1581,13 @@ impl ServerDatabase {
                     ssh_port, ssh_username, auth_method, agent_endpoint_url, workdir,
                     encrypted_secret, secret_nonce, os_name, resolution,
                     run_policy, authorized_controllers_json, last_seen_ms,
-                    created_at_ms, updated_at_ms
+                    created_at_ms, updated_at_ms, last_test_ok, last_test_at_ms
                 ) VALUES (
                     ?1, ?2, 'cloud_server', ?3, ?4, ?4,
                     ?5, ?6, ?7, ?8, ?9,
                     ?10, ?11, 'Linux Cloud', 'headless',
                     ?12, '[]', ?13,
-                    ?13, ?13
+                    ?13, ?13, ?14, ?15
                 )
                 ON CONFLICT(node_id) DO UPDATE SET
                     display_name = excluded.display_name,
@@ -1166,7 +1601,9 @@ impl ServerDatabase {
                     encrypted_secret = excluded.encrypted_secret,
                     secret_nonce = excluded.secret_nonce,
                     last_seen_ms = excluded.last_seen_ms,
-                    updated_at_ms = excluded.updated_at_ms
+                    updated_at_ms = excluded.updated_at_ms,
+                    last_test_ok = COALESCE(excluded.last_test_ok, computer_nodes.last_test_ok),
+                    last_test_at_ms = COALESCE(excluded.last_test_at_ms, computer_nodes.last_test_at_ms)
                 "#,
                 params![
                     &node_id,
@@ -1182,6 +1619,8 @@ impl ServerDatabase {
                     secret_nonce.as_deref(),
                     default_policy.as_str(),
                     now_ms,
+                    verified_ok,
+                    verified_at,
                 ],
             )
             .map_db()?;
@@ -1362,6 +1801,88 @@ impl ServerDatabase {
         Ok(deleted)
     }
 
+    pub fn mark_local_device_offline(
+        &self,
+        owner_user_id: u64,
+        external_node_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<String>> {
+        let trimmed = external_node_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        self.pool.with_conn(|conn| {
+            let dev_id: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT device_id FROM computer_nodes WHERE owner_user_id = ?1 AND (node_id = ?2 OR device_id = ?2) AND kind = 'local_device' LIMIT 1",
+                    params![owner_user_id as i64, trimmed],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_db()?;
+            let Some(found_dev) = dev_id else {
+                return Ok(None);
+            };
+            conn.execute(
+                r#"
+                UPDATE computer_nodes
+                SET last_seen_ms = 0,
+                    updated_at_ms = ?1
+                WHERE owner_user_id = ?2 AND (node_id = ?3 OR device_id = ?3) AND kind = 'local_device'
+                "#,
+                params![now_ms, owner_user_id as i64, trimmed],
+            )
+            .map_db()?;
+            Ok(Some(found_dev.unwrap_or_else(|| trimmed.to_string())))
+        })
+    }
+
+    pub fn record_cloud_reachability(
+        &self,
+        owner_user_id: u64,
+        external_node_id: &str,
+        reachable: bool,
+        now_ms: i64,
+    ) -> Result<()> {
+        let storage_id = to_storage_node_id(owner_user_id, external_node_id);
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                r#"
+                UPDATE computer_nodes
+                SET last_test_ok = ?1,
+                    last_test_at_ms = ?2,
+                    updated_at_ms = ?2
+                WHERE owner_user_id = ?3 AND node_id = ?4 AND kind = 'cloud_server'
+                "#,
+                params![
+                    if reachable { 1i64 } else { 0i64 },
+                    now_ms,
+                    owner_user_id as i64,
+                    &storage_id
+                ],
+            )
+            .map_db()?;
+            Ok(())
+        })
+    }
+
+    pub fn get_computer_node_thumbnail(
+        &self,
+        owner_user_id: u64,
+        external_node_id: &str,
+    ) -> Result<Option<(Option<String>, i64)>> {
+        let storage_id = to_storage_node_id(owner_user_id, external_node_id);
+        self.pool.with_reader(|conn| {
+            conn.query_row(
+                "SELECT latest_frame_data_url, updated_at_ms FROM computer_nodes WHERE owner_user_id = ?1 AND node_id = ?2 LIMIT 1",
+                params![owner_user_id as i64, &storage_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_db()
+        })
+    }
+
     pub fn touch_computer_node_heartbeat_and_frame(
         &self,
         owner_user_id: u64,
@@ -1370,7 +1891,11 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<()> {
         let storage_id = to_storage_node_id(owner_user_id, external_node_id);
-        let frame = frame_data_url.map(str::trim).filter(|s| !s.is_empty());
+        // Strictly cap stored preview thumbnails to <= 256 KiB so SQLite and list endpoints
+        // never bloat with multi-megabyte full-resolution PNGs.
+        let frame = frame_data_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_THUMBNAIL_DATA_URL_BYTES);
         self.pool.with_conn(|conn| {
             conn.execute(
                 r#"
@@ -1578,6 +2103,130 @@ impl ServerDatabase {
                     created_at_ms,
                 ],
             ).map_db()?;
+            Ok(())
+        })
+    }
+
+    pub fn list_computer_audit(
+        &self,
+        owner_user_id: u64,
+        node_id_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ComputerAuditRecord>> {
+        let cap = limit.clamp(1, 500) as i64;
+        let normalized_filter = node_id_filter
+            .map(normalize_bound_node_id)
+            .filter(|s| !s.is_empty());
+        self.pool.with_reader(|conn| {
+            let mut out = Vec::new();
+            if let Some(ref nid) = normalized_filter {
+                let mut stmt = conn
+                    .prepare(
+                        r#"
+                        SELECT command_id, owner_user_id, node_id, caller_label, op_summary, ok, exit_code, created_at_ms
+                        FROM computer_command_audit
+                        WHERE owner_user_id = ?1 AND node_id = ?2
+                        ORDER BY created_at_ms DESC
+                        LIMIT ?3
+                        "#,
+                    )
+                    .map_db()?;
+                let rows = stmt
+                    .query_map(params![owner_user_id as i64, nid, cap], |row| {
+                        Ok(ComputerAuditRecord {
+                            command_id: row.get(0)?,
+                            owner_user_id: row.get::<_, i64>(1)?.max(0) as u64,
+                            node_id: row.get(2)?,
+                            caller_label: row.get(3)?,
+                            op_summary: row.get(4)?,
+                            ok: row.get::<_, i64>(5)? != 0,
+                            exit_code: row.get::<_, i64>(6)? as i32,
+                            created_at_ms: row.get(7)?,
+                        })
+                    })
+                    .map_db()?;
+                for item in rows {
+                    out.push(item.map_db()?);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        r#"
+                        SELECT command_id, owner_user_id, node_id, caller_label, op_summary, ok, exit_code, created_at_ms
+                        FROM computer_command_audit
+                        WHERE owner_user_id = ?1
+                        ORDER BY created_at_ms DESC
+                        LIMIT ?2
+                        "#,
+                    )
+                    .map_db()?;
+                let rows = stmt
+                    .query_map(params![owner_user_id as i64, cap], |row| {
+                        Ok(ComputerAuditRecord {
+                            command_id: row.get(0)?,
+                            owner_user_id: row.get::<_, i64>(1)?.max(0) as u64,
+                            node_id: row.get(2)?,
+                            caller_label: row.get(3)?,
+                            op_summary: row.get(4)?,
+                            ok: row.get::<_, i64>(5)? != 0,
+                            exit_code: row.get::<_, i64>(6)? as i32,
+                            created_at_ms: row.get(7)?,
+                        })
+                    })
+                    .map_db()?;
+                for item in rows {
+                    out.push(item.map_db()?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn update_computer_node_metadata(
+        &self,
+        owner_user_id: u64,
+        external_node_id: &str,
+        hardware_fingerprint: Option<&str>,
+        app_version: Option<&str>,
+        capabilities: Option<&[String]>,
+        tags: Option<&[String]>,
+        is_favorite: Option<bool>,
+        wol_mac_address: Option<&str>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let storage_id = to_storage_node_id(owner_user_id, external_node_id);
+        let cap_json = capabilities.map(serde_json::to_string).transpose()?;
+        let tags_json = tags.map(serde_json::to_string).transpose()?;
+        let fav_int = is_favorite.map(|b| if b { 1i64 } else { 0i64 });
+        let hw = hardware_fingerprint.map(str::trim).filter(|s| !s.is_empty());
+        let ver = app_version.map(str::trim).filter(|s| !s.is_empty());
+        let wol = wol_mac_address.map(str::trim);
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                r#"
+                UPDATE computer_nodes
+                SET hardware_fingerprint = COALESCE(?1, hardware_fingerprint),
+                    app_version = COALESCE(?2, app_version),
+                    capabilities_json = COALESCE(?3, capabilities_json),
+                    tags_json = COALESCE(?4, tags_json),
+                    is_favorite = COALESCE(?5, is_favorite),
+                    wol_mac_address = COALESCE(?6, wol_mac_address),
+                    updated_at_ms = ?7
+                WHERE owner_user_id = ?8 AND node_id = ?9
+                "#,
+                params![
+                    hw,
+                    ver,
+                    cap_json.as_deref(),
+                    tags_json.as_deref(),
+                    fav_int,
+                    wol,
+                    now_ms,
+                    owner_user_id as i64,
+                    &storage_id,
+                ],
+            )
+            .map_db()?;
             Ok(())
         })
     }

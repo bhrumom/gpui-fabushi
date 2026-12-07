@@ -1,16 +1,22 @@
-use std::collections::VecDeque;
+//! Full-bleed Parsec / Apple Screen Sharing grade Active Remote Desktop Viewer,
+//! Interactive Multi-Tab Terminal host, and Remote File Browser / Transfer workspace.
+
+#[path = "remote_viewer/mod.rs"]
+pub mod remote_viewer;
+
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::remote_control_contracts::{
-    ColorSubsampling, DisplayInfoDto, FileConflictPolicy, FileTransferDirection,
-    FileTransferStatus, FileTransferTaskDto, PowerActionKind, RemoteStreamSettingsDto,
+    ColorSubsampling, DisplayInfoDto, FileConflictPolicy, FileTransferStatus,
+    FileTransferTaskDto, PowerActionKind, RemoteStreamFrameDto, RemoteStreamSettingsDto,
     StreamCodec, StreamQuality,
 };
 use gpui_telegram_proto::{
-    ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy, TailnetPeerLiveState, TailnetRelayMode,
+    ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy, TailnetPeerLiveState,
 };
 
 use crate::components::macos_permission_modal::{
@@ -19,13 +25,27 @@ use crate::components::macos_permission_modal::{
 use crate::components::ui::TextInputController;
 use crate::i18n::tr_str;
 use crate::platform::mac::macos_permissions_drag::{
-    ScreenPermissionState, cached_permissions_snapshot, hide_drag_hud,
-    permissions_snapshot_generation, request_permissions_refresh,
+    ScreenPermissionState, cached_permissions_snapshot, permissions_snapshot_generation,
+    request_permissions_refresh,
 };
 use crate::theme::assets::{IconName, tg_icon};
 use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::remote_terminal_view::{RemoteTerminalAction, RemoteTerminalView};
 use serde::{Deserialize, Serialize};
+
+pub use self::remote_viewer::geometry::{
+    DisplayMappingSpec, NormalizedPointerCoords, RenderedImageRect, ViewportFitMode,
+    compute_rendered_image_rect, map_viewport_point_to_remote, parse_resolution_dims,
+};
+pub use self::remote_viewer::input_codec::{
+    gpui_modifiers_to_vec, is_disconnect_chord, is_special_remote_key, is_valid_unicast_wol_mac,
+    normalize_remote_key_name, pointer_button_str,
+};
+pub use self::remote_viewer::telemetry::{
+    MeasuredStreamTelemetry, StreamConnectionState, capture_params_for_quality, format_bytes,
+    format_codec_label, format_os_badge, format_power_action_label, format_transfer_progress,
+    format_transfer_status,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostDeviceSpec {
@@ -43,6 +63,7 @@ pub enum WorkbenchTab {
     #[default]
     DesktopScreen,
     RemoteTerminal,
+    RemoteFiles,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,7 +89,9 @@ pub enum WorkbenchHudPopover {
     Displays,
     Hotkeys,
     Audio,
+    InputClip,
     Power,
+    Telemetry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,22 +99,64 @@ pub enum WorkbenchHotkeyPreset {
     CtrlAltDel,
     AppSwitcher,
     SpotlightOrStart,
+    LockScreen,
     Copy,
     Paste,
     CloseWindow,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WorkbenchCommand {
     RefreshScreen,
-    SendGuiClick { x: i32, y: i32 },
-    SendGuiText { text: String },
-    RunShell { command: String, cwd: Option<String> },
-    ListFiles { path: String },
-    ReadRemoteFile { path: String },
+    SendGuiClick {
+        x: i32,
+        y: i32,
+    },
+    SendGuiText {
+        text: String,
+    },
+    SendPointerEvent {
+        action: String,
+        button: Option<String>,
+        nx: f32,
+        ny: f32,
+        display_id: u32,
+        dx: Option<f32>,
+        dy: Option<f32>,
+        modifiers: Vec<String>,
+    },
+    SendKeyEvent {
+        action: String,
+        key: Option<String>,
+        text: Option<String>,
+        modifiers: Vec<String>,
+        macos_remap: bool,
+    },
+    SyncClipboard {
+        op: String,
+        text: Option<String>,
+    },
+    RunShell {
+        command: String,
+        cwd: Option<String>,
+    },
+    ListFiles {
+        path: String,
+    },
+    ReadRemoteFile {
+        path: String,
+    },
+    UploadLocalFile {
+        remote_dir: String,
+    },
+    DownloadRemoteFile {
+        remote_path: String,
+    },
     SetStreamSettings(RemoteStreamSettingsDto),
     ListDisplays,
-    SwitchDisplay { display_index: u32 },
+    SwitchDisplay {
+        display_index: u32,
+    },
     ToggleVirtualDisplay {
         enabled: bool,
         width: u32,
@@ -101,16 +166,49 @@ pub enum WorkbenchCommand {
         enabled: bool,
         message: Option<String>,
     },
-    SendRelativeMouseDelta { dx: i32, dy: i32 },
-    SendHotkey { key: String, modifiers: Vec<String> },
+    SendRelativeMouseDelta {
+        dx: i32,
+        dy: i32,
+    },
+    SendHotkey {
+        key: String,
+        modifiers: Vec<String>,
+    },
     PowerAction(PowerActionKind),
     TakeScreenshot,
+    ReconnectNow,
     FileTransferAction {
         transfer_id: String,
         action: String,
         conflict_policy: FileConflictPolicy,
     },
+    CancelFileTransfer {
+        transfer_id: String,
+    },
     TerminalAction(RemoteTerminalAction),
+}
+
+/// Decodes raw base64 image payload with explicit format hint into `(Arc<gpui::Image>, raw_bytes, gpui::ImageFormat)`.
+pub fn decode_codec_frame_image(
+    codec_or_mime: &str,
+    b64: &str,
+) -> Option<(Arc<gpui::Image>, Vec<u8>, gpui::ImageFormat)> {
+    let lower = codec_or_mime.to_ascii_lowercase();
+    let fmt = if lower.contains("jpeg") || lower.contains("jpg") {
+        gpui::ImageFormat::Jpeg
+    } else if lower.contains("webp") {
+        gpui::ImageFormat::Webp
+    } else if lower.contains("gif") {
+        gpui::ImageFormat::Gif
+    } else {
+        gpui::ImageFormat::Png
+    };
+    let bytes = decode_base64_bytes(b64)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let img = Arc::new(gpui::Image::from_bytes(fmt, bytes.clone()));
+    Some((img, bytes, fmt))
 }
 
 /// Decodes an inline `data:image/<fmt>;base64,...` frame URL into a cached GPUI `Image`.
@@ -121,22 +219,20 @@ pub fn decode_data_url_image(data_url: &str) -> Option<Arc<gpui::Image>> {
     if !meta_lower.contains(";base64") {
         return None;
     }
-    let fmt = if meta_lower.starts_with("png") {
-        gpui::ImageFormat::Png
-    } else if meta_lower.starts_with("jpeg") || meta_lower.starts_with("jpg") {
-        gpui::ImageFormat::Jpeg
-    } else if meta_lower.starts_with("webp") {
-        gpui::ImageFormat::Webp
-    } else if meta_lower.starts_with("gif") {
-        gpui::ImageFormat::Gif
-    } else {
-        gpui::ImageFormat::Png
-    };
-    let bytes = decode_base64_bytes(b64)?;
-    if bytes.is_empty() {
+    decode_codec_frame_image(&meta_lower, b64).map(|(img, _, _)| img)
+}
+
+/// Decodes an inline `data:image/<fmt>;base64,...` frame URL into `(Arc<gpui::Image>, raw_bytes, ImageFormat)`.
+pub fn decode_data_url_image_with_bytes(
+    data_url: &str,
+) -> Option<(Arc<gpui::Image>, Vec<u8>, gpui::ImageFormat)> {
+    let rest = data_url.strip_prefix("data:image/")?;
+    let (meta, b64) = rest.split_once(',')?;
+    let meta_lower = meta.to_ascii_lowercase();
+    if !meta_lower.contains(";base64") {
         return None;
     }
-    Some(Arc::new(gpui::Image::from_bytes(fmt, bytes)))
+    decode_codec_frame_image(&meta_lower, b64)
 }
 
 fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
@@ -217,22 +313,6 @@ pub fn render_ime_text_preview(
     )
 }
 
-/// Parses `"1920x1080 @ 60Hz"` or `"1440×900"` into `(width, height)`.
-fn parse_resolution_dims(raw: &str) -> Option<(f32, f32)> {
-    let token = raw.split_whitespace().next()?;
-    let (w_str, h_str) = token
-        .split_once('x')
-        .or_else(|| token.split_once('X'))
-        .or_else(|| token.split_once('×'))?;
-    let w: f32 = w_str.trim().parse().ok()?;
-    let h: f32 = h_str.trim().parse().ok()?;
-    if w >= 64.0 && h >= 64.0 {
-        Some((w, h))
-    } else {
-        None
-    }
-}
-
 pub struct ComputerWorkbench {
     pub device: HostDeviceSpec,
     pub is_mouse_captured: bool,
@@ -246,11 +326,19 @@ pub struct ComputerWorkbench {
     pub language_id: String,
     pub pending_action: Option<String>,
 
-    // Extended multi-device & cloud computer workbench state
+    // Extended multi-device, streaming, telemetry & assist state
     pub node_id: Option<String>,
     pub node_kind: ComputerNodeKind,
     pub run_policy: ComputerRunPolicy,
     pub active_tab: WorkbenchTab,
+    pub fit_mode: ViewportFitMode,
+    pub connection_state: StreamConnectionState,
+    pub telemetry: MeasuredStreamTelemetry,
+    pub pending_power_confirm: Option<PowerActionKind>,
+    pub toast_message: Option<(String, bool)>,
+    pub assist_session_id: Option<String>,
+    pub assist_relay_token: Option<String>,
+    pub view_only: bool,
     pub terminal_input: Option<Entity<TextInputController>>,
     pub terminal_view: Option<Entity<RemoteTerminalView>>,
     pub terminal_draft: String,
@@ -275,12 +363,21 @@ pub struct ComputerWorkbench {
     pub virtual_display_enabled: bool,
     pub displays: Vec<DisplayInfoDto>,
     pub file_transfers: Vec<FileTransferTaskDto>,
+    pub transfer_speeds_bps: HashMap<String, u64>,
     pub file_conflict_policy: FileConflictPolicy,
     pub file_drawer_open: bool,
     pub wol_mac_address: String,
+    pub last_remote_clipboard_seq: u64,
+    pub last_synced_clipboard_text: Option<String>,
+    pub last_frame_bytes: Option<(Vec<u8>, gpui::ImageFormat)>,
+    pub stream_generation: u64,
+    pub desktop_ime_preedit: Option<String>,
     cached_frame_src: Option<String>,
     cached_frame_image: Option<Arc<gpui::Image>>,
     viewport_bounds: Arc<std::sync::Mutex<Option<Bounds<Pixels>>>>,
+    last_mouse_move_at: Option<Instant>,
+    last_mouse_pos: Option<(f32, f32)>,
+    active_mouse_button: Option<MouseButton>,
     permission_poll_started: bool,
     last_perm_gen: u64,
     last_perm_screen_state: ScreenPermissionState,
@@ -317,6 +414,14 @@ impl ComputerWorkbench {
             node_kind: ComputerNodeKind::LocalDevice,
             run_policy: ComputerRunPolicy::AskEveryTime,
             active_tab: WorkbenchTab::DesktopScreen,
+            fit_mode: ViewportFitMode::Fit,
+            connection_state: StreamConnectionState::Connected,
+            telemetry: MeasuredStreamTelemetry::default(),
+            pending_power_confirm: None,
+            toast_message: None,
+            assist_session_id: None,
+            assist_relay_token: None,
+            view_only: false,
             terminal_input: None,
             terminal_view: None,
             terminal_draft: String::new(),
@@ -334,7 +439,7 @@ impl ComputerWorkbench {
             needs_accessibility_permission_guide: false,
             force_local_permission_modal: false,
             remote_permission_error: None,
-            hud_expanded: true,
+            hud_expanded: false,
             hud_active_popover: None,
             stream_settings: RemoteStreamSettingsDto::default(),
             mouse_mode: MouseControlMode::Absolute,
@@ -348,14 +453,28 @@ impl ComputerWorkbench {
                 is_primary: true,
                 is_virtual: false,
                 refresh_hz: 60,
+                origin_x: 0,
+                origin_y: 0,
+                logical_width: 1920,
+                logical_height: 1080,
+                native_display_id: 0,
             }],
             file_transfers: Vec::new(),
+            transfer_speeds_bps: HashMap::new(),
             file_conflict_policy: FileConflictPolicy::Overwrite,
             file_drawer_open: false,
             wol_mac_address: String::new(),
+            last_remote_clipboard_seq: 0,
+            last_synced_clipboard_text: None,
+            last_frame_bytes: None,
+            stream_generation: 1,
+            desktop_ime_preedit: None,
             cached_frame_src: None,
             cached_frame_image: None,
             viewport_bounds: Arc::new(std::sync::Mutex::new(None)),
+            last_mouse_move_at: None,
+            last_mouse_pos: None,
+            active_mouse_button: None,
             permission_poll_started: false,
             last_perm_gen: 0,
             last_perm_screen_state: ScreenPermissionState::NotGranted,
@@ -376,6 +495,9 @@ impl ComputerWorkbench {
         s.device.fps = 0;
         s.displays.clear();
         s.is_connected = false;
+        s.hud_expanded = false;
+        s.connection_state = StreamConnectionState::Connecting;
+        s.telemetry.reset();
         s.palette = palette;
         s.language_id = language_id.to_string();
         s
@@ -442,13 +564,13 @@ impl ComputerWorkbench {
                                     this.needs_accessibility_permission_guide = false;
                                 }
                                 if screen_state.needs_restart() && this.is_local_device {
-                                    this.status_banner = Some(
+                                    this.show_toast(
                                         tr_str(
                                             &this.language_id,
                                             "录屏权限已在系统设置中开启，请点击「重启 Fabushi」使其生效",
                                             "Screen Recording enabled in Settings — click Restart Fabushi to apply",
-                                        )
-                                        .to_string(),
+                                        ),
+                                        false,
                                     );
                                 }
                                 if screen_just_became_active {
@@ -486,6 +608,11 @@ impl ComputerWorkbench {
             let pal = self.palette;
             let lang = self.language_id.clone();
             let entity = cx.new(|_| RemoteTerminalView::new(pal, &lang));
+            // Drain initial NewSession emitted by RemoteTerminalView::new immediately so the remote PTY spawns!
+            let init_acts = entity.update(cx, |t, _| t.take_actions());
+            for act in init_acts {
+                self.enqueue_command(WorkbenchCommand::TerminalAction(act));
+            }
             cx.observe(&entity, |this, term, cx| {
                 let acts = term.update(cx, |t, _| t.take_actions());
                 for act in acts {
@@ -498,6 +625,88 @@ impl ComputerWorkbench {
         }
     }
 
+    pub fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        let s = msg.into();
+        self.toast_message = Some((s.clone(), is_error));
+        self.status_banner = Some(s);
+    }
+
+    pub fn clear_toast(&mut self) {
+        self.toast_message = None;
+        self.status_banner = None;
+    }
+
+    pub fn toggle_popover(&mut self, target: WorkbenchHudPopover) {
+        if self.hud_active_popover == Some(target) {
+            self.hud_active_popover = None;
+            self.pending_power_confirm = None;
+        } else {
+            self.hud_active_popover = Some(target);
+        }
+    }
+
+    pub fn switch_tab(&mut self, tab: WorkbenchTab, cx: &mut Context<Self>) {
+        if self.active_tab == tab {
+            return;
+        }
+        if self.active_tab == WorkbenchTab::DesktopScreen && self.is_keyboard_captured {
+            self.emit_release_all_keys();
+        }
+        self.active_tab = tab;
+        self.hud_active_popover = None;
+        self.pending_power_confirm = None;
+        match tab {
+            WorkbenchTab::DesktopScreen => {
+                self.terminal_focused = false;
+                if let Some(term) = self.terminal_view.as_ref() {
+                    term.update(cx, |t, _| t.is_focused = false);
+                }
+                self.enqueue_command(WorkbenchCommand::RefreshScreen);
+            }
+            WorkbenchTab::RemoteTerminal => {
+                self.terminal_focused = true;
+                self.ensure_terminal_view(cx);
+                if let Some(term) = self.terminal_view.as_ref() {
+                    term.update(cx, |t, _| t.is_focused = true);
+                }
+            }
+            WorkbenchTab::RemoteFiles => {
+                self.terminal_focused = false;
+                if let Some(term) = self.terminal_view.as_ref() {
+                    term.update(cx, |t, _| t.is_focused = false);
+                }
+                let path = self.remote_cwd.clone();
+                self.enqueue_command(WorkbenchCommand::ListFiles { path });
+            }
+        }
+    }
+
+    pub fn set_fit_mode(&mut self, mode: ViewportFitMode) {
+        self.fit_mode = mode;
+    }
+
+    pub fn request_disconnect(&mut self) {
+        self.emit_release_all_keys();
+        self.should_close = true;
+    }
+
+    pub fn emit_release_all_keys(&mut self) {
+        self.enqueue_command(WorkbenchCommand::SendKeyEvent {
+            action: "release_all".to_string(),
+            key: None,
+            text: None,
+            modifiers: Vec::new(),
+            macos_remap: self.stream_settings.macos_hotkey_mapping,
+        });
+    }
+
+    pub fn trigger_reconnect_now(&mut self) {
+        self.connection_state = StreamConnectionState::Connecting;
+        self.telemetry.last_frame_hash = None;
+        self.stream_generation = self.stream_generation.wrapping_add(1);
+        self.enqueue_command(WorkbenchCommand::ReconnectNow);
+    }
+
     pub fn sync_lease(
         &mut self,
         device: HostDeviceSpec,
@@ -507,6 +716,11 @@ impl ComputerWorkbench {
         self.device = device;
         self.update_frame_url(frame_source);
         self.is_connected = connected;
+        self.connection_state = if connected {
+            StreamConnectionState::Connected
+        } else {
+            StreamConnectionState::Disconnected { reason: None }
+        };
     }
 
     pub fn set_target_node(&mut self, node: &ComputerNodeDto) {
@@ -515,6 +729,8 @@ impl ComputerWorkbench {
             self.needs_accessibility_permission_guide = false;
             self.force_local_permission_modal = false;
             self.remote_permission_error = None;
+            self.telemetry.reset();
+            self.pending_power_confirm = None;
         }
         self.node_id = Some(node.node_id.clone());
         self.node_kind = node.kind;
@@ -522,25 +738,35 @@ impl ComputerWorkbench {
         self.run_policy = node.run_policy;
         self.is_connected = node.online;
         self.tailnet_peer = None;
+        self.wol_mac_address = node.wol_mac_address.clone().unwrap_or_default();
         let ip_or_host = node
-            .host
+            .tailnet_ip
             .as_deref()
             .filter(|s| !s.is_empty())
+            .or_else(|| node.host.as_deref().filter(|s| !s.is_empty()))
             .unwrap_or(&node.ip_address)
             .to_string();
+        let measured_rtt = node.latency_ms.unwrap_or(0);
+        self.telemetry.rtt_ms = measured_rtt;
+        if let Some(ref mode) = node.relay_mode {
+            if !mode.trim().is_empty() {
+                self.telemetry.relay_mode = mode.clone();
+            }
+        } else if node.is_current_device {
+            self.telemetry.relay_mode = "Local".to_string();
+        }
+        self.connection_state = if node.online {
+            StreamConnectionState::Connecting
+        } else {
+            StreamConnectionState::Disconnected { reason: None }
+        };
         self.device = HostDeviceSpec {
             name: node.display_name.clone(),
             ip_address: ip_or_host,
             os_name: node.os_name.clone(),
-            resolution: if !node.resolution.is_empty() {
-                node.resolution.clone()
-            } else if node.latest_frame_data_url.is_some() {
-                "1280x800 @ Live".to_string()
-            } else {
-                "Remote Control".to_string()
-            },
-            latency_ms: if node.online { 18 } else { 0 },
-            fps: if node.online { 30 } else { 0 },
+            resolution: node.resolution.clone(),
+            latency_ms: measured_rtt,
+            fps: 0,
             is_tunnel_encrypted: true,
         };
         if let Some(wd) = node.workdir.as_ref().filter(|s| !s.trim().is_empty()) {
@@ -553,19 +779,36 @@ impl ComputerWorkbench {
         self.run_policy = node.run_policy;
         self.is_connected = node.online;
         self.device.name = node.display_name.clone();
+        if !node.os_name.trim().is_empty() {
+            self.device.os_name = node.os_name.clone();
+        }
+        if let Some(ref mac) = node.wol_mac_address {
+            if !mac.trim().is_empty() {
+                self.wol_mac_address = mac.clone();
+            }
+        }
         self.device.ip_address = node
-            .host
+            .tailnet_ip
             .as_deref()
             .filter(|s| !s.is_empty())
+            .or_else(|| node.host.as_deref().filter(|s| !s.is_empty()))
             .unwrap_or(&node.ip_address)
             .to_string();
-        if node.latest_frame_data_url.is_some() {
+        if let Some(rtt) = node.latency_ms {
+            if self.telemetry.rtt_ms == 0 {
+                self.telemetry.rtt_ms = rtt;
+                self.device.latency_ms = rtt;
+            }
+        }
+        if self.cached_frame_image.is_none() && node.latest_frame_data_url.is_some() {
             self.update_frame_url(node.latest_frame_data_url.clone());
         }
     }
 
     pub fn sync_tailnet_peer_state(&mut self, peer: Option<&TailnetPeerLiveState>) {
         self.tailnet_peer = peer.cloned();
+        self.telemetry
+            .set_relay_mode_from_tailnet(peer.map(|p| p.relay_mode), self.is_local_device);
         if let Some(peer) = peer {
             if peer.online {
                 self.is_connected = true;
@@ -574,7 +817,10 @@ impl ComputerWorkbench {
                 self.device.ip_address = peer.tailnet_ip.clone();
             }
             if let Some(rtt) = peer.rtt_ms {
-                self.device.latency_ms = rtt;
+                if self.telemetry.rtt_ms == 0 {
+                    self.telemetry.rtt_ms = rtt;
+                }
+                self.device.latency_ms = self.telemetry.rtt_ms;
             }
             self.device.is_tunnel_encrypted = true;
         }
@@ -582,10 +828,144 @@ impl ComputerWorkbench {
 
     pub fn update_frame_url(&mut self, url: Option<String>) {
         if self.cached_frame_src != url {
-            self.cached_frame_image = url.as_deref().and_then(decode_data_url_image);
+            if let Some(decoded) = url.as_deref().and_then(decode_data_url_image_with_bytes) {
+                self.cached_frame_image = Some(decoded.0);
+                self.last_frame_bytes = Some((decoded.1, decoded.2));
+            } else {
+                self.cached_frame_image = None;
+            }
             self.cached_frame_src = url.clone();
         }
         self.frame_source = url;
+    }
+
+    /// Applies an incoming `RemoteStreamFrameDto` from the continuous `CaptureFrame` loop,
+    /// measuring real decode time, bitrate, FPS, and skipping decode when `unchanged == true`.
+    pub fn apply_stream_frame(&mut self, frame: &RemoteStreamFrameDto, rtt_ms: u32, now_ms: u64) {
+        self.needs_screen_permission_guide = false;
+        self.remote_permission_error = None;
+        self.is_connected = true;
+        self.connection_state = StreamConnectionState::Connected;
+
+        if frame.logical_width >= 64 && frame.logical_height >= 64 {
+            self.device.resolution = format!("{}x{}", frame.logical_width, frame.logical_height);
+        } else if frame.width >= 64 && frame.height >= 64 {
+            self.device.resolution = format!("{}x{}", frame.width, frame.height);
+        }
+
+        let mut decode_ms = 0u32;
+        let mut payload_bytes = 0usize;
+        if !frame.unchanged && !frame.data_b64.is_empty() {
+            let decode_start = Instant::now();
+            if let Some((img, bytes, fmt)) = decode_codec_frame_image(&frame.codec, &frame.data_b64)
+            {
+                decode_ms = decode_start.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                payload_bytes = bytes.len();
+                self.cached_frame_image = Some(img);
+                self.last_frame_bytes = Some((bytes, fmt));
+                self.cached_frame_src = None;
+            }
+        }
+
+        self.telemetry.record_frame(
+            payload_bytes,
+            rtt_ms,
+            frame.encode_ms,
+            decode_ms,
+            frame.unchanged,
+            &frame.codec,
+            frame.width,
+            frame.height,
+            Some(frame.frame_hash),
+            now_ms,
+        );
+        self.device.fps = self.telemetry.measured_fps;
+        self.device.latency_ms = self.telemetry.rtt_ms;
+    }
+
+    pub fn active_display_mapping(&self) -> DisplayMappingSpec {
+        if let Some(d) = self
+            .displays
+            .iter()
+            .find(|d| d.display_id == self.stream_settings.display_index)
+            .or_else(|| self.displays.first())
+        {
+            DisplayMappingSpec::from_display_info(d)
+        } else {
+            DisplayMappingSpec::from_fallback_resolution(
+                self.stream_settings.display_index,
+                &self.device.resolution,
+            )
+        }
+    }
+
+    pub fn map_pointer_coords(&self, pos: Point<Pixels>) -> NormalizedPointerCoords {
+        let display = self.active_display_mapping();
+        if let Ok(guard) = self.viewport_bounds.lock() {
+            if let Some(b) = *guard {
+                return map_viewport_point_to_remote(
+                    f32::from(pos.x),
+                    f32::from(pos.y),
+                    f32::from(b.origin.x),
+                    f32::from(b.origin.y),
+                    f32::from(b.size.width),
+                    f32::from(b.size.height),
+                    &display,
+                    self.fit_mode,
+                );
+            }
+        }
+        NormalizedPointerCoords {
+            nx: 0.5,
+            ny: 0.5,
+            logical_x: display.origin_x + (display.logical_width * 0.5).round() as i32,
+            logical_y: display.origin_y + (display.logical_height * 0.5).round() as i32,
+            display_id: display.display_id,
+            inside_frame: true,
+        }
+    }
+
+    /// Returns `true` when the Desktop viewport should capture keyboard & IME events directly.
+    pub fn is_desktop_keyboard_captured(&self) -> bool {
+        self.active_tab == WorkbenchTab::DesktopScreen
+            && self.is_keyboard_captured
+            && !self.view_only
+            && !self.needs_screen_permission_guide
+            && !self.needs_accessibility_permission_guide
+            && !self.force_local_permission_modal
+    }
+
+    pub fn push_desktop_committed_text(&mut self, text: &str) {
+        self.desktop_ime_preedit = None;
+        if text.is_empty() || !self.is_desktop_keyboard_captured() {
+            return;
+        }
+        self.enqueue_command(WorkbenchCommand::SendKeyEvent {
+            action: "text".to_string(),
+            key: None,
+            text: Some(text.to_string()),
+            modifiers: Vec::new(),
+            macos_remap: self.stream_settings.macos_hotkey_mapping,
+        });
+    }
+
+    pub fn push_desktop_key_event(
+        &mut self,
+        action: &str,
+        key: &str,
+        mods: Modifiers,
+        text: Option<String>,
+    ) {
+        if !self.is_desktop_keyboard_captured() {
+            return;
+        }
+        self.enqueue_command(WorkbenchCommand::SendKeyEvent {
+            action: action.to_string(),
+            key: Some(normalize_remote_key_name(key)),
+            text,
+            modifiers: gpui_modifiers_to_vec(mods),
+            macos_remap: self.stream_settings.macos_hotkey_mapping,
+        });
     }
 
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) {
@@ -597,14 +977,16 @@ impl ComputerWorkbench {
     pub fn take_action(&mut self) -> Option<String> {
         self.pending_action.take()
     }
-    pub fn take_command(&mut self) -> Option<WorkbenchCommand> {
-        self.pending_command.take()
-    }
     pub fn enqueue_command(&mut self, cmd: WorkbenchCommand) {
         if let Some(prev) = self.pending_command.take() {
             self.pending_commands.push_back(prev);
         }
-        self.pending_command = Some(cmd);
+        self.pending_commands.push_back(cmd);
+    }
+    pub fn take_command(&mut self) -> Option<WorkbenchCommand> {
+        self.pending_commands
+            .pop_front()
+            .or_else(|| self.pending_command.take())
     }
     pub fn take_commands(&mut self) -> Vec<WorkbenchCommand> {
         let mut out: Vec<WorkbenchCommand> = self.pending_commands.drain(..).collect();
@@ -618,9 +1000,24 @@ impl ComputerWorkbench {
     }
     pub fn toggle_keyboard_capture(&mut self) {
         self.is_keyboard_captured = !self.is_keyboard_captured;
+        if !self.is_keyboard_captured {
+            self.emit_release_all_keys();
+        }
     }
     pub fn toggle_clipboard_sync(&mut self) {
         self.is_clipboard_synced = !self.is_clipboard_synced;
+        if self.is_clipboard_synced {
+            self.enqueue_command(WorkbenchCommand::SyncClipboard {
+                op: "pull".to_string(),
+                text: None,
+            });
+        }
+    }
+    pub fn trigger_send_clipboard(&mut self) {
+        self.enqueue_command(WorkbenchCommand::SyncClipboard {
+            op: "push".to_string(),
+            text: None,
+        });
     }
     pub fn toggle_quality(&mut self) {
         self.is_quality_hd = !self.is_quality_hd;
@@ -637,11 +1034,11 @@ impl ComputerWorkbench {
         self.hud_expanded = !self.hud_expanded;
         if !self.hud_expanded {
             self.hud_active_popover = None;
+            self.pending_power_confirm = None;
         }
     }
     pub fn set_stream_fps(&mut self, fps: u32) {
         self.stream_settings.target_fps = fps;
-        self.device.fps = fps;
         self.enqueue_command(WorkbenchCommand::SetStreamSettings(
             self.stream_settings.clone(),
         ));
@@ -679,6 +1076,7 @@ impl ComputerWorkbench {
     }
     pub fn set_mouse_mode(&mut self, mode: MouseControlMode) {
         self.mouse_mode = mode;
+        self.last_mouse_pos = None;
         self.stream_settings.relative_mouse =
             matches!(mode, MouseControlMode::GameRelative | MouseControlMode::CursorLock);
         self.stream_settings.lock_cursor_in_window = matches!(mode, MouseControlMode::CursorLock);
@@ -717,24 +1115,25 @@ impl ComputerWorkbench {
     }
     pub fn switch_display(&mut self, display_index: u32) {
         self.stream_settings.display_index = display_index;
+        self.telemetry.last_frame_hash = None;
         self.hud_active_popover = None;
         self.enqueue_command(WorkbenchCommand::SwitchDisplay { display_index });
     }
     pub fn toggle_virtual_display(&mut self) {
-        self.virtual_display_enabled = !self.virtual_display_enabled;
-        let enabled = self.virtual_display_enabled;
+        let next = !self.virtual_display_enabled;
+        self.virtual_display_enabled = next;
         self.enqueue_command(WorkbenchCommand::ToggleVirtualDisplay {
-            enabled,
+            enabled: next,
             width: 1920,
             height: 1080,
         });
     }
     pub fn toggle_privacy_screen(&mut self) {
-        self.stream_settings.privacy_screen = !self.stream_settings.privacy_screen;
-        let enabled = self.stream_settings.privacy_screen;
+        let next = !self.stream_settings.privacy_screen;
+        self.stream_settings.privacy_screen = next;
         self.enqueue_command(WorkbenchCommand::TogglePrivacyScreen {
-            enabled,
-            message: if enabled {
+            enabled: next,
+            message: if next {
                 Some("Remote session privacy screen active".to_string())
             } else {
                 None
@@ -761,6 +1160,13 @@ impl ComputerWorkbench {
                     vec![]
                 },
             ),
+            WorkbenchHotkeyPreset::LockScreen => {
+                if remap_to_meta {
+                    ("q", vec!["Control".to_string(), "Meta".to_string()])
+                } else {
+                    ("l", vec!["Meta".to_string()])
+                }
+            }
             WorkbenchHotkeyPreset::Copy => (
                 "c",
                 vec![if remap_to_meta { "Meta" } else { "Control" }.to_string()],
@@ -780,28 +1186,76 @@ impl ComputerWorkbench {
             modifiers,
         });
     }
+
+    /// Requests a power action; destructive `Reboot` and `Shutdown` require mandatory 2-step confirmation!
+    pub fn request_power_action(&mut self, action: PowerActionKind) -> bool {
+        if matches!(
+            action,
+            PowerActionKind::Reboot
+                | PowerActionKind::Shutdown
+                | PowerActionKind::ScheduleShutdown { .. }
+        ) {
+            self.pending_power_confirm = Some(action);
+            false
+        } else {
+            self.pending_power_confirm = None;
+            self.trigger_power_action(action);
+            true
+        }
+    }
+
+    /// Confirms and dispatches a previously armed destructive power action (`Reboot` / `Shutdown`).
+    pub fn confirm_pending_power_action(&mut self) -> bool {
+        let Some(action) = self.pending_power_confirm.take() else {
+            return false;
+        };
+        self.trigger_power_action(action);
+        true
+    }
+
+    pub fn cancel_pending_power_action(&mut self) {
+        self.pending_power_confirm = None;
+    }
+
     pub fn trigger_power_action(&mut self, action: PowerActionKind) {
         self.hud_active_popover = None;
+        self.pending_power_confirm = None;
         self.enqueue_command(WorkbenchCommand::PowerAction(action));
     }
-    pub fn trigger_wake_on_lan(&mut self) {
-        let mac = if self.wol_mac_address.trim().is_empty() {
-            "FF:FF:FF:FF:FF:FF".to_string()
-        } else {
-            self.wol_mac_address.trim().to_string()
-        };
+
+    /// Sends Wake-on-LAN strictly using the device's configured unicast MAC (NEVER `FF:FF:FF:FF:FF:FF`).
+    pub fn trigger_wake_on_lan(&mut self) -> bool {
+        if !is_valid_unicast_wol_mac(&self.wol_mac_address) {
+            self.show_toast(
+                tr_str(
+                    &self.language_id,
+                    "未配置有效的设备 WOL MAC 地址，无法发送网络唤醒包",
+                    "Wake-on-LAN unavailable: valid device MAC address is not configured",
+                ),
+                true,
+            );
+            return false;
+        }
+        let mac = self.wol_mac_address.trim().to_string();
         self.trigger_power_action(PowerActionKind::WakeOnLan {
             mac_address: mac,
             broadcast_ip: None,
         });
+        true
     }
+
     pub fn trigger_screenshot(&mut self) {
+        self.hud_active_popover = None;
         self.enqueue_command(WorkbenchCommand::TakeScreenshot);
     }
+
     pub fn set_file_conflict_policy(&mut self, policy: FileConflictPolicy) {
         self.file_conflict_policy = policy;
         for task in &mut self.file_transfers {
-            if matches!(task.status, FileTransferStatus::Queued | FileTransferStatus::Paused) {
+            if matches!(
+                task.status,
+                FileTransferStatus::Queued | FileTransferStatus::Paused
+            ) {
                 task.conflict_policy = policy;
             }
         }
@@ -843,6 +1297,19 @@ impl ComputerWorkbench {
             transfer_id: transfer_id.to_string(),
             action: "pause".to_string(),
             conflict_policy: self.file_conflict_policy,
+        });
+    }
+    pub fn cancel_file_transfer(&mut self, transfer_id: &str) {
+        if let Some(t) = self
+            .file_transfers
+            .iter_mut()
+            .find(|t| t.transfer_id == transfer_id)
+        {
+            t.status = FileTransferStatus::Cancelled;
+        }
+        self.transfer_speeds_bps.remove(transfer_id);
+        self.enqueue_command(WorkbenchCommand::CancelFileTransfer {
+            transfer_id: transfer_id.to_string(),
         });
     }
 
@@ -888,7 +1355,7 @@ impl ComputerWorkbench {
         }
         self.terminal_draft.clear();
         let cwd = Some(self.remote_cwd.clone()).filter(|s| !s.is_empty());
-        self.pending_command = Some(WorkbenchCommand::RunShell { command: cmd, cwd });
+        self.enqueue_command(WorkbenchCommand::RunShell { command: cmd, cwd });
         self.pending_action = Some("command_enqueued".to_string());
         true
     }
@@ -899,13 +1366,10 @@ impl ComputerWorkbench {
 
     pub fn is_interactive_pty_focused(&self, cx: &App) -> bool {
         self.active_tab == WorkbenchTab::RemoteTerminal
-            && self
-                .terminal_view
-                .as_ref()
-                .is_some_and(|t| {
-                    let view = t.read(cx);
-                    view.is_focused || view.renaming_tab_index.is_some()
-                })
+            && self.terminal_view.as_ref().is_some_and(|t| {
+                let view = t.read(cx);
+                view.is_focused || view.renaming_tab_index.is_some()
+            })
     }
 
     pub fn feed_pty_output(
@@ -1014,7 +1478,7 @@ impl ComputerWorkbench {
         is_alt: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.is_terminal_input_active() {
+        if !self.is_terminal_input_active() && !self.is_interactive_pty_focused(cx) {
             return false;
         }
         if self.is_interactive_pty_focused(cx)
@@ -1075,957 +1539,158 @@ impl ComputerWorkbench {
         commit
     }
 
-    fn hud_chip(
-        id: &'static str,
-        label: impl Into<SharedString>,
-        active: bool,
-        accent_hex: u32,
-        pal: &TdesktopThemePalette,
-        on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-    ) -> Stateful<Div> {
-        div()
-            .id(id)
-            .cursor_pointer()
-            .px(px(7.0))
-            .py(px(3.5))
-            .rounded(px(6.0))
-            .bg(if active {
-                TdesktopThemePalette::rgba_with_alpha(accent_hex, 0.24)
-            } else {
-                rgba(0xFFFFFF12)
-            })
-            .hover(|s| s.bg(rgba(0xFFFFFF24)))
-            .border_1()
-            .border_color(if active {
-                rgb(accent_hex).into()
-            } else {
-                rgba(0xFFFFFF22)
-            })
-            .text_size(px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(if active { 0xFFFFFF } else { pal.text_primary }))
-            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                cx.stop_propagation();
-                on_click(ev, window, cx);
-            })
-            .child(label.into())
-    }
-
-    fn render_floating_hud(
-        &self,
-        pal: &TdesktopThemePalette,
-        lang: &str,
-        dev: &HostDeviceSpec,
+    fn handle_viewport_mouse_down(
+        &mut self,
+        button: MouseButton,
+        ev: &MouseDownEvent,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let is_zh = lang.starts_with("zh");
-        let is_p2p = self
-            .tailnet_peer
-            .as_ref()
-            .is_some_and(|p| p.relay_mode == TailnetRelayMode::DirectUdp);
-        let relay_badge = match self.tailnet_peer.as_ref().map(|p| p.relay_mode) {
-            Some(TailnetRelayMode::DirectUdp) => {
-                if is_zh { "P2P直连" } else { "P2P" }
-            }
-            Some(TailnetRelayMode::DerpRelay) => {
-                if is_zh { "DERP中继" } else { "DERP" }
-            }
-            Some(TailnetRelayMode::HttpFallback) => "HTTP",
-            Some(TailnetRelayMode::Offline) | None => {
-                if self.is_connected { "Live" } else { "Offline" }
-            }
-        };
-        let stats_text = format!(
-            "{} · {}ms · {}FPS",
-            relay_badge, dev.latency_ms, self.stream_settings.target_fps
-        );
-        let pill_color = if is_p2p { 0x22C55E } else { pal.accent };
-
-        if !self.hud_expanded {
-            return div()
-                .id("wb-hud-collapsed-pill")
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(999.0))
-                .bg(rgba(0x0F172AE0))
-                .border_1()
-                .border_color(rgba(0xFFFFFF26))
-                .shadow_lg()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .w(px(7.0))
-                        .h(px(7.0))
-                        .rounded(px(999.0))
-                        .bg(rgb(pill_color)),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xF8FAFC))
-                        .child(stats_text),
-                )
-                .child(Self::hud_chip(
-                    "wb-hud-expand-btn",
-                    tr_str(lang, "展开工具栏", "HUD"),
-                    true,
-                    pal.accent,
-                    pal,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_hud_expanded();
-                        cx.notify();
-                    }),
-                ))
-                .into_any_element();
-        }
-
-        let mouse_label = match self.mouse_mode {
-            MouseControlMode::Absolute => tr_str(lang, "绝对鼠标", "Abs"),
-            MouseControlMode::GameRelative => tr_str(lang, "游戏相对", "Rel"),
-            MouseControlMode::CursorLock => tr_str(lang, "锁定光标", "Lock"),
-        };
-        let next_mouse_mode = match self.mouse_mode {
-            MouseControlMode::Absolute => MouseControlMode::GameRelative,
-            MouseControlMode::GameRelative => MouseControlMode::CursorLock,
-            MouseControlMode::CursorLock => MouseControlMode::Absolute,
-        };
-        let quality_label = format!(
-            "{} {}fps{}",
-            match self.stream_settings.quality {
-                StreamQuality::Ultra4K | StreamQuality::Original => "4K",
-                StreamQuality::Hd => "HD",
-                StreamQuality::Smooth => "Smooth",
-                StreamQuality::Auto => "Auto",
-            },
-            self.stream_settings.target_fps,
-            if self.stream_settings.color_mode == ColorSubsampling::TrueColor444 {
-                " 4:4:4"
-            } else {
-                ""
-            }
-        );
-
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(6.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .id("wb-hud-expanded-bar")
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(12.0))
-                    .bg(rgba(0x0F172AE6))
-                    .border_1()
-                    .border_color(rgba(0xFFFFFF28))
-                    .shadow_xl()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(3.5))
-                            .rounded(px(999.0))
-                            .bg(TdesktopThemePalette::rgba_with_alpha(pill_color, 0.20))
-                            .border_1()
-                            .border_color(rgb(pill_color))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .child(stats_text),
+    ) {
+        self.hud_active_popover = None;
+        self.pending_power_confirm = None;
+        self.terminal_focused = false;
+        if self.view_only || !self.is_mouse_captured {
+            self.show_toast(
+                if self.view_only {
+                    tr_str(&self.language_id, "当前会话为仅观看模式", "Session is view-only")
+                } else {
+                    tr_str(
+                        &self.language_id,
+                        "鼠标控制已暂停，可在顶部 HUD 中重新开启",
+                        "Mouse capture is paused — re-enable in the HUD",
                     )
-                    .child(Self::hud_chip(
-                        "wb-hud-quality-btn",
-                        quality_label,
-                        self.hud_active_popover == Some(WorkbenchHudPopover::Quality),
-                        pal.accent,
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.hud_active_popover =
-                                if this.hud_active_popover == Some(WorkbenchHudPopover::Quality) {
-                                    None
-                                } else {
-                                    Some(WorkbenchHudPopover::Quality)
-                                };
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Self::hud_chip(
-                        "wb-hud-display-btn",
-                        format!("{} #{}", tr_str(lang, "屏幕", "Disp"), self.stream_settings.display_index),
-                        self.hud_active_popover == Some(WorkbenchHudPopover::Displays),
-                        pal.accent,
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.enqueue_command(WorkbenchCommand::ListDisplays);
-                            this.hud_active_popover =
-                                if this.hud_active_popover == Some(WorkbenchHudPopover::Displays) {
-                                    None
-                                } else {
-                                    Some(WorkbenchHudPopover::Displays)
-                                };
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Self::hud_chip(
-                        "wb-hud-virtual-disp-btn",
-                        tr_str(lang, "虚拟屏", "VirtDisp"),
-                        self.virtual_display_enabled,
-                        0x8B5CF6,
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_virtual_display();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Self::hud_chip(
-                        "wb-hud-privacy-btn",
-                        tr_str(lang, "隐私屏", "Privacy"),
-                        self.stream_settings.privacy_screen,
-                        0x14B8A6,
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_privacy_screen();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Self::hud_chip(
-                        "wb-hud-mouse-mode-btn",
-                        mouse_label,
-                        self.mouse_mode != MouseControlMode::Absolute,
-                        0xF59E0B,
-                        pal,
-                        cx.listener(move |this, _, _, cx| {
-                            this.set_mouse_mode(next_mouse_mode);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Self::hud_chip(
-                        "wb-hud-hotkeys-btn",
-                        tr_str(lang, "快捷键", "Hotkeys"),
-                        self.hud_active_popover == Some(WorkbenchHudPopover::Hotkeys),
-                        pal.accent,
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.hud_active_popover =
-                                if this.hud_active_popover == Some(WorkbenchHudPopover::Hotkeys) {
-                                    None
-                                } else {
-                                    Some(WorkbenchHudPopover::Hotkeys)
-                                };
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Self::hud_chip(
-                        "wb-hud-audio-btn",
-                        if self.stream_settings.audio_enabled {
-                            tr_str(lang, "音频开", "Audio On")
-                        } else {
-                            tr_str(lang, "音频关", "Audio Off")
-                        },
-                        self.hud_active_popover == Some(WorkbenchHudPopover::Audio)
-                            || self.stream_settings.audio_enabled,
-                        0x22C55E,
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.hud_active_popover =
-                                if this.hud_active_popover == Some(WorkbenchHudPopover::Audio) {
-                                    None
-                                } else {
-                                    Some(WorkbenchHudPopover::Audio)
-                                };
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Self::hud_chip(
-                        "wb-hud-files-btn",
-                        format!("{} ({})", tr_str(lang, "传输", "Files"), self.file_transfers.len()),
-                        self.file_drawer_open,
-                        0x38BDF8,
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.file_drawer_open = !this.file_drawer_open;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Self::hud_chip(
-                        "wb-hud-power-btn",
-                        tr_str(lang, "电源", "Power"),
-                        self.hud_active_popover == Some(WorkbenchHudPopover::Power),
-                        pal.danger,
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.hud_active_popover =
-                                if this.hud_active_popover == Some(WorkbenchHudPopover::Power) {
-                                    None
-                                } else {
-                                    Some(WorkbenchHudPopover::Power)
-                                };
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Self::hud_chip(
-                        "wb-hud-screenshot-btn",
-                        tr_str(lang, "截屏", "Snap"),
-                        false,
-                        pal.accent,
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.trigger_screenshot();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Self::hud_chip(
-                        "wb-hud-collapse-btn",
-                        tr_str(lang, "收起", "Hide"),
-                        false,
-                        pal.accent,
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_hud_expanded();
-                            cx.notify();
-                        }),
-                    )),
+                },
+                false,
             );
-
-        if let Some(popover) = self.hud_active_popover {
-            col = col.child(self.render_hud_popover(popover, pal, lang, cx));
+            cx.notify();
+            return;
         }
-        col.into_any_element()
+        let coords = self.map_pointer_coords(ev.position);
+        self.active_mouse_button = Some(button);
+        self.last_mouse_pos = Some((f32::from(ev.position.x), f32::from(ev.position.y)));
+        self.enqueue_command(WorkbenchCommand::SendPointerEvent {
+            action: "down".to_string(),
+            button: Some(pointer_button_str(button).to_string()),
+            nx: coords.nx,
+            ny: coords.ny,
+            display_id: coords.display_id,
+            dx: None,
+            dy: None,
+            modifiers: gpui_modifiers_to_vec(ev.modifiers),
+        });
+        self.pending_action = Some(format!(
+            "pointer_down:{}:{}:{}",
+            pointer_button_str(button),
+            coords.logical_x,
+            coords.logical_y
+        ));
+        cx.notify();
     }
 
-    fn render_hud_popover(
-        &self,
-        popover: WorkbenchHudPopover,
-        pal: &TdesktopThemePalette,
-        lang: &str,
+    fn handle_viewport_mouse_up(
+        &mut self,
+        button: MouseButton,
+        ev: &MouseUpEvent,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut box_el = div()
-            .px(px(12.0))
-            .py(px(10.0))
-            .rounded(px(10.0))
-            .bg(rgba(0x0F172AF2))
-            .border_1()
-            .border_color(rgba(0xFFFFFF2A))
-            .shadow_xl()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    ) {
+        if self.active_mouse_button == Some(button) {
+            self.active_mouse_button = None;
+        }
+        if self.view_only || !self.is_mouse_captured {
+            return;
+        }
+        let coords = self.map_pointer_coords(ev.position);
+        self.enqueue_command(WorkbenchCommand::SendPointerEvent {
+            action: "up".to_string(),
+            button: Some(pointer_button_str(button).to_string()),
+            nx: coords.nx,
+            ny: coords.ny,
+            display_id: coords.display_id,
+            dx: None,
+            dy: None,
+            modifiers: gpui_modifiers_to_vec(ev.modifiers),
+        });
+        cx.notify();
+    }
 
-        match popover {
-            WorkbenchHudPopover::Quality => {
-                box_el = box_el
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x94A3B8))
-                                    .child(tr_str(lang, "帧率:", "FPS:")),
-                            )
-                            .children([30u32, 60, 120, 144].into_iter().map(|fps| {
-                                let id: &'static str = match fps {
-                                    30 => "wb-fps-30",
-                                    60 => "wb-fps-60",
-                                    120 => "wb-fps-120",
-                                    _ => "wb-fps-144",
-                                };
-                                Self::hud_chip(
-                                    id,
-                                    format!("{fps}fps"),
-                                    self.stream_settings.target_fps == fps,
-                                    pal.accent,
-                                    pal,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.set_stream_fps(fps);
-                                        cx.notify();
-                                    }),
-                                )
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x94A3B8))
-                                    .child(tr_str(lang, "画质:", "Quality:")),
-                            )
-                            .child(Self::hud_chip(
-                                "wb-qual-auto",
-                                "Auto",
-                                self.stream_settings.quality == StreamQuality::Auto,
-                                pal.accent,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.set_stream_quality(StreamQuality::Auto);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::hud_chip(
-                                "wb-qual-hd",
-                                "HD 1080P",
-                                self.stream_settings.quality == StreamQuality::Hd,
-                                pal.accent,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.set_stream_quality(StreamQuality::Hd);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::hud_chip(
-                                "wb-qual-4k",
-                                "4K Ultra",
-                                self.stream_settings.quality == StreamQuality::Ultra4K,
-                                pal.accent,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.set_stream_quality(StreamQuality::Ultra4K);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::hud_chip(
-                                "wb-qual-444",
-                                "TrueColor 4:4:4",
-                                self.stream_settings.color_mode == ColorSubsampling::TrueColor444,
-                                0x8B5CF6,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.toggle_truecolor_444();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::hud_chip(
-                                "wb-qual-hdr",
-                                "HDR",
-                                self.stream_settings.hdr,
-                                0xF59E0B,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.toggle_hdr();
-                                    cx.notify();
-                                }),
-                            )),
-                    );
+    fn handle_viewport_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.view_only || !self.is_mouse_captured || self.hud_active_popover.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev_at) = self.last_mouse_move_at {
+            if now.duration_since(prev_at) < Duration::from_millis(16) {
+                return;
             }
-            WorkbenchHudPopover::Displays => {
-                box_el = box_el.child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xE2E8F0))
-                        .child(tr_str(lang, "切换远程显示器", "Switch Remote Display")),
-                );
-                for (i, d) in self.displays.iter().enumerate() {
-                    let did = d.display_id;
-                    let label = format!(
-                        "#{} {} ({}x{} @ {}Hz{})",
-                        did,
-                        d.name,
-                        d.width,
-                        d.height,
-                        d.refresh_hz,
-                        if d.is_virtual { " · Virtual" } else { "" }
-                    );
-                    let id: &'static str = match i {
-                        0 => "wb-disp-0",
-                        1 => "wb-disp-1",
-                        2 => "wb-disp-2",
-                        _ => "wb-disp-n",
-                    };
-                    box_el = box_el.child(Self::hud_chip(
-                        id,
-                        label,
-                        self.stream_settings.display_index == did,
-                        pal.accent,
-                        pal,
-                        cx.listener(move |this, _, _, cx| {
-                            this.switch_display(did);
-                            cx.notify();
-                        }),
-                    ));
+        }
+        self.last_mouse_move_at = Some(now);
+
+        let cur_x = f32::from(ev.position.x);
+        let cur_y = f32::from(ev.position.y);
+        let prev = self.last_mouse_pos.replace((cur_x, cur_y));
+        let coords = self.map_pointer_coords(ev.position);
+        let btn = ev
+            .pressed_button
+            .or(self.active_mouse_button)
+            .map(|b| pointer_button_str(b).to_string());
+
+        match self.mouse_mode {
+            MouseControlMode::Absolute => {
+                self.enqueue_command(WorkbenchCommand::SendPointerEvent {
+                    action: "move".to_string(),
+                    button: btn,
+                    nx: coords.nx,
+                    ny: coords.ny,
+                    display_id: coords.display_id,
+                    dx: None,
+                    dy: None,
+                    modifiers: gpui_modifiers_to_vec(ev.modifiers),
+                });
+            }
+            MouseControlMode::GameRelative | MouseControlMode::CursorLock => {
+                if let Some((px_x, px_y)) = prev {
+                    let dx = cur_x - px_x;
+                    let dy = cur_y - px_y;
+                    if dx.abs() > 0.25 || dy.abs() > 0.25 {
+                        self.enqueue_command(WorkbenchCommand::SendPointerEvent {
+                            action: "relative_move".to_string(),
+                            button: btn,
+                            nx: coords.nx,
+                            ny: coords.ny,
+                            display_id: coords.display_id,
+                            dx: Some(dx),
+                            dy: Some(dy),
+                            modifiers: gpui_modifiers_to_vec(ev.modifiers),
+                        });
+                    }
                 }
             }
-            WorkbenchHudPopover::Hotkeys => {
-                box_el = box_el
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0xE2E8F0))
-                                    .child(tr_str(lang, "组合键与按键映射", "Hotkeys & Key Remap")),
-                            )
-                            .child(Self::hud_chip(
-                                "wb-hotkey-remap-toggle",
-                                tr_str(lang, "macOS ⇄ Win 映射", "macOS ⇄ Win Remap"),
-                                self.stream_settings.macos_hotkey_mapping,
-                                0x14B8A6,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.toggle_macos_key_remap();
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(5.0))
-                            .child(Self::hud_chip(
-                                "wb-hk-cad",
-                                "Ctrl+Alt+Del",
-                                false,
-                                pal.accent,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_hotkey(WorkbenchHotkeyPreset::CtrlAltDel);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::hud_chip(
-                                "wb-hk-switch",
-                                "Cmd/Alt+Tab",
-                                false,
-                                pal.accent,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_hotkey(WorkbenchHotkeyPreset::AppSwitcher);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::hud_chip(
-                                "wb-hk-spot",
-                                "Cmd+Space / Win",
-                                false,
-                                pal.accent,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_hotkey(WorkbenchHotkeyPreset::SpotlightOrStart);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::hud_chip(
-                                "wb-hk-copy",
-                                tr_str(lang, "复制", "Copy"),
-                                false,
-                                pal.accent,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_hotkey(WorkbenchHotkeyPreset::Copy);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::hud_chip(
-                                "wb-hk-paste",
-                                tr_str(lang, "粘贴", "Paste"),
-                                false,
-                                pal.accent,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_hotkey(WorkbenchHotkeyPreset::Paste);
-                                    cx.notify();
-                                }),
-                            )),
-                    );
-            }
-            WorkbenchHudPopover::Audio => {
-                box_el = box_el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(Self::hud_chip(
-                            "wb-audio-stream-toggle",
-                            tr_str(lang, "同步远程音频", "Remote Audio"),
-                            self.stream_settings.audio_enabled,
-                            0x22C55E,
-                            pal,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_audio_enabled();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(Self::hud_chip(
-                            "wb-audio-mute-host-toggle",
-                            tr_str(lang, "静音被控端扬声器", "Mute Host Speaker"),
-                            self.stream_settings.mute_remote_speaker,
-                            0xF59E0B,
-                            pal,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_mute_remote_speaker();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(Self::hud_chip(
-                            "wb-audio-mic-toggle",
-                            tr_str(lang, "麦克风透传", "Mic Passthrough"),
-                            self.stream_settings.mic_passthrough,
-                            0x38BDF8,
-                            pal,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_mic_passthrough();
-                                cx.notify();
-                            }),
-                        )),
-                );
-            }
-            WorkbenchHudPopover::Power => {
-                box_el = box_el
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xE2E8F0))
-                            .child(tr_str(lang, "远程电源与唤醒控制", "Remote Power & WOL")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .child(Self::hud_chip(
-                                "wb-pwr-lock",
-                                tr_str(lang, "锁屏", "Lock"),
-                                false,
-                                pal.accent,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_power_action(PowerActionKind::Lock);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::hud_chip(
-                                "wb-pwr-sleep",
-                                tr_str(lang, "休眠", "Sleep"),
-                                false,
-                                0xF59E0B,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_power_action(PowerActionKind::Sleep);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::hud_chip(
-                                "wb-pwr-reboot",
-                                tr_str(lang, "重启", "Reboot"),
-                                false,
-                                pal.danger,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_power_action(PowerActionKind::Reboot);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::hud_chip(
-                                "wb-pwr-shutdown",
-                                tr_str(lang, "关机", "Shutdown"),
-                                false,
-                                pal.danger,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_power_action(PowerActionKind::Shutdown);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::hud_chip(
-                                "wb-pwr-wol",
-                                tr_str(lang, "WOL 网络唤醒", "Wake-on-LAN"),
-                                false,
-                                0x22C55E,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_wake_on_lan();
-                                    cx.notify();
-                                }),
-                            )),
-                    );
-            }
         }
-        box_el.into_any_element()
+        cx.notify();
     }
 
-    fn render_file_transfer_drawer(
-        &self,
-        pal: &TdesktopThemePalette,
-        lang: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut list = div().flex().flex_col().gap(px(6.0));
-        if self.file_transfers.is_empty() {
-            list = list.child(
-                div()
-                    .py(px(16.0))
-                    .text_xs()
-                    .text_color(rgb(pal.text_secondary))
-                    .child(tr_str(
-                        lang,
-                        "暂无文件传输任务，可从「远程终端与文件」页上传或下载文件（支持断点续传）",
-                        "No active transfers. Supports chunked resumable upload/download.",
-                    )),
-            );
-        } else {
-            for (idx, t) in self.file_transfers.iter().enumerate() {
-                let pct = if t.total_bytes == 0 {
-                    100u64
-                } else {
-                    (t.transferred_bytes.saturating_mul(100) / t.total_bytes).min(100)
-                };
-                let tid_resume = t.transfer_id.clone();
-                let tid_pause = t.transfer_id.clone();
-                let dir_tag = match t.direction {
-                    FileTransferDirection::Upload => "↑ UP",
-                    FileTransferDirection::Download => "↓ DOWN",
-                };
-                let is_paused = matches!(
-                    t.status,
-                    FileTransferStatus::Paused | FileTransferStatus::Failed
-                );
-                let toggle_id = SharedString::from(format!("wb-xfer-toggle-{idx}"));
-                list = list.child(
-                    div()
-                        .p(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(pal.window_bg))
-                        .border_1()
-                        .border_color(rgb(pal.border_fg))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(pal.text_primary))
-                                        .truncate()
-                                        .child(format!("{dir_tag} {}", t.remote_path)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(pal.accent))
-                                        .child(format!("{pct}%")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(4.0))
-                                .rounded(px(2.0))
-                                .bg(rgb(pal.input_bg))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(pct as f32 / 100.0))
-                                        .rounded(px(2.0))
-                                        .bg(rgb(pal.accent)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(pal.text_secondary))
-                                        .child(format!(
-                                            "{}/{} bytes · {:?}",
-                                            t.transferred_bytes, t.total_bytes, t.status
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .id(toggle_id)
-                                        .cursor_pointer()
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
-                                        .bg(rgb(pal.hover_bg))
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(pal.text_primary))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if is_paused {
-                                                    this.resume_file_transfer(&tid_resume);
-                                                } else {
-                                                    this.pause_file_transfer(&tid_pause);
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(if is_paused {
-                                            tr_str(lang, "续传", "Resume")
-                                        } else {
-                                            tr_str(lang, "暂停", "Pause")
-                                        }),
-                                ),
-                        ),
-                );
-            }
+    fn handle_viewport_scroll(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        if self.view_only || !self.is_mouse_captured {
+            return;
         }
-
-        div()
-            .id("wb-file-transfer-drawer")
-            .w(px(310.0))
-            .max_h(px(360.0))
-            .rounded(px(12.0))
-            .bg(rgb(pal.card_bg))
-            .border_1()
-            .border_color(rgb(pal.border_fg))
-            .shadow_xl()
-            .p(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(pal.text_primary))
-                            .child(tr_str(lang, "文件传输队列", "File Transfers")),
-                    )
-                    .child(
-                        div()
-                            .id("wb-file-drawer-close")
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(pal.text_secondary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.file_drawer_open = false;
-                                    cx.notify();
-                                }),
-                            )
-                            .child("×"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(pal.text_secondary))
-                            .child(tr_str(lang, "冲突策略:", "Conflict:")),
-                    )
-                    .child(Self::hud_chip(
-                        "wb-conflict-overwrite",
-                        tr_str(lang, "覆盖", "Overwrite"),
-                        self.file_conflict_policy == FileConflictPolicy::Overwrite,
-                        pal.accent,
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_file_conflict_policy(FileConflictPolicy::Overwrite);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Self::hud_chip(
-                        "wb-conflict-rename",
-                        tr_str(lang, "重命名", "Rename"),
-                        self.file_conflict_policy == FileConflictPolicy::Rename,
-                        pal.accent,
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_file_conflict_policy(FileConflictPolicy::Rename);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Self::hud_chip(
-                        "wb-conflict-skip",
-                        tr_str(lang, "跳过", "Skip"),
-                        self.file_conflict_policy == FileConflictPolicy::Skip,
-                        pal.accent,
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_file_conflict_policy(FileConflictPolicy::Skip);
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .id("wb-file-drawer-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(list),
-            )
-            .into_any_element()
-    }
-
-    fn toggle_chip(label: &str, active: bool, pal: &TdesktopThemePalette) -> Div {
-        div()
-            .cursor_pointer()
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .bg(if active {
-                TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.18)
-            } else {
-                rgb(pal.input_bg).into()
-            })
-            .border_1()
-            .border_color(rgb(if active { pal.accent } else { pal.border_fg }))
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(if active {
-                pal.accent
-            } else {
-                pal.text_secondary
-            }))
-            .child(label.to_string())
+        let (dx, dy) = match ev.delta {
+            ScrollDelta::Lines(p) => (p.x * 3.0, p.y * 3.0),
+            ScrollDelta::Pixels(p) => (f32::from(p.x) / 24.0, f32::from(p.y) / 24.0),
+        };
+        if dx.abs() < 0.05 && dy.abs() < 0.05 {
+            return;
+        }
+        let coords = self.map_pointer_coords(ev.position);
+        self.enqueue_command(WorkbenchCommand::SendPointerEvent {
+            action: "scroll".to_string(),
+            button: None,
+            nx: coords.nx,
+            ny: coords.ny,
+            display_id: coords.display_id,
+            dx: Some(dx),
+            dy: Some(dy),
+            modifiers: gpui_modifiers_to_vec(ev.modifiers),
+        });
+        cx.notify();
     }
 
     fn render_screen_pane(
@@ -2035,12 +1700,31 @@ impl ComputerWorkbench {
         dev: &HostDeviceSpec,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let fit_mode = self.fit_mode;
+        let display_spec = self.active_display_mapping();
         let preview = if let Some(ref arc_img) = self.cached_frame_image {
-            img(arc_img.clone())
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .into_any_element()
-        } else if let Some(src) = self.frame_source.as_ref().filter(|s| !s.starts_with("data:")) {
+            match fit_mode {
+                ViewportFitMode::NativeOneToOne => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(arc_img.clone())
+                            .w(px(display_spec.logical_width))
+                            .h(px(display_spec.logical_height)),
+                    )
+                    .into_any_element(),
+                ViewportFitMode::Fit | ViewportFitMode::Fullscreen => img(arc_img.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+            }
+        } else if let Some(src) = self
+            .frame_source
+            .as_ref()
+            .filter(|s| !s.starts_with("data:"))
+        {
             img(src.clone())
                 .size_full()
                 .object_fit(ObjectFit::Contain)
@@ -2048,32 +1732,29 @@ impl ComputerWorkbench {
         } else {
             div()
                 .size_full()
-                .rounded(px(10.0))
-                .bg(rgb(pal.history_bg))
-                .border_1()
-                .border_color(rgb(pal.border_fg))
+                .bg(rgb(0x090D16))
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
                 .gap(px(10.0))
-                .child(tg_icon(IconName::ComputerDesktop, 44.0, pal.icon_fg))
+                .child(tg_icon(IconName::ComputerDesktop, 44.0, 0x64748B))
                 .child(
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(pal.text_primary))
+                        .text_color(rgb(0xE2E8F0))
                         .child(if self.is_connected {
                             tr_str(
                                 lang,
-                                "点击画布即可控制鼠标，或点击下方捕获最新桌面画面",
-                                "Click the viewport to send mouse events or refresh live frame",
+                                "正在建立实时桌面画面流...",
+                                "Establishing live remote desktop stream...",
                             )
                         } else {
                             tr_str(
                                 lang,
-                                "远程设备当前离线或待连接",
-                                "Remote computer is offline or awaiting connection",
+                                "远程设备当前离线或正在重连",
+                                "Remote device is offline or reconnecting",
                             )
                         }),
                 )
@@ -2088,20 +1769,12 @@ impl ComputerWorkbench {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(pal.text_secondary))
-                                    .child(if self.tailnet_peer.is_some() {
-                                        tr_str(
-                                            lang,
-                                            "WireGuard 端到端加密通道已就绪 (X25519 + ChaCha20-Poly1305)",
-                                            "WireGuard E2E Channel Ready (X25519 + ChaCha20-Poly1305)",
-                                        )
-                                    } else {
-                                        tr_str(
-                                            lang,
-                                            "安全控制通道已就绪",
-                                            "Encrypted Control Channel Ready",
-                                        )
-                                    }),
+                                    .text_color(rgb(0x94A3B8))
+                                    .child(tr_str(
+                                        lang,
+                                        "Fabushi Tailnet 端到端加密通道 (X25519 + ChaCha20-Poly1305)",
+                                        "Fabushi Tailnet E2E Encrypted Channel (X25519 + ChaCha20-Poly1305)",
+                                    )),
                             ),
                     )
                 })
@@ -2121,748 +1794,215 @@ impl ComputerWorkbench {
         .inset_0();
 
         div()
+            .id("workbench-desktop-viewport")
+            .relative()
+            .size_full()
             .flex_1()
             .min_h(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .id("workbench-desktop-viewport")
-                    .relative()
-                    .cursor_pointer()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .rounded(px(12.0))
-                    .overflow_hidden()
-                    .bg(rgb(pal.history_bg))
-                    .border_1()
-                    .border_color(rgb(pal.border_fg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            if !this.is_mouse_captured {
-                                this.status_banner = Some(
-                                    tr_str(
-                                        &this.language_id,
-                                        "鼠标控制已暂停，请先点击顶部「鼠标」按钮启用",
-                                        "Mouse control is paused; enable Mouse in the toolbar first",
-                                    )
-                                    .to_string(),
-                                );
-                                cx.notify();
-                                return;
-                            }
-                            let (remote_w, remote_h) = parse_resolution_dims(&this.device.resolution)
-                                .unwrap_or((1440.0, 900.0));
-                            let (x, y) = if let Ok(guard) = this.viewport_bounds.lock() {
-                                if let Some(b) = *guard {
-                                    let bw = f32::from(b.size.width).max(1.0);
-                                    let bh = f32::from(b.size.height).max(1.0);
-                                    // Account for ObjectFit::Contain letterboxing inside viewport.
-                                    let remote_aspect = remote_w / remote_h.max(1.0);
-                                    let vp_aspect = bw / bh;
-                                    let (img_x, img_y, img_w, img_h) = if vp_aspect > remote_aspect {
-                                        let w = bh * remote_aspect;
-                                        ((bw - w) * 0.5, 0.0, w, bh)
-                                    } else {
-                                        let h = bw / remote_aspect;
-                                        (0.0, (bh - h) * 0.5, bw, h)
-                                    };
-                                    let rel_x = f32::from(ev.position.x) - f32::from(b.origin.x) - img_x;
-                                    let rel_y = f32::from(ev.position.y) - f32::from(b.origin.y) - img_y;
-                                    let nx = (rel_x / img_w.max(1.0)).clamp(0.0, 1.0);
-                                    let ny = (rel_y / img_h.max(1.0)).clamp(0.0, 1.0);
-                                    ((nx * remote_w).round() as i32, (ny * remote_h).round() as i32)
-                                } else {
-                                    (
-                                        f32::from(ev.position.x).max(0.0) as i32,
-                                        f32::from(ev.position.y).max(0.0) as i32,
-                                    )
-                                }
-                            } else {
-                                (
-                                    f32::from(ev.position.x).max(0.0) as i32,
-                                    f32::from(ev.position.y).max(0.0) as i32,
-                                )
-                            };
-                            this.terminal_focused = false;
-                            this.status_banner = Some(format!(
-                                "{} ({x}, {y})",
-                                tr_str(&this.language_id, "已发送远程点击", "Sent GUI click")
-                            ));
-                            this.pending_command = Some(WorkbenchCommand::SendGuiClick { x, y });
-                            this.pending_action = Some(format!("gui_click:{x}:{y}"));
-                            cx.notify();
-                        }),
-                    )
-                    .child(preview)
-                    .child(bounds_tracker)
-                    .child(
-                        div()
-                            .id("wb-hud-top-overlay")
-                            .absolute()
-                            .top(px(10.0))
-                            .left(px(12.0))
-                            .right(px(12.0))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .child(self.render_floating_hud(pal, lang, dev, cx)),
-                    )
-                    .when(self.file_drawer_open, |vp| {
-                        vp.child(
-                            div()
-                                .absolute()
-                                .top(px(56.0))
-                                .right(px(12.0))
-                                .child(self.render_file_transfer_drawer(pal, lang, cx)),
-                        )
-                    })
-                    .when(self.stream_settings.privacy_screen, |vp| {
-                        vp.child(
-                            div()
-                                .id("wb-privacy-badge")
-                                .absolute()
-                                .bottom(px(12.0))
-                                .left(px(12.0))
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(999.0))
-                                .bg(rgba(0x0F766EE0))
-                                .border_1()
-                                .border_color(rgb(0x14B8A6))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xFFFFFF))
-                                .child(tr_str(
-                                    lang,
-                                    "被控端隐私屏已启用（对方屏幕已隐藏）",
-                                    "Host privacy screen active",
-                                )),
-                        )
-                    })
-                    .when(
-                        (self.needs_screen_permission_guide
-                            || self.needs_accessibility_permission_guide
-                            || self.force_local_permission_modal)
-                            && (cfg!(target_os = "macos") || !self.is_local_device),
-                        |vp| {
-                            if (self.is_local_device || self.force_local_permission_modal)
-                                && cfg!(target_os = "macos")
-                            {
-                                let snap = cached_permissions_snapshot();
-                                vp.child(render_gemini_permission_modal(
-                                    &snap,
-                                    *pal,
-                                    lang,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.needs_screen_permission_guide = false;
-                                        this.needs_accessibility_permission_guide = false;
-                                        this.force_local_permission_modal = false;
-                                        this.remote_permission_error = None;
-                                        cx.notify();
-                                    }),
-                                    cx.listener(|this, _, _, cx| {
-                                        let snap = cached_permissions_snapshot();
-                                        this.needs_screen_permission_guide = false;
-                                        this.needs_accessibility_permission_guide = false;
-                                        this.force_local_permission_modal = false;
-                                        this.remote_permission_error = None;
-                                        if !this.is_local_device
-                                            || !cfg!(target_os = "macos")
-                                            || snap.screen_state.is_active()
-                                        {
-                                            this.enqueue_command(WorkbenchCommand::RefreshScreen);
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                            } else if !self.is_local_device {
-                                vp.child(render_remote_host_permission_modal(
-                                    &dev.name,
-                                    self.needs_screen_permission_guide,
-                                    self.needs_accessibility_permission_guide,
-                                    self.remote_permission_error.as_deref(),
-                                    *pal,
-                                    lang,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.needs_screen_permission_guide = false;
-                                        this.needs_accessibility_permission_guide = false;
-                                        this.remote_permission_error = None;
-                                        cx.notify();
-                                    }),
-                                    cx.listener(|this, _, _, cx| {
-                                        this.needs_screen_permission_guide = false;
-                                        this.needs_accessibility_permission_guide = false;
-                                        this.remote_permission_error = None;
-                                        this.enqueue_command(WorkbenchCommand::RefreshScreen);
-                                        cx.notify();
-                                    }),
-                                    cx.listener(|this, _, _, cx| {
-                                        this.force_local_permission_modal = true;
-                                        request_permissions_refresh(true);
-                                        cx.notify();
-                                    }),
-                                ))
-                            } else {
-                                vp
-                            }
-                        },
-                    ),
+            .overflow_hidden()
+            .bg(rgb(0x050811))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.handle_viewport_mouse_down(MouseButton::Left, ev, cx);
+                }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.handle_viewport_mouse_down(MouseButton::Right, ev, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.handle_viewport_mouse_down(MouseButton::Middle, ev, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.handle_viewport_mouse_up(MouseButton::Left, ev, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.handle_viewport_mouse_up(MouseButton::Right, ev, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.handle_viewport_mouse_up(MouseButton::Middle, ev, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.handle_viewport_mouse_move(ev, cx);
+            }))
+            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                this.handle_viewport_scroll(ev, cx);
+            }))
+            .child(preview)
+            .child(bounds_tracker)
             .child(
                 div()
+                    .id("wb-hud-top-overlay")
+                    .absolute()
+                    .top(px(8.0))
+                    .left(px(12.0))
+                    .right(px(12.0))
                     .flex()
-                    .flex_row()
+                    .flex_col()
                     .items_center()
-                    .justify_between()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(pal.card_bg))
-                    .border_1()
-                    .border_color(rgb(pal.border_fg))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .when(cfg!(target_os = "macos") || !self.is_local_device, |row| {
-                                row.child(Self::quick_cmd_btn(
-                                    "wb-perm-guide-btn",
-                                    tr_str(lang, "系统权限", "Permissions"),
-                                    self.needs_screen_permission_guide
-                                        || self.needs_accessibility_permission_guide
-                                        || self.force_local_permission_modal,
-                                    pal,
-                                    cx.listener(|this, _, _, cx| {
-                                        let is_open = this.needs_screen_permission_guide
-                                            || this.needs_accessibility_permission_guide
-                                            || this.force_local_permission_modal;
-                                        if is_open {
-                                            this.needs_screen_permission_guide = false;
-                                            this.needs_accessibility_permission_guide = false;
-                                            this.force_local_permission_modal = false;
-                                            this.remote_permission_error = None;
-                                            hide_drag_hud();
-                                        } else {
-                                            this.force_local_permission_modal = true;
-                                            request_permissions_refresh(true);
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
-                            .child(Self::quick_cmd_btn(
-                                "wb-refresh-btn",
-                                tr_str(lang, "刷新画面", "Refresh Screen"),
-                                true,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.pending_command = Some(WorkbenchCommand::RefreshScreen);
-                                    this.status_banner = Some(
-                                        tr_str(
-                                            &this.language_id,
-                                            "正在抓取远程桌面画面...",
-                                            "Capturing remote screen...",
-                                        )
-                                        .to_string(),
-                                    );
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::quick_cmd_btn(
-                                "wb-open-term-btn",
-                                tr_str(lang, "打开终端", "Terminal"),
-                                false,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.active_tab = WorkbenchTab::RemoteTerminal;
-                                    this.terminal_focused = true;
-                                    this.ensure_terminal_view(cx);
-                                    if let Some(term) = this.terminal_view.as_ref() {
-                                        term.update(cx, |t, _| t.is_focused = true);
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::quick_cmd_btn(
-                                "wb-list-files-btn",
-                                tr_str(lang, "浏览文件", "Files"),
-                                false,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.active_tab = WorkbenchTab::RemoteTerminal;
-                                    this.pending_command = Some(WorkbenchCommand::ListFiles {
-                                        path: this.remote_cwd.clone(),
-                                    });
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(pal.text_secondary))
-                            .child(format!(
-                                "{} · {}",
-                                tr_str(lang, "策略", "Policy"),
-                                if lang.starts_with("zh") {
-                                    self.run_policy.label_zh()
-                                } else {
-                                    self.run_policy.label_en()
-                                }
-                            )),
-                    ),
+                    .child(remote_viewer::hud_bar::render_floating_hud(
+                        self, pal, lang, cx,
+                    )),
             )
-            .into_any_element()
-    }
-
-    fn render_terminal_pane(
-        &self,
-        pal: &TdesktopThemePalette,
-        lang: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (draft_text, draft_preedit) = self
-            .terminal_input
-            .as_ref()
-            .map(|c| c.read(cx).text_and_preedit(self.terminal_draft.clone()))
-            .unwrap_or_else(|| (self.terminal_draft.clone(), None));
-        let is_zh = lang.starts_with("zh");
-        let term_bg = match pal.mode {
-            TdesktopThemeMode::Day => 0x111827,
-            _ => pal.window_bg,
-        };
-
-        let mut logs_col = div().flex().flex_col().gap(px(8.0));
-        if self.terminal_history.is_empty() {
-            logs_col = logs_col.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x94A3B8))
-                    .child(if is_zh {
-                        "在下方输入 Shell 命令以在远程计算机执行（策略为“每次询问”时会弹出授权确认）。"
-                    } else {
-                        "Enter a shell command below to run on this remote computer."
-                    }),
-            );
-        } else {
-            for entry in &self.terminal_history {
-                logs_col = logs_col.child(
+            .when(self.file_drawer_open, |vp| {
+                vp.child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .pb(px(6.0))
-                        .border_b_1()
-                        .border_color(rgb(0x1E293B))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(0x38BDF8))
-                                        .child(format!("{} $ {}", entry.cwd, entry.command)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(if entry.exit_code == 0 {
-                                            0x4ADE80
-                                        } else {
-                                            0xF87171
-                                        }))
-                                        .child(format!("exit {}", entry.exit_code)),
-                                ),
-                        )
-                        .when(!entry.stdout.is_empty(), |col| {
-                            col.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0xE2E8F0))
-                                    .child(entry.stdout.clone()),
-                            )
-                        })
-                        .when(!entry.stderr.is_empty(), |col| {
-                            col.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0xFCA5A5))
-                                    .child(entry.stderr.clone()),
-                            )
-                        }),
-                );
-            }
-        }
-
-        let mut files_col = div().flex().flex_col().gap(px(4.0));
-        files_col = files_col.child(
-            div()
-                .id("wb-parent-dir")
-                .cursor_pointer()
-                .px(px(8.0))
-                .py(px(5.0))
-                .rounded(px(6.0))
-                .hover(|s| s.bg(rgb(pal.dialogs_hover_bg)))
-                .text_xs()
-                .text_color(rgb(pal.accent))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        let next = parent_path(&this.remote_cwd);
-                        this.pending_command = Some(WorkbenchCommand::ListFiles { path: next });
-                        cx.notify();
-                    }),
+                        .absolute()
+                        .top(px(52.0))
+                        .right(px(12.0))
+                        .child(remote_viewer::file_drawer::render_file_transfer_drawer(
+                            self, pal, lang, cx,
+                        )),
                 )
-                .child(".. (上级目录)"),
-        );
-        if self.remote_files.is_empty() {
-            files_col = files_col.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(10.0))
-                    .text_xs()
-                    .text_color(rgb(pal.text_secondary))
-                    .child(if is_zh {
-                        "点击“刷新目录”加载远程文件列表"
-                    } else {
-                        "Click Refresh to load remote directory"
-                    }),
-            );
-        } else {
-            for (idx, item) in self.remote_files.iter().enumerate() {
-                let item_name = item.clone();
-                let is_dir = item_name.ends_with('/');
-                files_col = files_col.child(
+            })
+            .when_some(self.desktop_ime_preedit.as_ref(), |vp, pre| {
+                vp.child(
                     div()
-                        .id(("wb-file-item", idx))
-                        .cursor_pointer()
-                        .px(px(8.0))
+                        .absolute()
+                        .bottom(px(18.0))
+                        .left(px(18.0))
+                        .px(px(10.0))
                         .py(px(5.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(rgb(pal.dialogs_hover_bg)))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                let clean = item_name.trim_end_matches('/');
-                                let joined = join_remote_path(&this.remote_cwd, clean);
-                                if is_dir {
-                                    this.pending_command =
-                                        Some(WorkbenchCommand::ListFiles { path: joined });
-                                } else {
-                                    this.pending_command =
-                                        Some(WorkbenchCommand::ReadRemoteFile { path: joined });
+                        .rounded(px(8.0))
+                        .bg(rgba(0x0B1120E8))
+                        .border_1()
+                        .border_color(rgb(pal.accent))
+                        .text_xs()
+                        .text_color(rgb(0xF8FAFC))
+                        .child(format!("IME: {pre}")),
+                )
+            })
+            .when(self.stream_settings.privacy_screen, |vp| {
+                vp.child(
+                    div()
+                        .id("wb-privacy-badge")
+                        .absolute()
+                        .bottom(px(12.0))
+                        .left(px(12.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(999.0))
+                        .bg(rgba(0x0F766EE0))
+                        .border_1()
+                        .border_color(rgb(0x14B8A6))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .child(tr_str(
+                            lang,
+                            "被控端隐私屏已启用",
+                            "Host privacy screen active",
+                        )),
+                )
+            })
+            .when_some(
+                remote_viewer::hud_bar::render_reconnect_overlay(self, pal, lang, cx),
+                |vp, ov| vp.child(ov),
+            )
+            .when(
+                (self.needs_screen_permission_guide
+                    || self.needs_accessibility_permission_guide
+                    || self.force_local_permission_modal)
+                    && (cfg!(target_os = "macos") || !self.is_local_device),
+                |vp| {
+                    if (self.is_local_device || self.force_local_permission_modal)
+                        && cfg!(target_os = "macos")
+                    {
+                        let snap = cached_permissions_snapshot();
+                        vp.child(render_gemini_permission_modal(
+                            &snap,
+                            *pal,
+                            lang,
+                            cx.listener(|this, _, _, cx| {
+                                this.needs_screen_permission_guide = false;
+                                this.needs_accessibility_permission_guide = false;
+                                this.force_local_permission_modal = false;
+                                this.remote_permission_error = None;
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _, _, cx| {
+                                let snap = cached_permissions_snapshot();
+                                this.needs_screen_permission_guide = false;
+                                this.needs_accessibility_permission_guide = false;
+                                this.force_local_permission_modal = false;
+                                this.remote_permission_error = None;
+                                if !this.is_local_device
+                                    || !cfg!(target_os = "macos")
+                                    || snap.screen_state.is_active()
+                                {
+                                    this.enqueue_command(WorkbenchCommand::RefreshScreen);
                                 }
                                 cx.notify();
                             }),
-                        )
-                        .child(tg_icon(
-                            if is_dir {
-                                IconName::FolderAll
-                            } else {
-                                IconName::FileDoc
-                            },
-                            13.0,
-                            if is_dir { pal.accent } else { pal.icon_fg },
                         ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(pal.text_primary))
-                                .truncate()
-                                .child(item.clone()),
-                        ),
-                );
-            }
-        }
-
-        div()
-            .flex_1()
-            .min_h(px(0.0))
-            .flex()
-            .flex_row()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h_full()
-                    .rounded(px(12.0))
-                    .bg(rgb(term_bg))
-                    .border_1()
-                    .border_color(rgb(pal.border_fg))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .border_b_1()
-                            .border_color(rgb(0x1E293B))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(tg_icon(IconName::TerminalMcp, 14.0, 0x38BDF8))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xE2E8F0))
-                                            .child(format!("cwd: {}", self.remote_cwd)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(6.0))
-                                    .child(Self::quick_cmd_btn(
-                                        "wb-quick-uname",
-                                        "uname -a",
-                                        false,
-                                        pal,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.pending_command =
-                                                Some(WorkbenchCommand::RunShell {
-                                                    command: "uname -a".to_string(),
-                                                    cwd: Some(this.remote_cwd.clone()),
-                                                });
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(Self::quick_cmd_btn(
-                                        "wb-quick-ls",
-                                        "ls -la",
-                                        false,
-                                        pal,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.pending_command =
-                                                Some(WorkbenchCommand::RunShell {
-                                                    command: "ls -la".to_string(),
-                                                    cwd: Some(this.remote_cwd.clone()),
-                                                });
-                                            cx.notify();
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .child(
-                        if let Some(term) = self.terminal_view.as_ref() {
-                            div()
-                                .id("wb-pty-view-host")
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .child(term.clone())
-                                .into_any_element()
-                        } else {
-                            div()
-                                .id("wb-term-history")
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .overflow_y_scroll()
-                                .p(px(12.0))
-                                .child(logs_col)
-                                .into_any_element()
-                        },
-                    )
-                    .child(
-                        div()
-                            .p(px(10.0))
-                            .border_t_1()
-                            .border_color(rgb(0x1E293B))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("wb-term-input-box")
-                                    .cursor_text()
-                                    .flex_1()
-                                    .min_h(px(34.0))
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(8.0))
-                                    .bg(rgb(0x0F172A))
-                                    .border_1()
-                                    .border_color(rgb(if self.terminal_focused {
-                                        pal.accent
-                                    } else {
-                                        0x334155
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.ensure_terminal_input(cx);
-                                            this.terminal_focused = true;
-                                            if let Some(term) = this.terminal_view.as_ref() {
-                                                term.update(cx, |t, _| t.is_focused = false);
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(render_ime_text_preview(
-                                        &draft_text,
-                                        draft_preedit.as_deref(),
-                                        tr_str(
-                                            lang,
-                                            "输入远程 Shell 命令并回车...",
-                                            "Enter remote shell command...",
-                                        ),
-                                        self.terminal_focused,
-                                        false,
-                                        0xF8FAFC,
-                                        *pal,
-                                    )),
-                            )
-                            .child(Self::quick_cmd_btn(
-                                "wb-run-shell-btn",
-                                tr_str(lang, "执行", "Run"),
-                                true,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    if this.submit_terminal_draft() {
-                                        cx.notify();
-                                    }
-                                }),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(270.0))
-                    .flex_shrink_0()
-                    .h_full()
-                    .rounded(px(12.0))
-                    .bg(rgb(pal.card_bg))
-                    .border_1()
-                    .border_color(rgb(pal.border_fg))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .border_b_1()
-                            .border_color(rgb(pal.border_fg))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(pal.text_primary))
-                                    .child(tr_str(lang, "远程文件", "Remote Files")),
-                            )
-                            .child(Self::quick_cmd_btn(
-                                "wb-refresh-files-btn",
-                                tr_str(lang, "刷新目录", "Refresh"),
-                                false,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.pending_command = Some(WorkbenchCommand::ListFiles {
-                                        path: this.remote_cwd.clone(),
-                                    });
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("wb-files-scroll")
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .overflow_y_scroll()
-                            .p(px(8.0))
-                            .child(files_col),
-                    )
-                    .when_some(self.file_preview.as_ref(), |panel, (fname, content)| {
-                        panel.child(
-                            div()
-                                .max_h(px(160.0))
-                                .border_t_1()
-                                .border_color(rgb(pal.border_fg))
-                                .p(px(8.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(pal.accent))
-                                        .truncate()
-                                        .child(fname.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .id("wb-file-preview-scroll")
-                                        .flex_1()
-                                        .overflow_y_scroll()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(pal.text_secondary))
-                                        .child(content.clone()),
-                                ),
-                        )
-                    }),
+                    } else if !self.is_local_device {
+                        vp.child(render_remote_host_permission_modal(
+                            &dev.name,
+                            self.needs_screen_permission_guide,
+                            self.needs_accessibility_permission_guide,
+                            self.remote_permission_error.as_deref(),
+                            *pal,
+                            lang,
+                            cx.listener(|this, _, _, cx| {
+                                this.needs_screen_permission_guide = false;
+                                this.needs_accessibility_permission_guide = false;
+                                this.remote_permission_error = None;
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _, _, cx| {
+                                this.needs_screen_permission_guide = false;
+                                this.needs_accessibility_permission_guide = false;
+                                this.remote_permission_error = None;
+                                this.enqueue_command(WorkbenchCommand::RefreshScreen);
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _, _, cx| {
+                                this.force_local_permission_modal = true;
+                                request_permissions_refresh(true);
+                                cx.notify();
+                            }),
+                        ))
+                    } else {
+                        vp
+                    }
+                },
             )
             .into_any_element()
     }
 
-    fn quick_cmd_btn(
-        id: &'static str,
-        label: &str,
-        primary: bool,
-        pal: &TdesktopThemePalette,
-        on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-    ) -> Stateful<Div> {
-        div()
-            .id(id)
-            .cursor_pointer()
-            .px(px(10.0))
-            .py(px(5.0))
-            .rounded(px(7.0))
-            .bg(rgb(if primary { pal.accent } else { pal.input_bg }))
-            .border_1()
-            .border_color(rgb(if primary { pal.accent } else { pal.border_fg }))
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(if primary {
-                pal.active_button_fg
-            } else {
-                pal.text_primary
-            }))
-            .on_mouse_down(MouseButton::Left, on_click)
-            .child(label.to_string())
+    fn render_terminal_pane(&self) -> AnyElement {
+        if let Some(term) = self.terminal_view.as_ref() {
+            div()
+                .id("wb-pty-view-host")
+                .flex_1()
+                .min_h(px(0.0))
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .child(term.clone())
+                .into_any_element()
+        } else {
+            div().flex_1().into_any_element()
+        }
     }
 }
 
-fn parent_path(p: &str) -> String {
+pub(crate) fn parent_path(p: &str) -> String {
     let trimmed = p.trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "~" {
         return "~".to_string();
@@ -2874,7 +2014,7 @@ fn parent_path(p: &str) -> String {
     }
 }
 
-fn join_remote_path(base: &str, child: &str) -> String {
+pub(crate) fn join_remote_path(base: &str, child: &str) -> String {
     if child.starts_with('/') {
         return child.to_string();
     }
@@ -2894,267 +2034,83 @@ impl Default for ComputerWorkbench {
 
 impl Render for ComputerWorkbench {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.ensure_terminal_input(cx);
-        self.ensure_terminal_view(cx);
+        if self.active_tab == WorkbenchTab::RemoteTerminal {
+            self.ensure_terminal_view(cx);
+        }
         self.ensure_permission_poll_loop(cx);
         let pal = self.palette;
         let lang = self.language_id.clone();
         let dev = self.device.clone();
-        let metrics = if dev.ip_address.is_empty() && dev.latency_ms == 0 {
-            if self.is_connected {
-                tr_str(&lang, "已连接", "Connected").to_string()
-            } else {
-                tr_str(&lang, "离线", "Offline").to_string()
-            }
-        } else {
-            format!(
-                "{} • {}ms • {} FPS",
-                dev.ip_address, dev.latency_ms, dev.fps
-            )
-        };
-        let is_desktop = self.active_tab == WorkbenchTab::DesktopScreen;
+        let active_tab = self.active_tab;
 
         div()
+            .id("computer-workbench-root")
+            .relative()
             .size_full()
-            .min_w(px(640.0))
-            .min_h(px(440.0))
-            .max_w_full()
-            .max_h_full()
-            .bg(rgb(pal.modal_bg))
-            .border_1()
-            .border_color(rgb(pal.border_fg))
-            .rounded(px(16.0))
-            .shadow_xl()
+            .bg(rgb(0x050811))
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .px(px(16.0))
-                    .py(px(11.0))
-                    .bg(rgb(pal.top_bar_bg))
-                    .border_b_1()
-                    .border_color(rgb(pal.border_fg))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(tg_icon(IconName::ComputerDesktop, 18.0, pal.accent))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(pal.text_primary))
-                                                    .child(dev.name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(px(6.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(rgb(pal.input_bg))
-                                                    .text_size(px(10.5))
-                                                    .text_color(rgb(if self.is_connected {
-                                                        pal.success
-                                                    } else {
-                                                        pal.text_secondary
-                                                    }))
-                                                    .child(if self.node_kind == ComputerNodeKind::CloudServer {
-                                                        tr_str(&lang, "云电脑", "Cloud")
-                                                    } else {
-                                                        tr_str(&lang, "本地", "Local")
-                                                    }),
-                                            )
-                                            .when_some(self.tailnet_peer.as_ref(), |row, peer| {
-                                                let is_zh = lang.starts_with("zh");
-                                                let mode_label = if is_zh {
-                                                    peer.relay_mode.label_zh()
-                                                } else {
-                                                    peer.relay_mode.label_en()
-                                                };
-                                                let badge_color =
-                                                    if peer.relay_mode == TailnetRelayMode::DirectUdp {
-                                                        pal.success
-                                                    } else {
-                                                        pal.accent
-                                                    };
-                                                row.child(
-                                                    div()
-                                                        .px(px(7.0))
-                                                        .py(px(1.5))
-                                                        .rounded(px(999.0))
-                                                        .bg(TdesktopThemePalette::rgba_with_alpha(
-                                                            badge_color,
-                                                            0.14,
-                                                        ))
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(4.0))
-                                                        .child(tg_icon(IconName::Lock, 10.0, badge_color))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(10.5))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(rgb(badge_color))
-                                                                .child(format!("{mode_label} · E2E")),
-                                                        ),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(pal.text_secondary))
-                                            .child(metrics),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(Self::quick_cmd_btn(
-                                "wb-tab-desktop",
-                                tr_str(&lang, "远程桌面", "Desktop"),
-                                is_desktop,
-                                &pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.active_tab = WorkbenchTab::DesktopScreen;
-                                    this.terminal_focused = false;
-                                    if let Some(term) = this.terminal_view.as_ref() {
-                                        term.update(cx, |t, _| t.is_focused = false);
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(Self::quick_cmd_btn(
-                                "wb-tab-terminal",
-                                tr_str(&lang, "远程终端与文件", "Terminal & Files"),
-                                !is_desktop,
-                                &pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.active_tab = WorkbenchTab::RemoteTerminal;
-                                    this.terminal_focused = true;
-                                    this.ensure_terminal_view(cx);
-                                    if let Some(term) = this.terminal_view.as_ref() {
-                                        term.update(cx, |t, _| t.is_focused = true);
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                Self::toggle_chip(
-                                    tr_str(&lang, "鼠标", "Mouse"),
-                                    self.is_mouse_captured,
-                                    &pal,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.toggle_mouse_capture();
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                Self::toggle_chip(
-                                    tr_str(&lang, "键盘", "Keys"),
-                                    self.is_keyboard_captured,
-                                    &pal,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.toggle_keyboard_capture();
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                Self::toggle_chip(
-                                    tr_str(&lang, "剪贴板", "Clip"),
-                                    self.is_clipboard_synced,
-                                    &pal,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.toggle_clipboard_sync();
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                Self::toggle_chip("HD", self.is_quality_hd, &pal).on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.toggle_quality();
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .id("wb-disconnect-btn")
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(pal.danger))
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            hide_drag_hud();
-                                            this.should_close = true;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(tr_str(&lang, "断开", "Disconnect")),
-                            ),
-                    ),
-            )
-            .when_some(self.status_banner.as_ref(), |col, msg| {
+            .when(active_tab != WorkbenchTab::DesktopScreen, |col| {
                 col.child(
                     div()
-                        .px(px(16.0))
-                        .py(px(6.0))
-                        .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.12))
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .bg(rgb(0x0B1120))
                         .border_b_1()
-                        .border_color(rgb(pal.border_fg))
-                        .text_xs()
-                        .text_color(rgb(pal.text_primary))
-                        .child(msg.clone()),
+                        .border_color(rgba(0xFFFFFF18))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(remote_viewer::hud_bar::render_floating_hud(
+                            self, &pal, &lang, cx,
+                        )),
                 )
             })
-            .child(div().flex_1().min_h(px(0.0)).p(px(14.0)).flex().child(
-                if is_desktop {
-                    self.render_screen_pane(&pal, &lang, &dev, cx)
-                } else {
-                    self.render_terminal_pane(&pal, &lang, cx)
-                },
-            ))
+            .child(match active_tab {
+                WorkbenchTab::DesktopScreen => self.render_screen_pane(&pal, &lang, &dev, cx),
+                WorkbenchTab::RemoteTerminal => self.render_terminal_pane(),
+                WorkbenchTab::RemoteFiles => {
+                    remote_viewer::file_drawer::render_files_workspace_pane(self, &pal, &lang, cx)
+                }
+            })
+            .when_some(self.toast_message.as_ref(), |root, (msg, is_err)| {
+                let border = if *is_err { pal.danger } else { pal.accent };
+                root.child(
+                    div()
+                        .id("wb-floating-toast")
+                        .absolute()
+                        .bottom(px(16.0))
+                        .right(px(16.0))
+                        .max_w(px(420.0))
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .rounded(px(9.0))
+                        .bg(rgba(0x0B1120EE))
+                        .border_1()
+                        .border_color(rgb(border))
+                        .shadow_lg()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.clear_toast();
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xF8FAFC))
+                                .child(msg.clone()),
+                        )
+                        .child(div().text_xs().text_color(rgb(0x94A3B8)).child("×")),
+                )
+            })
     }
 }

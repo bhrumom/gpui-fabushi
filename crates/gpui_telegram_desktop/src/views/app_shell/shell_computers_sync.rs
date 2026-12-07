@@ -1,12 +1,16 @@
-//! Multi-device & cloud computer synchronization, local relay execution loop,
-//! Bot-to-computer profile bindings, and remote workbench command dispatch.
+//! Multi-device & cloud computer synchronization, continuous adaptive remote streaming,
+//! interactive PTY streaming, chunked file transfer, tray actions, and remote assist orchestration.
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gpui::{App, AppContext, AsyncApp, ClipboardItem, Context, Entity, WeakEntity};
+use base64::Engine as _;
+use gpui::{
+    App, AppContext, AsyncApp, ClipboardEntry, ClipboardItem, Context, Entity, WeakEntity,
+};
 use gpui_telegram_client::TelegramClient;
 use gpui_telegram_client::net::shared_remote_engine;
 use gpui_telegram_proto::computer_contracts::{
@@ -14,8 +18,11 @@ use gpui_telegram_proto::computer_contracts::{
     RemoteComputerCommandRequest, RemoteComputerOp, UpdateBotComputerRequest,
 };
 use gpui_telegram_proto::remote_control_contracts::{
-    DisplayInfoDto, RemoteControllerKind, RemoteSessionDto,
+    DisplayInfoDto, FileConflictPolicy, FileTransferDirection, FileTransferStatus,
+    FileTransferTaskDto, PowerActionKind, RemoteAssistPermissionsDto, RemoteAssistRespondRequest,
+    RemoteControllerKind, RemoteSessionDto, RemoteStreamFrameDto, TerminalSessionDto,
 };
+use gpui_telegram_proto::{TailnetNodeStatus, TailnetRelayMode};
 
 use crate::app::cli_installer::{
     detect_cli_install_status, install_fabushi_cli_one_click, startup_ensure_cli_linked_if_bundled,
@@ -25,11 +32,17 @@ use crate::platform::mac::macos_permissions_drag::{
     cached_permissions_snapshot, hide_drag_hud, request_permissions_refresh,
     should_defer_local_capture_for_permissions,
 };
-use crate::platform::mac::tray_mac::tray_action_ids;
+use crate::platform::mac::tray_mac::{TrayQuickDevice, tray_action_ids};
 use crate::views::app_shell::desktop_ipc_host::DesktopLocalIpcHandler;
 use crate::views::app_shell::shell_actions::resolve_active_target_chat_id;
 use crate::views::app_shell::shell_truth::ClientCallFence;
-use crate::views::computer_workbench::{ComputerWorkbench, WorkbenchCommand, WorkbenchTab};
+use crate::views::computer_workbench::{
+    ComputerWorkbench, StreamConnectionState, WorkbenchCommand, WorkbenchTab,
+    capture_params_for_quality, decode_data_url_image_with_bytes,
+};
+use crate::views::drawer::downloads_manager::{
+    allocate_unique_download_path, resolve_default_downloads_dir, sanitize_download_filename,
+};
 use crate::views::drawer::inspector_tabs::{InspectorAction, InspectorSubpage};
 use crate::views::nav_rail::NavDestination;
 use crate::views::remote_terminal_view::RemoteTerminalAction;
@@ -47,6 +60,184 @@ where
         .spawn(fut)
         .await
         .map_err(|e| format!("tokio task join error: {e}"))
+}
+
+async fn execute_remote_op_any_token(
+    client: &TelegramClient,
+    account_token: &str,
+    epoch: u64,
+    assist_relay_token: Option<&str>,
+    req: &RemoteComputerCommandRequest,
+) -> Result<gpui_telegram_proto::computer_contracts::RemoteComputerCommandResult, String> {
+    if let Some(assist_tok) = assist_relay_token.filter(|s| !s.trim().is_empty()) {
+        client
+            .execute_remote_computer_op_with_assist_token(assist_tok, req)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        client
+            .execute_remote_computer_op_with_token(account_token, epoch, req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn format_host_status_label(
+    tailnet: Option<&TailnetNodeStatus>,
+    allow_remote: bool,
+    active_sessions: usize,
+    lang: &str,
+) -> String {
+    let is_zh = lang.starts_with("zh");
+    if active_sessions > 0 {
+        return if is_zh {
+            format!("本机被控中 ({active_sessions})")
+        } else {
+            format!("Controlled ({active_sessions})")
+        };
+    }
+    if !allow_remote {
+        return if is_zh {
+            "远控已暂停".to_string()
+        } else {
+            "Remote Paused".to_string()
+        };
+    }
+    if let Some(ts) = tailnet {
+        let best_p2p_rtt = ts
+            .peers
+            .iter()
+            .filter(|p| p.online && p.relay_mode == TailnetRelayMode::DirectUdp)
+            .filter_map(|p| p.rtt_ms)
+            .min();
+        if let Some(rtt) = best_p2p_rtt {
+            return if is_zh {
+                format!("本机就绪 · Tailnet P2P {rtt}ms")
+            } else {
+                format!("Host Ready · Tailnet P2P {rtt}ms")
+            };
+        }
+        if ts.derp_connected {
+            return if is_zh {
+                "本机就绪 · DERP 中继".to_string()
+            } else {
+                "Host Ready · DERP Relay".to_string()
+            };
+        }
+        if !ts.tailnet_ip.trim().is_empty() {
+            return if is_zh {
+                "本机就绪 · Tailnet".to_string()
+            } else {
+                "Host Ready · Tailnet".to_string()
+            };
+        }
+    }
+    if is_zh {
+        "本机就绪".to_string()
+    } else {
+        "Host Ready".to_string()
+    }
+}
+
+fn format_assist_clipboard_text_cross_platform(
+    assist_id: &str,
+    code: Option<&str>,
+    lang: &str,
+) -> String {
+    let digits: String = assist_id.chars().filter(|c| c.is_ascii_digit()).collect();
+    let formatted = if digits.len() == 9 {
+        format!("{} {} {}", &digits[0..3], &digits[3..6], &digits[6..9])
+    } else {
+        assist_id.trim().to_string()
+    };
+    let is_zh = lang.starts_with("zh");
+    match code.filter(|c| !c.trim().is_empty()) {
+        Some(c) if is_zh => format!("Fabushi 远程协助设备码: {formatted}\n验证码: {c}"),
+        Some(c) => format!("Fabushi Remote Assist ID: {formatted}\nAccess Code: {c}"),
+        None if is_zh => format!("Fabushi 远程协助设备码: {formatted}"),
+        None => format!("Fabushi Remote Assist ID: {formatted}"),
+    }
+}
+
+fn save_remote_screenshot_png(
+    raw_bytes: &[u8],
+    fmt: gpui::ImageFormat,
+    fallback_root: &std::path::Path,
+) -> Result<(PathBuf, Vec<u8>), String> {
+    let png_bytes = if fmt == gpui::ImageFormat::Png {
+        raw_bytes.to_vec()
+    } else {
+        let dyn_img = image::load_from_memory(raw_bytes)
+            .map_err(|e| format!("failed to decode frame for PNG export: {e}"))?;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        dyn_img
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .map_err(|e| format!("failed to encode PNG screenshot: {e}"))?;
+        cursor.into_inner()
+    };
+
+    let target_dir = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join("Desktop"))
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(|| resolve_default_downloads_dir(fallback_root));
+    let _ = std::fs::create_dir_all(&target_dir);
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let filename = format!("fabushi-remote-{ts}.png");
+    let dest = allocate_unique_download_path(&target_dir, &filename);
+    std::fs::write(&dest, &png_bytes)
+        .map_err(|e| format!("failed to write screenshot {}: {e}", dest.display()))?;
+    Ok((dest, png_bytes))
+}
+
+fn parse_terminal_stream_output(stdout: &str) -> (Vec<u8>, Option<u64>, Option<bool>) {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout) {
+        let next_seq = val.get("next_seq").and_then(|v| v.as_u64());
+        let alive = val.get("alive").and_then(|v| v.as_bool());
+        if let Some(b64) = val
+            .get("data_b64")
+            .or_else(|| val.get("bytes_b64"))
+            .and_then(|v| v.as_str())
+        {
+            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                return (decoded, next_seq, alive);
+            }
+        }
+        if let Some(txt) = val
+            .get("output")
+            .or_else(|| val.get("data"))
+            .and_then(|v| v.as_str())
+        {
+            return (txt.as_bytes().to_vec(), next_seq, alive);
+        }
+        return (Vec::new(), next_seq, alive);
+    }
+    (stdout.as_bytes().to_vec(), None, None)
+}
+
+fn parse_clipboard_sync_response(stdout: &str) -> (Option<String>, Option<u64>) {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout) {
+        let text = val
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.is_empty());
+        let seq = val.get("seq").and_then(|v| v.as_u64());
+        return (text, seq);
+    }
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        (None, None)
+    } else {
+        (Some(stdout.to_string()), None)
+    }
 }
 
 #[derive(Clone)]
@@ -169,7 +360,7 @@ impl AppShell {
         )
     }
 
-    /// Synchronizes cached computers and bot computer profiles into Inspector, Settings, and Workbench.
+    /// Synchronizes cached computers and bot computer profiles into Inspector, Hub, Tray, and Workbench.
     pub fn sync_computers_to_views(&mut self, cx: &mut Context<Self>) {
         let nodes = self.computers.computers.clone();
         let tailnet_status = self.computers.tailnet_status.clone();
@@ -203,18 +394,17 @@ impl AppShell {
             icx.notify();
         });
 
-        let account_label = {
-            let nav_name = self.nav_rail.read(cx).account_name.trim().to_string();
-            if !nav_name.is_empty() {
-                nav_name
-            } else {
-                self.session_sync.username.clone().unwrap_or_default()
-            }
-        };
+        let allow_remote = assist_cfg.as_ref().map_or(true, |c| c.allow_assist);
+        let host_status_label = format_host_status_label(
+            tailnet_status.as_ref(),
+            allow_remote,
+            active_sessions.len(),
+            self.active_lang_id(),
+        );
         let sr_computers_opt = self.settings_router.read(cx).settings_computers.clone();
         if let Some(sc_ent) = sr_computers_opt {
             sc_ent.update(cx, |sc, sc_cx| {
-                sc.sync_account_label(account_label.clone());
+                sc.sync_account_label(host_status_label.clone());
                 sc.sync_computers(nodes.clone());
                 sc.sync_known_bots(bots, active_bot_id);
                 sc.sync_tailnet_status(tailnet_status.clone());
@@ -314,6 +504,7 @@ impl AppShell {
 
         let _ = self.remote_host.tray_mac.create_icon();
         let _ = self.remote_host.tray_win.tray();
+        let _ = self.remote_host.tray_linux.create_icon();
         self.sync_remote_tray_status(cx);
         self.spawn_remote_host_poll_loop(cx);
     }
@@ -344,6 +535,54 @@ impl AppShell {
             .as_ref()
             .and_then(|c| c.current_code.clone());
 
+        let quick_devices: Vec<TrayQuickDevice> = self
+            .computers
+            .computers
+            .iter()
+            .filter(|n| n.online && !n.is_current_device)
+            .take(8)
+            .map(|n| {
+                let peer = self.computers.tailnet_status.as_ref().and_then(|ts| {
+                    ts.peers.iter().find(|p| {
+                        p.node_id == n.node_id
+                            || n.device_id
+                                .as_deref()
+                                .is_some_and(|did| !did.is_empty() && p.device_id == did)
+                    })
+                });
+                let transport_label = if let Some(p) = peer {
+                    match (p.relay_mode, p.rtt_ms) {
+                        (TailnetRelayMode::DirectUdp, Some(rtt)) => format!("P2P {rtt}ms"),
+                        (TailnetRelayMode::DirectUdp, None) => "P2P".to_string(),
+                        (TailnetRelayMode::DerpRelay, Some(rtt)) => format!("DERP {rtt}ms"),
+                        (TailnetRelayMode::DerpRelay, None) => "DERP".to_string(),
+                        _ => "Online".to_string(),
+                    }
+                } else if n.kind == ComputerNodeKind::CloudServer {
+                    "Cloud".to_string()
+                } else if let Some(rtt) = n.latency_ms {
+                    format!("{rtt}ms")
+                } else {
+                    "Online".to_string()
+                };
+                TrayQuickDevice {
+                    node_id: n.node_id.clone(),
+                    display_name: n.display_name.clone(),
+                    transport_label,
+                }
+            })
+            .collect();
+
+        self.remote_host
+            .tray_mac
+            .set_online_quick_devices(quick_devices.clone());
+        self.remote_host
+            .tray_win
+            .set_online_quick_devices(quick_devices.clone());
+        self.remote_host
+            .tray_linux
+            .set_online_quick_devices(quick_devices);
+
         self.remote_host.tray_mac.set_remote_control_status(
             online,
             count,
@@ -354,6 +593,15 @@ impl AppShell {
             &lang,
         );
         self.remote_host.tray_win.set_remote_control_status(
+            online,
+            count,
+            by_ai,
+            allow_remote,
+            assist_id.clone(),
+            assist_code.clone(),
+            &lang,
+        );
+        self.remote_host.tray_linux.set_remote_control_status(
             online,
             count,
             by_ai,
@@ -504,9 +752,36 @@ impl AppShell {
         .detach();
     }
 
+    fn fire_graceful_host_offline(&self) {
+        let Some(node_id) = self.computers.current_host_node_id.clone() else {
+            return;
+        };
+        let Some(fence) = self.computer_fence() else {
+            return;
+        };
+        let c = fence.client().clone();
+        let tok = fence.token().to_string();
+        let epoch = fence.client_epoch();
+        self.client.runtime().spawn(async move {
+            let _ = c
+                .notify_device_offline_with_token(&tok, epoch, &node_id)
+                .await;
+        });
+    }
+
     pub fn handle_tray_action(&mut self, action_id: &str, cx: &mut Context<Self>) {
+        if let Some(node_id) = action_id.strip_prefix(tray_action_ids::CONNECT_DEVICE_PREFIX) {
+            if !node_id.trim().is_empty() {
+                self.open_remote_workbench_for_node(node_id.trim().to_string(), cx);
+                cx.activate(true);
+            }
+            return;
+        }
         match action_id {
-            tray_action_ids::SHOW_FABUSHI | tray_action_ids::OPEN_ALIAS => {
+            tray_action_ids::SHOW_FABUSHI => {
+                cx.activate(true);
+            }
+            tray_action_ids::OPEN_REMOTE_COMPUTERS | tray_action_ids::OPEN_ALIAS => {
                 self.open_remote_computers_hub(cx);
                 cx.activate(true);
             }
@@ -522,6 +797,10 @@ impl AppShell {
                 let next = !prev;
                 if let Some(cfg) = self.computers.assist_config.as_mut() {
                     cfg.allow_assist = next;
+                }
+                if !next {
+                    self.disconnect_all_remote_control(cx);
+                    self.fire_graceful_host_offline();
                 }
                 self.sync_computers_to_views(cx);
                 if let Some(fence) = self.computer_fence() {
@@ -570,8 +849,34 @@ impl AppShell {
                 }
             }
             tray_action_ids::COPY_ASSIST => {
-                if !self.remote_host.tray_mac.assist_id.trim().is_empty() {
-                    let clip = self.remote_host.tray_mac.formatted_assist_clipboard_text();
+                let clip_opt = self
+                    .computers
+                    .assist_config
+                    .as_ref()
+                    .filter(|c| !c.assist_id.trim().is_empty())
+                    .map(|c| {
+                        format_assist_clipboard_text_cross_platform(
+                            &c.assist_id,
+                            c.current_code.as_deref(),
+                            self.active_lang_id(),
+                        )
+                    })
+                    .or_else(|| {
+                        if !self.remote_host.tray_win.assist_id.trim().is_empty() {
+                            Some(self.remote_host.tray_win.formatted_assist_clipboard_text())
+                        } else if !self.remote_host.tray_mac.assist_id.trim().is_empty() {
+                            Some(self.remote_host.tray_mac.formatted_assist_clipboard_text())
+                        } else if !self.remote_host.tray_linux.assist_id.trim().is_empty() {
+                            Some(
+                                self.remote_host
+                                    .tray_linux
+                                    .formatted_assist_clipboard_text(),
+                            )
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(clip) = clip_opt {
                     cx.write_to_clipboard(ClipboardItem::new_string(clip));
                     self.enqueue_computer_toast(
                         "已复制设备协助码与验证码",
@@ -584,6 +889,7 @@ impl AppShell {
                 }
             }
             tray_action_ids::QUIT => {
+                self.fire_graceful_host_offline();
                 cx.quit();
             }
             _ => {}
@@ -599,6 +905,7 @@ impl AppShell {
         let mut hub_rx = shared_remote_engine().hub.subscribe_events();
         let mac_notify = crate::platform::mac::tray_mac::TrayMacMac::action_notify();
         let win_notify = crate::platform::win::tray_win::TrayWinWin::action_notify();
+        let linux_notify = crate::platform::linux::tray_linux::TrayLinuxLinux::action_notify();
         self.client.runtime().spawn(async move {
             loop {
                 tokio::select! {
@@ -622,6 +929,11 @@ impl AppShell {
                             break;
                         }
                     }
+                    _ = linux_notify.notified() => {
+                        if wake_tx.unbounded_send(()).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -635,6 +947,9 @@ impl AppShell {
                             shell.handle_tray_action(&act, cx);
                         }
                         while let Some(act) = shell.remote_host.tray_win.poll_native_action() {
+                            shell.handle_tray_action(&act, cx);
+                        }
+                        while let Some(act) = shell.remote_host.tray_linux.poll_native_action() {
                             shell.handle_tray_action(&act, cx);
                         }
                         let current_sessions = shell.combined_remote_sessions();
@@ -791,6 +1106,7 @@ impl AppShell {
                             return None;
                         }
                         let active_remote_ui = shell.overlays.computer_overlay.is_some()
+                            || shell.active_panel == ActiveWorkspacePanel::RemoteComputers
                             || shell.active_panel == ActiveWorkspacePanel::Settings
                             || !shell.computers.active_sessions.is_empty()
                             || !shell.computers.pending_approvals.is_empty()
@@ -1019,6 +1335,19 @@ impl AppShell {
         initial_tab: WorkbenchTab,
         cx: &mut Context<Self>,
     ) {
+        self.open_remote_workbench_for_node_with_assist(node_id, initial_tab, None, None, cx);
+    }
+
+    /// Opens `ComputerWorkbench` for `node_id`, optionally carrying a cross-account Remote Assist
+    /// `session_id` and `temp_relay_token`.
+    pub fn open_remote_workbench_for_node_with_assist(
+        &mut self,
+        node_id: String,
+        initial_tab: WorkbenchTab,
+        assist_session_id: Option<String>,
+        assist_relay_token: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
         let node_opt = self
@@ -1072,6 +1401,12 @@ impl AppShell {
             if peer_opt.is_some() {
                 wb.sync_tailnet_peer_state(peer_opt.as_ref());
             }
+            wb.assist_session_id = assist_session_id.clone();
+            wb.assist_relay_token = assist_relay_token.clone();
+            if wb.assist_relay_token.is_some() {
+                wb.is_connected = true;
+                wb.connection_state = StreamConnectionState::Connecting;
+            }
             wb.active_tab = initial_tab;
             if initial_tab == WorkbenchTab::RemoteTerminal {
                 wb.terminal_focused = true;
@@ -1086,21 +1421,22 @@ impl AppShell {
                     if !snap.accessibility_granted {
                         wb.needs_accessibility_permission_guide = true;
                     }
-                    wb.status_banner = Some(if snap.screen_state.needs_restart() {
-                        tr_str(
-                            &wb.language_id,
-                            "录屏权限已在系统设置中开启，请点击「重启 Fabushi」使其生效",
-                            "Screen Recording enabled in Settings — click Restart Fabushi to apply",
-                        )
-                        .to_string()
-                    } else {
-                        tr_str(
-                            &wb.language_id,
-                            "未获取到录屏权限：请点击「在设置中开启」并将悬浮卡片中的 Fabushi 拖入系统设置列表",
-                            "Screen Recording required: click Open in Settings and drag Fabushi into the list",
-                        )
-                        .to_string()
-                    });
+                    wb.show_toast(
+                        if snap.screen_state.needs_restart() {
+                            tr_str(
+                                &wb.language_id,
+                                "录屏权限已在系统设置中开启，请点击「重启 Fabushi」使其生效",
+                                "Screen Recording enabled in Settings — click Restart Fabushi to apply",
+                            )
+                        } else {
+                            tr_str(
+                                &wb.language_id,
+                                "未获取到录屏权限：请点击「在设置中开启」并将悬浮卡片中的 Fabushi 拖入系统设置列表",
+                                "Screen Recording required: click Open in Settings and drag Fabushi into the list",
+                            )
+                        },
+                        true,
+                    );
                 }
             }
             wb.ensure_terminal_input(wcx);
@@ -1147,18 +1483,1385 @@ impl AppShell {
         self.prepare_for_computer_overlay_open(cx);
         self.overlays.computer_overlay = Some(overlay.clone());
         self.reconcile_chat_scoped_toasts(cx);
-        if initial_tab == WorkbenchTab::DesktopScreen && !defer_initial_capture {
-            self.handle_workbench_command(node_id, WorkbenchCommand::RefreshScreen, overlay, cx);
-        } else if initial_tab == WorkbenchTab::RemoteTerminal {
+
+        // Drain any initial commands queued during workbench construction (e.g. initial PTY NewSession).
+        let init_cmds = overlay.update(cx, |w, _| w.take_commands());
+        for cmd in init_cmds {
+            self.handle_workbench_command(node_id.clone(), cmd, overlay.clone(), cx);
+        }
+
+        // Query multi-monitor layout immediately for accurate Retina / multi-monitor pointer mapping.
+        self.handle_workbench_command(
+            node_id.clone(),
+            WorkbenchCommand::ListDisplays,
+            overlay.clone(),
+            cx,
+        );
+        if initial_tab == WorkbenchTab::RemoteFiles {
             let cwd = overlay.read(cx).remote_cwd.clone();
             self.handle_workbench_command(
-                node_id,
+                node_id.clone(),
                 WorkbenchCommand::ListFiles { path: cwd },
-                overlay,
+                overlay.clone(),
                 cx,
             );
         }
+
+        // Start continuous adaptive frame streaming loop & incremental PTY output stream loop.
+        self.spawn_remote_stream_loop(node_id.clone(), overlay.clone(), cx);
+        self.spawn_remote_terminal_stream_loop(node_id, overlay, cx);
         cx.notify();
+    }
+
+    /// Invoked from `AppShell::hide_remote_computer` before dropping `computer_overlay`:
+    /// cancels active streaming loops and emits `KeyEvent { action: "release_all" }` so
+    /// held modifier keys never stick on the remote host.
+    pub(crate) fn on_remote_workbench_closing(&mut self, cx: &mut Context<Self>) {
+        let Some(ov) = self.overlays.computer_overlay.clone() else {
+            return;
+        };
+        let (node_id_opt, macos_remap, relay_token) = ov.update(cx, |wb, _| {
+            wb.stream_generation = wb.stream_generation.wrapping_add(1);
+            (
+                wb.node_id.clone(),
+                wb.stream_settings.macos_hotkey_mapping,
+                wb.assist_relay_token.clone(),
+            )
+        });
+        let Some(node_id) = node_id_opt else {
+            return;
+        };
+        let Some(fence) = self.computer_fence() else {
+            return;
+        };
+        let caller_label = self
+            .session_sync
+            .username
+            .clone()
+            .unwrap_or_else(|| "Desktop".to_string());
+        let c = fence.client().clone();
+        let req = RemoteComputerCommandRequest {
+            node_id,
+            caller_device_id: Some(c.device_id()),
+            caller_bot_id: None,
+            caller_label,
+            operation: RemoteComputerOp::KeyEvent {
+                action: "release_all".to_string(),
+                key: None,
+                scancode: None,
+                text: None,
+                modifiers: Vec::new(),
+                macos_remap: Some(macos_remap),
+            },
+        };
+        let tok = fence.token().to_string();
+        let epoch = fence.client_epoch();
+        self.client.runtime().spawn(async move {
+            let _ =
+                execute_remote_op_any_token(&c, &tok, epoch, relay_token.as_deref(), &req).await;
+        });
+    }
+
+    /// Responds to an incoming Remote Assist host-consent request (`accept` / `view_only` / deny).
+    pub(crate) fn respond_pending_assist_consent(
+        &mut self,
+        session_id: String,
+        accept: bool,
+        view_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fence) = self.computer_fence() else {
+            return;
+        };
+        if !accept {
+            self.computers
+                .active_sessions
+                .retain(|s| s.session_id != session_id);
+        } else if let Some(sess) = self
+            .computers
+            .active_sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
+            sess.consent_status = Some("approved".to_string());
+            sess.permissions = Some(RemoteAssistPermissionsDto {
+                view_only,
+                allow_clipboard: !view_only,
+                allow_file_transfer: false,
+                allow_audio: true,
+                allow_terminal: false,
+            });
+        }
+        self.sync_computers_to_views(cx);
+        cx.notify();
+
+        let body = RemoteAssistRespondRequest {
+            accept,
+            permissions: accept.then_some(RemoteAssistPermissionsDto {
+                view_only,
+                allow_clipboard: !view_only,
+                allow_file_transfer: false,
+                allow_audio: true,
+                allow_terminal: false,
+            }),
+        };
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let c = fence.client().clone();
+            let tok = fence.token().to_string();
+            let epoch = fence.client_epoch();
+            let sid = session_id.clone();
+            let res = run_on_tokio(&c.clone(), async move {
+                c.respond_remote_assist_with_token(&tok, epoch, &sid, &body)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .and_then(|inner| inner);
+
+            let _ = weak.update(app, |shell, cx| {
+                if !shell.computer_fence_matches(&fence) {
+                    return;
+                }
+                match res {
+                    Ok(()) => {
+                        if accept {
+                            if view_only {
+                                shell.enqueue_computer_toast(
+                                    "已接受远程协助（仅允许观看）",
+                                    "Remote assist accepted (view-only)",
+                                    2200,
+                                    cx,
+                                );
+                            } else {
+                                shell.enqueue_computer_toast(
+                                    "已接受远程协助控制请求",
+                                    "Remote assist control accepted",
+                                    2200,
+                                    cx,
+                                );
+                            }
+                        } else {
+                            shell.enqueue_computer_toast(
+                                "已拒绝远程协助请求",
+                                "Remote assist request declined",
+                                2000,
+                                cx,
+                            );
+                        }
+                        shell.refresh_remote_assist_and_grants(cx);
+                    }
+                    Err(err) => {
+                        let pfx = tr_str(
+                            shell.active_lang_id(),
+                            "响应远程协助失败",
+                            "Failed to respond to assist request",
+                        );
+                        shell.show_non_chat_toast(format!("{pfx}: {err}"), 2600, cx);
+                        shell.refresh_remote_assist_and_grants(cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Continuous adaptive frame streaming loop using `RemoteComputerOp::CaptureFrame` (Tailnet P2P first)
+    /// with measured RTT/FPS/bitrate/decode_ms telemetry, idle frame-hash skip, and exponential backoff reconnect.
+    fn spawn_remote_stream_loop(
+        &mut self,
+        node_id: String,
+        overlay: Entity<ComputerWorkbench>,
+        cx: &mut Context<Self>,
+    ) {
+        if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
+            return;
+        }
+        let Some(fence) = self.computer_fence() else {
+            return;
+        };
+        let my_gen = overlay.read(cx).stream_generation;
+        let caller_label = self
+            .session_sync
+            .username
+            .clone()
+            .unwrap_or_else(|| "Desktop".to_string());
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut reconnect_attempt: u32 = 0;
+            let mut last_clip_poll_at = Instant::now();
+
+            loop {
+                let tick_cfg = weak
+                    .update(app, |shell, cx| {
+                        if !shell.computer_fence_matches(&fence)
+                            || shell.overlays.computer_overlay.as_ref() != Some(&overlay)
+                        {
+                            return None;
+                        }
+                        let wb = overlay.read(cx);
+                        if wb.stream_generation != my_gen || wb.should_close {
+                            return None;
+                        }
+                        let paused = wb.active_tab != WorkbenchTab::DesktopScreen
+                            || wb.needs_screen_permission_guide
+                            || wb.force_local_permission_modal;
+                        Some((
+                            paused,
+                            wb.stream_settings.clone(),
+                            wb.telemetry.last_frame_hash,
+                            wb.is_clipboard_synced,
+                            wb.last_remote_clipboard_seq,
+                            wb.assist_relay_token.clone(),
+                        ))
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((
+                    paused,
+                    settings,
+                    last_hash,
+                    clip_sync_enabled,
+                    last_clip_seq,
+                    relay_token,
+                )) = tick_cfg
+                else {
+                    break;
+                };
+
+                if paused {
+                    app.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    continue;
+                }
+
+                let (quality, max_w, max_h) = capture_params_for_quality(settings.quality);
+                let c = fence.client().clone();
+                let tok = fence.token().to_string();
+                let epoch = fence.client_epoch();
+                let req = RemoteComputerCommandRequest {
+                    node_id: node_id.clone(),
+                    caller_device_id: Some(c.device_id()),
+                    caller_bot_id: None,
+                    caller_label: caller_label.clone(),
+                    operation: RemoteComputerOp::CaptureFrame {
+                        display_id: Some(settings.display_index),
+                        quality: Some(quality),
+                        max_width: max_w,
+                        max_height: max_h,
+                        include_cursor: Some(true),
+                        last_frame_hash: last_hash,
+                        format: Some("jpeg".to_string()),
+                    },
+                };
+
+                let t0 = Instant::now();
+                let res = run_on_tokio(&c.clone(), async move {
+                    execute_remote_op_any_token(&c, &tok, epoch, relay_token.as_deref(), &req).await
+                })
+                .await
+                .and_then(|inner| inner);
+                let rtt_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                let now_ms = unix_now_ms().max(0) as u64;
+
+                let next_wait_ms = weak
+                    .update(app, |shell, cx| {
+                        if !shell.computer_fence_matches(&fence)
+                            || shell.overlays.computer_overlay.as_ref() != Some(&overlay)
+                        {
+                            return None;
+                        }
+                        if overlay.read(cx).stream_generation != my_gen {
+                            return None;
+                        }
+                        match res {
+                            Ok(out) if out.ok => {
+                                reconnect_attempt = 0;
+                                let delay = overlay.update(cx, |wb, wcx| {
+                                    if let Ok(frame) =
+                                        serde_json::from_str::<RemoteStreamFrameDto>(&out.stdout)
+                                    {
+                                        wb.apply_stream_frame(&frame, rtt_ms, now_ms);
+                                    } else if let Some(ref data_url) = out.frame_data_url {
+                                        let dec_t0 = Instant::now();
+                                        let bytes_len =
+                                            decode_data_url_image_with_bytes(data_url)
+                                                .map(|(_, b, _)| b.len())
+                                                .unwrap_or(0);
+                                        wb.update_frame_url(Some(data_url.clone()));
+                                        let dec_ms = dec_t0.elapsed().as_millis() as u32;
+                                        wb.is_connected = true;
+                                        wb.connection_state = StreamConnectionState::Connected;
+                                        wb.telemetry.record_frame(
+                                            bytes_len,
+                                            rtt_ms,
+                                            out.duration_ms as u32,
+                                            dec_ms,
+                                            false,
+                                            "PNG",
+                                            0,
+                                            0,
+                                            None,
+                                            now_ms,
+                                        );
+                                        wb.device.fps = wb.telemetry.measured_fps;
+                                        wb.device.latency_ms = wb.telemetry.rtt_ms;
+                                    }
+                                    let wait = wb.telemetry.recommended_next_interval_ms(
+                                        wb.stream_settings.target_fps,
+                                        false,
+                                    );
+                                    wcx.notify();
+                                    wait
+                                });
+                                if clip_sync_enabled
+                                    && last_clip_poll_at.elapsed() >= Duration::from_millis(2500)
+                                {
+                                    last_clip_poll_at = Instant::now();
+                                    shell.poll_remote_clipboard_once(
+                                        node_id.clone(),
+                                        last_clip_seq,
+                                        overlay.clone(),
+                                        cx,
+                                    );
+                                }
+                                Some(delay.max(12))
+                            }
+                            Ok(out) => {
+                                let lower_err = out.stderr.to_ascii_lowercase();
+                                let is_perm = out.stdout.contains("fallback_png_permission_denied")
+                                    || lower_err.contains("permission")
+                                    || lower_err.contains("tcc")
+                                    || lower_err.contains("screen_recording")
+                                    || out.stderr.contains("-3801")
+                                    || out.stderr.contains("录屏");
+                                let is_pending = lower_err.contains("approval")
+                                    || lower_err.contains("pending")
+                                    || out.stderr.contains("审批");
+                                if is_perm {
+                                    overlay.update(cx, |wb, wcx| {
+                                        wb.needs_screen_permission_guide = true;
+                                        wb.remote_permission_error = if !out.stderr.is_empty() {
+                                            Some(out.stderr.clone())
+                                        } else {
+                                            None
+                                        };
+                                        if wb.is_local_device {
+                                            request_permissions_refresh(true);
+                                        }
+                                        wcx.notify();
+                                    });
+                                    Some(500)
+                                } else if is_pending {
+                                    overlay.update(cx, |wb, wcx| {
+                                        wb.show_toast(out.stderr.clone(), false);
+                                        wcx.notify();
+                                    });
+                                    Some(1500)
+                                } else {
+                                    reconnect_attempt = reconnect_attempt.saturating_add(1);
+                                    let retry_ms =
+                                        StreamConnectionState::backoff_delay_ms(reconnect_attempt);
+                                    overlay.update(cx, |wb, wcx| {
+                                        wb.is_connected = false;
+                                        wb.telemetry.last_frame_hash = None;
+                                        wb.connection_state =
+                                            StreamConnectionState::Reconnecting {
+                                                attempt: reconnect_attempt,
+                                                next_retry_ms: retry_ms,
+                                                last_error: out.stderr.clone(),
+                                            };
+                                        wcx.notify();
+                                    });
+                                    Some(retry_ms)
+                                }
+                            }
+                            Err(err) => {
+                                reconnect_attempt = reconnect_attempt.saturating_add(1);
+                                let retry_ms =
+                                    StreamConnectionState::backoff_delay_ms(reconnect_attempt);
+                                overlay.update(cx, |wb, wcx| {
+                                    wb.is_connected = false;
+                                    wb.telemetry.last_frame_hash = None;
+                                    wb.connection_state = StreamConnectionState::Reconnecting {
+                                        attempt: reconnect_attempt,
+                                        next_retry_ms: retry_ms,
+                                        last_error: err,
+                                    };
+                                    wcx.notify();
+                                });
+                                Some(retry_ms)
+                            }
+                        }
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some(wait_ms) = next_wait_ms else {
+                    break;
+                };
+                app.background_executor()
+                    .timer(Duration::from_millis(wait_ms))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// Continuous incremental PTY byte stream reader active only when `RemoteTerminal` tab is selected.
+    fn spawn_remote_terminal_stream_loop(
+        &mut self,
+        node_id: String,
+        overlay: Entity<ComputerWorkbench>,
+        cx: &mut Context<Self>,
+    ) {
+        if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
+            return;
+        }
+        let Some(fence) = self.computer_fence() else {
+            return;
+        };
+        let caller_label = self
+            .session_sync
+            .username
+            .clone()
+            .unwrap_or_else(|| "Desktop".to_string());
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                let cursor_opt = weak
+                    .update(app, |shell, cx| {
+                        if !shell.computer_fence_matches(&fence)
+                            || shell.overlays.computer_overlay.as_ref() != Some(&overlay)
+                        {
+                            return None;
+                        }
+                        let wb = overlay.read(cx);
+                        if wb.should_close {
+                            return None;
+                        }
+                        if wb.active_tab != WorkbenchTab::RemoteTerminal {
+                            return Some(None);
+                        }
+                        let cursor = wb
+                            .terminal_view
+                            .as_ref()
+                            .and_then(|tv| tv.read(cx).active_remote_stream_cursor());
+                        Some(cursor.map(|(sid, seq)| (sid, seq, wb.assist_relay_token.clone())))
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some(maybe_active) = cursor_opt else {
+                    break;
+                };
+                let Some((session_id, since_seq, relay_token)) = maybe_active else {
+                    app.background_executor()
+                        .timer(Duration::from_millis(240))
+                        .await;
+                    continue;
+                };
+
+                let c = fence.client().clone();
+                let tok = fence.token().to_string();
+                let epoch = fence.client_epoch();
+                let req = RemoteComputerCommandRequest {
+                    node_id: node_id.clone(),
+                    caller_device_id: Some(c.device_id()),
+                    caller_bot_id: None,
+                    caller_label: caller_label.clone(),
+                    operation: RemoteComputerOp::TerminalStreamRead {
+                        session_id: session_id.clone(),
+                        since_seq: Some(since_seq),
+                        max_bytes: Some(32 * 1024),
+                    },
+                };
+
+                let res = run_on_tokio(&c.clone(), async move {
+                    execute_remote_op_any_token(&c, &tok, epoch, relay_token.as_deref(), &req).await
+                })
+                .await
+                .and_then(|inner| inner);
+
+                let got_bytes = weak
+                    .update(app, |shell, cx| {
+                        if !shell.computer_fence_matches(&fence)
+                            || shell.overlays.computer_overlay.as_ref() != Some(&overlay)
+                        {
+                            return None;
+                        }
+                        let mut had_data = false;
+                        if let Ok(out) = res {
+                            if out.ok {
+                                let (bytes, next_seq, alive) =
+                                    parse_terminal_stream_output(&out.stdout);
+                                if !bytes.is_empty() || next_seq.is_some() || alive == Some(false) {
+                                    had_data = !bytes.is_empty();
+                                    overlay.update(cx, |wb, wcx| {
+                                        if !bytes.is_empty() {
+                                            wb.feed_pty_output(Some(&session_id), &bytes, wcx);
+                                        }
+                                        if let Some(term) = wb.terminal_view.as_ref() {
+                                            term.update(wcx, |t, tcx| {
+                                                if let Some(seq) = next_seq {
+                                                    t.advance_output_seq(&session_id, seq);
+                                                }
+                                                if alive == Some(false) {
+                                                    t.mark_session_exited(&session_id, 0);
+                                                }
+                                                tcx.notify();
+                                            });
+                                        }
+                                        wcx.notify();
+                                    });
+                                }
+                            }
+                        }
+                        Some(had_data)
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some(had_data) = got_bytes else {
+                    break;
+                };
+                let delay = if had_data { 50 } else { 150 };
+                app.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn poll_remote_clipboard_once(
+        &mut self,
+        node_id: String,
+        since_seq: u64,
+        overlay: Entity<ComputerWorkbench>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fence) = self.computer_fence() else {
+            return;
+        };
+        let relay_token = overlay.read(cx).assist_relay_token.clone();
+        let caller_label = self
+            .session_sync
+            .username
+            .clone()
+            .unwrap_or_else(|| "Desktop".to_string());
+        let c = fence.client().clone();
+        let device_id = c.device_id();
+        let req = RemoteComputerCommandRequest {
+            node_id,
+            caller_device_id: Some(device_id.clone()),
+            caller_bot_id: None,
+            caller_label,
+            operation: RemoteComputerOp::SyncClipboard {
+                op: "get".to_string(),
+                text: None,
+                seq: Some(since_seq),
+                origin: Some(device_id),
+            },
+        };
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let tok = fence.token().to_string();
+            let epoch = fence.client_epoch();
+            let res = run_on_tokio(&c.clone(), async move {
+                execute_remote_op_any_token(&c, &tok, epoch, relay_token.as_deref(), &req).await
+            })
+            .await
+            .and_then(|inner| inner);
+            let _ = weak.update(app, |shell, cx| {
+                if !shell.computer_fence_matches(&fence)
+                    || shell.overlays.computer_overlay.as_ref() != Some(&overlay)
+                {
+                    return;
+                }
+                if let Ok(out) = res {
+                    if out.ok {
+                        let (txt_opt, seq_opt) = parse_clipboard_sync_response(&out.stdout);
+                        if let Some(txt) = txt_opt {
+                            let should_apply = overlay.update(cx, |wb, _| {
+                                if !wb.is_clipboard_synced {
+                                    return false;
+                                }
+                                if wb.last_synced_clipboard_text.as_deref() == Some(txt.as_str()) {
+                                    return false;
+                                }
+                                if let Some(s) = seq_opt {
+                                    if s <= wb.last_remote_clipboard_seq {
+                                        return false;
+                                    }
+                                    wb.last_remote_clipboard_seq = s;
+                                }
+                                wb.last_synced_clipboard_text = Some(txt.clone());
+                                true
+                            });
+                            if should_apply {
+                                cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                            }
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn capture_and_save_remote_screenshot(
+        &mut self,
+        node_id: String,
+        overlay: Entity<ComputerWorkbench>,
+        cx: &mut Context<Self>,
+    ) {
+        let cached = overlay.read(cx).last_frame_bytes.clone();
+        if let Some((raw_bytes, fmt)) = cached {
+            match save_remote_screenshot_png(&raw_bytes, fmt, &self.app_root_dir) {
+                Ok((saved_path, png_bytes)) => {
+                    let img = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes);
+                    cx.write_to_clipboard(ClipboardItem::from(ClipboardEntry::from(img)));
+                    let fname = saved_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("screenshot.png")
+                        .to_string();
+                    overlay.update(cx, |wb, wcx| {
+                        let msg = if wb.language_id.starts_with("zh") {
+                            format!("截屏已保存并复制到剪贴板: {fname}")
+                        } else {
+                            format!("Screenshot saved & copied: {fname}")
+                        };
+                        wb.show_toast(msg, false);
+                        wcx.notify();
+                    });
+                }
+                Err(err) => {
+                    overlay.update(cx, |wb, wcx| {
+                        wb.show_toast(err, true);
+                        wcx.notify();
+                    });
+                }
+            }
+            return;
+        }
+
+        // No cached frame yet — fetch a fresh high-res PNG capture then save + copy!
+        let Some(fence) = self.computer_fence() else {
+            return;
+        };
+        let relay_token = overlay.read(cx).assist_relay_token.clone();
+        let display_id = overlay.read(cx).stream_settings.display_index;
+        let caller_label = self
+            .session_sync
+            .username
+            .clone()
+            .unwrap_or_else(|| "Desktop".to_string());
+        let c = fence.client().clone();
+        let req = RemoteComputerCommandRequest {
+            node_id,
+            caller_device_id: Some(c.device_id()),
+            caller_bot_id: None,
+            caller_label,
+            operation: RemoteComputerOp::CaptureFrame {
+                display_id: Some(display_id),
+                quality: Some(95),
+                max_width: None,
+                max_height: None,
+                include_cursor: Some(true),
+                last_frame_hash: None,
+                format: Some("png".to_string()),
+            },
+        };
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let tok = fence.token().to_string();
+            let epoch = fence.client_epoch();
+            let res = run_on_tokio(&c.clone(), async move {
+                execute_remote_op_any_token(&c, &tok, epoch, relay_token.as_deref(), &req).await
+            })
+            .await
+            .and_then(|inner| inner);
+            let _ = weak.update(app, |shell, cx| {
+                if !shell.computer_fence_matches(&fence) {
+                    return;
+                }
+                match res {
+                    Ok(out) if out.ok => {
+                        let raw_opt = serde_json::from_str::<RemoteStreamFrameDto>(&out.stdout)
+                            .ok()
+                            .and_then(|f| {
+                                crate::views::computer_workbench::decode_codec_frame_image(
+                                    &f.codec,
+                                    &f.data_b64,
+                                )
+                                .map(|(_, bytes, fmt)| (bytes, fmt))
+                            })
+                            .or_else(|| {
+                                out.frame_data_url
+                                    .as_deref()
+                                    .and_then(decode_data_url_image_with_bytes)
+                                    .map(|(_, bytes, fmt)| (bytes, fmt))
+                            });
+                        if let Some((bytes, fmt)) = raw_opt {
+                            match save_remote_screenshot_png(&bytes, fmt, &shell.app_root_dir) {
+                                Ok((path, png_bytes)) => {
+                                    let img =
+                                        gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes);
+                                    cx.write_to_clipboard(ClipboardItem::from(
+                                        ClipboardEntry::from(img),
+                                    ));
+                                    let fname = path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("screenshot.png")
+                                        .to_string();
+                                    overlay.update(cx, |wb, wcx| {
+                                        let msg = if wb.language_id.starts_with("zh") {
+                                            format!("截屏已保存并复制到剪贴板: {fname}")
+                                        } else {
+                                            format!("Screenshot saved & copied: {fname}")
+                                        };
+                                        wb.show_toast(msg, false);
+                                        wcx.notify();
+                                    });
+                                }
+                                Err(err) => {
+                                    overlay.update(cx, |wb, wcx| {
+                                        wb.show_toast(err, true);
+                                        wcx.notify();
+                                    });
+                                }
+                            }
+                        } else {
+                            overlay.update(cx, |wb, wcx| {
+                                wb.show_toast(
+                                    tr_str(
+                                        &wb.language_id,
+                                        "截屏未返回图像数据",
+                                        "Screenshot returned no image data",
+                                    ),
+                                    true,
+                                );
+                                wcx.notify();
+                            });
+                        }
+                    }
+                    Ok(out) => {
+                        overlay.update(cx, |wb, wcx| {
+                            wb.show_toast(out.stderr, true);
+                            wcx.notify();
+                        });
+                    }
+                    Err(err) => {
+                        overlay.update(cx, |wb, wcx| {
+                            wb.show_toast(err, true);
+                            wcx.notify();
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_remote_file_upload(
+        &mut self,
+        node_id: String,
+        remote_dir: String,
+        overlay: Entity<ComputerWorkbench>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fence) = self.computer_fence() else {
+            return;
+        };
+        let prompt_title = tr_str(
+            self.active_lang_id(),
+            "选择要上传到远程电脑的文件",
+            "Choose file(s) to upload to remote computer",
+        );
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(gpui::SharedString::from(prompt_title)),
+        });
+        let caller_label = self
+            .session_sync
+            .username
+            .clone()
+            .unwrap_or_else(|| "Desktop".to_string());
+        let relay_token = overlay.read(cx).assist_relay_token.clone();
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            const CHUNK_SIZE: usize = 256 * 1024;
+            for local_path in paths {
+                let Ok(bytes) = std::fs::read(&local_path) else {
+                    continue;
+                };
+                let file_name = local_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(sanitize_download_filename)
+                    .unwrap_or_else(|| "upload.bin".to_string());
+                let remote_path = if remote_dir.trim().is_empty() || remote_dir.trim() == "~" {
+                    format!("~/{file_name}")
+                } else {
+                    format!("{}/{}", remote_dir.trim_end_matches('/'), file_name)
+                };
+                let total_bytes = bytes.len() as u64;
+                let transfer_id = format!("up-{}-{}", unix_now_ms(), file_name);
+                let now = unix_now_ms();
+                let task = FileTransferTaskDto {
+                    transfer_id: transfer_id.clone(),
+                    direction: FileTransferDirection::Upload,
+                    local_path: local_path.to_string_lossy().to_string(),
+                    remote_path: remote_path.clone(),
+                    total_bytes,
+                    transferred_bytes: 0,
+                    chunk_size: CHUNK_SIZE as u32,
+                    sha256: None,
+                    status: FileTransferStatus::Running,
+                    conflict_policy: FileConflictPolicy::Overwrite,
+                    error: None,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                };
+                let alive = weak
+                    .update(app, |shell, cx| {
+                        if !shell.computer_fence_matches(&fence) {
+                            return false;
+                        }
+                        overlay.update(cx, |wb, wcx| {
+                            wb.file_drawer_open = true;
+                            wb.upsert_file_transfer(task.clone());
+                            wcx.notify();
+                        });
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+
+                let c = fence.client().clone();
+                let tok = fence.token().to_string();
+                let epoch = fence.client_epoch();
+                let start_t = Instant::now();
+                let mut offset: usize = 0;
+                let mut chunk_idx: u32 = 0;
+                let mut failed_err: Option<String> = None;
+
+                // Initialize upload session on remote host FileTransferManager.
+                let init_req = RemoteComputerCommandRequest {
+                    node_id: node_id.clone(),
+                    caller_device_id: Some(c.device_id()),
+                    caller_bot_id: None,
+                    caller_label: caller_label.clone(),
+                    operation: RemoteComputerOp::FileTransferOp {
+                        op: "init_upload".to_string(),
+                        transfer_id: Some(transfer_id.clone()),
+                        local_path: Some(local_path.to_string_lossy().to_string()),
+                        remote_path: Some(remote_path.clone()),
+                        chunk_index: None,
+                        chunk_b64: None,
+                        total_size: Some(total_bytes),
+                        sha256_hex: None,
+                    },
+                };
+                let c_init = c.clone();
+                let tok_init = tok.clone();
+                let assist_init = relay_token.clone();
+                let init_res = run_on_tokio(&c_init.clone(), async move {
+                    execute_remote_op_any_token(
+                        &c_init,
+                        &tok_init,
+                        epoch,
+                        assist_init.as_deref(),
+                        &init_req,
+                    )
+                    .await
+                })
+                .await
+                .and_then(|inner| inner);
+                let remote_transfer_id = match init_res {
+                    Ok(out) if out.ok => serde_json::from_str::<FileTransferTaskDto>(&out.stdout)
+                        .ok()
+                        .map(|dto| dto.transfer_id)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| transfer_id.clone()),
+                    Ok(out) => {
+                        failed_err = Some(if out.stderr.is_empty() {
+                            "init_upload rejected".to_string()
+                        } else {
+                            out.stderr
+                        });
+                        transfer_id.clone()
+                    }
+                    Err(e) => {
+                        failed_err = Some(e);
+                        transfer_id.clone()
+                    }
+                };
+
+                while failed_err.is_none()
+                    && (offset < bytes.len() || (bytes.is_empty() && chunk_idx == 0))
+                {
+                    // Honor pause / cancel state cleanly between chunks!
+                    let status_opt = weak
+                        .update(app, |_, cx| {
+                            overlay
+                                .read(cx)
+                                .file_transfers
+                                .iter()
+                                .find(|t| t.transfer_id == transfer_id)
+                                .map(|t| t.status)
+                        })
+                        .ok()
+                        .flatten();
+                    match status_opt {
+                        Some(FileTransferStatus::Cancelled) | None => {
+                            failed_err = Some("cancelled".to_string());
+                            break;
+                        }
+                        Some(FileTransferStatus::Paused) => {
+                            app.background_executor()
+                                .timer(Duration::from_millis(250))
+                                .await;
+                            continue;
+                        }
+                        _ => {}
+                    }
+
+                    let end = (offset + CHUNK_SIZE).min(bytes.len());
+                    let chunk = &bytes[offset..end];
+                    let chunk_b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+                    let req = RemoteComputerCommandRequest {
+                        node_id: node_id.clone(),
+                        caller_device_id: Some(c.device_id()),
+                        caller_bot_id: None,
+                        caller_label: caller_label.clone(),
+                        operation: RemoteComputerOp::FileTransferOp {
+                            op: "write_chunk".to_string(),
+                            transfer_id: Some(remote_transfer_id.clone()),
+                            local_path: Some(local_path.to_string_lossy().to_string()),
+                            remote_path: Some(remote_path.clone()),
+                            chunk_index: Some(chunk_idx),
+                            chunk_b64: Some(chunk_b64),
+                            total_size: Some(total_bytes),
+                            sha256_hex: None,
+                        },
+                    };
+                    let c_step = c.clone();
+                    let tok_step = tok.clone();
+                    let assist_step = relay_token.clone();
+                    let res = run_on_tokio(&c_step.clone(), async move {
+                        execute_remote_op_any_token(
+                            &c_step,
+                            &tok_step,
+                            epoch,
+                            assist_step.as_deref(),
+                            &req,
+                        )
+                        .await
+                    })
+                    .await
+                    .and_then(|inner| inner);
+
+                    match res {
+                        Ok(out) if out.ok => {
+                            offset = end;
+                            chunk_idx = chunk_idx.saturating_add(1);
+                            let elapsed_ms = start_t.elapsed().as_millis().max(1) as u64;
+                            let speed_bps = (offset as u64).saturating_mul(1000) / elapsed_ms;
+                            let _ = weak.update(app, |_, cx| {
+                                overlay.update(cx, |wb, wcx| {
+                                    if let Some(t) = wb
+                                        .file_transfers
+                                        .iter_mut()
+                                        .find(|t| t.transfer_id == transfer_id)
+                                    {
+                                        t.transferred_bytes = offset as u64;
+                                        t.updated_at_ms = unix_now_ms();
+                                    }
+                                    wb.transfer_speeds_bps.insert(transfer_id.clone(), speed_bps);
+                                    wcx.notify();
+                                });
+                            });
+                            if bytes.is_empty() {
+                                break;
+                            }
+                        }
+                        Ok(out) => {
+                            failed_err = Some(if out.stderr.is_empty() {
+                                "upload chunk rejected".to_string()
+                            } else {
+                                out.stderr
+                            });
+                            break;
+                        }
+                        Err(e) => {
+                            failed_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+
+                let _ = weak.update(app, |shell, cx| {
+                    overlay.update(cx, |wb, wcx| {
+                        wb.transfer_speeds_bps.remove(&transfer_id);
+                        if let Some(t) = wb
+                            .file_transfers
+                            .iter_mut()
+                            .find(|t| t.transfer_id == transfer_id)
+                        {
+                            t.updated_at_ms = unix_now_ms();
+                            if let Some(ref err) = failed_err {
+                                if err == "cancelled" {
+                                    t.status = FileTransferStatus::Cancelled;
+                                } else {
+                                    t.status = FileTransferStatus::Failed;
+                                    t.error = Some(err.clone());
+                                }
+                            } else {
+                                t.transferred_bytes = t.total_bytes;
+                                t.status = FileTransferStatus::Completed;
+                            }
+                        }
+                        if failed_err.is_none() {
+                            let msg = if wb.language_id.starts_with("zh") {
+                                format!("文件上传完成: {file_name}")
+                            } else {
+                                format!("Upload complete: {file_name}")
+                            };
+                            wb.show_toast(msg, false);
+                        } else if let Some(ref err) = failed_err {
+                            if err != "cancelled" {
+                                wb.show_toast(err.clone(), true);
+                            }
+                        }
+                        wcx.notify();
+                    });
+                    if failed_err.is_none() {
+                        shell.handle_workbench_command(
+                            node_id.clone(),
+                            WorkbenchCommand::ListFiles {
+                                path: remote_dir.clone(),
+                            },
+                            overlay.clone(),
+                            cx,
+                        );
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_remote_file_download(
+        &mut self,
+        node_id: String,
+        remote_path: String,
+        overlay: Entity<ComputerWorkbench>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fence) = self.computer_fence() else {
+            return;
+        };
+        let raw_name = remote_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("remote-file.bin");
+        let safe_name = sanitize_download_filename(raw_name);
+        let downloads_dir = resolve_default_downloads_dir(&self.app_root_dir);
+        let _ = std::fs::create_dir_all(&downloads_dir);
+        let local_dest = allocate_unique_download_path(&downloads_dir, &safe_name);
+        let transfer_id = format!("dl-{}-{}", unix_now_ms(), safe_name);
+        let now = unix_now_ms();
+        let task = FileTransferTaskDto {
+            transfer_id: transfer_id.clone(),
+            direction: FileTransferDirection::Download,
+            local_path: local_dest.to_string_lossy().to_string(),
+            remote_path: remote_path.clone(),
+            total_bytes: 0,
+            transferred_bytes: 0,
+            chunk_size: 256 * 1024,
+            sha256: None,
+            status: FileTransferStatus::Running,
+            conflict_policy: FileConflictPolicy::Rename,
+            error: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        overlay.update(cx, |wb, wcx| {
+            wb.file_drawer_open = true;
+            wb.upsert_file_transfer(task);
+            wcx.notify();
+        });
+
+        let caller_label = self
+            .session_sync
+            .username
+            .clone()
+            .unwrap_or_else(|| "Desktop".to_string());
+        let relay_token = overlay.read(cx).assist_relay_token.clone();
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let c = fence.client().clone();
+            let tok = fence.token().to_string();
+            let epoch = fence.client_epoch();
+            let start_t = Instant::now();
+            let mut collected: Vec<u8> = Vec::new();
+            let mut chunk_idx: u32 = 0;
+            let mut total_size: u64 = 0;
+            let mut failed_err: Option<String> = None;
+
+            // Initialize download session on remote host FileTransferManager.
+            let init_req = RemoteComputerCommandRequest {
+                node_id: node_id.clone(),
+                caller_device_id: Some(c.device_id()),
+                caller_bot_id: None,
+                caller_label: caller_label.clone(),
+                operation: RemoteComputerOp::FileTransferOp {
+                    op: "init_download".to_string(),
+                    transfer_id: Some(transfer_id.clone()),
+                    local_path: Some(local_dest.to_string_lossy().to_string()),
+                    remote_path: Some(remote_path.clone()),
+                    chunk_index: None,
+                    chunk_b64: None,
+                    total_size: None,
+                    sha256_hex: None,
+                },
+            };
+            let c_init = c.clone();
+            let tok_init = tok.clone();
+            let assist_init = relay_token.clone();
+            let init_res = run_on_tokio(&c_init.clone(), async move {
+                execute_remote_op_any_token(
+                    &c_init,
+                    &tok_init,
+                    epoch,
+                    assist_init.as_deref(),
+                    &init_req,
+                )
+                .await
+            })
+            .await
+            .and_then(|inner| inner);
+            let remote_transfer_id = match init_res {
+                Ok(out) if out.ok => {
+                    if let Ok(dto) = serde_json::from_str::<FileTransferTaskDto>(&out.stdout) {
+                        total_size = dto.total_bytes;
+                        if !dto.transfer_id.trim().is_empty() {
+                            dto.transfer_id
+                        } else {
+                            transfer_id.clone()
+                        }
+                    } else {
+                        transfer_id.clone()
+                    }
+                }
+                Ok(out) => {
+                    failed_err = Some(if out.stderr.is_empty() {
+                        "init_download rejected".to_string()
+                    } else {
+                        out.stderr
+                    });
+                    transfer_id.clone()
+                }
+                Err(e) => {
+                    failed_err = Some(e);
+                    transfer_id.clone()
+                }
+            };
+
+            while failed_err.is_none() {
+                let status_opt = weak
+                    .update(app, |_, cx| {
+                        overlay
+                            .read(cx)
+                            .file_transfers
+                            .iter()
+                            .find(|t| t.transfer_id == transfer_id)
+                            .map(|t| t.status)
+                    })
+                    .ok()
+                    .flatten();
+                match status_opt {
+                    Some(FileTransferStatus::Cancelled) | None => {
+                        failed_err = Some("cancelled".to_string());
+                        break;
+                    }
+                    Some(FileTransferStatus::Paused) => {
+                        app.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
+                        continue;
+                    }
+                    _ => {}
+                }
+
+                let req = RemoteComputerCommandRequest {
+                    node_id: node_id.clone(),
+                    caller_device_id: Some(c.device_id()),
+                    caller_bot_id: None,
+                    caller_label: caller_label.clone(),
+                    operation: RemoteComputerOp::FileTransferOp {
+                        op: "read_chunk".to_string(),
+                        transfer_id: Some(remote_transfer_id.clone()),
+                        local_path: Some(local_dest.to_string_lossy().to_string()),
+                        remote_path: Some(remote_path.clone()),
+                        chunk_index: Some(chunk_idx),
+                        chunk_b64: None,
+                        total_size: None,
+                        sha256_hex: None,
+                    },
+                };
+                let c_step = c.clone();
+                let tok_step = tok.clone();
+                let assist_step = relay_token.clone();
+                let res = run_on_tokio(&c_step.clone(), async move {
+                    execute_remote_op_any_token(
+                        &c_step,
+                        &tok_step,
+                        epoch,
+                        assist_step.as_deref(),
+                        &req,
+                    )
+                    .await
+                })
+                .await
+                .and_then(|inner| inner);
+
+                match res {
+                    Ok(out) if out.ok => {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&out.stdout) {
+                            if let Some(tot) = val
+                                .get("total_bytes")
+                                .or_else(|| val.get("total_size"))
+                                .and_then(|v| v.as_u64())
+                            {
+                                total_size = tot;
+                            }
+                            let chunk_bytes = val
+                                .get("chunk_b64")
+                                .or_else(|| val.get("data_b64"))
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+                                .unwrap_or_default();
+                            let eof = val
+                                .get("eof")
+                                .or_else(|| val.get("is_last"))
+                                .or_else(|| val.get("done"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or_else(|| {
+                                    chunk_bytes.is_empty()
+                                        || (total_size > 0
+                                            && (collected.len() + chunk_bytes.len()) as u64
+                                                >= total_size)
+                                });
+                            collected.extend_from_slice(&chunk_bytes);
+                            chunk_idx = chunk_idx.saturating_add(1);
+                            let elapsed_ms = start_t.elapsed().as_millis().max(1) as u64;
+                            let speed_bps =
+                                (collected.len() as u64).saturating_mul(1000) / elapsed_ms;
+                            let cur_len = collected.len() as u64;
+                            let cur_tot = total_size.max(cur_len);
+                            let _ = weak.update(app, |_, cx| {
+                                overlay.update(cx, |wb, wcx| {
+                                    if let Some(t) = wb
+                                        .file_transfers
+                                        .iter_mut()
+                                        .find(|t| t.transfer_id == transfer_id)
+                                    {
+                                        t.total_bytes = cur_tot;
+                                        t.transferred_bytes = cur_len;
+                                        t.updated_at_ms = unix_now_ms();
+                                    }
+                                    wb.transfer_speeds_bps.insert(transfer_id.clone(), speed_bps);
+                                    wcx.notify();
+                                });
+                            });
+                            if eof {
+                                break;
+                            }
+                        } else {
+                            // Plain stdout fallback
+                            collected.extend_from_slice(out.stdout.as_bytes());
+                            total_size = collected.len() as u64;
+                            break;
+                        }
+                    }
+                    Ok(out) => {
+                        failed_err = Some(if out.stderr.is_empty() {
+                            "download failed".to_string()
+                        } else {
+                            out.stderr
+                        });
+                        break;
+                    }
+                    Err(e) => {
+                        failed_err = Some(e);
+                        break;
+                    }
+                }
+            }
+
+            if failed_err.is_none() {
+                if let Err(err) = std::fs::write(&local_dest, &collected) {
+                    failed_err = Some(format!("failed to write {}: {err}", local_dest.display()));
+                }
+            }
+
+            let _ = weak.update(app, |_, cx| {
+                overlay.update(cx, |wb, wcx| {
+                    wb.transfer_speeds_bps.remove(&transfer_id);
+                    if let Some(t) = wb
+                        .file_transfers
+                        .iter_mut()
+                        .find(|t| t.transfer_id == transfer_id)
+                    {
+                        t.updated_at_ms = unix_now_ms();
+                        if let Some(ref err) = failed_err {
+                            if err == "cancelled" {
+                                t.status = FileTransferStatus::Cancelled;
+                            } else {
+                                t.status = FileTransferStatus::Failed;
+                                t.error = Some(err.clone());
+                            }
+                        } else {
+                            let final_len = collected.len() as u64;
+                            t.total_bytes = total_size.max(final_len);
+                            t.transferred_bytes = final_len;
+                            t.status = FileTransferStatus::Completed;
+                        }
+                    }
+                    if failed_err.is_none() {
+                        let msg = if wb.language_id.starts_with("zh") {
+                            format!("已下载到 Downloads: {safe_name}")
+                        } else {
+                            format!("Downloaded to Downloads: {safe_name}")
+                        };
+                        wb.show_toast(msg, false);
+                    } else if let Some(ref err) = failed_err {
+                        if err != "cancelled" {
+                            wb.show_toast(err.clone(), true);
+                        }
+                    }
+                    wcx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     /// Executes an interactive `WorkbenchCommand` on `node_id` and feeds results back into `overlay`.
@@ -1169,87 +2872,108 @@ impl AppShell {
         overlay: Entity<ComputerWorkbench>,
         cx: &mut Context<Self>,
     ) {
-        if let WorkbenchCommand::TerminalAction(RemoteTerminalAction::CopyToClipboard(text)) = &cmd
-        {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-            overlay.update(cx, |wb, wcx| {
-                wb.status_banner = Some(
-                    tr_str(
-                        &wb.language_id,
-                        "已复制终端选区到剪贴板",
-                        "Copied terminal selection",
-                    )
-                    .to_string(),
-                );
-                wcx.notify();
-            });
-            return;
-        }
-        if let WorkbenchCommand::FileTransferAction {
-            transfer_id,
-            action,
-            ..
-        } = &cmd
-        {
-            let banner = if action == "pause" {
-                format!("Paused transfer {transfer_id}")
-            } else {
-                format!("Resumed transfer {transfer_id}")
-            };
-            overlay.update(cx, |wb, wcx| {
-                wb.status_banner = Some(banner);
-                wcx.notify();
-            });
-            return;
-        }
-        if let WorkbenchCommand::SetStreamSettings(settings) = &cmd {
-            overlay.update(cx, |wb, wcx| {
-                wb.status_banner = Some(format!(
-                    "{} ({}fps · {:?})",
-                    tr_str(
-                        &wb.language_id,
-                        "已应用画质与控制流设置",
-                        "Stream settings applied"
-                    ),
-                    settings.target_fps,
-                    settings.quality
-                ));
-                wcx.notify();
-            });
-            return;
-        }
-        if let WorkbenchCommand::ToggleVirtualDisplay {
-            enabled,
-            width,
-            height,
-        } = &cmd
-        {
-            let dp = &shared_remote_engine().display_privacy;
-            if *enabled {
-                let _ = dp.create_virtual_display(*width, *height, 60);
-            } else {
-                for vd in dp.virtual_displays() {
-                    dp.remove_virtual_display(vd.display_id);
-                }
-            }
-            overlay.update(cx, |wb, wcx| {
-                wb.status_banner = Some(if *enabled {
-                    format!("Virtual display enabled ({width}x{height})")
-                } else {
-                    "Virtual display disabled".to_string()
+        match &cmd {
+            WorkbenchCommand::TerminalAction(RemoteTerminalAction::CopyToClipboard(text)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                overlay.update(cx, |wb, wcx| {
+                    wb.show_toast(
+                        tr_str(
+                            &wb.language_id,
+                            "已复制终端选区到剪贴板",
+                            "Copied terminal selection",
+                        ),
+                        false,
+                    );
+                    wcx.notify();
                 });
-                wcx.notify();
-            });
-            return;
+                return;
+            }
+            WorkbenchCommand::TakeScreenshot => {
+                self.capture_and_save_remote_screenshot(node_id, overlay, cx);
+                return;
+            }
+            WorkbenchCommand::ReconnectNow => {
+                self.spawn_remote_stream_loop(node_id, overlay, cx);
+                return;
+            }
+            WorkbenchCommand::UploadLocalFile { remote_dir } => {
+                self.start_remote_file_upload(node_id, remote_dir.clone(), overlay, cx);
+                return;
+            }
+            WorkbenchCommand::DownloadRemoteFile { remote_path } => {
+                self.start_remote_file_download(node_id, remote_path.clone(), overlay, cx);
+                return;
+            }
+            _ => {}
         }
+
+        // Handle local clipboard push read BEFORE going async on Tokio.
+        let push_clip_text = if let WorkbenchCommand::SyncClipboard { op, text } = &cmd {
+            if op == "push" {
+                let txt = text
+                    .clone()
+                    .or_else(|| cx.read_from_clipboard().and_then(|item| item.text()));
+                if txt.as_deref().unwrap_or("").is_empty() {
+                    overlay.update(cx, |wb, wcx| {
+                        wb.show_toast(
+                            tr_str(
+                                &wb.language_id,
+                                "本机剪贴板为空，无文本可发送",
+                                "Local clipboard is empty",
+                            ),
+                            false,
+                        );
+                        wcx.notify();
+                    });
+                    return;
+                }
+                txt
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let Some(fence) = self.computer_fence() else {
             return;
         };
+
+        // Wake adaptive stream pacing back to full speed immediately upon user pointer/key input.
+        if matches!(
+            cmd,
+            WorkbenchCommand::SendPointerEvent { .. }
+                | WorkbenchCommand::SendKeyEvent { .. }
+                | WorkbenchCommand::SendGuiClick { .. }
+                | WorkbenchCommand::SendGuiText { .. }
+                | WorkbenchCommand::SendHotkey { .. }
+                | WorkbenchCommand::SwitchDisplay { .. }
+        ) {
+            overlay.update(cx, |wb, _| {
+                wb.telemetry.unchanged_streak = 0;
+            });
+        }
+
+        let (relay_token, display_index, last_clip_seq) = {
+            let wb = overlay.read(cx);
+            (
+                wb.assist_relay_token.clone(),
+                wb.stream_settings.display_index,
+                wb.last_remote_clipboard_seq,
+            )
+        };
+        let device_id = self.client.device_id();
+
         let operation = match &cmd {
-            WorkbenchCommand::RefreshScreen | WorkbenchCommand::TakeScreenshot => {
-                RemoteComputerOp::CaptureScreen
-            }
+            WorkbenchCommand::RefreshScreen => RemoteComputerOp::CaptureFrame {
+                display_id: Some(display_index),
+                quality: Some(78),
+                max_width: Some(1920),
+                max_height: Some(1080),
+                include_cursor: Some(true),
+                last_frame_hash: None,
+                format: Some("jpeg".to_string()),
+            },
             WorkbenchCommand::SendGuiClick { x, y } => RemoteComputerOp::GuiInput {
                 action: "click".to_string(),
                 x: Some(*x),
@@ -1257,13 +2981,106 @@ impl AppShell {
                 text: None,
                 key: None,
             },
-            WorkbenchCommand::SendGuiText { text } => RemoteComputerOp::GuiInput {
-                action: "type".to_string(),
-                x: None,
-                y: None,
-                text: Some(text.clone()),
+            WorkbenchCommand::SendGuiText { text } => RemoteComputerOp::KeyEvent {
+                action: "text".to_string(),
                 key: None,
+                scancode: None,
+                text: Some(text.clone()),
+                modifiers: Vec::new(),
+                macos_remap: Some(false),
             },
+            WorkbenchCommand::SendPointerEvent {
+                action,
+                button,
+                nx,
+                ny,
+                display_id,
+                dx,
+                dy,
+                modifiers,
+            } => RemoteComputerOp::PointerEvent {
+                action: action.clone(),
+                button: button.clone(),
+                nx: *nx,
+                ny: *ny,
+                display_id: Some(*display_id),
+                dx: *dx,
+                dy: *dy,
+                modifiers: modifiers.clone(),
+            },
+            WorkbenchCommand::SendKeyEvent {
+                action,
+                key,
+                text,
+                modifiers,
+                macos_remap,
+            } => RemoteComputerOp::KeyEvent {
+                action: action.clone(),
+                key: key.clone(),
+                scancode: None,
+                text: text.clone(),
+                modifiers: modifiers.clone(),
+                macos_remap: Some(*macos_remap),
+            },
+            WorkbenchCommand::SyncClipboard { op, .. } => {
+                if op == "push" {
+                    RemoteComputerOp::SyncClipboard {
+                        op: "set".to_string(),
+                        text: push_clip_text.clone(),
+                        seq: Some(last_clip_seq.saturating_add(1)),
+                        origin: Some(device_id.clone()),
+                    }
+                } else {
+                    RemoteComputerOp::SyncClipboard {
+                        op: "get".to_string(),
+                        text: None,
+                        seq: Some(last_clip_seq),
+                        origin: Some(device_id.clone()),
+                    }
+                }
+            }
+            WorkbenchCommand::SetStreamSettings(settings) => RemoteComputerOp::SetStreamConfig {
+                settings: settings.clone(),
+            },
+            WorkbenchCommand::ToggleVirtualDisplay {
+                enabled,
+                width,
+                height,
+            } => RemoteComputerOp::SemanticAction {
+                element_id: "fabushi.remote.virtual_display".to_string(),
+                action: if *enabled {
+                    "enable_virtual_display".to_string()
+                } else {
+                    "disable_virtual_display".to_string()
+                },
+                value: Some(format!("{width}x{height}")),
+            },
+            WorkbenchCommand::FileTransferAction {
+                transfer_id,
+                action,
+                ..
+            } => RemoteComputerOp::FileTransferOp {
+                op: action.clone(),
+                transfer_id: Some(transfer_id.clone()),
+                local_path: None,
+                remote_path: None,
+                chunk_index: None,
+                chunk_b64: None,
+                total_size: None,
+                sha256_hex: None,
+            },
+            WorkbenchCommand::CancelFileTransfer { transfer_id } => {
+                RemoteComputerOp::FileTransferOp {
+                    op: "cancel".to_string(),
+                    transfer_id: Some(transfer_id.clone()),
+                    local_path: None,
+                    remote_path: None,
+                    chunk_index: None,
+                    chunk_b64: None,
+                    total_size: None,
+                    sha256_hex: None,
+                }
+            }
             WorkbenchCommand::RunShell { command, cwd } => RemoteComputerOp::ShellExec {
                 command: command.clone(),
                 cwd: cwd.clone(),
@@ -1286,23 +3103,23 @@ impl AppShell {
                     message: message.clone(),
                 }
             }
-            WorkbenchCommand::SendRelativeMouseDelta { dx, dy } => RemoteComputerOp::MouseAction {
-                action: "move".to_string(),
-                x: None,
-                y: None,
-                dx: Some(*dx),
-                dy: Some(*dy),
+            WorkbenchCommand::SendRelativeMouseDelta { dx, dy } => RemoteComputerOp::PointerEvent {
+                action: "relative_move".to_string(),
                 button: None,
-                clicks: None,
-                scroll_x: None,
-                scroll_y: None,
-                relative: true,
+                nx: 0.5,
+                ny: 0.5,
+                display_id: Some(display_index),
+                dx: Some(*dx as f32),
+                dy: Some(*dy as f32),
+                modifiers: Vec::new(),
             },
-            WorkbenchCommand::SendHotkey { key, modifiers } => RemoteComputerOp::KeyboardAction {
-                action: "hotkey".to_string(),
-                text: None,
+            WorkbenchCommand::SendHotkey { key, modifiers } => RemoteComputerOp::KeyEvent {
+                action: "press".to_string(),
                 key: Some(key.clone()),
+                scancode: None,
+                text: None,
                 modifiers: modifiers.clone(),
+                macos_remap: Some(overlay.read(cx).stream_settings.macos_hotkey_mapping),
             },
             WorkbenchCommand::PowerAction(action) => RemoteComputerOp::PowerAction {
                 action: action.clone(),
@@ -1378,23 +3195,18 @@ impl AppShell {
                     new_name: None,
                 },
                 RemoteTerminalAction::RefreshSession { session_id } => {
-                    RemoteComputerOp::TerminalOp {
-                        op: "read".to_string(),
-                        session_name: Some(session_id.clone()),
-                        shell: None,
-                        input: None,
-                        command: None,
-                        cols: None,
-                        rows: None,
-                        timeout_ms: None,
-                        new_name: None,
+                    RemoteComputerOp::TerminalStreamRead {
+                        session_id: session_id.clone(),
+                        since_seq: None,
+                        max_bytes: Some(32 * 1024),
                     }
                 }
                 RemoteTerminalAction::CopyToClipboard(_) => unreachable!(),
             },
-            WorkbenchCommand::SetStreamSettings(_)
-            | WorkbenchCommand::ToggleVirtualDisplay { .. }
-            | WorkbenchCommand::FileTransferAction { .. } => unreachable!(),
+            WorkbenchCommand::TakeScreenshot
+            | WorkbenchCommand::ReconnectNow
+            | WorkbenchCommand::UploadLocalFile { .. }
+            | WorkbenchCommand::DownloadRemoteFile { .. } => unreachable!(),
         };
 
         let caller_label = self
@@ -1402,10 +3214,9 @@ impl AppShell {
             .username
             .clone()
             .unwrap_or_else(|| "Desktop".to_string());
-        let client = self.client.clone();
         let req = RemoteComputerCommandRequest {
             node_id: node_id.clone(),
-            caller_device_id: Some(client.device_id()),
+            caller_device_id: Some(device_id),
             caller_bot_id: None,
             caller_label,
             operation,
@@ -1418,13 +3229,14 @@ impl AppShell {
             let c = fence.client().clone();
             let tok = fence.token().to_string();
             let epoch = fence.client_epoch();
+            let t0 = Instant::now();
             let res = run_on_tokio(&c.clone(), async move {
-                c.execute_remote_computer_op_with_token(&tok, epoch, &req)
-                    .await
-                    .map_err(|e| e.to_string())
+                execute_remote_op_any_token(&c, &tok, epoch, relay_token.as_deref(), &req).await
             })
             .await
             .and_then(|inner| inner);
+            let rtt_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            let now_ms = unix_now_ms().max(0) as u64;
 
             let _ = weak.update(app, |shell, cx| {
                 if !shell.computer_fence_matches(&fence) {
@@ -1447,119 +3259,182 @@ impl AppShell {
                             }
                             shell.sync_computers_to_views(cx);
                         }
+                        let mut pull_clip_to_apply: Option<String> = None;
                         overlay.update(cx, |wb, wcx| {
                             match &cmd {
-                                WorkbenchCommand::RefreshScreen | WorkbenchCommand::TakeScreenshot => {
-                                    if out.stdout.contains("fallback_png") {
-                                        wb.update_frame_url(None);
-                                        let is_perm_denied = out
-                                            .stdout
-                                            .contains("fallback_png_permission_denied")
-                                            || out.stderr.is_empty()
-                                            || out.stderr.to_ascii_lowercase().contains("permission")
-                                            || out.stderr.to_ascii_lowercase().contains("tcc")
+                                WorkbenchCommand::RefreshScreen => {
+                                    if out.ok {
+                                        if let Ok(frame) =
+                                            serde_json::from_str::<RemoteStreamFrameDto>(&out.stdout)
+                                        {
+                                            wb.apply_stream_frame(&frame, rtt_ms, now_ms);
+                                        } else if out.frame_data_url.is_some() {
+                                            wb.needs_screen_permission_guide = false;
+                                            wb.remote_permission_error = None;
+                                            wb.update_frame_url(out.frame_data_url.clone());
+                                        }
+                                    } else if !out.stderr.is_empty() {
+                                        let lower = out.stderr.to_ascii_lowercase();
+                                        if lower.contains("permission")
+                                            || lower.contains("tcc")
+                                            || lower.contains("screen_recording")
                                             || out.stderr.contains("-3801")
-                                            || out.stderr.contains("录屏");
-                                        wb.remote_permission_error = if !out.stderr.is_empty() {
-                                            Some(out.stderr.clone())
-                                        } else {
-                                            None
-                                        };
-                                        if is_perm_denied {
+                                            || out.stderr.contains("录屏")
+                                        {
                                             wb.needs_screen_permission_guide = true;
+                                            wb.remote_permission_error = Some(out.stderr.clone());
+                                        }
+                                        wb.show_toast(out.stderr.clone(), true);
+                                    }
+                                }
+                                WorkbenchCommand::SendPointerEvent { .. }
+                                | WorkbenchCommand::SendKeyEvent { .. }
+                                | WorkbenchCommand::SendGuiClick { .. }
+                                | WorkbenchCommand::SendGuiText { .. }
+                                | WorkbenchCommand::SendHotkey { .. }
+                                | WorkbenchCommand::SendRelativeMouseDelta { .. } => {
+                                    if out.ok {
+                                        wb.needs_accessibility_permission_guide = false;
+                                        wb.remote_permission_error = None;
+                                    } else if !out.stderr.is_empty() {
+                                        let lower = out.stderr.to_ascii_lowercase();
+                                        if out.stderr.contains("辅助功能")
+                                            || lower.contains("accessibility")
+                                            || lower.contains("permission")
+                                        {
+                                            wb.needs_accessibility_permission_guide = true;
+                                            wb.remote_permission_error = Some(out.stderr.clone());
                                             if wb.is_local_device {
                                                 request_permissions_refresh(true);
-                                                let snap = cached_permissions_snapshot();
-                                                wb.status_banner = Some(if snap.screen_state.needs_restart() {
+                                            }
+                                            wb.show_toast(out.stderr.clone(), true);
+                                        } else if pending_hint {
+                                            wb.show_toast(out.stderr.clone(), false);
+                                        }
+                                    }
+                                }
+                                WorkbenchCommand::SetStreamSettings(settings) => {
+                                    if out.ok {
+                                        wb.show_toast(
+                                            format!(
+                                                "{} ({}fps)",
+                                                tr_str(
+                                                    &wb.language_id,
+                                                    "远程流配置已同步",
+                                                    "Remote stream config applied"
+                                                ),
+                                                settings.target_fps
+                                            ),
+                                            false,
+                                        );
+                                    } else if !out.stderr.is_empty() {
+                                        wb.show_toast(out.stderr.clone(), true);
+                                    }
+                                }
+                                WorkbenchCommand::SyncClipboard { op, .. } => {
+                                    if out.ok {
+                                        if op == "push" {
+                                            if let Some(ref pushed) = push_clip_text {
+                                                wb.last_synced_clipboard_text =
+                                                    Some(pushed.clone());
+                                            }
+                                            wb.show_toast(
+                                                tr_str(
+                                                    &wb.language_id,
+                                                    "已发送本机剪贴板至远程设备",
+                                                    "Clipboard sent to remote host",
+                                                ),
+                                                false,
+                                            );
+                                        } else {
+                                            let (txt_opt, seq_opt) =
+                                                parse_clipboard_sync_response(&out.stdout);
+                                            if let Some(s) = seq_opt {
+                                                wb.last_remote_clipboard_seq = s;
+                                            }
+                                            if let Some(txt) = txt_opt {
+                                                wb.last_synced_clipboard_text = Some(txt.clone());
+                                                pull_clip_to_apply = Some(txt);
+                                                wb.show_toast(
                                                     tr_str(
                                                         &wb.language_id,
-                                                        "录屏权限已在系统设置中开启，请点击「重启 Fabushi」使其生效",
-                                                        "Screen Recording enabled in Settings — click Restart Fabushi to apply",
-                                                    )
-                                                    .to_string()
-                                                } else {
-                                                    tr_str(
-                                                        &wb.language_id,
-                                                        "未获取到录屏权限：请点击「在设置中开启」并将悬浮卡片中的 Fabushi 拖入系统设置列表",
-                                                        "Screen Recording required: click Open in Settings and drag Fabushi into the list",
-                                                    )
-                                                    .to_string()
-                                                });
-                                            } else {
-                                                wb.status_banner = Some(
-                                                    tr_str(
-                                                        &wb.language_id,
-                                                        "被控端未开启录屏权限（或开启后尚未重启 Fabushi），请在被控端完成授权",
-                                                        "Remote host missing Screen Recording permission (or needs restart after enabling)",
-                                                    )
-                                                    .to_string(),
+                                                        "已同步远程剪贴板",
+                                                        "Synced remote clipboard",
+                                                    ),
+                                                    false,
                                                 );
                                             }
-                                        } else {
-                                            wb.status_banner = Some(format!(
-                                                "{}: {}",
-                                                tr_str(&wb.language_id, "抓取桌面画面失败", "Screen capture failed"),
-                                                out.stderr
-                                            ));
                                         }
-                                    } else if out.frame_data_url.is_some() {
-                                        wb.needs_screen_permission_guide = false;
-                                        wb.remote_permission_error = None;
-                                        wb.update_frame_url(out.frame_data_url.clone());
-                                        wb.status_banner = Some(format!(
-                                            "{} ({}ms)",
-                                            if matches!(cmd, WorkbenchCommand::TakeScreenshot) {
-                                                tr_str(&wb.language_id, "已抓取高清截屏", "Screenshot captured")
-                                            } else {
-                                                tr_str(&wb.language_id, "已更新实时画面", "Screen captured")
-                                            },
-                                            out.duration_ms
-                                        ));
                                     } else if !out.stderr.is_empty() {
-                                        wb.status_banner = Some(out.stderr.clone());
+                                        wb.show_toast(out.stderr.clone(), true);
                                     }
                                 }
-                                WorkbenchCommand::SendGuiClick { x, y } => {
+                                WorkbenchCommand::ToggleVirtualDisplay { enabled, .. } => {
                                     if out.ok {
-                                        wb.needs_accessibility_permission_guide = false;
-                                        wb.remote_permission_error = None;
-                                        wb.status_banner = Some(format!(
-                                            "{} ({x}, {y})",
-                                            tr_str(&wb.language_id, "远程点击已生效", "Click applied")
-                                        ));
-                                    } else {
-                                        if out.stderr.contains("辅助功能")
-                                            || out.stderr.to_ascii_lowercase().contains("accessibility")
-                                            || out.stderr.to_ascii_lowercase().contains("permission")
-                                        {
-                                            wb.needs_accessibility_permission_guide = true;
-                                            wb.remote_permission_error = Some(out.stderr.clone());
-                                            if wb.is_local_device {
-                                                request_permissions_refresh(true);
-                                            }
-                                        }
-                                        wb.status_banner = Some(out.stderr.clone());
-                                    }
-                                }
-                                WorkbenchCommand::SendGuiText { .. } => {
-                                    if out.ok {
-                                        wb.needs_accessibility_permission_guide = false;
-                                        wb.status_banner = Some(
-                                            tr_str(&wb.language_id, "文本已发送到远程桌面", "Text delivered")
-                                                .to_string(),
+                                        wb.show_toast(
+                                            if *enabled {
+                                                tr_str(
+                                                    &wb.language_id,
+                                                    "远程虚拟显示器已启用",
+                                                    "Remote virtual display enabled",
+                                                )
+                                            } else {
+                                                tr_str(
+                                                    &wb.language_id,
+                                                    "远程虚拟显示器已关闭",
+                                                    "Remote virtual display disabled",
+                                                )
+                                            },
+                                            false,
                                         );
                                     } else {
-                                        if out.stderr.contains("辅助功能")
-                                            || out.stderr.to_ascii_lowercase().contains("accessibility")
-                                            || out.stderr.to_ascii_lowercase().contains("permission")
-                                        {
-                                            wb.needs_accessibility_permission_guide = true;
-                                            wb.remote_permission_error = Some(out.stderr.clone());
-                                            if wb.is_local_device {
-                                                request_permissions_refresh(true);
-                                            }
-                                        }
-                                        wb.status_banner = Some(out.stderr.clone());
+                                        // Honest rollback: never leave UI claiming virtual display succeeded if host reported Unavailable!
+                                        wb.virtual_display_enabled = !enabled;
+                                        let reason = if out.stderr.trim().is_empty() {
+                                            tr_str(
+                                                &wb.language_id,
+                                                "被控端当前系统不支持虚拟显示器",
+                                                "Virtual display is unavailable on remote host",
+                                            )
+                                            .to_string()
+                                        } else {
+                                            out.stderr.clone()
+                                        };
+                                        wb.show_toast(reason, true);
+                                    }
+                                }
+                                WorkbenchCommand::TogglePrivacyScreen { enabled, .. } => {
+                                    if out.ok {
+                                        wb.show_toast(
+                                            if *enabled {
+                                                tr_str(
+                                                    &wb.language_id,
+                                                    "被控端隐私屏已开启",
+                                                    "Host privacy screen enabled",
+                                                )
+                                            } else {
+                                                tr_str(
+                                                    &wb.language_id,
+                                                    "被控端隐私屏已关闭",
+                                                    "Host privacy screen disabled",
+                                                )
+                                            },
+                                            false,
+                                        );
+                                    } else {
+                                        // Honest rollback on failure!
+                                        wb.stream_settings.privacy_screen = !enabled;
+                                        let reason = if out.stderr.trim().is_empty() {
+                                            tr_str(
+                                                &wb.language_id,
+                                                "被控端当前环境不支持隐私屏",
+                                                "Privacy screen unavailable on remote host",
+                                            )
+                                            .to_string()
+                                        } else {
+                                            out.stderr.clone()
+                                        };
+                                        wb.show_toast(reason, true);
                                     }
                                 }
                                 WorkbenchCommand::RunShell { command, .. } => {
@@ -1571,20 +3446,20 @@ impl AppShell {
                                         None,
                                     );
                                     if pending_hint {
-                                        wb.status_banner = Some(out.stderr.clone());
+                                        wb.show_toast(out.stderr.clone(), false);
                                     }
                                 }
                                 WorkbenchCommand::ListFiles { path } => {
                                     wb.set_remote_files(path.clone(), out.entries.clone());
                                     if !out.ok && !out.stderr.is_empty() {
-                                        wb.status_banner = Some(out.stderr.clone());
+                                        wb.show_toast(out.stderr.clone(), true);
                                     }
                                 }
                                 WorkbenchCommand::ReadRemoteFile { path } => {
                                     if out.ok {
                                         wb.set_file_preview(path.clone(), out.stdout.clone());
                                     } else if !out.stderr.is_empty() {
-                                        wb.status_banner = Some(out.stderr.clone());
+                                        wb.show_toast(out.stderr.clone(), true);
                                     }
                                 }
                                 WorkbenchCommand::ListDisplays => {
@@ -1596,148 +3471,134 @@ impl AppShell {
                                 }
                                 WorkbenchCommand::SwitchDisplay { display_index } => {
                                     if out.ok {
-                                        wb.status_banner = Some(format!(
-                                            "{} #{display_index}",
-                                            tr_str(&wb.language_id, "已切换显示器", "Switched to display")
-                                        ));
+                                        wb.telemetry.last_frame_hash = None;
+                                        wb.show_toast(
+                                            format!(
+                                                "{} #{display_index}",
+                                                tr_str(
+                                                    &wb.language_id,
+                                                    "已切换远程显示器",
+                                                    "Switched to display"
+                                                )
+                                            ),
+                                            false,
+                                        );
                                     } else if !out.stderr.is_empty() {
-                                        wb.status_banner = Some(out.stderr.clone());
-                                    }
-                                }
-                                WorkbenchCommand::TogglePrivacyScreen { enabled, .. } => {
-                                    wb.status_banner = Some(if out.ok {
-                                        if *enabled {
-                                            tr_str(&wb.language_id, "隐私屏已开启", "Privacy screen enabled")
-                                        } else {
-                                            tr_str(&wb.language_id, "隐私屏已关闭", "Privacy screen disabled")
-                                        }
-                                        .to_string()
-                                    } else {
-                                        out.stderr.clone()
-                                    });
-                                }
-                                WorkbenchCommand::SendHotkey { key, modifiers } => {
-                                    if !out.ok && !out.stderr.is_empty() {
-                                        if out.stderr.contains("辅助功能")
-                                            || out.stderr.to_ascii_lowercase().contains("accessibility")
-                                            || out.stderr.to_ascii_lowercase().contains("permission")
-                                        {
-                                            wb.needs_accessibility_permission_guide = true;
-                                            wb.remote_permission_error = Some(out.stderr.clone());
-                                            if wb.is_local_device {
-                                                request_permissions_refresh(true);
-                                            }
-                                        }
-                                        wb.status_banner = Some(out.stderr.clone());
-                                    } else {
-                                        wb.needs_accessibility_permission_guide = false;
-                                        wb.status_banner = Some(format!(
-                                            "{} {:?}+{key}",
-                                            tr_str(&wb.language_id, "已发送组合键", "Sent hotkey"),
-                                            modifiers
-                                        ));
+                                        wb.show_toast(out.stderr.clone(), true);
                                     }
                                 }
                                 WorkbenchCommand::PowerAction(act) => {
-                                    wb.status_banner = Some(if out.ok {
-                                        format!(
-                                            "{}: {:?}",
-                                            tr_str(&wb.language_id, "电源指令已发送", "Power action sent"),
-                                            act
-                                        )
+                                    let is_zh = wb.language_id.starts_with("zh");
+                                    let lbl = crate::views::computer_workbench::format_power_action_label(act, is_zh);
+                                    if out.ok {
+                                        wb.show_toast(
+                                            format!(
+                                                "{}: {lbl}",
+                                                tr_str(
+                                                    &wb.language_id,
+                                                    "电源指令已执行",
+                                                    "Power action executed"
+                                                )
+                                            ),
+                                            false,
+                                        );
                                     } else {
-                                        out.stderr.clone()
-                                    });
+                                        wb.show_toast(out.stderr.clone(), true);
+                                    }
                                 }
                                 WorkbenchCommand::TerminalAction(act) => match act {
                                     RemoteTerminalAction::NewSession { name, .. } => {
-                                        if out.ok && !out.stdout.is_empty() {
-                                            wb.feed_pty_output(Some(name), out.stdout.as_bytes(), wcx);
-                                        } else if !out.ok && !out.stderr.is_empty() {
-                                            wb.status_banner = Some(out.stderr.clone());
+                                        if out.ok {
+                                            if let Ok(dto) =
+                                                serde_json::from_str::<TerminalSessionDto>(&out.stdout)
+                                            {
+                                                if let Some(term) = wb.terminal_view.as_ref() {
+                                                    term.update(wcx, |t, tcx| {
+                                                        t.bind_remote_session(
+                                                            name,
+                                                            Some(dto.session_id),
+                                                            Some(dto.shell),
+                                                            dto.cwd,
+                                                        );
+                                                        tcx.notify();
+                                                    });
+                                                }
+                                            }
+                                        } else if !out.stderr.is_empty() {
+                                            wb.show_toast(out.stderr.clone(), true);
                                         }
                                     }
-                                    RemoteTerminalAction::RefreshSession { session_id }
-                                    | RemoteTerminalAction::SendInput { session_id, .. } => {
-                                        if out.ok && !out.stdout.is_empty() {
-                                            wb.feed_pty_output(
-                                                Some(session_id),
-                                                out.stdout.as_bytes(),
-                                                wcx,
-                                            );
-                                        } else if !out.ok && !out.stderr.is_empty() {
-                                            wb.status_banner = Some(out.stderr.clone());
+                                    RemoteTerminalAction::SendInput { .. } => {
+                                        // Real PTY output arrives via the incremental TerminalStreamRead loop —
+                                        // NEVER feed "wrote N bytes" status strings into the terminal grid!
+                                        if !out.ok && !out.stderr.is_empty() {
+                                            wb.show_toast(out.stderr.clone(), true);
+                                        }
+                                    }
+                                    RemoteTerminalAction::RefreshSession { session_id } => {
+                                        if out.ok {
+                                            let (bytes, next_seq, _) =
+                                                parse_terminal_stream_output(&out.stdout);
+                                            if !bytes.is_empty() {
+                                                wb.feed_pty_output(Some(session_id), &bytes, wcx);
+                                            }
+                                            if let (Some(seq), Some(term)) =
+                                                (next_seq, wb.terminal_view.as_ref())
+                                            {
+                                                term.update(wcx, |t, _| {
+                                                    t.advance_output_seq(session_id, seq);
+                                                });
+                                            }
+                                        } else if !out.stderr.is_empty() {
+                                            wb.show_toast(out.stderr.clone(), true);
                                         }
                                     }
                                     _ => {
                                         if !out.ok && !out.stderr.is_empty() {
-                                            wb.status_banner = Some(out.stderr.clone());
+                                            wb.show_toast(out.stderr.clone(), true);
                                         }
                                     }
                                 },
-                                WorkbenchCommand::SendRelativeMouseDelta { .. } => {
-                                    if !out.ok
-                                        && (out.stderr.contains("辅助功能")
-                                            || out.stderr.to_ascii_lowercase().contains("accessibility")
-                                            || out.stderr.to_ascii_lowercase().contains("permission"))
-                                    {
-                                        wb.needs_accessibility_permission_guide = true;
-                                        wb.remote_permission_error = Some(out.stderr.clone());
-                                        if wb.is_local_device {
-                                            request_permissions_refresh(true);
-                                        }
-                                        wb.status_banner = Some(out.stderr.clone());
+                                WorkbenchCommand::FileTransferAction { .. }
+                                | WorkbenchCommand::CancelFileTransfer { .. } => {
+                                    if !out.ok && !out.stderr.is_empty() {
+                                        wb.show_toast(out.stderr.clone(), true);
                                     }
                                 }
-                                WorkbenchCommand::SetStreamSettings(_)
-                                | WorkbenchCommand::ToggleVirtualDisplay { .. }
-                                | WorkbenchCommand::FileTransferAction { .. } => {}
+                                WorkbenchCommand::TakeScreenshot
+                                | WorkbenchCommand::ReconnectNow
+                                | WorkbenchCommand::UploadLocalFile { .. }
+                                | WorkbenchCommand::DownloadRemoteFile { .. } => {}
                             }
                             wcx.notify();
                         });
+                        if let Some(txt) = pull_clip_to_apply {
+                            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        }
                         if pending_hint {
                             shell.refresh_computers(cx);
-                        }
-                        if out.ok
-                            && shell.overlays.computer_overlay.as_ref() == Some(&overlay)
-                            && matches!(
-                                cmd,
-                                WorkbenchCommand::SendGuiClick { .. }
-                                    | WorkbenchCommand::SendGuiText { .. }
-                                    | WorkbenchCommand::SwitchDisplay { .. }
-                                    | WorkbenchCommand::SendHotkey { .. }
-                            )
-                        {
-                            let nid_refresh = node_id.clone();
-                            let ov_refresh = overlay.clone();
-                            let fence_refresh = fence.clone();
-                            cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-                                app.background_executor()
-                                    .timer(Duration::from_millis(260))
-                                    .await;
-                                let _ = weak_shell.update(app, |shell, cx| {
-                                    if shell.computer_fence_matches(&fence_refresh)
-                                        && shell.overlays.computer_overlay.as_ref()
-                                            == Some(&ov_refresh)
-                                    {
-                                        shell.handle_workbench_command(
-                                            nid_refresh,
-                                            WorkbenchCommand::RefreshScreen,
-                                            ov_refresh,
-                                            cx,
-                                        );
-                                    }
-                                });
-                            })
-                            .detach();
                         }
                     }
                     Err(e) => {
                         overlay.update(cx, |wb, wcx| {
-                            wb.status_banner = Some(format!(
-                                "{}: {e}",
-                                tr_str(&wb.language_id, "远程操作失败", "Remote command failed")
-                            ));
+                            // Suppress noisy toast on background move events; show on explicit actions
+                            if !matches!(
+                                cmd,
+                                WorkbenchCommand::SendPointerEvent { ref action, .. }
+                                    if action == "move" || action == "relative_move"
+                            ) {
+                                wb.show_toast(
+                                    format!(
+                                        "{}: {e}",
+                                        tr_str(
+                                            &wb.language_id,
+                                            "远程操作失败",
+                                            "Remote command failed"
+                                        )
+                                    ),
+                                    true,
+                                );
+                            }
                             wcx.notify();
                         });
                     }
@@ -1950,8 +3811,8 @@ impl AppShell {
         .detach();
     }
 
-    /// Opens the standalone NetEase UU Remote-style Remote Computers hub (triggered from
-    /// the computer icon beside the user avatar, main menu, tray, or `/computer`).
+    /// Opens the full-bleed Fabushi Remote Control workspace panel (triggered from
+    /// the PageRail, main menu, tray, Settings launch card, or `/computer`).
     pub fn open_remote_computers_hub(&mut self, cx: &mut Context<Self>) {
         self.clear_ime_and_blur_content_hub_for_transition(true, cx);
         self.leave_browser_panel_if_active(cx);
@@ -1960,7 +3821,10 @@ impl AppShell {
         self.rtc_talk.active_talk_session_is_ai = false;
         self.overlays.media_viewer_overlay = None;
         self.overlays.iv_viewer_overlay = None;
-        self.overlays.computer_overlay = None;
+        if self.overlays.computer_overlay.is_some() {
+            self.on_remote_workbench_closing(cx);
+            self.overlays.computer_overlay = None;
+        }
         self.main_menu_drawer.update(cx, |d, _| d.close());
         self.sidebar.update(cx, |sb, sb_cx| {
             sb.cancel_compose_mode();
@@ -1993,7 +3857,7 @@ impl AppShell {
             });
             scx.notify();
         });
-        self.active_panel = ActiveWorkspacePanel::Settings;
+        self.active_panel = ActiveWorkspacePanel::RemoteComputers;
         self.sync_nav_rail_destination_silent(NavDestination::RemoteComputer, cx);
         self.sync_apple_sidebar_to_active_panel(cx);
         self.reconcile_chat_scoped_toasts(cx);
@@ -2063,6 +3927,103 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         match ev {
+            SettingsComputersEvent::OpenRemoteComputersHub => {
+                self.open_remote_computers_hub(cx);
+            }
+            SettingsComputersEvent::CopyText { label, text } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                let pfx = tr_str(self.active_lang_id(), "已复制", "Copied");
+                self.show_non_chat_toast(format!("{pfx}: {label}"), 1800, cx);
+            }
+            SettingsComputersEvent::WakeDevice {
+                node_id,
+                mac_address,
+            } => {
+                let mac = mac_address.trim().to_string();
+                if !crate::views::computer_workbench::is_valid_unicast_wol_mac(&mac) {
+                    self.enqueue_computer_toast(
+                        "未配置有效的 WOL MAC 地址",
+                        "Invalid or missing WOL MAC address",
+                        2200,
+                        cx,
+                    );
+                    return;
+                }
+                // Try local LAN magic packet first (for sleeping LAN machines), and notify remote/server if online peer can relay.
+                let local_res = fabushi_remote_engine::power::send_wake_on_lan(&mac, None);
+                match local_res {
+                    Ok(()) => {
+                        self.enqueue_computer_toast(
+                            "已发送网络唤醒 (Wake-on-LAN) 魔术包",
+                            "Wake-on-LAN magic packet sent",
+                            2200,
+                            cx,
+                        );
+                    }
+                    Err(local_err) => {
+                        if let Some(fence) = self.computer_fence() {
+                            let nid = node_id.clone();
+                            let caller_label = self
+                                .session_sync
+                                .username
+                                .clone()
+                                .unwrap_or_else(|| "Desktop".to_string());
+                            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                                if !fence.preflight_ui(&weak, app).await {
+                                    return;
+                                }
+                                let c = fence.client().clone();
+                                let tok = fence.token().to_string();
+                                let epoch = fence.client_epoch();
+                                let req = RemoteComputerCommandRequest {
+                                    node_id: nid,
+                                    caller_device_id: Some(c.device_id()),
+                                    caller_bot_id: None,
+                                    caller_label,
+                                    operation: RemoteComputerOp::PowerAction {
+                                        action: PowerActionKind::WakeOnLan {
+                                            mac_address: mac,
+                                            broadcast_ip: None,
+                                        },
+                                    },
+                                };
+                                let res = run_on_tokio(&c.clone(), async move {
+                                    c.execute_remote_computer_op_with_token(&tok, epoch, &req)
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                })
+                                .await
+                                .and_then(|inner| inner);
+                                let _ = weak.update(app, |shell, cx| {
+                                    if !shell.computer_fence_matches(&fence) {
+                                        return;
+                                    }
+                                    match res {
+                                        Ok(r) if r.ok => shell.enqueue_computer_toast(
+                                            "已发送网络唤醒 (Wake-on-LAN) 魔术包",
+                                            "Wake-on-LAN magic packet sent",
+                                            2200,
+                                            cx,
+                                        ),
+                                        _ => shell.show_non_chat_toast(
+                                            format!("Wake-on-LAN failed: {local_err}"),
+                                            2600,
+                                            cx,
+                                        ),
+                                    }
+                                });
+                            })
+                            .detach();
+                        } else {
+                            self.show_non_chat_toast(
+                                format!("Wake-on-LAN failed: {local_err}"),
+                                2600,
+                                cx,
+                            );
+                        }
+                    }
+                }
+            }
             SettingsComputersEvent::SelectNode(_) => {
                 self.refresh_computers(cx);
             }
@@ -2476,6 +4437,10 @@ impl AppShell {
                     return;
                 };
                 let allow = *allow;
+                if !allow {
+                    self.disconnect_all_remote_control(cx);
+                    self.fire_graceful_host_offline();
+                }
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
                         return;
@@ -2554,7 +4519,17 @@ impl AppShell {
                         }
                         match res {
                             Ok(started) => {
-                                shell.open_remote_workbench_for_node(started.target_node_id, cx);
+                                let relay_tok = (!started.temp_relay_token.trim().is_empty())
+                                    .then_some(started.temp_relay_token);
+                                let sid = (!started.session_id.trim().is_empty())
+                                    .then_some(started.session_id);
+                                shell.open_remote_workbench_for_node_with_assist(
+                                    started.target_node_id,
+                                    WorkbenchTab::DesktopScreen,
+                                    sid,
+                                    relay_tok,
+                                    cx,
+                                );
                             }
                             Err(e) => {
                                 if let Some(sc_ent) =

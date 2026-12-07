@@ -23,7 +23,6 @@ use crate::views::settings::sections::{
     settings_billing::BillingInputField,
     settings_computers::{
         AssistInputField, CloudFormField, SettingsComputersEvent, SettingsComputersPage,
-        SettingsComputersTab,
     },
     settings_folders::ChatFolderItem,
     settings_information::ProfileEditField,
@@ -2041,7 +2040,6 @@ impl SettingsRouter {
                         form_gen: r.form_session_gen,
                     })
                 } else if r.page == SettingsComputersPage::Overview
-                    && r.overview_tab == SettingsComputersTab::RemoteAssist
                     && r.assist_focus != AssistInputField::None
                 {
                     Some(SettingsActiveInputKey::ComputersAssist(r.assist_focus))
@@ -2082,6 +2080,14 @@ impl SettingsRouter {
     /// Returns `true` when the active settings section currently focuses a text input field.
     pub fn is_input_active(&self, cx: &App) -> bool {
         self.current_active_input_key(cx).is_some()
+    }
+
+    /// Returns `true` when the Remote Computers hub currently focuses a text input field
+    /// (Search, Quick-Connect ID, Remote Assist, or Cloud Server form).
+    pub fn is_computers_input_active(&self, cx: &App) -> bool {
+        self.settings_computers
+            .as_ref()
+            .is_some_and(|sc| sc.read(cx).is_input_active())
     }
 
     /// Returns `(committed, preedit)` for the active settings text input if one is focused.
@@ -2748,7 +2754,7 @@ impl SettingsRouter {
                 true
             }
             SettingsSectionType::Computers => {
-                if !matches!(key, "backspace" | "delete" | "tab" | "enter") {
+                if !matches!(key, "backspace" | "delete" | "tab" | "enter" | "escape") {
                     return Some(false);
                 }
                 let sc = self.ensure_computers(cx);

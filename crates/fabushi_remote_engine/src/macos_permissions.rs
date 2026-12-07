@@ -124,6 +124,15 @@ mod imp {
             format: i32,
             jpeg_quality: u8,
         ) -> FabushiSckCaptureResultC;
+        fn fabushi_sck_capture_display_ex(
+            target_display_id: u32,
+            display_index: u32,
+            format: i32,
+            jpeg_quality: u8,
+            max_width: u32,
+            max_height: u32,
+            include_cursor: bool,
+        ) -> FabushiSckCaptureResultC;
         fn fabushi_cg_can_read_other_window_names() -> bool;
         fn fabushi_copy_basic_bundle_info() -> FabushiMacSigningInfoC;
         fn fabushi_copy_signing_info() -> FabushiMacSigningInfoC;
@@ -216,6 +225,26 @@ mod imp {
         format: CaptureFormat,
         seq: u64,
     ) -> Result<CapturedFrame, (i32, RemoteEngineError)> {
+        sck_capture_display_ex(
+            target_display_id,
+            display_index,
+            format,
+            seq,
+            Some(2560),
+            None,
+            true,
+        )
+    }
+
+    pub fn sck_capture_display_ex(
+        target_display_id: u32,
+        display_index: u32,
+        format: CaptureFormat,
+        seq: u64,
+        max_width: Option<u32>,
+        max_height: Option<u32>,
+        include_cursor: bool,
+    ) -> Result<CapturedFrame, (i32, RemoteEngineError)> {
         let (fmt_code, quality, mime) = match format {
             CaptureFormat::Png => (FABUSHI_FMT_PNG, 100u8, "image/png"),
             CaptureFormat::Jpeg { quality } => (FABUSHI_FMT_JPEG, quality, "image/jpeg"),
@@ -223,7 +252,19 @@ mod imp {
         };
 
         let raw = unsafe {
-            fabushi_sck_capture_display(target_display_id, display_index, fmt_code, quality)
+            if max_width == Some(2560) && max_height.is_none() && include_cursor {
+                fabushi_sck_capture_display(target_display_id, display_index, fmt_code, quality)
+            } else {
+                fabushi_sck_capture_display_ex(
+                    target_display_id,
+                    display_index,
+                    fmt_code,
+                    quality,
+                    max_width.unwrap_or(0),
+                    max_height.unwrap_or(0),
+                    include_cursor,
+                )
+            }
         };
         let err_msg = cstr_array_to_string(&raw.error_msg);
 
@@ -321,6 +362,21 @@ mod imp {
         ))
     }
 
+    pub fn sck_capture_display_ex(
+        _target_display_id: u32,
+        _display_index: u32,
+        _format: CaptureFormat,
+        _seq: u64,
+        _max_width: Option<u32>,
+        _max_height: Option<u32>,
+        _include_cursor: bool,
+    ) -> Result<CapturedFrame, (i32, RemoteEngineError)> {
+        Err((
+            2,
+            RemoteEngineError::Unavailable("ScreenCaptureKit is macOS-only".to_string()),
+        ))
+    }
+
     pub const STATUS_UNAVAILABLE: i32 = 2;
     pub const STATUS_PERMISSION_DENIED: i32 = 1;
     pub const STATUS_NOT_FOUND: i32 = 3;
@@ -330,6 +386,7 @@ pub use imp::{
     STATUS_NOT_FOUND, STATUS_PERMISSION_DENIED, STATUS_UNAVAILABLE, can_read_other_window_names,
     current_bundle_identity, current_signing_identity, is_accessibility_trusted,
     preflight_screen_capture_access, probe_sck_screen_access, sck_capture_display,
+    sck_capture_display_ex,
 };
 
 /// Helper returning `Ok(())` when Accessibility permission is active on the current host.

@@ -138,9 +138,11 @@ mod macos_coreaudio {
         }
     }
 
-    pub fn set_output_muted(muted: bool) {
+    pub fn set_output_muted(muted: bool) -> crate::error::EngineResult<()> {
         let Some(dev) = default_output_device() else {
-            return;
+            return Err(crate::error::RemoteEngineError::Unavailable(
+                "no macOS CoreAudio default output device available".into(),
+            ));
         };
         let addr = AudioObjectPropertyAddress {
             m_selector: K_AUDIO_DEVICE_PROPERTY_MUTE,
@@ -148,15 +150,22 @@ mod macos_coreaudio {
             m_element: 0,
         };
         let val: u32 = u32::from(muted);
-        unsafe {
-            let _ = AudioObjectSetPropertyData(
+        let status = unsafe {
+            AudioObjectSetPropertyData(
                 dev,
                 &addr,
                 0,
                 std::ptr::null(),
                 size_of::<u32>() as u32,
                 (&val as *const u32).cast::<c_void>(),
-            );
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(crate::error::RemoteEngineError::Other(format!(
+                "CoreAudio AudioObjectSetPropertyData(mute) failed with status {status}"
+            )))
         }
     }
 }
@@ -173,7 +182,7 @@ impl Drop for RemoteSpeakerMuteGuard {
         self.muted_flag.store(self.previous_muted, Ordering::SeqCst);
         if self.apply_os_mute && !is_headless_test_env() {
             #[cfg(target_os = "macos")]
-            macos_coreaudio::set_output_muted(self.previous_muted);
+            let _ = macos_coreaudio::set_output_muted(self.previous_muted);
         }
     }
 }
@@ -186,8 +195,13 @@ pub trait AudioBackend: Send + Sync {
 pub struct DefaultAudioBackend;
 
 impl AudioBackend for DefaultAudioBackend {
-    fn set_mic_passthrough(&self, _enabled: bool) -> EngineResult<()> {
-        Ok(())
+    fn set_mic_passthrough(&self, enabled: bool) -> EngineResult<()> {
+        if is_headless_test_env() || !enabled {
+            return Ok(());
+        }
+        Err(crate::error::RemoteEngineError::Unavailable(
+            "virtual microphone passthrough driver is not installed on this host".to_string(),
+        ))
     }
 }
 
@@ -222,13 +236,19 @@ impl AudioPipeline {
         let apply_os_mute = !is_headless_test_env();
         let prev = if apply_os_mute {
             #[cfg(target_os = "macos")]
-            let prev_os = macos_coreaudio::get_output_muted()
-                .unwrap_or_else(|| self.remote_speaker_muted.load(Ordering::SeqCst));
+            {
+                let prev_os = macos_coreaudio::get_output_muted()
+                    .unwrap_or_else(|| self.remote_speaker_muted.load(Ordering::SeqCst));
+                macos_coreaudio::set_output_muted(true)?;
+                prev_os
+            }
             #[cfg(not(target_os = "macos"))]
-            let prev_os = self.remote_speaker_muted.load(Ordering::SeqCst);
-            #[cfg(target_os = "macos")]
-            macos_coreaudio::set_output_muted(true);
-            prev_os
+            {
+                return Err(crate::error::RemoteEngineError::Unavailable(
+                    "OS host speaker mute guard is not backed by a native audio driver on this platform"
+                        .to_string(),
+                ));
+            }
         } else {
             self.remote_speaker_muted.load(Ordering::SeqCst)
         };

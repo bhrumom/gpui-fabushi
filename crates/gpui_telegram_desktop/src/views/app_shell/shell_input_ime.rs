@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, Context, Entity, EntityInputHandler, KeyDownEvent, Keystroke, Modifiers, Pixels,
+    App, Bounds, Context, Entity, EntityInputHandler, KeyDownEvent, KeyUpEvent, Modifiers, Pixels,
     Point, UTF16Selection, Window, point, px, size,
 };
 
@@ -12,6 +12,7 @@ use crate::components::ui::{
 };
 use crate::views::chat_sidebar::CreationInputField;
 use crate::views::composer::ime_machine::KeyAction;
+use crate::views::computer_workbench::{is_disconnect_chord, is_special_remote_key};
 use crate::views::global_tasks_workspace::StudioInputTarget;
 use crate::views::nav_rail::NavDestination;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
@@ -34,6 +35,7 @@ pub(crate) enum ShellInputTarget {
     OrcaSecurityModal,
     OrcaJumpPalette,
     ComputerTerminal(Entity<crate::views::ComputerWorkbench>),
+    ComputerDesktop(Entity<crate::views::ComputerWorkbench>),
     PublishReviewModal,
     ModalContainer,
     StudioInput,
@@ -86,6 +88,17 @@ impl AppShell {
             .cloned()
     }
 
+    fn active_computer_desktop_overlay(
+        &self,
+        cx: &App,
+    ) -> Option<Entity<crate::views::ComputerWorkbench>> {
+        self.overlays
+            .computer_overlay
+            .as_ref()
+            .filter(|ov| ov.read(cx).is_desktop_keyboard_captured())
+            .cloned()
+    }
+
     fn raw_apple_compose_input_active(&self, cx: &App) -> bool {
         let sb = self.sidebar.read(cx);
         self.active_panel == ActiveWorkspacePanel::Chats
@@ -117,12 +130,15 @@ impl AppShell {
         if self.channel_create_dialog.is_some() || self.global_search_modal.is_some() {
             return ShellInputTarget::Absorbed;
         }
-        // Z #15: ComputerWorkbench (terminal/PTY or non-terminal absorber)
+        // Z #15: ComputerWorkbench (terminal/PTY, desktop keyboard capture, or absorber)
         if self.overlays.computer_overlay.is_some() {
-            return match self.active_computer_terminal_overlay(cx) {
-                Some(ov) => ShellInputTarget::ComputerTerminal(ov),
-                None => ShellInputTarget::Absorbed,
-            };
+            if let Some(ov) = self.active_computer_terminal_overlay(cx) {
+                return ShellInputTarget::ComputerTerminal(ov);
+            }
+            if let Some(ov) = self.active_computer_desktop_overlay(cx) {
+                return ShellInputTarget::ComputerDesktop(ov);
+            }
+            return ShellInputTarget::Absorbed;
         }
         // Z #14: PublishReviewModal
         if self.is_publish_review_modal_active(cx) {
@@ -156,9 +172,16 @@ impl AppShell {
                 ShellInputTarget::Absorbed
             };
         }
-        // Z #9: Settings
+        // Z #9: Settings & full-bleed RemoteComputers Hub
         if self.active_panel == ActiveWorkspacePanel::Settings {
             return if self.settings_router.read(cx).is_input_active(cx) {
+                ShellInputTarget::SettingsInput
+            } else {
+                ShellInputTarget::Absorbed
+            };
+        }
+        if self.active_panel == ActiveWorkspacePanel::RemoteComputers {
+            return if self.settings_router.read(cx).is_computers_input_active(cx) {
                 ShellInputTarget::SettingsInput
             } else {
                 ShellInputTarget::Absorbed
@@ -545,12 +568,123 @@ impl AppShell {
         self.resolve_input_target(cx) == ShellInputTarget::OpenBotInput
     }
 
-    /// Returns `true` when the `ComputerWorkbench` overlay's Remote Terminal or interactive PTY is focused.
+    /// Returns `true` when the `ComputerWorkbench` overlay's Remote Terminal, PTY, or Remote Desktop captures keyboard input.
     pub fn is_computer_workbench_input_active(&self, cx: &App) -> bool {
         matches!(
             self.resolve_input_target(cx),
-            ShellInputTarget::ComputerTerminal(_)
+            ShellInputTarget::ComputerTerminal(_) | ShellInputTarget::ComputerDesktop(_)
         )
+    }
+
+    /// Routes window-level `KeyDownEvent` directly to the active remote desktop session when
+    /// `ComputerWorkbench` is open on `DesktopScreen` with keyboard capture enabled.
+    ///
+    /// - `Ctrl+Shift+Alt+Q` always disconnects the remote session cleanly (emitting `release_all`).
+    /// - Modifier combos (`Ctrl`/`Cmd`/`Alt`) and special keys (`Escape`, `Tab`, `Enter`, arrows,
+    ///   `F1..F12`, `Backspace`, `Delete`) forward directly to the remote host without triggering
+    ///   local Fabushi shortcuts or accidentally closing the remote window.
+    /// - Plain printable keys return `false` so native OS IME (`EntityInputHandler`) handles
+    ///   both Latin and CJK text composition cleanly before committing via `insert_committed_text`.
+    pub(crate) fn try_route_computer_desktop_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_authenticated || self.overlays.is_passcode_locked {
+            return false;
+        }
+        let Some(ov_any) = self.overlays.computer_overlay.clone() else {
+            return false;
+        };
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        if is_disconnect_chord(key, mods) {
+            self.hide_remote_computer(cx);
+            cx.notify();
+            return true;
+        }
+        if !ov_any.read(cx).is_desktop_keyboard_captured() {
+            return false;
+        }
+        let composing =
+            self.ime.has_preedit() || ov_any.read(cx).desktop_ime_preedit.is_some();
+        if key.eq_ignore_ascii_case("escape") {
+            if composing {
+                self.clear_all_ime_preedits(cx);
+                cx.notify();
+                return true;
+            }
+            let had_popover = ov_any.update(cx, |w, wcx| {
+                if w.hud_active_popover.is_some() || w.pending_power_confirm.is_some() {
+                    w.hud_active_popover = None;
+                    w.pending_power_confirm = None;
+                    wcx.notify();
+                    true
+                } else {
+                    false
+                }
+            });
+            if had_popover {
+                return true;
+            }
+            ov_any.update(cx, |w, wcx| {
+                w.push_desktop_key_event("down", key, mods, None);
+                wcx.notify();
+            });
+            return true;
+        }
+        if mods.control || mods.platform || mods.alt {
+            ov_any.update(cx, |w, wcx| {
+                w.push_desktop_key_event("press", key, mods, None);
+                wcx.notify();
+            });
+            return true;
+        }
+        if is_special_remote_key(key) {
+            if composing
+                && matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "enter" | "return" | "backspace" | "space" | "up" | "down" | "left" | "right"
+                )
+            {
+                return false;
+            }
+            ov_any.update(cx, |w, wcx| {
+                w.push_desktop_key_event("down", key, mods, None);
+                wcx.notify();
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Routes window-level `KeyUpEvent` to the active remote desktop session for special/modifier keys.
+    pub(crate) fn try_route_computer_desktop_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_authenticated || self.overlays.is_passcode_locked {
+            return false;
+        }
+        let Some(ov) = self.active_computer_desktop_overlay(cx) else {
+            return false;
+        };
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        if is_special_remote_key(key)
+            || matches!(
+                key.to_ascii_lowercase().as_str(),
+                "shift" | "control" | "ctrl" | "alt" | "option" | "meta" | "super" | "command"
+            )
+        {
+            ov.update(cx, |w, wcx| {
+                w.push_desktop_key_event("up", key, mods, None);
+                wcx.notify();
+            });
+            return true;
+        }
+        false
     }
 
     /// Returns `true` when `ContextInspector` is showing `BotConfigEditor` with an active input field.
@@ -651,6 +785,7 @@ impl AppShell {
             ShellInputTarget::ComputerTerminal(_) | ShellInputTarget::SidePanelTerminal => {
                 ImeAnchorKey::TerminalInput
             }
+            ShellInputTarget::ComputerDesktop(_) => ImeAnchorKey::Generic,
             ShellInputTarget::PublishReviewModal | ShellInputTarget::ContentHubInput => {
                 ImeAnchorKey::ContentHubInput
             }
@@ -708,6 +843,9 @@ impl AppShell {
         if let Some(ov) = self.overlays.computer_overlay.clone() {
             ov.update(cx, |w, wcx| {
                 let mut changed = false;
+                if w.desktop_ime_preedit.take().is_some() {
+                    changed = true;
+                }
                 if let Some(c) = w.terminal_input.as_ref() {
                     let dirty = {
                         let r = c.read(wcx);
@@ -840,6 +978,9 @@ impl AppShell {
             ShellInputTarget::ComputerTerminal(ov) => {
                 let (committed, term_pre) = ov.read(cx).terminal_text_and_preedit(cx);
                 (committed, term_pre.or_else(pre))
+            }
+            ShellInputTarget::ComputerDesktop(ov) => {
+                (String::new(), ov.read(cx).desktop_ime_preedit.clone().or_else(pre))
             }
             ShellInputTarget::PublishReviewModal => self
                 .content_hub
@@ -1013,6 +1154,7 @@ impl AppShell {
             ShellInputTarget::ComputerTerminal(ov) => {
                 ov.update(cx, |w, wcx| w.clear_terminal_input(wcx));
             }
+            ShellInputTarget::ComputerDesktop(_) => {}
             ShellInputTarget::PublishReviewModal => {
                 self.content_hub.update(cx, |h, hcx| {
                     let _ = h.publish_modal.clear_active_field();
@@ -1177,6 +1319,7 @@ impl AppShell {
                 | ShellInputTarget::OrcaIdeInput
                 | ShellInputTarget::OpenBotInput
                 | ShellInputTarget::SidePanelTerminal
+                | ShellInputTarget::ComputerDesktop(_)
         ) && !raw_text.is_empty();
         if clean.is_empty() && clean_multiline.is_empty() && !raw_passthrough {
             if target == ShellInputTarget::Composer
@@ -1215,6 +1358,14 @@ impl AppShell {
             ShellInputTarget::ComputerTerminal(ov) => {
                 if !clean.is_empty() {
                     ov.update(cx, |w, wcx| w.push_terminal_text(&clean, wcx));
+                }
+            }
+            ShellInputTarget::ComputerDesktop(ov) => {
+                if !raw_text.is_empty() {
+                    ov.update(cx, |w, wcx| {
+                        w.push_desktop_committed_text(raw_text);
+                        wcx.notify();
+                    });
                 }
             }
             ShellInputTarget::PublishReviewModal => {
@@ -1524,7 +1675,38 @@ impl AppShell {
             return true;
         }
         // Step 1 — Z #15: ComputerWorkbench
-        if self.overlays.computer_overlay.is_some() {
+        if let Some(ov) = self.overlays.computer_overlay.clone() {
+            let (has_popover, desktop_captured, pty_focused) = {
+                let wb = ov.read(cx);
+                (
+                    wb.hud_active_popover.is_some() || wb.pending_power_confirm.is_some(),
+                    wb.is_desktop_keyboard_captured(),
+                    wb.is_interactive_pty_focused(cx),
+                )
+            };
+            if has_popover {
+                ov.update(cx, |w, wcx| {
+                    w.hud_active_popover = None;
+                    w.pending_power_confirm = None;
+                    wcx.notify();
+                });
+                return true;
+            }
+            if desktop_captured {
+                ov.update(cx, |w, wcx| {
+                    w.push_desktop_key_event("press", "escape", Modifiers::none(), None);
+                    wcx.notify();
+                });
+                return true;
+            }
+            if pty_focused {
+                let handled = ov.update(cx, |w, wcx| {
+                    w.handle_terminal_key_stroke("escape", is_shift, false, false, false, None, wcx)
+                });
+                if handled {
+                    return true;
+                }
+            }
             self.hide_remote_computer(cx);
             return true;
         }
@@ -2269,6 +2451,28 @@ impl AppShell {
                     cx.notify();
                 }
                 handled
+            }
+            ShellInputTarget::ComputerDesktop(ov) => {
+                if key == "backspace" && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
+                {
+                    self.clear_all_ime_preedits(cx);
+                    cx.notify();
+                    return true;
+                }
+                if key == "enter"
+                    && (self.take_ime_preedit_commit(cx) || self.ime.take_just_committed())
+                {
+                    return true;
+                }
+                let mut mods = Modifiers::none();
+                mods.shift = is_shift;
+                mods.alt = is_alt;
+                ov.update(cx, |w, wcx| {
+                    w.push_desktop_key_event("press", key, mods, None);
+                    wcx.notify();
+                });
+                cx.notify();
+                true
             }
             ShellInputTarget::PublishReviewModal => {
                 if key == "backspace" && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
@@ -3548,6 +3752,15 @@ impl AppShell {
                     wcx.notify();
                 });
             }
+            ShellInputTarget::ComputerDesktop(ov) => {
+                self.ime.ime_preedit = Some(new_text.to_string());
+                self.ime.clear_commit_fence();
+                crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
+                ov.update(cx, |w, wcx| {
+                    w.desktop_ime_preedit = Some(new_text.to_string());
+                    wcx.notify();
+                });
+            }
             ShellInputTarget::PublishReviewModal => {
                 if self.is_publish_review_modal_input_active(cx) {
                     self.ime.ime_preedit = Some(new_text.to_string());
@@ -3812,6 +4025,7 @@ impl EntityInputHandler for AppShell {
             | ShellInputTarget::OrcaSecurityModal
             | ShellInputTarget::OrcaJumpPalette
             | ShellInputTarget::ComputerTerminal(_)
+            | ShellInputTarget::ComputerDesktop(_)
             | ShellInputTarget::PublishReviewModal
             | ShellInputTarget::ModalContainer
             | ShellInputTarget::StudioInput

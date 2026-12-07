@@ -1,6 +1,4 @@
-use crate::error::EngineResult;
-#[cfg(target_os = "macos")]
-use crate::error::RemoteEngineError;
+use crate::error::{EngineResult, RemoteEngineError};
 use crate::is_headless_test_env;
 use gpui_telegram_proto::remote_control_contracts::AccessibilityNodeDto;
 
@@ -19,11 +17,28 @@ mod macos_ax {
     use std::ptr;
 
     const AX_OK: i32 = 0;
+    const K_AX_VALUE_CGPOINT_TYPE: i32 = 1;
+    const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct AxCgPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct AxCgSize {
+        width: f64,
+        height: f64,
+    }
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
         fn AXIsProcessTrusted() -> bool;
         fn AXUIElementCreateSystemWide() -> *const c_void;
+        fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
         fn AXUIElementCopyAttributeValue(
             element: *const c_void,
             attribute: CFStringRef,
@@ -36,6 +51,7 @@ mod macos_ax {
             value: CFTypeRef,
         ) -> i32;
         fn AXUIElementGetPid(element: *const c_void, pid: *mut i32) -> i32;
+        fn AXValueGetValue(value: CFTypeRef, value_type: i32, value_ptr: *mut c_void) -> bool;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -66,6 +82,41 @@ mod macos_ax {
         Some(s.to_string())
     }
 
+    fn ax_bounds(element: *const c_void) -> Option<[i32; 4]> {
+        let pos_val = ax_copy_value(element, "AXPosition")?;
+        let mut pt = AxCgPoint::default();
+        let ok_pos = unsafe {
+            AXValueGetValue(
+                pos_val,
+                K_AX_VALUE_CGPOINT_TYPE,
+                (&mut pt as *mut AxCgPoint).cast::<c_void>(),
+            )
+        };
+        unsafe { CFRelease(pos_val) };
+        if !ok_pos {
+            return None;
+        }
+        let size_val = ax_copy_value(element, "AXSize")?;
+        let mut sz = AxCgSize::default();
+        let ok_size = unsafe {
+            AXValueGetValue(
+                size_val,
+                K_AX_VALUE_CGSIZE_TYPE,
+                (&mut sz as *mut AxCgSize).cast::<c_void>(),
+            )
+        };
+        unsafe { CFRelease(size_val) };
+        if !ok_size {
+            return None;
+        }
+        Some([
+            pt.x.round() as i32,
+            pt.y.round() as i32,
+            sz.width.round().max(0.0) as i32,
+            sz.height.round().max(0.0) as i32,
+        ])
+    }
+
     fn focused_window() -> EngineResult<(*const c_void, i32)> {
         if !unsafe { AXIsProcessTrusted() } {
             return Err(RemoteEngineError::PermissionDenied(
@@ -91,6 +142,34 @@ mod macos_ax {
         Ok((win as *const c_void, pid))
     }
 
+    fn window_for_pid(pid: i32) -> EngineResult<*const c_void> {
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err(RemoteEngineError::PermissionDenied(
+                "Accessibility permission required".into(),
+            ));
+        }
+        if pid <= 0 {
+            return Err(RemoteEngineError::InvalidArgument(format!(
+                "invalid target AX PID {pid}"
+            )));
+        }
+        let app = unsafe { AXUIElementCreateApplication(pid) };
+        if app.is_null() {
+            return Err(RemoteEngineError::NotFound(format!(
+                "failed to open AXUIElement for PID {pid}"
+            )));
+        }
+        let win = ax_copy_value(app, "AXFocusedWindow")
+            .or_else(|| ax_copy_value(app, "AXMainWindow"));
+        unsafe { CFRelease(app as CFTypeRef) };
+        match win {
+            Some(w) => Ok(w as *const c_void),
+            None => Err(RemoteEngineError::NotFound(format!(
+                "application PID {pid} has no accessible focused/main window"
+            ))),
+        }
+    }
+
     fn walk_node(
         el: *const c_void,
         path: &str,
@@ -103,6 +182,7 @@ mod macos_ax {
         let role = ax_string(el, "AXRole").unwrap_or_else(|| "unknown".into());
         let name = ax_string(el, "AXTitle").or_else(|| ax_string(el, "AXDescription"));
         let value = ax_string(el, "AXValue");
+        let bounds = ax_bounds(el);
         let element_id = format!("macos-ax:{pid}:{path}");
         let mut children = Vec::new();
         if depth < max_depth && *visited < 256 {
@@ -141,7 +221,7 @@ mod macos_ax {
             role,
             name,
             value,
-            bounds: None,
+            bounds,
             actions: vec!["press".into(), "focus".into(), "set_value".into()],
             children,
         }
@@ -164,11 +244,16 @@ mod macos_ax {
         if parts.next() != Some("macos-ax") {
             return Err(RemoteEngineError::InvalidArgument("invalid macOS AX element_id".into()));
         }
-        let _pid_str = parts.next();
+        let pid_str = parts
+            .next()
+            .ok_or_else(|| RemoteEngineError::InvalidArgument("missing AX target PID".into()))?;
+        let target_pid: i32 = pid_str.parse().map_err(|_| {
+            RemoteEngineError::InvalidArgument(format!("invalid AX target PID '{pid_str}'"))
+        })?;
         let path = parts
             .next()
             .ok_or_else(|| RemoteEngineError::InvalidArgument("missing AX path".into()))?;
-        let (win, _) = focused_window()?;
+        let win = window_for_pid(target_pid)?;
         let mut cur = win;
         if path != "root" {
             for seg in path.split('.') {
@@ -256,15 +341,9 @@ impl AccessibilityEngine {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = max_depth;
-            Ok(AccessibilityNodeDto {
-                element_id: "root".to_string(),
-                role: "Application".to_string(),
-                name: Some("Desktop".to_string()),
-                value: None,
-                bounds: None,
-                actions: Vec::new(),
-                children: Vec::new(),
-            })
+            Err(RemoteEngineError::Unavailable(
+                "native accessibility tree inspection is only supported on macOS hosts".to_string(),
+            ))
         }
     }
 
@@ -284,7 +363,10 @@ impl AccessibilityEngine {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (element_id, action, value);
-            Ok(())
+            Err(RemoteEngineError::Unavailable(
+                "native semantic accessibility actions are only supported on macOS hosts"
+                    .to_string(),
+            ))
         }
     }
 }

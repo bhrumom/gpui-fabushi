@@ -476,12 +476,14 @@ impl AppShell {
                 (AppleSidebarSection::from_content_hub_section(sec), true)
             }
             ActiveWorkspacePanel::Community => (AppleSidebarSection::Community, true),
+            ActiveWorkspacePanel::RemoteComputers => (AppleSidebarSection::RemoteComputer, true),
             _ => (AppleSidebarSection::Chats, false),
         };
-        let is_standalone_computers = self.active_panel == ActiveWorkspacePanel::Settings && {
-            let sr = self.settings_router.read(cx);
-            sr.standalone_computers_mode && sr.settings_section == SettingsSectionType::Computers
-        };
+        let is_standalone_computers = self.active_panel == ActiveWorkspacePanel::RemoteComputers
+            || (self.active_panel == ActiveWorkspacePanel::Settings && {
+                let sr = self.settings_router.read(cx);
+                sr.standalone_computers_mode && sr.settings_section == SettingsSectionType::Computers
+            });
         let openbot_page = if self.active_panel == ActiveWorkspacePanel::OpenBot {
             self.openbot_workspace
                 .as_ref()
@@ -507,6 +509,7 @@ impl AppShell {
                 ActiveWorkspacePanel::TaskCenter => Some(AppleSidebarSection::Tasks),
                 ActiveWorkspacePanel::McpTools => None,
                 ActiveWorkspacePanel::Browser => Some(AppleSidebarSection::Browser),
+                ActiveWorkspacePanel::RemoteComputers => Some(AppleSidebarSection::RemoteComputer),
                 ActiveWorkspacePanel::Settings => {
                     is_standalone_computers.then_some(AppleSidebarSection::RemoteComputer)
                 }

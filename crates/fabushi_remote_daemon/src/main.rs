@@ -711,7 +711,17 @@ fn default_transfer_state_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    std::env::temp_dir().join(format!("fabushi-transfers-{}", std::process::id()))
+    if let Some(home) = std::env::var_os("FABUSHI_HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join("transfers");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".fabushi").join("transfers");
+        }
+    }
+    std::env::temp_dir().join("fabushi-transfers")
 }
 
 async fn wait_for_shutdown_signal() {
@@ -850,7 +860,22 @@ mod tests {
             relay_mode: TailnetRelayMode::DirectUdp,
             rtt_ms: Some(3),
             fps: Some(60),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn default_transfer_state_dir_is_persistent_under_fabushi_home() {
+        let dir = default_transfer_state_dir();
+        let display = dir.to_string_lossy();
+        assert!(
+            !display.contains(&format!("fabushi-transfers-{}", std::process::id())),
+            "transfer state dir must not be ephemeral per-PID temp path: {display}"
+        );
+        assert!(
+            dir.ends_with("transfers") || display.contains(".fabushi"),
+            "expected persistent transfers dir under ~/.fabushi/transfers, got: {display}"
+        );
     }
 
     #[tokio::test]

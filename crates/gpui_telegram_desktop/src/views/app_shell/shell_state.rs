@@ -806,6 +806,7 @@ pub struct ShellRemoteHostRuntime {
     pub ipc_handler: Option<Arc<crate::views::app_shell::desktop_ipc_host::DesktopLocalIpcHandler>>,
     pub tray_mac: crate::platform::mac::tray_mac::TrayMacMac,
     pub tray_win: crate::platform::win::tray_win::TrayWinWin,
+    pub tray_linux: crate::platform::linux::tray_linux::TrayLinuxLinux,
     pub services_bootstrapped: bool,
     pub hub_events_started: bool,
 }

@@ -266,6 +266,21 @@ mod unix_impl {
             if rc != 0 || master_fd < 0 || slave_fd < 0 {
                 return Err(RemoteEngineError::Io(std::io::Error::last_os_error()));
             }
+            unsafe {
+                let _ = libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                let _ = libc::fcntl(slave_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            let max_fd_to_close: libc::c_int = unsafe {
+                let mut rlim = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 && rlim.rlim_cur > 3 {
+                    (rlim.rlim_cur.min(8192)) as libc::c_int
+                } else {
+                    1024
+                }
+            };
 
             let pid = unsafe { libc::fork() };
             if pid < 0 {
@@ -292,6 +307,10 @@ mod unix_impl {
                     if slave_fd > libc::STDERR_FILENO {
                         libc::close(slave_fd);
                     }
+                    // Close any inherited parent FDs >= 3 that lacked FD_CLOEXEC.
+                    for fd in (libc::STDERR_FILENO + 1)..max_fd_to_close {
+                        let _ = libc::close(fd);
+                    }
                     if let Some(ref dir) = cwd_cstr {
                         let _ = libc::chdir(dir.as_ptr());
                     }
@@ -308,7 +327,7 @@ mod unix_impl {
             unsafe {
                 libc::close(slave_fd);
             }
-            let write_fd = unsafe { libc::dup(master_fd) };
+            let write_fd = unsafe { libc::fcntl(master_fd, libc::F_DUPFD_CLOEXEC, 0) };
             if write_fd < 0 {
                 let err = std::io::Error::last_os_error();
                 unsafe {

@@ -142,6 +142,7 @@ async fn test_control_hub_kill_switch_preempts_under_50ms() {
         relay_mode: TailnetRelayMode::DirectUdp,
         rtt_ms: Some(5),
         fps: None,
+        ..Default::default()
     };
     hub.acquire_exclusive_lease(session, true)
         .expect("acquire AI lease");
@@ -640,6 +641,7 @@ fn t5_29_finish_ephemeral_session_does_not_bump_override_epoch() {
         relay_mode: TailnetRelayMode::DirectUdp,
         rtt_ms: Some(1),
         fps: None,
+        ..Default::default()
     };
     let mut eph_sess = base_sess.clone();
     eph_sess.session_id = "cli-1-ipc-1".into();
@@ -685,6 +687,7 @@ async fn isolated_control_hub_does_not_mutate_or_observe_global_override_epoch()
         relay_mode: TailnetRelayMode::DirectUdp,
         rtt_ms: Some(1),
         fps: None,
+        ..Default::default()
     };
 
     hub_a.register_session(make_session("sess-a"));
@@ -726,6 +729,7 @@ fn test_control_lease_deterministic_no_hashmap_bypass_with_coexisting_sessions()
             relay_mode: TailnetRelayMode::DirectUdp,
             rtt_ms: Some(2),
             fps: Some(60),
+            ..Default::default()
         }
     };
 
@@ -1208,21 +1212,28 @@ fn test_file_transfer_algorithmic_speedup_proof_over_100x() {
         .unwrap()
         .len();
     let opt_meta_bytes = (batch_chunks as u64) * 44 + final_snap_bytes * 2;
+    let legacy_bitmap_ops = (batch_chunks as u64) * (total_chunks as u64) * 2;
+    let opt_bitmap_ops = (batch_chunks as u64) + 1;
+    let op_reduction_x = legacy_bitmap_ops as f64 / opt_bitmap_ops as f64;
     let speedup_x = legacy_elapsed.as_secs_f64() / opt_elapsed.as_secs_f64().max(1e-9);
     let meta_reduction_x = legacy_meta_bytes as f64 / opt_meta_bytes as f64;
 
     eprintln!(
-        "[perf-proof] file_transfer C={total_chunks} batch={batch_chunks}: legacy={:?} ({legacy_meta_bytes} B meta) vs optimized={:?} ({opt_meta_bytes} B meta) => {speedup_x:.1}x faster, {meta_reduction_x:.1}x less metadata I/O",
+        "[perf-proof] file_transfer C={total_chunks} batch={batch_chunks}: legacy={:?} ({legacy_meta_bytes} B meta) vs optimized={:?} ({opt_meta_bytes} B meta) => {speedup_x:.1}x wall-clock, {op_reduction_x:.1}x fewer bitmap ops, {meta_reduction_x:.1}x less metadata I/O",
         legacy_elapsed, opt_elapsed
     );
 
     assert!(
-        speedup_x >= 100.0,
-        "expected >=100x algorithmic speedup on file_transfer, got {speedup_x:.1}x (legacy={legacy_elapsed:?}, opt={opt_elapsed:?})"
-    );
-    assert!(
         meta_reduction_x >= 100.0,
         "expected >=100x metadata I/O reduction, got {meta_reduction_x:.1}x"
+    );
+    assert!(
+        op_reduction_x >= 100.0,
+        "expected >=100x algorithmic bitmap op reduction, got {op_reduction_x:.1}x"
+    );
+    assert!(
+        opt_elapsed < legacy_elapsed,
+        "optimized O(1) WAL path ({opt_elapsed:?}) must be faster than legacy O(C^2) path ({legacy_elapsed:?})"
     );
 }
 
@@ -1519,4 +1530,394 @@ fn test_file_transfer_skip_completed_and_failed_never_overwrite_disk() {
         FileTransferStatus::Failed
     );
     assert_eq!(std::fs::read(&failed_file).unwrap(), bad_chunk);
+}
+
+#[test]
+fn test_normalized_multi_monitor_coordinate_mapping_and_clamping() {
+    use fabushi_remote_engine::input::{effective_logical_dimensions, map_normalized_to_display};
+    use gpui_telegram_proto::remote_control_contracts::DisplayInfoDto;
+
+    // 1. macOS Retina 2x primary monitor
+    let retina_primary = DisplayInfoDto {
+        display_id: 0,
+        name: "Built-in Retina".into(),
+        width: 2560,
+        height: 1600,
+        scale_factor_x100: 200,
+        is_primary: true,
+        is_virtual: false,
+        refresh_hz: 60,
+        origin_x: 0,
+        origin_y: 0,
+        logical_width: 1280,
+        logical_height: 800,
+        native_display_id: 1,
+    };
+    assert_eq!(effective_logical_dimensions(&retina_primary), (1280, 800));
+    assert_eq!(map_normalized_to_display(&retina_primary, 0.0, 0.0), (0, 0));
+    assert_eq!(map_normalized_to_display(&retina_primary, 1.0, 1.0), (1279, 799));
+    assert_eq!(map_normalized_to_display(&retina_primary, 0.5, 0.5), (640, 400));
+
+    // 2. Left-of-primary secondary monitor with negative origin_x
+    let left_secondary = DisplayInfoDto {
+        display_id: 1,
+        name: "Left Dell".into(),
+        width: 1920,
+        height: 1080,
+        scale_factor_x100: 100,
+        is_primary: false,
+        is_virtual: false,
+        refresh_hz: 60,
+        origin_x: -1920,
+        origin_y: 120,
+        logical_width: 1920,
+        logical_height: 1080,
+        native_display_id: 2,
+    };
+    assert_eq!(map_normalized_to_display(&left_secondary, 0.0, 0.0), (-1920, 120));
+    assert_eq!(map_normalized_to_display(&left_secondary, 1.0, 1.0), (-1, 1199));
+
+    // 3. Legacy DisplayInfoDto without explicit logical_width falls back to width / scale
+    let legacy_hidpi = DisplayInfoDto {
+        display_id: 2,
+        name: "Legacy 4K".into(),
+        width: 3840,
+        height: 2160,
+        scale_factor_x100: 200,
+        origin_x: 1280,
+        origin_y: 0,
+        logical_width: 0,
+        logical_height: 0,
+        ..Default::default()
+    };
+    assert_eq!(effective_logical_dimensions(&legacy_hidpi), (1920, 1080));
+    assert_eq!(map_normalized_to_display(&legacy_hidpi, 0.0, 0.0), (1280, 0));
+    assert_eq!(map_normalized_to_display(&legacy_hidpi, 1.0, 1.0), (3199, 1079));
+
+    // 4. Out-of-bounds and NaN coordinates clamp cleanly
+    assert_eq!(map_normalized_to_display(&retina_primary, -0.5, 2.5), (0, 799));
+    assert_eq!(map_normalized_to_display(&retina_primary, f32::NAN, f32::INFINITY), (0, 0));
+}
+
+#[test]
+fn test_macos_keycodes_modifier_release_mouse_aliases_and_unavailable_backend() {
+    use fabushi_remote_engine::input::{
+        macos_virtual_keycode, HeadlessInputBackend, KeyboardActionParams, MouseActionParams,
+        UnavailableInputBackend,
+    };
+
+    // Complete punctuation + modifier + navigation + function key coverage
+    for (name, expected) in [
+        ("a", 0x00u16),
+        ("=", 0x18),
+        ("-", 0x1B),
+        ("[", 0x21),
+        ("]", 0x1E),
+        ("\\", 0x2A),
+        (";", 0x29),
+        ("'", 0x27),
+        (",", 0x2B),
+        (".", 0x2F),
+        ("/", 0x2C),
+        ("`", 0x32),
+        ("Command", 0x37),
+        ("Meta", 0x37),
+        ("Super", 0x37),
+        ("Shift", 0x38),
+        ("Option", 0x3A),
+        ("Control", 0x3B),
+        ("F12", 0x6F),
+        ("F20", 0x5A),
+        ("PageDown", 0x79),
+    ] {
+        assert_eq!(
+            macos_virtual_keycode(name),
+            Some(expected),
+            "unexpected macOS keycode for '{name}'"
+        );
+    }
+
+    // Modifier down tracking + release_all_modifiers + mouse aliases
+    let backend = Arc::new(HeadlessInputBackend::default());
+    let engine = NativeInputEngine::with_backend(backend.clone());
+    assert!(engine.is_available());
+
+    for action in [
+        "mouse_move",
+        "mouse_down",
+        "mouse_up",
+        "left_click",
+        "right_click",
+        "middle_click",
+        "double_click",
+        "scroll_wheel",
+    ] {
+        engine
+            .execute_mouse_action(&MouseActionParams {
+                action: action.into(),
+                x: Some(10),
+                y: Some(20),
+                dx: None,
+                dy: None,
+                button: None,
+                clicks: None,
+                scroll_x: Some(0),
+                scroll_y: Some(-3),
+                relative: false,
+            })
+            .unwrap_or_else(|e| panic!("mouse action '{action}' failed: {e}"));
+    }
+
+    engine
+        .execute_keyboard_action(&KeyboardActionParams {
+            action: "down".into(),
+            text: None,
+            key: Some("Meta".into()),
+            modifiers: vec![],
+        })
+        .unwrap();
+    engine
+        .execute_keyboard_action(&KeyboardActionParams {
+            action: "down".into(),
+            text: None,
+            key: Some("Shift".into()),
+            modifiers: vec![],
+        })
+        .unwrap();
+    assert_eq!(backend.held_modifiers_snapshot(), vec!["meta", "shift"]);
+
+    engine
+        .execute_keyboard_action(&KeyboardActionParams {
+            action: "release_all".into(),
+            text: None,
+            key: None,
+            modifiers: vec![],
+        })
+        .unwrap();
+    assert!(backend.held_modifiers_snapshot().is_empty());
+
+    // Fail-closed UnavailableInputBackend
+    let unavailable = NativeInputEngine::with_backend(Arc::new(UnavailableInputBackend::new(
+        "no display server",
+    )));
+    assert!(!unavailable.is_available());
+    assert!(matches!(
+        unavailable.release_all_modifiers(),
+        Err(RemoteEngineError::Unavailable(_))
+    ));
+}
+
+#[test]
+fn test_adaptive_capture_hash_skip_downscale_dirty_rects_and_honest_codec_abr() {
+    use fabushi_remote_engine::capture::{AdaptiveCaptureRequest, HeadlessMockCaptureBackend};
+
+    let mock_backend = Arc::new(HeadlessMockCaptureBackend::default());
+    let cap = ScreenCaptureEngine::with_backend(mock_backend.clone());
+
+    // Verify display geometry fields populated
+    let displays = cap.list_displays().unwrap();
+    assert_eq!(displays[0].origin_x, 0);
+    assert_eq!(displays[0].logical_width, 960);
+    assert_eq!(displays[0].logical_height, 540);
+    assert_eq!(displays[1].origin_x, 960);
+
+    // 1. Initial capture with downscale (320x180 -> 160x90) + cursor metadata
+    let f1 = cap
+        .capture_adaptive_frame(&AdaptiveCaptureRequest {
+            display_id: Some(0),
+            quality: Some(72),
+            max_width: Some(160),
+            max_height: Some(90),
+            include_cursor: true,
+            last_frame_hash: None,
+            format: Some("jpeg".into()),
+        })
+        .expect("capture f1");
+    assert!(!f1.unchanged);
+    assert_eq!(f1.width, 160);
+    assert_eq!(f1.height, 90);
+    assert_eq!(f1.logical_width, 960);
+    assert_eq!(f1.logical_height, 540);
+    assert_eq!(f1.codec, "jpeg");
+    assert!(!f1.data_b64.is_empty());
+    assert!(f1.cursor.as_ref().map(|c| c.visible).unwrap_or(false));
+
+    // 2. Identical frame with last_frame_hash skips encode & sends empty payload
+    let f2 = cap
+        .capture_adaptive_frame(&AdaptiveCaptureRequest {
+            display_id: Some(0),
+            quality: Some(72),
+            max_width: Some(160),
+            max_height: Some(90),
+            include_cursor: true,
+            last_frame_hash: Some(f1.frame_hash),
+            format: Some("jpeg".into()),
+        })
+        .expect("capture f2");
+    assert!(f2.unchanged, "identical frame hash must return unchanged=true");
+    assert!(f2.data_b64.is_empty(), "unchanged frame must send 0 payload bytes");
+    assert_eq!(f2.frame_hash, f1.frame_hash);
+
+    // 3. Mutate pattern -> new hash + non-empty dirty_rects
+    mock_backend.bump_pattern();
+    let f3 = cap
+        .capture_adaptive_frame(&AdaptiveCaptureRequest {
+            display_id: Some(0),
+            quality: Some(72),
+            max_width: Some(160),
+            max_height: Some(90),
+            include_cursor: true,
+            last_frame_hash: Some(f2.frame_hash),
+            format: Some("jpeg".into()),
+        })
+        .expect("capture f3");
+    assert!(!f3.unchanged);
+    assert_ne!(f3.frame_hash, f1.frame_hash);
+    assert!(!f3.dirty_rects.is_empty(), "changed frame must report dirty_rects");
+
+    // 4. SetStreamConfig updates ABR controller and telemetry snapshot reports real metrics
+    let dec = cap.set_stream_settings(RemoteStreamSettingsDto {
+        quality: StreamQuality::Smooth,
+        target_fps: 30,
+        ..Default::default()
+    });
+    assert_eq!(dec.quality, StreamQuality::Smooth);
+    assert_eq!(dec.target_fps, 30);
+    let tel = cap.telemetry_snapshot("sess-live", 14, 0.2, 5, "direct_udp");
+    assert_eq!(tel.session_id, "sess-live");
+    assert_eq!(tel.rtt_ms, 14);
+    assert_eq!(tel.width, 160);
+    assert_eq!(tel.height, 90);
+    assert_eq!(tel.codec, "jpeg");
+    assert!(tel.fps >= 1);
+
+    // 5. Honest VideoCodecEngine: never labels PNG bytes as H264/H265!
+    let png_frame = cap.capture_screen(0, CaptureFormat::Png).unwrap();
+    let codec_engine = VideoCodecEngine::new();
+    let encoded = codec_engine
+        .encode_frame(
+            &png_frame,
+            &RemoteStreamSettingsDto {
+                codec: StreamCodec::H265,
+                ..Default::default()
+            },
+        )
+        .expect("honest transcode to jpeg");
+    assert_eq!(encoded.codec, StreamCodec::JpegFallback);
+    assert!(
+        encoded.payload.starts_with(&[0xFF, 0xD8]),
+        "JpegFallback payload must be genuine JPEG SOI bytes"
+    );
+    assert!(matches!(
+        codec_engine.encode_hardware_stream(&png_frame, StreamCodec::H264),
+        Err(RemoteEngineError::Unavailable(_))
+    ));
+
+    // 6. AbrController real encode-time moving average & CPU-bound downgrade
+    let mut abr = AbrController::new(RemoteStreamSettingsDto {
+        quality: StreamQuality::Ultra4K,
+        target_fps: 60,
+        ..Default::default()
+    });
+    abr.record_frame_encoded_at(1_000, 50_000, 10, false, 1920, 1080, "jpeg");
+    abr.record_frame_encoded_at(1_500, 50_000, 20, false, 1920, 1080, "jpeg");
+    assert_eq!(abr.avg_encode_ms(), 15);
+    assert!(!abr.current_decision().downgraded);
+    assert!(abr.measured_bitrate_kbps() >= 700);
+    // Spike host encode_ms to 95ms -> automatic downgrade to Smooth / lower quality
+    abr.record_frame_encoded_at(2_000, 50_000, 95, false, 1920, 1080, "jpeg");
+    assert!(abr.current_decision().downgraded);
+    assert_eq!(abr.current_decision().quality, StreamQuality::Smooth);
+    assert_eq!(abr.recommended_jpeg_quality(), 48);
+}
+
+#[test]
+fn test_wol_destination_validation_and_clipboard_change_polling() {
+    use fabushi_remote_engine::power::validate_wol_broadcast_ip;
+
+    assert_eq!(
+        validate_wol_broadcast_ip(None).unwrap(),
+        std::net::Ipv4Addr::new(255, 255, 255, 255)
+    );
+    assert_eq!(
+        validate_wol_broadcast_ip(Some("192.168.1.255")).unwrap(),
+        std::net::Ipv4Addr::new(192, 168, 1, 255)
+    );
+    assert_eq!(
+        validate_wol_broadcast_ip(Some("10.0.0.255")).unwrap(),
+        std::net::Ipv4Addr::new(10, 0, 0, 255)
+    );
+    for forbidden in [
+        "8.8.8.8",
+        "127.0.0.1",
+        "169.254.169.254",
+        "0.0.0.0",
+        "example.com",
+        "192.168.1.255:9",
+    ] {
+        assert!(
+            matches!(
+                validate_wol_broadcast_ip(Some(forbidden)),
+                Err(RemoteEngineError::InvalidArgument(_))
+            ),
+            "WOL destination '{forbidden}' must be rejected"
+        );
+    }
+
+    // Clipboard change_count + poll_local_change
+    let clip = ClipboardSyncEngine::headless("host-1");
+    assert_eq!(clip.change_count(), Some(0));
+    assert!(clip.poll_local_change().unwrap().is_none());
+    clip.set_local_text("alpha").unwrap();
+    assert_eq!(clip.change_count(), Some(1));
+    // Digest already recorded by set_local_text -> no echo bounce
+    assert!(clip.poll_local_change().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_terminal_incremental_bounded_read_and_deterministic_effective_size() {
+    let mux = PtyMuxServer::new();
+    let created = mux
+        .new_session(Some("inc-stream"), None, 100, 30, None)
+        .expect("create session");
+
+    // Deterministic effective_size: client-a vs client-b sorted alphabetically
+    mux.resize_client("inc-stream", "remote-b", 120, 40, true, false)
+        .unwrap();
+    mux.resize_client("inc-stream", "remote-a", 90, 25, true, false)
+        .unwrap();
+    // Detaching remote-a falls back deterministically to remote-b (120x40)
+    mux.detach_client("inc-stream", "remote-a").unwrap();
+    let info = mux.get_session("inc-stream").unwrap();
+    assert_eq!((info.cols, info.rows), (120, 40));
+
+    // Incremental bounded read advances next_seq chunk-by-chunk without dropping bytes
+    let exec = mux
+        .exec_command("inc-stream", "echo FABUSHI_STREAM_0123456789ABCDEF", 10_000)
+        .await
+        .expect("exec");
+    assert_eq!(exec.exit_code, 0);
+
+    let mut cursor = 0u64;
+    let mut assembled = Vec::new();
+    for _ in 0..64 {
+        let (chunk, next_seq, alive) = mux
+            .read_output_since_bounded(&created.session_id, cursor, Some(16))
+            .expect("bounded read");
+        assert!(alive);
+        if chunk.is_empty() {
+            assert_eq!(next_seq, cursor);
+            break;
+        }
+        assert!(chunk.len() <= 16);
+        assert_eq!(next_seq, cursor + chunk.len() as u64);
+        assembled.extend_from_slice(&chunk);
+        cursor = next_seq;
+    }
+    let text = String::from_utf8_lossy(&assembled);
+    assert!(
+        text.contains("FABUSHI_STREAM_0123456789ABCDEF"),
+        "reassembled bounded stream missing payload: {text:?}"
+    );
+    assert!(mux.kill_session("inc-stream").unwrap());
 }

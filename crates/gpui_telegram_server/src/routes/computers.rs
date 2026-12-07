@@ -1,7 +1,7 @@
 use crate::db::ServerDatabase;
 use crate::db::computer_store::{
     DEFAULT_SANDBOX_NODE_ID, decrypt_computer_secret, parse_cloud_auth_method,
-    resolve_computer_master_key,
+    resolve_computer_master_key, resolve_computer_master_key_strict,
 };
 use crate::db::schema::UserRecord;
 use crate::routes::{
@@ -49,7 +49,11 @@ const REMOTE_EXEC_TIMEOUT_MS_MAX: u64 = 60_000;
 const MAX_READ_BYTES_DEFAULT: usize = 65_536;
 const MAX_READ_BYTES_CAP: usize = 512 * 1024;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_PENDING_COMMANDS_PER_USER: usize = 64;
+const MAX_PENDING_COMMANDS_GLOBAL: usize = 4_096;
+const COMMAND_CLAIM_LEASE_MS: i64 = 15_000;
 const AGENT_EXEC_TOKEN_ENV: &str = "GPUI_COMPUTER_AGENT_TOKEN";
+const FABUSHI_SANDBOX_BACKEND_ENV: &str = "FABUSHI_SANDBOX_BACKEND";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -57,6 +61,14 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 struct PendingLocalCommandEntry {
     owner_user_id: u64,
     dto: PendingComputerCommandDto,
+    claimed_at_ms: Option<i64>,
+    dispatched_via_derp_at_ms: Option<i64>,
+}
+
+struct PendingCommandWaiter {
+    owner_user_id: u64,
+    target_device_id: String,
+    tx: oneshot::Sender<RemoteComputerCommandResult>,
 }
 
 #[derive(Debug)]
@@ -106,7 +118,7 @@ pub enum AgentExecWireRequest {
 pub struct ComputerControlService {
     db: Arc<ServerDatabase>,
     pending_commands: Mutex<HashMap<String, PendingLocalCommandEntry>>,
-    waiters: Mutex<HashMap<String, oneshot::Sender<RemoteComputerCommandResult>>>,
+    waiters: Mutex<HashMap<String, PendingCommandWaiter>>,
     master_key: Zeroizing<Vec<u8>>,
     ssrf_allow_private_nets: std::sync::atomic::AtomicBool,
     agent_exec_token: RwLock<Option<String>>,
@@ -126,6 +138,24 @@ impl ComputerControlService {
         }
     }
 
+    /// Initializes `ComputerControlService` with a fail-closed master key bound to `data_dir`
+    /// (env override -> `0600` key file in `data_dir`, never falling back to a hardcoded secret).
+    pub fn new_with_data_dir(
+        db: Arc<ServerDatabase>,
+        data_dir: Option<&StdPath>,
+    ) -> CoreResult<Self> {
+        let master_key = resolve_computer_master_key_strict(data_dir)?;
+        Ok(Self {
+            db,
+            pending_commands: Mutex::new(HashMap::new()),
+            waiters: Mutex::new(HashMap::new()),
+            master_key,
+            ssrf_allow_private_nets: std::sync::atomic::AtomicBool::new(false),
+            agent_exec_token: RwLock::new(None),
+            tailnet: RwLock::new(None),
+        })
+    }
+
     pub fn set_ssrf_allow_private_nets(&self, allow: bool) {
         self.ssrf_allow_private_nets.store(allow, Ordering::Relaxed);
     }
@@ -142,17 +172,39 @@ impl ComputerControlService {
         self.tailnet.read().clone()
     }
 
-    fn apply_derp_online_override(&self, owner_user_id: u64, dto: &mut ComputerNodeDto) {
-        if dto.kind == ComputerNodeKind::LocalDevice && !dto.online {
-            if let Some(ref did) = dto.device_id {
-                if self
-                    .tailnet_service()
+    /// Single authoritative DERP/presence enrichment helper shared across REST, MCP, and NetMap.
+    pub fn apply_derp_online_override(&self, owner_user_id: u64, dto: &mut ComputerNodeDto) {
+        if dto.kind == ComputerNodeKind::LocalDevice {
+            let derp_connected = dto.device_id.as_deref().is_some_and(|did| {
+                self.tailnet_service()
                     .is_some_and(|t| t.is_device_derp_connected(owner_user_id, did))
-                {
-                    dto.online = true;
-                }
+            });
+            dto.derp_connected = derp_connected;
+            if derp_connected {
+                dto.online = true;
+                dto.relay_mode = Some("derp_relay".to_string());
+            } else if dto.online {
+                dto.relay_mode = Some("http_fallback".to_string());
+            } else {
+                dto.relay_mode = Some("offline".to_string());
             }
         }
+    }
+
+    /// Lists all computer nodes for `owner_user_id` with authoritative live DERP/presence flags.
+    pub fn list_nodes_with_presence(
+        &self,
+        owner_user_id: u64,
+        current_device_id: Option<&str>,
+        now_ms: i64,
+    ) -> CoreResult<Vec<ComputerNodeDto>> {
+        let mut nodes = self
+            .db
+            .list_computer_nodes(owner_user_id, current_device_id, now_ms)?;
+        for dto in &mut nodes {
+            self.apply_derp_online_override(owner_user_id, dto);
+        }
+        Ok(nodes)
     }
 
     pub fn db(&self) -> &ServerDatabase {
@@ -252,6 +304,9 @@ impl ComputerControlService {
         items
     }
 
+    /// Returns unclaimed approved commands (atomically marking them in-flight with `claimed_at_ms`
+    /// so overlapping DERP + HTTP polls never double-execute a command) plus unapproved prompts
+    /// awaiting host user decision.
     pub fn poll_commands_for_device(
         &self,
         owner_user_id: u64,
@@ -261,15 +316,26 @@ impl ComputerControlService {
         if trimmed.is_empty() {
             return Vec::new();
         }
-        let mut items: Vec<PendingComputerCommandDto> = self
-            .pending_commands
-            .lock()
-            .values()
-            .filter(|entry| {
-                entry.owner_user_id == owner_user_id && entry.dto.target_device_id == trimmed
-            })
-            .map(|entry| entry.dto.clone())
-            .collect();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut guard = self.pending_commands.lock();
+        let mut items = Vec::new();
+        for entry in guard.values_mut() {
+            if entry.owner_user_id != owner_user_id || entry.dto.target_device_id != trimmed {
+                continue;
+            }
+            if entry.dto.requires_user_approval && !entry.dto.approved {
+                items.push(entry.dto.clone());
+                continue;
+            }
+            let claim_active = entry
+                .claimed_at_ms
+                .is_some_and(|ts| now_ms.saturating_sub(ts) < COMMAND_CLAIM_LEASE_MS);
+            if claim_active {
+                continue;
+            }
+            entry.claimed_at_ms = Some(now_ms);
+            items.push(entry.dto.clone());
+        }
         items.sort_by_key(|d| d.created_at_ms);
         items
     }
@@ -280,29 +346,61 @@ impl ComputerControlService {
         command_id: &str,
         approved: bool,
     ) -> CoreResult<PendingComputerCommandDto> {
+        self.approve_pending_command_by_device(owner_user_id, None, command_id, approved)
+    }
+
+    pub fn approve_pending_command_by_device(
+        &self,
+        owner_user_id: u64,
+        approver_device_id: Option<&str>,
+        command_id: &str,
+        approved: bool,
+    ) -> CoreResult<PendingComputerCommandDto> {
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let approver_dev = approver_device_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         let dto = {
             let mut guard = self.pending_commands.lock();
+            let entry = guard.get(command_id).ok_or_else(|| {
+                TelegramError::NotFound(format!("Pending command `{command_id}` not found"))
+            })?;
+            if entry.owner_user_id != owner_user_id {
+                return Err(TelegramError::PermissionDenied(
+                    "Command does not belong to caller".to_string(),
+                ));
+            }
+            if let Some(dev) = approver_dev {
+                // Prevent requester from self-approving its own AskEveryTime command.
+                if entry.dto.requires_user_approval
+                    && entry.dto.caller_device_id.as_deref() == Some(dev)
+                    && entry.dto.target_device_id != dev
+                {
+                    return Err(TelegramError::PermissionDenied(
+                        "Requester device cannot approve its own command".to_string(),
+                    ));
+                }
+                if !entry.dto.target_device_id.is_empty() && entry.dto.target_device_id != dev {
+                    return Err(TelegramError::PermissionDenied(
+                        "Only the target host device can approve or deny this command".to_string(),
+                    ));
+                }
+            } else if entry.dto.requires_user_approval && !entry.dto.target_device_id.is_empty() {
+                return Err(TelegramError::PermissionDenied(
+                    "Verified target device identity (X-Device-Id) is required to approve this command"
+                        .to_string(),
+                ));
+            }
+
             if approved {
-                let entry = guard.get_mut(command_id).ok_or_else(|| {
+                let entry_mut = guard.get_mut(command_id).ok_or_else(|| {
                     TelegramError::NotFound(format!("Pending command `{command_id}` not found"))
                 })?;
-                if entry.owner_user_id != owner_user_id {
-                    return Err(TelegramError::PermissionDenied(
-                        "Command does not belong to caller".to_string(),
-                    ));
-                }
-                entry.dto.approved = true;
-                return Ok(entry.dto.clone());
+                entry_mut.dto.approved = true;
+                entry_mut.claimed_at_ms = None;
+                return Ok(entry_mut.dto.clone());
             } else {
-                let entry = guard.get(command_id).ok_or_else(|| {
-                    TelegramError::NotFound(format!("Pending command `{command_id}` not found"))
-                })?;
-                if entry.owner_user_id != owner_user_id {
-                    return Err(TelegramError::PermissionDenied(
-                        "Command does not belong to caller".to_string(),
-                    ));
-                }
                 let mut removed = guard.remove(command_id).ok_or_else(|| {
                     TelegramError::NotFound(format!("Pending command `{command_id}` not found"))
                 })?;
@@ -322,8 +420,8 @@ impl ComputerControlService {
             403,
             now_ms,
         );
-        if let Some(tx) = self.waiters.lock().remove(command_id) {
-            let _ = tx.send(RemoteComputerCommandResult {
+        if let Some(waiter) = self.waiters.lock().remove(command_id) {
+            let _ = waiter.tx.send(RemoteComputerCommandResult {
                 command_id: command_id.to_string(),
                 node_id: dto.node_id.clone(),
                 ok: false,
@@ -340,13 +438,38 @@ impl ComputerControlService {
         Ok(dto)
     }
 
+    pub fn mark_command_dispatched_via_derp(&self, command_id: &str) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut guard = self.pending_commands.lock();
+        if let Some(entry) = guard.get_mut(command_id) {
+            entry.dispatched_via_derp_at_ms = Some(now_ms);
+            if entry.dto.approved {
+                entry.claimed_at_ms = Some(now_ms);
+            }
+        }
+    }
+
     pub fn complete_pending_command(
         &self,
         owner_user_id: u64,
         command_id: &str,
+        result: RemoteComputerCommandResult,
+    ) -> CoreResult<()> {
+        self.complete_pending_command_from_device(owner_user_id, None, command_id, result)
+    }
+
+    pub fn complete_pending_command_from_device(
+        &self,
+        owner_user_id: u64,
+        completing_device_id: Option<&str>,
+        command_id: &str,
         mut result: RemoteComputerCommandResult,
     ) -> CoreResult<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let completing_dev = completing_device_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         let removed_entry = {
             let mut guard = self.pending_commands.lock();
             if let Some(existing) = guard.get(command_id) {
@@ -355,12 +478,52 @@ impl ComputerControlService {
                         "Command does not belong to caller".to_string(),
                     ));
                 }
-            } else if !self.waiters.lock().contains_key(command_id) {
-                return Err(TelegramError::NotFound(format!(
-                    "Pending command `{command_id}` not found"
-                )));
+                if !existing.dto.target_device_id.is_empty() {
+                    let Some(dev) = completing_dev else {
+                        return Err(TelegramError::PermissionDenied(
+                            "Verified target device identity (X-Device-Id) is required to complete this command"
+                                .to_string(),
+                        ));
+                    };
+                    if existing.dto.target_device_id != dev {
+                        return Err(TelegramError::PermissionDenied(
+                            "Only the target device can complete this command".to_string(),
+                        ));
+                    }
+                }
+                if existing.dto.requires_user_approval && !existing.dto.approved {
+                    return Err(TelegramError::PermissionDenied(
+                        "Command requires host approval before completion".to_string(),
+                    ));
+                }
+                guard.remove(command_id)
+            } else {
+                let waiters = self.waiters.lock();
+                let Some(waiter) = waiters.get(command_id) else {
+                    return Err(TelegramError::NotFound(format!(
+                        "Pending command `{command_id}` not found"
+                    )));
+                };
+                if waiter.owner_user_id != owner_user_id {
+                    return Err(TelegramError::PermissionDenied(
+                        "Command does not belong to caller".to_string(),
+                    ));
+                }
+                if !waiter.target_device_id.is_empty() {
+                    let Some(dev) = completing_dev else {
+                        return Err(TelegramError::PermissionDenied(
+                            "Verified target device identity (X-Device-Id) is required to complete this command"
+                                .to_string(),
+                        ));
+                    };
+                    if waiter.target_device_id != dev {
+                        return Err(TelegramError::PermissionDenied(
+                            "Only the target device can complete this command".to_string(),
+                        ));
+                    }
+                }
+                None
             }
-            guard.remove(command_id)
         };
 
         if result.command_id.is_empty() {
@@ -394,8 +557,8 @@ impl ComputerControlService {
             );
         }
 
-        if let Some(tx) = self.waiters.lock().remove(command_id) {
-            let _ = tx.send(result);
+        if let Some(waiter) = self.waiters.lock().remove(command_id) {
+            let _ = waiter.tx.send(result);
         }
         Ok(())
     }
@@ -435,8 +598,8 @@ impl ComputerControlService {
                 499,
                 now_ms,
             );
-            if let Some(tx) = self.waiters.lock().remove(&cid) {
-                let _ = tx.send(RemoteComputerCommandResult {
+            if let Some(waiter) = self.waiters.lock().remove(&cid) {
+                let _ = waiter.tx.send(RemoteComputerCommandResult {
                     command_id: cid,
                     node_id: dto.node_id,
                     ok: false,
@@ -542,6 +705,11 @@ impl ComputerControlService {
             } else {
                 reason
             };
+            if res.exit_code == 403 {
+                return Err(TelegramError::PermissionDenied(redact_cloud_secrets(
+                    &scrubbed,
+                )));
+            }
             Err(TelegramError::Network(redact_cloud_secrets(&scrubbed)))
         }
     }
@@ -552,8 +720,31 @@ impl ComputerControlService {
         req: RemoteComputerCommandRequest,
         header_device_id: Option<&str>,
     ) -> CoreResult<RemoteComputerCommandResult> {
-        self.execute_remote_command_inner(owner_user_id, req, header_device_id, false)
-            .await
+        self.execute_remote_command_with_session(
+            owner_user_id,
+            req,
+            header_device_id,
+            None,
+            false,
+        )
+        .await
+    }
+
+    pub async fn execute_remote_command_with_verified_session(
+        &self,
+        owner_user_id: u64,
+        req: RemoteComputerCommandRequest,
+        header_device_id: Option<&str>,
+        session_device_id: Option<&str>,
+    ) -> CoreResult<RemoteComputerCommandResult> {
+        self.execute_remote_command_with_session(
+            owner_user_id,
+            req,
+            header_device_id,
+            session_device_id,
+            false,
+        )
+        .await
     }
 
     /// Executes a remote computer command already authorized via an Official MCP OAuth 2.1 token
@@ -566,24 +757,39 @@ impl ComputerControlService {
         req: RemoteComputerCommandRequest,
         header_device_id: Option<&str>,
     ) -> CoreResult<RemoteComputerCommandResult> {
-        self.execute_remote_command_inner(owner_user_id, req, header_device_id, true)
+        self.execute_remote_command_with_session(owner_user_id, req, header_device_id, None, true)
             .await
     }
 
-    async fn execute_remote_command_inner(
+    async fn execute_remote_command_with_session(
         &self,
         owner_user_id: u64,
         req: RemoteComputerCommandRequest,
         header_device_id: Option<&str>,
+        session_device_id: Option<&str>,
         preauthorized_by_oauth: bool,
     ) -> CoreResult<RemoteComputerCommandResult> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let caller_device_id = req
+        let hdr_dev = header_device_id.map(str::trim).filter(|s| !s.is_empty());
+        let sess_dev = session_device_id.map(str::trim).filter(|s| !s.is_empty());
+        let body_dev = req
             .caller_device_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| header_device_id.map(str::trim).filter(|s| !s.is_empty()))
+            .filter(|s| !s.is_empty());
+
+        // Prevent spoofing `req.caller_device_id` when a verified header identity disagrees.
+        if let (Some(h), Some(b)) = (hdr_dev, body_dev) {
+            if h != b {
+                return Err(TelegramError::PermissionDenied(
+                    "caller_device_id does not match verified X-Device-Id header".to_string(),
+                ));
+            }
+        }
+
+        let caller_device_id = sess_dev
+            .or(hdr_dev)
+            .or(body_dev)
             .map(ToString::to_string);
         let caller_label = if req.caller_label.trim().is_empty() {
             if let Some(bid) = req.caller_bot_id {
@@ -674,10 +880,15 @@ impl ComputerControlService {
             }
         }
 
+        // Bind same-device ownership strictly to verified session identity when present,
+        // preventing unregistered mobile/web sessions from spoofing `X-Device-Id` to claim
+        // `is_same_device_owner`. Fall back to `X-Device-Id` only when the session has no
+        // persistent bound `device_id` (e.g., legacy in-memory SessionManager sessions).
+        let verified_caller_dev = sess_dev.or(hdr_dev);
         let is_same_device_owner = node_rec.dto.kind == ComputerNodeKind::LocalDevice
             && req.caller_bot_id.is_none()
-            && caller_device_id.is_some()
-            && caller_device_id == node_rec.dto.device_id;
+            && verified_caller_dev.is_some()
+            && verified_caller_dev == node_rec.dto.device_id.as_deref();
 
         let requires_user_approval = if preauthorized_by_oauth {
             false
@@ -752,21 +963,45 @@ impl ComputerControlService {
 
                 let (tx, rx) = oneshot::channel();
                 {
-                    self.waiters.lock().insert(command_id.clone(), tx);
-                    self.pending_commands.lock().insert(
+                    let mut guard = self.pending_commands.lock();
+                    let user_pending_count = guard
+                        .values()
+                        .filter(|e| e.owner_user_id == owner_user_id)
+                        .count();
+                    if user_pending_count >= MAX_PENDING_COMMANDS_PER_USER
+                        || guard.len() >= MAX_PENDING_COMMANDS_GLOBAL
+                    {
+                        return Err(TelegramError::Validation(
+                            "Pending remote command queue limit reached; wait for in-flight commands to complete"
+                                .to_string(),
+                        ));
+                    }
+                    self.waiters.lock().insert(
+                        command_id.clone(),
+                        PendingCommandWaiter {
+                            owner_user_id,
+                            target_device_id: target_device_id.clone(),
+                            tx,
+                        },
+                    );
+                    guard.insert(
                         command_id.clone(),
                         PendingLocalCommandEntry {
                             owner_user_id,
                             dto: pending.clone(),
+                            claimed_at_ms: None,
+                            dispatched_via_derp_at_ms: None,
                         },
                     );
                 }
                 if let Some(tailnet) = self.tailnet_service() {
-                    let _ = tailnet.dispatch_command_to_device(
+                    if tailnet.dispatch_command_to_device(
                         owner_user_id,
                         &target_device_id,
                         pending,
-                    );
+                    ) {
+                        self.mark_command_dispatched_via_derp(&command_id);
+                    }
                 }
 
                 match tokio::time::timeout(Duration::from_secs(LOCAL_COMMAND_TIMEOUT_SECS), rx)
@@ -812,6 +1047,7 @@ impl ComputerControlService {
                     &req.operation,
                     Some(&sandbox_dir),
                     true,
+                    false,
                     "cloud_sandbox",
                 )
                 .await;
@@ -858,6 +1094,17 @@ impl ComputerControlService {
                 res.stdout = redact_cloud_secrets(&res.stdout);
                 res.stderr = redact_cloud_secrets(&res.stderr);
                 let end_ms = chrono::Utc::now().timestamp_millis();
+                if matches!(req.operation, RemoteComputerOp::TestConnection)
+                    || res.ok
+                    || matches!(res.exit_code, 124 | 255 | 401 | 403 | 502 | 503)
+                {
+                    let _ = self.db.record_cloud_reachability(
+                        owner_user_id,
+                        &node_rec.dto.node_id,
+                        res.ok,
+                        end_ms,
+                    );
+                }
                 let _ = self.db.touch_computer_node_heartbeat_and_frame(
                     owner_user_id,
                     &node_rec.dto.node_id,
@@ -1458,19 +1705,27 @@ fn op_summary(op: &RemoteComputerOp) -> &'static str {
         RemoteComputerOp::WriteFile { .. } => "write_file",
         RemoteComputerOp::ListDir { .. } => "list_dir",
         RemoteComputerOp::CaptureScreen => "capture_screen",
+        RemoteComputerOp::CaptureFrame { .. } => "capture_frame",
         RemoteComputerOp::GuiInput { .. } => "gui_input",
         RemoteComputerOp::MouseAction { .. } => "mouse_action",
+        RemoteComputerOp::PointerEvent { .. } => "pointer_event",
         RemoteComputerOp::KeyboardAction { .. } => "keyboard_action",
+        RemoteComputerOp::KeyEvent { .. } => "key_event",
+        RemoteComputerOp::SetStreamConfig { .. } => "set_stream_config",
         RemoteComputerOp::ClipboardGet => "clipboard_get",
         RemoteComputerOp::ClipboardSet { .. } => "clipboard_set",
+        RemoteComputerOp::SyncClipboard { .. } => "sync_clipboard",
         RemoteComputerOp::PowerAction { .. } => "power_action",
         RemoteComputerOp::DisplayList => "display_list",
         RemoteComputerOp::DisplaySwitch { .. } => "display_switch",
         RemoteComputerOp::PrivacyScreenToggle { .. } => "privacy_screen_toggle",
         RemoteComputerOp::TerminalOp { .. } => "terminal_op",
+        RemoteComputerOp::TerminalStreamRead { .. } => "terminal_stream_read",
         RemoteComputerOp::AccessibilityTree { .. } => "accessibility_tree",
         RemoteComputerOp::SemanticAction { .. } => "semantic_action",
         RemoteComputerOp::FileChunkOp { .. } => "file_chunk_op",
+        RemoteComputerOp::FileTransferOp { .. } => "file_transfer_op",
+        RemoteComputerOp::GetSessionTelemetry => "get_session_telemetry",
         RemoteComputerOp::TestConnection => "test_connection",
     }
 }
@@ -1627,12 +1882,101 @@ fn headless_frame_data_url() -> &'static str {
     })
 }
 
+fn build_sandbox_isolated_shell_cmd(
+    command: &str,
+    effective_cwd: Option<&StdPath>,
+) -> std::result::Result<Command, String> {
+    let backend = std::env::var(FABUSHI_SANDBOX_BACKEND_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let nsjail_chroot = std::env::var("FABUSHI_NSJAIL_CHROOT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    build_sandbox_isolated_shell_cmd_with_env(
+        command,
+        effective_cwd,
+        backend.as_deref(),
+        nsjail_chroot.as_deref(),
+    )
+}
+
+fn build_sandbox_isolated_shell_cmd_with_env(
+    command: &str,
+    effective_cwd: Option<&StdPath>,
+    backend: Option<&str>,
+    nsjail_chroot: Option<&str>,
+) -> std::result::Result<Command, String> {
+    let Some(runner) = backend.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(
+            "sandbox_isolation_unavailable: CloudSandbox shell execution is disabled unless an isolated sandbox runner is configured via FABUSHI_SANDBOX_BACKEND"
+                .to_string(),
+        );
+    };
+    let lower = runner.to_ascii_lowercase();
+    if lower == "bwrap" || lower.ends_with("/bwrap") {
+        let mut c = Command::new(runner);
+        c.args(["--unshare-all", "--die-with-parent", "--new-session"]);
+        if let Some(dir) = effective_cwd {
+            c.arg("--bind").arg(dir).arg("/workspace");
+            c.args(["--chdir", "/workspace"]);
+        }
+        c.args([
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/bin",
+            "/bin",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--",
+            "/bin/sh",
+            "-c",
+            command,
+        ]);
+        Ok(c)
+    } else if lower == "nsjail" || lower.ends_with("/nsjail") {
+        let Some(chroot_dir) = nsjail_chroot.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(
+                "sandbox_isolation_unavailable: nsjail requires an explicit isolated rootfs via FABUSHI_NSJAIL_CHROOT"
+                    .to_string(),
+            );
+        };
+        if StdPath::new(chroot_dir) == StdPath::new("/") {
+            return Err(
+                "sandbox_isolation_unavailable: FABUSHI_NSJAIL_CHROOT must not point to host root `/`"
+                    .to_string(),
+            );
+        }
+        let mut c = Command::new(runner);
+        c.args(["--mode", "o", "--disable_proc", "--chroot", chroot_dir]);
+        if let Some(dir) = effective_cwd {
+            c.arg("--bindmount")
+                .arg(format!("{}:/workspace", dir.display()));
+            c.args(["--cwd", "/workspace"]);
+        }
+        c.args(["--", "/bin/sh", "-c", command]);
+        Ok(c)
+    } else {
+        Err(format!(
+            "sandbox_isolation_unavailable: Unsupported FABUSHI_SANDBOX_BACKEND `{runner}` (supported: bwrap, nsjail)"
+        ))
+    }
+}
+
 async fn execute_local_fs_and_shell_op(
     node_id: &str,
     command_id: &str,
     op: &RemoteComputerOp,
     workdir: Option<&StdPath>,
     contain_to_workdir: bool,
+    allow_host_shell: bool,
     executed_by: &str,
 ) -> RemoteComputerCommandResult {
     let started = Instant::now();
@@ -1951,19 +2295,44 @@ async fn execute_local_fs_and_shell_op(
                 None => base_canon,
             };
 
-            let mut cmd = if cfg!(target_os = "windows") {
-                let mut c = Command::new("cmd");
-                c.args(["/C", command]);
+            let cmd = if allow_host_shell {
+                let mut c = if cfg!(target_os = "windows") {
+                    let mut c = Command::new("cmd");
+                    c.args(["/C", command]);
+                    c
+                } else {
+                    let mut c = Command::new("sh");
+                    c.args(["-c", command]);
+                    c
+                };
+                if let Some(dir) = effective_cwd {
+                    c.current_dir(dir);
+                }
                 c
             } else {
-                let mut c = Command::new("sh");
-                c.args(["-c", command]);
-                c
+                match build_sandbox_isolated_shell_cmd(command, effective_cwd.as_deref()) {
+                    Ok(c) => c,
+                    Err(reason) => {
+                        return RemoteComputerCommandResult {
+                            command_id: command_id.to_string(),
+                            node_id: node_id.to_string(),
+                            ok: false,
+                            exit_code: 503,
+                            stdout: String::new(),
+                            stderr: reason,
+                            entries: Vec::new(),
+                            frame_data_url: None,
+                            executed_by: executed_by.to_string(),
+                            duration_ms: started.elapsed().as_millis() as u64,
+                        };
+                    }
+                }
             };
-            if let Some(dir) = effective_cwd { cmd.current_dir(dir); }
-            let wait_ms = timeout_ms.unwrap_or(REMOTE_EXEC_TIMEOUT_MS_DEFAULT).clamp(500, REMOTE_EXEC_TIMEOUT_MS_MAX);
+            let wait_ms = timeout_ms
+                .unwrap_or(REMOTE_EXEC_TIMEOUT_MS_DEFAULT)
+                .clamp(500, REMOTE_EXEC_TIMEOUT_MS_MAX);
 
-            match run_command_bounded(cmd, wait_ms, MAX_OUTPUT_BYTES, true).await {
+            match run_command_bounded(cmd, wait_ms, MAX_OUTPUT_BYTES, true, &[]).await {
                 Ok((status, out_bytes, err_bytes)) => {
                     let exit_code = status.code().unwrap_or(if status.success() { 0 } else { 1 });
                     RemoteComputerCommandResult {
@@ -2008,7 +2377,8 @@ async fn execute_local_fs_and_shell_op(
         RemoteComputerOp::TerminalOp {
             op: term_op,
             command,
-            timeout_ms,..
+            timeout_ms,
+            ..
         } => {
             if term_op == "exec" {
                 let cmd_str = command.as_deref().unwrap_or("").trim();
@@ -2026,19 +2396,43 @@ async fn execute_local_fs_and_shell_op(
                         duration_ms: started.elapsed().as_millis() as u64,
                     };
                 }
-                let mut cmd = if cfg!(target_os = "windows") {
-                    let mut c = Command::new("cmd");
-                    c.args(["/C", cmd_str]);
+                let cmd = if allow_host_shell {
+                    let mut c = if cfg!(target_os = "windows") {
+                        let mut c = Command::new("cmd");
+                        c.args(["/C", cmd_str]);
+                        c
+                    } else {
+                        let mut c = Command::new("sh");
+                        c.args(["-c", cmd_str]);
+                        c
+                    };
+                    if let Some(dir) = base_canon {
+                        c.current_dir(dir);
+                    }
                     c
                 } else {
-                    let mut c = Command::new("sh");
-                    c.args(["-c", cmd_str]);
-                    c
+                    match build_sandbox_isolated_shell_cmd(cmd_str, base_canon.as_deref()) {
+                        Ok(c) => c,
+                        Err(reason) => {
+                            return RemoteComputerCommandResult {
+                                command_id: command_id.to_string(),
+                                node_id: node_id.to_string(),
+                                ok: false,
+                                exit_code: 503,
+                                stdout: String::new(),
+                                stderr: reason,
+                                entries: Vec::new(),
+                                frame_data_url: None,
+                                executed_by: executed_by.to_string(),
+                                duration_ms: started.elapsed().as_millis() as u64,
+                            };
+                        }
+                    }
                 };
-                if let Some(dir) = base_canon { cmd.current_dir(dir); }
-                let wait_ms = timeout_ms.unwrap_or(REMOTE_EXEC_TIMEOUT_MS_DEFAULT)
+                let wait_ms = timeout_ms
+                    .unwrap_or(REMOTE_EXEC_TIMEOUT_MS_DEFAULT)
                     .clamp(500, REMOTE_EXEC_TIMEOUT_MS_MAX);
-                match run_command_bounded(cmd, wait_ms, MAX_OUTPUT_BYTES, true).await {
+                match run_command_bounded(cmd, wait_ms, MAX_OUTPUT_BYTES, true, &[]).await {
                     Ok((status, out_bytes, err_bytes)) => {
                         let exit_code = status.code().unwrap_or(if status.success() { 0 } else { 1 });
                         RemoteComputerCommandResult {
@@ -2118,11 +2512,10 @@ async fn execute_local_fs_and_shell_op(
         RemoteComputerOp::AccessibilityTree { .. } => RemoteComputerCommandResult {
             command_id: command_id.to_string(),
             node_id: node_id.to_string(),
-            ok: true,
-            exit_code: 0,
-            stdout: json!({ "element_id": "root", "role": "application", "name": executed_by, "children": [] })
-            .to_string(),
-            stderr: String::new(),
+            ok: false,
+            exit_code: 503,
+            stdout: String::new(),
+            stderr: format!("Accessibility tree is unavailable in headless {executed_by}"),
             entries: Vec::new(),
             frame_data_url: None,
             executed_by: executed_by.to_string(),
@@ -2178,7 +2571,15 @@ async fn execute_local_fs_and_shell_op(
             executed_by: executed_by.to_string(),
             duration_ms: started.elapsed().as_millis() as u64,
         },
-        RemoteComputerOp::ClipboardSet { .. }
+        RemoteComputerOp::CaptureFrame { .. }
+        | RemoteComputerOp::PointerEvent { .. }
+        | RemoteComputerOp::KeyEvent { .. }
+        | RemoteComputerOp::SetStreamConfig { .. }
+        | RemoteComputerOp::SyncClipboard { .. }
+        | RemoteComputerOp::TerminalStreamRead { .. }
+        | RemoteComputerOp::FileTransferOp { .. }
+        | RemoteComputerOp::GetSessionTelemetry
+        | RemoteComputerOp::ClipboardSet { .. }
         | RemoteComputerOp::PowerAction { .. }
         | RemoteComputerOp::DisplaySwitch { .. }
         | RemoteComputerOp::PrivacyScreenToggle { .. }
@@ -2396,6 +2797,7 @@ async fn run_command_bounded(
     timeout_ms: u64,
     max_bytes: usize,
     strip_server_env: bool,
+    extra_env: &[(&str, &str)],
 ) -> std::result::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), BoundedCmdError> {
     if strip_server_env {
         cmd.env_clear();
@@ -2423,6 +2825,9 @@ async fn run_command_bounded(
         if std::env::var_os("PATH").is_none() {
             cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
         }
+    }
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
     }
     #[cfg(unix)]
     {
@@ -2470,32 +2875,75 @@ async fn run_command_bounded(
     }
 }
 
-fn resolve_managed_ssh_known_hosts_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("FABUSHI_SSH_KNOWN_HOSTS") {
+/// Validates an outbound cloud SSH `(host, port)` target against SSRF policy
+/// (private/loopback/CGNAT/link-local/IMDS IPs and internal hostnames) BEFORE spawning `ssh`.
+pub async fn validate_ssh_host_port(
+    host: &str,
+    port: u16,
+    allow_private_nets: bool,
+) -> std::result::Result<(), String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err("SSH host cannot be empty".to_string());
+    }
+    if port == 0 {
+        return Err("SSH port must be between 1 and 65535".to_string());
+    }
+    let normalized = trimmed.trim_start_matches('[').trim_end_matches(']');
+    let url_host = if normalized.contains(':') {
+        format!("[{normalized}]")
+    } else {
+        normalized.to_string()
+    };
+    let synthetic_url = format!("http://{url_host}:{port}/");
+    crate::security::ssrf::validate_outbound_url(&synthetic_url, allow_private_nets)
+        .await
+        .map(|_| ())
+}
+
+fn resolve_managed_ssh_known_hosts_path(owner_user_id: u64, node_id: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(owner_user_id.to_le_bytes());
+    hasher.update(b":");
+    hasher.update(node_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut node_hash = String::with_capacity(24);
+    for b in &digest[..12] {
+        node_hash.push_str(&format!("{b:02x}"));
+    }
+
+    let base = if let Ok(explicit) = std::env::var("FABUSHI_SSH_KNOWN_HOSTS_DIR") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if let Some(parent) = p.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            return p;
+            PathBuf::from(trimmed)
+        } else {
+            std::env::temp_dir().join("fabushi_ssh_known_hosts")
         }
+    } else {
+        std::env::var("FABUSHI_HOME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(|h| PathBuf::from(h).join(".fabushi"))
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("fabushi_ssh"))
+            .join("ssh_known_hosts")
+    };
+    let user_dir = base.join(format!("u_{owner_user_id}"));
+    let _ = std::fs::create_dir_all(&user_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&user_dir, std::fs::Permissions::from_mode(0o700));
     }
-    let base = std::env::var("FABUSHI_HOME")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .map(|h| PathBuf::from(h).join(".fabushi"))
-        })
-        .unwrap_or_else(|| std::env::temp_dir().join("fabushi_ssh"));
-    let _ = std::fs::create_dir_all(&base);
-    base.join("ssh_known_hosts")
+    user_dir.join(format!("{node_hash}.known_hosts"))
 }
 
 async fn execute_cloud_operation_with_secret(
@@ -2708,6 +3156,20 @@ async fn execute_cloud_operation_with_secret(
                 }
             };
         let port = node.ssh_port.unwrap_or(22);
+        if let Err(reason) = validate_ssh_host_port(&host, port, ssrf_allow_private_nets).await {
+            return RemoteComputerCommandResult {
+                command_id: command_id.to_string(),
+                node_id: node.node_id.clone(),
+                ok: false,
+                exit_code: 403,
+                stdout: String::new(),
+                stderr: format!("Cloud SSH target blocked by SSRF policy: {reason}"),
+                entries: Vec::new(),
+                frame_data_url: None,
+                executed_by,
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+        }
         let Some(secret_val) = secret.filter(|s| !s.is_empty()) else {
             return RemoteComputerCommandResult {
                 command_id: command_id.to_string(),
@@ -2741,7 +3203,8 @@ async fn execute_cloud_operation_with_secret(
             }
         };
 
-        let known_hosts_path = resolve_managed_ssh_known_hosts_path();
+        let known_hosts_path =
+            resolve_managed_ssh_known_hosts_path(node.owner_user_id, &node.node_id);
         let mut cmd = Command::new("ssh");
         cmd.arg("-o")
             .arg("ConnectTimeout=10")
@@ -2752,6 +3215,7 @@ async fn execute_cloud_operation_with_secret(
             .arg("-p")
             .arg(port.to_string());
 
+        let mut ssh_extra_env: Vec<(&str, String)> = Vec::new();
         match method {
             CloudAuthMethod::SshPrivateKey => {
                 let key_path = temp_guard.path().join("id_key");
@@ -2817,10 +3281,10 @@ async fn execute_cloud_operation_with_secret(
                     .arg("PubkeyAuthentication=no")
                     .arg("-o")
                     .arg("PreferredAuthentications=password,keyboard-interactive");
-                cmd.env("SSH_ASKPASS", &askpass_path);
-                cmd.env("SSH_ASKPASS_REQUIRE", "force");
-                cmd.env("DISPLAY", "gpui-ssh-askpass:0");
-                cmd.env("GPUI_SSH_PASS", secret_val.as_str());
+                ssh_extra_env.push(("SSH_ASKPASS", askpass_path.to_string_lossy().to_string()));
+                ssh_extra_env.push(("SSH_ASKPASS_REQUIRE", "force".to_string()));
+                ssh_extra_env.push(("DISPLAY", "gpui-ssh-askpass:0".to_string()));
+                ssh_extra_env.push(("GPUI_SSH_PASS", secret_val.as_str().to_string()));
                 cmd.stdin(std::process::Stdio::null());
             }
             CloudAuthMethod::AgentHttpToken => unreachable!(),
@@ -2839,7 +3303,11 @@ async fn execute_cloud_operation_with_secret(
             _ => REMOTE_EXEC_TIMEOUT_MS_DEFAULT,
         };
 
-        let result = run_command_bounded(cmd, timeout_ms, MAX_OUTPUT_BYTES, false).await;
+        let extra_env_refs: Vec<(&str, &str)> = ssh_extra_env
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        let result = run_command_bounded(cmd, timeout_ms, MAX_OUTPUT_BYTES, true, &extra_env_refs).await;
         drop(temp_guard);
 
         match result {
@@ -2961,19 +3429,26 @@ pub async fn computers_list(
     let req_dev = header_device_id(&headers);
     let mut computers =
         match state
-            .db
-            .list_computer_nodes(auth.user_id.0, req_dev.as_deref(), now_ms)
+            .computers
+            .list_nodes_with_presence(auth.user_id.0, req_dev.as_deref(), now_ms)
         {
             Ok(list) => list,
             Err(e) => return map_telegram_err(e),
         };
-    for dto in &mut computers {
-        if dto.kind == ComputerNodeKind::LocalDevice && !dto.online {
-            if let Some(ref did) = dto.device_id {
-                if state.tailnet.is_device_derp_connected(auth.user_id.0, did) {
-                    dto.online = true;
-                }
-            }
+    let active_sessions = state.remote_sessions.list_active(&state, auth.user_id.0);
+    if !active_sessions.is_empty() {
+        for dto in &mut computers {
+            let count = active_sessions
+                .iter()
+                .filter(|s| {
+                    s.target_node_id == dto.node_id
+                        || dto
+                            .device_id
+                            .as_deref()
+                            .is_some_and(|did| !did.is_empty() && s.target_device_id == did)
+                })
+                .count();
+            dto.active_session_count = count as u32;
         }
     }
     let pending_approvals = state
@@ -3035,21 +3510,32 @@ pub async fn computers_local_poll(
 
 pub async fn computers_command_approve(
     auth: AuthBearer,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     Path(command_id): Path<String>,
     Json(body): Json<ApproveComputerCommandRequest>,
 ) -> Response {
-    match state
-        .computers
-        .approve_pending_command(auth.user_id.0, &command_id, body.approved)
-    {
+    let approver_dev = auth
+        .verified_device_id()
+        .map(ToString::to_string)
+        .or_else(|| header_device_id(&headers));
+    match state.computers.approve_pending_command_by_device(
+        auth.user_id.0,
+        approver_dev.as_deref(),
+        &command_id,
+        body.approved,
+    ) {
         Ok(dto) => {
             if body.approved {
-                let _ = state.tailnet.dispatch_command_to_device(
+                if state.tailnet.dispatch_command_to_device(
                     auth.user_id.0,
                     &dto.target_device_id,
                     dto.clone(),
-                );
+                ) {
+                    state
+                        .computers
+                        .mark_command_dispatched_via_derp(&dto.command_id);
+                }
             }
             (StatusCode::OK, Json(dto)).into_response()
         }
@@ -3059,14 +3545,21 @@ pub async fn computers_command_approve(
 
 pub async fn computers_command_complete(
     auth: AuthBearer,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     Path(command_id): Path<String>,
     Json(result): Json<RemoteComputerCommandResult>,
 ) -> Response {
-    match state
-        .computers
-        .complete_pending_command(auth.user_id.0, &command_id, result)
-    {
+    let completing_dev = auth
+        .verified_device_id()
+        .map(ToString::to_string)
+        .or_else(|| header_device_id(&headers));
+    match state.computers.complete_pending_command_from_device(
+        auth.user_id.0,
+        completing_dev.as_deref(),
+        &command_id,
+        result,
+    ) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Err(e) => map_telegram_err(e),
     }
@@ -3087,12 +3580,35 @@ pub async fn computers_cloud_upsert(
         }
     }
 
+    if matches!(
+        req.auth_method,
+        CloudAuthMethod::SshPassword | CloudAuthMethod::SshPrivateKey
+    ) {
+        let host = match validate_ssh_token("host", &req.host) {
+            Ok(h) => h,
+            Err(e) => return map_telegram_err(e),
+        };
+        let port = if req.port == 0 { 22 } else { req.port };
+        if let Err(reason) =
+            validate_ssh_host_port(&host, port, state.computers.ssrf_allow_private_nets()).await
+        {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "ssrf_blocked",
+                &format!("Cloud SSH target blocked by SSRF policy: {reason}"),
+            );
+        }
+    }
+
     if req.verify_connection {
         if let Err(err) = state
             .computers
             .verify_cloud_request(auth.user_id.0, &req)
             .await
         {
+            if matches!(err, TelegramError::PermissionDenied(_)) {
+                return err_resp(StatusCode::FORBIDDEN, "ssrf_blocked", &err.to_string());
+            }
             return err_resp(
                 StatusCode::BAD_GATEWAY,
                 "cloud_connection_failed",
@@ -3174,6 +3690,7 @@ pub async fn computers_test(
     Path(node_id): Path<String>,
 ) -> Response {
     let hdr_dev = header_device_id(&headers);
+    let sess_dev = auth.verified_device_id();
     let req = RemoteComputerCommandRequest {
         node_id,
         caller_device_id: hdr_dev.clone(),
@@ -3183,7 +3700,12 @@ pub async fn computers_test(
     };
     match state
         .computers
-        .execute_remote_command(auth.user_id.0, req, hdr_dev.as_deref())
+        .execute_remote_command_with_verified_session(
+            auth.user_id.0,
+            req,
+            hdr_dev.as_deref(),
+            sess_dev,
+        )
         .await
     {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
@@ -3202,18 +3724,84 @@ pub async fn computers_test(
     }
 }
 
-pub async fn computers_exec(
-    auth: AuthBearer,
-    headers: HeaderMap,
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<RemoteComputerCommandRequest>,
+fn enforce_assist_guest_op_permissions(
+    op: &RemoteComputerOp,
+    perms: &gpui_telegram_proto::remote_control_contracts::RemoteAssistPermissionsDto,
+) -> std::result::Result<(), &'static str> {
+    if matches!(op, RemoteComputerOp::PowerAction { .. }) {
+        return Err("Remote assist guests are not permitted to execute host power actions");
+    }
+    if perms.view_only {
+        let allowed_view_only = matches!(
+            op,
+            RemoteComputerOp::CaptureScreen
+                | RemoteComputerOp::CaptureFrame { .. }
+                | RemoteComputerOp::DisplayList
+                | RemoteComputerOp::DisplaySwitch { .. }
+                | RemoteComputerOp::GetSessionTelemetry
+                | RemoteComputerOp::SetStreamConfig { .. }
+                | RemoteComputerOp::TestConnection
+        );
+        if !allowed_view_only {
+            return Err("Remote assist session is restricted to view-only mode by the host");
+        }
+        return Ok(());
+    }
+    match op {
+        RemoteComputerOp::ClipboardGet
+        | RemoteComputerOp::ClipboardSet { .. }
+        | RemoteComputerOp::SyncClipboard { .. }
+            if !perms.allow_clipboard =>
+        {
+            Err("Clipboard synchronization is disabled for this remote assist session")
+        }
+        RemoteComputerOp::ReadFile { .. }
+        | RemoteComputerOp::WriteFile { .. }
+        | RemoteComputerOp::ListDir { .. }
+        | RemoteComputerOp::FileChunkOp { .. }
+        | RemoteComputerOp::FileTransferOp { .. }
+            if !perms.allow_file_transfer =>
+        {
+            Err("File transfer is disabled for this remote assist session")
+        }
+        RemoteComputerOp::ShellExec { .. }
+        | RemoteComputerOp::TerminalOp { .. }
+        | RemoteComputerOp::TerminalStreamRead { .. }
+            if !perms.allow_terminal =>
+        {
+            Err("Terminal execution is disabled for this remote assist session")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn map_exec_command_outcome(
+    outcome: CoreResult<RemoteComputerCommandResult>,
 ) -> Response {
-    let hdr_dev = header_device_id(&headers);
-    match state
-        .computers
-        .execute_remote_command(auth.user_id.0, req, hdr_dev.as_deref())
-        .await
-    {
+    match outcome {
+        Ok(res)
+            if !res.ok
+                && res.exit_code == 503
+                && res.stderr.contains("sandbox_isolation_unavailable") =>
+        {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": "sandbox_isolation_unavailable",
+                    "message": res.stderr,
+                    "command_id": res.command_id,
+                    "node_id": res.node_id,
+                    "ok": false,
+                    "exit_code": 503,
+                    "stdout": "",
+                    "stderr": res.stderr,
+                    "entries": [],
+                    "executed_by": res.executed_by,
+                    "duration_ms": res.duration_ms,
+                })),
+            )
+                .into_response()
+        }
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(TelegramError::PermissionDenied(reason)) => (
             StatusCode::FORBIDDEN,
@@ -3228,6 +3816,133 @@ pub async fn computers_exec(
             .into_response(),
         Err(e) => map_telegram_err(e),
     }
+}
+
+pub async fn computers_exec(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(mut req): Json<RemoteComputerCommandRequest>,
+) -> Response {
+    let raw_token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_token.is_empty() {
+        return err_resp(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Missing Authorization Bearer token",
+        );
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if raw_token.starts_with("fbrelay_") {
+        let rec = match state.db.verify_assist_relay_token_only(raw_token, now_ms) {
+            Ok(Some(r)) => r,
+            _ => {
+                return err_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_relay_token",
+                    "Invalid, expired, or ended assist relay session",
+                );
+            }
+        };
+        if rec.consent_status != "approved" {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "host_consent_pending",
+                "Host has not yet approved this remote assist session",
+            );
+        }
+        if !req.node_id.trim().is_empty() && req.node_id.trim() != rec.target_node_id {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Assist relay token is strictly scoped to its authorized target device",
+            );
+        }
+        let perms = serde_json::from_str::<
+            gpui_telegram_proto::remote_control_contracts::RemoteAssistPermissionsDto,
+        >(&rec.permissions_json)
+        .unwrap_or_default();
+        if let Err(reason) = enforce_assist_guest_op_permissions(&req.operation, &perms) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "forbidden",
+                    "message": reason,
+                    "ok": false,
+                    "exit_code": 403,
+                    "stderr": reason,
+                })),
+            )
+                .into_response();
+        }
+        req.node_id = rec.target_node_id.clone();
+        req.caller_device_id = Some(rec.controller_id.clone());
+        req.caller_bot_id = None;
+        if req.caller_label.trim().is_empty() {
+            req.caller_label = rec.controller_name.clone();
+        }
+        let _ = state.db.update_remote_session_activity(
+            &rec.session_id,
+            Some(op_summary(&req.operation)),
+            now_ms,
+        );
+        let outcome = state
+            .computers
+            .execute_remote_command_preauthorized(rec.owner_user_id, req, None)
+            .await;
+        return map_exec_command_outcome(outcome);
+    }
+
+    let (owner_user_id, sess_dev_owned) =
+        match state.session_store.verify_token_with_status(raw_token) {
+            Ok(crate::auth::session_store::TokenVerifyOutcome::Valid(rec)) => {
+                let bound = (!rec.device_id.trim().is_empty())
+                    .then(|| rec.device_id.trim().to_string());
+                (rec.user_id, bound)
+            }
+            Ok(crate::auth::session_store::TokenVerifyOutcome::Rejected) => {
+                return err_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Session token is invalid, expired, or revoked",
+                );
+            }
+            Ok(crate::auth::session_store::TokenVerifyOutcome::NotFound) => {
+                let Some(sess) = state.session_manager.verify_token(raw_token) else {
+                    return err_resp(
+                        StatusCode::UNAUTHORIZED,
+                        "unauthorized",
+                        "Invalid or expired Bearer token",
+                    );
+                };
+                (sess.user_id.0, None)
+            }
+            Err(_) => {
+                return err_resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "auth_store_unavailable",
+                    "Authentication store temporarily unavailable",
+                );
+            }
+        };
+
+    let hdr_dev = header_device_id(&headers);
+    let sess_dev = sess_dev_owned.as_deref();
+    let outcome = state
+        .computers
+        .execute_remote_command_with_verified_session(
+            owner_user_id,
+            req,
+            hdr_dev.as_deref(),
+            sess_dev,
+        )
+        .await;
+    map_exec_command_outcome(outcome)
 }
 
 pub async fn bot_computer_get(
@@ -3473,6 +4188,7 @@ pub async fn computer_agent_exec(
         &op,
         workdir.as_deref(),
         false,
+        true,
         "computer_agent_http",
     )
     .await;
@@ -3488,7 +4204,6 @@ mod tests {
     use crate::server::{AppState, build_router_with_state};
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use gpui_telegram_proto::computer_contracts::AuthorizedControllerEntry;
     use serde_json::Value;
     use tokio::net::TcpListener;
     use tower::ServiceExt;
@@ -3947,4 +4662,71 @@ mod tests {
 
         srv_handle.abort();
     }
+
+    #[test]
+    fn test_sandbox_runner_bwrap_lib64_and_nsjail_chroot_fail_closed() {
+        let cwd = StdPath::new("/tmp/fabushi-ws");
+
+        let no_backend = build_sandbox_isolated_shell_cmd_with_env("echo hi", Some(cwd), None, None);
+        assert!(no_backend.is_err());
+
+        let bwrap_cmd = build_sandbox_isolated_shell_cmd_with_env("echo hi", Some(cwd), Some("bwrap"), None)
+            .expect("bwrap should build");
+        let bwrap_args: Vec<String> = bwrap_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        let has_lib64_ro_bind_try = bwrap_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind-try", "/lib64", "/lib64"]);
+        assert!(
+            has_lib64_ro_bind_try,
+            "bwrap must include --ro-bind-try /lib64 /lib64, got: {bwrap_args:?}"
+        );
+
+        let nsjail_missing_chroot =
+            build_sandbox_isolated_shell_cmd_with_env("echo hi", Some(cwd), Some("nsjail"), None);
+        assert!(
+            nsjail_missing_chroot.is_err(),
+            "nsjail without FABUSHI_NSJAIL_CHROOT must fail closed"
+        );
+
+        let nsjail_root_chroot = build_sandbox_isolated_shell_cmd_with_env(
+            "echo hi",
+            Some(cwd),
+            Some("/usr/bin/nsjail"),
+            Some("/"),
+        );
+        assert!(
+            nsjail_root_chroot.is_err(),
+            "nsjail with FABUSHI_NSJAIL_CHROOT=/ must fail closed"
+        );
+
+        let nsjail_ok = build_sandbox_isolated_shell_cmd_with_env(
+            "echo hi",
+            Some(cwd),
+            Some("nsjail"),
+            Some("/srv/fabushi-rootfs"),
+        )
+        .expect("nsjail with explicit chroot should build");
+        let nsjail_args: Vec<String> = nsjail_ok
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(
+            nsjail_args
+                .windows(2)
+                .any(|w| w == ["--chroot", "/srv/fabushi-rootfs"]),
+            "nsjail must pass --chroot <rootfs>, got: {nsjail_args:?}"
+        );
+        assert!(
+            nsjail_args
+                .windows(2)
+                .any(|w| w == ["--cwd", "/workspace"]),
+            "nsjail must bind workspace and set --cwd /workspace, got: {nsjail_args:?}"
+        );
+    }
 }
+

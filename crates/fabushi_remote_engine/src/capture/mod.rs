@@ -1,12 +1,20 @@
+use crate::codec::{
+    compute_dirty_rects, compute_frame_hash, AbrController, AbrDecision, NetworkMetricsSample,
+};
 use crate::error::{EngineResult, RemoteEngineError};
+use crate::input::effective_logical_dimensions;
 use crate::is_headless_test_env;
-use gpui_telegram_proto::remote_control_contracts::DisplayInfoDto;
+use gpui_telegram_proto::remote_control_contracts::{
+    DisplayInfoDto, RemoteCursorDto, RemoteSessionTelemetryDto, RemoteStreamFrameDto,
+    RemoteStreamSettingsDto,
+};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureFormat {
@@ -43,9 +51,44 @@ impl CapturedFrame {
     }
 }
 
+/// Parameters controlling a single adaptive remote desktop frame capture (`CaptureFrame`).
+#[derive(Debug, Clone, Default)]
+pub struct AdaptiveCaptureRequest {
+    pub display_id: Option<u32>,
+    pub quality: Option<u8>,
+    pub max_width: Option<u32>,
+    pub max_height: Option<u32>,
+    pub include_cursor: bool,
+    pub last_frame_hash: Option<u64>,
+    pub format: Option<String>,
+}
+
 pub trait ScreenCaptureBackend: Send + Sync {
     fn list_displays(&self) -> EngineResult<Vec<DisplayInfoDto>>;
     fn capture_display(&self, display_index: u32, format: CaptureFormat) -> EngineResult<CapturedFrame>;
+
+    /// Optional fast RGBA8 capture path enabling pre-encode dirty-frame hashing, dirty rects,
+    /// and aspect-preserving downscaling without extra decode passes.
+    fn capture_rgba(&self, _display_index: u32) -> EngineResult<Option<RgbaImage>> {
+        Ok(None)
+    }
+
+    /// Optional GPU-scaled capture path (used by macOS ScreenCaptureKit).
+    fn capture_display_scaled(
+        &self,
+        display_index: u32,
+        format: CaptureFormat,
+        _max_width: Option<u32>,
+        _max_height: Option<u32>,
+        _include_cursor: bool,
+    ) -> EngineResult<CapturedFrame> {
+        self.capture_display(display_index, format)
+    }
+
+    /// Captures the current OS cursor normalized against `display`'s logical bounds when supported.
+    fn capture_cursor(&self, _display: &DisplayInfoDto) -> Option<RemoteCursorDto> {
+        None
+    }
 }
 
 pub(crate) fn encode_rgba_image(
@@ -95,9 +138,70 @@ pub(crate) fn encode_rgba_image(
     })
 }
 
-#[derive(Debug, Default)]
+fn downscale_rgba_if_needed(
+    img: RgbaImage,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+) -> RgbaImage {
+    let src_w = img.width();
+    let src_h = img.height();
+    if src_w == 0 || src_h == 0 {
+        return img;
+    }
+    let mut scale = 1.0f64;
+    if let Some(mw) = max_width.filter(|&w| w > 0 && w < src_w) {
+        scale = scale.min(f64::from(mw) / f64::from(src_w));
+    }
+    if let Some(mh) = max_height.filter(|&h| h > 0 && h < src_h) {
+        scale = scale.min(f64::from(mh) / f64::from(src_h));
+    }
+    if scale >= 0.999 {
+        return img;
+    }
+    let dst_w = (f64::from(src_w) * scale).round().max(1.0) as u32;
+    let dst_h = (f64::from(src_h) * scale).round().max(1.0) as u32;
+    image::imageops::resize(&img, dst_w, dst_h, image::imageops::FilterType::Triangle)
+}
+
+#[derive(Debug)]
 pub struct HeadlessMockCaptureBackend {
     seq: AtomicU64,
+    pattern_seed: AtomicU32,
+}
+
+impl Default for HeadlessMockCaptureBackend {
+    fn default() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            pattern_seed: AtomicU32::new(0),
+        }
+    }
+}
+
+impl HeadlessMockCaptureBackend {
+    /// Changes the synthetic framebuffer pattern (used by tests verifying dirty-rect / hash updates).
+    pub fn bump_pattern(&self) {
+        self.pattern_seed.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn build_mock_rgba(&self) -> RgbaImage {
+        let seed = self.pattern_seed.load(Ordering::SeqCst);
+        let mut img = RgbaImage::from_pixel(320, 180, Rgba([30, 107, 255, 255]));
+        if seed > 0 {
+            let accent = Rgba([
+                ((seed.wrapping_mul(53)) & 0xff) as u8,
+                ((seed.wrapping_mul(97)) & 0xff) as u8,
+                200,
+                255,
+            ]);
+            for y in 0..32u32 {
+                for x in 0..32u32 {
+                    img.put_pixel(x, y, accent);
+                }
+            }
+        }
+        img
+    }
 }
 
 impl ScreenCaptureBackend for HeadlessMockCaptureBackend {
@@ -112,6 +216,11 @@ impl ScreenCaptureBackend for HeadlessMockCaptureBackend {
                 is_primary: true,
                 is_virtual: false,
                 refresh_hz: 60,
+                origin_x: 0,
+                origin_y: 0,
+                logical_width: 960,
+                logical_height: 540,
+                native_display_id: 1,
             },
             DisplayInfoDto {
                 display_id: 1,
@@ -122,14 +231,34 @@ impl ScreenCaptureBackend for HeadlessMockCaptureBackend {
                 is_primary: false,
                 is_virtual: true,
                 refresh_hz: 120,
+                origin_x: 960,
+                origin_y: 0,
+                logical_width: 2560,
+                logical_height: 1440,
+                native_display_id: 2,
             },
         ])
     }
 
     fn capture_display(&self, display_index: u32, format: CaptureFormat) -> EngineResult<CapturedFrame> {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let img = RgbaImage::from_pixel(64, 36, Rgba([30, 107, 255, 255]));
+        let img = self.build_mock_rgba();
         encode_rgba_image(img, format, display_index, seq)
+    }
+
+    fn capture_rgba(&self, _display_index: u32) -> EngineResult<Option<RgbaImage>> {
+        Ok(Some(self.build_mock_rgba()))
+    }
+
+    fn capture_cursor(&self, _display: &DisplayInfoDto) -> Option<RemoteCursorDto> {
+        Some(RemoteCursorDto {
+            nx: 0.5,
+            ny: 0.5,
+            visible: true,
+            shape: "arrow".to_string(),
+            hotspot_x: 0,
+            hotspot_y: 0,
+        })
     }
 }
 
@@ -144,6 +273,8 @@ mod macos_capture {
     use core_foundation_sys::dictionary::CFDictionaryRef;
     use core_foundation_sys::string::CFStringRef;
     use core_graphics::display::CGDisplay;
+    use core_graphics::event::CGEvent;
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use foreign_types::ForeignType;
     use std::ffi::c_void;
     use std::ptr;
@@ -191,15 +322,26 @@ mod macos_capture {
             for (idx, id) in ids.into_iter().enumerate() {
                 let d = CGDisplay::new(id);
                 let bounds = d.bounds();
-                let logical_w = bounds.size.width.max(1.0);
-                let px_w = (d.pixels_wide() as u32).max(1);
-                let px_h = (d.pixels_high() as u32).max(1);
-                let scale_x100 = ((px_w as f64 / logical_w) * 100.0).round() as u32;
-                let refresh_hz = d
-                    .display_mode()
-                    .map(|m| m.refresh_rate().round() as u32)
-                    .filter(|hz| *hz > 0)
-                    .unwrap_or(60);
+                let origin_x = bounds.origin.x.round() as i32;
+                let origin_y = bounds.origin.y.round() as i32;
+                let logical_w = (bounds.size.width.round() as u32).max(1);
+                let logical_h = (bounds.size.height.round() as u32).max(1);
+                let mode = d.display_mode();
+                let (px_w, px_h, refresh_hz) = match mode {
+                    Some(m) => {
+                        let pw = (m.pixel_width() as u32).max(d.pixels_wide() as u32).max(1);
+                        let ph = (m.pixel_height() as u32).max(d.pixels_high() as u32).max(1);
+                        let hz = (m.refresh_rate().round() as u32).max(60);
+                        (pw, ph, hz)
+                    }
+                    None => (
+                        (d.pixels_wide() as u32).max(1),
+                        (d.pixels_high() as u32).max(1),
+                        60,
+                    ),
+                };
+                let scale_x100 =
+                    ((f64::from(px_w) / f64::from(logical_w)) * 100.0).round() as u32;
                 out.push(DisplayInfoDto {
                     display_id: idx as u32,
                     name: if id == main_id {
@@ -213,6 +355,11 @@ mod macos_capture {
                     is_primary: id == main_id,
                     is_virtual: false,
                     refresh_hz,
+                    origin_x,
+                    origin_y,
+                    logical_width: logical_w,
+                    logical_height: logical_h,
+                    native_display_id: id,
                 });
             }
             Ok(out)
@@ -223,6 +370,17 @@ mod macos_capture {
             display_index: u32,
             format: CaptureFormat,
         ) -> EngineResult<CapturedFrame> {
+            self.capture_display_scaled(display_index, format, Some(2560), None, true)
+        }
+
+        fn capture_display_scaled(
+            &self,
+            display_index: u32,
+            format: CaptureFormat,
+            max_width: Option<u32>,
+            max_height: Option<u32>,
+            include_cursor: bool,
+        ) -> EngineResult<CapturedFrame> {
             let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
             let ids = CGDisplay::active_displays().map_err(|err| {
                 RemoteEngineError::Other(format!("CGDisplay::active_displays failed: {err:?}"))
@@ -232,9 +390,6 @@ mod macos_capture {
             })?;
 
             // Gate on non-prompting TCC preflight BEFORE touching ScreenCaptureKit / CoreGraphics!
-            // On macOS 15+/27, calling SCShareableContent while CGPreflightScreenCaptureAccess()
-            // is false causes replayd to send a non-preflight TCCAccessRequest that pops up the
-            // intrusive OS consent dialog ("Fabushi 想要录制此电脑的屏幕和音频") on top of our UI.
             if !crate::macos_permissions::preflight_screen_capture_access()
                 && !crate::macos_permissions::is_sck_live_verified()
             {
@@ -244,9 +399,16 @@ mod macos_capture {
                 ));
             }
 
-            // Primary path on macOS 14.0+ (Sequoia / macOS 26 / 27): native ScreenCaptureKit
-            // (`SCShareableContent` + `SCScreenshotManager`).
-            match crate::macos_permissions::sck_capture_display(id, display_index, format, seq) {
+            // Primary path on macOS 14.0+: native ScreenCaptureKit (`SCShareableContent` + `SCScreenshotManager`).
+            match crate::macos_permissions::sck_capture_display_ex(
+                id,
+                display_index,
+                format,
+                seq,
+                max_width,
+                max_height,
+                include_cursor,
+            ) {
                 Ok(frame) => return Ok(frame),
                 Err((code, err))
                     if code == crate::macos_permissions::STATUS_PERMISSION_DENIED
@@ -254,19 +416,13 @@ mod macos_capture {
                 {
                     return Err(err);
                 }
-                Err((code, _err)) if code == crate::macos_permissions::STATUS_UNAVAILABLE => {
-                    // macOS < 14.0 fallback below
-                }
+                Err((code, _err)) if code == crate::macos_permissions::STATUS_UNAVAILABLE => {}
                 Err((_code, sck_err)) => {
-                    // If CGPreflight also says denied, surface clear PermissionDenied rather than
-                    // letting legacy CGDisplayCreateImage fail with a vague error.
                     if !unsafe { CGPreflightScreenCaptureAccess() } {
                         return Err(RemoteEngineError::PermissionDenied(format!(
                             "Screen Recording permission required in System Settings > Privacy & Security ({sck_err})"
                         )));
                     }
-                    // Otherwise try legacy CGDisplay / xcap fallback below; if those also fail,
-                    // surface the original SCK error if helpful.
                     if matches!(format, CaptureFormat::Jpeg { .. } | CaptureFormat::Png) {
                         if let Some(frame) = Self::capture_via_cg_display(id, display_index, format, seq) {
                             return Ok(frame);
@@ -287,15 +443,30 @@ mod macos_capture {
                 ));
             }
 
-            // Legacy macOS 12–13 fast CGDisplay capture path with ImageIO hardware encoding
             if matches!(format, CaptureFormat::Jpeg { .. } | CaptureFormat::Png) {
                 if let Some(frame) = Self::capture_via_cg_display(id, display_index, format, seq) {
                     return Ok(frame);
                 }
             }
 
-            // Legacy CoreGraphics window-list fallback via xcap
             capture_via_xcap(display_index, format, seq)
+        }
+
+        fn capture_cursor(&self, display: &DisplayInfoDto) -> Option<RemoteCursorDto> {
+            let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok()?;
+            let loc = CGEvent::new(source).ok()?.location();
+            let (lw, lh) = effective_logical_dimensions(display);
+            let nx = ((loc.x - f64::from(display.origin_x)) / f64::from(lw.max(1))) as f32;
+            let ny = ((loc.y - f64::from(display.origin_y)) / f64::from(lh.max(1))) as f32;
+            let visible = (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny);
+            Some(RemoteCursorDto {
+                nx: nx.clamp(0.0, 1.0),
+                ny: ny.clamp(0.0, 1.0),
+                visible,
+                shape: "arrow".to_string(),
+                hotspot_x: 0,
+                hotspot_y: 0,
+            })
         }
     }
 
@@ -356,19 +527,23 @@ mod macos_capture {
     }
 }
 
-fn capture_via_xcap(
-    display_index: u32,
-    format: CaptureFormat,
-    seq: u64,
-) -> EngineResult<CapturedFrame> {
+fn capture_rgba_via_xcap(display_index: u32) -> EngineResult<RgbaImage> {
     let monitors = xcap::Monitor::all()
         .map_err(|e| RemoteEngineError::Other(format!("xcap monitor enumeration failed: {e}")))?;
     let monitor = monitors.get(display_index as usize).ok_or_else(|| {
         RemoteEngineError::NotFound(format!("display index {display_index} not found"))
     })?;
-    let img = monitor
+    monitor
         .capture_image()
-        .map_err(|e| RemoteEngineError::Other(format!("xcap capture_image failed: {e}")))?;
+        .map_err(|e| RemoteEngineError::Other(format!("xcap capture_image failed: {e}")))
+}
+
+fn capture_via_xcap(
+    display_index: u32,
+    format: CaptureFormat,
+    seq: u64,
+) -> EngineResult<CapturedFrame> {
+    let img = capture_rgba_via_xcap(display_index)?;
     encode_rgba_image(img, format, display_index, seq)
 }
 
@@ -394,9 +569,15 @@ impl ScreenCaptureBackend for XcapCaptureBackend {
         let mut out = Vec::with_capacity(monitors.len());
         for (idx, m) in monitors.iter().enumerate() {
             let name = m.name().unwrap_or_else(|_| format!("Display {idx}"));
-            let width = m.width().unwrap_or(1920);
-            let height = m.height().unwrap_or(1080);
-            let scale = (m.scale_factor().unwrap_or(1.0) * 100.0).round() as u32;
+            let width = m.width().unwrap_or(1920).max(1);
+            let height = m.height().unwrap_or(1080).max(1);
+            let origin_x = m.x().unwrap_or(0);
+            let origin_y = m.y().unwrap_or(0);
+            let scale_f = m.scale_factor().unwrap_or(1.0).max(1.0);
+            let scale_x100 = (scale_f * 100.0).round() as u32;
+            let logical_width = ((width as f32) / scale_f).round().max(1.0) as u32;
+            let logical_height = ((height as f32) / scale_f).round().max(1.0) as u32;
+            let native_display_id = m.id().unwrap_or(idx as u32);
             let is_primary = m.is_primary().unwrap_or(idx == 0);
             let freq = m.frequency().unwrap_or(60.0).round() as u32;
             out.push(DisplayInfoDto {
@@ -404,10 +585,15 @@ impl ScreenCaptureBackend for XcapCaptureBackend {
                 name,
                 width,
                 height,
-                scale_factor_x100: scale.max(100),
+                scale_factor_x100: scale_x100.max(100),
                 is_primary,
                 is_virtual: false,
                 refresh_hz: freq.max(30),
+                origin_x,
+                origin_y,
+                logical_width,
+                logical_height,
+                native_display_id,
             });
         }
         Ok(out)
@@ -417,11 +603,24 @@ impl ScreenCaptureBackend for XcapCaptureBackend {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         capture_via_xcap(display_index, format, seq)
     }
+
+    fn capture_rgba(&self, display_index: u32) -> EngineResult<Option<RgbaImage>> {
+        capture_rgba_via_xcap(display_index).map(Some)
+    }
+}
+
+struct CachedRgbaFrame {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
 }
 
 pub struct ScreenCaptureEngine {
     backend: Arc<dyn ScreenCaptureBackend>,
     cache: RwLock<HashMap<u32, CapturedFrame>>,
+    last_rgba: RwLock<HashMap<u32, CachedRgbaFrame>>,
+    abr: RwLock<AbrController>,
+    adaptive_seq: AtomicU64,
 }
 
 impl Default for ScreenCaptureEngine {
@@ -449,6 +648,9 @@ impl ScreenCaptureEngine {
         Self {
             backend,
             cache: RwLock::new(HashMap::new()),
+            last_rgba: RwLock::new(HashMap::new()),
+            abr: RwLock::new(AbrController::new(RemoteStreamSettingsDto::default())),
+            adaptive_seq: AtomicU64::new(0),
         }
     }
 
@@ -460,6 +662,33 @@ impl ScreenCaptureEngine {
         self.backend.list_displays()
     }
 
+    /// Updates active stream settings (e.g. from `RemoteComputerOp::SetStreamConfig`) so
+    /// subsequent `capture_adaptive_frame` calls adapt JPEG quality, max scale, and target FPS.
+    pub fn set_stream_settings(&self, settings: RemoteStreamSettingsDto) -> AbrDecision {
+        self.abr.write().update_settings(settings)
+    }
+
+    pub fn stream_settings(&self) -> RemoteStreamSettingsDto {
+        self.abr.read().settings().clone()
+    }
+
+    pub fn observe_network_metrics(&self, sample: NetworkMetricsSample) -> AbrDecision {
+        self.abr.write().observe(sample)
+    }
+
+    pub fn telemetry_snapshot(
+        &self,
+        session_id: &str,
+        rtt_ms: u32,
+        packet_loss_pct: f32,
+        decode_ms: u32,
+        relay_mode: &str,
+    ) -> RemoteSessionTelemetryDto {
+        self.abr
+            .read()
+            .telemetry_snapshot(session_id, rtt_ms, packet_loss_pct, decode_ms, relay_mode)
+    }
+
     pub fn capture_screen(
         &self,
         display_index: u32,
@@ -468,6 +697,194 @@ impl ScreenCaptureEngine {
         let frame = self.backend.capture_display(display_index, format)?;
         self.cache.write().insert(display_index, frame.clone());
         Ok(frame)
+    }
+
+    /// Captures an adaptive remote stream frame with dirty-frame hash skip (`unchanged: true`),
+    /// aspect-preserving resolution downscaling, dirty tile rects, cursor metadata, and ABR tracking.
+    pub fn capture_adaptive_frame(
+        &self,
+        req: &AdaptiveCaptureRequest,
+    ) -> EngineResult<RemoteStreamFrameDto> {
+        let t0 = Instant::now();
+        let display_id = req.display_id.unwrap_or_else(|| self.abr.read().settings().display_index);
+        let displays = self.list_displays().unwrap_or_default();
+        let display_info = displays
+            .iter()
+            .find(|d| d.display_id == display_id)
+            .or_else(|| displays.first())
+            .cloned()
+            .unwrap_or(DisplayInfoDto {
+                display_id,
+                width: 1920,
+                height: 1080,
+                logical_width: 1920,
+                logical_height: 1080,
+                scale_factor_x100: 100,
+                ..Default::default()
+            });
+        let (logical_w, logical_h) = effective_logical_dimensions(&display_info);
+        let cursor = if req.include_cursor {
+            self.backend.capture_cursor(&display_info)
+        } else {
+            None
+        };
+
+        let (abr_quality, abr_max_w, abr_max_h) = {
+            let abr = self.abr.read();
+            let (mw, mh) = abr.recommended_max_dimensions();
+            (abr.recommended_jpeg_quality(), mw, mh)
+        };
+        let quality = req.quality.unwrap_or(abr_quality).clamp(20, 95);
+        let max_width = req.max_width.or(abr_max_w);
+        let max_height = req.max_height.or(abr_max_h);
+        let want_png = req
+            .format
+            .as_deref()
+            .map(|f| f.eq_ignore_ascii_case("png"))
+            .unwrap_or(false);
+        let format = if want_png {
+            CaptureFormat::Png
+        } else {
+            CaptureFormat::Jpeg { quality }
+        };
+        let codec_label = if want_png { "png" } else { "jpeg" };
+        let seq = self.adaptive_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let timestamp_ms = chrono::Utc::now().timestamp_millis();
+
+        // Fast RGBA path (Headless / Linux / Windows xcap): hash raw pixels BEFORE encoding!
+        if let Some(raw_img) = self.backend.capture_rgba(display_id)? {
+            let scaled = downscale_rgba_if_needed(raw_img, max_width, max_height);
+            let width = scaled.width();
+            let height = scaled.height();
+            let frame_hash = compute_frame_hash(scaled.as_raw());
+            if req.last_frame_hash == Some(frame_hash) {
+                let encode_ms = t0.elapsed().as_millis() as u32;
+                self.abr
+                    .write()
+                    .record_frame_encoded(0, encode_ms, true, width, height, codec_label);
+                return Ok(RemoteStreamFrameDto {
+                    seq,
+                    timestamp_ms,
+                    display_id,
+                    width,
+                    height,
+                    logical_width: logical_w,
+                    logical_height: logical_h,
+                    codec: codec_label.to_string(),
+                    unchanged: true,
+                    frame_hash,
+                    encode_ms,
+                    data_b64: String::new(),
+                    dirty_rects: Vec::new(),
+                    cursor,
+                });
+            }
+
+            let dirty_rects = {
+                let prev = self.last_rgba.read();
+                match prev.get(&display_id) {
+                    Some(prev_frame) if prev_frame.width == width && prev_frame.height == height => {
+                        compute_dirty_rects(&prev_frame.rgba, scaled.as_raw(), width, height, 64)
+                    }
+                    _ => Vec::new(),
+                }
+            };
+            let raw_copy = scaled.as_raw().clone();
+            let encoded = encode_rgba_image(scaled, format, display_id, seq)?;
+            let encode_ms = t0.elapsed().as_millis() as u32;
+            let raw_len = encoded.data.len();
+            let data_b64 = encoded.to_base64();
+            self.last_rgba.write().insert(
+                display_id,
+                CachedRgbaFrame {
+                    width,
+                    height,
+                    rgba: raw_copy,
+                },
+            );
+            self.cache.write().insert(display_id, encoded);
+            self.abr
+                .write()
+                .record_frame_encoded(raw_len, encode_ms, false, width, height, codec_label);
+
+            return Ok(RemoteStreamFrameDto {
+                seq,
+                timestamp_ms,
+                display_id,
+                width,
+                height,
+                logical_width: logical_w,
+                logical_height: logical_h,
+                codec: codec_label.to_string(),
+                unchanged: false,
+                frame_hash,
+                encode_ms,
+                data_b64,
+                dirty_rects,
+                cursor,
+            });
+        }
+
+        // GPU-encoded capture path (macOS ScreenCaptureKit -> ImageIO JPEG/PNG).
+        let captured = self.backend.capture_display_scaled(
+            display_id,
+            format,
+            max_width,
+            max_height,
+            req.include_cursor,
+        )?;
+        let frame_hash = compute_frame_hash(&captured.data);
+        let encode_ms = t0.elapsed().as_millis() as u32;
+        if req.last_frame_hash == Some(frame_hash) {
+            self.abr.write().record_frame_encoded(
+                0,
+                encode_ms,
+                true,
+                captured.width,
+                captured.height,
+                codec_label,
+            );
+            return Ok(RemoteStreamFrameDto {
+                seq,
+                timestamp_ms,
+                display_id,
+                width: captured.width,
+                height: captured.height,
+                logical_width: logical_w,
+                logical_height: logical_h,
+                codec: codec_label.to_string(),
+                unchanged: true,
+                frame_hash,
+                encode_ms,
+                data_b64: String::new(),
+                dirty_rects: Vec::new(),
+                cursor,
+            });
+        }
+        let raw_len = captured.data.len();
+        let data_b64 = captured.to_base64();
+        let width = captured.width;
+        let height = captured.height;
+        self.cache.write().insert(display_id, captured);
+        self.abr
+            .write()
+            .record_frame_encoded(raw_len, encode_ms, false, width, height, codec_label);
+        Ok(RemoteStreamFrameDto {
+            seq,
+            timestamp_ms,
+            display_id,
+            width,
+            height,
+            logical_width: logical_w,
+            logical_height: logical_h,
+            codec: codec_label.to_string(),
+            unchanged: false,
+            frame_hash,
+            encode_ms,
+            data_b64,
+            dirty_rects: Vec::new(),
+            cursor,
+        })
     }
 
     pub fn cached_latest_frame(&self, display_index: u32, max_age_ms: i64) -> Option<CapturedFrame> {
@@ -493,5 +910,6 @@ impl ScreenCaptureEngine {
 
     pub fn invalidate_cache(&self) {
         self.cache.write().clear();
+        self.last_rgba.write().clear();
     }
 }

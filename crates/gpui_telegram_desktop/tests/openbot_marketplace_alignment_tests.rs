@@ -36,6 +36,7 @@ fn test_mcp_tools_and_schedule_entries_removed_and_content_verticals_moved_to_ma
             AppleSidebarSection::Workflows,
             AppleSidebarSection::Community,
             AppleSidebarSection::Music,
+            AppleSidebarSection::RemoteComputer,
         ]
     );
     assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Books));

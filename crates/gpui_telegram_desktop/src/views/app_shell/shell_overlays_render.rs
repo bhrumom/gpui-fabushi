@@ -7,6 +7,10 @@ use gpui_telegram_proto::contracts::chats::CreateChatRequest;
 use gpui_telegram_proto::miniapp_contracts::{
     GROK_AVATAR_SHAPES, MiniAppControlMode, MiniAppLaunchMode, MiniAppTakeoverEvent,
 };
+use gpui_telegram_proto::remote_control_contracts::{
+    PowerActionKind, RemoteControllerKind, RemoteSessionDto,
+};
+use gpui_telegram_proto::tailnet_contracts::TailnetRelayMode;
 
 use crate::components::bots::bot_attach_web_view::{
     MiniAppPresentationMode, format_miniapp_tool_display_label,
@@ -63,6 +67,302 @@ fn modal_backdrop_shell(id: &'static str, bg_color: Rgba) -> Stateful<Div> {
         .flex()
         .items_center()
         .justify_center()
+}
+
+pub(crate) fn format_remote_op_human_readable(op: &RemoteComputerOp, lang: &str) -> String {
+    let is_zh = lang.starts_with("zh");
+    match op {
+        RemoteComputerOp::ShellExec { command, cwd, .. } => {
+            if let Some(dir) = cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+                if is_zh {
+                    format!("执行终端命令：$ {command}（目录：{dir}）")
+                } else {
+                    format!("Run command: $ {command} (in {dir})")
+                }
+            } else if is_zh {
+                format!("执行终端命令：$ {command}")
+            } else {
+                format!("Run command: $ {command}")
+            }
+        }
+        RemoteComputerOp::WriteFile { path, content, .. } => {
+            if is_zh {
+                format!("写入文件：{path}（{} 字节）", content.len())
+            } else {
+                format!("Write file: {path} ({} bytes)", content.len())
+            }
+        }
+        RemoteComputerOp::ReadFile { path, .. } => {
+            if is_zh {
+                format!("读取文件：{path}")
+            } else {
+                format!("Read file: {path}")
+            }
+        }
+        RemoteComputerOp::ListDir { path } => {
+            if is_zh {
+                format!("浏览目录：{path}")
+            } else {
+                format!("List directory: {path}")
+            }
+        }
+        RemoteComputerOp::CaptureScreen | RemoteComputerOp::CaptureFrame { .. } => {
+            tr_str(lang, "查看当前屏幕画面", "Capture current screen").to_string()
+        }
+        RemoteComputerOp::GuiInput {
+            action,
+            x,
+            y,
+            text,
+            key,
+        } => {
+            if let Some(txt) = text.as_deref().filter(|s| !s.is_empty()) {
+                let preview: String = txt.chars().take(36).collect();
+                if is_zh {
+                    format!("输入文本：「{preview}」")
+                } else {
+                    format!("Type text: \"{preview}\"")
+                }
+            } else if let Some(k) = key.as_deref().filter(|s| !s.is_empty()) {
+                if is_zh {
+                    format!("按下按键：{k}")
+                } else {
+                    format!("Press key: {k}")
+                }
+            } else if let (Some(px_x), Some(px_y)) = (x, y) {
+                let act_lbl = match action.as_str() {
+                    "right_click" => tr_str(lang, "右键点击", "Right-click"),
+                    "double_click" => tr_str(lang, "双击", "Double-click"),
+                    "move" => tr_str(lang, "移动鼠标至", "Move cursor to"),
+                    _ => tr_str(lang, "点击屏幕", "Click screen"),
+                };
+                format!("{act_lbl} ({px_x}, {px_y})")
+            } else {
+                tr_str(lang, "执行桌面交互操作", "Perform desktop input").to_string()
+            }
+        }
+        RemoteComputerOp::MouseAction {
+            action,
+            x,
+            y,
+            button,
+            ..
+        } => {
+            let btn = match button.as_deref() {
+                Some("right") => tr_str(lang, "右键", "Right "),
+                Some("middle") => tr_str(lang, "中键", "Middle "),
+                _ => "",
+            };
+            let act_lbl = match action.as_str() {
+                "double_click" => tr_str(lang, "双击", "Double-click"),
+                "scroll" => tr_str(lang, "滚轮滚动", "Scroll"),
+                "move" => tr_str(lang, "移动指针", "Move mouse"),
+                "down" => tr_str(lang, "按下鼠标", "Mouse down"),
+                "up" => tr_str(lang, "释放鼠标", "Mouse up"),
+                _ => tr_str(lang, "点击", "Click"),
+            };
+            match (x, y) {
+                (Some(px_x), Some(px_y)) => format!("{btn}{act_lbl} ({px_x}, {px_y})"),
+                _ => format!("{btn}{act_lbl}"),
+            }
+        }
+        RemoteComputerOp::PointerEvent {
+            action,
+            button,
+            nx,
+            ny,
+            ..
+        } => {
+            let pct_x = (nx.clamp(0.0, 1.0) * 100.0).round() as i32;
+            let pct_y = (ny.clamp(0.0, 1.0) * 100.0).round() as i32;
+            let btn = match button.as_deref() {
+                Some("right") => tr_str(lang, "右键", "Right "),
+                Some("middle") => tr_str(lang, "中键", "Middle "),
+                _ => "",
+            };
+            let act_lbl = match action.as_str() {
+                "scroll" => tr_str(lang, "滚轮滚动", "Scroll"),
+                "move" => tr_str(lang, "移动指针", "Move pointer"),
+                "double_click" => tr_str(lang, "双击", "Double-click"),
+                "down" => tr_str(lang, "按下", "Press"),
+                "up" => tr_str(lang, "释放", "Release"),
+                _ => tr_str(lang, "点击", "Click"),
+            };
+            format!("{btn}{act_lbl} ({pct_x}%, {pct_y}%)")
+        }
+        RemoteComputerOp::KeyboardAction {
+            key,
+            text,
+            modifiers,
+            ..
+        }
+        | RemoteComputerOp::KeyEvent {
+            key,
+            text,
+            modifiers,
+            ..
+        } => {
+            if let Some(txt) = text.as_deref().filter(|s| !s.is_empty()) {
+                let preview: String = txt.chars().take(36).collect();
+                if is_zh {
+                    format!("键盘输入文本：「{preview}」")
+                } else {
+                    format!("Type text: \"{preview}\"")
+                }
+            } else if let Some(k) = key.as_deref().filter(|s| !s.is_empty()) {
+                if modifiers.is_empty() {
+                    if is_zh {
+                        format!("按下按键：{k}")
+                    } else {
+                        format!("Press key: {k}")
+                    }
+                } else {
+                    let combo = format!("{}+{}", modifiers.join("+"), k);
+                    if is_zh {
+                        format!("发送快捷键：{combo}")
+                    } else {
+                        format!("Send shortcut: {combo}")
+                    }
+                }
+            } else {
+                tr_str(lang, "发送键盘输入", "Send keyboard input").to_string()
+            }
+        }
+        RemoteComputerOp::ClipboardGet => {
+            tr_str(lang, "读取本机剪贴板内容", "Read clipboard contents").to_string()
+        }
+        RemoteComputerOp::ClipboardSet { text, .. } => {
+            let len = text.as_ref().map(|t| t.chars().count()).unwrap_or(0);
+            if is_zh {
+                format!("写入本机剪贴板（{len} 个字符）")
+            } else {
+                format!("Write to clipboard ({len} chars)")
+            }
+        }
+        RemoteComputerOp::SyncClipboard { op, text, .. } => {
+            if op == "set" || text.is_some() {
+                tr_str(lang, "同步写入本机剪贴板", "Sync clipboard to host").to_string()
+            } else {
+                tr_str(lang, "同步读取本机剪贴板", "Read host clipboard").to_string()
+            }
+        }
+        RemoteComputerOp::PowerAction { action } => match action {
+            PowerActionKind::Lock => tr_str(lang, "锁定本机屏幕", "Lock screen").to_string(),
+            PowerActionKind::Sleep => tr_str(lang, "使本机进入睡眠", "Put computer to sleep").to_string(),
+            PowerActionKind::Reboot => tr_str(lang, "重启这台电脑", "Restart this computer").to_string(),
+            PowerActionKind::Shutdown => tr_str(lang, "关闭这台电脑", "Shut down this computer").to_string(),
+            PowerActionKind::ScheduleShutdown { delay_minutes } => {
+                if is_zh {
+                    format!("计划在 {delay_minutes} 分钟后关机")
+                } else {
+                    format!("Schedule shutdown in {delay_minutes} min")
+                }
+            }
+            PowerActionKind::WakeOnLan { mac_address, .. } => {
+                if is_zh {
+                    format!("发送局域网唤醒信号 ({mac_address})")
+                } else {
+                    format!("Send Wake-on-LAN ({mac_address})")
+                }
+            }
+        },
+        RemoteComputerOp::DisplayList => {
+            tr_str(lang, "获取显示器列表", "List connected displays").to_string()
+        }
+        RemoteComputerOp::DisplaySwitch { display_index } => {
+            if is_zh {
+                format!("切换至显示器 #{}", display_index + 1)
+            } else {
+                format!("Switch to display #{}", display_index + 1)
+            }
+        }
+        RemoteComputerOp::PrivacyScreenToggle { enabled, .. } => {
+            if *enabled {
+                tr_str(lang, "开启本机防窥黑屏", "Enable privacy curtain").to_string()
+            } else {
+                tr_str(lang, "关闭本机防窥黑屏", "Disable privacy curtain").to_string()
+            }
+        }
+        RemoteComputerOp::TerminalOp {
+            op,
+            session_name,
+            command,
+            ..
+        } => {
+            let sess = session_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("default");
+            if let Some(cmd) = command.as_deref().filter(|s| !s.trim().is_empty()) {
+                if is_zh {
+                    format!("终端 ({sess}) 执行：{cmd}")
+                } else {
+                    format!("Terminal ({sess}) run: {cmd}")
+                }
+            } else if is_zh {
+                format!("终端会话操作：{op}（{sess}）")
+            } else {
+                format!("Terminal {op} ({sess})")
+            }
+        }
+        RemoteComputerOp::TerminalStreamRead { session_id, .. } => {
+            if is_zh {
+                format!("读取终端实时输出（{session_id}）")
+            } else {
+                format!("Read live terminal output ({session_id})")
+            }
+        }
+        RemoteComputerOp::AccessibilityTree { .. } => {
+            tr_str(lang, "读取界面辅助功能元素树", "Inspect UI accessibility tree").to_string()
+        }
+        RemoteComputerOp::SemanticAction {
+            element_id, action, ..
+        } => {
+            if is_zh {
+                format!("界面语义操作：{action}（{element_id}）")
+            } else {
+                format!("UI action: {action} on {element_id}")
+            }
+        }
+        RemoteComputerOp::FileChunkOp { op, path, .. } => {
+            if is_zh {
+                format!("文件传输（{op}）：{path}")
+            } else {
+                format!("File transfer ({op}): {path}")
+            }
+        }
+        RemoteComputerOp::FileTransferOp {
+            op,
+            remote_path,
+            local_path,
+            ..
+        } => {
+            let target = remote_path
+                .as_deref()
+                .or(local_path.as_deref())
+                .unwrap_or("");
+            if target.is_empty() {
+                if is_zh {
+                    format!("文件传输操作：{op}")
+                } else {
+                    format!("File transfer: {op}")
+                }
+            } else if is_zh {
+                format!("文件传输（{op}）：{target}")
+            } else {
+                format!("File transfer ({op}): {target}")
+            }
+        }
+        RemoteComputerOp::SetStreamConfig { .. } => {
+            tr_str(lang, "调整远程画面传输参数", "Update remote stream settings").to_string()
+        }
+        RemoteComputerOp::GetSessionTelemetry => {
+            tr_str(lang, "读取远控链路状态指标", "Read remote telemetry").to_string()
+        }
+        RemoteComputerOp::TestConnection => {
+            tr_str(lang, "测试远程连接连通性", "Test remote connection").to_string()
+        }
+    }
 }
 
 fn talk_pill(bg: u32, border: Option<Rgba>, fg: u32, label: &'static str) -> Div {
@@ -183,13 +483,12 @@ impl AppShell {
             .into_any_element()
     }
 
-    /// Renders the centered, responsive `ComputerWorkbench` overlay layer.
+    /// Renders the edge-to-edge full-bleed `ComputerWorkbench` overlay layer.
     pub fn render_remote_computer_overlay(&self, overlay: Entity<ComputerWorkbench>) -> AnyElement {
         modal_backdrop_shell(
             "computer-workbench-backdrop",
-            TdesktopThemePalette::rgba_with_alpha(0x000000, 0.56),
+            TdesktopThemePalette::rgba_with_alpha(0x000000, 0.72),
         )
-        .p(px(20.0))
         .child(overlay)
         .into_any_element()
     }
@@ -348,6 +647,7 @@ impl AppShell {
                     | ActiveWorkspacePanel::TaskCenter
                     | ActiveWorkspacePanel::McpTools
                     | ActiveWorkspacePanel::Settings
+                    | ActiveWorkspacePanel::RemoteComputers
             );
 
         let mut anchored_popovers = Vec::new();
@@ -3262,123 +3562,50 @@ impl AppShell {
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id();
         let is_zh = lang.starts_with("zh");
+        let queue_len = self.computers.pending_approvals.len().max(1);
         let caller = if pending.caller_label.trim().is_empty() {
             if let Some(bot_id) = pending.caller_bot_id {
                 format!("AI Bot #{bot_id}")
             } else if let Some(ref did) = pending.caller_device_id {
-                did.clone()
+                self.computers
+                    .computers
+                    .iter()
+                    .find(|c| c.device_id.as_deref() == Some(did.as_str()) || c.node_id == *did)
+                    .map(|c| c.display_name.clone())
+                    .unwrap_or_else(|| tr_str(lang, "同账号设备", "Account Device").to_string())
             } else {
-                tr_str(lang, "远程客户端", "Remote client").to_string()
+                tr_str(lang, "远程客户端", "Remote Client").to_string()
             }
         } else {
             pending.caller_label.clone()
         };
-        let op_summary = match &pending.operation {
-            RemoteComputerOp::ShellExec { command, cwd, .. } => {
-                if let Some(dir) = cwd {
-                    format!("$ {command}  ({dir})")
-                } else {
-                    format!("$ {command}")
-                }
-            }
-            RemoteComputerOp::WriteFile { path, content, .. } => {
-                format!("Write {} ({} bytes)", path, content.len())
-            }
-            RemoteComputerOp::ReadFile { path, .. } => format!("Read {path}"),
-            RemoteComputerOp::ListDir { path } => format!("List {path}"),
-            RemoteComputerOp::CaptureScreen => {
-                tr_str(lang, "抓取当前屏幕画面", "Capture current screen").to_string()
-            }
-            RemoteComputerOp::GuiInput {
-                action,
-                x,
-                y,
-                text,
-                key,
-            } => {
-                format!("GUI {action} ({x:?}, {y:?}) text={text:?} key={key:?}")
-            }
-            RemoteComputerOp::MouseAction {
-                action,
-                x,
-                y,
-                dx,
-                dy,
-                button,
-                ..
-            } => {
-                format!("Mouse {action} pos=({x:?}, {y:?}) delta=({dx:?}, {dy:?}) btn={button:?}")
-            }
-            RemoteComputerOp::KeyboardAction {
-                action,
-                key,
-                text,
-                modifiers,
-            } => {
-                format!("Key {action} key={key:?} mods={modifiers:?} text={text:?}")
-            }
-            RemoteComputerOp::ClipboardGet => {
-                tr_str(lang, "读取剪贴板", "Read clipboard").to_string()
-            }
-            RemoteComputerOp::ClipboardSet {
-                text, mime_type, ..
-            } => {
-                let len = text.as_ref().map(|t| t.len()).unwrap_or(0);
-                format!("ClipboardSet ({len} chars, mime={mime_type:?})")
-            }
-            RemoteComputerOp::PowerAction { action } => format!("Power {action:?}"),
-            RemoteComputerOp::DisplayList => {
-                tr_str(lang, "枚举显示器", "List displays").to_string()
-            }
-            RemoteComputerOp::DisplaySwitch { display_index } => {
-                format!("Switch display #{display_index}")
-            }
-            RemoteComputerOp::PrivacyScreenToggle { enabled, .. } => {
-                format!("Privacy screen {}", if *enabled { "ON" } else { "OFF" })
-            }
-            RemoteComputerOp::TerminalOp {
-                op,
-                session_name,
-                command,
-                ..
-            } => {
-                format!("Terminal {op} session={session_name:?} cmd={command:?}")
-            }
-            RemoteComputerOp::AccessibilityTree { max_depth } => {
-                format!("AccessibilityTree (max_depth={max_depth:?})")
-            }
-            RemoteComputerOp::SemanticAction {
-                element_id, action, ..
-            } => {
-                format!("Semantic {action} on {element_id}")
-            }
-            RemoteComputerOp::FileChunkOp {
-                op,
-                transfer_id,
-                path,
-                offset,
-                ..
-            } => {
-                format!("FileChunk {op} {path} id={transfer_id} offset={offset}")
-            }
-            RemoteComputerOp::TestConnection => {
-                tr_str(lang, "测试连接", "Test connection").to_string()
-            }
-        };
+        let target_device_name = self
+            .computers
+            .computers
+            .iter()
+            .find(|c| c.node_id == pending.node_id)
+            .map(|c| c.display_name.clone())
+            .or_else(|| {
+                (self.computers.current_host_node_id.as_deref() == Some(pending.node_id.as_str()))
+                    .then(|| tr_str(lang, "本机", "This Computer").to_string())
+            })
+            .unwrap_or_else(|| tr_str(lang, "本机", "This Computer").to_string());
+
+        let op_summary = format_remote_op_human_readable(&pending.operation, lang);
         let cmd_approve = pending.command_id.clone();
         let cmd_deny = pending.command_id.clone();
         let target_label = if is_zh {
-            format!("{} 请求在 {} 上执行：", caller, pending.node_id)
+            format!("{caller} 请求在「{target_device_name}」上执行：")
         } else {
-            format!("{} requests execution on {}:", caller, pending.node_id)
+            format!("{caller} requests to run on \"{target_device_name}\":")
         };
 
         macos_modal_card("pending-computer-approval-banner", pal)
             .occlude()
             .absolute()
-            .top(px(58.0))
+            .top(px(62.0))
             .right(px(20.0))
-            .w(px(392.0))
+            .w(px(404.0))
             .p(px(14.0))
             .flex()
             .flex_col()
@@ -3387,20 +3614,39 @@ impl AppShell {
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(px(8.0))
-                    .child(tg_icon(IconName::ComputerDesktop, 15.0, pal.accent))
                     .child(
                         div()
-                            .flex_1()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(pal.text_primary))
-                            .child(tr_str(
-                                lang,
-                                "远程控制请求（每次询问）",
-                                "Remote Control Approval",
-                            )),
-                    ),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(tg_icon(IconName::ComputerDesktop, 15.0, pal.accent))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(tr_str(
+                                        lang,
+                                        "远程操作审批",
+                                        "Remote Action Approval",
+                                    )),
+                            ),
+                    )
+                    .when(queue_len > 1, |row| {
+                        row.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.16))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.accent))
+                                .child(format!("1 / {queue_len}")),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -3465,7 +3711,324 @@ impl AppShell {
                                     cx,
                                 );
                             }))
-                            .child(tr_str(lang, "允许执行", "Allow")),
+                            .child(tr_str(lang, "允许一次", "Allow Once")),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Renders a sleek, always-visible floating Host Guardrail pill while any remote client
+    /// or AI Agent is actively controlling this computer, with a 1-click kill switch.
+    pub fn render_host_being_controlled_banner(
+        &self,
+        sessions: &[RemoteSessionDto],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = self.theme_state.palette;
+        let lang = self.active_lang_id();
+        let is_zh = lang.starts_with("zh");
+        let count = sessions.len();
+        let primary = sessions.first();
+        let controller_name = primary
+            .map(|s| {
+                if !s.controller_name.trim().is_empty() {
+                    s.controller_name.trim().to_string()
+                } else if is_zh {
+                    s.controller_kind.label_zh().to_string()
+                } else {
+                    s.controller_kind.label_en().to_string()
+                }
+            })
+            .unwrap_or_else(|| tr_str(lang, "远程设备", "Remote Device").to_string());
+        let is_ai = sessions
+            .iter()
+            .any(|s| s.controller_kind == RemoteControllerKind::AiMcp);
+        let status_text = if count > 1 {
+            if is_zh {
+                format!("正在被 {controller_name} 等 {count} 个会话控制")
+            } else {
+                format!("Controlled by {controller_name} (+{})", count - 1)
+            }
+        } else if is_zh {
+            format!("正在被 {controller_name} 控制")
+        } else {
+            format!("Controlled by {controller_name}")
+        };
+        let transport_chip = primary.map(|s| {
+            let mode = match s.relay_mode {
+                TailnetRelayMode::DirectUdp => "P2P",
+                TailnetRelayMode::DerpRelay => "DERP",
+                TailnetRelayMode::HttpFallback => "Relay",
+                TailnetRelayMode::Offline => "Offline",
+            };
+            match s.rtt_ms {
+                Some(ms) => format!("{mode} {ms}ms"),
+                None => mode.to_string(),
+            }
+        });
+
+        div()
+            .id("host-being-controlled-banner")
+            .occlude()
+            .absolute()
+            .top(px(12.0))
+            .right(px(20.0))
+            .px(px(12.0))
+            .py(px(7.0))
+            .rounded_full()
+            .bg(if pal.mode.is_dark() {
+                rgba(0x18191FE8)
+            } else {
+                rgba(0xFFFFFFF2)
+            })
+            .border_1()
+            .border_color(TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.55))
+            .shadow(pal.popover_shadows())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(9.0))
+            .child(
+                div()
+                    .w(px(8.0))
+                    .h(px(8.0))
+                    .rounded_full()
+                    .bg(rgb(pal.danger)),
+            )
+            .when(is_ai, |row| {
+                row.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(5.0))
+                        .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.16))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(pal.accent))
+                        .child("AI"),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal.text_primary))
+                    .child(status_text),
+            )
+            .when_some(transport_chip, |row, chip| {
+                row.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(rgb(pal.input_bg))
+                        .text_size(px(10.5))
+                        .text_color(rgb(pal.text_secondary))
+                        .child(chip),
+                )
+            })
+            .child(
+                div()
+                    .id("host-banner-disconnect-btn")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(rgb(pal.danger))
+                    .hover(|s| s.opacity(0.9))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.disconnect_all_remote_control(cx);
+                    }))
+                    .child(tr_str(lang, "立即断开", "Disconnect")),
+            )
+            .into_any_element()
+    }
+
+    /// Renders an incoming Remote Assist Host Consent request banner allowing the host to
+    /// Accept Control, Allow View-Only, or Deny the guest session.
+    pub fn render_pending_assist_consent_banner(
+        &self,
+        session: &RemoteSessionDto,
+        total_count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = self.theme_state.palette;
+        let lang = self.active_lang_id();
+        let is_zh = lang.starts_with("zh");
+        let requester = if session.controller_name.trim().is_empty() {
+            tr_str(lang, "远程协助访客", "Remote Assist Guest").to_string()
+        } else {
+            session.controller_name.trim().to_string()
+        };
+        let platform_badge = if session.controller_platform.trim().is_empty() {
+            None
+        } else {
+            Some(session.controller_platform.trim().to_string())
+        };
+        let desc = if is_zh {
+            format!("「{requester}」正在请求通过远程协助连接到您的电脑。请选择授权方式：")
+        } else {
+            format!("\"{requester}\" is requesting Remote Assist access to this computer:")
+        };
+        let sid_deny = session.session_id.clone();
+        let sid_view = session.session_id.clone();
+        let sid_ctrl = session.session_id.clone();
+        let top_offset = if self.computers.pending_approvals.is_empty() {
+            62.0
+        } else {
+            218.0
+        };
+
+        macos_modal_card("pending-assist-consent-banner", pal)
+            .occlude()
+            .absolute()
+            .top(px(top_offset))
+            .right(px(20.0))
+            .w(px(416.0))
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(tg_icon(IconName::ScreenShare, 15.0, pal.accent))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(tr_str(
+                                        lang,
+                                        "远程协助连接请求",
+                                        "Incoming Remote Assist Request",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when_some(platform_badge, |row, plat| {
+                                row.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(rgb(pal.input_bg))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(pal.text_secondary))
+                                        .child(plat),
+                                )
+                            })
+                            .when(total_count > 1, |row| {
+                                row.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.16))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.accent))
+                                        .child(format!("1 / {total_count}")),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.text_secondary))
+                    .child(desc),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("deny-assist-consent-btn")
+                            .cursor_pointer()
+                            .px(px(11.0))
+                            .py(px(6.0))
+                            .rounded(px(9.0))
+                            .bg(pal.card_surface_rgba())
+                            .border_1()
+                            .border_color(pal.separator_rgba())
+                            .hover(move |s| s.bg(rgb(pal.dialogs_hover_bg)))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(pal.danger))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.respond_pending_assist_consent(
+                                    sid_deny.clone(),
+                                    false,
+                                    false,
+                                    cx,
+                                );
+                            }))
+                            .child(tr_str(lang, "拒绝", "Deny")),
+                    )
+                    .child(
+                        div()
+                            .id("view-only-assist-consent-btn")
+                            .cursor_pointer()
+                            .px(px(11.0))
+                            .py(px(6.0))
+                            .rounded(px(9.0))
+                            .bg(pal.card_surface_rgba())
+                            .border_1()
+                            .border_color(pal.separator_rgba())
+                            .hover(move |s| s.bg(rgb(pal.dialogs_hover_bg)))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text_primary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.respond_pending_assist_consent(
+                                    sid_view.clone(),
+                                    true,
+                                    true,
+                                    cx,
+                                );
+                            }))
+                            .child(tr_str(lang, "仅允许观看", "View Only")),
+                    )
+                    .child(
+                        div()
+                            .id("accept-assist-consent-btn")
+                            .cursor_pointer()
+                            .px(px(13.0))
+                            .py(px(6.0))
+                            .rounded(px(9.0))
+                            .bg(rgb(pal.accent))
+                            .hover(move |s| s.bg(rgb(pal.accent_hover)))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.respond_pending_assist_consent(
+                                    sid_ctrl.clone(),
+                                    true,
+                                    false,
+                                    cx,
+                                );
+                            }))
+                            .child(tr_str(lang, "接受控制", "Accept Control")),
                     ),
             )
             .into_any_element()

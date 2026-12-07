@@ -1509,7 +1509,6 @@ pub async fn oauth_authorize_approve(
 
     let allowed_node_ids = if device_scope.eq_ignore_ascii_case("all")
         || submitted_nodes.iter().any(|n| n == "*")
-        || (device_scope.is_empty() && submitted_nodes.is_empty())
     {
         vec!["*".to_string()]
     } else {
@@ -1525,9 +1524,6 @@ pub async fn oauth_authorize_approve(
             if exists && seen.insert(nid.clone()) {
                 owned.push(nid);
             }
-        }
-        if owned.is_empty() {
-            owned.push("__none__".to_string());
         }
         owned
     };

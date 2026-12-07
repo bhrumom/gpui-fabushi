@@ -1,6 +1,7 @@
 use crate::auth::session_manager::{AuthError, SessionManager};
 use crate::config::ServerConfig;
-use crate::ws::{GatewayHub, handle_ws_socket_with_session_weak};
+use crate::ws::GatewayHub;
+use crate::ws::gateway_hub::handle_ws_socket_with_session_and_device_weak;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -271,7 +272,8 @@ pub struct AppState {
     pub alipay_upstream_attempts: Arc<RwLock<HashMap<String, String>>>,
     pub mcp_registry: Arc<std::sync::RwLock<gpui_telegram_agent::McpRegistry>>,
     pub permission_dock: Arc<gpui_telegram_agent::ToolPermissionDock>,
-    pub computer_lease_broker: Arc<RwLock<gpui_telegram_agent::ComputerLeaseBroker>>,
+    pub computer_lease_brokers:
+        Arc<RwLock<HashMap<(UserId, String), gpui_telegram_agent::ComputerLeaseBroker>>>,
     pub talk_coordinator: Arc<RwLock<gpui_telegram_agent::TalkCoordinator>>,
     pub talk_sessions: Arc<RwLock<HashMap<String, gpui_telegram_agent::TalkCoordinator>>>,
     pub user_active_talk_sessions: Arc<RwLock<HashMap<UserId, String>>>,
@@ -438,9 +440,17 @@ impl AppState {
 
         let workspace_root =
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let computers = Arc::new(crate::routes::computers::ComputerControlService::new(
-            db.clone(),
-        ));
+        let computer_key_dir = {
+            let p = std::path::PathBuf::from(config.media_storage_path.trim());
+            (!p.as_os_str().is_empty()).then_some(p)
+        };
+        let computers = Arc::new(
+            crate::routes::computers::ComputerControlService::new_with_data_dir(
+                db.clone(),
+                computer_key_dir.as_deref(),
+            )
+            .map_err(|e| e.to_string())?,
+        );
         computers.set_ssrf_allow_private_nets(config.ssrf_allow_private_nets);
         let tailnet = Arc::new(crate::routes::tailnet::TailnetCoordService::new(db.clone()));
         computers.set_tailnet_service(tailnet.clone());
@@ -1124,6 +1134,43 @@ impl AppState {
         let opencode_runtime = Arc::new(crate::routes::hermes_opencode::OpenCodeHttpRuntime::new(
             opencode_data_root,
         ));
+        let remote_sessions = Arc::new(crate::routes::remote_assist::RemoteSessionRegistry::new());
+        let mcp_sessions = Arc::new(crate::routes::official_mcp::McpSessionRegistry::new());
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let weak_holder = Arc::clone(&self_weak);
+            let mut reaper_shutdown = gateway_hub.subscribe_shutdown();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = reaper_shutdown.changed() => {
+                            if *reaper_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = interval.tick() => {
+                            let Some(weak_state) = weak_holder.get() else {
+                                continue;
+                            };
+                            let Some(app_state) = weak_state.upgrade() else {
+                                break;
+                            };
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            let _ = app_state.remote_sessions.reap_idle_sessions(
+                                &app_state,
+                                crate::db::remote_assist_store::REMOTE_SESSION_IDLE_TTL_MS,
+                                now_ms,
+                            );
+                            app_state.mcp_sessions.evict_expired(now_ms);
+                            app_state.signaling_hub.prune_expired_calls();
+                        }
+                    }
+                }
+            });
+        }
+
         let started_at = std::time::Instant::now();
         Ok(Self {
             _shutdown_guard,
@@ -1147,9 +1194,7 @@ impl AppState {
             alipay_upstream_attempts: Arc::new(RwLock::new(HashMap::new())),
             mcp_registry,
             permission_dock,
-            computer_lease_broker: Arc::new(RwLock::new(
-                gpui_telegram_agent::ComputerLeaseBroker::new(),
-            )),
+            computer_lease_brokers: Arc::new(RwLock::new(HashMap::new())),
             talk_coordinator: Arc::new(RwLock::new(gpui_telegram_agent::TalkCoordinator::new())),
             talk_sessions: Arc::new(RwLock::new(HashMap::new())),
             user_active_talk_sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -1175,8 +1220,8 @@ impl AppState {
             agent_capability_key,
             update_relay: Arc::new(crate::routes::updates::UpdateRelayState::new()),
             mcp_oauth_state: Arc::new(crate::routes::mcp_oauth::McpOAuthRuntimeState::new()),
-            remote_sessions: Arc::new(crate::routes::remote_assist::RemoteSessionRegistry::new()),
-            mcp_sessions: Arc::new(crate::routes::official_mcp::McpSessionRegistry::new()),
+            remote_sessions,
+            mcp_sessions,
             community_search_indexer,
             community_bot_guard,
             community_ticker_started,
@@ -1283,6 +1328,19 @@ pub struct ClientIp(pub String);
 pub struct AuthBearer {
     pub session: SessionToken,
     pub user_id: UserId,
+    /// Verified `device_id` bound to the persistent `SessionRecord` when authenticated via
+    /// `PersistentSessionStore` (`None` for legacy in-memory `SessionManager` sessions).
+    pub device_id: Option<String>,
+}
+
+impl AuthBearer {
+    /// Returns the trimmed verified session-bound `device_id`, if present.
+    pub fn verified_device_id(&self) -> Option<&str> {
+        self.device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 impl FromRequestParts<Arc<AppState>> for AuthBearer {
@@ -1303,21 +1361,24 @@ impl FromRequestParts<Arc<AppState>> for AuthBearer {
             )
         })?;
 
-        let session = match state.session_store.verify_token_with_status(&token) {
+        let (session, device_id) = match state.session_store.verify_token_with_status(&token) {
             Ok(crate::auth::session_store::TokenVerifyOutcome::Valid(rec)) => {
                 let created_at = chrono::DateTime::from_timestamp_millis(rec.created_at_ms)
                     .unwrap_or_else(chrono::Utc::now);
                 let expires_at = chrono::DateTime::from_timestamp_millis(rec.expires_at_ms)
                     .unwrap_or_else(chrono::Utc::now);
                 let secret = token.split_once('.').map(|(_, s)| s).unwrap_or("");
-                SessionToken::new_with_hash(
+                let bound_device_id = (!rec.device_id.trim().is_empty())
+                    .then(|| rec.device_id.trim().to_string());
+                let tok = SessionToken::new_with_hash(
                     rec.session_id,
                     UserId(rec.user_id),
                     created_at,
                     expires_at,
                     &rec.device_id,
                     SessionToken::hash_token(secret),
-                )
+                );
+                (tok, bound_device_id)
             }
             Ok(crate::auth::session_store::TokenVerifyOutcome::Rejected) => {
                 return Err((
@@ -1330,7 +1391,7 @@ impl FromRequestParts<Arc<AppState>> for AuthBearer {
                 ));
             }
             Ok(crate::auth::session_store::TokenVerifyOutcome::NotFound) => {
-                state.session_manager.verify_token(&token).ok_or_else(|| {
+                let tok = state.session_manager.verify_token(&token).ok_or_else(|| {
                     (
                         StatusCode::UNAUTHORIZED,
                         Json(json!({
@@ -1339,7 +1400,8 @@ impl FromRequestParts<Arc<AppState>> for AuthBearer {
                             "hint": "Re-authenticate via POST /api/v1/auth/login to obtain a fresh Bearer token."
                         })),
                     )
-                })?
+                })?;
+                (tok, None)
             }
             Err(db_err) => {
                 let req_id = parts
@@ -1376,7 +1438,11 @@ impl FromRequestParts<Arc<AppState>> for AuthBearer {
                 );
             }
         }
-        Ok(AuthBearer { session, user_id })
+        Ok(AuthBearer {
+            session,
+            user_id,
+            device_id,
+        })
     }
 }
 
@@ -2472,6 +2538,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             "/api/v1/tailnet/derp",
             get(routes::tailnet::tailnet_derp_ws),
         )
+        .merge(routes::remote_api::fabushi_remote_router())
         // --- BotFather, Companion AI Bots & Telegram Mini Apps (1:1 + Beyond) ---
         .route(
             "/api/v1/miniapps",
@@ -9311,8 +9378,15 @@ async fn sync_difference(
 // WebSocket Upgrade Handler
 // ============================================================================
 
+#[derive(Debug, Default, Deserialize)]
+struct WsUpgradeQuery {
+    device_id: Option<String>,
+}
+
 async fn ws_upgrade_handler(
     auth: AuthBearer,
+    headers: HeaderMap,
+    Query(query): Query<WsUpgradeQuery>,
     State(state): State<Arc<AppState>>,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -9320,11 +9394,27 @@ async fn ws_upgrade_handler(
     let heartbeat = state.config.ws_heartbeat_interval_secs;
     let timeout = state.config.ws_inactivity_timeout_secs;
     let user_id = auth.user_id;
+    let session_device_id = auth.verified_device_id().map(ToString::to_string);
     let session_id = Some(auth.session.session_id);
+    let device_id = headers
+        .get("x-device-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            query
+                .device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .or(session_device_id);
 
     ws.on_upgrade(move |socket| {
-        handle_ws_socket_with_session_weak(
-            socket, user_id, session_id, hub_weak, heartbeat, timeout,
+        handle_ws_socket_with_session_and_device_weak(
+            socket, user_id, session_id, device_id, hub_weak, heartbeat, timeout,
         )
     })
 }
@@ -10038,13 +10128,23 @@ async fn mcp_permission_approve(
 }
 
 async fn computer_action_execute(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let broker = state.computer_lease_broker.read();
-    let current_gen = broker.current_generation();
-    let active_lease = broker.active_lease();
+    let device_id = payload
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("desktop_local");
+    let (current_gen, active_lease) = {
+        let brokers = state.computer_lease_brokers.read();
+        match brokers.get(&(auth.user_id, device_id.to_string())) {
+            Some(broker) => (broker.current_generation(), broker.active_lease().cloned()),
+            None => (0u64, None),
+        }
+    };
 
     let req_gen = payload
         .get("generation")
@@ -10065,7 +10165,10 @@ async fn computer_action_execute(
     }
 
     match active_lease {
-        Some(lease) if lease.is_valid() => (
+        Some(lease)
+            if lease.is_valid()
+                && lease.target_device_id == device_id
+                && lease.generation == current_gen => (
             StatusCode::OK,
             Json(json!({
                 "status": "action_executed",

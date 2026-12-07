@@ -170,6 +170,20 @@ pub struct TailnetStunResponse {
     pub server_time_ms: i64,
 }
 
+/// Canonical challenge-response message signed by a node's Ed25519 MachineKey on DERP `Hello`.
+pub fn canonical_derp_hello_message(
+    device_id: &str,
+    node_public_key: &str,
+    nonce_hex: &str,
+) -> String {
+    format!(
+        "fabushi-derp-hello-v1|{}|{}|{}",
+        device_id.trim(),
+        node_public_key.trim(),
+        nonce_hex.trim()
+    )
+}
+
 /// Client-to-server WebSocket frames sent over `/api/v1/tailnet/derp`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -180,6 +194,12 @@ pub enum DerpClientFrame {
         disco_public_key: String,
         #[serde(default)]
         endpoints: Vec<TailnetEndpoint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        challenge_nonce_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_token: Option<String>,
     },
     SendPacket {
         dst_node_key: String,
@@ -197,9 +217,12 @@ pub enum DerpClientFrame {
 }
 
 /// Server-to-client WebSocket frames delivered over `/api/v1/tailnet/derp`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DerpServerFrame {
+    Challenge {
+        nonce_hex: String,
+    },
     Welcome {
         derp_region: String,
         server_time_ms: i64,
@@ -248,7 +271,7 @@ pub enum DiscoPayload {
 }
 
 /// End-to-end encrypted PeerAPI RPC frames carried inside `TSWG` packets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "rpc", rename_all = "snake_case")]
 pub enum PeerApiFrame {
     ExecRequest {

@@ -13,7 +13,11 @@ use gpui_telegram_desktop::platform::win::tray_win::TrayWinWin;
 use gpui_telegram_desktop::theme::{TdesktopThemeMode, TdesktopThemePalette};
 use gpui_telegram_desktop::views::app_shell::desktop_ipc_host::DesktopLocalIpcHandler;
 use gpui_telegram_desktop::views::computer_workbench::{
-    ComputerWorkbench, MouseControlMode, WorkbenchCommand, WorkbenchHotkeyPreset,
+    ComputerWorkbench, DisplayMappingSpec, MeasuredStreamTelemetry, MouseControlMode,
+    StreamConnectionState, ViewportFitMode, WorkbenchCommand, WorkbenchHotkeyPreset,
+    compute_rendered_image_rect, format_bytes, format_os_badge, format_transfer_progress,
+    is_disconnect_chord, is_special_remote_key, is_valid_unicast_wol_mac,
+    map_viewport_point_to_remote, normalize_remote_key_name,
 };
 use gpui_telegram_desktop::views::remote_terminal_view::{
     RemoteTerminalAction, RemoteTerminalView, TerminalScreen, encode_terminal_key,
@@ -23,6 +27,7 @@ use gpui_telegram_desktop::views::settings::sections::{
     SettingsComputersTab, build_mcp_client_config_json, format_assist_id_display,
     is_valid_custom_assist_code,
 };
+use gpui_telegram_proto::ComputerNodeKind;
 use gpui_telegram_proto::remote_control_contracts::{
     AssistCodeMode, ColorSubsampling, DisplayInfoDto, FileConflictPolicy, FileTransferDirection,
     FileTransferStatus, FileTransferTaskDto, LocalIpcRequest, McpOAuthGrantSummaryDto,
@@ -60,6 +65,7 @@ fn sample_session(
         relay_mode: TailnetRelayMode::DirectUdp,
         rtt_ms: Some(11),
         fps: Some(60),
+        ..Default::default()
     }
 }
 
@@ -304,6 +310,7 @@ fn test_computer_workbench_hud_controls_mouse_modes_power_and_file_transfers() {
             is_primary: true,
             is_virtual: false,
             refresh_hz: 120,
+            ..Default::default()
         },
         DisplayInfoDto {
             display_id: 1,
@@ -314,6 +321,7 @@ fn test_computer_workbench_hud_controls_mouse_modes_power_and_file_transfers() {
             is_primary: false,
             is_virtual: true,
             refresh_hz: 60,
+            ..Default::default()
         },
     ]);
     wb.switch_display(1);
@@ -321,7 +329,9 @@ fn test_computer_workbench_hud_controls_mouse_modes_power_and_file_transfers() {
     wb.toggle_privacy_screen();
     wb.trigger_hotkey(WorkbenchHotkeyPreset::Copy);
     wb.trigger_power_action(PowerActionKind::Lock);
-    wb.trigger_wake_on_lan();
+    assert!(!wb.trigger_wake_on_lan(), "unset MAC must not send WOL");
+    wb.wol_mac_address = "AA:BB:CC:DD:EE:FF".to_string();
+    assert!(wb.trigger_wake_on_lan(), "valid unicast MAC must emit WOL");
     wb.trigger_screenshot();
 
     wb.upsert_file_transfer(FileTransferTaskDto {
@@ -363,7 +373,7 @@ fn test_computer_workbench_hud_controls_mouse_modes_power_and_file_transfers() {
     )));
     assert!(cmds.iter().any(|c| matches!(
         c,
-        WorkbenchCommand::PowerAction(PowerActionKind::WakeOnLan { .. })
+        WorkbenchCommand::PowerAction(PowerActionKind::WakeOnLan { mac_address, .. }) if mac_address == "AA:BB:CC:DD:EE:FF"
     )));
     assert!(cmds
         .iter()
@@ -873,4 +883,306 @@ fn test_tray_diff_guards_and_action_notifiers_avoid_redundant_rebuilds() {
         &TrayWinWin::action_notify()
     ));
 }
+
+#[test]
+fn test_remote_viewer_normalized_coordinate_mapping_retina_multimonitor_and_letterbox() {
+    // 1. Letterboxed 16:9 remote display (1920x1080) inside a wider 2000x900 viewport
+    let rect = compute_rendered_image_rect(2000.0, 900.0, 1920.0, 1080.0, ViewportFitMode::Fit);
+    assert!((rect.height - 900.0).abs() < 0.01);
+    assert!((rect.width - 1600.0).abs() < 0.01);
+    assert!((rect.x - 200.0).abs() < 0.01);
+    assert!((rect.y - 0.0).abs() < 0.01);
+
+    // 2. Retina 2x display (3840x2160 physical -> 1920x1080 logical) centered click
+    let retina = DisplayMappingSpec::from_display_info(&DisplayInfoDto {
+        display_id: 0,
+        name: "Built-in Retina".into(),
+        width: 3840,
+        height: 2160,
+        logical_width: 1920,
+        logical_height: 1080,
+        scale_factor_x100: 200,
+        origin_x: 0,
+        origin_y: 0,
+        is_primary: true,
+        is_virtual: false,
+        refresh_hz: 120,
+        native_display_id: 1,
+    });
+    let center = map_viewport_point_to_remote(
+        1000.0,
+        450.0,
+        0.0,
+        0.0,
+        2000.0,
+        900.0,
+        &retina,
+        ViewportFitMode::Fit,
+    );
+    assert!(center.inside_frame);
+    assert!((center.nx - 0.5).abs() < 0.001);
+    assert!((center.ny - 0.5).abs() < 0.001);
+    assert_eq!(center.logical_x, 960);
+    assert_eq!(center.logical_y, 540);
+
+    // 3. Multi-monitor secondary display with non-zero origin (origin_x = 1920, origin_y = -200)
+    let secondary = DisplayMappingSpec::from_display_info(&DisplayInfoDto {
+        display_id: 1,
+        name: "Studio Display".into(),
+        width: 5120,
+        height: 2880,
+        logical_width: 2560,
+        logical_height: 1440,
+        scale_factor_x100: 200,
+        origin_x: 1920,
+        origin_y: -200,
+        is_primary: false,
+        is_virtual: false,
+        refresh_hz: 60,
+        native_display_id: 2,
+    });
+    // Click at top-left of letterboxed frame (x=200, y=0 inside 2000x900 viewport)
+    let tl = map_viewport_point_to_remote(
+        200.0,
+        0.0,
+        0.0,
+        0.0,
+        2000.0,
+        900.0,
+        &secondary,
+        ViewportFitMode::Fit,
+    );
+    assert!(tl.inside_frame);
+    assert_eq!(tl.display_id, 1);
+    assert_eq!(tl.logical_x, 1920);
+    assert_eq!(tl.logical_y, -200);
+
+    // Click inside letterbox black bar (x=50 < rect.x=200) clamps cleanly to nx=0.0 and marks inside_frame=false
+    let bar = map_viewport_point_to_remote(
+        50.0,
+        450.0,
+        0.0,
+        0.0,
+        2000.0,
+        900.0,
+        &secondary,
+        ViewportFitMode::Fit,
+    );
+    assert!(!bar.inside_frame);
+    assert_eq!(bar.nx, 0.0);
+    assert_eq!(bar.logical_x, 1920);
+}
+
+#[test]
+fn test_remote_viewer_measured_telemetry_adaptive_pacing_and_reconnect_backoff() {
+    // Exponential backoff 1s -> 2s -> 4s -> 8s capped at 8s
+    assert_eq!(StreamConnectionState::backoff_delay_ms(1), 1_000);
+    assert_eq!(StreamConnectionState::backoff_delay_ms(2), 2_000);
+    assert_eq!(StreamConnectionState::backoff_delay_ms(3), 4_000);
+    assert_eq!(StreamConnectionState::backoff_delay_ms(4), 8_000);
+    assert_eq!(StreamConnectionState::backoff_delay_ms(9), 8_000);
+
+    // Target FPS selection MUST NOT fabricate measured FPS!
+    let pal = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3B82F6, 14, 12);
+    let mut wb = ComputerWorkbench::new_live("Office-Mac".to_string(), pal, "zh-CN");
+    assert_eq!(wb.device.fps, 0);
+    wb.set_stream_fps(120);
+    assert_eq!(wb.stream_settings.target_fps, 120);
+    assert_eq!(wb.device.fps, 0, "set_stream_fps must not fake measured FPS");
+
+    // Real rolling telemetry measurements
+    let mut t = MeasuredStreamTelemetry::default();
+    t.set_relay_mode_from_tailnet(Some(TailnetRelayMode::DirectUdp), false);
+    for i in 0..10u64 {
+        t.record_frame(
+            50_000,
+            12,
+            4,
+            2,
+            false,
+            "jpeg",
+            1920,
+            1080,
+            Some(i + 1),
+            1_000 + i * 50,
+        );
+    }
+    assert!(t.measured_fps >= 15 && t.measured_fps <= 30);
+    assert_eq!(t.rtt_ms, 12);
+    assert!(t.bitrate_kbps > 0);
+    let pill = t.format_hud_pill(true, &StreamConnectionState::Connected);
+    assert!(pill.contains("P2P 12ms"));
+    assert!(pill.contains("JPEG"));
+
+    // Idle unchanged streak smoothly backs off capture interval
+    let active_ms = t.recommended_next_interval_ms(60, false);
+    for i in 0..10u64 {
+        t.record_frame(0, 12, 1, 0, true, "jpeg", 1920, 1080, Some(10), 2_000 + i * 100);
+    }
+    let idle_ms = t.recommended_next_interval_ms(60, false);
+    assert!(idle_ms >= 240 && idle_ms > active_ms);
+
+    // Human-readable transfer progress (zero raw Debug formatting!) & honest OS badges
+    assert_eq!(format_bytes(512), "512 B");
+    assert_eq!(format_bytes(2048), "2 KB");
+    let prog = format_transfer_progress(
+        12 * 1024 * 1024,
+        48 * 1024 * 1024,
+        4 * 1024 * 1024,
+        FileTransferStatus::Running,
+        true,
+    );
+    assert!(prog.contains("12.0 MB / 48.0 MB"));
+    assert!(prog.contains("4.0 MB/s"));
+    assert!(!prog.contains("Running"));
+    assert_eq!(
+        format_os_badge("macOS 15.3 (arm64)", ComputerNodeKind::LocalDevice, true),
+        "macOS"
+    );
+    assert_eq!(
+        format_os_badge("Ubuntu 24.04", ComputerNodeKind::CloudServer, true),
+        "云电脑"
+    );
+}
+
+#[test]
+fn test_remote_viewer_fifo_command_queue_ordering_no_clobber() {
+    let pal = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3B82F6, 14, 12);
+    let mut wb = ComputerWorkbench::new_live("Dev-Linux".to_string(), pal, "en");
+    wb.enqueue_command(WorkbenchCommand::ListDisplays);
+    wb.enqueue_command(WorkbenchCommand::SwitchDisplay { display_index: 1 });
+    wb.enqueue_command(WorkbenchCommand::ListFiles {
+        path: "/home".to_string(),
+    });
+    wb.enqueue_command(WorkbenchCommand::TakeScreenshot);
+
+    let drained = wb.take_commands();
+    assert_eq!(drained.len(), 4);
+    assert_eq!(drained[0], WorkbenchCommand::ListDisplays);
+    assert_eq!(
+        drained[1],
+        WorkbenchCommand::SwitchDisplay { display_index: 1 }
+    );
+    assert_eq!(
+        drained[2],
+        WorkbenchCommand::ListFiles {
+            path: "/home".to_string()
+        }
+    );
+    assert_eq!(drained[3], WorkbenchCommand::TakeScreenshot);
+    assert!(wb.take_commands().is_empty());
+}
+
+#[test]
+fn test_remote_viewer_power_two_step_confirmation_and_safe_wol() {
+    let pal = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3B82F6, 14, 12);
+    let mut wb = ComputerWorkbench::new_live("Prod-Box".to_string(), pal, "zh-CN");
+
+    // Non-destructive Lock dispatches immediately
+    assert!(wb.request_power_action(PowerActionKind::Lock));
+    assert!(wb.pending_power_confirm.is_none());
+    assert_eq!(wb.take_commands().len(), 1);
+
+    // Destructive Reboot requires explicit 2-step confirmation
+    assert!(!wb.request_power_action(PowerActionKind::Reboot));
+    assert_eq!(wb.pending_power_confirm, Some(PowerActionKind::Reboot));
+    assert!(
+        wb.take_commands().is_empty(),
+        "Reboot must NOT fire before confirmation"
+    );
+
+    // Cancel clears confirmation without dispatching
+    wb.cancel_pending_power_action();
+    assert!(wb.pending_power_confirm.is_none());
+    assert!(!wb.confirm_pending_power_action());
+    assert!(wb.take_commands().is_empty());
+
+    // Arm Shutdown and confirm -> dispatches exactly once
+    assert!(!wb.request_power_action(PowerActionKind::Shutdown));
+    assert!(wb.confirm_pending_power_action());
+    assert!(wb.pending_power_confirm.is_none());
+    let cmds = wb.take_commands();
+    assert_eq!(
+        cmds,
+        vec![WorkbenchCommand::PowerAction(PowerActionKind::Shutdown)]
+    );
+
+    // WOL rejects empty, malformed, and broadcast placeholder MACs
+    assert!(!is_valid_unicast_wol_mac(""));
+    assert!(!is_valid_unicast_wol_mac("FF:FF:FF:FF:FF:FF"));
+    assert!(!is_valid_unicast_wol_mac("00:00:00:00:00:00"));
+    assert!(is_valid_unicast_wol_mac("00:11:22:33:44:55"));
+    wb.wol_mac_address = "FF:FF:FF:FF:FF:FF".to_string();
+    assert!(!wb.trigger_wake_on_lan());
+    assert!(wb.take_commands().is_empty());
+}
+
+#[test]
+fn test_remote_viewer_keyboard_codec_disconnect_chord_and_terminal_session_lifecycle() {
+    // Explicit emergency disconnect chord Ctrl+Shift+Alt+Q
+    let mut chord = gpui::Modifiers::none();
+    chord.control = true;
+    chord.shift = true;
+    chord.alt = true;
+    assert!(is_disconnect_chord("q", chord));
+    assert!(is_disconnect_chord("Q", chord));
+    assert!(!is_disconnect_chord("escape", gpui::Modifiers::none()));
+    assert!(is_special_remote_key("escape"));
+    assert_eq!(normalize_remote_key_name("enter"), "Return");
+    assert_eq!(normalize_remote_key_name("escape"), "Escape");
+
+    // RemoteTerminalView::new emits initial NewSession with OS default shell (shell: None)
+    // and consistent session_id matching subsequent SendInput/KillSession!
+    let pal = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3B82F6, 14, 12);
+    let mut tv = RemoteTerminalView::new(pal, "en");
+    let init_acts = tv.take_actions();
+    assert_eq!(init_acts.len(), 1);
+    match &init_acts[0] {
+        RemoteTerminalAction::NewSession { name, shell, .. } => {
+            assert_eq!(name, &tv.tabs[0].session_id);
+            assert!(shell.is_none(), "initial PTY must not hardcode zsh");
+        }
+        other => panic!("expected initial NewSession, got {other:?}"),
+    }
+    tv.bind_remote_session("term-1", Some("pty-remote-42".into()), Some("bash".into()), None);
+    assert_eq!(
+        tv.active_remote_stream_cursor(),
+        Some(("pty-remote-42".to_string(), 0))
+    );
+    tv.advance_output_seq("pty-remote-42", 128);
+    assert_eq!(
+        tv.active_remote_stream_cursor(),
+        Some(("pty-remote-42".to_string(), 128))
+    );
+}
+
+#[test]
+fn test_fabushi_remote_branding_zero_legacy_uu_strings() {
+    let desktop_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let files_to_check = [
+        desktop_root.join("views/computer_workbench.rs"),
+        desktop_root.join("views/remote_terminal_view.rs"),
+        desktop_root.join("views/remote_viewer/geometry.rs"),
+        desktop_root.join("views/remote_viewer/telemetry.rs"),
+        desktop_root.join("views/remote_viewer/input_codec.rs"),
+        desktop_root.join("views/remote_viewer/hud_bar.rs"),
+        desktop_root.join("views/remote_viewer/hud_popovers.rs"),
+        desktop_root.join("views/remote_viewer/file_drawer.rs"),
+        desktop_root.join("views/app_shell/shell_computers_sync.rs"),
+        desktop_root.join("views/settings/sections/settings_computers.rs"),
+    ];
+    let forbidden = ["UU 远程电脑", "UU_BLUE", "UU_ONLINE_GREEN", "NetEase UU Remote"];
+    for path in files_to_check {
+        let content = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        for needle in forbidden {
+            assert!(
+                !content.contains(needle),
+                "forbidden legacy branding '{needle}' found in {}",
+                path.display()
+            );
+        }
+    }
+}
+
 

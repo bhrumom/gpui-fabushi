@@ -160,6 +160,28 @@ pub struct ComputerNodeDto {
     pub last_seen_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_frame_data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet_ip: Option<String>,
+    #[serde(default)]
+    pub derp_connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub active_session_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_fingerprint: Option<String>,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wol_mac_address: Option<String>,
 }
 
 /// Request payload for registering or heartbeating the current local device.
@@ -244,7 +266,7 @@ pub struct UpdateBotComputerRequest {
 }
 
 /// Operation to execute on a target computer node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RemoteComputerOp {
     ShellExec {
@@ -269,6 +291,22 @@ pub enum RemoteComputerOp {
         path: String,
     },
     CaptureScreen,
+    CaptureFrame {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_height: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_cursor: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_frame_hash: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<String>,
+    },
     GuiInput {
         action: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +339,23 @@ pub enum RemoteComputerOp {
         #[serde(default)]
         relative: bool,
     },
+    PointerEvent {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+        #[serde(default)]
+        nx: f32,
+        #[serde(default)]
+        ny: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dx: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dy: Option<f32>,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
     KeyboardAction {
         action: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,6 +365,23 @@ pub enum RemoteComputerOp {
         #[serde(default)]
         modifiers: Vec<String>,
     },
+    KeyEvent {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scancode: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default)]
+        modifiers: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        macos_remap: Option<bool>,
+    },
+    SetStreamConfig {
+        #[serde(default)]
+        settings: crate::remote_control_contracts::RemoteStreamSettingsDto,
+    },
     ClipboardGet,
     ClipboardSet {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,6 +390,16 @@ pub enum RemoteComputerOp {
         image_b64: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mime_type: Option<String>,
+    },
+    SyncClipboard {
+        #[serde(rename = "clipboard_op", alias = "sub_op")]
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
     },
     PowerAction {
         action: PowerActionKind,
@@ -351,6 +433,13 @@ pub enum RemoteComputerOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         new_name: Option<String>,
     },
+    TerminalStreamRead {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+    },
     AccessibilityTree {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_depth: Option<u32>,
@@ -374,6 +463,25 @@ pub enum RemoteComputerOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total_size: Option<u64>,
     },
+    FileTransferOp {
+        #[serde(rename = "transfer_op", alias = "sub_op")]
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transfer_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chunk_index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chunk_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_size: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256_hex: Option<String>,
+    },
+    GetSessionTelemetry,
     #[default]
     TestConnection,
 }
@@ -385,18 +493,23 @@ impl RemoteComputerOp {
             Self::ReadFile { .. }
             | Self::ListDir { .. }
             | Self::CaptureScreen
+            | Self::CaptureFrame { .. }
             | Self::TestConnection
             | Self::ClipboardGet
             | Self::DisplayList
-            | Self::AccessibilityTree { .. } => true,
+            | Self::AccessibilityTree { .. }
+            | Self::TerminalStreamRead { .. }
+            | Self::GetSessionTelemetry => true,
             Self::TerminalOp { op, .. } => matches!(op.as_str(), "ls" | "has" | "read"),
+            Self::SyncClipboard { op, .. } => matches!(op.as_str(), "get" | "poll" | "status"),
+            Self::FileTransferOp { op, .. } => matches!(op.as_str(), "list" | "status" | "stat"),
             _ => false,
         }
     }
 }
 
 /// Request payload for executing a remote operation on a computer node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RemoteComputerCommandRequest {
     pub node_id: String,
@@ -409,7 +522,7 @@ pub struct RemoteComputerCommandRequest {
 }
 
 /// Queued command waiting for local host polling or user approval.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct PendingComputerCommandDto {
     pub command_id: String,
@@ -451,7 +564,7 @@ pub struct RemoteComputerCommandResult {
 }
 
 /// Combined response for `GET /api/v1/computers`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ComputerListResponse {
     pub computers: Vec<ComputerNodeDto>,

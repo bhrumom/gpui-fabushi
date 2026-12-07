@@ -14,6 +14,7 @@ pub mod im_parity_store;
 pub mod marketplace_store;
 pub mod mcp_oauth_store;
 pub mod migrations;
+pub mod miniapp_auth_payments_store;
 pub mod miniapp_store;
 pub mod poll_store;
 pub mod pool;

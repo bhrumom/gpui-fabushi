@@ -18,22 +18,31 @@ use fabushi_harness::apps::{
     AiToolContribution, AppDistributionKind, AppPlatform, AppStorageStore, AppSyncDeltaBatch,
     AppTrustTier, CrashDecision, FABUSHI_HOST_API_VERSION, FabushiAppInstaller,
     FabushiAppManifestV1, FabushiHostedAppInstaller, FappVerificationPolicy,
-    FloatingPipContribution, HostBridgeDispatcher, HostBridgeRequest, HostBridgeResponse,
-    HostShellAction, HostedInstalledAppRecord, HostedInstallerError, HostedWebBridgeMode,
-    HostedWebOwnershipMode, InstallOptions, InstallOutcome, InstalledAppDesiredState,
-    InstalledAppRecord, InstalledAppStatus, InstallerError, PackageInspectionReport,
-    PermissionDiffReport, RPC_ERR_INVALID_REQUEST, SyncMergeReport, SyncStoreError, VerifiedAsset,
-    validate_manifest, verifying_key_from_hex,
+    FloatingPipContribution, HostAuthPaymentDelegate, HostBridgeDispatcher, HostBridgeRequest,
+    HostBridgeResponse, HostShellAction, HostedInstalledAppRecord, HostedInstallerError,
+    HostedWebBridgeMode, HostedWebOwnershipMode, InstallOptions, InstallOutcome,
+    InstalledAppDesiredState, InstalledAppRecord, InstalledAppStatus, InstallerError,
+    PackageInspectionReport, PermissionDiffReport, RPC_ERR_INVALID_REQUEST, SyncMergeReport,
+    SyncStoreError, VerifiedAsset, validate_manifest, verifying_key_from_hex,
 };
 use fabushi_harness::brand::BrandConfigPaths;
 use fabushi_harness::tools::catalog::FabushiToolCatalog;
 use fabushi_harness::vault::OsKeyringProvider;
+use gpui_telegram_client::TelegramClient;
 use gpui_telegram_proto::miniapp_contracts::MiniAppUiSchema;
 use parking_lot::Mutex;
 
+#[path = "fapp_auth_payments.rs"]
+pub mod auth_payments;
 #[path = "fapp_host_projections.rs"]
 mod projections;
 
+pub use auth_payments::{
+    DesktopHostAuthPaymentDelegate, NativePaymentOrigin, ParsedInvoiceTarget,
+    PendingAuthScopeConsentModal, PendingNativePaymentSheet, extract_order_id_from_pay_token,
+    format_minor_currency, harness_platform_to_miniapp_platform, is_valid_payment_order_id,
+    parse_invoice_url_or_token, pay_response_to_bridge_json,
+};
 pub use projections::{
     DesktopFappContributionsSnapshot, ProjectedAiTool, ProjectedContextInspectorSection,
     ProjectedNavRailApp, ProjectedSlashCommand, SlashCommandDispatchResult,
@@ -163,9 +172,12 @@ pub struct DesktopFappHost {
     hosted_installer: Arc<FabushiHostedAppInstaller>,
     storage: Arc<AppStorageStore>,
     dispatcher: Arc<HostBridgeDispatcher>,
+    auth_payment_delegate: Arc<DesktopHostAuthPaymentDelegate>,
     tool_catalog: Arc<Mutex<FabushiToolCatalog>>,
     policy: Mutex<FappVerificationPolicy>,
     pending_permission_diff: Mutex<Option<PendingPermissionDiffGate>>,
+    pending_auth_scope_consent: Mutex<Option<PendingAuthScopeConsentModal>>,
+    pending_native_payment_sheet: Mutex<Option<PendingNativePaymentSheet>>,
     device_id: String,
 }
 
@@ -178,6 +190,10 @@ impl std::fmt::Debug for DesktopFappHost {
             .field(
                 "hosted_installed_count",
                 &self.hosted_installer.list_installed().len(),
+            )
+            .field(
+                "has_auth_payment_delegate",
+                &self.dispatcher.has_auth_payment_delegate(),
             )
             .finish()
     }
@@ -234,6 +250,7 @@ impl DesktopFappHost {
             .with_tool_catalog(Arc::clone(&tool_catalog))
             .with_vault_backend(Arc::new(OsKeyringProvider::new())),
         );
+        let auth_payment_delegate = Arc::new(DesktopHostAuthPaymentDelegate::new(None));
 
         // Allow self-signed Ed25519 community `.fapp` packages published to the Official App Store,
         // while keeping `allow_unsigned_local_dev = false` for store installs (unsigned LocalDev is
@@ -253,9 +270,12 @@ impl DesktopFappHost {
             hosted_installer,
             storage,
             dispatcher,
+            auth_payment_delegate,
             tool_catalog,
             policy: Mutex::new(policy),
             pending_permission_diff: Mutex::new(None),
+            pending_auth_scope_consent: Mutex::new(None),
+            pending_native_payment_sheet: Mutex::new(None),
             device_id: dev_id,
         };
         let _ = host.sync_contributions_to_tool_catalog();
@@ -288,6 +308,107 @@ impl DesktopFappHost {
 
     pub fn tool_catalog(&self) -> &Arc<Mutex<FabushiToolCatalog>> {
         &self.tool_catalog
+    }
+
+    /// Attaches or clears the live [`TelegramClient`] backing the Desktop `HostAuthPaymentDelegate`.
+    /// Passing `None` (e.g. on logout) detaches the delegate fail-closed and dismisses any pending
+    /// auth/payment confirmation modals.
+    pub fn attach_auth_payment_client(&self, client: Option<Arc<TelegramClient>>) {
+        match client {
+            Some(c) => {
+                self.auth_payment_delegate.set_client(Some(c));
+                let delegate_trait: Arc<dyn HostAuthPaymentDelegate> =
+                    self.auth_payment_delegate.clone();
+                self.dispatcher
+                    .set_auth_payment_delegate(Some(delegate_trait));
+            }
+            None => {
+                self.auth_payment_delegate.set_client(None);
+                self.dispatcher.set_auth_payment_delegate(None);
+                *self.pending_auth_scope_consent.lock() = None;
+                *self.pending_native_payment_sheet.lock() = None;
+            }
+        }
+    }
+
+    /// Installs a custom [`HostAuthPaymentDelegate`] (e.g. deterministic headless test harness).
+    pub fn set_custom_auth_payment_delegate(
+        &self,
+        delegate: Option<Arc<dyn HostAuthPaymentDelegate>>,
+    ) {
+        self.dispatcher.set_auth_payment_delegate(delegate);
+    }
+
+    /// Returns `true` when a `HostAuthPaymentDelegate` is currently attached to the dispatcher.
+    pub fn has_auth_payment_delegate(&self) -> bool {
+        self.dispatcher.has_auth_payment_delegate()
+    }
+
+    /// Grants a single-use value-bound `ApproveOnce` for `payments.requestPayment` or
+    /// `payments.requestSubscription`, bound strictly to `{ payToken, preferredRail? }`.
+    pub fn approve_once_payment(
+        &self,
+        app_id: &str,
+        method: &str,
+        pay_token: &str,
+        preferred_rail: Option<&str>,
+    ) -> String {
+        self.dispatcher
+            .approve_once_payment(app_id, method, pay_token, preferred_rail)
+    }
+
+    /// Grants a single-use value-bound `ApproveOnce` for `auth.requestScope`, bound strictly to
+    /// the canonical sorted requested scopes.
+    pub fn approve_once_scope(&self, app_id: &str, scopes: &[String]) -> String {
+        self.dispatcher.approve_once_scope(app_id, scopes)
+    }
+
+    pub fn pending_auth_scope_consent(&self) -> Option<PendingAuthScopeConsentModal> {
+        self.pending_auth_scope_consent.lock().clone()
+    }
+
+    pub fn set_pending_auth_scope_consent(&self, modal: Option<PendingAuthScopeConsentModal>) {
+        *self.pending_auth_scope_consent.lock() = modal;
+    }
+
+    pub fn take_pending_auth_scope_consent(&self) -> Option<PendingAuthScopeConsentModal> {
+        self.pending_auth_scope_consent.lock().take()
+    }
+
+    pub fn update_pending_auth_scope_consent(
+        &self,
+        f: impl FnOnce(&mut PendingAuthScopeConsentModal),
+    ) {
+        if let Some(ref mut modal) = *self.pending_auth_scope_consent.lock() {
+            f(modal);
+        }
+    }
+
+    pub fn pending_native_payment_sheet(&self) -> Option<PendingNativePaymentSheet> {
+        self.pending_native_payment_sheet.lock().clone()
+    }
+
+    pub fn set_pending_native_payment_sheet(&self, sheet: Option<PendingNativePaymentSheet>) {
+        *self.pending_native_payment_sheet.lock() = sheet;
+    }
+
+    pub fn take_pending_native_payment_sheet(&self) -> Option<PendingNativePaymentSheet> {
+        self.pending_native_payment_sheet.lock().take()
+    }
+
+    pub fn update_pending_native_payment_sheet(
+        &self,
+        f: impl FnOnce(&mut PendingNativePaymentSheet),
+    ) {
+        if let Some(ref mut sheet) = *self.pending_native_payment_sheet.lock() {
+            f(sheet);
+        }
+    }
+
+    /// Returns `true` while either the Native Auth Scope Consent modal or Native Payment Sheet is open.
+    pub fn has_active_auth_or_payment_modal(&self) -> bool {
+        self.pending_auth_scope_consent.lock().is_some()
+            || self.pending_native_payment_sheet.lock().is_some()
     }
 
     /// Registers an additional trusted Ed25519 publisher public key (`key_id` -> 64-hex public key).

@@ -32,6 +32,7 @@ mod preflight_scan;
 pub mod reviewer;
 mod reviewer_keys;
 pub mod runtime;
+mod runtime_auth_payments;
 mod runtime_handlers;
 mod runtime_types;
 pub mod submission;
@@ -44,6 +45,8 @@ mod web_inspect_html;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_auth_payments;
 #[cfg(test)]
 mod tests_ecosystem;
 #[cfg(test)]
@@ -100,12 +103,16 @@ pub use reviewer::{
     run_official_local_ai_review, sign_review_attestation, verify_review_attestation,
 };
 pub use runtime::{
-    AppActivationSummary, HostBridgeDispatcher, HostBridgeError, HostBridgeRequest,
-    HostBridgeResponse, HostCapabilitiesSnapshot, HostShellAction, RPC_ERR_APP_QUARANTINED,
-    RPC_ERR_APPROVAL_REQUIRED, RPC_ERR_CAPABILITY_UNSUPPORTED, RPC_ERR_INTEGRITY_FAILED,
-    RPC_ERR_INTERNAL_ERROR, RPC_ERR_INVALID_PARAMS, RPC_ERR_INVALID_REQUEST,
-    RPC_ERR_METHOD_NOT_FOUND, RPC_ERR_NETWORK_BLOCKED, RPC_ERR_OFFLINE_UNAVAILABLE,
-    RPC_ERR_PERMISSION_DENIED, RPC_ERR_QUOTA_EXCEEDED, RPC_ERR_TIMEOUT, parse_fabushi_app_uri,
+    AppActivationSummary, CANONICAL_AUTH_SCOPES, HIGH_RISK_AUTH_SCOPES, HostAuthPaymentDelegate,
+    HostBridgeDispatcher, HostBridgeError, HostBridgeRequest, HostBridgeResponse,
+    HostCapabilitiesSnapshot, HostDelegateError, HostShellAction, RPC_ERR_APP_QUARANTINED,
+    RPC_ERR_APPROVAL_REQUIRED, RPC_ERR_AUTH_CANCELLED, RPC_ERR_CAPABILITY_UNSUPPORTED,
+    RPC_ERR_COMPLIANCE_BLOCKED, RPC_ERR_INTEGRITY_FAILED, RPC_ERR_INTERNAL_ERROR,
+    RPC_ERR_INVALID_PARAMS, RPC_ERR_INVALID_REQUEST, RPC_ERR_METHOD_NOT_FOUND,
+    RPC_ERR_NETWORK_BLOCKED, RPC_ERR_OFFLINE_UNAVAILABLE, RPC_ERR_PAYMENT_CANCELLED,
+    RPC_ERR_PAYMENT_FAILED, RPC_ERR_PERMISSION_DENIED, RPC_ERR_QUOTA_EXCEEDED,
+    RPC_ERR_SCOPE_DENIED, RPC_ERR_TIMEOUT, canonical_payment_approval_params,
+    canonical_scope_approval_params, parse_fabushi_app_uri,
 };
 pub use submission::{
     ApprovedSubmissionPayload, MiniAppScaffoldRequest, MiniAppTemplateKind,

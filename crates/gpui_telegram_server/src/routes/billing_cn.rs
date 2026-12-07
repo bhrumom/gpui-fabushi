@@ -266,6 +266,16 @@ pub async fn alipay_billing_webhook(
         }
     };
 
+    if out_trade_no.starts_with("ord_mapp_") {
+        return crate::routes::miniapp_payments::handle_verified_alipay_miniapp_webhook(
+            &state,
+            &out_trade_no,
+            &params,
+            &body,
+        )
+        .await;
+    }
+
     let invoice = match state.db.billing_get_invoice_by_order_id(&out_trade_no) {
         Ok(Some(inv)) => inv,
         Ok(None) => {
@@ -724,6 +734,18 @@ pub async fn wechat_billing_webhook(
             Json(json!({ "code": "SUCCESS", "message": "OK", "trade_state": trade_state })),
         )
             .into_response();
+    }
+
+    if out_trade_no.starts_with("ord_mapp_") {
+        return crate::routes::miniapp_payments::handle_verified_wechat_miniapp_webhook(
+            &state,
+            &out_trade_no,
+            &event_id,
+            transaction_id,
+            &tx_json,
+            &body,
+        )
+        .await;
     }
 
     let invoice = match state.db.billing_get_invoice_by_order_id(&out_trade_no) {

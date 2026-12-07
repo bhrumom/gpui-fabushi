@@ -433,6 +433,19 @@ pub async fn stripe_webhook(
                     .into_response();
             };
 
+            if inv_ref.starts_with("ord_mapp_") {
+                return crate::routes::miniapp_payments::handle_verified_stripe_miniapp_webhook(
+                    &state,
+                    inv_ref,
+                    &event_id,
+                    &event_type,
+                    obj,
+                    &payload_sha256,
+                    now_ms,
+                )
+                .await;
+            }
+
             let invoice = match state.db.billing_get_invoice_by_order_id(inv_ref) {
                 Ok(Some(inv)) => inv,
                 Ok(None) => {

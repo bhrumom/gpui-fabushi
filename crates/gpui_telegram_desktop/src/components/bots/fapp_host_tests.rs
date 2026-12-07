@@ -2852,3 +2852,846 @@ fn ensure_flagship_installed_refreshes_same_version_when_integrity_sha256_change
     assert_eq!(second.active_slot, refreshed.active_slot);
     assert_eq!(second.installed_at_ms, refreshed.installed_at_ms);
 }
+
+fn make_test_pay_token(order_id: &str, app_id: &str, amount_minor: i64, currency: &str) -> String {
+    use base64::Engine as _;
+    let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(r#"{"alg":"ES256","kid":"k1","typ":"fabushi-pay-token+jwt"}"#);
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        json!({
+            "order_id": order_id,
+            "app_id": app_id,
+            "merchant_id": "mch_test",
+            "amount_minor": amount_minor,
+            "currency": currency,
+            "goods_type": "digital",
+            "iat": 1_700_000_000,
+            "exp": 1_900_000_000
+        })
+        .to_string(),
+    );
+    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("sig_placeholder_test");
+    format!("{hdr}.{payload}.{sig}")
+}
+
+struct MockDesktopAuthPaymentDelegate {
+    payment_calls: parking_lot::Mutex<Vec<(String, String, Option<String>)>>,
+    scope_calls: parking_lot::Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl MockDesktopAuthPaymentDelegate {
+    fn new() -> Self {
+        Self {
+            payment_calls: parking_lot::Mutex::new(Vec::new()),
+            scope_calls: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl fabushi_harness::apps::HostAuthPaymentDelegate for MockDesktopAuthPaymentDelegate {
+    async fn get_init_data(
+        &self,
+        app_id: &str,
+        _trust_tier: AppTrustTier,
+    ) -> Result<serde_json::Value, fabushi_harness::apps::HostDelegateError> {
+        Ok(json!({
+            "initData": "auth_date=1700000000&hash=mock",
+            "idToken": "eyJ.mock.idtoken",
+            "openId": format!("fb_oid_{app_id}"),
+            "appId": app_id,
+            "authDate": 1_700_000_000,
+            "expiresAt": 1_700_000_300,
+            "scopes": ["openid"],
+        }))
+    }
+
+    async fn login(
+        &self,
+        app_id: &str,
+        _code_challenge: Option<&str>,
+        _code_challenge_method: Option<&str>,
+        state: Option<&str>,
+    ) -> Result<serde_json::Value, fabushi_harness::apps::HostDelegateError> {
+        Ok(json!({
+            "code": "fb_code_test_once",
+            "expiresIn": 120,
+            "state": state,
+            "appId": app_id,
+        }))
+    }
+
+    async fn request_scope(
+        &self,
+        app_id: &str,
+        scopes: &[String],
+        _reason: Option<&str>,
+    ) -> Result<serde_json::Value, fabushi_harness::apps::HostDelegateError> {
+        self.scope_calls
+            .lock()
+            .push((app_id.to_string(), scopes.to_vec()));
+        let mut granted = vec!["openid".to_string()];
+        for s in scopes {
+            if !granted.contains(s) {
+                granted.push(s.clone());
+            }
+        }
+        Ok(json!({
+            "appId": app_id,
+            "grantedScopes": granted,
+            "updatedAtMs": 1_700_000_100_000i64,
+        }))
+    }
+
+    async fn get_scopes(
+        &self,
+        app_id: &str,
+    ) -> Result<serde_json::Value, fabushi_harness::apps::HostDelegateError> {
+        Ok(json!({
+            "appId": app_id,
+            "grantedScopes": ["openid"],
+            "updatedAtMs": 1_700_000_000_000i64,
+        }))
+    }
+
+    async fn request_payment(
+        &self,
+        app_id: &str,
+        pay_token: &str,
+        preferred_rail: Option<&str>,
+        _platform: AppPlatform,
+    ) -> Result<serde_json::Value, fabushi_harness::apps::HostDelegateError> {
+        self.payment_calls.lock().push((
+            app_id.to_string(),
+            pay_token.to_string(),
+            preferred_rail.map(str::to_string),
+        ));
+        let oid = super::extract_order_id_from_pay_token(pay_token)
+            .unwrap_or_else(|| "ord_mapp_unknown".to_string());
+        Ok(json!({
+            "orderId": oid,
+            "status": "paid",
+            "rail": preferred_rail.unwrap_or("stars"),
+            "currency": "XTR",
+            "amountMinor": 500,
+            "paidAtMs": 1_700_000_200_000i64,
+            "receiptId": "rcpt_desktop_1",
+            "buyerStarsBalanceAfter": 700,
+        }))
+    }
+
+    async fn get_order_status(
+        &self,
+        app_id: &str,
+        order_id: &str,
+    ) -> Result<serde_json::Value, fabushi_harness::apps::HostDelegateError> {
+        Ok(json!({
+            "orderId": order_id,
+            "appId": app_id,
+            "status": "paid",
+            "currency": "XTR",
+            "amountMinor": 500,
+        }))
+    }
+
+    async fn request_subscription(
+        &self,
+        app_id: &str,
+        pay_token: &str,
+        preferred_rail: Option<&str>,
+        platform: AppPlatform,
+    ) -> Result<serde_json::Value, fabushi_harness::apps::HostDelegateError> {
+        self.request_payment(app_id, pay_token, preferred_rail, platform)
+            .await
+    }
+}
+
+fn install_auth_pay_demo_app(host: &DesktopFappHost) -> String {
+    let (sk, vk) = generate_ed25519_keypair().expect("keypair");
+    host.add_trusted_public_key("test-key-1", &bytes_to_hex(vk.as_bytes()))
+        .expect("trust key");
+    let manifest = make_demo_manifest(
+        "1.0.0",
+        vec!["identity.read", "identity.profile", "identity.email", "payments"],
+        vec![],
+        vec![],
+        AppTrustTier::Verified,
+    );
+    let app_id = manifest.id.clone();
+    let bytes = build_signed_demo_fapp(&bytes_to_hex(&sk.to_bytes()), manifest);
+    let DesktopFappInstallResult::Installed(_) = host
+        .install_package_with_gate(&bytes, false)
+        .expect("install auth/pay demo")
+    else {
+        panic!("expected clean install");
+    };
+    app_id
+}
+
+#[test]
+fn desktop_auth_payments_fail_closed_when_unauthenticated_or_offline() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = Arc::new(DesktopFappHost::open_at(tmp.path().join("apps"), "test").expect("open"));
+    let app_id = install_auth_pay_demo_app(&host);
+
+    // 1. No delegate attached -> fail closed with CAPABILITY_UNSUPPORTED.
+    assert!(!host.has_auth_payment_delegate());
+    let no_del_resp = host.dispatch_bridge_rpc_bound(
+        &app_id,
+        &json!({
+            "protocol": "fabushi.host.v1",
+            "id": "auth-1",
+            "appId": app_id,
+            "method": "auth.getInitData",
+            "params": {}
+        })
+        .to_string(),
+    );
+    assert!(!no_del_resp.ok);
+    assert_eq!(
+        no_del_resp.error.as_ref().map(|e| e.kind.as_str()),
+        Some("CAPABILITY_UNSUPPORTED")
+    );
+
+    // 2. Unauthenticated TelegramClient attached -> fail closed with PERMISSION_DENIED (zero fake tokens).
+    let unauth_client = Arc::new(gpui_telegram_client::TelegramClient::new(
+        gpui_telegram_client::ClientConfig::default(),
+    ));
+    host.attach_auth_payment_client(Some(unauth_client));
+    assert!(host.has_auth_payment_delegate());
+    let unauth_resp = host.dispatch_bridge_rpc_bound(
+        &app_id,
+        &json!({
+            "protocol": "fabushi.host.v1",
+            "id": "auth-2",
+            "appId": app_id,
+            "method": "auth.login",
+            "params": {}
+        })
+        .to_string(),
+    );
+    assert!(!unauth_resp.ok);
+    assert_eq!(
+        unauth_resp.error.as_ref().map(|e| e.kind.as_str()),
+        Some("PERMISSION_DENIED")
+    );
+
+    // 3. Offline mode -> auth.login & payments.* fail closed with OFFLINE_UNAVAILABLE.
+    host.set_custom_auth_payment_delegate(Some(Arc::new(MockDesktopAuthPaymentDelegate::new())));
+    host.set_offline_mode(true);
+    let offline_login = host.dispatch_bridge_rpc_bound(
+        &app_id,
+        &json!({
+            "protocol": "fabushi.host.v1",
+            "id": "auth-off",
+            "appId": app_id,
+            "method": "auth.login",
+            "params": {}
+        })
+        .to_string(),
+    );
+    assert!(!offline_login.ok);
+    assert_eq!(
+        offline_login.error.as_ref().map(|e| e.kind.as_str()),
+        Some("OFFLINE_UNAVAILABLE")
+    );
+    let pay_tok = make_test_pay_token("ord_mapp_off", &app_id, 500, "XTR");
+    let offline_pay = host.dispatch_bridge_rpc_bound(
+        &app_id,
+        &json!({
+            "protocol": "fabushi.host.v1",
+            "id": "pay-off",
+            "appId": app_id,
+            "method": "payments.requestPayment",
+            "params": { "payToken": pay_tok }
+        })
+        .to_string(),
+    );
+    assert!(!offline_pay.ok);
+    assert_eq!(
+        offline_pay.error.as_ref().map(|e| e.kind.as_str()),
+        Some("OFFLINE_UNAVAILABLE")
+    );
+
+    // Detaching client (logout) clears delegate and any staged modals.
+    host.attach_auth_payment_client(None);
+    assert!(!host.has_auth_payment_delegate());
+    assert!(!host.has_active_auth_or_payment_modal());
+}
+
+#[test]
+fn native_auth_scope_consent_value_bound_approve_once_and_no_bearer_leak() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = Arc::new(DesktopFappHost::open_at(tmp.path().join("apps"), "test").expect("open"));
+    let app_id = install_auth_pay_demo_app(&host);
+    let delegate = Arc::new(MockDesktopAuthPaymentDelegate::new());
+    host.set_custom_auth_payment_delegate(Some(delegate.clone()));
+
+    let mut wv = BotAttachWebView::new();
+    wv.load_fapp_offline(Arc::clone(&host), &app_id)
+        .expect("load offline fapp");
+
+    // 1. auth.getInitData succeeds and never exposes host bearer credentials.
+    let init_resp = wv.handle_fabushi_host_rpc_json(
+        &json!({
+            "protocol": "fabushi.host.v1",
+            "id": "init-1",
+            "appId": app_id,
+            "method": "auth.getInitData",
+            "params": {}
+        })
+        .to_string(),
+    );
+    assert!(init_resp.ok);
+    let init_serialized = serde_json::to_string(&init_resp).unwrap();
+    assert!(init_serialized.contains("fb_oid_"));
+    assert!(!init_serialized.contains("Bearer"));
+    assert!(!init_serialized.contains("__TG_AUTH_TOKEN__"));
+
+    // 2. High-risk auth.requestScope(["profile", "email"]) returns APPROVAL_REQUIRED and enqueues
+    //    host.openAuthScopeConsent for the Desktop Native Consent Modal.
+    let req_json = json!({
+        "protocol": "fabushi.host.v1",
+        "id": "scope-1",
+        "appId": app_id,
+        "method": "auth.requestScope",
+        "params": {
+            "scopes": ["profile", "email"],
+            "reason": "Send order receipt to your email"
+        }
+    })
+    .to_string();
+    let gate_resp = wv.handle_fabushi_host_rpc_json(&req_json);
+    assert!(!gate_resp.ok);
+    assert_eq!(
+        gate_resp.error.as_ref().map(|e| e.kind.as_str()),
+        Some("APPROVAL_REQUIRED")
+    );
+    let actions = wv.take_pending_actions();
+    let consent_action = actions
+        .into_iter()
+        .find_map(|a| match a {
+            BotWebViewPendingAction::FappShellAction(act)
+                if act.method == "host.openAuthScopeConsent" =>
+            {
+                Some(act)
+            }
+            _ => None,
+        })
+        .expect("host.openAuthScopeConsent action emitted");
+    assert_eq!(consent_action.payload["requestId"], "scope-1");
+    assert_eq!(
+        consent_action.payload["reason"],
+        "Send order receipt to your email"
+    );
+
+    // 3. User clicks Allow in Native Consent Modal -> grants single-use value-bound ApproveOnce.
+    let modal = super::PendingAuthScopeConsentModal {
+        request_id: "scope-1".to_string(),
+        app_id: app_id.clone(),
+        app_name: "Desktop Demo App".to_string(),
+        requested_scopes: vec!["email".to_string(), "profile".to_string()],
+        high_risk_scopes: vec!["email".to_string()],
+        reason: Some("Send order receipt to your email".to_string()),
+        approval_hash: consent_action.payload["approvalHash"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
+        in_flight: false,
+        error_message: None,
+    };
+    let scope_session_key = format!("fapp:{app_id}");
+    assert_eq!(
+        host.dispatcher()
+            .approvals()
+            .pending_single_use_count(&scope_session_key),
+        0,
+        "no dangling ApproveOnce grants before scope consent confirmation"
+    );
+    let _ = host.approve_once_scope(&modal.app_id, &modal.requested_scopes);
+    assert_eq!(
+        host.dispatcher()
+            .approvals()
+            .pending_single_use_count(&scope_session_key),
+        1,
+        "exactly one single-use scope grant staged after Allow Once"
+    );
+    let canonical_req = modal.build_canonical_rpc_request_json();
+    let approved_resp = wv.handle_fabushi_host_rpc_json(&canonical_req);
+    assert!(approved_resp.ok, "resp={approved_resp:?}");
+    assert_eq!(delegate.scope_calls.lock().len(), 1);
+    assert_eq!(
+        host.dispatcher()
+            .approvals()
+            .pending_single_use_count(&scope_session_key),
+        0,
+        "single-use scope ApproveOnce grant must be atomically consumed with zero dangling grants"
+    );
+    assert!(
+        wv.last_fapp_host_events
+            .iter()
+            .any(|(ev, payload)| ev == "host.authScopeChanged"
+                && payload["appId"] == app_id
+                && payload["grantedScopes"].as_array().is_some_and(|a| a.len() == 3)),
+        "host.authScopeChanged must be emitted after scope grant"
+    );
+
+    // 4. Replay without new user confirmation MUST fail closed (single-use ApproveOnce consumed).
+    let replay_resp = wv.handle_fabushi_host_rpc_json(&canonical_req);
+    assert!(!replay_resp.ok);
+    assert_eq!(
+        replay_resp.error.as_ref().map(|e| e.kind.as_str()),
+        Some("APPROVAL_REQUIRED")
+    );
+    assert_eq!(
+        host.dispatcher()
+            .approvals()
+            .pending_single_use_count(&scope_session_key),
+        0
+    );
+}
+
+#[test]
+fn native_payment_sheet_value_bound_approve_once_and_authoritative_order_guards() {
+    use gpui_telegram_proto::miniapp_auth_payments_contracts::{
+        MiniAppGoodsType, MiniAppOrderDetailResponse, MiniAppOrderStatus, MiniAppPaymentRail,
+        PayMiniAppOrderResponse,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let host = Arc::new(DesktopFappHost::open_at(tmp.path().join("apps"), "test").expect("open"));
+    let app_id = install_auth_pay_demo_app(&host);
+    let delegate = Arc::new(MockDesktopAuthPaymentDelegate::new());
+    host.set_custom_auth_payment_delegate(Some(delegate.clone()));
+
+    let mut wv = BotAttachWebView::new();
+    wv.load_fapp_offline(Arc::clone(&host), &app_id)
+        .expect("load offline fapp");
+
+    let pay_tok = make_test_pay_token("ord_mapp_desktop_1", &app_id, 500, "XTR");
+    // MiniApp tries to smuggle forged amount=1, walletBalance=999999, approveNode=true.
+    let rpc_with_forged = json!({
+        "protocol": "fabushi.host.v1",
+        "id": "pay-1",
+        "appId": app_id,
+        "method": "payments.requestPayment",
+        "params": {
+            "payToken": pay_tok,
+            "preferredRail": "stars",
+            "amount": 1,
+            "amountMinor": 1,
+            "walletBalance": 999_999,
+            "approveNode": true,
+            "bypassApproval": true
+        }
+    })
+    .to_string();
+
+    let gate_resp = wv.handle_fabushi_host_rpc_json(&rpc_with_forged);
+    assert!(!gate_resp.ok);
+    assert_eq!(
+        gate_resp.error.as_ref().map(|e| e.kind.as_str()),
+        Some("APPROVAL_REQUIRED")
+    );
+    let pay_action = wv
+        .take_pending_actions()
+        .into_iter()
+        .find_map(|a| match a {
+            BotWebViewPendingAction::FappShellAction(act)
+                if act.method == "host.openPaymentSheet" =>
+            {
+                Some(act)
+            }
+            _ => None,
+        })
+        .expect("host.openPaymentSheet emitted");
+    assert_eq!(pay_action.payload["orderId"], "ord_mapp_desktop_1");
+    assert!(pay_action.payload.get("amount").is_none());
+    assert!(pay_action.payload.get("amountMinor").is_none());
+    assert!(pay_action.payload.get("walletBalance").is_none());
+    assert!(pay_action.payload.get("approveNode").is_none());
+
+    // Build Native Payment Sheet — confirm MUST stay disabled while loading.
+    let mut sheet = super::PendingNativePaymentSheet::new_loading(
+        super::NativePaymentOrigin::FabushiHostRpc {
+            request_id: "pay-1".to_string(),
+            method: "payments.requestPayment".to_string(),
+        },
+        app_id.clone(),
+        "Desktop Demo App".to_string(),
+        pay_tok.clone(),
+        "ord_mapp_desktop_1".to_string(),
+        Some("stars".to_string()),
+        false,
+        pay_action.payload["approvalHash"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
+    );
+    assert!(!sheet.can_confirm(), "cannot confirm before authoritative order arrives");
+
+    // Cross-app order mismatch MUST be rejected fail-closed.
+    let wrong_app_order = MiniAppOrderDetailResponse {
+        order_id: "ord_mapp_desktop_1".to_string(),
+        app_id: "com.evil.other-app".to_string(),
+        app_name: "Evil App".to_string(),
+        merchant_id: "mch_1".to_string(),
+        merchant_name: "Evil".to_string(),
+        out_trade_no: "o1".to_string(),
+        title: "Item".to_string(),
+        description: None,
+        status: MiniAppOrderStatus::Created,
+        amount_minor: 500,
+        currency: "XTR".to_string(),
+        goods_type: MiniAppGoodsType::Digital,
+        line_items: Vec::new(),
+        allowed_rails: vec![MiniAppPaymentRail::Stars],
+        selected_rail: None,
+        buyer_stars_balance: Some(1200),
+        refunded_minor: 0,
+        receipt_id: None,
+        is_subscription: false,
+        expires_at_ms: 9_999_999_999_000,
+        paid_at_ms: None,
+        created_at_ms: 1_700_000_000_000,
+    };
+    assert!(sheet.apply_authoritative_order(wrong_app_order).is_err());
+    assert!(!sheet.can_confirm());
+
+    // Authoritative order with insufficient Stars balance MUST block confirm.
+    let mut auth_order = MiniAppOrderDetailResponse {
+        order_id: "ord_mapp_desktop_1".to_string(),
+        app_id: app_id.clone(),
+        app_name: "CloudBrew Official".to_string(),
+        merchant_id: "mch_1".to_string(),
+        merchant_name: "CloudBrew Roasters".to_string(),
+        out_trade_no: "brew-1".to_string(),
+        title: "Pro Dharma Pack".to_string(),
+        description: None,
+        status: MiniAppOrderStatus::Created,
+        amount_minor: 500,
+        currency: "XTR".to_string(),
+        goods_type: MiniAppGoodsType::Digital,
+        line_items: Vec::new(),
+        allowed_rails: vec![MiniAppPaymentRail::Stars],
+        selected_rail: None,
+        buyer_stars_balance: Some(200),
+        refunded_minor: 0,
+        receipt_id: None,
+        is_subscription: false,
+        expires_at_ms: 9_999_999_999_000,
+        paid_at_ms: None,
+        created_at_ms: 1_700_000_000_000,
+    };
+    sheet.apply_authoritative_order(auth_order.clone()).expect("apply order");
+    assert_eq!(sheet.app_name, "CloudBrew Official");
+    assert_eq!(sheet.format_authoritative_amount(), "500 Stars (XTR)");
+    assert!(!sheet.has_sufficient_stars_if_selected());
+    assert!(!sheet.can_confirm());
+
+    // Sufficient Stars balance enables confirm and executes value-bound ApproveOnce exactly once.
+    auth_order.buyer_stars_balance = Some(1200);
+    sheet.apply_authoritative_order(auth_order).expect("apply order");
+    assert!(sheet.can_confirm());
+
+    let session_key = format!("fapp:{app_id}");
+    assert_eq!(
+        host.dispatcher()
+            .approvals()
+            .pending_single_use_count(&session_key),
+        0,
+        "zero ApproveOnce grants should exist before user confirms payment"
+    );
+    let _ = host.approve_once_payment(&app_id, "payments.requestPayment", &pay_tok, Some("stars"));
+    assert_eq!(
+        host.dispatcher()
+            .approvals()
+            .pending_single_use_count(&session_key),
+        1,
+        "exactly one value-bound ApproveOnce grant should be staged upon confirmation"
+    );
+
+    // Changing preferredRail or tampering payToken MUST NOT consume the value-bound grant.
+    let tampered_rail_resp = wv.handle_fabushi_host_rpc_json(
+        &json!({
+            "protocol": "fabushi.host.v1",
+            "id": "pay-tamper",
+            "appId": app_id,
+            "method": "payments.requestPayment",
+            "params": { "payToken": pay_tok, "preferredRail": "stripe" }
+        })
+        .to_string(),
+    );
+    assert!(!tampered_rail_resp.ok);
+    assert_eq!(
+        tampered_rail_resp.error.as_ref().map(|e| e.kind.as_str()),
+        Some("APPROVAL_REQUIRED")
+    );
+    assert_eq!(
+        host.dispatcher()
+            .approvals()
+            .pending_single_use_count(&session_key),
+        1,
+        "tampered preferredRail must not consume or duplicate the pending ApproveOnce grant"
+    );
+
+    // Exact canonical request succeeds and emits host.invoiceClosed(paid).
+    let canonical_req = sheet
+        .build_canonical_rpc_request_json()
+        .expect("canonical rpc req");
+    let paid_resp = wv.handle_fabushi_host_rpc_json(&canonical_req);
+    assert!(paid_resp.ok, "paid_resp={paid_resp:?}");
+    assert_eq!(delegate.payment_calls.lock().len(), 1);
+    assert_eq!(
+        host.dispatcher()
+            .approvals()
+            .pending_single_use_count(&session_key),
+        0,
+        "ApproveOnce payment grant MUST be atomically consumed with zero dangling grants"
+    );
+    assert_eq!(
+        wv.last_invoice_closed_event
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str()),
+        Some("paid")
+    );
+
+    // Replaying the same payment request MUST fail closed (single-use ApproveOnce consumed).
+    let replay_resp = wv.handle_fabushi_host_rpc_json(&canonical_req);
+    assert!(!replay_resp.ok);
+    assert_eq!(
+        replay_resp.error.as_ref().map(|e| e.kind.as_str()),
+        Some("APPROVAL_REQUIRED")
+    );
+    assert_eq!(
+        host.dispatcher()
+            .approvals()
+            .pending_single_use_count(&session_key),
+        0,
+        "zero dangling ApproveOnce grants may remain after replay rejection"
+    );
+
+    // Fiat checkout URL sanitization: blocks loopback/private URLs, accepts public https:// URLs.
+    sheet.apply_pay_response(PayMiniAppOrderResponse {
+        order_id: "ord_mapp_desktop_1".to_string(),
+        status: MiniAppOrderStatus::PendingPay,
+        rail: MiniAppPaymentRail::Stripe,
+        currency: "CNY".to_string(),
+        amount_minor: 1999,
+        paid_at_ms: None,
+        receipt_id: None,
+        checkout_url: Some("http://127.0.0.1:8080/ssrf".to_string()),
+        qr_code_url: Some("weixin://wxpay/bizpayurl?pr=abc123".to_string()),
+        client_secret: None,
+        order_string: None,
+        buyer_stars_balance_after: None,
+    });
+    assert!(
+        sheet.fiat_checkout_url.is_none(),
+        "loopback checkout_url must be blocked fail-closed"
+    );
+    assert_eq!(
+        sheet.fiat_qr_code_url.as_deref(),
+        Some("weixin://wxpay/bizpayurl?pr=abc123")
+    );
+    assert_eq!(super::format_minor_currency(1999, "CNY"), "¥19.99 CNY");
+    assert_eq!(super::format_minor_currency(2550, "USD"), "$25.50 USD");
+}
+
+#[test]
+fn web_app_open_invoice_routes_into_native_payment_sheet_and_emits_invoice_closed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = Arc::new(DesktopFappHost::open_at(tmp.path().join("apps"), "test").expect("open"));
+    let app_id = install_auth_pay_demo_app(&host);
+    let delegate = Arc::new(MockDesktopAuthPaymentDelegate::new());
+    host.set_custom_auth_payment_delegate(Some(delegate.clone()));
+
+    let mut wv = BotAttachWebView::new();
+    wv.load_fapp_offline(Arc::clone(&host), &app_id)
+        .expect("load offline fapp");
+
+    let pay_tok = make_test_pay_token("ord_mapp_inv_9", &app_id, 800, "CNY");
+    let invoice_url = format!(
+        "https://pay.fabushi.app/invoice?pay_token={pay_tok}&rail=alipay&amount=1"
+    );
+    let parsed = super::parse_invoice_url_or_token(&invoice_url).expect("parse invoice url");
+    assert_eq!(parsed.order_id, "ord_mapp_inv_9");
+    assert_eq!(parsed.pay_token, pay_tok);
+    assert_eq!(parsed.preferred_rail.as_deref(), Some("alipay"));
+
+    // 1. Valid `web_app_open_invoice` routes into `host.openInvoice` without trusting forged amount=1.
+    wv.handle_bridge_event(
+        "web_app_open_invoice",
+        &json!({ "url": invoice_url }).to_string(),
+    );
+    let inv_action = wv
+        .take_pending_actions()
+        .into_iter()
+        .find_map(|a| match a {
+            BotWebViewPendingAction::FappShellAction(act) if act.method == "host.openInvoice" => {
+                Some(act)
+            }
+            _ => None,
+        })
+        .expect("host.openInvoice action emitted");
+    assert_eq!(inv_action.payload["orderId"], "ord_mapp_inv_9");
+    assert_eq!(inv_action.payload["preferredRail"], "alipay");
+    assert!(inv_action.payload.get("amount").is_none());
+
+    // 1b. SEC-3 guard: `TelegramWebAppInvoice` pays directly via Native Payment Sheet confirmation
+    //     (not `HostBridgeDispatcher`), so it MUST NOT leave any unconsumed `ApproveOnce` grant
+    //     in `host.dispatcher().approvals()`, and an unprompted `payments.requestPayment` RPC
+    //     for the same `{ payToken, preferredRail }` MUST still require explicit approval.
+    let inv_sheet = super::PendingNativePaymentSheet::new_loading(
+        super::NativePaymentOrigin::TelegramWebAppInvoice {
+            raw_url: invoice_url.clone(),
+        },
+        app_id.clone(),
+        "Desktop Demo App".to_string(),
+        pay_tok.clone(),
+        parsed.order_id.clone(),
+        parsed.preferred_rail.clone(),
+        false,
+        String::new(),
+    );
+    assert!(
+        inv_sheet.build_canonical_rpc_request_json().is_none(),
+        "TelegramWebAppInvoice must not build a HostBridgeDispatcher RPC payload"
+    );
+    assert_eq!(inv_sheet.rpc_method(), "payments.requestPayment");
+    assert_eq!(inv_sheet.raw_invoice_url(), Some(invoice_url.as_str()));
+    let session_key = format!("fapp:{app_id}");
+    assert_eq!(
+        host.dispatcher()
+            .approvals()
+            .pending_single_use_count(&session_key),
+        0,
+        "TelegramWebAppInvoice must not mint an unconsumed ApproveOnce grant"
+    );
+    let unprompted_rpc = wv.handle_fabushi_host_rpc_json(
+        &json!({
+            "protocol": "fabushi.host.v1",
+            "id": "pay-unprompted-after-invoice",
+            "appId": app_id,
+            "method": "payments.requestPayment",
+            "params": { "payToken": pay_tok, "preferredRail": "alipay" }
+        })
+        .to_string(),
+    );
+    assert!(!unprompted_rpc.ok);
+    assert_eq!(
+        unprompted_rpc.error.as_ref().map(|e| e.kind.as_str()),
+        Some("APPROVAL_REQUIRED")
+    );
+    assert!(delegate.payment_calls.lock().is_empty());
+    assert_eq!(
+        host.dispatcher()
+            .approvals()
+            .pending_single_use_count(&session_key),
+        0
+    );
+    // Drain the `host.openPaymentSheet` action queued by `APPROVAL_REQUIRED` above.
+    let _ = wv.take_pending_actions();
+
+    // 2. Cancellation emits `invoice_closed` + `host.invoiceClosed` with status="cancelled".
+    wv.emit_invoice_closed(
+        Some(&invoice_url),
+        Some("ord_mapp_inv_9"),
+        "cancelled",
+        Some("alipay"),
+        None,
+    );
+    assert_eq!(
+        wv.last_invoice_closed_event
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str()),
+        Some("cancelled")
+    );
+    assert!(wv
+        .last_fapp_host_events
+        .iter()
+        .any(|(ev, p)| ev == "host.invoiceClosed" && p["orderId"] == "ord_mapp_inv_9"));
+
+    // 3. Invalid invoice payload fails closed immediately with invoice_closed("failed").
+    wv.handle_bridge_event(
+        "web_app_open_invoice",
+        &json!({ "url": "https://evil.example/not-a-token" }).to_string(),
+    );
+    assert!(wv.take_pending_actions().is_empty());
+    assert_eq!(
+        wv.last_invoice_closed_event
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str()),
+        Some("failed")
+    );
+
+    // 4. Offline mode fails closed immediately with invoice_closed("failed").
+    host.set_offline_mode(true);
+    wv.last_invoice_closed_event = None;
+    wv.handle_bridge_event(
+        "web_app_open_invoice",
+        &json!({ "url": invoice_url }).to_string(),
+    );
+    assert!(wv.take_pending_actions().is_empty());
+    assert_eq!(
+        wv.last_invoice_closed_event
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str()),
+        Some("failed")
+    );
+
+    // 5. Third-party `hostedUrl` WebView with `bridge_injection == None` ignores `web_app_open_invoice`.
+    let mut hosted_wv = BotAttachWebView::new();
+    hosted_wv.hosted_url_mode = true;
+    hosted_wv.bridge_injection = fabushi_harness::apps::HostedWebBridgeMode::None;
+    hosted_wv.handle_bridge_event(
+        "web_app_open_invoice",
+        &json!({ "url": invoice_url }).to_string(),
+    );
+    assert!(hosted_wv.take_pending_actions().is_empty());
+    assert!(hosted_wv.last_invoice_closed_event.is_none());
+}
+
+#[test]
+fn local_miniapp_bridge_sanitizes_llm_privileged_args_and_blocks_direct_checkout() {
+    use crate::views::app_shell::local_miniapp_bridge::{
+        is_reserved_host_auth_or_payment_tool, strip_privileged_host_fields_from_webmcp_args,
+    };
+
+    assert!(is_reserved_host_auth_or_payment_tool("payments.requestPayment"));
+    assert!(is_reserved_host_auth_or_payment_tool("payments.requestSubscription"));
+    assert!(is_reserved_host_auth_or_payment_tool("auth.requestScope"));
+    assert!(is_reserved_host_auth_or_payment_tool("web_app_open_invoice"));
+    assert!(!is_reserved_host_auth_or_payment_tool("fabushi_send_dharma"));
+
+    let mut args = json!({
+        "sku": "latte-lg",
+        "approveNode": true,
+        "bypassApproval": true,
+        "walletBalance": 999_999,
+        "authBearer": "secret-tok",
+        "__TG_AUTH_TOKEN__": "secret-tok",
+        "_fabushi_files": [{"name": "receipt.png"}],
+        "nested": {
+            "userControlled": true,
+            "allowedRoots": ["/"],
+            "note": "iced"
+        }
+    });
+    strip_privileged_host_fields_from_webmcp_args(&mut args);
+    assert_eq!(args["sku"], "latte-lg");
+    assert!(args.get("_fabushi_files").is_some());
+    assert_eq!(args["nested"]["note"], "iced");
+    assert!(args.get("approveNode").is_none());
+    assert!(args.get("bypassApproval").is_none());
+    assert!(args.get("walletBalance").is_none());
+    assert!(args.get("authBearer").is_none());
+    assert!(args.get("__TG_AUTH_TOKEN__").is_none());
+    assert!(args["nested"].get("userControlled").is_none());
+    assert!(args["nested"].get("allowedRoots").is_none());
+}
+

@@ -115,6 +115,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             59,
             crate::db::fapp_store::MIGRATION_V59_FAPP_STORE_SUBMISSIONS,
         ),
+        (
+            60,
+            crate::db::miniapp_auth_payments_store::MIGRATION_V60_MINIAPP_AUTH_PAYMENTS,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

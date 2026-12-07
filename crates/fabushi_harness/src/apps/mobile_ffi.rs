@@ -223,6 +223,106 @@ impl FabushiMobileAppCore {
         serde_json::to_string(&resp).map_err(|e| MobileCoreError::RuntimeError(e.to_string()))
     }
 
+    /// Grants a single-use value-bound approval for `payments.requestPayment` or
+    /// `payments.requestSubscription` right when the user confirms the native mobile payment sheet.
+    ///
+    /// Returns the canonical SHA-256 approval hash bound strictly to `(pay_token, preferred_rail)`.
+    pub fn approve_once_payment(
+        &self,
+        app_id: String,
+        method: String,
+        pay_token: String,
+        preferred_rail: Option<String>,
+    ) -> Result<String, MobileCoreError> {
+        let app_id = app_id.trim();
+        if !super::manifest::is_valid_app_id(app_id) {
+            return Err(MobileCoreError::InvalidArgument(format!(
+                "invalid app_id `{app_id}`"
+            )));
+        }
+        let method = method.trim();
+        if !matches!(
+            method,
+            "payments.requestPayment" | "payments.requestSubscription"
+        ) {
+            return Err(MobileCoreError::InvalidArgument(format!(
+                "method `{method}` must be `payments.requestPayment` or `payments.requestSubscription`"
+            )));
+        }
+        let pay_token = pay_token.trim();
+        if pay_token.is_empty()
+            || pay_token.len() > 4096
+            || pay_token
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(MobileCoreError::InvalidArgument(
+                "pay_token must be a non-empty token without whitespace or control characters"
+                    .to_string(),
+            ));
+        }
+        let rail_clean = match preferred_rail
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(rail) => {
+                if rail.len() > 32
+                    || !rail
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    return Err(MobileCoreError::InvalidArgument(format!(
+                        "invalid preferred_rail `{rail}`"
+                    )));
+                }
+                Some(rail.to_ascii_lowercase())
+            }
+            None => None,
+        };
+        Ok(self.bridge.approve_once_payment(
+            app_id,
+            method,
+            pay_token,
+            rail_clean.as_deref(),
+        ))
+    }
+
+    /// Grants a single-use value-bound approval for a high-risk `fabushi.host.v1` JSON-RPC call
+    /// (such as `auth.requestScope`, `chat.sendData`, `ui.openExternal`, or `workflow.trigger`).
+    ///
+    /// Returns the canonical SHA-256 approval hash for the sanitized/canonicalized parameters.
+    pub fn approve_once_rpc(
+        &self,
+        app_id: String,
+        method: String,
+        params_json: String,
+    ) -> Result<String, MobileCoreError> {
+        let app_id = app_id.trim();
+        if !super::manifest::is_valid_app_id(app_id) {
+            return Err(MobileCoreError::InvalidArgument(format!(
+                "invalid app_id `{app_id}`"
+            )));
+        }
+        let method = method.trim();
+        if method.is_empty()
+            || method.len() > 128
+            || method.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(MobileCoreError::InvalidArgument(format!(
+                "invalid RPC method `{method}`"
+            )));
+        }
+        let params: Value = serde_json::from_str(&params_json)
+            .map_err(|e| MobileCoreError::InvalidArgument(format!("invalid params JSON: {e}")))?;
+        Ok(self.bridge.approve_once_rpc(app_id, method, &params))
+    }
+
+    #[cfg(test)]
+    pub(super) fn bridge_for_test(&self) -> &Arc<HostBridgeDispatcher> {
+        &self.bridge
+    }
+
     /// Loads and returns the verified L1 `MiniAppUiSchema` JSON (`ui/schema.json`) for native SwiftUI/Compose.
     pub fn get_declarative_ui(&self, app_id: String) -> Result<String, MobileCoreError> {
         let rec = self

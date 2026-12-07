@@ -200,6 +200,33 @@ impl ActorJwtSigner {
 }
 
 impl ActorJwtSigner {
+    /// Signs an arbitrary serializable claims payload into a compact ES256 JWS with the specified `typ`.
+    pub(crate) fn sign_es256_jws<T: Serialize>(
+        &self,
+        typ: &str,
+        claims: &T,
+    ) -> Result<String, SubscriptionError> {
+        let header = ActorJwtHeader {
+            alg: ACTOR_JWT_ALG.to_string(),
+            typ: typ.to_string(),
+            kid: self.kid.clone(),
+        };
+        let header_json = serde_json::to_vec(&header).map_err(|e| {
+            SubscriptionError::InvalidJwt(format!("failed to serialize JWT header: {e}"))
+        })?;
+        let claims_json = serde_json::to_vec(claims).map_err(|e| {
+            SubscriptionError::InvalidJwt(format!("failed to serialize JWT claims: {e}"))
+        })?;
+
+        let header_b64 = b64_url_encode_no_pad(&header_json);
+        let payload_b64 = b64_url_encode_no_pad(&claims_json);
+        let signing_input = format!("{header_b64}.{payload_b64}");
+
+        let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
+        let sig_b64 = b64_url_encode_no_pad(&signature.to_bytes());
+        Ok(format!("{signing_input}.{sig_b64}"))
+    }
+
     /// Mints a compact ES256 JWS (`typ: opencode-actor+jwt`, `exp = iat + 120`) for forwarding
     /// caller identity to a workspace BYOK provider.
     pub fn sign_actor_jwt(
@@ -216,11 +243,6 @@ impl ActorJwtSigner {
             ));
         }
 
-        let header = ActorJwtHeader {
-            alg: ACTOR_JWT_ALG.to_string(),
-            typ: ACTOR_JWT_TYP.to_string(),
-            kid: self.kid.clone(),
-        };
         let claims = ActorJwtClaims {
             sub: input.sub.clone(),
             workspace_id: input.workspace_id.clone(),
@@ -231,30 +253,17 @@ impl ActorJwtSigner {
             iat: now_secs,
             exp: now_secs.saturating_add(ACTOR_JWT_TTL_SECS),
         };
-
-        let header_json = serde_json::to_vec(&header).map_err(|e| {
-            SubscriptionError::InvalidJwt(format!("failed to serialize JWT header: {e}"))
-        })?;
-        let claims_json = serde_json::to_vec(&claims).map_err(|e| {
-            SubscriptionError::InvalidJwt(format!("failed to serialize JWT claims: {e}"))
-        })?;
-
-        let header_b64 = b64_url_encode_no_pad(&header_json);
-        let payload_b64 = b64_url_encode_no_pad(&claims_json);
-        let signing_input = format!("{header_b64}.{payload_b64}");
-
-        let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
-        let sig_b64 = b64_url_encode_no_pad(&signature.to_bytes());
-        Ok(format!("{signing_input}.{sig_b64}"))
+        self.sign_es256_jws(ACTOR_JWT_TYP, &claims)
     }
 }
 
-/// Verifies a compact `x-opencode-actor` ES256 JWT against a published [`JwksDocument`].
-pub fn verify_actor_jwt(
+/// Verifies a compact ES256 JWS header (`alg == "ES256"`, `typ == expected_typ`), resolves the
+/// P-256 EC public key from `jwks`, verifies the signature, and deserializes the payload claims.
+pub(crate) fn verify_es256_jws<T: serde::de::DeserializeOwned>(
     token: &str,
     jwks: &JwksDocument,
-    now_secs: i64,
-) -> Result<ActorJwtClaims, SubscriptionError> {
+    expected_typ: &str,
+) -> Result<T, SubscriptionError> {
     let (header_b64, payload_b64, sig_b64) = split_jws_parts(token, "JWT")?;
 
     let header_bytes = b64_url_decode_no_pad(header_b64.as_bytes())
@@ -268,9 +277,9 @@ pub fn verify_actor_jwt(
             header.alg
         )));
     }
-    if header.typ != ACTOR_JWT_TYP {
+    if header.typ != expected_typ {
         return Err(SubscriptionError::InvalidJwt(format!(
-            "unexpected JWT typ `{}`, expected `{ACTOR_JWT_TYP}`",
+            "unexpected JWT typ `{}`, expected `{expected_typ}`",
             header.typ
         )));
     }
@@ -323,15 +332,24 @@ pub fn verify_actor_jwt(
     let signing_input = format!("{header_b64}.{payload_b64}");
     vk.verify(signing_input.as_bytes(), &sig).map_err(|_| {
         SubscriptionError::SignatureVerificationFailed(
-            "actor JWT ES256 signature verification failed".to_string(),
+            "ES256 JWT signature verification failed".to_string(),
         )
     })?;
 
     let payload_bytes = b64_url_decode_no_pad(payload_b64.as_bytes()).map_err(|e| {
         SubscriptionError::InvalidJwt(format!("invalid JWT payload base64url: {e}"))
     })?;
-    let claims: ActorJwtClaims = serde_json::from_slice(&payload_bytes)
-        .map_err(|e| SubscriptionError::InvalidJwt(format!("invalid JWT claims JSON: {e}")))?;
+    serde_json::from_slice(&payload_bytes)
+        .map_err(|e| SubscriptionError::InvalidJwt(format!("invalid JWT claims JSON: {e}")))
+}
+
+/// Verifies a compact `x-opencode-actor` ES256 JWT against a published [`JwksDocument`].
+pub fn verify_actor_jwt(
+    token: &str,
+    jwks: &JwksDocument,
+    now_secs: i64,
+) -> Result<ActorJwtClaims, SubscriptionError> {
+    let claims: ActorJwtClaims = verify_es256_jws(token, jwks, ACTOR_JWT_TYP)?;
 
     if claims.exp <= claims.iat {
         return Err(SubscriptionError::InvalidJwt(

@@ -34,6 +34,8 @@ pub mod marketplace_support;
 pub mod mcp_oauth;
 pub mod media;
 pub mod messages;
+pub mod miniapp_auth;
+pub mod miniapp_payments;
 pub mod official_mcp;
 pub mod official_mcp_connectors;
 pub mod privacy;

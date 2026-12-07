@@ -61,6 +61,12 @@ interface FabushiMobileAppCore {
   string dispatch_bridge_rpc(string app_id, string request_json);
 
   [Throws=MobileCoreError]
+  string approve_once_payment(string app_id, string method, string pay_token, string? preferred_rail);
+
+  [Throws=MobileCoreError]
+  string approve_once_rpc(string app_id, string method, string params_json);
+
+  [Throws=MobileCoreError]
   string get_declarative_ui(string app_id);
 
   [Throws=MobileCoreError]

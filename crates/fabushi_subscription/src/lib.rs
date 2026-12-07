@@ -10,6 +10,8 @@ pub mod budgets;
 pub mod catalog;
 pub mod csv_export;
 pub mod error;
+pub mod miniapp_auth;
+pub mod miniapp_payments;
 pub mod payments;
 pub(crate) mod std_codec;
 

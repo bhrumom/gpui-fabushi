@@ -4431,6 +4431,7 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
   var listeners = {};
   var pendingWriteCallbacks = [];
   var pendingPopupCallbacks = [];
+  var pendingInvoiceCallbacks = [];
 
   function emitEvent(eventType, eventData) {
     var list = listeners[eventType] || [];
@@ -4465,6 +4466,13 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
         var pcb = pendingPopupCallbacks.shift();
         try { pcb(eventData ? eventData.button_id : null); } catch (_) {}
       }
+    } else if (eventType === 'invoice_closed') {
+      var invStatus = (eventData && eventData.status) ? String(eventData.status) : 'cancelled';
+      while (pendingInvoiceCallbacks.length) {
+        var icb = pendingInvoiceCallbacks.shift();
+        try { icb(invStatus); } catch (_) {}
+      }
+      emitEvent('invoiceClosed', eventData || { status: invStatus });
     } else if (eventType === 'theme_changed' && eventData && eventData.theme_params && typeof eventData.theme_params === 'object') {
       webApp.themeParams = Object.assign({}, webApp.themeParams || {}, eventData.theme_params);
     }
@@ -4596,8 +4604,8 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
     var base = resolveApiBase();
     if (!base) return Promise.reject(new Error('No Mini App storage endpoint'));
     var hdrs = Object.assign({ 'Content-Type': 'application/json' }, (opts && opts.headers) || {});
-    if (typeof window.__TG_AUTH_TOKEN__ === 'string' && window.__TG_AUTH_TOKEN__) {
-      hdrs['Authorization'] = 'Bearer ' + window.__TG_AUTH_TOKEN__;
+    if (typeof rawInit === 'string' && rawInit) {
+      hdrs['X-Telegram-Init-Data'] = rawInit;
     }
     return fetch(base + path, Object.assign({}, opts, { headers: hdrs })).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -4744,18 +4752,6 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
     sendData: function (data) {
       var str = typeof data === 'string' ? data : JSON.stringify(data);
       postToHost('web_app_data_send', { data: str });
-      var base = resolveApiBase();
-      if (base && typeof window.__TG_AUTH_TOKEN__ === 'string' && window.__TG_AUTH_TOKEN__) {
-        fetch(base + '/action', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + window.__TG_AUTH_TOKEN__ },
-          body: JSON.stringify({
-            action_type: 'send_data',
-            data: str,
-            query_id: (webApp.initDataUnsafe && webApp.initDataUnsafe.query_id) || undefined
-          })
-        }).catch(function () {});
-      }
     },
     requestWriteAccess: function (cb) {
       return new Promise(function (resolve) {
@@ -4778,28 +4774,12 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
 
         var hasNativeHost =
           (window.TelegramWebviewProxy && typeof window.TelegramWebviewProxy.postEvent === 'function') ||
-          (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.TelegramWebviewProxy) ||
+          (window.webkit && window.webkit.messageHandlers && (window.webkit.messageHandlers.telegramWebviewProxy || window.webkit.messageHandlers.TelegramWebviewProxy)) ||
           (window.parent && window.parent !== window);
 
         if (hasNativeHost) {
           pendingWriteCallbacks.push(finish);
           postToHost('web_app_request_write_access', {});
-          return;
-        }
-
-        var botId = window.__TG_BOT_ID__;
-        var token = window.__TG_AUTH_TOKEN__;
-        if (botId && token) {
-          var allowed = window.confirm('允许该机器人向您发送消息吗？');
-          if (allowed) {
-            fetch('/api/v1/bots/' + botId + '/allow-send-message', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-              body: JSON.stringify({ from_attachment_menu: false })
-            }).then(function (r) { finish(r.ok); }).catch(function () { finish(false); });
-          } else {
-            finish(false);
-          }
           return;
         }
 
@@ -4813,6 +4793,50 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
       }
     },
     openTelegramLink: function (url) { postToHost('web_app_open_tg_link', { path_full: String(url || '') }); },
+    openInvoice: function (urlOrToken, cb) {
+      var raw = String(urlOrToken || '').trim();
+      return new Promise(function (resolve) {
+        var settled = false;
+        function finish(status) {
+          if (settled) return;
+          settled = true;
+          var norm = String(status || 'failed');
+          if (typeof cb === 'function') { try { cb(norm); } catch (_) {} }
+          resolve(norm);
+        }
+        if (!raw) {
+          finish('failed');
+          return;
+        }
+        var hasHost =
+          (window.TelegramWebviewProxy && typeof window.TelegramWebviewProxy.postEvent === 'function') ||
+          (window.webkit && window.webkit.messageHandlers && (window.webkit.messageHandlers.telegramWebviewProxy || window.webkit.messageHandlers.TelegramWebviewProxy)) ||
+          (window.parent && window.parent !== window);
+        if (!hasHost) {
+          finish('failed');
+          return;
+        }
+        var payToken = '';
+        var slug = raw;
+        var preferredRail = undefined;
+        if (raw.indexOf('://') !== -1 || raw.indexOf('?') !== -1) {
+          try {
+            var parsed = new URL(raw, window.location.origin);
+            payToken = parsed.searchParams.get('pay_token') || parsed.searchParams.get('payToken') || '';
+            preferredRail = parsed.searchParams.get('rail') || parsed.searchParams.get('preferred_rail') || undefined;
+            var parts = (parsed.pathname || '').split('/').filter(Boolean);
+            if (parts.length) slug = parts[parts.length - 1];
+          } catch (_) {}
+        } else if (raw.split('.').length === 3) {
+          payToken = raw;
+        }
+        pendingInvoiceCallbacks.push(finish);
+        var payload = { url: raw, slug: slug };
+        if (payToken) payload.pay_token = payToken;
+        if (preferredRail) payload.preferred_rail = preferredRail;
+        postToHost('web_app_open_invoice', payload);
+      });
+    },
     showPopup: function (params, cb) {
       return new Promise(function (resolve) {
         function done(id) { if (typeof cb === 'function') { try { cb(id); } catch (_) {} } resolve(id); }

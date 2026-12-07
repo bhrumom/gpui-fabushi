@@ -12,6 +12,7 @@ pub mod community_runtime;
 pub mod config;
 pub mod e2ee;
 pub mod media_transfer;
+pub mod miniapp_auth_payments;
 pub mod net;
 pub mod outbox;
 pub mod session_persistence;
@@ -20,6 +21,7 @@ pub mod sync;
 pub use cache::{CachedChatHistorySnapshot, CachedMediaEntry, LocalStore};
 pub use client::{ensure_rustls_crypto_provider, TelegramClient};
 pub use client_dispatch::ClientDomainEvent;
+pub use gpui_telegram_proto::miniapp_auth_payments_contracts::*;
 pub use community_runtime::{
     CommunityClientFacade, CommunityRuntimeMode, CreateBskyPostOptions, LocalCommunityRuntime,
     COMMUNITY_DB_FILENAME, LOCAL_GUEST_ACTOR_ID, LOCAL_GUEST_USER_ID,

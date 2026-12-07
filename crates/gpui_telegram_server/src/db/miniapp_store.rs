@@ -383,6 +383,33 @@ pub fn verify_webapp_init_data(
     Ok(params)
 }
 
+/// Verifies Telegram WebApp `initData` HMAC-SHA256 AND strictly enforces `auth_date`
+/// freshness (`now - auth_date <= max_age_secs` and forward clock skew <= 30s) to prevent
+/// replay attacks with stale launch payloads.
+pub fn verify_webapp_init_data_with_max_age(
+    bot_token: &str,
+    init_data_raw: &str,
+    max_age_secs: i64,
+) -> Result<BTreeMap<String, String>> {
+    let params = verify_webapp_init_data(bot_token, init_data_raw)?;
+    let auth_date_str = params
+        .get("auth_date")
+        .ok_or_else(|| TelegramError::Auth("initData is missing auth_date parameter".into()))?;
+    let auth_date = auth_date_str
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| TelegramError::Auth("initData auth_date is not a valid Unix timestamp".into()))?;
+    let now_secs = chrono::Utc::now().timestamp();
+    fabushi_subscription::miniapp_auth::verify_init_data_auth_date(
+        auth_date,
+        now_secs,
+        max_age_secs,
+        fabushi_subscription::miniapp_auth::DEFAULT_INIT_DATA_MAX_SKEW_SECS,
+    )
+    .map_err(|e| TelegramError::Auth(format!("initData auth_date freshness check failed: {e}")))?;
+    Ok(params)
+}
+
 pub fn generate_bot_token(bot_user_id: i64) -> String {
     let raw = format!(
         "{}:{}:{}",

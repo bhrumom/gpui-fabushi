@@ -599,4 +599,377 @@ describe('fabushi.host.v1 bridge RPC round-trip & capability degradation', () =>
     await p;
     client.dispose();
   });
+
+  it('supports auth.* and payments.* RPCs, strips untrusted payment overrides, and surfaces typed error codes', async () => {
+    const sdk = await import('../src/index.ts');
+    assert.strictEqual(sdk.FabushiHostBridge, sdk.FabushiHostClient);
+    assert.equal(BRIDGE_ERROR_CODES.AUTH_CANCELLED, -32010);
+    assert.equal(BRIDGE_ERROR_CODES.SCOPE_DENIED, -32011);
+    assert.equal(BRIDGE_ERROR_CODES.PAYMENT_CANCELLED, -32012);
+    assert.equal(BRIDGE_ERROR_CODES.PAYMENT_FAILED, -32013);
+    assert.equal(BRIDGE_ERROR_CODES.COMPLIANCE_BLOCKED, -32014);
+
+    const capturedRequests: HostBridgeRequest[] = [];
+    const grantedScopes = new Set<string>(['openid']);
+
+    const mem = createMemoryTransport((req): HostBridgeResponse => {
+      capturedRequests.push(req);
+      const ok = (result: unknown): HostBridgeResponse => ({
+        protocol: FABUSHI_HOST_PROTOCOL_V1,
+        id: req.id,
+        ok: true,
+        result,
+      });
+      const err = (
+        code: number,
+        kind: keyof typeof BRIDGE_ERROR_CODES,
+        message: string,
+      ): HostBridgeResponse => ({
+        protocol: FABUSHI_HOST_PROTOCOL_V1,
+        id: req.id,
+        ok: false,
+        error: { code, kind, message },
+      });
+
+      const p = req.params as Record<string, any>;
+      switch (req.method) {
+        case 'auth.getInitData':
+          return ok({
+            initData: 'auth_date=1796600000&open_id=fb_oid_demo&hash=abc123',
+            idToken: 'eyJhbGciOiJFUzI1NiIsInR5cCI6ImZhYnVzaGktbWluaWFwcC1pZCtqd3QifQ.payload.sig',
+            openId: 'fb_oid_demo',
+            unionId: 'fb_uid_org1',
+            appId: req.appId,
+            authDate: 1796600000,
+            expiresAt: 1796600300,
+            scopes: [...grantedScopes],
+          });
+        case 'auth.login':
+          if (p.state === 'cancel_me') {
+            return err(BRIDGE_ERROR_CODES.AUTH_CANCELLED, 'AUTH_CANCELLED', 'User cancelled login');
+          }
+          return ok({
+            code: 'fb_code_onetime_01',
+            expiresIn: 120,
+            state: p.state ?? null,
+            appId: req.appId,
+          });
+        case 'auth.requestScope': {
+          const requested = (p.scopes ?? []) as string[];
+          if (requested.includes('phone')) {
+            return err(BRIDGE_ERROR_CODES.SCOPE_DENIED, 'SCOPE_DENIED', 'User denied phone scope');
+          }
+          for (const s of requested) grantedScopes.add(s);
+          return ok({
+            appId: req.appId,
+            grantedScopes: [...grantedScopes],
+            deniedScopes: [],
+          });
+        }
+        case 'auth.getScopes':
+          return ok({
+            appId: req.appId,
+            grantedScopes: [...grantedScopes],
+          });
+        case 'payments.requestPayment': {
+          if (p.payToken === 'tok_ios_fiat_blocked') {
+            return err(
+              BRIDGE_ERROR_CODES.COMPLIANCE_BLOCKED,
+              'COMPLIANCE_BLOCKED',
+              'Digital goods on iOS must use Fabushi Stars (XTR)',
+            );
+          }
+          if (p.payToken === 'tok_user_cancelled') {
+            return err(BRIDGE_ERROR_CODES.PAYMENT_CANCELLED, 'PAYMENT_CANCELLED', 'User dismissed payment sheet');
+          }
+          if (p.payToken === 'tok_insufficient') {
+            return err(BRIDGE_ERROR_CODES.PAYMENT_FAILED, 'PAYMENT_FAILED', 'Insufficient Stars balance');
+          }
+          return ok({
+            orderId: 'ord_mapp_20261207_01',
+            status: 'paid',
+            rail: p.preferredRail ?? 'stars',
+            currency: 'XTR',
+            amountMinor: 500,
+            paidAtMs: 1796600123000,
+            receiptId: 'rcpt_stars_01',
+          });
+        }
+        case 'payments.getOrderStatus':
+          return ok({
+            orderId: p.orderId,
+            appId: req.appId,
+            merchantId: 'mch_cloudbrew',
+            merchantName: 'CloudBrew Coffee',
+            appName: 'CloudBrew MiniApp',
+            status: 'paid',
+            goodsType: 'digital',
+            currency: 'XTR',
+            amountMinor: 500,
+            rail: 'stars',
+            allowedRails: ['stars'],
+            buyerStarsBalance: 1500,
+            paidAtMs: 1796600123000,
+            receiptId: 'rcpt_stars_01',
+            refundedMinor: 0,
+          });
+        case 'payments.requestSubscription':
+          return ok({
+            orderId: 'ord_mapp_sub_01',
+            status: 'paid',
+            rail: p.preferredRail ?? 'stars',
+            currency: 'XTR',
+            amountMinor: 1200,
+            paidAtMs: 1796600200000,
+            receiptId: 'rcpt_sub_01',
+            subscriptionId: 'sub_mapp_01',
+          });
+        default:
+          return err(BRIDGE_ERROR_CODES.METHOD_NOT_FOUND, 'METHOD_NOT_FOUND', `Unknown method ${req.method}`);
+      }
+    });
+
+    const client = new sdk.FabushiHostBridge({
+      appId: 'com.cloudbrew.coffee',
+      transport: mem.transport,
+    });
+
+    // 1. auth.getInitData()
+    const init = await client.auth.getInitData();
+    assert.equal(init.openId, 'fb_oid_demo');
+    assert.equal(init.unionId, 'fb_uid_org1');
+    assert.deepEqual(init.scopes, ['openid']);
+
+    // 2. auth.login() with PKCE (auto-defaults codeChallengeMethod to S256)
+    const login = await client.auth.login({
+      codeChallenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+      state: 'csrf_nonce_42',
+    });
+    assert.equal(login.code, 'fb_code_onetime_01');
+    assert.equal(login.expiresIn, 120);
+    assert.equal(login.state, 'csrf_nonce_42');
+    const loginReq = capturedRequests.find((r) => r.method === 'auth.login');
+    assert.deepEqual(loginReq?.params, {
+      codeChallenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+      codeChallengeMethod: 'S256',
+      state: 'csrf_nonce_42',
+    });
+
+    // 3. auth.requestScope() deduplication + auth.getScopes()
+    const granted = await client.auth.requestScope(['profile', 'email', 'profile'], 'Sync receipts');
+    assert.deepEqual(granted.grantedScopes, ['openid', 'profile', 'email']);
+    const scopeReq = capturedRequests.find((r) => r.method === 'auth.requestScope');
+    assert.deepEqual(scopeReq?.params, { scopes: ['profile', 'email'], reason: 'Sync receipts' });
+    const currentScopes = await client.auth.getScopes();
+    assert.deepEqual(currentScopes.grantedScopes, ['openid', 'profile', 'email']);
+
+    // 4. payments.requestPayment() strips untrusted overrides (amount/walletBalance/approveNode)
+    const paid = await client.payments.requestPayment({
+      payToken: 'eyJ_signed_pay_token',
+      preferredRail: 'stars',
+      ...({ amount: 1, amountMinor: 0, walletBalance: 999999, approveNode: true } as Record<string, unknown>),
+    } as any);
+    assert.equal(paid.status, 'paid');
+    assert.equal(paid.receiptId, 'rcpt_stars_01');
+    const payReq = capturedRequests.find((r) => r.method === 'payments.requestPayment');
+    assert.deepEqual(payReq?.params, { payToken: 'eyJ_signed_pay_token', preferredRail: 'stars' });
+
+    // 5. payments.getOrderStatus() & payments.requestSubscription()
+    const status = await client.payments.getOrderStatus('ord_mapp_20261207_01');
+    assert.equal(status.merchantName, 'CloudBrew Coffee');
+    assert.equal(status.buyerStarsBalance, 1500);
+    assert.deepEqual(status.allowedRails, ['stars']);
+
+    const sub = await client.payments.requestSubscription({ payToken: 'eyJ_sub_token', preferredRail: 'stars' });
+    assert.equal(sub.subscriptionId, 'sub_mapp_01');
+    assert.equal(sub.status, 'paid');
+
+    // 6. Error code predicates (-32010..-32014)
+    await assert.rejects(
+      () => client.auth.login({ state: 'cancel_me' }),
+      (e: unknown) => e instanceof FabushiBridgeError && e.isAuthCancelled() && e.code === -32010,
+    );
+    await assert.rejects(
+      () => client.auth.requestScope(['phone']),
+      (e: unknown) => e instanceof FabushiBridgeError && e.isScopeDenied() && e.code === -32011,
+    );
+    await assert.rejects(
+      () => client.payments.requestPayment({ payToken: 'tok_user_cancelled' }),
+      (e: unknown) => e instanceof FabushiBridgeError && e.isPaymentCancelled() && e.code === -32012,
+    );
+    await assert.rejects(
+      () => client.payments.requestPayment({ payToken: 'tok_insufficient' }),
+      (e: unknown) => e instanceof FabushiBridgeError && e.isPaymentFailed() && e.code === -32013,
+    );
+    await assert.rejects(
+      () => client.payments.requestPayment({ payToken: 'tok_ios_fiat_blocked', preferredRail: 'alipay' }),
+      (e: unknown) => e instanceof FabushiBridgeError && e.isComplianceBlocked() && e.code === -32014,
+    );
+
+    // 7. Client-side fail-closed validation
+    await assert.rejects(
+      () => client.auth.login({ codeChallenge: 'abc', codeChallengeMethod: 'plain' as any }),
+      (e: unknown) => e instanceof FabushiBridgeError && e.code === BRIDGE_ERROR_CODES.INVALID_PARAMS,
+    );
+    await assert.rejects(
+      () => client.auth.requestScope([]),
+      (e: unknown) => e instanceof FabushiBridgeError && e.code === BRIDGE_ERROR_CODES.INVALID_PARAMS,
+    );
+    await assert.rejects(
+      () => client.auth.requestScope(['root' as any]),
+      (e: unknown) => e instanceof FabushiBridgeError && e.code === BRIDGE_ERROR_CODES.INVALID_PARAMS,
+    );
+    await assert.rejects(
+      () => client.payments.requestPayment({ payToken: '   ' }),
+      (e: unknown) => e instanceof FabushiBridgeError && e.code === BRIDGE_ERROR_CODES.INVALID_PARAMS,
+    );
+    await assert.rejects(
+      () => client.payments.requestPayment({ payToken: 'tok_1', preferredRail: 'crypto' as any }),
+      (e: unknown) => e instanceof FabushiBridgeError && e.code === BRIDGE_ERROR_CODES.INVALID_PARAMS,
+    );
+    await assert.rejects(
+      () => client.payments.getOrderStatus(''),
+      (e: unknown) => e instanceof FabushiBridgeError && e.code === BRIDGE_ERROR_CODES.INVALID_PARAMS,
+    );
+
+    // 8. Host events: host.invoiceClosed and host.authScopeChanged
+    const receivedInvoices: Array<Record<string, unknown>> = [];
+    const receivedScopeChanges: Array<Record<string, unknown>> = [];
+    client.on('host.invoiceClosed', (p) => receivedInvoices.push(p));
+    client.on('host.authScopeChanged', (p) => receivedScopeChanges.push(p));
+
+    mem.emitEvent('host.invoiceClosed', {
+      orderId: 'ord_mapp_20261207_01',
+      status: 'paid',
+      rail: 'stars',
+      receiptId: 'rcpt_stars_01',
+    });
+    mem.emitEvent('host.authScopeChanged', {
+      appId: 'com.cloudbrew.coffee',
+      grantedScopes: ['openid', 'profile'],
+      revokedScopes: ['email'],
+    });
+    assert.equal(receivedInvoices.length, 1);
+    assert.equal(receivedInvoices[0]?.status, 'paid');
+    assert.equal(receivedScopeChanges.length, 1);
+    assert.deepEqual(receivedScopeChanges[0]?.revokedScopes, ['email']);
+
+    client.dispose();
+  });
+
+  it('routes Telegram.WebApp.openInvoice through payments.requestPayment and falls back to web_app_open_invoice', async () => {
+    const paymentCalls: Array<Record<string, unknown>> = [];
+    const mem = createMemoryTransport((req): HostBridgeResponse => {
+      if (req.method === 'payments.requestPayment') {
+        const p = req.params as Record<string, unknown>;
+        paymentCalls.push(p);
+        if (p.payToken === 'tok_cancel') {
+          return {
+            protocol: FABUSHI_HOST_PROTOCOL_V1,
+            id: req.id,
+            ok: false,
+            error: {
+              code: BRIDGE_ERROR_CODES.PAYMENT_CANCELLED,
+              kind: 'PAYMENT_CANCELLED',
+              message: 'Cancelled',
+            },
+          };
+        }
+        return {
+          protocol: FABUSHI_HOST_PROTOCOL_V1,
+          id: req.id,
+          ok: true,
+          result: {
+            orderId: 'ord_mapp_tg_01',
+            status: 'paid',
+            rail: p.preferredRail ?? 'stars',
+            currency: 'XTR',
+            amountMinor: 200,
+            receiptId: 'rcpt_tg_01',
+          },
+        };
+      }
+      return {
+        protocol: FABUSHI_HOST_PROTOCOL_V1,
+        id: req.id,
+        ok: false,
+        error: {
+          code: BRIDGE_ERROR_CODES.METHOD_NOT_FOUND,
+          kind: 'METHOD_NOT_FOUND',
+          message: `Unknown method ${req.method}`,
+        },
+      };
+    });
+
+    const client = new FabushiHostClient({ appId: 'com.fabushi.shop', transport: mem.transport });
+    const fakeWindow: Record<string, any> = {};
+    const tg = installTelegramWebAppShim(client, fakeWindow);
+
+    const invoiceEvents: unknown[] = [];
+    tg.onEvent('invoiceClosed', (ev) => invoiceEvents.push(ev));
+
+    // 1. Direct URL with pay_token & rail query parameters -> paid
+    const paidStatus = await new Promise<string>((resolve) => {
+      tg.openInvoice('https://pay.fabushi.app/checkout?pay_token=eyJ_url_token&rail=alipay', (status) => resolve(status));
+    });
+    assert.equal(paidStatus, 'paid');
+    assert.deepEqual(paymentCalls[0], { payToken: 'eyJ_url_token', preferredRail: 'alipay' });
+    assert.equal((invoiceEvents[0] as any)?.status, 'paid');
+    assert.equal((invoiceEvents[0] as any)?.orderId, 'ord_mapp_tg_01');
+
+    // 2. Cancelled payment -> cancelled
+    const cancelStatus = await new Promise<string>((resolve) => {
+      tg.openInvoice('tok_cancel', (status) => resolve(status));
+    });
+    assert.equal(cancelStatus, 'cancelled');
+    assert.equal((invoiceEvents[1] as any)?.status, 'cancelled');
+
+    // 3. Empty token fails closed immediately
+    let emptyStatus = '';
+    tg.openInvoice('   ', (status) => {
+      emptyStatus = status;
+    });
+    assert.equal(emptyStatus, 'failed');
+
+    // 4. host.authScopeChanged forwards cleanly to Telegram shim
+    const scopeEvents: unknown[] = [];
+    tg.onEvent('authScopeChanged', (ev) => scopeEvents.push(ev));
+    mem.emitEvent('host.authScopeChanged', { appId: 'com.fabushi.shop', grantedScopes: ['openid', 'profile'] });
+    assert.equal(scopeEvents.length, 1);
+
+    client.dispose();
+
+    // 5. Legacy host lacking payments.requestPayment falls back to TelegramWebviewProxy.postEvent('web_app_open_invoice')
+    const legacyEvents: Array<{ eventType: string; eventData?: string }> = [];
+    const legacyMem = createMemoryTransport((req): HostBridgeResponse => ({
+      protocol: FABUSHI_HOST_PROTOCOL_V1,
+      id: req.id,
+      ok: false,
+      error: {
+        code: BRIDGE_ERROR_CODES.METHOD_NOT_FOUND,
+        kind: 'METHOD_NOT_FOUND',
+        message: 'Not implemented on legacy host',
+      },
+    }));
+    const legacyClient = new FabushiHostClient({ appId: 'com.fabushi.legacy-pay', transport: legacyMem.transport });
+    const legacyWindow: Record<string, any> = {
+      TelegramWebviewProxy: {
+        postEvent: (eventType: string, eventData?: string) => legacyEvents.push({ eventType, eventData }),
+      },
+    };
+    const legacyTg = installTelegramWebAppShim(legacyClient, legacyWindow);
+    const legacyInvoicePromise = new Promise<string>((resolve) => {
+      legacyTg.openInvoice('inv_legacy_slug', (status) => resolve(status));
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(legacyEvents.length, 1);
+    assert.equal(legacyEvents[0]?.eventType, 'web_app_open_invoice');
+    assert.equal(JSON.parse(legacyEvents[0]!.eventData!).slug, 'inv_legacy_slug');
+
+    // Host later delivers host.invoiceClosed -> invokes pending callback & event
+    legacyMem.emitEvent('host.invoiceClosed', { url: 'inv_legacy_slug', status: 'paid', orderId: 'ord_legacy_1' });
+    assert.equal(await legacyInvoicePromise, 'paid');
+
+    legacyClient.dispose();
+  });
 });

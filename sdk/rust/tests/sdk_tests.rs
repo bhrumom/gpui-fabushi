@@ -249,3 +249,191 @@ fn declarative_ui_builder_and_wasm_router_work_end_to_end() {
     assert_eq!(inv_ev["ok"], true);
     assert_eq!(inv_ev["result"]["acknowledged"], true);
 }
+
+#[test]
+fn identity_and_payment_capabilities_validate_and_trigger_permission_diff() {
+    assert_eq!(CANONICAL_APP_CAPABILITIES.len(), 26);
+    for cap in [
+        "identity.read",
+        "identity.profile",
+        "identity.email",
+        "identity.phone",
+        "payments",
+    ] {
+        assert!(
+            is_canonical_capability(cap),
+            "expected canonical capability {cap}"
+        );
+    }
+    assert!(is_high_risk_capability("payments"));
+    assert!(is_high_risk_capability("identity.email"));
+    assert!(is_high_risk_capability("identity.phone"));
+    assert!(!is_high_risk_capability("identity.profile"));
+
+    let v1 = ManifestBuilder::new("com.example.shop", "shop", "Shop", "1.0.0")
+        .description("Shop v1")
+        .require_capability("identity.read")
+        .build_validated()
+        .expect("v1 valid");
+
+    let v2 = ManifestBuilder::new("com.example.shop", "shop", "Shop", "1.1.0")
+        .description("Shop with identity scopes and payments")
+        .require_capability("identity.read")
+        .require_capability("identity.profile")
+        .require_capability("payments")
+        .optional_capability("identity.email")
+        .optional_capability("identity.phone")
+        .build_validated()
+        .expect("v2 valid");
+
+    let diff = compute_permission_diff(&v1, &v2);
+    assert!(diff.requires_user_approval);
+    assert_eq!(diff.added_required, vec!["identity.profile", "payments"]);
+    assert_eq!(diff.added_optional, vec!["identity.email", "identity.phone"]);
+}
+
+#[test]
+fn auth_and_payments_bridge_rpc_builders_error_codes_and_codecs_roundtrip() {
+    let error_cases = [
+        (HostErrorCode::AuthCancelled, -32010, "AUTH_CANCELLED"),
+        (HostErrorCode::ScopeDenied, -32011, "SCOPE_DENIED"),
+        (HostErrorCode::PaymentCancelled, -32012, "PAYMENT_CANCELLED"),
+        (HostErrorCode::PaymentFailed, -32013, "PAYMENT_FAILED"),
+        (HostErrorCode::ComplianceBlocked, -32014, "COMPLIANCE_BLOCKED"),
+    ];
+    for (variant, expected_code, expected_kind) in error_cases {
+        assert_eq!(variant.code(), expected_code);
+        assert_eq!(variant.kind(), expected_kind);
+        assert_eq!(HostErrorCode::from_code(expected_code), Some(variant));
+    }
+
+    assert_eq!(EVENT_HOST_INVOICE_CLOSED, "host.invoiceClosed");
+    assert_eq!(EVENT_HOST_AUTH_SCOPE_CHANGED, "host.authScopeChanged");
+    assert_eq!(MiniAppAuthScope::WriteToPm.as_str(), "write_to_pm");
+    assert_eq!(MiniAppPaymentRail::Alipay.as_str(), "alipay");
+    assert_eq!(MiniAppGoodsType::Digital.as_str(), "digital");
+    assert_eq!(MiniAppOrderStatus::PartiallyRefunded.as_str(), "partially_refunded");
+
+    let mut rpc = HostRpcBuilder::new("com.cloudbrew.coffee");
+
+    let req_init = rpc.auth_get_init_data();
+    assert_eq!(req_init.method, "auth.getInitData");
+    assert_eq!(req_init.params, json!({}));
+
+    let req_login = rpc.auth_login(&AuthLoginParams {
+        code_challenge: Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".to_string()),
+        code_challenge_method: None,
+        state: Some("csrf_42".to_string()),
+    });
+    assert_eq!(req_login.method, "auth.login");
+    assert_eq!(
+        req_login.params,
+        json!({
+            "codeChallenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            "codeChallengeMethod": "S256",
+            "state": "csrf_42"
+        })
+    );
+
+    let req_scope = rpc.auth_request_scope(&["profile", "email"], Some("Receipt delivery"));
+    assert_eq!(req_scope.method, "auth.requestScope");
+    assert_eq!(
+        req_scope.params,
+        json!({ "scopes": ["profile", "email"], "reason": "Receipt delivery" })
+    );
+
+    let req_get_scopes = rpc.auth_get_scopes();
+    assert_eq!(req_get_scopes.method, "auth.getScopes");
+
+    let req_pay = rpc.payments_request_payment("eyJ_pay_tok", Some(MiniAppPaymentRail::Stars));
+    assert_eq!(req_pay.method, "payments.requestPayment");
+    assert_eq!(
+        req_pay.params,
+        json!({ "payToken": "eyJ_pay_tok", "preferredRail": "stars" })
+    );
+
+    let req_status = rpc.payments_get_order_status("ord_mapp_01");
+    assert_eq!(req_status.method, "payments.getOrderStatus");
+    assert_eq!(req_status.params, json!({ "orderId": "ord_mapp_01" }));
+
+    let req_sub = rpc.payments_request_subscription("eyJ_sub_tok", None);
+    assert_eq!(req_sub.method, "payments.requestSubscription");
+    assert_eq!(req_sub.params, json!({ "payToken": "eyJ_sub_tok" }));
+
+    // Verify camelCase and snake_case response deserialization parity.
+    let init_res: AuthInitDataResult = serde_json::from_value(json!({
+        "init_data": "auth_date=1796600000&hash=deadbeef",
+        "id_token": "eyJ.id.sig",
+        "open_id": "fb_oid_123",
+        "union_id": "fb_uid_org",
+        "app_id": "com.cloudbrew.coffee",
+        "auth_date": 1796600000,
+        "expires_at": 1796600300,
+        "scopes": ["openid", "profile"]
+    }))
+    .unwrap();
+    assert_eq!(init_res.open_id, "fb_oid_123");
+    assert_eq!(init_res.union_id.as_deref(), Some("fb_uid_org"));
+
+    let login_res: AuthLoginResult = serde_json::from_value(json!({
+        "code": "fb_code_once",
+        "expiresIn": 120,
+        "state": "csrf_42",
+        "appId": "com.cloudbrew.coffee"
+    }))
+    .unwrap();
+    assert_eq!(login_res.code, "fb_code_once");
+    assert_eq!(login_res.expires_in, 120);
+
+    let scopes_res: AuthScopesResult = serde_json::from_value(json!({
+        "appId": "com.cloudbrew.coffee",
+        "grantedScopes": ["openid", "profile"],
+        "deniedScopes": ["phone"]
+    }))
+    .unwrap();
+    assert_eq!(scopes_res.granted_scopes, vec!["openid", "profile"]);
+    assert_eq!(scopes_res.denied_scopes, vec!["phone"]);
+
+    let pay_res: PaymentOrderResult = serde_json::from_value(json!({
+        "orderId": "ord_mapp_01",
+        "status": "paid",
+        "rail": "stars",
+        "currency": "XTR",
+        "amountMinor": 500,
+        "paidAtMs": 1796600123000_i64,
+        "receiptId": "rcpt_01"
+    }))
+    .unwrap();
+    assert_eq!(pay_res.order_id, "ord_mapp_01");
+    assert_eq!(pay_res.amount_minor, 500);
+
+    let status_res: PaymentOrderStatusResult = serde_json::from_value(json!({
+        "order_id": "ord_mapp_01",
+        "merchant_name": "CloudBrew",
+        "status": "paid",
+        "goods_type": "digital",
+        "currency": "XTR",
+        "amount_minor": 500,
+        "allowed_rails": ["stars"],
+        "buyer_stars_balance": 1500
+    }))
+    .unwrap();
+    assert_eq!(status_res.merchant_name.as_deref(), Some("CloudBrew"));
+    assert_eq!(status_res.allowed_rails, vec!["stars"]);
+
+    let inv_evt: InvoiceClosedEventPayload = serde_json::from_value(json!({
+        "orderId": "ord_mapp_01",
+        "status": "paid",
+        "rail": "stars"
+    }))
+    .unwrap();
+    assert_eq!(inv_evt.status, "paid");
+
+    let scope_evt: AuthScopeChangedEventPayload = serde_json::from_value(json!({
+        "appId": "com.cloudbrew.coffee",
+        "grantedScopes": ["openid", "profile"],
+        "revokedScopes": ["email"]
+    }))
+    .unwrap();
+    assert_eq!(scope_evt.revoked_scopes, vec!["email"]);
+}

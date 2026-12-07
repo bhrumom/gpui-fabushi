@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bot_browser::{BrowserHostFacts, HostFactsCollector};
 use fabushi_harness::apps::{
     HostBridgeResponse, HostShellAction, HostedWebBridgeMode, HostedWebOwnershipMode,
-    InstallerError, RPC_ERR_INVALID_REQUEST, RPC_ERR_OFFLINE_UNAVAILABLE,
+    InstallerError, RPC_ERR_APPROVAL_REQUIRED, RPC_ERR_INVALID_REQUEST, RPC_ERR_OFFLINE_UNAVAILABLE,
 };
 use gpui::{Bounds, Context, Pixels, RenderImage, Window};
 use gpui_telegram_proto::miniapp_contracts::{
@@ -18,8 +18,9 @@ use gpui_telegram_proto::miniapp_contracts::{
 };
 
 use super::fapp_host::{
-    DesktopFappHost, DesktopFappLaunchSpec, DesktopHostedLaunchPlan, is_fabushi_app_uri,
-    parse_desktop_fapp_uri, set_active_desktop_fapp_host,
+    DesktopFappHost, DesktopFappLaunchSpec, DesktopHostedLaunchPlan,
+    extract_order_id_from_pay_token, is_fabushi_app_uri, parse_desktop_fapp_uri,
+    parse_invoice_url_or_token, set_active_desktop_fapp_host,
 };
 #[cfg(target_os = "macos")]
 use gpui::{AsyncApp, WeakEntity};
@@ -544,6 +545,10 @@ pub struct BotAttachWebView {
     pub fapp_host: Option<Arc<DesktopFappHost>>,
     /// Latest `fabushi.host.v1` JSON-RPC response dispatched by this view (inspectable in headless tests).
     pub last_fapp_rpc_response: Option<HostBridgeResponse>,
+    /// Latest `invoice_closed` / `host.invoiceClosed` payload emitted back to the loaded MiniApp.
+    pub last_invoice_closed_event: Option<serde_json::Value>,
+    /// Bounded ring buffer of recent `fabushi.host.v1` host events emitted back to this WebView.
+    pub last_fapp_host_events: VecDeque<(String, serde_json::Value)>,
     /// Set when the embedded native `WKWebView` claims macOS `firstResponder` via click/focus so
     /// `AppShell` cleanly blurs GPUI inline text inputs (composer/search) without stealing focus back.
     pub pending_native_focus_claim: bool,
@@ -689,6 +694,8 @@ impl BotAttachWebView {
             paired_fapp_installed: false,
             fapp_host: None,
             last_fapp_rpc_response: None,
+            last_invoice_closed_event: None,
+            last_fapp_host_events: VecDeque::new(),
             pending_native_focus_claim: false,
             hosted_url_mode: false,
             bridge_injection: HostedWebBridgeMode::None,
@@ -1152,6 +1159,7 @@ impl BotAttachWebView {
         // Always drain shell actions so a failed RPC never leaves stale side effects queued,
         // but strictly gate native shell side effects on `resp.ok == true && action.app_id == app_id`.
         let actions = host.drain_shell_actions();
+        let mut deferred_to_native_modal = false;
         if resp.ok {
             for action in actions {
                 if action.app_id == app_id {
@@ -1159,16 +1167,287 @@ impl BotAttachWebView {
                 }
             }
             self.sync_webmcp_tools_after_fapp_rpc(&app_id, request_json, &resp);
+            self.emit_post_rpc_auth_payment_events(&app_id, request_json, &resp);
+        } else {
+            deferred_to_native_modal =
+                self.maybe_enqueue_auth_payment_modal_action(&app_id, request_json, &resp);
         }
         self.last_fapp_rpc_response = Some(resp.clone());
 
+        #[cfg(target_os = "macos")]
+        if !deferred_to_native_modal {
+            if let Some(ref wv) = self.macos_webview {
+                if let Ok(resp_json) = serde_json::to_string(&resp) {
+                    wv.dispatch_fabushi_host_response(&resp_json);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = deferred_to_native_modal;
+        resp
+    }
+
+    /// Delivers a deferred `fabushi.host.v1` JSON-RPC response (e.g. after the user confirms or
+    /// cancels the Native Auth Scope Consent modal or Native Payment Sheet) back to the WebView.
+    pub fn deliver_fapp_rpc_response(&mut self, resp: HostBridgeResponse) {
+        self.last_fapp_rpc_response = Some(resp.clone());
+        if !self.should_inject_webview_bridge() {
+            return;
+        }
         #[cfg(target_os = "macos")]
         if let Some(ref wv) = self.macos_webview {
             if let Ok(resp_json) = serde_json::to_string(&resp) {
                 wv.dispatch_fabushi_host_response(&resp_json);
             }
         }
-        resp
+    }
+
+    /// Emits a `fabushi.host.v1` host event into the attached WebView and records it in
+    /// [`Self::last_fapp_host_events`] for deterministic inspection.
+    pub fn emit_fapp_host_event(&mut self, event_name: &str, payload: &serde_json::Value) {
+        if !self.should_inject_webview_bridge() {
+            return;
+        }
+        if self.last_fapp_host_events.len() >= 16 {
+            self.last_fapp_host_events.pop_front();
+        }
+        self.last_fapp_host_events
+            .push_back((event_name.to_string(), payload.clone()));
+        #[cfg(target_os = "macos")]
+        if let Some(ref wv) = self.macos_webview {
+            wv.dispatch_fabushi_host_event(event_name, payload);
+        }
+    }
+
+    /// Emits both Telegram WebApp compat `invoice_closed` and `fabushi.host.v1` `host.invoiceClosed`
+    /// back into the MiniApp WebView when the Native Payment Sheet settles, fails, or is cancelled.
+    pub fn emit_invoice_closed(
+        &mut self,
+        raw_url: Option<&str>,
+        order_id: Option<&str>,
+        status: &str,
+        rail: Option<&str>,
+        receipt_id: Option<&str>,
+    ) {
+        let mut tg_obj = serde_json::Map::new();
+        tg_obj.insert("status".to_string(), serde_json::json!(status));
+        if let Some(u) = raw_url.map(str::trim).filter(|s| !s.is_empty()) {
+            tg_obj.insert("url".to_string(), serde_json::json!(u));
+            tg_obj.insert("slug".to_string(), serde_json::json!(u));
+        }
+        if let Some(oid) = order_id.map(str::trim).filter(|s| !s.is_empty()) {
+            tg_obj.insert("order_id".to_string(), serde_json::json!(oid));
+        }
+        if let Some(r) = rail.map(str::trim).filter(|s| !s.is_empty()) {
+            tg_obj.insert("rail".to_string(), serde_json::json!(r));
+        }
+        if let Some(rcpt) = receipt_id.map(str::trim).filter(|s| !s.is_empty()) {
+            tg_obj.insert("receipt_id".to_string(), serde_json::json!(rcpt));
+        }
+        let tg_payload = serde_json::Value::Object(tg_obj);
+        self.dispatch_js_event("invoice_closed", &tg_payload.to_string());
+
+        let mut host_obj = serde_json::Map::new();
+        host_obj.insert("status".to_string(), serde_json::json!(status));
+        if let Some(u) = raw_url.map(str::trim).filter(|s| !s.is_empty()) {
+            host_obj.insert("url".to_string(), serde_json::json!(u));
+            host_obj.insert("slug".to_string(), serde_json::json!(u));
+        }
+        if let Some(oid) = order_id.map(str::trim).filter(|s| !s.is_empty()) {
+            host_obj.insert("orderId".to_string(), serde_json::json!(oid));
+        }
+        if let Some(r) = rail.map(str::trim).filter(|s| !s.is_empty()) {
+            host_obj.insert("rail".to_string(), serde_json::json!(r));
+        }
+        if let Some(rcpt) = receipt_id.map(str::trim).filter(|s| !s.is_empty()) {
+            host_obj.insert("receiptId".to_string(), serde_json::json!(rcpt));
+        }
+        let host_payload = serde_json::Value::Object(host_obj);
+        self.last_invoice_closed_event = Some(host_payload.clone());
+        self.emit_fapp_host_event("host.invoiceClosed", &host_payload);
+    }
+
+    /// Emits `host.authScopeChanged` into the MiniApp WebView when scopes are granted or revoked.
+    pub fn emit_auth_scope_changed(
+        &mut self,
+        app_id: &str,
+        granted_scopes: &[String],
+        revoked_scopes: &[String],
+    ) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("appId".to_string(), serde_json::json!(app_id));
+        obj.insert(
+            "grantedScopes".to_string(),
+            serde_json::json!(granted_scopes),
+        );
+        if !revoked_scopes.is_empty() {
+            obj.insert(
+                "revokedScopes".to_string(),
+                serde_json::json!(revoked_scopes),
+            );
+        }
+        self.emit_fapp_host_event("host.authScopeChanged", &serde_json::Value::Object(obj));
+    }
+
+    fn emit_post_rpc_auth_payment_events(
+        &mut self,
+        app_id: &str,
+        request_json: &str,
+        resp: &HostBridgeResponse,
+    ) {
+        let Ok(req_val) = serde_json::from_str::<serde_json::Value>(request_json) else {
+            return;
+        };
+        let method = req_val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "auth.requestScope" => {
+                if let Some(granted) = resp
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.get("grantedScopes"))
+                    .and_then(|v| v.as_array())
+                {
+                    let scopes: Vec<String> = granted
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    self.emit_auth_scope_changed(app_id, &scopes, &[]);
+                }
+            }
+            "payments.requestPayment" | "payments.requestSubscription" => {
+                if let Some(res) = resp.result.as_ref() {
+                    let status = res
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pending");
+                    let order_id = res.get("orderId").and_then(|v| v.as_str());
+                    let rail = res.get("rail").and_then(|v| v.as_str());
+                    let receipt_id = res.get("receiptId").and_then(|v| v.as_str());
+                    if status == "paid" {
+                        self.emit_invoice_closed(None, order_id, "paid", rail, receipt_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn maybe_enqueue_auth_payment_modal_action(
+        &mut self,
+        app_id: &str,
+        request_json: &str,
+        resp: &HostBridgeResponse,
+    ) -> bool {
+        let Some(ref err) = resp.error else {
+            return false;
+        };
+        if err.code != RPC_ERR_APPROVAL_REQUIRED || err.kind != "APPROVAL_REQUIRED" {
+            return false;
+        }
+        let Some(details) = err.details.as_ref() else {
+            return false;
+        };
+        let rpc_method = details
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let app_name = if self.ui_schema.title.trim().is_empty() {
+            app_id.to_string()
+        } else {
+            self.ui_schema.title.clone()
+        };
+        match rpc_method {
+            "auth.requestScope" => {
+                let scopes: Vec<String> = details
+                    .get("scopes")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let high_risk: Vec<String> = details
+                    .get("highRiskScopes")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let approval_hash = details
+                    .get("approvalHash")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let reason = serde_json::from_str::<serde_json::Value>(request_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("params")
+                            .and_then(|p| p.get("reason"))
+                            .and_then(|r| r.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    });
+                self.pending_actions
+                    .push_back(BotWebViewPendingAction::FappShellAction(HostShellAction {
+                        app_id: app_id.to_string(),
+                        method: "host.openAuthScopeConsent".to_string(),
+                        payload: serde_json::json!({
+                            "requestId": resp.id,
+                            "appId": app_id,
+                            "appName": app_name,
+                            "scopes": scopes,
+                            "highRiskScopes": high_risk,
+                            "reason": reason,
+                            "approvalHash": approval_hash,
+                        }),
+                    }));
+                true
+            }
+            "payments.requestPayment" | "payments.requestSubscription" => {
+                let Some(pay_token) = details
+                    .get("payToken")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                let preferred_rail = details
+                    .get("preferredRail")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let approval_hash = details
+                    .get("approvalHash")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let order_id = extract_order_id_from_pay_token(pay_token).unwrap_or_default();
+                self.pending_actions
+                    .push_back(BotWebViewPendingAction::FappShellAction(HostShellAction {
+                        app_id: app_id.to_string(),
+                        method: "host.openPaymentSheet".to_string(),
+                        payload: serde_json::json!({
+                            "requestId": resp.id,
+                            "rpcMethod": rpc_method,
+                            "appId": app_id,
+                            "appName": app_name,
+                            "payToken": pay_token,
+                            "orderId": order_id,
+                            "preferredRail": preferred_rail,
+                            "approvalHash": approval_hash,
+                            "isSubscription": rpc_method == "payments.requestSubscription",
+                        }),
+                    }));
+                true
+            }
+            _ => false,
+        }
     }
 
     fn sync_webmcp_tools_after_fapp_rpc(
@@ -3660,6 +3939,63 @@ impl BotAttachWebView {
                             path_full.to_string(),
                         ));
                 }
+            }
+            "web_app_open_invoice" => {
+                let raw_invoice = parsed
+                    .get("url")
+                    .or_else(|| parsed.get("slug"))
+                    .or_else(|| parsed.get("pay_token"))
+                    .or_else(|| parsed.get("payToken"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if self
+                    .fapp_host
+                    .as_ref()
+                    .is_some_and(|h| h.is_offline_mode())
+                {
+                    self.emit_invoice_closed(Some(raw_invoice), None, "failed", None, None);
+                    return;
+                }
+                let Ok(target) = parse_invoice_url_or_token(raw_invoice) else {
+                    self.emit_invoice_closed(Some(raw_invoice), None, "failed", None, None);
+                    return;
+                };
+                let app_id = self
+                    .active_fapp_id
+                    .clone()
+                    .or_else(|| self.app_id.clone())
+                    .unwrap_or_default();
+                let app_name = if self.ui_schema.title.trim().is_empty() {
+                    if app_id.is_empty() {
+                        self.current_short_name()
+                    } else {
+                        app_id.clone()
+                    }
+                } else {
+                    self.ui_schema.title.clone()
+                };
+                let preferred_rail = target.preferred_rail.or_else(|| {
+                    parsed
+                        .get("preferred_rail")
+                        .or_else(|| parsed.get("preferredRail"))
+                        .or_else(|| parsed.get("rail"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                });
+                self.pending_actions
+                    .push_back(BotWebViewPendingAction::FappShellAction(HostShellAction {
+                        app_id,
+                        method: "host.openInvoice".to_string(),
+                        payload: serde_json::json!({
+                            "rawUrl": target.raw_input,
+                            "payToken": target.pay_token,
+                            "orderId": target.order_id,
+                            "preferredRail": preferred_rail,
+                            "appName": app_name,
+                        }),
+                    }));
             }
             "web_app_open_popup" => {
                 let title = parsed

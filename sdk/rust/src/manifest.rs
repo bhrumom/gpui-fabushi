@@ -10,8 +10,11 @@ use serde_json::Value;
 use crate::{APP_SCHEMA_V1, HOST_API_V1};
 
 /// Canonical deny-by-default capability identifiers locked in `fabushi.app/v1`.
-pub const CANONICAL_CAPABILITIES: [&str; 23] = [
+pub const CANONICAL_CAPABILITIES: [&str; 26] = [
     "identity.read",
+    "identity.profile",
+    "identity.email",
+    "identity.phone",
     "theme.read",
     "ui.toast",
     "ui.modal",
@@ -34,6 +37,19 @@ pub const CANONICAL_CAPABILITIES: [&str; 23] = [
     "media.microphone",
     "device.location",
     "payments",
+];
+
+/// Alias matching `fabushi_harness::apps::manifest::CANONICAL_APP_CAPABILITIES`.
+pub const CANONICAL_APP_CAPABILITIES: &[&str] = &CANONICAL_CAPABILITIES;
+
+/// High-risk capabilities requiring value-bound `ApproveOnce` confirmation on sensitive invocations.
+pub const HIGH_RISK_CAPABILITIES: [&str; 6] = [
+    "payments",
+    "identity.email",
+    "identity.phone",
+    "chat.sendMessage",
+    "workflow.trigger",
+    "ui.openExternal",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -465,6 +481,10 @@ pub fn is_valid_semver(version: &str) -> bool {
 
 pub fn is_canonical_capability(cap: &str) -> bool {
     CANONICAL_CAPABILITIES.contains(&cap)
+}
+
+pub fn is_high_risk_capability(cap: &str) -> bool {
+    HIGH_RISK_CAPABILITIES.contains(&cap)
 }
 
 fn is_numeric_or_hex_label(label: &str) -> bool {

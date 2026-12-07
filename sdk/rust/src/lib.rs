@@ -21,15 +21,20 @@ pub const FAPP_MIME_TYPE: &str = "application/vnd.fabushi.app+zip";
 /// Convenience prelude exporting the most commonly used SDK types and builders.
 pub mod prelude {
     pub use crate::bridge::{
-        HostBridgeError, HostBridgeRequest, HostBridgeResponse, HostCapabilitiesSnapshot,
-        HostErrorCode, HostEvent, HostRpcBuilder,
+        AuthInitDataResult, AuthLoginParams, AuthLoginResult, AuthRequestScopeParams,
+        AuthScopeChangedEventPayload, AuthScopesResult, EVENT_HOST_AUTH_SCOPE_CHANGED,
+        EVENT_HOST_INVOICE_CLOSED, HostBridgeError, HostBridgeRequest, HostBridgeResponse,
+        HostCapabilitiesSnapshot, HostErrorCode, HostEvent, HostRpcBuilder,
+        InvoiceClosedEventPayload, MiniAppAuthScope, MiniAppGoodsType, MiniAppOrderStatus,
+        MiniAppPaymentRail, PaymentOrderResult, PaymentOrderStatusResult, RequestPaymentParams,
     };
     pub use crate::manifest::{
         AiToolSpec, AppAuthor, AppCapabilities, AppContributions, AppEntry, AppNetworkPolicy,
-        CompatConfig, ContextInspectorItem, FabushiAppManifest, FloatingPipConfig, HookRef,
-        ManifestBuilder, MessageCardItem, NavRailItem, PermissionDiffReport, Platform, SkillRef,
-        SlashCommandItem, TrustTier, TrustTierChange, WorkflowRef, compute_permission_diff,
-        validate_manifest,
+        CANONICAL_APP_CAPABILITIES, CANONICAL_CAPABILITIES, CompatConfig, ContextInspectorItem,
+        FabushiAppManifest, FloatingPipConfig, HIGH_RISK_CAPABILITIES, HookRef, ManifestBuilder,
+        MessageCardItem, NavRailItem, PermissionDiffReport, Platform, SkillRef, SlashCommandItem,
+        TrustTier, TrustTierChange, WorkflowRef, compute_permission_diff, is_canonical_capability,
+        is_high_risk_capability, validate_manifest,
     };
     pub use crate::ui::{ActionButton, ThemeParams, UiSchema, UiSchemaBuilder, UiWidget, WidgetKind};
     pub use crate::wasm_abi::{

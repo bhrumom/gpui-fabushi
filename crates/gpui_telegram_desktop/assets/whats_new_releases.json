@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.16.0",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.16.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面上线 Fabushi 小程序统一登录体系（MiniApp Login）：推出应用隔离 `openid` 与同主体开发者跨应用 `unionid` 派生（HMAC-SHA256）、ES256（P-256）JWT 签名 `initData` 与公开 `/.well-known/jwks.json` / `/.well-known/fabushi-miniapp-openid` 发现端点、一次性 `auth.login` + `code2session` 与 PKCE S256 校验，以及桌面端原生授权弹窗（Native Scope Consent）配合参数值绑定单次确认（`ApproveOnce`），彻底替代向第三方网页暴露宿主 IM Token。",
+            "全面上线小程序双轨统一支付与商户结算系统（Dual-Rail Payments）：支持虚拟数字商品「Fabushi Stars（`XTR`）」余额原子扣款结算，以及实体/服务/SaaS 商品「支付宝 / 微信支付 / Stripe」法币收银台；桌面端新增原生收银台（Native Payment Sheet）展示服务端权威订单摘要与值绑定 `ApproveOnce` 确认，服务端提供商家预下单与签名 `pay_token`、SSRF 安全防护的签名 `pre_checkout` 回调与异步商户 Webhook、完整商户余额账本 / 原路退款 / 提现接口，并按平台+商品类型强制执行 iOS App Store / Android Google Play 数字商品合规策略。",
+            "无缝兼容 `Telegram.WebApp.openInvoice` 与全栈开发者 SDK：桌面端自动将第三方 `web_app_open_invoice` 路由至原生收银台并回传 `invoice_closed` / `host.invoiceClosed` 事件；`@fabushi/app-sdk`（TypeScript）、`fabushi_app_sdk`（Rust）、UniFFI 移动端接口与《MiniApp AI 生态 SDK 文档》同步新增 `auth.*` / `payments.*` 类型安全接口与离线/在线双模支持。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面加固小程序身份与资金安全边界（Fail-Closed）：彻底移除第三方 WebApp 与 `/js/telegram-web-app.js` 中的 `window.__TG_AUTH_TOKEN__` 宿主凭证注入，强制 `initData` `auth_date` 新鲜度窗口防重放；拦截 LLM 工具入参伪造支付金额/授权字段或跳过原生收银台直接扣款；严格校验法币 Webhook 币种、通道与金额一致性（防跨币种或 `XTR` 错单结算），并在订单终态（`Closed`/`Expired`/`Refunded`）前置拦截 `/pay` 请求与消除单次审批凭证泄漏。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched Fabushi MiniApp Login: introduced per-app isolated `openid` and same-developer `unionid` derivation (HMAC-SHA256), ES256 (P-256) signed `initData` JWTs with `/.well-known/jwks.json` and `/.well-known/fabushi-miniapp-openid` discovery, one-time `auth.login` + `code2session` with PKCE S256 verification, and a desktop Native Scope Consent modal backed by value-bound single-use `ApproveOnce` grants.",
+            "Launched Fabushi MiniApp Dual-Rail Payments & Merchant Ledger: added atomic Fabushi Stars (`XTR`) balance checkout for digital goods alongside Alipay, WeChat Pay, and Stripe fiat rails for physical/service/SaaS orders, a desktop Native Payment Sheet displaying server-authoritative order summaries with value-bound `ApproveOnce` confirmation, signed server-side `pay_token` pre-order creation, SSRF-protected signed `pre_checkout` callbacks and merchant webhooks, merchant balance ledger/refunds/payouts, and fail-closed iOS App Store & Android Google Play digital-goods compliance enforcement.",
+            "Added `Telegram.WebApp.openInvoice` compatibility and full-stack SDK support: desktop automatically routes `web_app_open_invoice` into the Native Payment Sheet and emits `invoice_closed` / `host.invoiceClosed` events; `@fabushi/app-sdk` (TypeScript), `fabushi_app_sdk` (Rust), UniFFI mobile bindings, and `docs/MINIAPP_AI_ECOSYSTEM_SDK.md` now ship typed `auth.*` and `payments.*` APIs."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Hardened MiniApp identity and payment trust boundaries (fail-closed): eliminated `window.__TG_AUTH_TOKEN__` host bearer exposure from third-party MiniApps and `/js/telegram-web-app.js`, enforced `initData` `auth_date` replay freshness, stripped privileged payment/auth arguments from LLM tool calls while blocking direct non-UI checkout, enforced strict fiat webhook currency/rail/amount validation (blocking cross-currency and `XTR` settlement), rejected `/pay` on terminal order states before `pre_checkout`, and guaranteed atomic consumption with zero dangling `ApproveOnce` grants."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.15.0",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.15.0",

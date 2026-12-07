@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 
 use super::installer::{
@@ -14,6 +14,10 @@ use super::installer::{
 use super::manifest::{
     AppPlatform, FABUSHI_APP_URI_SCHEME, FABUSHI_HOST_API_VERSION, FABUSHI_HOST_PROTOCOL_V1,
     default_host_capabilities,
+};
+pub use super::runtime_auth_payments::{
+    CANONICAL_AUTH_SCOPES, HIGH_RISK_AUTH_SCOPES, HostAuthPaymentDelegate, HostDelegateError,
+    canonical_payment_approval_params, canonical_scope_approval_params,
 };
 use super::runtime_handlers::require_cap;
 pub use super::runtime_types::*;
@@ -58,6 +62,7 @@ pub struct HostBridgeDispatcher {
     pub(super) tool_catalog: Option<Arc<Mutex<FabushiToolCatalog>>>,
     pub(super) skills_manager: Option<Arc<FabushiSkillsManager>>,
     pub(super) vault_backend: Option<Arc<dyn KeyringBackend>>,
+    pub(super) auth_payment_delegate: RwLock<Option<Arc<dyn HostAuthPaymentDelegate>>>,
     pub(super) http_client: Option<SafeHttpClient>,
     pub(super) wasm_runtime: WasmLogicRuntime,
     pub(super) app_states: Mutex<BTreeMap<String, Value>>,
@@ -85,6 +90,7 @@ impl HostBridgeDispatcher {
             tool_catalog: None,
             skills_manager: None,
             vault_backend: None,
+            auth_payment_delegate: RwLock::new(None),
             http_client: SafeHttpClient::default_pooled().ok().cloned(),
             wasm_runtime: WasmLogicRuntime::default(),
             app_states: Mutex::new(BTreeMap::new()),
@@ -106,6 +112,29 @@ impl HostBridgeDispatcher {
     pub fn with_vault_backend(mut self, backend: Arc<dyn KeyringBackend>) -> Self {
         self.vault_backend = Some(backend);
         self
+    }
+
+    /// Attaches a real host-supplied auth & payment delegate (`auth.*` / `payments.*`).
+    pub fn with_auth_payment_delegate(
+        mut self,
+        delegate: Arc<dyn HostAuthPaymentDelegate>,
+    ) -> Self {
+        *self.auth_payment_delegate.get_mut() = Some(delegate);
+        self
+    }
+
+    /// Installs, replaces, or clears (`None` -> fail-closed) the live auth & payment delegate.
+    pub fn set_auth_payment_delegate(&self, delegate: Option<Arc<dyn HostAuthPaymentDelegate>>) {
+        *self.auth_payment_delegate.write() = delegate;
+    }
+
+    /// Returns `true` when an auth & payment delegate is currently attached.
+    pub fn has_auth_payment_delegate(&self) -> bool {
+        self.auth_payment_delegate.read().is_some()
+    }
+
+    pub(super) fn get_auth_payment_delegate(&self) -> Option<Arc<dyn HostAuthPaymentDelegate>> {
+        self.auth_payment_delegate.read().clone()
     }
 
     pub fn with_approvals(mut self, approvals: Arc<ApprovalLedger>) -> Self {
@@ -140,9 +169,9 @@ impl HostBridgeDispatcher {
 
     /// Grants a single-use value-bound approval for a high-risk `fabushi.host.v1` RPC call.
     pub fn approve_once_rpc(&self, app_id: &str, method: &str, params: &Value) -> String {
-        let sanitized = sanitize_tool_arguments(params).value;
+        let canonical = Self::canonicalize_approval_params_for_method(method, params);
         self.approvals
-            .grant_once(&format!("fapp:{app_id}"), method, &sanitized)
+            .grant_once(&format!("fapp:{app_id}"), method, &canonical)
     }
 
     /// Derives a strictly attenuated [`CapabilityToken`] scoped to a single installed app's
@@ -399,6 +428,28 @@ impl HostBridgeDispatcher {
                     return err;
                 }
                 self.handle_workflow_trigger(req, &rec, &sanitized_params)
+            }
+            "auth.getInitData" => self.handle_auth_get_init_data(req, &rec, &cap_token).await,
+            "auth.login" => {
+                self.handle_auth_login(req, &cap_token, &sanitized_params)
+                    .await
+            }
+            "auth.requestScope" => {
+                self.handle_auth_request_scope(req, &cap_token, &sanitized_params)
+                    .await
+            }
+            "auth.getScopes" => self.handle_auth_get_scopes(req, &cap_token).await,
+            "payments.requestPayment" => {
+                self.handle_payment_request(req, &cap_token, &sanitized_params, false)
+                    .await
+            }
+            "payments.getOrderStatus" => {
+                self.handle_payment_get_order_status(req, &cap_token, &sanitized_params)
+                    .await
+            }
+            "payments.requestSubscription" => {
+                self.handle_payment_request(req, &cap_token, &sanitized_params, true)
+                    .await
             }
             _ => HostBridgeResponse::err(
                 &req.id,

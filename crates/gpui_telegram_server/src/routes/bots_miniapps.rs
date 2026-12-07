@@ -1,7 +1,7 @@
 use crate::db::ServerDatabase;
 use crate::db::miniapp_store::{
     BOTFATHER_USER_ID, BotRegistryRecord, MiniAppRecord, MiniAppSessionRecord, normalize_bot_slug,
-    percent_decode_component, sign_webapp_init_data, verify_webapp_init_data,
+    percent_decode_component, sign_webapp_init_data, verify_webapp_init_data_with_max_age,
 };
 use crate::routes::telegram_bot_api::{
     enqueue_web_app_data_update, enqueue_write_access_allowed_update,
@@ -5826,7 +5826,6 @@ pub fn render_miniapp_html(
     async function dispatchAction(actionType, widgetId, value) {{
       const tg = window.Telegram && window.Telegram.WebApp;
       const headers = {{ 'Content-Type': 'application/json' }};
-      if (window.__TG_AUTH_TOKEN__) headers['Authorization'] = 'Bearer ' + window.__TG_AUTH_TOKEN__;
       if (tg && tg.initData) headers['X-Telegram-Init-Data'] = tg.initData;
       try {{
         const res = await fetch(API_BASE + '/action', {{
@@ -7247,7 +7246,11 @@ pub async fn miniapps_validate_init_data(
         );
     };
 
-    match verify_webapp_init_data(&bot.bot_token, &req.init_data) {
+    match verify_webapp_init_data_with_max_age(
+        &bot.bot_token,
+        &req.init_data,
+        fabushi_subscription::miniapp_auth::DEFAULT_INIT_DATA_MAX_AGE_SECS,
+    ) {
         Ok(params) => {
             let user_id = params
                 .get("user")

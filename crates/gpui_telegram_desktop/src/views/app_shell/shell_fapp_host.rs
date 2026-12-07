@@ -16,10 +16,15 @@ use fabushi_harness::apps::{
     AppAuthorSpec, AppDistributionKind as HarnessDistributionKind,
     AppPlatform as HarnessPlatform, AppStoreListingSpec as HarnessListingSpec,
     AppTrustTier as HarnessTrustTier, FABUSHI_APP_SCHEMA_V1, FabushiAppManifestV1,
-    HostShellAction, HostedWebAppSpec as HarnessHostedWebAppSpec, InstalledAppRecord,
-    InstalledAppStatus,
+    HostBridgeResponse, HostShellAction, HostedWebAppSpec as HarnessHostedWebAppSpec,
+    InstalledAppRecord, InstalledAppStatus, RPC_ERR_INVALID_PARAMS, RPC_ERR_PAYMENT_CANCELLED,
+    RPC_ERR_PAYMENT_FAILED, RPC_ERR_PERMISSION_DENIED, RPC_ERR_SCOPE_DENIED,
 };
 use gpui::{AsyncApp, Context, WeakEntity};
+use gpui_telegram_proto::miniapp_auth_payments_contracts::{
+    CancelMiniAppOrderRequest, MiniAppOrderStatus, MiniAppPaymentRail, MiniAppPlatform,
+    PayMiniAppOrderRequest,
+};
 use gpui_telegram_proto::miniapp_contracts::MiniAppLaunchMode;
 use gpui_telegram_proto::miniapp_package_contracts::{
     AppCatalogItemDto, AppDistributionKind as ProtoDistributionKind,
@@ -28,12 +33,13 @@ use gpui_telegram_proto::miniapp_submission_contracts::ReportAppRequest;
 
 use crate::components::bots::bot_attach_web_view::MiniAppPresentationMode;
 use crate::components::bots::fapp_host::{
-    DesktopFappHost, DesktopFappInstallResult, DesktopHostedLaunchPlan, fapp_matches_miniapp,
-    is_fabushi_app_uri, parse_desktop_fapp_uri, set_active_desktop_fapp_host,
+    DesktopFappHost, DesktopFappInstallResult, DesktopHostedLaunchPlan, NativePaymentOrigin,
+    PendingAuthScopeConsentModal, PendingNativePaymentSheet, fapp_matches_miniapp,
+    is_fabushi_app_uri, parse_desktop_fapp_uri, pay_response_to_bridge_json,
+    set_active_desktop_fapp_host,
 };
 use crate::components::bots::fapp_host_sync::DesktopFappSyncCoordinator;
 use crate::components::bots::fapp_host_ui::FappManageAction;
-use crate::views::app_shell::shell_actions::resolve_active_target_chat_id;
 use crate::views::app_shell::shell_floating_tabs::{FloatingTabContent, SidePanelMiniAppTab};
 use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::side_panel::BROWSER_SIDE_PANEL_DEFAULT;
@@ -44,6 +50,11 @@ impl AppShell {
     /// `~/.fabushi/apps` via `BrandConfigPaths` (or under an isolated test dir when running tests).
     pub fn ensure_fapp_host(&mut self) -> Arc<DesktopFappHost> {
         if let Some(ref existing) = self.miniapps.fapp_host {
+            if self.is_authenticated && self.client.token().is_some() {
+                existing.attach_auth_payment_client(Some(Arc::clone(&self.client)));
+            } else {
+                existing.attach_auth_payment_client(None);
+            }
             set_active_desktop_fapp_host(Some(Arc::clone(existing)));
             return Arc::clone(existing);
         }
@@ -69,9 +80,24 @@ impl AppShell {
             });
 
         let host_arc = Arc::new(host);
+        if self.is_authenticated && self.client.token().is_some() {
+            host_arc.attach_auth_payment_client(Some(Arc::clone(&self.client)));
+        }
         set_active_desktop_fapp_host(Some(Arc::clone(&host_arc)));
         self.miniapps.fapp_host = Some(Arc::clone(&host_arc));
         host_arc
+    }
+
+    /// Synchronizes the Desktop `HostAuthPaymentDelegate` on the active [`DesktopFappHost`]
+    /// whenever the user logs in, switches accounts, refreshes tokens, or logs out.
+    pub fn sync_fapp_host_auth_delegate(&mut self) {
+        if let Some(ref host) = self.miniapps.fapp_host {
+            if self.is_authenticated && self.client.token().is_some() {
+                host.attach_auth_payment_client(Some(Arc::clone(&self.client)));
+            } else {
+                host.attach_auth_payment_client(None);
+            }
+        }
     }
 
     /// Ensures the bundled official flagship `.fapp` (`com.fabushi.global-dharma` v1.4.0) is
@@ -1051,8 +1077,897 @@ impl AppShell {
                 })
                 .detach();
             }
+            "host.openAuthScopeConsent" => {
+                self.open_auth_scope_consent_from_action(&action, cx);
+            }
+            "host.openPaymentSheet" => {
+                self.open_payment_sheet_from_rpc_action(&action, cx);
+            }
+            "host.openInvoice" => {
+                self.open_payment_sheet_from_invoice_action(&action, cx);
+            }
             _ => {}
         }
+    }
+
+    fn deliver_fapp_rpc_reply_to_miniapps(
+        &mut self,
+        app_id: &str,
+        resp: HostBridgeResponse,
+        cx: &mut Context<Self>,
+    ) {
+        let needle = app_id.trim();
+        for ov in self.all_miniapp_entities() {
+            let matches = {
+                let w = ov.read(cx);
+                (!needle.is_empty()
+                    && (w.active_fapp_id.as_deref() == Some(needle)
+                        || w.app_id.as_deref() == Some(needle)))
+                    || needle.is_empty()
+            };
+            if matches {
+                ov.update(cx, |w, wcx| {
+                    w.deliver_fapp_rpc_response(resp.clone());
+                    wcx.notify();
+                });
+            }
+        }
+    }
+
+    fn emit_invoice_closed_to_miniapps(
+        &mut self,
+        app_id: &str,
+        raw_url: Option<&str>,
+        order_id: Option<&str>,
+        status: &str,
+        rail: Option<&str>,
+        receipt_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let needle = app_id.trim();
+        let mut delivered = false;
+        for ov in self.all_miniapp_entities() {
+            let matches = {
+                let w = ov.read(cx);
+                !needle.is_empty()
+                    && (w.active_fapp_id.as_deref() == Some(needle)
+                        || w.app_id.as_deref() == Some(needle))
+            };
+            if matches {
+                delivered = true;
+                ov.update(cx, |w, wcx| {
+                    w.emit_invoice_closed(raw_url, order_id, status, rail, receipt_id);
+                    wcx.notify();
+                });
+            }
+        }
+        if !delivered {
+            if let Some(ov) = self.miniapps.miniapp_overlay.clone() {
+                ov.update(cx, |w, wcx| {
+                    w.emit_invoice_closed(raw_url, order_id, status, rail, receipt_id);
+                    wcx.notify();
+                });
+            }
+        }
+    }
+
+    fn emit_auth_scope_changed_to_miniapps(
+        &mut self,
+        app_id: &str,
+        granted: &[String],
+        revoked: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let needle = app_id.trim();
+        for ov in self.all_miniapp_entities() {
+            let matches = {
+                let w = ov.read(cx);
+                !needle.is_empty()
+                    && (w.active_fapp_id.as_deref() == Some(needle)
+                        || w.app_id.as_deref() == Some(needle))
+            };
+            if matches {
+                ov.update(cx, |w, wcx| {
+                    w.emit_auth_scope_changed(app_id, granted, revoked);
+                    wcx.notify();
+                });
+            }
+        }
+    }
+
+    fn open_auth_scope_consent_from_action(
+        &mut self,
+        action: &HostShellAction,
+        cx: &mut Context<Self>,
+    ) {
+        let request_id = action
+            .payload
+            .get("requestId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auth_scope")
+            .to_string();
+        let app_id = action.app_id.trim().to_string();
+        if !self.is_authenticated || self.client.token().is_none() {
+            self.deliver_fapp_rpc_reply_to_miniapps(
+                &app_id,
+                HostBridgeResponse::err(
+                    &request_id,
+                    RPC_ERR_PERMISSION_DENIED,
+                    "PERMISSION_DENIED",
+                    "请先登录 Fabushi 账号后再授权应用权限",
+                    None,
+                ),
+                cx,
+            );
+            self.show_toast("请先登录 Fabushi 账号后再授权应用权限", 3_500, cx);
+            cx.notify();
+            return;
+        }
+        let app_name = action
+            .payload
+            .get("appName")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&app_id)
+            .to_string();
+        let requested_scopes: Vec<String> = action
+            .payload
+            .get("scopes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let high_risk_scopes: Vec<String> = action
+            .payload
+            .get("highRiskScopes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let reason = action
+            .payload
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let approval_hash = action
+            .payload
+            .get("approvalHash")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let host = self.ensure_fapp_host();
+        host.set_pending_auth_scope_consent(Some(PendingAuthScopeConsentModal {
+            request_id,
+            app_id,
+            app_name,
+            requested_scopes,
+            high_risk_scopes,
+            reason,
+            approval_hash,
+            in_flight: false,
+            error_message: None,
+        }));
+        cx.notify();
+    }
+
+    /// Approves the pending Native Auth Scope Consent modal via single-use value-bound
+    /// `ApproveOnce`, dispatches the server scope grant, and notifies the MiniApp WebView.
+    pub fn approve_pending_auth_scope_consent(&mut self, cx: &mut Context<Self>) {
+        let host = self.ensure_fapp_host();
+        let Some(modal) = host.pending_auth_scope_consent() else {
+            return;
+        };
+        if modal.in_flight {
+            return;
+        }
+        host.update_pending_auth_scope_consent(|m| {
+            m.in_flight = true;
+            m.error_message = None;
+        });
+        let _ = host.approve_once_scope(&modal.app_id, &modal.requested_scopes);
+        let canonical_req = modal.build_canonical_rpc_request_json();
+        let app_id = modal.app_id.clone();
+        let auth_gen = self.session_sync.account_generation();
+        cx.notify();
+
+        let host_clone = Arc::clone(&host);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let resp = host_clone
+                .dispatch_bridge_rpc_bound_async(&app_id, &canonical_req)
+                .await;
+            let _ = weak.update(app, |this, cx| {
+                if !this.session_sync.is_account_generation_current(auth_gen) {
+                    return;
+                }
+                if resp.ok {
+                    host_clone.set_pending_auth_scope_consent(None);
+                    let granted: Vec<String> = resp
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.get("grantedScopes"))
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    this.deliver_fapp_rpc_reply_to_miniapps(&app_id, resp, cx);
+                    this.emit_auth_scope_changed_to_miniapps(&app_id, &granted, &[], cx);
+                    this.show_toast("已同意应用权限授权", 2_800, cx);
+                } else {
+                    let msg = resp
+                        .error
+                        .as_ref()
+                        .map(|e| e.message.clone())
+                        .unwrap_or_else(|| "授权请求失败".to_string());
+                    host_clone.update_pending_auth_scope_consent(|m| {
+                        m.in_flight = false;
+                        m.error_message = Some(msg);
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Denies the pending Native Auth Scope Consent modal and returns `SCOPE_DENIED (-32011)`.
+    pub fn deny_pending_auth_scope_consent(&mut self, cx: &mut Context<Self>) {
+        let host = self.ensure_fapp_host();
+        let Some(modal) = host.take_pending_auth_scope_consent() else {
+            return;
+        };
+        let err = HostBridgeResponse::err(
+            &modal.request_id,
+            RPC_ERR_SCOPE_DENIED,
+            "SCOPE_DENIED",
+            "user denied requested scope authorization",
+            None,
+        );
+        self.deliver_fapp_rpc_reply_to_miniapps(&modal.app_id, err, cx);
+        cx.notify();
+    }
+
+    fn open_payment_sheet_from_rpc_action(
+        &mut self,
+        action: &HostShellAction,
+        cx: &mut Context<Self>,
+    ) {
+        let request_id = action
+            .payload
+            .get("requestId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pay_req")
+            .to_string();
+        let rpc_method = action
+            .payload
+            .get("rpcMethod")
+            .and_then(|v| v.as_str())
+            .unwrap_or("payments.requestPayment")
+            .to_string();
+        let app_id = action.app_id.trim().to_string();
+        let app_name = action
+            .payload
+            .get("appName")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&app_id)
+            .to_string();
+        let pay_token = action
+            .payload
+            .get("payToken")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let order_id = action
+            .payload
+            .get("orderId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let preferred_rail = action
+            .payload
+            .get("preferredRail")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let approval_hash = action
+            .payload
+            .get("approvalHash")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let is_subscription = action
+            .payload
+            .get("isSubscription")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(rpc_method == "payments.requestSubscription");
+
+        self.launch_native_payment_sheet(
+            NativePaymentOrigin::FabushiHostRpc {
+                request_id,
+                method: rpc_method,
+            },
+            app_id,
+            app_name,
+            pay_token,
+            order_id,
+            preferred_rail,
+            is_subscription,
+            approval_hash,
+            cx,
+        );
+    }
+
+    fn open_payment_sheet_from_invoice_action(
+        &mut self,
+        action: &HostShellAction,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_url = action
+            .payload
+            .get("rawUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let app_id = action.app_id.trim().to_string();
+        let app_name = action
+            .payload
+            .get("appName")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&app_id)
+            .to_string();
+        let pay_token = action
+            .payload
+            .get("payToken")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let order_id = action
+            .payload
+            .get("orderId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let preferred_rail = action
+            .payload
+            .get("preferredRail")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        self.launch_native_payment_sheet(
+            NativePaymentOrigin::TelegramWebAppInvoice { raw_url },
+            app_id,
+            app_name,
+            pay_token,
+            order_id,
+            preferred_rail,
+            false,
+            String::new(),
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_native_payment_sheet(
+        &mut self,
+        origin: NativePaymentOrigin,
+        app_id: String,
+        app_name: String,
+        pay_token: String,
+        order_id: String,
+        preferred_rail: Option<String>,
+        is_subscription: bool,
+        approval_hash: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_authenticated || self.client.token().is_none() {
+            match &origin {
+                NativePaymentOrigin::FabushiHostRpc { request_id, .. } => {
+                    self.deliver_fapp_rpc_reply_to_miniapps(
+                        &app_id,
+                        HostBridgeResponse::err(
+                            request_id,
+                            RPC_ERR_PERMISSION_DENIED,
+                            "PERMISSION_DENIED",
+                            "请先登录 Fabushi 账号后再完成支付",
+                            None,
+                        ),
+                        cx,
+                    );
+                }
+                NativePaymentOrigin::TelegramWebAppInvoice { raw_url } => {
+                    self.emit_invoice_closed_to_miniapps(
+                        &app_id,
+                        Some(raw_url),
+                        (!order_id.is_empty()).then_some(order_id.as_str()),
+                        "failed",
+                        None,
+                        None,
+                        cx,
+                    );
+                }
+            }
+            self.show_toast("请先登录 Fabushi 账号后再支付", 3_500, cx);
+            cx.notify();
+            return;
+        }
+        if pay_token.is_empty() || order_id.is_empty() {
+            match &origin {
+                NativePaymentOrigin::FabushiHostRpc { request_id, .. } => {
+                    self.deliver_fapp_rpc_reply_to_miniapps(
+                        &app_id,
+                        HostBridgeResponse::err(
+                            request_id,
+                            RPC_ERR_INVALID_PARAMS,
+                            "INVALID_PARAMS",
+                            "payToken missing valid order_id",
+                            None,
+                        ),
+                        cx,
+                    );
+                }
+                NativePaymentOrigin::TelegramWebAppInvoice { raw_url } => {
+                    self.emit_invoice_closed_to_miniapps(
+                        &app_id,
+                        Some(raw_url),
+                        None,
+                        "failed",
+                        None,
+                        None,
+                        cx,
+                    );
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let host = self.ensure_fapp_host();
+        let sheet = PendingNativePaymentSheet::new_loading(
+            origin,
+            app_id,
+            app_name,
+            pay_token,
+            order_id.clone(),
+            preferred_rail,
+            is_subscription,
+            approval_hash,
+        );
+        host.set_pending_native_payment_sheet(Some(sheet));
+        cx.notify();
+
+        let client = Arc::clone(&self.client);
+        let auth_gen = self.session_sync.account_generation();
+        let host_clone = Arc::clone(&host);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = client
+                .get_miniapp_payment_order(&order_id, Some(MiniAppPlatform::Desktop))
+                .await;
+            let _ = weak.update(app, |this, cx| {
+                if !this.session_sync.is_account_generation_current(auth_gen) {
+                    return;
+                }
+                host_clone.update_pending_native_payment_sheet(|s| {
+                    if s.order_id != order_id {
+                        return;
+                    }
+                    match res {
+                        Ok(detail) => {
+                            let _ = s.apply_authoritative_order(detail);
+                        }
+                        Err(err) => {
+                            s.loading_order = false;
+                            s.error_message = Some(format!("无法从服务端核验权威订单: {err}"));
+                        }
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Updates the selected payment rail inside the open Native Payment Sheet.
+    pub fn select_native_payment_sheet_rail(
+        &mut self,
+        rail: MiniAppPaymentRail,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self.ensure_fapp_host();
+        host.update_pending_native_payment_sheet(|s| {
+            let _ = s.select_rail(rail);
+        });
+        cx.notify();
+    }
+
+    /// Opens a validated public fiat checkout URL in the user's system browser.
+    pub fn open_native_payment_checkout_url(&mut self, url: String, cx: &mut Context<Self>) {
+        if browser_policy::is_public_http_url(&url) {
+            self.open_external_url_with_toast(&url, cx);
+        } else {
+            self.show_toast("已拦截非公网或非法支付跳转链接", 3_500, cx);
+        }
+        cx.notify();
+    }
+
+    /// Confirms payment in the Native Payment Sheet, granting single-use value-bound `ApproveOnce`
+    /// bound strictly to `{ payToken, preferredRail }` and refreshing wallet balance on Stars pay.
+    pub fn confirm_native_payment_sheet(&mut self, cx: &mut Context<Self>) {
+        let host = self.ensure_fapp_host();
+        let Some(sheet) = host.pending_native_payment_sheet() else {
+            return;
+        };
+        if !sheet.can_confirm() {
+            return;
+        }
+        let Some(selected_rail) = sheet.selected_rail else {
+            return;
+        };
+        host.update_pending_native_payment_sheet(|s| {
+            s.submitting_payment = true;
+            s.error_message = None;
+        });
+        cx.notify();
+
+        let auth_gen = self.session_sync.account_generation();
+        let app_id = sheet.app_id.clone();
+        let order_id = sheet.order_id.clone();
+        let pay_token = sheet.pay_token.clone();
+        let host_clone = Arc::clone(&host);
+
+        match sheet.origin.clone() {
+            NativePaymentOrigin::FabushiHostRpc { method, .. } => {
+                let Some(canonical_req) = sheet.build_canonical_rpc_request_json() else {
+                    host.update_pending_native_payment_sheet(|s| {
+                        s.submitting_payment = false;
+                    });
+                    return;
+                };
+                let _ = host.approve_once_payment(
+                    &app_id,
+                    &method,
+                    &pay_token,
+                    Some(selected_rail.as_str()),
+                );
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    let resp = host_clone
+                        .dispatch_bridge_rpc_bound_async(&app_id, &canonical_req)
+                        .await;
+                    let _ = weak.update(app, |this, cx| {
+                        if !this.session_sync.is_account_generation_current(auth_gen) {
+                            return;
+                        }
+                        if resp.ok {
+                            let status = resp
+                                .result
+                                .as_ref()
+                                .and_then(|r| r.get("status"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("pending_pay");
+                            let receipt_id = resp
+                                .result
+                                .as_ref()
+                                .and_then(|r| r.get("receiptId"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            if status == "paid" {
+                                host_clone.set_pending_native_payment_sheet(None);
+                                if selected_rail == MiniAppPaymentRail::Stars {
+                                    this.refresh_wallet(cx);
+                                }
+                                this.deliver_fapp_rpc_reply_to_miniapps(&app_id, resp, cx);
+                                this.emit_invoice_closed_to_miniapps(
+                                    &app_id,
+                                    None,
+                                    Some(&order_id),
+                                    "paid",
+                                    Some(selected_rail.as_str()),
+                                    receipt_id.as_deref(),
+                                    cx,
+                                );
+                                this.show_toast("支付成功", 3_000, cx);
+                            } else if let Some(val) = resp.result.clone() {
+                                if let Ok(pay_dto) =
+                                    serde_json::from_value::<
+                                        gpui_telegram_proto::miniapp_auth_payments_contracts::PayMiniAppOrderResponse,
+                                    >(val)
+                                {
+                                    host_clone.update_pending_native_payment_sheet(|s| {
+                                        if s.order_id == order_id {
+                                            s.apply_pay_response(pay_dto);
+                                        }
+                                    });
+                                } else {
+                                    host_clone.update_pending_native_payment_sheet(|s| {
+                                        s.submitting_payment = false;
+                                    });
+                                }
+                            } else {
+                                host_clone.update_pending_native_payment_sheet(|s| {
+                                    s.submitting_payment = false;
+                                });
+                            }
+                        } else {
+                            let msg = resp
+                                .error
+                                .as_ref()
+                                .map(|e| e.message.clone())
+                                .unwrap_or_else(|| "支付请求失败".to_string());
+                            host_clone.update_pending_native_payment_sheet(|s| {
+                                if s.order_id == order_id {
+                                    s.submitting_payment = false;
+                                    s.error_message = Some(msg);
+                                }
+                            });
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            NativePaymentOrigin::TelegramWebAppInvoice { raw_url } => {
+                // Explicit user confirmation already occurred in the Native Payment Sheet.
+                // This path calls `client.pay_miniapp_order` directly without entering
+                // `HostBridgeDispatcher`, so we MUST NOT mint an unconsumed `ApproveOnce`
+                // grant in `host.dispatcher().approvals()` (prevents dangling grant leaks).
+                let client = Arc::clone(&self.client);
+                let req = PayMiniAppOrderRequest {
+                    pay_token,
+                    rail: selected_rail,
+                    platform: MiniAppPlatform::Desktop,
+                    idempotency_key: Some(format!(
+                        "desktop-invoice:{order_id}:{}",
+                        selected_rail.as_str()
+                    )),
+                    return_url: None,
+                };
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    let res = client.pay_miniapp_order(&order_id, &req).await;
+                    let _ = weak.update(app, |this, cx| {
+                        if !this.session_sync.is_account_generation_current(auth_gen) {
+                            return;
+                        }
+                        match res {
+                            Ok(paid) => {
+                                if paid.status == MiniAppOrderStatus::Paid {
+                                    host_clone.set_pending_native_payment_sheet(None);
+                                    if paid.rail == MiniAppPaymentRail::Stars {
+                                        this.refresh_wallet(cx);
+                                    }
+                                    this.emit_invoice_closed_to_miniapps(
+                                        &app_id,
+                                        Some(&raw_url),
+                                        Some(&paid.order_id),
+                                        "paid",
+                                        Some(paid.rail.as_str()),
+                                        paid.receipt_id.as_deref(),
+                                        cx,
+                                    );
+                                    this.show_toast("支付成功", 3_000, cx);
+                                } else {
+                                    host_clone.update_pending_native_payment_sheet(|s| {
+                                        if s.order_id == order_id {
+                                            s.apply_pay_response(paid);
+                                        }
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                host_clone.update_pending_native_payment_sheet(|s| {
+                                    if s.order_id == order_id {
+                                        s.submitting_payment = false;
+                                        s.error_message = Some(format!("支付失败: {err}"));
+                                    }
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Refreshes the authoritative status of a pending fiat checkout order in the Native Payment Sheet.
+    pub fn refresh_native_payment_sheet_status(&mut self, cx: &mut Context<Self>) {
+        let host = self.ensure_fapp_host();
+        let Some(sheet) = host.pending_native_payment_sheet() else {
+            return;
+        };
+        let order_id = sheet.order_id.clone();
+        let app_id = sheet.app_id.clone();
+        let origin = sheet.origin.clone();
+        let selected_rail = sheet.selected_rail;
+        let client = Arc::clone(&self.client);
+        let auth_gen = self.session_sync.account_generation();
+        let host_clone = Arc::clone(&host);
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = client
+                .get_miniapp_payment_order(&order_id, Some(MiniAppPlatform::Desktop))
+                .await;
+            let _ = weak.update(app, |this, cx| {
+                if !this.session_sync.is_account_generation_current(auth_gen) {
+                    return;
+                }
+                match res {
+                    Ok(detail) => {
+                        if detail.status == MiniAppOrderStatus::Paid {
+                            host_clone.set_pending_native_payment_sheet(None);
+                            let rail = detail.selected_rail.or(selected_rail);
+                            if rail == Some(MiniAppPaymentRail::Stars) {
+                                this.refresh_wallet(cx);
+                            }
+                            let paid_dto = gpui_telegram_proto::miniapp_auth_payments_contracts::PayMiniAppOrderResponse {
+                                order_id: detail.order_id.clone(),
+                                status: detail.status,
+                                rail: rail.unwrap_or(MiniAppPaymentRail::Stripe),
+                                currency: detail.currency.clone(),
+                                amount_minor: detail.amount_minor,
+                                paid_at_ms: detail.paid_at_ms,
+                                receipt_id: detail.receipt_id.clone(),
+                                checkout_url: None,
+                                qr_code_url: None,
+                                client_secret: None,
+                                order_string: None,
+                                buyer_stars_balance_after: detail.buyer_stars_balance,
+                            };
+                            if let NativePaymentOrigin::FabushiHostRpc { ref request_id, .. } = origin {
+                                this.deliver_fapp_rpc_reply_to_miniapps(
+                                    &app_id,
+                                    HostBridgeResponse::ok(
+                                        request_id,
+                                        pay_response_to_bridge_json(&paid_dto),
+                                    ),
+                                    cx,
+                                );
+                            }
+                            let raw_url = match &origin {
+                                NativePaymentOrigin::TelegramWebAppInvoice { raw_url } => {
+                                    Some(raw_url.as_str())
+                                }
+                                NativePaymentOrigin::FabushiHostRpc { .. } => None,
+                            };
+                            this.emit_invoice_closed_to_miniapps(
+                                &app_id,
+                                raw_url,
+                                Some(&detail.order_id),
+                                "paid",
+                                rail.map(|r| r.as_str()),
+                                detail.receipt_id.as_deref(),
+                                cx,
+                            );
+                            this.show_toast("支付已确认完成", 3_000, cx);
+                        } else if detail.status.is_terminal() {
+                            host_clone.set_pending_native_payment_sheet(None);
+                            let closed_status = if detail.status == MiniAppOrderStatus::Closed {
+                                "cancelled"
+                            } else {
+                                "failed"
+                            };
+                            if let NativePaymentOrigin::FabushiHostRpc { ref request_id, .. } = origin {
+                                this.deliver_fapp_rpc_reply_to_miniapps(
+                                    &app_id,
+                                    HostBridgeResponse::err(
+                                        request_id,
+                                        RPC_ERR_PAYMENT_FAILED,
+                                        "PAYMENT_FAILED",
+                                        format!("order ended in status `{}`", detail.status.as_str()),
+                                        None,
+                                    ),
+                                    cx,
+                                );
+                            }
+                            let raw_url = match &origin {
+                                NativePaymentOrigin::TelegramWebAppInvoice { raw_url } => {
+                                    Some(raw_url.as_str())
+                                }
+                                NativePaymentOrigin::FabushiHostRpc { .. } => None,
+                            };
+                            this.emit_invoice_closed_to_miniapps(
+                                &app_id,
+                                raw_url,
+                                Some(&detail.order_id),
+                                closed_status,
+                                None,
+                                None,
+                                cx,
+                            );
+                        } else {
+                            host_clone.update_pending_native_payment_sheet(|s| {
+                                if s.order_id == order_id {
+                                    s.authoritative_order = Some(detail);
+                                }
+                            });
+                            this.show_toast("订单等待支付渠道确认中...", 2_500, cx);
+                        }
+                    }
+                    Err(err) => {
+                        host_clone.update_pending_native_payment_sheet(|s| {
+                            if s.order_id == order_id {
+                                s.error_message = Some(format!("查询订单状态失败: {err}"));
+                            }
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Cancels the pending Native Payment Sheet, optionally notifies the server to cancel the
+    /// unpaid order, and delivers `PAYMENT_CANCELLED (-32012)` + `invoice_closed("cancelled")`.
+    pub fn cancel_native_payment_sheet(&mut self, cx: &mut Context<Self>) {
+        let host = self.ensure_fapp_host();
+        let Some(sheet) = host.take_pending_native_payment_sheet() else {
+            return;
+        };
+        let should_cancel_remote = self.is_authenticated
+            && self.client.token().is_some()
+            && !sheet.order_id.is_empty()
+            && sheet.authoritative_order.as_ref().is_none_or(|o| {
+                !o.status.is_terminal() && o.status != MiniAppOrderStatus::Paid
+            });
+        if should_cancel_remote {
+            let client = Arc::clone(&self.client);
+            let order_id = sheet.order_id.clone();
+            cx.spawn(async move |_: WeakEntity<Self>, _: &mut AsyncApp| {
+                let _ = client
+                    .cancel_miniapp_order(
+                        &order_id,
+                        &CancelMiniAppOrderRequest {
+                            reason: Some("user_cancelled".to_string()),
+                        },
+                    )
+                    .await;
+            })
+            .detach();
+        }
+        if let NativePaymentOrigin::FabushiHostRpc { ref request_id, .. } = sheet.origin {
+            self.deliver_fapp_rpc_reply_to_miniapps(
+                &sheet.app_id,
+                HostBridgeResponse::err(
+                    request_id,
+                    RPC_ERR_PAYMENT_CANCELLED,
+                    "PAYMENT_CANCELLED",
+                    "payment cancelled by user",
+                    None,
+                ),
+                cx,
+            );
+        }
+        self.emit_invoice_closed_to_miniapps(
+            &sheet.app_id,
+            sheet.raw_invoice_url(),
+            (!sheet.order_id.is_empty()).then_some(sheet.order_id.as_str()),
+            "cancelled",
+            sheet.selected_rail.map(|r| r.as_str()),
+            None,
+            cx,
+        );
+        cx.notify();
     }
 
     /// Downloads and installs a `.fapp` package from the connected Fabushi server asynchronously

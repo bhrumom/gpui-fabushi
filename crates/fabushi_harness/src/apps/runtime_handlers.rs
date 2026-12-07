@@ -68,6 +68,16 @@ impl HostBridgeDispatcher {
     ) -> HostBridgeResponse {
         let identity_allowed = cap_token.is_toolset_allowed("identity.read");
         let theme_allowed = cap_token.is_toolset_allowed("theme.read");
+        let payments_allowed = cap_token.is_toolset_allowed("payments");
+        let granted_identity_capabilities: Vec<&'static str> = [
+            "identity.read",
+            "identity.profile",
+            "identity.email",
+            "identity.phone",
+        ]
+        .into_iter()
+        .filter(|cap| cap_token.is_toolset_allowed(cap))
+        .collect();
         HostBridgeResponse::ok(
             &req.id,
             json!({
@@ -78,6 +88,8 @@ impl HostBridgeDispatcher {
                 "trustTier": rec.trust_tier,
                 "identityAuthorized": identity_allowed,
                 "themeAuthorized": theme_allowed,
+                "paymentsAuthorized": payments_allowed,
+                "grantedIdentityCapabilities": granted_identity_capabilities,
             }),
         )
     }

@@ -296,6 +296,7 @@ pub struct AppState {
     pub session_store: Arc<crate::auth::session_store::PersistentSessionStore>,
     pub action_approval_secret: [u8; 32],
     pub kdf_fake_salt_secret: [u8; 32],
+    pub miniapp_identity_secret: [u8; 32],
     pub multi_agent_groups: Arc<RwLock<HashMap<ChatId, GroupMultiAgentRoom>>>,
     pub chat_create_nonces: Arc<RwLock<ChatCreateIdempotencyCache>>,
     pub chat_create_nonce_gate: Arc<parking_lot::Mutex<()>>,
@@ -1042,6 +1043,7 @@ impl AppState {
         action_approval_secret[16..].copy_from_slice(u2.as_bytes());
 
         let kdf_fake_salt_secret = init_kdf_fake_salt_secret(&db);
+        let miniapp_identity_secret = init_miniapp_identity_secret(&db)?;
 
         let agent_capability_key = Arc::new(ed25519_dalek::SigningKey::from_bytes(
             &action_approval_secret,
@@ -1214,6 +1216,7 @@ impl AppState {
             session_store,
             action_approval_secret,
             kdf_fake_salt_secret,
+            miniapp_identity_secret,
             multi_agent_groups,
             chat_create_nonces: Arc::new(RwLock::new(ChatCreateIdempotencyCache::default())),
             chat_create_nonce_gate: Arc::new(parking_lot::Mutex::new(())),
@@ -1313,6 +1316,42 @@ fn init_kdf_fake_salt_secret(db: &crate::db::ServerDatabase) -> [u8; 32] {
         }
     }
     candidate
+}
+
+fn init_miniapp_identity_secret(db: &crate::db::ServerDatabase) -> Result<[u8; 32], String> {
+    if let Ok(env_val) = std::env::var("FABUSHI_MINIAPP_IDENTITY_SECRET") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            let digest = Sha256::digest(trimmed.as_bytes());
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&digest);
+            return Ok(out);
+        }
+    }
+    let mut candidate = [0u8; 32];
+    getrandom::getrandom(&mut candidate)
+        .map_err(|e| format!("CSPRNG failure initializing miniapp_identity_secret: {e}"))?;
+    let candidate_hex: String = candidate.iter().map(|b| format!("{b:02x}")).collect();
+    let now_secs = Utc::now().timestamp();
+    let stored_hex = db
+        .get_or_init_server_kv(
+            "server_auth",
+            "miniapp_identity_secret",
+            &candidate_hex,
+            now_secs,
+        )
+        .map_err(|e| format!("Failed persisting miniapp_identity_secret in SQLite: {e}"))?;
+    if stored_hex.len() != 64 {
+        return Err("Corrupted miniapp_identity_secret in SQLite server_kv".to_string());
+    }
+    let mut parsed = [0u8; 32];
+    for (i, chunk) in stored_hex.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|_| "Corrupted UTF-8 in miniapp_identity_secret".to_string())?;
+        parsed[i] = u8::from_str_radix(s, 16)
+            .map_err(|_| "Corrupted hex in miniapp_identity_secret".to_string())?;
+    }
+    Ok(parsed)
 }
 
 /// Per-request correlation identifier (`x-request-id`) injected by the HTTP middleware.
@@ -1588,6 +1627,8 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .merge(routes::community::router())
         .merge(routes::fabushi_harness_router())
         .merge(routes::fapp_apps::router())
+        .merge(routes::miniapp_auth::router())
+        .merge(routes::miniapp_payments::router())
         .merge(routes::extension_sign_in::router())
         .merge(routes::extension_bridge::router())
         .merge(routes::im_parity::router())

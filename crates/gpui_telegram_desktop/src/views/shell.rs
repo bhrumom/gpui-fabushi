@@ -1596,6 +1596,7 @@ impl AppShell {
             });
         }
         self.miniapps.miniapp_overlay = None;
+        self.sync_fapp_host_auth_delegate();
         self.miniapps.reset();
         self.floating_tabs.reset();
         self.sidebar.update(cx, |sb, _| {
@@ -1782,6 +1783,7 @@ impl AppShell {
             wcx.notify();
         });
         self.client.set_auth_session(auth.clone());
+        self.sync_fapp_host_auth_delegate();
         if let Some(ref handler) = self.remote_host.ipc_handler {
             handler.set_client(self.client.clone());
             if is_scope_boundary {

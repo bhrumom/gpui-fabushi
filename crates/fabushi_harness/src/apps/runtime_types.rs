@@ -23,6 +23,11 @@ pub const RPC_ERR_APP_QUARANTINED: i32 = -32006;
 pub const RPC_ERR_INTEGRITY_FAILED: i32 = -32007;
 pub const RPC_ERR_TIMEOUT: i32 = -32008;
 pub const RPC_ERR_OFFLINE_UNAVAILABLE: i32 = -32009;
+pub const RPC_ERR_AUTH_CANCELLED: i32 = -32010;
+pub const RPC_ERR_SCOPE_DENIED: i32 = -32011;
+pub const RPC_ERR_PAYMENT_CANCELLED: i32 = -32012;
+pub const RPC_ERR_PAYMENT_FAILED: i32 = -32013;
+pub const RPC_ERR_COMPLIANCE_BLOCKED: i32 = -32014;
 
 fn default_host_protocol_v1() -> String {
     FABUSHI_HOST_PROTOCOL_V1.to_string()

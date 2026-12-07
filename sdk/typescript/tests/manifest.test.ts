@@ -245,4 +245,47 @@ describe('Capability negotiation', () => {
     assert.equal(negCap.compatible, false);
     assert.deepEqual(negCap.missingRequired, ['ui.toast']);
   });
+
+  it('validates identity.profile, identity.email, identity.phone, and payments capabilities with Permission Diff Gate', async () => {
+    const mod = await import('../src/manifest.ts');
+    assert.strictEqual(mod.CANONICAL_APP_CAPABILITIES, mod.CANONICAL_CAPABILITIES);
+    for (const cap of ['identity.read', 'identity.profile', 'identity.email', 'identity.phone', 'payments'] as const) {
+      assert.ok(mod.CANONICAL_APP_CAPABILITIES.includes(cap), `Missing canonical capability ${cap}`);
+    }
+    assert.ok(mod.HIGH_RISK_CAPABILITIES.includes('identity.email'));
+    assert.ok(mod.HIGH_RISK_CAPABILITIES.includes('identity.phone'));
+    assert.ok(mod.HIGH_RISK_CAPABILITIES.includes('payments'));
+
+    const v1 = makeValidManifest({
+      version: '1.5.0',
+      capabilities: {
+        required: ['identity.read', 'theme.read'],
+        optional: ['identity.profile'],
+      },
+    });
+    assert.equal(validateManifest(v1).valid, true);
+
+    const v2 = makeValidManifest({
+      version: '1.6.0',
+      capabilities: {
+        required: ['identity.read', 'identity.profile', 'payments', 'theme.read'],
+        optional: ['identity.email', 'identity.phone'],
+      },
+    });
+    const resV2 = validateManifest(v2);
+    assert.equal(resV2.valid, true, JSON.stringify(resV2.errors));
+
+    const diff = computePermissionDiff(v1, v2);
+    assert.equal(diff.requiresUserApproval, true);
+    assert.deepEqual(diff.addedRequired, ['identity.profile', 'payments']);
+    assert.deepEqual(diff.addedOptional, ['identity.email', 'identity.phone']);
+
+    const neg = negotiateCapabilities(v2, {
+      hostApiVersion: '1.0.0',
+      platform: 'desktop',
+      supportedCapabilities: ['identity.read', 'identity.profile', 'identity.email', 'payments', 'theme.read'],
+    });
+    assert.equal(neg.compatible, true);
+    assert.deepEqual(neg.missingOptional, ['identity.phone']);
+  });
 });

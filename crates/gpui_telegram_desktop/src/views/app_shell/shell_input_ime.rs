@@ -502,6 +502,11 @@ impl AppShell {
             || self.miniapps.pending_miniapp_confirm.is_some()
             || self.miniapps.pending_launch_mode_choice.is_some()
             || self.miniapps.pending_fapp_permission_diff.is_some()
+            || self
+                .miniapps
+                .fapp_host
+                .as_ref()
+                .is_some_and(|h| h.has_active_auth_or_payment_modal())
             || self.miniapps.miniapp_tos_modal_open
             || self
                 .miniapps

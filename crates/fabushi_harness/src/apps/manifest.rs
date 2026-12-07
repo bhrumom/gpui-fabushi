@@ -26,6 +26,9 @@ pub const FABUSHI_APP_URI_SCHEME: &str = "fabushi-app";
 /// Canonical deny-by-default capability identifiers recognized by `fabushi.app/v1`.
 pub const CANONICAL_APP_CAPABILITIES: &[&str] = &[
     "identity.read",
+    "identity.profile",
+    "identity.email",
+    "identity.phone",
     "theme.read",
     "ui.toast",
     "ui.modal",
@@ -53,6 +56,8 @@ pub const CANONICAL_APP_CAPABILITIES: &[&str] = &[
 /// High-risk capabilities requiring value-bound `ApproveOnce` confirmation on sensitive invocations.
 pub const HIGH_RISK_CAPABILITIES: &[&str] = &[
     "payments",
+    "identity.email",
+    "identity.phone",
     "chat.sendMessage",
     "workflow.trigger",
     "ui.openExternal",

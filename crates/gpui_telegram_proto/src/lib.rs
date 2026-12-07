@@ -77,3 +77,6 @@ pub use miniapp_package_contracts::*;
 pub mod miniapp_submission_contracts;
 pub use miniapp_submission_contracts::*;
 
+pub mod miniapp_auth_payments_contracts;
+pub use miniapp_auth_payments_contracts::*;
+

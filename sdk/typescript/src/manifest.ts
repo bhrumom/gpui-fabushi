@@ -23,6 +23,9 @@ export type FabushiPlatform = (typeof FABUSHI_PLATFORMS)[number];
 
 export const CANONICAL_CAPABILITIES = [
   'identity.read',
+  'identity.profile',
+  'identity.email',
+  'identity.phone',
   'theme.read',
   'ui.toast',
   'ui.modal',
@@ -47,7 +50,19 @@ export const CANONICAL_CAPABILITIES = [
   'payments',
 ] as const;
 
+export const CANONICAL_APP_CAPABILITIES = CANONICAL_CAPABILITIES;
+
+export const HIGH_RISK_CAPABILITIES = [
+  'payments',
+  'identity.email',
+  'identity.phone',
+  'chat.sendMessage',
+  'workflow.trigger',
+  'ui.openExternal',
+] as const;
+
 export type FabushiCapability = (typeof CANONICAL_CAPABILITIES)[number];
+export type HighRiskCapability = (typeof HIGH_RISK_CAPABILITIES)[number];
 
 export const APP_DISTRIBUTION_KINDS = ['fappBundle', 'hostedUrl'] as const;
 export type AppDistributionKind = (typeof APP_DISTRIBUTION_KINDS)[number];

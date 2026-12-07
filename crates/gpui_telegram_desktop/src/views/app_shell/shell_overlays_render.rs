@@ -677,6 +677,11 @@ impl AppShell {
             || self.miniapps.pending_miniapp_confirm.is_some()
             || self.miniapps.pending_launch_mode_choice.is_some()
             || self.miniapps.pending_fapp_permission_diff.is_some()
+            || self
+                .miniapps
+                .fapp_host
+                .as_ref()
+                .is_some_and(|h| h.has_active_auth_or_payment_modal())
             || self.miniapps.miniapp_tos_modal_open
             || cx.has_active_drag()
             || self.floating_tabs.resizing_window.is_some()
@@ -1831,6 +1836,35 @@ impl AppShell {
                     cx,
                 ),
             );
+        }
+        if let Some(ref host) = self.miniapps.fapp_host {
+            if let Some(ref consent) = host.pending_auth_scope_consent() {
+                layers.push(
+                    crate::components::bots::fapp_host_ui::render_auth_scope_consent_modal(
+                        consent,
+                        pal,
+                        lang,
+                        |this, cx| this.approve_pending_auth_scope_consent(cx),
+                        |this, cx| this.deny_pending_auth_scope_consent(cx),
+                        cx,
+                    ),
+                );
+            }
+            if let Some(ref sheet) = host.pending_native_payment_sheet() {
+                layers.push(
+                    crate::components::bots::fapp_host_ui::render_native_payment_sheet_modal(
+                        sheet,
+                        pal,
+                        lang,
+                        |this, rail, cx| this.select_native_payment_sheet_rail(rail, cx),
+                        |this, cx| this.confirm_native_payment_sheet(cx),
+                        |this, cx| this.cancel_native_payment_sheet(cx),
+                        |this, url, cx| this.open_native_payment_checkout_url(url, cx),
+                        |this, cx| this.refresh_native_payment_sheet_status(cx),
+                        cx,
+                    ),
+                );
+            }
         }
         if let Some(choice) = self.miniapps.pending_launch_mode_choice.clone() {
             let fapp_id_open = choice.fapp_app_id.clone();

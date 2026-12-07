@@ -35,6 +35,11 @@ export const BRIDGE_ERROR_CODES = {
   INTEGRITY_FAILED: -32007,
   TIMEOUT: -32008,
   OFFLINE_UNAVAILABLE: -32009,
+  AUTH_CANCELLED: -32010,
+  SCOPE_DENIED: -32011,
+  PAYMENT_CANCELLED: -32012,
+  PAYMENT_FAILED: -32013,
+  COMPLIANCE_BLOCKED: -32014,
 } as const;
 
 export type BridgeErrorKind = keyof typeof BRIDGE_ERROR_CODES;
@@ -66,7 +71,14 @@ export type HostBridgeMethod =
   | 'ai.registerTools'
   | 'ai.unregisterTools'
   | 'ai.emitState'
-  | 'workflow.trigger';
+  | 'workflow.trigger'
+  | 'auth.getInitData'
+  | 'auth.login'
+  | 'auth.requestScope'
+  | 'auth.getScopes'
+  | 'payments.requestPayment'
+  | 'payments.getOrderStatus'
+  | 'payments.requestSubscription';
 
 export type HostEventName =
   | 'host.themeChanged'
@@ -74,7 +86,9 @@ export type HostEventName =
   | 'host.visibilityChanged'
   | 'host.takeoverChanged'
   | 'host.syncUpdated'
-  | 'host.aiToolInvoke';
+  | 'host.aiToolInvoke'
+  | 'host.invoiceClosed'
+  | 'host.authScopeChanged';
 
 export interface HostBridgeRequest<TParams = Record<string, unknown>> {
   protocol: typeof FABUSHI_HOST_PROTOCOL_V1;
@@ -137,6 +151,126 @@ export interface HostContextSnapshot {
   displayName?: string;
   initData?: string;
   offline: boolean;
+  paymentsAuthorized?: boolean;
+  grantedIdentityCapabilities?: string[];
+}
+
+export const CANONICAL_MINIAPP_SCOPES = [
+  'openid',
+  'profile',
+  'email',
+  'phone',
+  'write_to_pm',
+] as const;
+export type MiniAppAuthScope = (typeof CANONICAL_MINIAPP_SCOPES)[number];
+
+export const MINIAPP_PAYMENT_RAILS = ['stars', 'alipay', 'wechat', 'stripe'] as const;
+export type MiniAppPaymentRail = (typeof MINIAPP_PAYMENT_RAILS)[number];
+
+export const MINIAPP_GOODS_TYPES = ['digital', 'physical', 'service'] as const;
+export type MiniAppGoodsType = (typeof MINIAPP_GOODS_TYPES)[number];
+
+export const MINIAPP_ORDER_STATUSES = [
+  'created',
+  'pending_pay',
+  'pre_checkout',
+  'paid',
+  'refunding',
+  'refunded',
+  'partially_refunded',
+  'closed',
+  'expired',
+] as const;
+export type MiniAppOrderStatus = (typeof MINIAPP_ORDER_STATUSES)[number];
+
+export type InvoiceClosedStatus = 'paid' | 'cancelled' | 'failed' | 'pending';
+
+export interface AuthInitDataResult {
+  initData: string;
+  idToken: string;
+  openId: string;
+  unionId?: string | null;
+  appId: string;
+  authDate: number;
+  expiresAt: number;
+  scopes: MiniAppAuthScope[];
+}
+
+export interface AuthLoginParams {
+  codeChallenge?: string;
+  codeChallengeMethod?: 'S256';
+  state?: string;
+}
+
+export interface AuthLoginResult {
+  code: string;
+  expiresIn: number;
+  state?: string | null;
+  appId: string;
+}
+
+export interface AuthRequestScopeParams {
+  scopes: MiniAppAuthScope[];
+  reason?: string;
+}
+
+export interface AuthScopesResult {
+  appId?: string;
+  grantedScopes: MiniAppAuthScope[];
+  deniedScopes?: MiniAppAuthScope[];
+}
+
+export interface RequestPaymentParams {
+  payToken: string;
+  preferredRail?: MiniAppPaymentRail;
+}
+
+export interface PaymentOrderResult {
+  orderId: string;
+  status: MiniAppOrderStatus | string;
+  rail?: MiniAppPaymentRail | string;
+  currency: string;
+  amountMinor: number;
+  paidAtMs?: number | null;
+  receiptId?: string | null;
+  checkoutUrl?: string | null;
+  qrCodeUrl?: string | null;
+  clientSecret?: string | null;
+  orderString?: string | null;
+  subscriptionId?: string | null;
+}
+
+export interface PaymentOrderStatusResult {
+  orderId: string;
+  appId?: string;
+  merchantId?: string;
+  merchantName?: string;
+  appName?: string;
+  status: MiniAppOrderStatus | string;
+  goodsType?: MiniAppGoodsType | string;
+  currency: string;
+  amountMinor: number;
+  rail?: MiniAppPaymentRail | string | null;
+  allowedRails?: MiniAppPaymentRail[];
+  buyerStarsBalance?: number | null;
+  paidAtMs?: number | null;
+  receiptId?: string | null;
+  refundedMinor?: number;
+}
+
+export interface InvoiceClosedEventPayload {
+  orderId?: string;
+  url?: string;
+  slug?: string;
+  status: InvoiceClosedStatus;
+  rail?: MiniAppPaymentRail | string;
+  receiptId?: string | null;
+}
+
+export interface AuthScopeChangedEventPayload {
+  appId: string;
+  grantedScopes: MiniAppAuthScope[];
+  revokedScopes?: MiniAppAuthScope[];
 }
 
 export interface NetFetchParams {
@@ -203,12 +337,36 @@ export class FabushiBridgeError extends Error {
     return this.code === BRIDGE_ERROR_CODES.PERMISSION_DENIED || this.kind === 'PERMISSION_DENIED';
   }
 
+  isApprovalRequired(): boolean {
+    return this.code === BRIDGE_ERROR_CODES.APPROVAL_REQUIRED || this.kind === 'APPROVAL_REQUIRED';
+  }
+
   isUnsupported(): boolean {
     return this.code === BRIDGE_ERROR_CODES.CAPABILITY_UNSUPPORTED || this.kind === 'CAPABILITY_UNSUPPORTED';
   }
 
   isOfflineUnavailable(): boolean {
     return this.code === BRIDGE_ERROR_CODES.OFFLINE_UNAVAILABLE || this.kind === 'OFFLINE_UNAVAILABLE';
+  }
+
+  isAuthCancelled(): boolean {
+    return this.code === BRIDGE_ERROR_CODES.AUTH_CANCELLED || this.kind === 'AUTH_CANCELLED';
+  }
+
+  isScopeDenied(): boolean {
+    return this.code === BRIDGE_ERROR_CODES.SCOPE_DENIED || this.kind === 'SCOPE_DENIED';
+  }
+
+  isPaymentCancelled(): boolean {
+    return this.code === BRIDGE_ERROR_CODES.PAYMENT_CANCELLED || this.kind === 'PAYMENT_CANCELLED';
+  }
+
+  isPaymentFailed(): boolean {
+    return this.code === BRIDGE_ERROR_CODES.PAYMENT_FAILED || this.kind === 'PAYMENT_FAILED';
+  }
+
+  isComplianceBlocked(): boolean {
+    return this.code === BRIDGE_ERROR_CODES.COMPLIANCE_BLOCKED || this.kind === 'COMPLIANCE_BLOCKED';
   }
 
   isRetryable(): boolean {
@@ -580,6 +738,9 @@ interface GlobalBridgeEnv {
   Telegram?: {
     WebApp?: Record<string, unknown>;
   };
+  TelegramWebviewProxy?: {
+    postEvent(eventType: string, eventData?: string): void;
+  };
   FabushiMiniApp?: WebMcpRegistryLike;
   navigator?: {
     modelContext?: WebMcpRegistryLike;
@@ -790,6 +951,131 @@ function assertCloudStorageQuota(items: Record<string, string>): void {
   }
 }
 
+const MINIAPP_SCOPE_SET: ReadonlySet<string> = new Set(CANONICAL_MINIAPP_SCOPES);
+const MINIAPP_RAIL_SET: ReadonlySet<string> = new Set(MINIAPP_PAYMENT_RAILS);
+
+function normalizeAuthLoginParams(params?: AuthLoginParams): Record<string, unknown> {
+  if (!params) return {};
+  const out: Record<string, unknown> = {};
+  if (params.codeChallenge !== undefined) {
+    const challenge = String(params.codeChallenge).trim();
+    if (!challenge || challenge.length > 256) {
+      throw new FabushiBridgeError({
+        code: BRIDGE_ERROR_CODES.INVALID_PARAMS,
+        kind: 'INVALID_PARAMS',
+        message: 'auth.login codeChallenge must be a non-empty string (<= 256 chars)',
+      });
+    }
+    const method = params.codeChallengeMethod ?? 'S256';
+    if (method !== 'S256') {
+      throw new FabushiBridgeError({
+        code: BRIDGE_ERROR_CODES.INVALID_PARAMS,
+        kind: 'INVALID_PARAMS',
+        message: `Unsupported PKCE codeChallengeMethod "${String(method)}" (expected "S256")`,
+      });
+    }
+    out.codeChallenge = challenge;
+    out.codeChallengeMethod = method;
+  } else if (params.codeChallengeMethod !== undefined) {
+    throw new FabushiBridgeError({
+      code: BRIDGE_ERROR_CODES.INVALID_PARAMS,
+      kind: 'INVALID_PARAMS',
+      message: 'auth.login codeChallengeMethod requires a matching codeChallenge',
+    });
+  }
+  if (params.state !== undefined) {
+    const state = String(params.state).trim();
+    if (state.length > 256) {
+      throw new FabushiBridgeError({
+        code: BRIDGE_ERROR_CODES.INVALID_PARAMS,
+        kind: 'INVALID_PARAMS',
+        message: 'auth.login state must be <= 256 chars',
+      });
+    }
+    if (state.length > 0) {
+      out.state = state;
+    }
+  }
+  return out;
+}
+
+function normalizeAuthScopeParams(scopes: MiniAppAuthScope[], reason?: string): Record<string, unknown> {
+  if (!Array.isArray(scopes) || scopes.length === 0) {
+    throw new FabushiBridgeError({
+      code: BRIDGE_ERROR_CODES.INVALID_PARAMS,
+      kind: 'INVALID_PARAMS',
+      message: 'auth.requestScope requires at least one canonical scope',
+    });
+  }
+  const uniqueScopes: MiniAppAuthScope[] = [];
+  const seen = new Set<string>();
+  for (const rawScope of scopes) {
+    if (typeof rawScope !== 'string' || !MINIAPP_SCOPE_SET.has(rawScope)) {
+      throw new FabushiBridgeError({
+        code: BRIDGE_ERROR_CODES.INVALID_PARAMS,
+        kind: 'INVALID_PARAMS',
+        message: `Unknown MiniApp auth scope "${String(rawScope)}"`,
+      });
+    }
+    if (!seen.has(rawScope)) {
+      seen.add(rawScope);
+      uniqueScopes.push(rawScope as MiniAppAuthScope);
+    }
+  }
+  const out: Record<string, unknown> = { scopes: uniqueScopes };
+  if (reason !== undefined) {
+    const trimmed = String(reason).trim();
+    if (trimmed.length > 256) {
+      throw new FabushiBridgeError({
+        code: BRIDGE_ERROR_CODES.INVALID_PARAMS,
+        kind: 'INVALID_PARAMS',
+        message: 'auth.requestScope reason must be <= 256 chars',
+      });
+    }
+    if (trimmed.length > 0) {
+      out.reason = trimmed;
+    }
+  }
+  return out;
+}
+
+function normalizePaymentRequestParams(params: RequestPaymentParams): Record<string, unknown> {
+  const payToken = typeof params?.payToken === 'string' ? params.payToken.trim() : '';
+  if (!payToken || payToken.length > 4096) {
+    throw new FabushiBridgeError({
+      code: BRIDGE_ERROR_CODES.INVALID_PARAMS,
+      kind: 'INVALID_PARAMS',
+      message: 'payments request requires a non-empty signed payToken (<= 4096 chars)',
+    });
+  }
+  // Security boundary: allowlist ONLY payToken and optional preferredRail.
+  // Never forward untrusted amount/currency/balance/approval overrides to host.
+  const out: Record<string, unknown> = { payToken };
+  if (params.preferredRail !== undefined) {
+    if (typeof params.preferredRail !== 'string' || !MINIAPP_RAIL_SET.has(params.preferredRail)) {
+      throw new FabushiBridgeError({
+        code: BRIDGE_ERROR_CODES.INVALID_PARAMS,
+        kind: 'INVALID_PARAMS',
+        message: `Unsupported preferredRail "${String(params.preferredRail)}"`,
+      });
+    }
+    out.preferredRail = params.preferredRail;
+  }
+  return out;
+}
+
+function normalizeOrderId(orderId: string): string {
+  const trimmed = typeof orderId === 'string' ? orderId.trim() : '';
+  if (!trimmed || trimmed.length > 128) {
+    throw new FabushiBridgeError({
+      code: BRIDGE_ERROR_CODES.INVALID_PARAMS,
+      kind: 'INVALID_PARAMS',
+      message: 'payments.getOrderStatus requires a non-empty orderId (<= 128 chars)',
+    });
+  }
+  return trimmed;
+}
+
 export class FabushiHostClient {
   readonly appId: string;
   readonly transport: HostBridgeTransport;
@@ -863,6 +1149,19 @@ export class FabushiHostClient {
 
   readonly workflow: {
     trigger: (workflowId: string, inputs?: Record<string, unknown>) => Promise<{ runId: string; status: string }>;
+  };
+
+  readonly auth: {
+    getInitData: () => Promise<AuthInitDataResult>;
+    login: (params?: AuthLoginParams) => Promise<AuthLoginResult>;
+    requestScope: (scopes: MiniAppAuthScope[], reason?: string) => Promise<AuthScopesResult>;
+    getScopes: () => Promise<AuthScopesResult>;
+  };
+
+  readonly payments: {
+    requestPayment: (params: RequestPaymentParams) => Promise<PaymentOrderResult>;
+    getOrderStatus: (orderId: string) => Promise<PaymentOrderStatusResult>;
+    requestSubscription: (params: RequestPaymentParams) => Promise<PaymentOrderResult>;
   };
 
   constructor(options: FabushiHostClientOptions) {
@@ -954,6 +1253,23 @@ export class FabushiHostClient {
 
     this.workflow = {
       trigger: (workflowId, inputs = {}) => this.call('workflow.trigger', { workflowId, inputs }),
+    };
+
+    this.auth = {
+      getInitData: () => this.call<AuthInitDataResult>('auth.getInitData', {}),
+      login: async (params) => this.call<AuthLoginResult>('auth.login', normalizeAuthLoginParams(params)),
+      requestScope: async (scopes, reason) =>
+        this.call<AuthScopesResult>('auth.requestScope', normalizeAuthScopeParams(scopes, reason)),
+      getScopes: () => this.call<AuthScopesResult>('auth.getScopes', {}),
+    };
+
+    this.payments = {
+      requestPayment: async (params) =>
+        this.call<PaymentOrderResult>('payments.requestPayment', normalizePaymentRequestParams(params)),
+      getOrderStatus: async (orderId) =>
+        this.call<PaymentOrderStatusResult>('payments.getOrderStatus', { orderId: normalizeOrderId(orderId) }),
+      requestSubscription: async (params) =>
+        this.call<PaymentOrderResult>('payments.requestSubscription', normalizePaymentRequestParams(params)),
     };
   }
 
@@ -1281,6 +1597,52 @@ export class FabushiHostClient {
   }
 }
 
+export { FabushiHostClient as FabushiHostBridge };
+
+function normalizeInvoiceStatus(rawStatus: unknown): InvoiceClosedStatus {
+  const s = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : '';
+  if (s === 'paid') return 'paid';
+  if (s === 'cancelled' || s === 'canceled' || s === 'closed' || s === 'expired') return 'cancelled';
+  if (s === 'pending' || s === 'pending_pay' || s === 'pre_checkout' || s === 'created') return 'pending';
+  return 'failed';
+}
+
+function parseInvoiceTarget(urlOrToken: string): {
+  payToken: string;
+  preferredRail?: MiniAppPaymentRail;
+} {
+  const trimmed = typeof urlOrToken === 'string' ? urlOrToken.trim() : '';
+  if (!trimmed) {
+    return { payToken: '' };
+  }
+  if (trimmed.includes('://')) {
+    try {
+      const parsed = new URL(trimmed);
+      const tokenParam =
+        parsed.searchParams.get('pay_token') ??
+        parsed.searchParams.get('payToken') ??
+        parsed.searchParams.get('token');
+      const railParam =
+        parsed.searchParams.get('preferred_rail') ??
+        parsed.searchParams.get('preferredRail') ??
+        parsed.searchParams.get('rail');
+      const preferredRail =
+        railParam && MINIAPP_RAIL_SET.has(railParam.toLowerCase())
+          ? (railParam.toLowerCase() as MiniAppPaymentRail)
+          : undefined;
+      if (tokenParam && tokenParam.trim()) {
+        return preferredRail
+          ? { payToken: tokenParam.trim(), preferredRail }
+          : { payToken: tokenParam.trim() };
+      }
+      return preferredRail ? { payToken: trimmed, preferredRail } : { payToken: trimmed };
+    } catch {
+      return { payToken: trimmed };
+    }
+  }
+  return { payToken: trimmed };
+}
+
 export interface TelegramWebAppShim {
   readonly _fabushiShim: true;
   version: string;
@@ -1296,6 +1658,7 @@ export interface TelegramWebAppShim {
   setHeaderColor(color: string): void;
   setBackgroundColor(color: string): void;
   openLink(url: string): void;
+  openInvoice(urlOrToken: string, cb?: (status: InvoiceClosedStatus) => void): void;
   showAlert(message: string, cb?: () => void): void;
   showConfirm(message: string, cb?: (confirmed: boolean) => void): void;
   showPopup(
@@ -1373,6 +1736,7 @@ export function installTelegramWebAppShim(
   targetGlobal: GlobalBridgeEnv = globalThis as unknown as GlobalBridgeEnv,
 ): TelegramWebAppShim {
   const tgEventListeners = new Map<string, Set<(data?: unknown) => void>>();
+  const pendingInvoiceCallbacks = new Map<string, Set<(status: InvoiceClosedStatus) => void>>();
   const emitTg = (name: string, data?: unknown) => {
     const set = tgEventListeners.get(name);
     if (!set) return;
@@ -1530,6 +1894,75 @@ export function installTelegramWebAppShim(
     openLink(url: string) {
       void client.ui.openExternal(url).catch(() => {});
     },
+    openInvoice(urlOrToken: string, cb?: (status: InvoiceClosedStatus) => void) {
+      const target = parseInvoiceTarget(urlOrToken);
+      if (!target.payToken) {
+        const failedPayload: InvoiceClosedEventPayload = { url: urlOrToken, status: 'failed' };
+        cb?.('failed');
+        emitTg('invoiceClosed', failedPayload);
+        return;
+      }
+
+      let settled = false;
+      const finish = (status: InvoiceClosedStatus, extra?: { orderId?: string; rail?: string; receiptId?: string | null }) => {
+        if (settled) return;
+        settled = true;
+        if (cb) {
+          pendingInvoiceCallbacks.get(urlOrToken)?.delete(cb);
+          try {
+            cb(status);
+          } catch {
+            // ignore callback failure
+          }
+        }
+        const payload: InvoiceClosedEventPayload = {
+          url: urlOrToken,
+          status,
+          ...(extra?.orderId ? { orderId: extra.orderId } : {}),
+          ...(extra?.rail ? { rail: extra.rail } : {}),
+          ...(extra?.receiptId !== undefined ? { receiptId: extra.receiptId } : {}),
+        };
+        emitTg('invoiceClosed', payload);
+      };
+
+      void client.payments
+        .requestPayment(target)
+        .then((res) => {
+          const status = normalizeInvoiceStatus(res.status);
+          finish(status, {
+            ...(res.orderId ? { orderId: res.orderId } : {}),
+            ...(res.rail ? { rail: String(res.rail) } : {}),
+            ...(res.receiptId !== undefined ? { receiptId: res.receiptId } : {}),
+          });
+        })
+        .catch((err: unknown) => {
+          if (
+            err instanceof FabushiBridgeError &&
+            err.code === BRIDGE_ERROR_CODES.METHOD_NOT_FOUND &&
+            typeof targetGlobal.TelegramWebviewProxy?.postEvent === 'function'
+          ) {
+            if (cb) {
+              let set = pendingInvoiceCallbacks.get(urlOrToken);
+              if (!set) {
+                set = new Set();
+                pendingInvoiceCallbacks.set(urlOrToken, set);
+              }
+              set.add((status) => {
+                settled = true;
+                cb(status);
+              });
+            }
+            targetGlobal.TelegramWebviewProxy.postEvent(
+              'web_app_open_invoice',
+              JSON.stringify({ slug: target.payToken, url: urlOrToken }),
+            );
+            return;
+          }
+          const status: InvoiceClosedStatus =
+            err instanceof FabushiBridgeError && err.isPaymentCancelled() ? 'cancelled' : 'failed';
+          finish(status);
+        });
+    },
     showAlert(message: string, cb?: () => void) {
       void client.ui
         .modal({ title: 'Alert', message, buttons: [{ id: 'ok', text: 'OK', type: 'ok' }] })
@@ -1640,6 +2073,47 @@ export function installTelegramWebAppShim(
 
   client.on('host.viewportChanged', (payload) => {
     emitTg('viewportChanged', payload);
+  });
+
+  client.on('host.invoiceClosed', (payload) => {
+    const status = normalizeInvoiceStatus(payload.status);
+    const url =
+      typeof payload.url === 'string'
+        ? payload.url
+        : typeof payload.slug === 'string'
+          ? payload.slug
+          : '';
+    const orderId = typeof payload.orderId === 'string' ? payload.orderId : undefined;
+    const rail = typeof payload.rail === 'string' ? payload.rail : undefined;
+    const receiptId =
+      typeof payload.receiptId === 'string' || payload.receiptId === null
+        ? payload.receiptId
+        : undefined;
+    const normalized: InvoiceClosedEventPayload = {
+      url,
+      status,
+      ...(orderId ? { orderId } : {}),
+      ...(rail ? { rail } : {}),
+      ...(receiptId !== undefined ? { receiptId } : {}),
+    };
+    if (url) {
+      const cbs = pendingInvoiceCallbacks.get(url);
+      if (cbs) {
+        pendingInvoiceCallbacks.delete(url);
+        for (const fn of [...cbs]) {
+          try {
+            fn(status);
+          } catch {
+            // ignore callback failure
+          }
+        }
+      }
+    }
+    emitTg('invoiceClosed', normalized);
+  });
+
+  client.on('host.authScopeChanged', (payload) => {
+    emitTg('authScopeChanged', payload);
   });
 
   if (!targetGlobal.Telegram) {

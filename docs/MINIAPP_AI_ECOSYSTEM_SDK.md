@@ -897,3 +897,363 @@ curl -fsS "https://miniapp.cloudbrew.example.com/.well-known/fabushi-miniapp.jso
 | **TypeScript SDK（`@fabushi/app-sdk`）** | `sdk/typescript/src/bridge.ts`<br>`sdk/typescript/src/index.ts` | 提供 `WebMcpFileAttachment`、`attachmentToFile`、`extractWebMcpFiles`、`attachFilesToInput` 以及 `FabushiHostClient.ai` 自动镜像至 `window.FabushiMiniApp` / `navigator.modelContext`。 |
 | **自动化发布脚本** | `crates/fabushi_miniapp/src/bin/publish_fabushi_miniapp.rs` | 演示如何通过 `POST /api/v1/bots`、`POST /bot{token}/publishMiniApp`（同时携带 `capability_manifest` 与 `manifest_url`）及 `setChatMenuButton` 一键完成小程序与 AI 能力的上线配置。 |
 | **平台 Layer 1 协议内核** | `crates/fabushi_harness/src/miniapp/{manifest,file_attachment,projection,policy,sdk_js}.rs` | 可直接查阅 Fabushi 宿主侧的清单净化规则、宿主文件安全解析器、零硬编码意图匹配算法、`fabushi-app://` 原点校验策略与 Bridge v3 权威 JS 源码。 |
+
+---
+
+## 9. 小程序统一登录认证与双轨支付集成指南（Auth & Dual-Rail Payments）
+
+> 完整架构设计与安全不变量见权威规范 [`PRD/2026-12-07-fabushi-miniapp-auth-and-payments.md`](../PRD/2026-12-07-fabushi-miniapp-auth-and-payments.md)。
+
+Fabushi 为 `.fapp` 离线小程序与在线托管小程序提供统一的 **隐私隔离身份登录（`openid` / `unionid` + ES256 JWKS `id_token` + `code2session` + PKCE S256）** 与 **防篡改双轨支付（Fabushi Stars `XTR` + Alipay RSA2 / WeChat Pay v3 / Stripe 法币结账）**。
+
+> **核心安全红线**：Fabushi 宿主**严禁**向第三方小程序注入宿主 IM Bearer Token（`window.__TG_AUTH_TOKEN__` 已对第三方 WebApp 彻底移除）；前端与 LLM 也**永远不能决定支付金额**——所有金额必须由你的后端预下单后通过平台签名 `pay_token` 绑定，并由宿主原生收银台展示服务端权威摘要与单次值绑定确认（`ApproveOnce`）。
+
+### 9.1 在 `manifest.json`（`fabushi.app/v1`）声明身份与支付能力
+
+按最小权限原则在清单中声明所需的身份细粒度能力与支付能力（新增 `identity.email`、`identity.phone` 或 `payments` 属于高危能力，升级时将自动触发 Permission Diff Gate 并要求用户显式授权）：
+
+```json
+{
+  "schema": "fabushi.app/v1",
+  "id": "com.cloudbrew.coffee",
+  "slug": "cloudbrew",
+  "name": "CloudBrew 云萃咖啡",
+  "version": "2.0.0",
+  "capabilities": {
+    "required": ["identity.read", "payments", "theme.read"],
+    "optional": ["identity.profile", "identity.email", "identity.phone"]
+  },
+  "network": {
+    "allowHosts": ["api.cloudbrew.example.com"]
+  }
+}
+```
+
+### 9.2 TypeScript SDK（`@fabushi/app-sdk`）完整接入示例
+
+#### 1. 登录认证、PKCE 换票与细粒度 Scope 申请
+
+```typescript
+import {
+  BRIDGE_ERROR_CODES,
+  FabushiBridgeError,
+  FabushiHostClient,
+} from '@fabushi/app-sdk';
+
+const client = new FabushiHostClient({ appId: 'com.cloudbrew.coffee' });
+
+// 监听用户在系统设置中变更或撤销授权范围
+client.on('host.authScopeChanged', (payload) => {
+  console.log('Updated scopes:', payload.grantedScopes, 'revoked:', payload.revokedScopes);
+});
+
+async function signInWithFabushi() {
+  // 方式 A：零摩擦获取当前会话 initData 与 ES256 id_token（可离线通过 JWKS 公钥验签）
+  const init = await client.auth.getInitData();
+  console.log('App-isolated openId:', init.openId, 'unionId:', init.unionId);
+
+  // 方式 B：高安全服务端会话 —— 生成 PKCE S256 并向宿主申请一次性 code
+  const verifier = crypto.randomUUID() + crypto.randomUUID();
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  const codeChallenge = btoa(String.fromCharCode(...new Uint8Array(digest)))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+
+  const { code, state } = await client.auth.login({
+    codeChallenge,
+    codeChallengeMethod: 'S256',
+    state: 'csrf_nonce_01',
+  });
+
+  // 将一次性 code + verifier 交给商户后端调用 /api/v1/fabushi/apps/auth/code2session
+  const sessionResp = await client.net.fetch({
+    url: 'https://api.cloudbrew.example.com/auth/fabushi-session',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ code, codeVerifier: verifier, state }),
+  });
+  return JSON.parse(sessionResp.body);
+}
+
+async function requestReceiptEmailScope() {
+  const current = await client.auth.getScopes();
+  if (current.grantedScopes.includes('email')) return current;
+  try {
+    return await client.auth.requestScope(
+      ['profile', 'email'],
+      '用于自动发送电子发票与门店取餐提醒',
+    );
+  } catch (err) {
+    if (err instanceof FabushiBridgeError && err.isScopeDenied()) {
+      await client.ui.toast('已跳过邮箱授权，可在设置中随时开启', 'info');
+      return current;
+    }
+    throw err;
+  }
+}
+```
+
+#### 2. 发起双轨防篡改支付、订阅与订单状态核验
+
+```typescript
+import {
+  FabushiBridgeError,
+  FabushiHostClient,
+  installTelegramWebAppShim,
+} from '@fabushi/app-sdk';
+
+const client = new FabushiHostClient({ appId: 'com.cloudbrew.coffee' });
+
+// 监听异步法币支付结果或原生收银台关闭事件
+client.on('host.invoiceClosed', (evt) => {
+  console.log('Invoice closed:', evt.orderId, evt.status, evt.rail);
+});
+
+async function checkoutSku(skuId: string, preferredRail?: 'stars' | 'alipay' | 'wechat' | 'stripe') {
+  // 1. 仅向商户后端提交业务 SKU，由商户后端权威计价并向 Fabushi 申请签名 pay_token
+  const preOrderResp = await client.net.fetch({
+    url: 'https://api.cloudbrew.example.com/orders/create',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ skuId }),
+  });
+  const { orderId, payToken } = JSON.parse(preOrderResp.body) as {
+    orderId: string;
+    payToken: string;
+  };
+
+  // 2. 拉起宿主原生收银台（SDK 与宿主严格白名单校验，仅传递 payToken 与可选 preferredRail）
+  try {
+    const result = await client.payments.requestPayment({ payToken, preferredRail });
+    if (result.status === 'paid') {
+      await client.ui.toast(`支付成功，回执 ${result.receiptId ?? ''}`, 'success');
+    }
+    // 3. 按需查询权威服务端订单状态（含允许支付轨与退款进度）
+    return await client.payments.getOrderStatus(orderId);
+  } catch (err) {
+    if (err instanceof FabushiBridgeError) {
+      if (err.isPaymentCancelled()) {
+        await client.ui.toast('已取消支付', 'info');
+        return null;
+      }
+      if (err.isComplianceBlocked()) {
+        // 例如 iOS/Android 端数字商品尝试走法币轨（-32014），自动提示改用 Fabushi Stars
+        await client.ui.toast('移动端数字商品请使用 Fabushi Stars 完成支付', 'warning');
+        return null;
+      }
+      if (err.isPaymentFailed()) {
+        await client.ui.toast(`支付失败：${err.message}`, 'error');
+        return null;
+      }
+    }
+    throw err;
+  }
+}
+
+// 周期订阅同理使用 signed payToken
+async function subscribePro(payToken: string) {
+  return client.payments.requestSubscription({ payToken, preferredRail: 'stars' });
+}
+
+// 向后兼容现有 Telegram Mini App：Telegram.WebApp.openInvoice 自动转发至 payments.requestPayment
+const tg = installTelegramWebAppShim(client);
+tg.onEvent('invoiceClosed', (ev) => console.log('TG shim invoiceClosed:', ev));
+tg.openInvoice('https://pay.fabushi.app/checkout?pay_token=<SIGNED_PAY_TOKEN>&rail=stars', (status) => {
+  console.log('openInvoice callback status:', status);
+});
+```
+
+#### 3. 认证与支付桥接错误码速查
+
+| 错误常量 | 错误码 | 谓词方法 | 典型处理 |
+|---|---|---|---|
+| `AUTH_CANCELLED` | `-32010` | `err.isAuthCancelled()` | 用户取消登录，保持游客态 |
+| `SCOPE_DENIED` | `-32011` | `err.isScopeDenied()` | 用户拒绝授权，优雅降级不阻断主流程 |
+| `PAYMENT_CANCELLED` | `-32012` | `err.isPaymentCancelled()` | 用户关闭收银台，保留未支付订单 |
+| `PAYMENT_FAILED` | `-32013` | `err.isPaymentFailed()` | 余额不足 / `pre_checkout` 拒绝 / 渠道失败 |
+| `COMPLIANCE_BLOCKED` | `-32014` | `err.isComplianceBlocked()` | iOS/Android 数字商品禁用法币轨，切换 `stars` |
+
+### 9.3 Rust SDK（`fabushi_app_sdk`）完整接入示例
+
+适用于使用 Rust 编译便携 `logic/plugin.wasm` 或构建离线 `.fapp` 工具链的开发者：
+
+```rust
+use fabushi_app_sdk::prelude::*;
+
+fn build_commerce_manifest() -> Result<FabushiAppManifest, Vec<String>> {
+    ManifestBuilder::new("com.cloudbrew.coffee", "cloudbrew", "CloudBrew", "2.0.0")
+        .description("精品咖啡点单与会员小程序")
+        .trust_tier(TrustTier::Verified)
+        .require_capability("identity.read")
+        .require_capability("payments")
+        .optional_capability("identity.profile")
+        .optional_capability("identity.email")
+        .allow_host("api.cloudbrew.example.com")
+        .build_validated()
+}
+
+fn build_auth_and_payment_rpcs() {
+    let mut rpc = HostRpcBuilder::new("com.cloudbrew.coffee");
+
+    // 1. 获取签名 initData + ES256 id_token
+    let req_init = rpc.auth_get_init_data();
+
+    // 2. 发起 PKCE S256 登录获取一次性授权码
+    let req_login = rpc.auth_login(&AuthLoginParams {
+        code_challenge: Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".to_string()),
+        code_challenge_method: None, // 自动填充 "S256"
+        state: Some("csrf_nonce_01".to_string()),
+    });
+
+    // 3. 申请额外用户资料授权并查询已授权范围
+    let req_scope = rpc.auth_request_scope(&["profile", "email"], Some("发送电子收据"));
+    let req_scopes = rpc.auth_get_scopes();
+
+    // 4. 发起原生收银台支付 / 查询权威订单状态 / 发起订阅
+    let req_pay = rpc.payments_request_payment("eyJhbGciOiJFUzI1NiJ9...", Some(MiniAppPaymentRail::Stars));
+    let req_status = rpc.payments_get_order_status("ord_mapp_20261207_01");
+    let req_sub = rpc.payments_request_subscription("eyJhbGciOiJFUzI1NiJ9...", None);
+
+    // 5. 识别新增错误码
+    assert_eq!(HostErrorCode::from_code(-32014), Some(HostErrorCode::ComplianceBlocked));
+    let _ = (req_init, req_login, req_scope, req_scopes, req_pay, req_status, req_sub);
+}
+```
+
+### 9.4 商户服务端 REST API 与 Webhook 端到端集成（`curl` & Node.js）
+
+#### 1. 获取平台 JWKS 公钥与 OIDC 发现文档
+
+```bash
+# 拉取 ES256 公钥集合（用于本地离线验签 id_token 与 pay_token）
+curl -sS "https://<fabushi-server>/.well-known/jwks.json"
+
+# 拉取 MiniApp OIDC 发现文档
+curl -sS "https://<fabushi-server>/.well-known/fabushi-miniapp-openid"
+```
+
+#### 2. 创建应用凭据与注册商户
+
+```bash
+# 为你的小程序创建/轮换 app_secret 与 webhook_secret（明文仅返回一次，请立即存入密钥库）
+curl -sS -X POST "https://<fabushi-server>/api/v1/fabushi/apps/com.cloudbrew.coffee/credentials" \
+  -H "Authorization: Bearer <DEVELOPER_JWT>" \
+  -H "Content-Type: application/json" \
+  -d '{ "developer_org_id": "org_cloudbrew" }'
+
+# 注册商户结算主体与公网 HTTPS notify_url（经服务端 SSRF 强校验）
+curl -sS -X POST "https://<fabushi-server>/api/v1/fabushi/merchants/register" \
+  -H "Authorization: Bearer <DEVELOPER_JWT>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "display_name": "CloudBrew Coffee Co.",
+    "notify_url": "https://api.cloudbrew.example.com/webhooks/fabushi-payments"
+  }'
+```
+
+#### 3. 服务端 `code2session` 换票与按 Scope 拉取 `userinfo`
+
+```bash
+# 原子核销一次性 code + PKCE code_verifier，换取 openid / unionid / id_token / access_token
+curl -sS -X POST "https://<fabushi-server>/api/v1/fabushi/apps/auth/code2session" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "app_id": "com.cloudbrew.coffee",
+    "app_secret": "<APP_SECRET>",
+    "code": "fb_code_onetime_01",
+    "code_verifier": "<ORIGINAL_PKCE_VERIFIER>"
+  }'
+
+# 使用受限 access_token 获取按已授 Scope 裁剪的用户资料
+curl -sS "https://<fabushi-server>/api/v1/fabushi/apps/auth/userinfo" \
+  -H "Authorization: Bearer <MINIAPP_ACCESS_TOKEN>"
+```
+
+#### 4. 商户后端预下单、退款与查询分账账本
+
+```bash
+# 1. 创建预下单（返回 ord_mapp_* 与 ES256 签名 pay_token，支持幂等键）
+curl -sS -X POST "https://<fabushi-server>/api/v1/fabushi/apps/payments/orders" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "app_id": "com.cloudbrew.coffee",
+    "app_secret": "<APP_SECRET>",
+    "idempotency_key": "cb-order-20261207-0001",
+    "goods_type": "physical",
+    "currency": "CNY",
+    "amount_minor": 2800,
+    "title": "燕麦拿铁（少冰/无糖）",
+    "line_items": [{ "sku": "oat-latte", "label": "燕麦拿铁", "amount_minor": 2800 }],
+    "pre_checkout_url": "https://api.cloudbrew.example.com/webhooks/pre-checkout",
+    "notify_url": "https://api.cloudbrew.example.com/webhooks/fabushi-payments"
+  }'
+
+# 2. 发起全额或部分退款
+curl -sS -X POST "https://<fabushi-server>/api/v1/fabushi/apps/payments/refunds" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "app_id": "com.cloudbrew.coffee",
+    "app_secret": "<APP_SECRET>",
+    "order_id": "ord_mapp_20261207_01",
+    "amount_minor": 2800,
+    "reason": "用户取消自提订单"
+  }'
+
+# 3. 查询商户分账流水账本
+curl -sS "https://<fabushi-server>/api/v1/fabushi/merchants/ledger" \
+  -H "Authorization: Bearer <DEVELOPER_JWT>"
+```
+
+#### 5. 商户 Webhook 常量时间 HMAC-SHA256 验签示例（Node.js）
+
+```javascript
+import crypto from 'node:crypto';
+import express from 'express';
+
+const WEBHOOK_SECRET = process.env.FABUSHI_WEBHOOK_SECRET;
+
+function verifyFabushiPaymentWebhook(rawBodyBuffer, timestampHeader, sigHeader, maxSkewSecs = 300) {
+  const ts = Number(timestampHeader || '0');
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(ts) || Math.abs(now - ts) > maxSkewSecs) {
+    throw new Error('webhook_timestamp_out_of_window');
+  }
+  const match = /^v1=([0-9a-f]{64})$/i.exec(String(sigHeader || '').trim());
+  if (!match) throw new Error('invalid_signature_header');
+
+  const payload = Buffer.concat([Buffer.from(`${ts}.`, 'utf8'), rawBodyBuffer]);
+  const expectedHex = crypto.createHmac('sha256', WEBHOOK_SECRET).update(payload).digest('hex');
+  const provided = Buffer.from(match[1].toLowerCase(), 'hex');
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
+    throw new Error('webhook_signature_mismatch');
+  }
+  return JSON.parse(rawBodyBuffer.toString('utf8'));
+}
+
+const app = express();
+app.post('/webhooks/fabushi-payments', express.raw({ type: 'application/json', limit: '256kb' }), (req, res) => {
+  try {
+    const event = verifyFabushiPaymentWebhook(
+      req.body,
+      req.headers['x-fabushi-timestamp'],
+      req.headers['x-fabushi-signature'],
+    );
+    // 按 event.event_id / event.order_id 做幂等履约
+    console.log('Verified Fabushi payment event:', event.event_type, event.order_id, event.status);
+    res.json({ received: true });
+  } catch (err) {
+    res.status(401).json({ error: err.message });
+  }
+});
+```
+
+### 9.5 支付合规与上线前认证验收清单
+
+- [ ] **零宿主凭证依赖**：前端代码不读取、不依赖 `window.__TG_AUTH_TOKEN__`，仅使用 `client.auth.getInitData()` / `client.auth.login()`。
+- [ ] **隐私隔离身份存储**：业务数据库以 `(app_id, openid)`（或同组织 `unionid`）为主键，严禁硬编码假定内部整数 `user_id`。
+- [ ] **签名与时效核验**：服务端已完成 `/.well-known/jwks.json` ES256 验签或 `code2session` (+ PKCE S256) 换票，并校验 `auth_date` 防重放窗口。
+- [ ] **双轨合规策略**：针对 `ios` / `android` 的 `digital` 商品默认使用 `currency: "XTR"` 与 `stars` 支付轨，并在遇到 `-32014 COMPLIANCE_BLOCKED` 时优雅引导。
+- [ ] **权威后端计价与幂等履约**：预下单金额完全由商户后端计算并带 `idempotency_key`；Webhook 端点完成常量时间 `X-Fabushi-Signature` 验签、时间窗检查与 `event_id` 幂等去重，且指向公网 `https://` 地址。
+

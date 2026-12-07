@@ -578,6 +578,64 @@ fn extract_webmcp_page_error(summary: Option<&Value>) -> Option<String> {
     None
 }
 
+/// Returns `true` when an LLM attempts to invoke a reserved host auth/payment RPC method directly
+/// via `webmcp_call_tool` (these require interactive human confirmation in native Desktop modals).
+pub fn is_reserved_host_auth_or_payment_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "auth.requestscope"
+            | "auth.login"
+            | "payments.requestpayment"
+            | "payments.requestsubscription"
+            | "web_app_open_invoice"
+            | "openinvoice"
+    )
+}
+
+/// Recursively strips host-privileged auth, wallet, and approval-bypass fields from LLM-supplied
+/// WebMCP tool arguments so an LLM cannot escalate trust boundaries (AGENTS.md §4).
+pub fn strip_privileged_host_fields_from_webmcp_args(val: &mut Value) {
+    const BLOCKED_KEYS: &[&str] = &[
+        "approvenode",
+        "approve_node",
+        "bypassapproval",
+        "bypass_approval",
+        "walletbalance",
+        "wallet_balance",
+        "costcredits",
+        "cost_credits",
+        "allowedroots",
+        "allowed_roots",
+        "activeturnowner",
+        "active_turn_owner",
+        "usercontrolled",
+        "user_controlled",
+        "authbearer",
+        "auth_bearer",
+        "sessiontoken",
+        "session_token",
+        "__tg_auth_token__",
+    ];
+    match val {
+        Value::Object(map) => {
+            map.retain(|k, _| {
+                let norm = k.trim().to_ascii_lowercase();
+                !BLOCKED_KEYS.contains(&norm.as_str())
+            });
+            for child in map.values_mut() {
+                strip_privileged_host_fields_from_webmcp_args(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                strip_privileged_host_fields_from_webmcp_args(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// In-process `PlatformImBridge` wired into `FabushiBotHost` on Desktop so local Fabushi bots
 /// execute WebMCP tools, read resources, and request human takeover through `AppShell`'s live
 /// PiP `BotAttachWebView` without requiring server-side bot execution.
@@ -1316,8 +1374,15 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| "'tool_name' is required".to_string())?;
-                    // Preserve all tool arguments verbatim, including host-injected `_fabushi_files`.
-                    let tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    if is_reserved_host_auth_or_payment_tool(tool) {
+                        return Err(format!(
+                            "tool '{tool}' requires explicit interactive user confirmation via Fabushi native host modal and cannot be invoked directly by an LLM"
+                        ));
+                    }
+                    // Preserve legitimate app tool arguments (including host-injected `_fabushi_files`),
+                    // while stripping any LLM-injected host-privileged auth/payment/approval fields.
+                    let mut tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    strip_privileged_host_fields_from_webmcp_args(&mut tool_args);
                     let status_msg = args
                         .get("status_message")
                         .and_then(Value::as_str)

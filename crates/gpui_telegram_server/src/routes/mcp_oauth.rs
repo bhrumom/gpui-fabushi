@@ -40,6 +40,8 @@ pub const MCP_SUPPORTED_SCOPES: &[&str] = &[
     "chats:read",
     "miniapp:control",
     "tasks:manage",
+    "connectors:read",
+    "connectors:use",
 ];
 
 /// Default OAuth scopes advertised in `401 WWW-Authenticate` and used when an MCP client
@@ -1272,6 +1274,27 @@ pub async fn oauth_authorize_login(
             .db
             .list_computer_nodes(user_id, None, now_ms)
             .unwrap_or_default();
+        let connectors: Vec<Value> = state
+            .db
+            .list_marketplace_user_connections(UserId(user_id))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| {
+                let tool_count = crate::routes::marketplace::effective_tools_for_connection(&c).len();
+                let remote_executable =
+                    crate::routes::marketplace::is_remote_executable_connector(&c);
+                json!({
+                    "app_id": c.app_id,
+                    "name": c.name,
+                    "kind": c.kind,
+                    "status": c.status,
+                    "account_label": c.account_label,
+                    "transport": c.transport,
+                    "remote_executable": remote_executable,
+                    "tool_count": tool_count,
+                })
+            })
+            .collect();
         let mut resp = Json(json!({
             "ok": true,
             "user_id": user_id,
@@ -1280,6 +1303,7 @@ pub async fn oauth_authorize_login(
             "client_name": tx.client_name,
             "requested_scopes": tx.requested_scopes,
             "devices": nodes,
+            "connectors": connectors,
         }))
         .into_response();
         if let Ok(hv) = HeaderValue::from_str(&set_user_cookie) {
@@ -1508,6 +1532,46 @@ pub async fn oauth_authorize_approve(
         owned
     };
 
+    // Collect allowed_connector_ids (all vs selected)
+    let connector_scope = first_param(&params, "connector_scope").unwrap_or("");
+    let submitted_connectors: Vec<String> = params
+        .get("allowed_connector_ids")
+        .map(|vals| {
+            vals.iter()
+                .flat_map(|v| v.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let allowed_connector_ids = if connector_scope.eq_ignore_ascii_case("all")
+        || submitted_connectors.iter().any(|c| c == "*")
+        || (connector_scope.is_empty() && submitted_connectors.is_empty())
+    {
+        vec!["*".to_string()]
+    } else {
+        let owned_app_ids: BTreeSet<String> = state
+            .db
+            .list_marketplace_user_connections(UserId(user_id))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.app_id)
+            .collect();
+        let mut owned = Vec::new();
+        let mut seen = BTreeSet::new();
+        for cid in submitted_connectors {
+            if owned_app_ids.contains(&cid) && seen.insert(cid.clone()) {
+                owned.push(cid);
+            }
+        }
+        if owned.is_empty() {
+            owned.push("__none__".to_string());
+        }
+        owned
+    };
+
     let raw_code = format!("fbmcp_code_{}", random_b64url(24));
     let code_rec = McpOAuthCodeRecord {
         code_hash: sha256_hex(&raw_code),
@@ -1519,6 +1583,7 @@ pub async fn oauth_authorize_approve(
         code_challenge_method: tx.code_challenge_method.clone(),
         scopes: granted_scopes,
         allowed_node_ids,
+        allowed_connector_ids,
         issued_family_id: None,
         expires_at_ms: now_ms + MCP_AUTH_CODE_TTL_MS,
         consumed_at_ms: None,
@@ -1822,6 +1887,7 @@ pub async fn mcp_grants_list(auth: AuthBearer, State(state): State<Arc<AppState>
                     client_name: g.client_name,
                     scopes: g.scopes,
                     allowed_node_ids: g.allowed_node_ids,
+                    allowed_connector_ids: g.allowed_connector_ids,
                     created_at_ms: g.created_at_ms,
                     last_used_ms: g.last_used_ms,
                     expires_at_ms: g.expires_at_ms,
@@ -1970,6 +2036,14 @@ fn scope_label(scope: &str) -> (&'static str, &'static str) {
         "chats:read" => ("查看会话与联系人列表", "List chat dialogs"),
         "miniapp:control" => ("查看与管理 Bot 及小程序", "Inspect bots and mini apps"),
         "tasks:manage" => ("查看与创建后台任务", "List and create background tasks"),
+        "connectors:read" => (
+            "查看账号已连接的 MCP 连接器与可用工具",
+            "View connected account MCP connectors and exposed tools",
+        ),
+        "connectors:use" => (
+            "统一调用账号已连接的 MCP 连接器工具（如 GitHub、Slack 等）",
+            "Invoke tools from connected account MCP connectors (e.g. GitHub, Slack)",
+        ),
         _ => ("访问受保护资源", "Access protected resource"),
     }
 }
@@ -2344,6 +2418,10 @@ fn render_consent_html(
         .db
         .list_computer_nodes(user_id, None, now_ms)
         .unwrap_or_default();
+    let connectors = state
+        .db
+        .list_marketplace_user_connections(UserId(user_id))
+        .unwrap_or_default();
 
     let client_name = html_escape(&tx.client_name);
     let redirect_uri = html_escape(&tx.redirect_uri);
@@ -2385,6 +2463,38 @@ fn render_consent_html(
         ));
     }
 
+    let mut connector_items = String::new();
+    for c in &connectors {
+        let cid = html_escape(&c.app_id);
+        let cname = html_escape(&c.name);
+        let remote_ok = crate::routes::marketplace::is_remote_executable_connector(c);
+        let tool_count = crate::routes::marketplace::effective_tools_for_connection(c).len();
+        let status_dot = if c.status.eq_ignore_ascii_case("connected") {
+            if remote_ok {
+                format!("🟢 已连接 Connected · {tool_count} tools")
+            } else {
+                "💻 仅桌面本地 Local Desktop".to_string()
+            }
+        } else {
+            format!("🟠 {}", html_escape(&c.status))
+        };
+        let acct_suffix = c
+            .account_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains("://") && s.len() <= 48)
+            .map(|s| format!(" · {}", html_escape(s)))
+            .unwrap_or_default();
+        connector_items.push_str(&format!(
+            r#"<label class="chk" style="margin:0;font-weight:400;"><input type="checkbox" name="allowed_connector_ids" value="{cid}" /><div><div>{cname}{acct_suffix} <span style="font-size:12px;color:var(--muted);">({status_dot})</span></div><div class="mono">{cid}</div></div></label>"#
+        ));
+    }
+    let connector_empty_hint = if connectors.is_empty() {
+        r#"<p class="scope-hint">当前账号尚未连接外部 MCP 连接器；保持默认「所有当前及新增连接器」后，后续在 Fabushi 市场连接 GitHub、Slack 等连接器即可自动通过本官方 MCP 统一使用。</p>"#
+    } else {
+        ""
+    };
+
     format!(
         r#"<!DOCTYPE html>
 <html lang="zh-CN" data-fabushi-oauth-ui="v2">
@@ -2413,13 +2523,20 @@ fn render_consent_html(
         <div class="scope-list">
           {scope_items}
         </div>
-        <p class="scope-hint">授权后，{client_name} 将可直接操作所选设备（无需在 Fabushi 桌面端逐次弹窗确认）；您可随时在「设置 &gt; 电脑 &gt; MCP」中撤销此授权。</p>
+        <p class="scope-hint">授权后，{client_name} 将可直接操作所选设备并统一调用所选已连接 MCP 连接器（无需逐个重复配置或弹窗确认）；您可随时在「设置 &gt; 电脑 &gt; MCP」中撤销此授权。</p>
       </div>
       <div class="box">
         <div style="font-size:13px;font-weight:600;margin-bottom:6px;">允许控制的设备 / Allowed Devices</div>
         <label class="chk" style="margin:0;font-weight:400;"><input type="radio" name="device_scope" value="all" checked /><div><strong>所有当前及新增设备 / All Devices (*)</strong></div></label>
         <label class="chk" style="margin:0;font-weight:400;"><input type="radio" name="device_scope" value="selected" /><div><strong>仅限勾选设备 / Selected Devices Only</strong></div></label>
         {device_items}
+      </div>
+      <div class="box">
+        <div style="font-size:13px;font-weight:600;margin-bottom:6px;">允许使用的已连接 MCP 连接器 / Allowed Connected MCP Connectors</div>
+        <label class="chk" style="margin:0;font-weight:400;"><input type="radio" name="connector_scope" value="all" checked /><div><strong>所有当前及新增已连接连接器 / All Connected Connectors (*)</strong></div></label>
+        <label class="chk" style="margin:0;font-weight:400;"><input type="radio" name="connector_scope" value="selected" /><div><strong>仅限勾选连接器 / Selected Connectors Only</strong></div></label>
+        {connector_items}
+        {connector_empty_hint}
       </div>
       <div class="btn-row">
         <button type="submit" name="decision" value="deny" class="btn-sec">拒绝 / Deny</button>

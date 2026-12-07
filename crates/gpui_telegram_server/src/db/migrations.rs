@@ -99,6 +99,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         (53, crate::db::schema::MIGRATION_V53_EXTENSION_SIGN_IN),
         (54, crate::db::fapp_store::MIGRATION_V54_FAPP_APPS),
         (55, MIGRATION_V55_CRON_WORKFLOW_METADATA),
+        (
+            56,
+            crate::db::mcp_oauth_store::MIGRATION_V56_MCP_OAUTH_CONNECTORS,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

@@ -57,7 +57,7 @@ fn build_http_client() -> reqwest::Client {
 async fn ssrf_client_for_url(
     raw_url: &str,
     allow_private_nets: bool,
-) -> Result<reqwest::Client, String> {
+) -> std::result::Result<reqwest::Client, String> {
     let validated =
         crate::security::ssrf::validate_outbound_url(raw_url, allow_private_nets).await?;
     crate::security::ssrf::ssrf_http_client_for(
@@ -87,6 +87,74 @@ fn should_skip_native_connector_http_ssrf(
             .map(str::trim)
             .unwrap_or("")
             .is_empty()
+}
+
+pub fn connector_id_for_connection(conn: &MarketplaceConnectionDto) -> String {
+    conn.metadata
+        .get("connector_id")
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            conn.app_id
+                .strip_prefix("connector:")
+                .unwrap_or(&conn.app_id)
+                .to_string()
+        })
+        .trim()
+        .to_ascii_lowercase()
+}
+
+pub fn is_http_mcp_transport(transport: &str) -> bool {
+    matches!(
+        transport.trim().to_ascii_lowercase().as_str(),
+        "http" | "https" | "sse" | "streamable_http" | "streamable-http"
+    )
+}
+
+/// Returns `true` if the connection can be safely executed from the cloud server
+/// (cloud-API native connectors like GitHub/Slack/Discord/Telegram/WhatsApp/X, or remote
+/// HTTP/SSE/Streamable-HTTP MCP plugins). Desktop-local STDIO/CLI connectors return `false`.
+pub fn is_remote_executable_connector(conn: &MarketplaceConnectionDto) -> bool {
+    if conn.kind.eq_ignore_ascii_case("connector") {
+        let cid = connector_id_for_connection(conn);
+        let is_local_vault_cli = matches!(cid.as_str(), "onepassword" | "bitwarden" | "protonpass");
+        !is_local_vault_cli && !conn.transport.eq_ignore_ascii_case("stdio")
+    } else {
+        is_http_mcp_transport(&conn.transport)
+            && conn.endpoint.as_deref().is_some_and(|ep| {
+                let t = ep.trim();
+                t.starts_with("http://") || t.starts_with("https://")
+            })
+    }
+}
+
+/// Returns the canonical list of tools exposed by a user's marketplace connection.
+/// For native connectors, merges built-in canonical tool definitions with persisted
+/// `discovered_tools` so existing connections automatically inherit newly added tools.
+pub fn effective_tools_for_connection(
+    conn: &MarketplaceConnectionDto,
+) -> Vec<MarketplaceToolSchemaDto> {
+    if conn.kind.eq_ignore_ascii_case("connector") {
+        let cid = connector_id_for_connection(conn);
+        let mut merged: Vec<MarketplaceToolSchemaDto> = native_connector_tools(&cid)
+            .into_iter()
+            .map(|canonical| MarketplaceToolSchemaDto {
+                name: canonical.name,
+                description: canonical.description,
+                input_schema: canonical.input_schema,
+            })
+            .collect();
+        let mut seen: std::collections::HashSet<String> =
+            merged.iter().map(|t| t.name.clone()).collect();
+        for persisted in &conn.discovered_tools {
+            if seen.insert(persisted.name.clone()) {
+                merged.push(persisted.clone());
+            }
+        }
+        merged
+    } else {
+        conn.discovered_tools.clone()
+    }
 }
 
 fn to_proto_tools(tools: &[McpDiscoveredTool]) -> Vec<MarketplaceToolSchemaDto> {
@@ -412,26 +480,7 @@ pub fn register_live_connection_in_mcp_registry_with_policy(
     // Merge canonical native connector tools (e.g. all 16 GitHub tools) with persisted
     // discovered_tools so previously connected accounts automatically gain newly added tools
     // AND upgraded parameter schemas (such as pagination & compact flags) without reconnecting.
-    let effective_tools = if is_native {
-        let mut merged: Vec<MarketplaceToolSchemaDto> = native_connector_tools(&connector_id)
-            .into_iter()
-            .map(|canonical| MarketplaceToolSchemaDto {
-                name: canonical.name,
-                description: canonical.description,
-                input_schema: canonical.input_schema,
-            })
-            .collect();
-        let mut seen: std::collections::HashSet<String> =
-            merged.iter().map(|t| t.name.clone()).collect();
-        for persisted in &conn.dto.discovered_tools {
-            if seen.insert(persisted.name.clone()) {
-                merged.push(persisted.clone());
-            }
-        }
-        merged
-    } else {
-        conn.dto.discovered_tools.clone()
-    };
+    let effective_tools = effective_tools_for_connection(&conn.dto);
 
     let mut registered_tool_names: Vec<String> = Vec::with_capacity(effective_tools.len());
     for tool in &effective_tools {
@@ -1047,6 +1096,9 @@ pub async fn marketplace_connections_connect(
             },
             state.config.ssrf_allow_private_nets,
         );
+        state
+            .mcp_sessions
+            .notify_tools_list_changed_for_user(auth.user_id.0);
         return (
             StatusCode::OK,
             Json(ConnectMarketplaceAppResponse {
@@ -1283,6 +1335,9 @@ pub async fn marketplace_connections_connect(
             state.config.ssrf_allow_private_nets,
         );
         state
+            .mcp_sessions
+            .notify_tools_list_changed_for_user(auth.user_id.0);
+        state
             .db
             .increment_marketplace_app_installs(app_id)
             .unwrap_or(0)
@@ -1412,6 +1467,9 @@ pub async fn marketplace_connection_probe(
                     },
                     state.config.ssrf_allow_private_nets,
                 );
+                state
+                    .mcp_sessions
+                    .notify_tools_list_changed_for_user(auth.user_id.0);
                 return (
                     StatusCode::OK,
                     Json(ConnectMarketplaceAppResponse {
@@ -1448,12 +1506,15 @@ pub async fn marketplace_connection_probe(
                     err_code,
                     &sanitized,
                 );
+                state
+                    .mcp_sessions
+                    .notify_tools_list_changed_for_user(auth.user_id.0);
                 return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "probe_failed", &sanitized);
             }
         }
     }
 
-    if !hydrated.dto.transport.eq_ignore_ascii_case("http") {
+    if !is_http_mcp_transport(&hydrated.dto.transport) {
         return (
             StatusCode::OK,
             Json(ConnectMarketplaceAppResponse {
@@ -1526,6 +1587,9 @@ pub async fn marketplace_connection_probe(
         },
         state.config.ssrf_allow_private_nets,
     );
+    state
+        .mcp_sessions
+        .notify_tools_list_changed_for_user(auth.user_id.0);
 
     (
         StatusCode::OK,
@@ -1544,6 +1608,178 @@ pub async fn marketplace_connection_probe(
         }),
     )
         .into_response()
+}
+
+/// Executes a live tool call for a user's persisted Marketplace connection (native cloud connector
+/// or remote Streamable HTTP MCP server), strictly scoped to `user_id` with encrypted credentials,
+/// automatic GitHub App `ghu_*` token refresh on HTTP 401, and optional SSRF/remote-only enforcement.
+pub async fn execute_user_marketplace_connection_tool(
+    state: &Arc<AppState>,
+    user_id: gpui_telegram_core::types::UserId,
+    app_id: &str,
+    tool_name: &str,
+    arguments: &Value,
+    enforce_remote_ssrf: bool,
+) -> std::result::Result<Value, String> {
+    let mut hydrated = state
+        .db
+        .get_marketplace_user_connection_with_secret(user_id, app_id)
+        .map_err(|e| redact_secrets(&e.to_string()))?
+        .ok_or_else(|| format!("Connection `{app_id}` not found for this account."))?;
+
+    if enforce_remote_ssrf && !hydrated.dto.status.eq_ignore_ascii_case("connected") {
+        let hint = hydrated
+            .dto
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
+        return Err(format!(
+            "Connector `{}` is currently `{}`{hint}. Reconnect or refresh it in Fabushi Marketplace > Apps.",
+            hydrated.dto.name, hydrated.dto.status
+        ));
+    }
+
+    if hydrated.dto.kind == "connector" {
+        let connector_id = connector_id_for_connection(&hydrated.dto);
+        if enforce_remote_ssrf && !is_remote_executable_connector(&hydrated.dto) {
+            return Err(format!(
+                "Connector `{}` uses a local desktop CLI (`{}`) and cannot execute on the remote server.",
+                hydrated.dto.name, hydrated.dto.transport
+            ));
+        }
+        let client = if should_skip_native_connector_http_ssrf(
+            &connector_id,
+            Some(hydrated.secret.credential.as_str()),
+            &hydrated.dto.metadata,
+        ) {
+            build_http_client()
+        } else if let Some(base_url) =
+            resolve_native_connector_base_url(&connector_id, &hydrated.dto.metadata)
+        {
+            ssrf_client_for_url(&base_url, state.config.ssrf_allow_private_nets)
+                .await
+                .map_err(|reason| format!("SSRF blocked: {reason}"))?
+        } else {
+            build_http_client()
+        };
+
+        match execute_native_connector_tool(
+            &client,
+            &connector_id,
+            &hydrated.secret.credential,
+            &hydrated.dto.metadata,
+            tool_name,
+            arguments,
+        )
+        .await
+        {
+            Ok(val) => Ok(val),
+            Err(MarketplaceDriverError::Unauthorized(err_detail)) => {
+                if connector_id == "github"
+                    && try_refresh_github_connection_and_persist(
+                        &client,
+                        &state.db,
+                        &state.mcp_registry,
+                        user_id,
+                        &mut hydrated,
+                        state.config.ssrf_allow_private_nets,
+                    )
+                    .await
+                {
+                    execute_native_connector_tool(
+                        &client,
+                        &connector_id,
+                        &hydrated.secret.credential,
+                        &hydrated.dto.metadata,
+                        tool_name,
+                        arguments,
+                    )
+                    .await
+                    .map_err(|e| redact_secrets(&e.to_string()))
+                } else {
+                    let msg = if connector_id == "github" {
+                        "GitHub API HTTP 401: Bad credentials. Reconnect or click Refresh in Marketplace > Apps > GitHub."
+                            .to_string()
+                    } else {
+                        redact_secrets(&err_detail)
+                    };
+                    mark_connection_unhealthy_in_db_and_registry(
+                        &state.db,
+                        &state.mcp_registry,
+                        user_id,
+                        app_id,
+                        "needs_reauth",
+                        Some("http_401_bad_credentials"),
+                        &msg,
+                    );
+                    state
+                        .mcp_sessions
+                        .notify_tools_list_changed_for_user(user_id.0);
+                    Err(msg)
+                }
+            }
+            Err(e) => Err(redact_secrets(&e.to_string())),
+        }
+    } else if is_http_mcp_transport(&hydrated.dto.transport) {
+        let ep = hydrated.dto.endpoint.as_deref().unwrap_or("").trim();
+        if ep.is_empty() {
+            return Err(format!(
+                "Connector `{}` is missing its HTTP MCP endpoint URL.",
+                hydrated.dto.name
+            ));
+        }
+        let client = ssrf_client_for_url(ep, state.config.ssrf_allow_private_nets)
+            .await
+            .map_err(|reason| format!("SSRF blocked: {reason}"))?;
+        let kv_headers: Vec<McpKeyValue> = hydrated
+            .secret
+            .headers
+            .iter()
+            .map(|h| McpKeyValue {
+                key: h.key.clone(),
+                value: h.value.clone(),
+            })
+            .collect();
+        let args_obj = if arguments.is_object() {
+            arguments.clone()
+        } else {
+            json!({})
+        };
+        match call_http_mcp_endpoint_jsonrpc(
+            &client,
+            &hydrated.dto.name,
+            ep,
+            &kv_headers,
+            "tools/call",
+            json!({ "name": tool_name, "arguments": args_obj }),
+        )
+        .await
+        {
+            Ok(val) => Ok(val),
+            Err((MarketplaceDriverError::Unauthorized(err_detail), _)) => {
+                let msg = redact_secrets(&err_detail);
+                mark_connection_unhealthy_in_db_and_registry(
+                    &state.db,
+                    &state.mcp_registry,
+                    user_id,
+                    app_id,
+                    "needs_reauth",
+                    Some("http_401_bad_credentials"),
+                    &msg,
+                );
+                state
+                    .mcp_sessions
+                    .notify_tools_list_changed_for_user(user_id.0);
+                Err(msg)
+            }
+            Err((e, _)) => Err(redact_secrets(&e.to_string())),
+        }
+    } else {
+        Err("Local STDIO MCP servers execute directly on the user's desktop client.".to_string())
+    }
 }
 
 /// `POST /api/v1/marketplace/connections/{app_id}/call` — executes a real live tool call against
@@ -1565,131 +1801,26 @@ pub async fn marketplace_connection_call(
             );
         }
     };
-    let Some(mut hydrated) = (match state
+    let exists = match state
         .db
         .get_marketplace_user_connection_with_secret(auth.user_id, &app_id)
     {
-        Ok(v) => v,
+        Ok(v) => v.is_some(),
         Err(err) => return map_telegram_err(err),
-    }) else {
+    };
+    if !exists {
         return err_resp(StatusCode::NOT_FOUND, "not_found", "Connection not found.");
-    };
+    }
 
-    let res = if hydrated.dto.kind == "connector" {
-        let connector_id = hydrated
-            .dto
-            .metadata
-            .get("connector_id")
-            .cloned()
-            .unwrap_or_else(|| {
-                app_id
-                    .strip_prefix("connector:")
-                    .unwrap_or(&app_id)
-                    .to_string()
-            });
-        let client = if should_skip_native_connector_http_ssrf(
-            &connector_id,
-            Some(hydrated.secret.credential.as_str()),
-            &hydrated.dto.metadata,
-        ) {
-            build_http_client()
-        } else if let Some(base_url) =
-            resolve_native_connector_base_url(&connector_id, &hydrated.dto.metadata)
-        {
-            match ssrf_client_for_url(&base_url, state.config.ssrf_allow_private_nets).await {
-                Ok(c) => c,
-                Err(reason) => return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason),
-            }
-        } else {
-            build_http_client()
-        };
-        match execute_native_connector_tool(
-            &client,
-            &connector_id,
-            &hydrated.secret.credential,
-            &hydrated.dto.metadata,
-            &req.tool_name,
-            &req.arguments,
-        )
-        .await
-        {
-            Ok(val) => Ok(val),
-            Err(MarketplaceDriverError::Unauthorized(err_detail)) => {
-                if connector_id == "github"
-                    && try_refresh_github_connection_and_persist(
-                        &client,
-                        &state.db,
-                        &state.mcp_registry,
-                        auth.user_id,
-                        &mut hydrated,
-                        state.config.ssrf_allow_private_nets,
-                    )
-                    .await
-                {
-                    execute_native_connector_tool(
-                        &client,
-                        &connector_id,
-                        &hydrated.secret.credential,
-                        &hydrated.dto.metadata,
-                        &req.tool_name,
-                        &req.arguments,
-                    )
-                    .await
-                    .map_err(|e| redact_secrets(&e.to_string()))
-                } else {
-                    let msg = if connector_id == "github" {
-                        "GitHub API HTTP 401: Bad credentials. Reconnect or click Refresh in Marketplace > Apps > GitHub."
-                            .to_string()
-                    } else {
-                        redact_secrets(&err_detail)
-                    };
-                    mark_connection_unhealthy_in_db_and_registry(
-                        &state.db,
-                        &state.mcp_registry,
-                        auth.user_id,
-                        &app_id,
-                        "needs_reauth",
-                        Some("http_401_bad_credentials"),
-                        &msg,
-                    );
-                    Err(msg)
-                }
-            }
-            Err(e) => Err(redact_secrets(&e.to_string())),
-        }
-    } else if hydrated.dto.transport.eq_ignore_ascii_case("http") {
-        let ep = hydrated.dto.endpoint.as_deref().unwrap_or("");
-        let client = match ssrf_client_for_url(ep, state.config.ssrf_allow_private_nets).await {
-            Ok(c) => c,
-            Err(reason) => return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason),
-        };
-        let kv_headers: Vec<McpKeyValue> = hydrated
-            .secret
-            .headers
-            .iter()
-            .map(|h| McpKeyValue {
-                key: h.key.clone(),
-                value: h.value.clone(),
-            })
-            .collect();
-        let args_obj = if req.arguments.is_object() {
-            req.arguments.clone()
-        } else {
-            json!({})
-        };
-        call_http_mcp_endpoint_jsonrpc(
-            &client,
-            &hydrated.dto.name,
-            ep,
-            &kv_headers,
-            "tools/call",
-            json!({ "name": req.tool_name, "arguments": args_obj }),
-        )
-        .await
-        .map_err(|(e, _)| redact_secrets(&e.to_string()))
-    } else {
-        Err("Local STDIO MCP servers execute directly on the user's desktop client.".to_string())
-    };
+    let res = execute_user_marketplace_connection_tool(
+        &state,
+        auth.user_id,
+        &app_id,
+        &req.tool_name,
+        &req.arguments,
+        false,
+    )
+    .await;
 
     match res {
         Ok(val) => (
@@ -1702,16 +1833,21 @@ pub async fn marketplace_connection_call(
             }),
         )
             .into_response(),
-        Err(err_msg) => (
-            StatusCode::OK,
-            Json(CallMarketplaceToolResponse {
-                app_id,
-                tool_name: req.tool_name,
-                is_error: true,
-                result: json!({ "error": err_msg }),
-            }),
-        )
-            .into_response(),
+        Err(err_msg) => {
+            if let Some(reason) = err_msg.strip_prefix("SSRF blocked: ") {
+                return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", reason);
+            }
+            (
+                StatusCode::OK,
+                Json(CallMarketplaceToolResponse {
+                    app_id,
+                    tool_name: req.tool_name,
+                    is_error: true,
+                    result: json!({ "error": err_msg }),
+                }),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1737,6 +1873,9 @@ pub async fn marketplace_connection_disconnect(
             } else if let Ok(mut reg) = state.mcp_registry.write() {
                 reg.remove_integration(&app_id);
             }
+            state
+                .mcp_sessions
+                .notify_tools_list_changed_for_user(auth.user_id.0);
             (
                 StatusCode::OK,
                 Json(json!({ "disconnected": true, "appId": app_id })),
@@ -2495,6 +2634,9 @@ pub async fn marketplace_connector_oauth_start(
                                                     "text": "✅ 已成功连接到 Fabushi 助手！现在你可以直接在这里收发消息。"
                                                 })).send().await;
                                         }
+                                        bg_state
+                                            .mcp_sessions
+                                            .notify_tools_list_changed_for_user(bg_user_id.0);
                                         bg_state.marketplace_oauth_broker.mark_connected(
                                             &bg_attempt_id,
                                             dto,
@@ -2720,6 +2862,9 @@ pub async fn marketplace_github_oauth_callback(
         .get("github_repo_count")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
+    state
+        .mcp_sessions
+        .notify_tools_list_changed_for_user(attempt.user_id.0);
     state.marketplace_oauth_broker.mark_connected_with_token(
         &attempt.attempt_id,
         dto,
@@ -2988,6 +3133,9 @@ pub async fn marketplace_slack_oauth_callback(
         state.config.ssrf_allow_private_nets,
     );
     state
+        .mcp_sessions
+        .notify_tools_list_changed_for_user(attempt.user_id.0);
+    state
         .marketplace_oauth_broker
         .mark_connected(&attempt.attempt_id, dto, install_count);
 
@@ -3232,6 +3380,9 @@ pub async fn marketplace_discord_oauth_callback(
         },
         state.config.ssrf_allow_private_nets,
     );
+    state
+        .mcp_sessions
+        .notify_tools_list_changed_for_user(attempt.user_id.0);
     state
         .marketplace_oauth_broker
         .mark_connected(&attempt.attempt_id, dto, install_count);

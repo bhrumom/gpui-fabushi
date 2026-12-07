@@ -1,7 +1,15 @@
 use crate::db::mcp_oauth_store::{McpToolAuditRecord, McpVerifiedAccessToken, random_hex};
 use crate::db::remote_assist_store::is_valid_custom_assist_code;
 use crate::routes::check_active_membership;
+use crate::routes::marketplace::execute_user_marketplace_connection_tool;
+use crate::routes::marketplace_support::redact_secrets;
 use crate::routes::mcp_oauth::{resolve_public_base_url, validate_target_resource};
+use crate::routes::official_mcp_connectors::{
+    ExposedConnectorTool, build_connectors_inventory_json, build_initialize_instructions,
+    build_user_connector_tool_catalog, format_connector_call_error, format_connector_call_result,
+    is_connector_allowed, list_user_exposed_mcp_tools, resolve_connector_for_meta_call,
+    resolve_direct_connector_tool, resolve_upstream_tool_name_for_connector,
+};
 use crate::routes::remote_assist::RemoteSessionCreate;
 use crate::search::SearchQueryParams;
 use crate::server::AppState;
@@ -171,6 +179,28 @@ impl McpSessionRegistry {
             let mut killed = self.terminated_tokens.write();
             for tid in toks {
                 killed.insert(format!("mcp_tok_{tid}"));
+            }
+        }
+    }
+
+    /// Broadcasts `notifications/tools/list_changed` and `notifications/resources/list_changed`
+    /// over active SSE streams for `user_id` whenever their connected MCP connectors change.
+    pub fn notify_tools_list_changed_for_user(&self, user_id: u64) {
+        let tools_msg = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/tools/list_changed"
+        })
+        .to_string();
+        let resources_msg = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/list_changed"
+        })
+        .to_string();
+        let guard = self.sessions.read();
+        for entry in guard.values() {
+            if entry.user_id == user_id && !entry.terminated {
+                let _ = entry.event_tx.send(tools_msg.clone());
+                let _ = entry.event_tx.send(resources_msg.clone());
             }
         }
     }
@@ -477,20 +507,21 @@ pub async fn mcp_post(
                     temp_relay_token_hash: None,
                 },
             );
+            let instructions = build_initialize_instructions(&state, &verified);
             jsonrpc_ok(
                 rpc_id,
                 json!({
                     "protocolVersion": negotiated,
                     "capabilities": {
-                        "tools": { "listChanged": false },
-                        "resources": { "subscribe": false, "listChanged": false }
+                        "tools": { "listChanged": true },
+                        "resources": { "subscribe": false, "listChanged": true }
                     },
                     "serverInfo": {
                         "name": "fabushi-official-mcp",
                         "version": env!("CARGO_PKG_VERSION"),
                         "title": "Fabushi Official MCP Server"
                     },
-                    "instructions": "Fabushi Remote Control & Workspace MCP. Tools enforce OAuth 2.1 scopes and device allowlists."
+                    "instructions": instructions
                 }),
                 &negotiated,
                 Some(&sess.session_id),
@@ -507,9 +538,12 @@ pub async fn mcp_post(
         "tools/list" => {
             let pv = header_str(&headers, "MCP-Protocol-Version")
                 .unwrap_or_else(|| DEFAULT_MCP_VERSION.to_string());
+            let mut tools = mcp_tool_definitions_vec();
+            let builtins = builtin_tool_names_set();
+            tools.extend(list_user_exposed_mcp_tools(&state, &verified, &builtins));
             jsonrpc_ok(
                 rpc_id,
-                json!({ "tools": mcp_tool_definitions() }),
+                json!({ "tools": tools }),
                 &pv,
                 session_hdr.as_deref(),
             )
@@ -537,6 +571,12 @@ pub async fn mcp_post(
                             "uri": "fabushi://dialogs",
                             "name": "dialogs",
                             "title": "User Chats & Dialogs",
+                            "mimeType": "application/json"
+                        },
+                        {
+                            "uri": "fabushi://connectors",
+                            "name": "connectors",
+                            "title": "Connected Account MCP Connectors",
                             "mimeType": "application/json"
                         }
                     ]
@@ -725,6 +765,11 @@ async fn handle_resources_read(
                 .unwrap_or_default();
             ("chats:read", json!({ "dialogs": chats }))
         }
+        "fabushi://connectors" => {
+            let builtins = builtin_tool_names_set();
+            let inv = build_connectors_inventory_json(state, verified, &builtins);
+            ("connectors:read", inv)
+        }
         _ => {
             return jsonrpc_err(
                 StatusCode::NOT_FOUND,
@@ -791,22 +836,54 @@ fn required_scope_for_tool(tool_name: &str) -> Option<&'static str> {
         "send_message" => Some("messaging:write"),
         "list_tasks" | "create_task" => Some("tasks:manage"),
         "miniapp_list" => Some("miniapp:control"),
+        "list_connectors" => Some("connectors:read"),
+        "call_connector_tool" => Some("connectors:use"),
         _ => None,
+    }
+}
+
+fn redact_sensitive_json_fields(val: &mut Value) {
+    match val {
+        Value::Object(obj) => {
+            for (k, v) in obj.iter_mut() {
+                let lower = k.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "code"
+                        | "text"
+                        | "content"
+                        | "data"
+                        | "password"
+                        | "token"
+                        | "secret"
+                        | "api_key"
+                        | "apikey"
+                        | "authorization"
+                        | "credential"
+                        | "refresh_token"
+                        | "access_token"
+                ) {
+                    if let Some(s) = v.as_str() {
+                        *v = Value::String(format!("<{} chars>", s.chars().count()));
+                    }
+                } else {
+                    redact_sensitive_json_fields(v);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                redact_sensitive_json_fields(item);
+            }
+        }
+        _ => {}
     }
 }
 
 fn summarize_tool_args(args: &Value) -> String {
     let mut clone = args.clone();
-    if let Some(obj) = clone.as_object_mut() {
-        for sensitive in ["code", "text", "content", "data", "password"] {
-            if let Some(v) = obj.get_mut(sensitive) {
-                if let Some(s) = v.as_str() {
-                    *v = Value::String(format!("<{} chars>", s.chars().count()));
-                }
-            }
-        }
-    }
-    let s = clone.to_string();
+    redact_sensitive_json_fields(&mut clone);
+    let s = redact_secrets(&clone.to_string());
     if s.len() > 280 {
         format!("{}...", s.chars().take(277).collect::<String>())
     } else {
@@ -865,14 +942,24 @@ async fn handle_tools_call(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    let Some(req_scope) = required_scope_for_tool(tool_name) else {
-        return jsonrpc_err(
-            StatusCode::NOT_FOUND,
-            rpc_id,
-            -32601,
-            &format!("Unknown MCP tool `{tool_name}`"),
-        );
-    };
+    let (req_scope, direct_connector_tool): (&'static str, Option<ExposedConnectorTool>) =
+        if let Some(scope) = required_scope_for_tool(tool_name) {
+            (scope, None)
+        } else {
+            let builtins = builtin_tool_names_set();
+            if let Some(exposed) =
+                resolve_direct_connector_tool(state, verified, &builtins, tool_name)
+            {
+                ("connectors:use", Some(exposed))
+            } else {
+                return jsonrpc_err(
+                    StatusCode::NOT_FOUND,
+                    rpc_id,
+                    -32601,
+                    &format!("Unknown MCP tool `{tool_name}`"),
+                );
+            }
+        };
 
     let target_node_opt = args
         .get("node_id")
@@ -880,6 +967,10 @@ async fn handle_tools_call(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let audit_target_opt = direct_connector_tool
+        .as_ref()
+        .map(|c| c.app_id.clone())
+        .or_else(|| target_node_opt.clone());
 
     let effective_session_id = session_hdr
         .map(ToString::to_string)
@@ -891,7 +982,7 @@ async fn handle_tools_call(
             verified,
             &effective_session_id,
             tool_name,
-            target_node_opt.as_deref(),
+            audit_target_opt.as_deref(),
             &args,
             false,
             Some("insufficient_scope"),
@@ -915,7 +1006,7 @@ async fn handle_tools_call(
             verified,
             &effective_session_id,
             tool_name,
-            target_node_opt.as_deref(),
+            audit_target_opt.as_deref(),
             &args,
             false,
             Some("session_killed"),
@@ -929,7 +1020,30 @@ async fn handle_tools_call(
         );
     }
 
-    if let Some(ref nid) = target_node_opt {
+    if let Some(ref exposed) = direct_connector_tool {
+        if !exposed.allowed {
+            record_audit(
+                state,
+                verified,
+                &effective_session_id,
+                tool_name,
+                Some(&exposed.app_id),
+                &args,
+                false,
+                Some("connector_not_allowed"),
+                started,
+            );
+            return jsonrpc_err(
+                StatusCode::FORBIDDEN,
+                rpc_id,
+                -32003,
+                &format!(
+                    "Connector `{}` (`{}`) is not in the authorized connector allowlist",
+                    exposed.connector_name, exposed.app_id
+                ),
+            );
+        }
+    } else if let Some(ref nid) = target_node_opt {
         if !is_node_allowed(verified, nid) {
             record_audit(
                 state,
@@ -997,7 +1111,29 @@ async fn handle_tools_call(
                 "kill_switch_aborted",
             ))
         }
-        res = execute_mcp_tool(state, verified, &effective_session_id, tool_name, &args) => res,
+        res = async {
+            if let Some(ref exposed) = direct_connector_tool {
+                match execute_user_marketplace_connection_tool(
+                    state,
+                    UserId(verified.user_id),
+                    &exposed.app_id,
+                    &exposed.upstream_name,
+                    &args,
+                    true,
+                )
+                .await
+                {
+                    Ok(val) => Ok(format_connector_call_result(val)),
+                    Err(err_msg) => Ok(format_connector_call_error(
+                        &exposed.app_id,
+                        &exposed.upstream_name,
+                        &err_msg,
+                    )),
+                }
+            } else {
+                execute_mcp_tool(state, verified, &effective_session_id, tool_name, &args).await
+            }
+        } => res,
     };
 
     state
@@ -1006,15 +1142,28 @@ async fn handle_tools_call(
 
     match exec_res {
         Ok(call_result) => {
+            let is_tool_err = call_result
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let final_target = audit_target_opt.as_deref().or_else(|| {
+                call_result
+                    .pointer("/structuredContent/connector_app_id")
+                    .and_then(Value::as_str)
+            });
             record_audit(
                 state,
                 verified,
                 &effective_session_id,
                 tool_name,
-                target_node_opt.as_deref(),
+                final_target,
                 &args,
-                true,
-                None,
+                !is_tool_err,
+                if is_tool_err {
+                    Some("connector_tool_error")
+                } else {
+                    None
+                },
                 started,
             );
             jsonrpc_ok(rpc_id, call_result, &pv, session_hdr)
@@ -1025,7 +1174,7 @@ async fn handle_tools_call(
                 verified,
                 &effective_session_id,
                 tool_name,
-                target_node_opt.as_deref(),
+                audit_target_opt.as_deref(),
                 &args,
                 false,
                 Some(err_code),
@@ -2046,6 +2195,80 @@ async fn execute_mcp_tool(
                 &json!({ "installed": installed, "published": published, }),
             ))
         }
+        "list_connectors" => {
+            let builtins = builtin_tool_names_set();
+            let inv = build_connectors_inventory_json(state, verified, &builtins);
+            Ok(text_tool_result(&inv))
+        }
+        "call_connector_tool" => {
+            let connector_query = extract_arg_str(args, "connector")?;
+            let requested_tool = extract_arg_str(args, "tool_name")?;
+            let tool_args = args
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if !tool_args.is_object() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    -32602,
+                    "`arguments` must be a JSON object".to_string(),
+                    "invalid_params",
+                ));
+            }
+            let conns = state
+                .db
+                .list_marketplace_user_connections(uid)
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        -32603,
+                        e.to_string(),
+                        "db_error",
+                    )
+                })?;
+            let Some(conn) = resolve_connector_for_meta_call(&conns, &connector_query) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    -32002,
+                    format!(
+                        "Connected MCP connector `{connector_query}` was not found on this account"
+                    ),
+                    "connector_not_found",
+                ));
+            };
+            if !is_connector_allowed(verified, &conn.app_id) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    -32003,
+                    format!(
+                        "Connector `{}` (`{}`) is not in the authorized connector allowlist",
+                        conn.name, conn.app_id
+                    ),
+                    "connector_not_allowed",
+                ));
+            }
+            let builtins = builtin_tool_names_set();
+            let catalog = build_user_connector_tool_catalog(&conns, verified, &builtins);
+            let upstream_tool =
+                resolve_upstream_tool_name_for_connector(&catalog, &conn.app_id, &requested_tool);
+            match execute_user_marketplace_connection_tool(
+                state,
+                uid,
+                &conn.app_id,
+                &upstream_tool,
+                &tool_args,
+                true,
+            )
+            .await
+            {
+                Ok(val) => Ok(format_connector_call_result(val)),
+                Err(err_msg) => Ok(format_connector_call_error(
+                    &conn.app_id,
+                    &upstream_tool,
+                    &err_msg,
+                )),
+            }
+        }
         _ => Err((
             StatusCode::NOT_FOUND,
             -32601,
@@ -2053,6 +2276,53 @@ async fn execute_mcp_tool(
             "unknown_tool",
         )),
     }
+}
+
+const BUILTIN_MCP_TOOL_NAMES: &[&str] = &[
+    "list_devices",
+    "get_device_status",
+    "capture_screen",
+    "get_accessibility_tree",
+    "semantic_ui_action",
+    "mouse_action",
+    "keyboard_type",
+    "keyboard_hotkey",
+    "terminal_list",
+    "terminal_open",
+    "terminal_exec",
+    "terminal_send",
+    "terminal_read",
+    "terminal_kill",
+    "file_list",
+    "file_read",
+    "file_write",
+    "clipboard_get",
+    "clipboard_set",
+    "assist_get_info",
+    "assist_manage",
+    "device_power_action",
+    "request_human_takeover",
+    "list_dialogs",
+    "get_chat_history",
+    "send_message",
+    "search_messages",
+    "list_tasks",
+    "create_task",
+    "list_bots",
+    "miniapp_list",
+    "list_connectors",
+    "call_connector_tool",
+];
+
+fn builtin_tool_names_set() -> HashSet<&'static str> {
+    BUILTIN_MCP_TOOL_NAMES.iter().copied().collect()
+}
+
+fn mcp_tool_definitions_vec() -> Vec<Value> {
+    mcp_tool_definitions()
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn mcp_tool_definitions() -> Value {
@@ -2368,6 +2638,33 @@ fn mcp_tool_definitions() -> Value {
             "name": "miniapp_list",
             "description": "List registered and installed Fabushi MiniApps.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "list_connectors",
+            "description": "List all MCP connectors and plugins already connected to the authenticated Fabushi account (e.g. GitHub, Slack, Linear, Notion), including health status and exposed tool names.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "call_connector_tool",
+            "description": "Invoke any tool on an MCP connector already connected to the authenticated Fabushi account without adding that connector separately.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["connector", "tool_name"],
+                "properties": {
+                    "connector": {
+                        "type": "string",
+                        "description": "Connector app_id, slug, or display name (e.g. `connector:github`, `github`, `plugin:linear`, or `GitHub`)."
+                    },
+                    "tool_name": {
+                        "type": "string",
+                        "description": "Tool name exposed by the connector (upstream name or prefixed exposed name)."
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "JSON arguments object forwarded to the connector tool."
+                    }
+                }
+            }
         }
     ])
 }

@@ -75,6 +75,11 @@ CREATE TABLE IF NOT EXISTS mcp_tool_audit_log (
 CREATE INDEX IF NOT EXISTS idx_mcp_tool_audit_user_time ON mcp_tool_audit_log(user_id, created_at_ms DESC);
 "#;
 
+pub const MIGRATION_V56_MCP_OAUTH_CONNECTORS: &str = r#"
+ALTER TABLE mcp_oauth_codes ADD COLUMN allowed_connector_ids_json TEXT NOT NULL DEFAULT '["*"]';
+ALTER TABLE mcp_oauth_tokens ADD COLUMN allowed_connector_ids_json TEXT NOT NULL DEFAULT '["*"]';
+"#;
+
 pub fn sha256_hex(input: &str) -> String {
     let digest = Sha256::digest(input.as_bytes());
     let mut out = String::with_capacity(64);
@@ -159,6 +164,8 @@ pub struct McpOAuthCodeRecord {
     pub code_challenge_method: String,
     pub scopes: Vec<String>,
     pub allowed_node_ids: Vec<String>,
+    #[serde(default)]
+    pub allowed_connector_ids: Vec<String>,
     pub issued_family_id: Option<String>,
     pub expires_at_ms: i64,
     pub consumed_at_ms: Option<i64>,
@@ -174,6 +181,8 @@ pub struct McpIssuedTokenPair {
     pub refresh_token_id: String,
     pub scopes: Vec<String>,
     pub allowed_node_ids: Vec<String>,
+    #[serde(default)]
+    pub allowed_connector_ids: Vec<String>,
     pub resource: String,
 }
 
@@ -187,6 +196,8 @@ pub struct McpVerifiedAccessToken {
     pub resource: String,
     pub scopes: Vec<String>,
     pub allowed_node_ids: Vec<String>,
+    #[serde(default)]
+    pub allowed_connector_ids: Vec<String>,
     pub expires_at_ms: i64,
 }
 
@@ -197,6 +208,8 @@ pub struct McpGrantRecord {
     pub client_name: String,
     pub scopes: Vec<String>,
     pub allowed_node_ids: Vec<String>,
+    #[serde(default)]
+    pub allowed_connector_ids: Vec<String>,
     pub created_at_ms: i64,
     pub last_used_ms: Option<i64>,
     pub expires_at_ms: i64,
@@ -246,8 +259,26 @@ struct TokenRow {
     resource: String,
     scopes: Vec<String>,
     allowed_node_ids: Vec<String>,
+    allowed_connector_ids: Vec<String>,
     expires_at_ms: i64,
     revoked_at_ms: Option<i64>,
+}
+
+fn parse_allowed_connector_ids(raw: &str) -> Vec<String> {
+    let parsed: Vec<String> = serde_json::from_str(raw).unwrap_or_default();
+    if parsed.is_empty() {
+        vec!["*".to_string()]
+    } else {
+        parsed
+    }
+}
+
+fn encode_allowed_connector_ids(ids: &[String]) -> String {
+    if ids.is_empty() {
+        "[\"*\"]".to_string()
+    } else {
+        serde_json::to_string(ids).unwrap_or_else(|_| "[\"*\"]".to_string())
+    }
 }
 
 fn parse_token_lookup_id(raw_token: &str) -> Option<String> {
@@ -351,14 +382,16 @@ impl ServerDatabase {
     pub fn create_mcp_oauth_code(&self, rec: &McpOAuthCodeRecord) -> Result<()> {
         let scopes_json = serde_json::to_string(&rec.scopes)?;
         let allowed_json = serde_json::to_string(&rec.allowed_node_ids)?;
+        let allowed_connectors_json = encode_allowed_connector_ids(&rec.allowed_connector_ids);
         self.pool.with_conn(|conn| {
             conn.execute(
                 r#"
                 INSERT INTO mcp_oauth_codes (
                     code_hash, client_id, user_id, redirect_uri, resource,
                     code_challenge, code_challenge_method, scopes_json,
-                    allowed_node_ids_json, issued_family_id, expires_at_ms, consumed_at_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                    allowed_node_ids_json, allowed_connector_ids_json,
+                    issued_family_id, expires_at_ms, consumed_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                 "#,
                 params![
                     rec.code_hash,
@@ -370,6 +403,7 @@ impl ServerDatabase {
                     rec.code_challenge_method,
                     scopes_json,
                     allowed_json,
+                    allowed_connectors_json,
                     rec.issued_family_id,
                     rec.expires_at_ms,
                     rec.consumed_at_ms,
@@ -396,7 +430,8 @@ impl ServerDatabase {
                     r#"
                     SELECT code_hash, client_id, user_id, redirect_uri, resource,
                            code_challenge, code_challenge_method, scopes_json,
-                           allowed_node_ids_json, issued_family_id, expires_at_ms, consumed_at_ms
+                           allowed_node_ids_json, allowed_connector_ids_json,
+                           issued_family_id, expires_at_ms, consumed_at_ms
                     FROM mcp_oauth_codes
                     WHERE code_hash = ?1
                     LIMIT 1
@@ -405,6 +440,7 @@ impl ServerDatabase {
                     |r| {
                         let scopes_s: String = r.get(7)?;
                         let allowed_s: String = r.get(8)?;
+                        let allowed_conn_s: String = r.get(9)?;
                         Ok(McpOAuthCodeRecord {
                             code_hash: r.get(0)?,
                             client_id: r.get(1)?,
@@ -415,9 +451,10 @@ impl ServerDatabase {
                             code_challenge_method: r.get(6)?,
                             scopes: serde_json::from_str(&scopes_s).unwrap_or_default(),
                             allowed_node_ids: serde_json::from_str(&allowed_s).unwrap_or_default(),
-                            issued_family_id: r.get(9)?,
-                            expires_at_ms: r.get(10)?,
-                            consumed_at_ms: r.get(11)?,
+                            allowed_connector_ids: parse_allowed_connector_ids(&allowed_conn_s),
+                            issued_family_id: r.get(10)?,
+                            expires_at_ms: r.get(11)?,
+                            consumed_at_ms: r.get(12)?,
                         })
                     },
                 ).optional().map_db()?;
@@ -494,6 +531,7 @@ impl ServerDatabase {
                 &effective_resource,
                 &rec.scopes,
                 &rec.allowed_node_ids,
+                &rec.allowed_connector_ids,
                 now_ms,
             )?;
 
@@ -510,6 +548,7 @@ impl ServerDatabase {
         resource: &str,
         scopes: &[String],
         allowed_node_ids: &[String],
+        allowed_connector_ids: &[String],
         now_ms: i64,
     ) -> Result<McpIssuedTokenPair> {
         let at_id_hex = random_hex(12);
@@ -524,6 +563,7 @@ impl ServerDatabase {
 
         let scopes_json = serde_json::to_string(scopes)?;
         let allowed_json = serde_json::to_string(allowed_node_ids)?;
+        let allowed_connectors_json = encode_allowed_connector_ids(allowed_connector_ids);
         let res_norm = normalize_resource_str(resource);
 
         let at_exp = now_ms.saturating_add(MCP_ACCESS_TOKEN_TTL_MS);
@@ -533,9 +573,9 @@ impl ServerDatabase {
             r#"
             INSERT INTO mcp_oauth_tokens (
                 token_id, family_id, token_kind, token_hash, client_id, user_id,
-                resource, scopes_json, allowed_node_ids_json, created_at_ms,
-                expires_at_ms, last_used_at_ms, revoked_at_ms
-            ) VALUES (?1, ?2, 'access', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL)
+                resource, scopes_json, allowed_node_ids_json, allowed_connector_ids_json,
+                created_at_ms, expires_at_ms, last_used_at_ms, revoked_at_ms
+            ) VALUES (?1, ?2, 'access', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL)
             "#,
             params![
                 &access_token_id,
@@ -546,6 +586,7 @@ impl ServerDatabase {
                 &res_norm,
                 &scopes_json,
                 &allowed_json,
+                &allowed_connectors_json,
                 now_ms,
                 at_exp,
             ],
@@ -556,9 +597,9 @@ impl ServerDatabase {
             r#"
             INSERT INTO mcp_oauth_tokens (
                 token_id, family_id, token_kind, token_hash, client_id, user_id,
-                resource, scopes_json, allowed_node_ids_json, created_at_ms,
-                expires_at_ms, last_used_at_ms, revoked_at_ms
-            ) VALUES (?1, ?2, 'refresh', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL)
+                resource, scopes_json, allowed_node_ids_json, allowed_connector_ids_json,
+                created_at_ms, expires_at_ms, last_used_at_ms, revoked_at_ms
+            ) VALUES (?1, ?2, 'refresh', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL)
             "#,
             params![
                 &refresh_token_id,
@@ -569,6 +610,7 @@ impl ServerDatabase {
                 &res_norm,
                 &scopes_json,
                 &allowed_json,
+                &allowed_connectors_json,
                 now_ms,
                 rt_exp,
             ],
@@ -584,6 +626,11 @@ impl ServerDatabase {
             refresh_token_id,
             scopes: scopes.to_vec(),
             allowed_node_ids: allowed_node_ids.to_vec(),
+            allowed_connector_ids: if allowed_connector_ids.is_empty() {
+                vec!["*".to_string()]
+            } else {
+                allowed_connector_ids.to_vec()
+            },
             resource: res_norm,
         })
     }
@@ -602,6 +649,7 @@ impl ServerDatabase {
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<TokenRow> {
             let scopes_s: String = r.get(7)?;
             let allowed_s: String = r.get(8)?;
+            let allowed_conn_s: String = r.get(9)?;
             Ok(TokenRow {
                 token_id: r.get(0)?,
                 family_id: r.get(1)?,
@@ -612,8 +660,9 @@ impl ServerDatabase {
                 resource: r.get(6)?,
                 scopes: serde_json::from_str(&scopes_s).unwrap_or_default(),
                 allowed_node_ids: serde_json::from_str(&allowed_s).unwrap_or_default(),
-                expires_at_ms: r.get(9)?,
-                revoked_at_ms: r.get(10)?,
+                allowed_connector_ids: parse_allowed_connector_ids(&allowed_conn_s),
+                expires_at_ms: r.get(10)?,
+                revoked_at_ms: r.get(11)?,
             })
         };
 
@@ -621,7 +670,8 @@ impl ServerDatabase {
             conn.query_row(
                 r#"
                 SELECT token_id, family_id, token_kind, token_hash, client_id, user_id,
-                       resource, scopes_json, allowed_node_ids_json, expires_at_ms, revoked_at_ms
+                       resource, scopes_json, allowed_node_ids_json, allowed_connector_ids_json,
+                       expires_at_ms, revoked_at_ms
                 FROM mcp_oauth_tokens
                 WHERE token_id = ?1
                 LIMIT 1
@@ -635,7 +685,8 @@ impl ServerDatabase {
             conn.query_row(
                 r#"
                 SELECT token_id, family_id, token_kind, token_hash, client_id, user_id,
-                       resource, scopes_json, allowed_node_ids_json, expires_at_ms, revoked_at_ms
+                       resource, scopes_json, allowed_node_ids_json, allowed_connector_ids_json,
+                       expires_at_ms, revoked_at_ms
                 FROM mcp_oauth_tokens
                 WHERE token_hash = ?1
                 LIMIT 1
@@ -742,6 +793,7 @@ impl ServerDatabase {
                 &effective_resource,
                 &effective_scopes,
                 &row.allowed_node_ids,
+                &row.allowed_connector_ids,
                 now_ms,
             )?;
 
@@ -783,6 +835,7 @@ impl ServerDatabase {
                 resource: row.resource,
                 scopes: row.scopes,
                 allowed_node_ids: row.allowed_node_ids,
+                allowed_connector_ids: row.allowed_connector_ids,
                 expires_at_ms: row.expires_at_ms,
             }))
         })?;
@@ -826,7 +879,7 @@ impl ServerDatabase {
                 .prepare(
                     r#"
                     SELECT t.family_id, t.client_id, COALESCE(c.client_name, t.client_id),
-                           t.scopes_json, t.allowed_node_ids_json,
+                           t.scopes_json, t.allowed_node_ids_json, t.allowed_connector_ids_json,
                            t.created_at_ms, t.last_used_at_ms, t.expires_at_ms, t.token_kind
                     FROM mcp_oauth_tokens t
                     LEFT JOIN mcp_oauth_clients c ON c.client_id = t.client_id
@@ -841,16 +894,18 @@ impl ServerDatabase {
                 .query_map(params![user_id as i64, now_ms], |r| {
                     let scopes_s: String = r.get(3)?;
                     let allowed_s: String = r.get(4)?;
+                    let allowed_conn_s: String = r.get(5)?;
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         serde_json::from_str::<Vec<String>>(&scopes_s).unwrap_or_default(),
                         serde_json::from_str::<Vec<String>>(&allowed_s).unwrap_or_default(),
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, Option<i64>>(6)?,
-                        r.get::<_, i64>(7)?,
-                        r.get::<_, String>(8)?,
+                        parse_allowed_connector_ids(&allowed_conn_s),
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, String>(9)?,
                     ))
                 })
                 .map_db()?;
@@ -863,6 +918,7 @@ impl ServerDatabase {
                     client_name,
                     scopes,
                     allowed_node_ids,
+                    allowed_connector_ids,
                     created_at_ms,
                     last_used_ms,
                     expires_at_ms,
@@ -876,6 +932,7 @@ impl ServerDatabase {
                         client_name,
                         scopes: scopes.clone(),
                         allowed_node_ids: allowed_node_ids.clone(),
+                        allowed_connector_ids: allowed_connector_ids.clone(),
                         created_at_ms,
                         last_used_ms,
                         expires_at_ms,
@@ -888,6 +945,7 @@ impl ServerDatabase {
                 if kind == "access" {
                     entry.scopes = scopes;
                     entry.allowed_node_ids = allowed_node_ids;
+                    entry.allowed_connector_ids = allowed_connector_ids;
                 }
             }
             let mut grants: Vec<McpGrantRecord> = by_family.into_values().collect();

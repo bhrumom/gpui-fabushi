@@ -3541,12 +3541,25 @@ impl SettingsComputersSections {
                                         .text_size(px(11.5))
                                         .text_color(rgb(pal.text_secondary))
                                         .child(format!(
-                                            "scopes: [{}] · devices: {}",
+                                            "scopes: [{}] · devices: {} · connectors: {}",
                                             scopes,
-                                            if grant.allowed_node_ids.is_empty() {
+                                            if grant.allowed_node_ids.is_empty()
+                                                || grant.allowed_node_ids.iter().any(|n| n == "*")
+                                            {
                                                 "all".to_string()
+                                            } else if grant.allowed_node_ids.iter().any(|n| n == "__none__") {
+                                                "0".to_string()
                                             } else {
                                                 grant.allowed_node_ids.len().to_string()
+                                            },
+                                            if grant.allowed_connector_ids.is_empty()
+                                                || grant.allowed_connector_ids.iter().any(|c| c == "*")
+                                            {
+                                                "all".to_string()
+                                            } else if grant.allowed_connector_ids.iter().any(|c| c == "__none__") {
+                                                "0".to_string()
+                                            } else {
+                                                grant.allowed_connector_ids.len().to_string()
                                             }
                                         )),
                                 ),
@@ -3610,8 +3623,8 @@ impl SettingsComputersSections {
                                                 .text_color(rgb(pal.text_secondary))
                                                 .child(tr_str(
                                                     lang,
-                                                    "官方 Streamable HTTP + OAuth 2.1 MCP 地址",
-                                                    "Official Streamable HTTP + OAuth 2.1 MCP URL",
+                                                    "官方 Streamable HTTP + OAuth 2.1 MCP 地址（一次登录，统一连接本账号设备与已连接的 GitHub/Slack 等 MCP 连接器）",
+                                                    "Official Streamable HTTP + OAuth 2.1 MCP URL (single sign-in for your devices + all connected Marketplace MCP connectors)",
                                                 )),
                                         )
                                         .child(

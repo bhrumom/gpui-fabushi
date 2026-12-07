@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.7.1",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.7.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "升级 Fabushi 官方远程 MCP 服务（`/mcp`）为账号级统一设备与连接器网关：在 Claude、Cursor、VS Code、Antigravity、ChatGPT 等外部客户端完成一次 OAuth 2.1 登录，即可同时操控同账号设备并直接调用该账号在 Fabushi Marketplace 中已连接的全部云端连接器（如 GitHub、Slack、Discord、Telegram、WhatsApp、X 及所有远程 HTTP/Streamable-HTTP MCP 插件），无需在外部客户端重复添加与鉴权。",
+            "新增 `list_connectors`、`call_connector_tool` 工具与 `fabushi://connectors` 清单资源，并支持基于账号连接状态变更自动向活跃 SSE 会话推送 `notifications/tools/list_changed` 与 `notifications/resources/list_changed` 实时更新。",
+            "新增 OAuth 2.1 `connectors:read` / `connectors:use` 细粒度权限范围与授权确认页连接器白名单（全选或按连接器勾选，落盘迁移 v56 并在 Refresh Token 轮换中保持继承），同时在桌面端 Settings > Computers > AI MCP Hub 展示每条授权的连接器范围。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "实现严格按 `user_id` 隔离的确定性无冲突工具命名（原生连接器保留规范名，远程插件自动按 `<slug>__<tool>` 隔离并遵守 64 字符规范）、远程路径 DNS 绑定与私网/IMDS SSRF 防护、本地 STDIO/CLI 连接器自动过滤、上游多模态 MCP 结果透传以及凭据脱敏审计。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Upgraded Fabushi Official Remote MCP (`/mcp`) into a unified account-scoped Device & Connector Gateway: sign in once with OAuth 2.1 in external clients (Claude, Cursor, VS Code, Antigravity, ChatGPT) to both control devices on the same account and directly invoke all cloud native connectors (GitHub, Slack, Discord, Telegram, WhatsApp, X) and remote HTTP/Streamable-HTTP MCP plugins already linked to the user's Fabushi account without re-adding or re-authenticating them separately.",
+            "Added `list_connectors` and `call_connector_tool` meta tools, the `fabushi://connectors` inventory resource, and live SSE `notifications/tools/list_changed` / `notifications/resources/list_changed` pushes whenever account connectors are connected, probed, refreshed, or disconnected.",
+            "Added OAuth 2.1 `connectors:read` and `connectors:use` scopes with per-connector allowlist selection on the consent screen (persisted in SQLite migration v56 and preserved across refresh token rotation), plus connector scope display in Desktop Settings > Computers > AI MCP Hub."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Enforced strict per-user multi-tenant isolation, deterministic collision-free MCP tool naming (`<= 64` chars), outbound DNS-pinned SSRF protection on remote connector calls, automatic filtering of desktop-local STDIO/CLI connectors, upstream multimodal `CallToolResult` passthrough, and secret-redacted audit logging."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.7.0",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.7.0",

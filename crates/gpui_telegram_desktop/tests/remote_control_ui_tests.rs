@@ -395,6 +395,7 @@ fn test_settings_computers_four_tabs_assist_mcp_and_cli() {
             client_name: "Antigravity".into(),
             scopes: vec!["devices:read".into(), "screen:capture".into()],
             allowed_node_ids: vec![],
+            allowed_connector_ids: vec!["*".into()],
             created_at_ms: 100,
             last_used_ms: Some(200),
             expires_at_ms: 999999,

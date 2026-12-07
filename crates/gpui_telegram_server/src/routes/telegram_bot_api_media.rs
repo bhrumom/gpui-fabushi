@@ -919,12 +919,17 @@ pub(crate) async fn handle_send_voice(
         .map(|v| v.max(0) as u32)
         .or(dto.duration_seconds)
         .unwrap_or(1);
+    let transcript = param_str(params, "caption")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let content = MessageContent::Voice(VoiceItem {
         file_id: dto.media_id,
         duration_seconds: duration,
         waveform: dto.waveform.unwrap_or_default(),
         mime_type: dto.mime_type,
         size_bytes: dto.size_bytes,
+        transcript,
     });
     match persist_and_broadcast_bot_message(
         state, bot, cid, chat_val, content, params, None, None, None,

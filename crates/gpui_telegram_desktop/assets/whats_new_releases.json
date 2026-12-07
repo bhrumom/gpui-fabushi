@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.7.5",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.7.5",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复向 AI 机器人发送语音消息时机器人只收到 `[Voice message]` 占位符而无法识别语音内容的问题：服务端新增入站媒体与语音落盘管道（`bot_media_ingress`），无论是 HTTP 还是 WebSocket 发送，均会将语音及其他媒体从 CAS 真实解析并安全落盘至目标机器人工作区（`attachments/chat_<id>/msg_<id>/`），对未携带转写文本的语音自动执行服务端语音转文字并将转写结果回写数据库与全文/混合记忆索引，确保桌面端、Android 端与群聊中的所有机器人都能直接理解并回复语音内容。",
+            "全面升级多后端语音转文字（STT）链路：支持自定义 `FABUSHI_STT_ENDPOINT_URL`、OpenAI Whisper、Groq Whisper、已配置 ProviderRouter 音频接口、Gemini / Google Vertex / Antigravity 原生多模态音频识别（`inlineData`）、OpenAI 音频对话模型（`input_audio`）以及本机已安装的 `whisper-cli` / `mlx_whisper` / `whisper`，同时修复自适应回合路由在语音消息场景下自动启用 `AudioStt` 与 `File` 工具集，并打通服务端语音对话（Talk Mode）真实 STT。",
+            "桌面端语音发送与展示全面增强：新增 macOS 原生 `Speech.framework`（`SFSpeechRecognizer`）并行转写与 `NSSpeechRecognitionUsageDescription` 打包权限声明，录音上传的同时并行完成语音转写并随 `VoiceItem.transcript` 一并发送，支持在语音气泡内直接展示转写文字、在历史加载/侧边栏预览/群聊上下文中完整保留语音内容，并修正本地机器人按 `@username` 精确匹配逻辑。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed voice messages sent to AI bots only arriving as bare `[Voice message]` placeholders without audio or transcript: added the server-side inbound media & voice staging pipeline (`bot_media_ingress`) for both HTTP and WebSocket sends, resolving real CAS blobs into the bot's confined workspace (`attachments/chat_<id>/msg_<id>/`), automatically transcribing voice notes missing a transcript, and persisting transcripts back to SQLite and search/hybrid memory indexes so bots across Desktop, Android, and group chats understand spoken messages directly.",
+            "Upgraded the multi-backend Speech-to-Text (STT) pipeline with priority routing across custom `FABUSHI_STT_ENDPOINT_URL`, OpenAI Whisper, Groq Whisper, configured ProviderRouter audio endpoints, native Gemini / Google Vertex / Antigravity multimodal audio (`inlineData`), OpenAI `input_audio` chat models, and local Whisper CLIs (`whisper-cli` / `mlx_whisper` / `whisper`), while ensuring adaptive turn routing enables `AudioStt` + `File` toolsets for voice prompts and wiring real STT into Server Talk Mode.",
+            "Enhanced Desktop voice sending and rendering: added native macOS `Speech.framework` (`SFSpeechRecognizer`) parallel transcription with `NSSpeechRecognitionUsageDescription` bundle packaging, transmitting `VoiceItem.transcript` alongside uploads, rendering transcripts cleanly inside voice bubbles and sidebar/history/group previews, and fixing `@username` target matching for local Fabushi bots."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.7.4",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.7.4",

@@ -298,6 +298,7 @@ pub fn sanitize_unified_messages(messages: &[UnifiedMessage]) -> Vec<UnifiedMess
                             tool_calls: Vec::new(),
                             reasoning: None,
                             images: Vec::new(),
+                            audio: Vec::new(),
                         });
                     }
                 }
@@ -306,6 +307,17 @@ pub fn sanitize_unified_messages(messages: &[UnifiedMessage]) -> Vec<UnifiedMess
     }
 
     out
+}
+
+pub(crate) fn audio_input_format_from_mime(mime_type: &str) -> &'static str {
+    match mime_type.trim().to_ascii_lowercase().as_str() {
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/ogg" | "audio/opus" => "ogg",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
+        "audio/webm" => "webm",
+        _ => "wav",
+    }
 }
 
 /// Outbound `UnifiedRequest` -> OpenAI `/v1/chat/completions` request JSON.
@@ -325,23 +337,33 @@ pub fn unified_to_chat_completions_request_json(req: &UnifiedRequest) -> Value {
             UnifiedRole::Assistant => "assistant",
             UnifiedRole::Tool => "tool",
         };
-        let content_val = if msg.role == UnifiedRole::User && !msg.images.is_empty() {
-            let mut parts = Vec::new();
-            if !msg.content.is_empty() {
-                parts.push(json!({ "type": "text", "text": msg.content }));
-            }
-            for img in &msg.images {
-                parts.push(json!({
-                    "type": "image_url",
-                    "image_url": {
-                        "url": format!("data:{};base64,{}", img.mime_type, img.data_base64)
-                    }
-                }));
-            }
-            Value::Array(parts)
-        } else {
-            Value::String(msg.content.clone())
-        };
+        let content_val =
+            if msg.role == UnifiedRole::User && (!msg.images.is_empty() || !msg.audio.is_empty()) {
+                let mut parts = Vec::new();
+                if !msg.content.is_empty() {
+                    parts.push(json!({ "type": "text", "text": msg.content }));
+                }
+                for img in &msg.images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{};base64,{}", img.mime_type, img.data_base64)
+                        }
+                    }));
+                }
+                for aud in &msg.audio {
+                    parts.push(json!({
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": aud.data_base64,
+                            "format": audio_input_format_from_mime(&aud.mime_type),
+                        }
+                    }));
+                }
+                Value::Array(parts)
+            } else {
+                Value::String(msg.content.clone())
+            };
         let mut obj = json!({
             "role": role_str,
             "content": content_val,
@@ -644,3 +666,75 @@ pub fn unified_to_anthropic_request_json(req: &UnifiedRequest) -> Value {
     }
     body
 }
+
+#[cfg(test)]
+mod audio_protocol_tests {
+    use super::*;
+    use crate::gateway::protocol::{
+        UnifiedAudioAttachment, UnifiedMessage, UnifiedRequest, UnifiedRole,
+        build_gemini_generate_content_payload,
+    };
+
+    #[test]
+    fn multimodal_audio_serializes_for_gemini_and_chat_completions() {
+        let msg = UnifiedMessage {
+            role: UnifiedRole::User,
+            content: "Transcribe this voice note".to_string(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            images: Vec::new(),
+            audio: vec![UnifiedAudioAttachment {
+                mime_type: "audio/wav".to_string(),
+                data_base64: "UklGRg==".to_string(),
+                filename: Some("voice.wav".to_string()),
+            }],
+        };
+        let req = UnifiedRequest {
+            model: "gemini-2.5-flash".to_string(),
+            system_prompt: String::new(),
+            messages: vec![msg],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            thinking_budget_tokens: None,
+            stream: false,
+        };
+
+        let gemini_payload = build_gemini_generate_content_payload(&req);
+        let parts = gemini_payload["contents"][0]["parts"]
+            .as_array()
+            .expect("gemini parts array");
+        assert!(
+            parts.iter().any(|p| {
+                p["inlineData"]["mimeType"] == "audio/wav"
+                    && p["inlineData"]["data"] == "UklGRg=="
+            }),
+            "Gemini payload must include inlineData audio part: {gemini_payload}"
+        );
+        assert!(
+            parts
+                .iter()
+                .any(|p| p["text"] == "Transcribe this voice note"),
+            "Gemini payload must retain text prompt alongside audio"
+        );
+
+        let openai_payload = unified_to_chat_completions_request_json(&req);
+        let content = openai_payload["messages"][0]["content"]
+            .as_array()
+            .expect("openai content array");
+        assert!(
+            content.iter().any(|p| {
+                p["type"] == "input_audio"
+                    && p["input_audio"]["data"] == "UklGRg=="
+                    && p["input_audio"]["format"] == "wav"
+            }),
+            "ChatCompletions payload must include input_audio part: {openai_payload}"
+        );
+        assert_eq!(audio_input_format_from_mime("audio/mpeg"), "mp3");
+        assert_eq!(audio_input_format_from_mime("audio/ogg"), "ogg");
+        assert_eq!(audio_input_format_from_mime("audio/wav"), "wav");
+    }
+}
+

@@ -537,6 +537,7 @@ fn test_message_content_rich_variants_serde() {
             waveform: vec![0, 5, 12, 28, 31, 20, 8, 2],
             mime_type: "audio/ogg".into(),
             size_bytes: 16384,
+            transcript: Some("Hello Fabushi".into()),
         }),
         MessageContent::VideoNote(VideoNoteItem {
             file_id: "video_note_789".into(),

@@ -1402,9 +1402,14 @@ impl AppShell {
                         None => format!("[Audio: {label}]"),
                     }
                 }
-                MessageContent::Voice { duration_secs, .. } => {
-                    format!("[Voice message ({duration_secs}s)]")
-                }
+                MessageContent::Voice {
+                    duration_secs,
+                    transcript,
+                    ..
+                } => match transcript.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(t) => format!("[Voice message ({duration_secs}s)]: {t}"),
+                    None => format!("[Voice message ({duration_secs}s)]"),
+                },
                 _ => continue,
             };
             if text.is_empty() {

@@ -202,6 +202,14 @@ pub struct ProviderImageAttachment {
     pub filename: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAudioAttachment {
+    pub mime_type: String,
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderChatMessage {
     pub role: ProviderMessageRole,
@@ -218,6 +226,8 @@ pub struct ProviderChatMessage {
     pub cache_control: Option<CacheControl>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ProviderImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<ProviderAudioAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
 }
@@ -233,6 +243,7 @@ impl ProviderChatMessage {
             reasoning: None,
             cache_control: None,
             images: Vec::new(),
+            audio: Vec::new(),
             phase: None,
         }
     }
@@ -247,6 +258,7 @@ impl ProviderChatMessage {
             reasoning: None,
             cache_control: None,
             images: Vec::new(),
+            audio: Vec::new(),
             phase: None,
         }
     }
@@ -265,6 +277,7 @@ impl ProviderChatMessage {
             reasoning,
             cache_control: None,
             images: Vec::new(),
+            audio: Vec::new(),
             phase: None,
         }
     }
@@ -288,6 +301,7 @@ impl ProviderChatMessage {
             reasoning: None,
             cache_control: None,
             images: Vec::new(),
+            audio: Vec::new(),
             phase: None,
         }
     }
@@ -7445,13 +7459,30 @@ pub fn build_chat_completions_payload(req: &ProviderRequest) -> Value {
                 messages_json.push(json!({"role": "system", "content": msg.content, }));
             }
             ProviderMessageRole::User => {
-                let content_val = if !msg.images.is_empty() {
+                let content_val = if !msg.images.is_empty() || !msg.audio.is_empty() {
                     let mut parts = Vec::new();
                     if !msg.content.is_empty() {
                         parts.push(json!({ "type": "text", "text": msg.content }));
                     }
                     for img in &msg.images {
                         parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{};base64,{}", img.mime_type, img.data_base64)}}));
+                    }
+                    for aud in &msg.audio {
+                        let fmt = match aud.mime_type.trim().to_ascii_lowercase().as_str() {
+                            "audio/mpeg" | "audio/mp3" => "mp3",
+                            "audio/ogg" | "audio/opus" => "ogg",
+                            "audio/flac" | "audio/x-flac" => "flac",
+                            "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
+                            "audio/webm" => "webm",
+                            _ => "wav",
+                        };
+                        parts.push(json!({
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": aud.data_base64,
+                                "format": fmt,
+                            }
+                        }));
                     }
                     Value::Array(parts)
                 } else {
@@ -10381,6 +10412,15 @@ fn provider_request_to_unified(req: &ProviderRequest) -> UnifiedRequest {
                         mime_type: img.mime_type.clone(),
                         data_base64: img.data_base64.clone(),
                         filename: img.filename.clone(),
+                    })
+                    .collect(),
+                audio: m
+                    .audio
+                    .iter()
+                    .map(|aud| fabushi_harness::gateway::UnifiedAudioAttachment {
+                        mime_type: aud.mime_type.clone(),
+                        data_base64: aud.data_base64.clone(),
+                        filename: aud.filename.clone(),
                     })
                     .collect(),
             })

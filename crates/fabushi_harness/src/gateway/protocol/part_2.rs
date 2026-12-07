@@ -173,6 +173,7 @@ pub fn inbound_chat_completions_to_unified(body: &Value) -> Result<UnifiedReques
                         tool_calls,
                         reasoning: extract_message_reasoning(msg),
                         images: Vec::new(),
+                        audio: Vec::new(),
                     });
                 }
                 "tool" => {
@@ -190,6 +191,7 @@ pub fn inbound_chat_completions_to_unified(body: &Value) -> Result<UnifiedReques
                         tool_calls: Vec::new(),
                         reasoning: extract_message_reasoning(msg),
                         images: Vec::new(),
+                        audio: Vec::new(),
                     });
                 }
                 _ => {
@@ -201,6 +203,7 @@ pub fn inbound_chat_completions_to_unified(body: &Value) -> Result<UnifiedReques
                         tool_calls: Vec::new(),
                         reasoning: extract_message_reasoning(msg),
                         images: extract_images_from_content_value(msg.get("content")),
+                        audio: Vec::new(),
                     });
                 }
             }
@@ -274,6 +277,7 @@ pub fn inbound_responses_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
             tool_calls: Vec::new(),
             reasoning: None,
             images: Vec::new(),
+            audio: Vec::new(),
         });
     } else if let Some(items) = body.get("input").and_then(Value::as_array) {
         for item in items {
@@ -308,6 +312,7 @@ pub fn inbound_responses_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                         }],
                         reasoning: None,
                         images: Vec::new(),
+                        audio: Vec::new(),
                     });
                 }
                 "function_call_output" => {
@@ -326,6 +331,7 @@ pub fn inbound_responses_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                         tool_calls: Vec::new(),
                         reasoning: None,
                         images: Vec::new(),
+                        audio: Vec::new(),
                     });
                 }
                 "reasoning" => {
@@ -393,6 +399,7 @@ pub fn inbound_responses_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                             tool_calls: Vec::new(),
                             reasoning: Some(parts.join("\n")),
                             images: Vec::new(),
+                            audio: Vec::new(),
                         });
                     }
                 }
@@ -410,6 +417,7 @@ pub fn inbound_responses_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                         tool_calls: Vec::new(),
                         reasoning: extract_message_reasoning(item),
                         images: extract_images_from_content_value(item.get("content")),
+                        audio: Vec::new(),
                     });
                 }
             }
@@ -540,6 +548,7 @@ pub fn inbound_anthropic_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                                 tool_calls: Vec::new(),
                                 reasoning: None,
                                 images: Vec::new(),
+                                audio: Vec::new(),
                             });
                         }
                         _ => {}
@@ -568,6 +577,7 @@ pub fn inbound_anthropic_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                         reasoning: (!reasoning_parts.is_empty())
                             .then(|| reasoning_parts.join("\n")),
                         images: image_parts,
+                        audio: Vec::new(),
                     });
                 }
             } else {
@@ -584,6 +594,7 @@ pub fn inbound_anthropic_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                     tool_calls: Vec::new(),
                     reasoning: extract_message_reasoning(msg),
                     images: Vec::new(),
+                    audio: Vec::new(),
                 });
             }
         }

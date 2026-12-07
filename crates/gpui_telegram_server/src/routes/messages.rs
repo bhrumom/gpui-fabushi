@@ -6,7 +6,7 @@ use crate::routes::{
 use crate::search::schema::SearchDocument;
 use crate::server::{
     AppState, AuthBearer, detect_target_bots_in_chat, extract_message_content_text,
-    maybe_trigger_bot_reply_with_floating_context,
+    maybe_trigger_bot_reply_with_media,
 };
 use axum::{
     body::Bytes,
@@ -965,6 +965,22 @@ pub async fn send_for_chat(
                             });
                         }
                     }
+                    MessageContent::Voice(v) => {
+                        let top_transcript = payload
+                            .get("transcript")
+                            .and_then(|val| val.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let raw = v
+                            .transcript
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .or(top_transcript);
+                        v.transcript = raw.map(|s| s.chars().take(16_000).collect());
+                    }
                     _ => {}
                 }
                 let maybe_fid = match &c {
@@ -1012,6 +1028,12 @@ pub async fn send_for_chat(
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let top_transcript = payload
+            .get("transcript")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(16_000).collect::<String>());
         match state.db.get_media_file(mid) {
             Ok(Some((m, _, _))) => {
                 if !state
@@ -1032,6 +1054,7 @@ pub async fn send_for_chat(
                         waveform: m.waveform.unwrap_or_default(),
                         mime_type: m.mime_type,
                         size_bytes: m.size_bytes,
+                        transcript: top_transcript,
                     })
                 } else {
                     MessageContent::Media(MediaItem {
@@ -1575,6 +1598,7 @@ pub async fn send_for_chat(
                 if has_ai_target {
                     let weak_state = Arc::downgrade(state);
                     let tp = text_preview.clone();
+                    let inbound_content = content.clone();
                     let floating_tabs_context = payload
                         .get("floating_tabs_context")
                         .and_then(|v| v.as_str())
@@ -1583,7 +1607,7 @@ pub async fn send_for_chat(
                         .map(|s| s.chars().take(24_000).collect::<String>());
                     tokio::spawn(async move {
                         if let Some(state_bg) = weak_state.upgrade() {
-                            maybe_trigger_bot_reply_with_floating_context(
+                            maybe_trigger_bot_reply_with_media(
                                 &state_bg,
                                 chat_id,
                                 auth_user,
@@ -1591,6 +1615,8 @@ pub async fn send_for_chat(
                                 reply_to,
                                 topic_id,
                                 floating_tabs_context.as_deref(),
+                                Some(msg_id),
+                                Some(inbound_content),
                             )
                             .await;
                         }

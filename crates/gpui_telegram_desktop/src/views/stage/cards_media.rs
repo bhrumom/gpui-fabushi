@@ -541,6 +541,7 @@ pub fn render_voice_waveform_card<V: 'static>(
     playback_position_secs: f32,
     is_playing: bool,
     playback_speed: f32,
+    transcript: Option<&str>,
     palette: &TdesktopThemePalette,
     is_outgoing: bool,
     cx: &mut Context<V>,
@@ -575,6 +576,16 @@ pub fn render_voice_waveform_card<V: 'static>(
     } else {
         palette.msg_in_date_fg
     };
+    let body_fg = if is_outgoing {
+        palette.msg_out_fg
+    } else {
+        palette.text_primary
+    };
+    let divider_bg = if is_apple_out {
+        TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.20)
+    } else {
+        TdesktopThemePalette::rgba_with_alpha(palette.text_secondary, 0.18)
+    };
     let play_btn_bg = if is_apple_out { 0xFFFFFF } else { palette.accent };
     let play_btn_hover = if is_apple_out { 0xE5F2FF } else { palette.accent_hover };
     let play_icon_fg = if is_apple_out { palette.accent } else { 0xFFFFFF };
@@ -598,7 +609,7 @@ pub fn render_voice_waveform_card<V: 'static>(
         "1x"
     };
 
-    div()
+    let top_row = div()
         .flex()
         .items_center()
         .gap(px(10.0))
@@ -684,6 +695,34 @@ pub fn render_voice_waveform_card<V: 'static>(
                                 .child(speed_str),
                         ),
                 ),
+        );
+
+    let clean_transcript = transcript
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(t) = clean_transcript else {
+        return top_row.into_any_element();
+    };
+    let preview: String = if t.chars().count() > 600 {
+        format!("{}…", t.chars().take(600).collect::<String>())
+    } else {
+        t.to_string()
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .min_w(px(280.0))
+        .max_w(px(360.0))
+        .child(top_row)
+        .child(div().h(px(1.0)).w_full().bg(divider_bg))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .line_height(px(18.0))
+                .text_color(rgb(body_fg))
+                .child(preview),
         )
         .into_any_element()
 }

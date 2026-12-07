@@ -1303,6 +1303,22 @@ impl ServerDatabase {
         })
     }
 
+    pub fn update_message_content_json(
+        &self,
+        chat_id: ChatId,
+        message_id: MsgId,
+        content_json: &str,
+    ) -> Result<()> {
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                "UPDATE messages SET content_json = ?1 WHERE chat_id = ?2 AND message_id = ?3",
+                params![content_json, chat_id.0, message_id.0],
+            )
+            .map_db()?;
+            Ok(())
+        })
+    }
+
     pub fn save_message_todo_meta(
         &self,
         chat_id: ChatId,

@@ -136,6 +136,8 @@ pub struct LocalTurnAttachment {
     pub kind: &'static str,
     pub file_id: Option<String>,
     pub duration_secs: Option<u32>,
+    /// Optional speech-to-text transcript for voice/audio attachments.
+    pub transcript: Option<String>,
 }
 
 /// Result of staging a [`LocalTurnAttachment`] into a bot's workspace directory.
@@ -149,6 +151,7 @@ pub struct StagedWorkspaceAttachment {
     pub kind: &'static str,
     pub file_id: Option<String>,
     pub duration_secs: Option<u32>,
+    pub transcript: Option<String>,
 }
 
 pub fn sanitize_attachment_filename(raw: &str) -> String {
@@ -251,6 +254,12 @@ pub fn stage_local_attachments_for_workspace(
             kind: att.kind,
             file_id: att.file_id.clone(),
             duration_secs: att.duration_secs,
+            transcript: att
+                .transcript
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
         });
     }
     staged
@@ -270,6 +279,26 @@ pub fn default_attachment_prompt(attachments: &[LocalTurnAttachment], is_zh: boo
     let all_photo = attachments.iter().all(|a| a.kind == "photo");
     let all_video = attachments.iter().all(|a| a.kind == "video");
     if all_voice {
+        let transcripts: Vec<String> = attachments
+            .iter()
+            .filter_map(|a| {
+                a.transcript
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| {
+                        let dur = a.duration_secs.filter(|&d| d > 0).unwrap_or(1);
+                        if is_zh {
+                            format!("[语音消息 ({dur}s) · 自动转写内容]\n{t}")
+                        } else {
+                            format!("[Voice message ({dur}s) · Transcript]\n{t}")
+                        }
+                    })
+            })
+            .collect();
+        if !transcripts.is_empty() {
+            return transcripts.join("\n\n");
+        }
         if is_zh {
             "请先使用 speech_to_text 工具转写我刚刚发送的语音消息，然后直接根据语音内容回复我。"
                 .to_string()
@@ -314,11 +343,21 @@ pub fn format_prompt_with_staged_attachments(
     }
     let mut block = String::new();
     block.push_str("\n\n[User Attached Files — Saved in Your Workspace]\n");
-    let mut has_voice_or_audio = false;
+    let mut has_untranscribed_voice_or_audio = false;
+    let mut has_transcribed_voice = false;
     let mut has_non_photo = false;
     for (idx, att) in staged.iter().enumerate() {
+        let has_transcript = att
+            .transcript
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         if matches!(att.kind, "voice" | "audio") {
-            has_voice_or_audio = true;
+            if has_transcript {
+                has_transcribed_voice = true;
+            } else {
+                has_untranscribed_voice_or_audio = true;
+            }
         }
         if att.kind != "photo" {
             has_non_photo = true;
@@ -349,7 +388,18 @@ pub fn format_prompt_with_staged_attachments(
             att.workspace_path.display()
         ));
     }
-    if has_voice_or_audio {
+    if has_transcribed_voice {
+        if is_zh {
+            block.push_str(
+                "提示：用户发送的语音消息已完成自动语音转写并包含在上方消息正文中。请直接根据转写内容理解并回复用户，无需再让用户重复打字；原始音频已保存到上述工作区路径供需要时核对。\n",
+            );
+        } else {
+            block.push_str(
+                "Note: The user's voice message has already been transcribed above. Reply directly to the transcribed content; the raw audio file is also saved at the workspace path above if needed.\n",
+            );
+        }
+    }
+    if has_untranscribed_voice_or_audio {
         if is_zh {
             block.push_str(
                 "提示：用户发送了语音/音频附件，文件已保存到上述工作区路径。请调用 `speech_to_text` 工具并传入 `audio_path`（使用上述路径）和 `language: \"auto\"` 进行转写，然后根据转写结果直接回复用户。\n",
@@ -2757,9 +2807,16 @@ impl AppShell {
             return None;
         }
 
+        let peer_uname = rich_chat
+            .and_then(|rc| rc.peer_username.as_deref().or(rc.username.as_deref()))
+            .map(|u| u.trim().trim_start_matches('@').to_ascii_lowercase());
+
         if let Some(fb) = self.miniapps.fabushi_bots.iter().find(|fb| {
             peer_uid == Some(fb.bot_user_id.max(0) as u64)
                 || fb.companion_chat_id == Some(chat_id as i64)
+                || peer_uname
+                    .as_deref()
+                    .is_some_and(|u| !u.is_empty() && fb.username.eq_ignore_ascii_case(u))
         }) {
             if fb.coding_agent.is_some() {
                 return None;
@@ -2818,9 +2875,6 @@ impl AppShell {
             });
         }
 
-        let peer_uname = rich_chat
-            .and_then(|rc| rc.peer_username.as_deref().or(rc.username.as_deref()))
-            .map(|u| u.trim().trim_start_matches('@').to_ascii_lowercase());
         if let Some(prof) = self.miniapps.bot_profiles_cache.values().find(|p| {
             peer_uid == Some(p.bot.bot_user_id.max(0) as u64)
                 || peer_uname

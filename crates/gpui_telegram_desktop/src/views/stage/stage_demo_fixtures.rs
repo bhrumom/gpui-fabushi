@@ -121,6 +121,7 @@ impl ConversationStage {
                 playback_position_secs: 18.5,
                 is_playing: false,
                 playback_speed: 1.0,
+                transcript: None,
             },
             bot_keyboard: None,
             is_pinned: false,

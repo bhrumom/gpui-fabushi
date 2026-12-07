@@ -3084,3 +3084,22 @@ Verified on **2026-12-07** on top of `origin/main` (`1d99c5d4` / `v2.7.3`) cover
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations; packaged binaries verified in GitHub Actions release pipeline).
+
+
+---
+
+### v2.7.5 Verification Update (End-to-End Voice Message Recognition for Bots, Multi-Backend STT & macOS Native Speech) (Append-Only)
+
+- **Voice Recognition & Media Ingress Verification (`2026-12-07`)**:
+  - `crates/gpui_telegram_proto` (`--test proto_tests`): **19 / 19 PASS** (backward-compatible optional `VoiceItem.transcript` wire serialization/deserialization and full protocol suite).
+  - `crates/fabushi_harness` (`--lib multimodal_audio_serializes_for_gemini_and_chat_completions`): **1 / 1 PASS** (Gemini `inlineData` audio attachment serialization & OpenAI ChatCompletions `input_audio` encoding; all `fabushi_harness/src/**/*.rs` files strictly `<= 800` lines).
+  - `crates/gpui_telegram_agent` (`--test hermes_engine_tests test_transcribe_audio_bytes_multimodal_gemini_input_audio_and_adaptive_voice_toolsets`): **1 / 1 PASS** (mock Gemini multimodal audio STT over HTTP, `ProviderAudioAttachment` -> `input_audio`, fail-closed `PROVIDER_NOT_CONFIGURED` when unconfigured, `FabushiBotHost::classify_adaptive_turn` enabling `ToolsetId::AudioStt` + `ToolsetId::File` on voice prompts).
+  - `crates/gpui_telegram_server` (`--lib bot_media_ingress` **2 / 2 PASS** + `--test attachment_caption_roundtrip_tests` **2 / 2 PASS**): **4 / 4 PASS** (CAS audio blob staging into confined bot workspace `attachments/chat_<id>/msg_<id>/`, server-side automatic multimodal STT when `VoiceItem.transcript` is absent, DB `content_json` transcript persistence + search/hybrid-memory re-indexing, client transcript reuse, graceful `speech_to_text` guidance when STT is unconfigured, HTTP `VoiceItem.transcript` roundtrip & top-level `transcript` backfill).
+  - `crates/gpui_telegram_desktop` (`--test attachment_voice_regression_tests` **6 / 6 PASS** + `--test desktop_views_tests` **18 / 18 PASS**): **24 / 24 PASS** (pre-transcribed voice prompt formatting, historical voice transcript hydration, voice bubble rendering & row-height calculation, macOS `Speech.framework` FFI bridge + `NSSpeechRecognitionUsageDescription` packaging anchor, local bot `@username` target matching).
+  - `crates/fabushi_app` (`cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`): **PASS** (0 errors; rebased cleanly onto `v2.7.4` `5c3ca7ee`).
+- **Release Parity & Mandatory Gates**:
+  - Workspace version synchronized to `2.7.5` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy` `0.0.1` untouched per Redline #6; `inherited/*` untouched per Redline #1), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`2.7.5` prepended cleanly above `2.7.4`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations; macOS/Windows/Linux release packaging verified in GitHub Actions release pipeline).

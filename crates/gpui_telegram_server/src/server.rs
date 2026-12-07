@@ -809,13 +809,16 @@ impl AppState {
                     });
                     if has_ai_target {
                         tokio::spawn(async move {
-                            maybe_trigger_bot_reply_with_context(
+                            maybe_trigger_bot_reply_with_media(
                                 &state_bg,
                                 chat_id,
                                 sender_id,
                                 &text_preview,
                                 reply_to,
                                 topic_id,
+                                None,
+                                Some(msg_id),
+                                None,
                             )
                             .await;
                         });
@@ -6670,6 +6673,32 @@ pub(crate) async fn maybe_trigger_bot_reply_with_floating_context(
     topic_id: Option<TopicId>,
     floating_tabs_context: Option<&str>,
 ) {
+    maybe_trigger_bot_reply_with_media(
+        state,
+        chat_id,
+        sender_id,
+        text,
+        reply_to_msg_id,
+        topic_id,
+        floating_tabs_context,
+        None,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn maybe_trigger_bot_reply_with_media(
+    state: &Arc<AppState>,
+    chat_id: ChatId,
+    sender_id: UserId,
+    text: &str,
+    reply_to_msg_id: Option<MsgId>,
+    topic_id: Option<TopicId>,
+    floating_tabs_context: Option<&str>,
+    inbound_msg_id: Option<MsgId>,
+    inbound_content: Option<MessageContent>,
+) {
     let sender_is_bot = state
         .db
         .get_user(sender_id)
@@ -6725,6 +6754,8 @@ pub(crate) async fn maybe_trigger_bot_reply_with_floating_context(
             prio,
             is_explicitly_addressed,
             floating_tabs_context,
+            inbound_msg_id,
+            inbound_content.clone(),
         )
         .await;
     }
@@ -6777,6 +6808,8 @@ pub(crate) async fn dispatch_bot_handoff_to_target(
         gpui_telegram_agent::FloorPriority::TaskAssignee,
         true,
         None,
+        None,
+        None,
     )
     .await;
 }
@@ -6792,6 +6825,8 @@ async fn dispatch_bot_turn_with_floor_and_budget(
     prio: gpui_telegram_agent::FloorPriority,
     is_explicitly_addressed: bool,
     floating_tabs_context: Option<&str>,
+    inbound_msg_id: Option<MsgId>,
+    inbound_content: Option<MessageContent>,
 ) {
     if state
         .db
@@ -6827,7 +6862,7 @@ async fn dispatch_bot_turn_with_floor_and_budget(
         .is_some_and(|c| c.chat_type != 0 && c.chat_type != 4);
     if !is_group_room {
         Box::pin(
-            crate::routes::bots_miniapps::handle_ai_bot_reply_with_floating_context(
+            crate::routes::bots_miniapps::handle_ai_bot_reply_with_media(
                 state,
                 chat_id,
                 sender_id,
@@ -6837,6 +6872,8 @@ async fn dispatch_bot_turn_with_floor_and_budget(
                 None,
                 is_explicitly_addressed,
                 floating_tabs_context,
+                inbound_msg_id,
+                inbound_content,
             ),
         )
         .await;
@@ -6884,7 +6921,7 @@ async fn dispatch_bot_turn_with_floor_and_budget(
         remaining_hops,
     };
     Box::pin(
-        crate::routes::bots_miniapps::handle_ai_bot_reply_with_floating_context(
+        crate::routes::bots_miniapps::handle_ai_bot_reply_with_media(
             state,
             chat_id,
             sender_id,
@@ -6894,6 +6931,8 @@ async fn dispatch_bot_turn_with_floor_and_budget(
             Some(floor_fence),
             is_explicitly_addressed,
             floating_tabs_context,
+            inbound_msg_id,
+            inbound_content,
         ),
     )
     .await;
@@ -7087,7 +7126,15 @@ pub(crate) fn extract_message_content_text(content: &MessageContent) -> String {
             Some(cap) => format!("[File: {file_name}]\n{cap}"),
             None => format!("[File: {file_name}]"),
         },
-        MessageContent::Voice(_) => "[Voice message]".to_string(),
+        MessageContent::Voice(v) => match v
+            .transcript
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(t) => format!("[Voice message ({}s)]\n{t}", v.duration_seconds.max(1)),
+            None => "[Voice message]".to_string(),
+        },
         MessageContent::VideoNote(_) => "[Video message]".to_string(),
         MessageContent::Media(m) => m.caption.clone().unwrap_or_else(|| "[Media]".to_string()),
         MessageContent::Poll(p) => format!("[Poll: {}]", p.question),

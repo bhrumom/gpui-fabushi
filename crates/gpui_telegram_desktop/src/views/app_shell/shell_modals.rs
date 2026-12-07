@@ -2032,6 +2032,7 @@ impl AppShell {
                                 kind,
                                 file_id: Some(up.file_id),
                                 duration_secs: up.duration_seconds,
+                                transcript: None,
                             };
                             Some((att, vision_image))
                         })

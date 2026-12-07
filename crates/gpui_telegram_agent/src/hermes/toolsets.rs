@@ -2002,8 +2002,8 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "speech_to_text",
             ToolsetId::AudioStt,
-            "Transcribe audio files via a configured remote Whisper/OpenAI STT provider. Fails honestly if no real provider is configured.",
-            json!({"type": "object", "properties": {"audio_path": {"type": "string"}, "audio_base64": {"type": "string"}, "provider": {"type": "string", "enum": ["auto", "openai", "whisper"]}, "language": {"type": "string"}}}),
+            "Transcribe audio files via configured STT providers (OpenAI/Groq Whisper, custom STT endpoint, Gemini/Vertex multimodal audio, or installed local Whisper CLI). Fails honestly if no real provider is configured.",
+            json!({"type": "object", "properties": {"audio_path": {"type": "string"}, "audio_base64": {"type": "string"}, "provider": {"type": "string", "enum": ["auto", "openai", "whisper", "groq", "gemini", "vertex", "multimodal", "local"]}, "language": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),

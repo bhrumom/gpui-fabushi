@@ -54,6 +54,7 @@ fn test_workspace_attachment_staging_and_security_confinement() {
             kind: "document",
             file_id: Some("file_zip_123".to_string()),
             duration_secs: None,
+            transcript: None,
         },
         LocalTurnAttachment {
             local_path: wav_src.clone(),
@@ -63,6 +64,7 @@ fn test_workspace_attachment_staging_and_security_confinement() {
             kind: "voice",
             file_id: Some("file_voice_456".to_string()),
             duration_secs: Some(3),
+            transcript: None,
         },
     ];
 
@@ -104,6 +106,27 @@ fn test_workspace_attachment_staging_and_security_confinement() {
     assert!(prompt.contains("attachments/chat_1001/turn_7_0/Ultra 0刀开通脚本.zip"));
     assert!(prompt.contains("speech_to_text"));
     assert!(prompt.contains("read_file"));
+
+    // Pre-transcribed voice attachment embeds transcript directly and skips redundant STT instructions.
+    let transcribed_voice = vec![LocalTurnAttachment {
+        local_path: wav_src.clone(),
+        file_name: "voice_43.wav".to_string(),
+        mime_type: "audio/wav".to_string(),
+        size_bytes: 16,
+        kind: "voice",
+        file_id: Some("file_voice_789".to_string()),
+        duration_secs: Some(4),
+        transcript: Some("请帮我发送金刚经到全球".to_string()),
+    }];
+    let staged_transcribed =
+        stage_local_attachments_for_workspace(workspace_dir.path(), 1001, 8, &transcribed_voice);
+    let default_p = default_attachment_prompt(&transcribed_voice, true);
+    assert!(default_p.contains("请帮我发送金刚经到全球"));
+    assert!(!default_p.contains("speech_to_text"));
+    let full_p = format_prompt_with_staged_attachments(&default_p, &staged_transcribed, true);
+    assert!(full_p.contains("请帮我发送金刚经到全球"));
+    assert!(full_p.contains("已完成自动语音转写"));
+    assert!(!full_p.contains("请调用 `speech_to_text`"));
 }
 
 #[test]
@@ -116,6 +139,7 @@ fn test_default_attachment_prompt_matches_kind() {
         kind: "document",
         file_id: None,
         duration_secs: None,
+        transcript: None,
     }];
     let doc_zh = default_attachment_prompt(&doc, true);
     assert!(doc_zh.contains("文件附件"));
@@ -132,6 +156,7 @@ fn test_default_attachment_prompt_matches_kind() {
         kind: "voice",
         file_id: None,
         duration_secs: Some(4),
+        transcript: None,
     }];
     let voice_zh = default_attachment_prompt(&voice, true);
     assert!(voice_zh.contains("speech_to_text"));
@@ -290,11 +315,11 @@ fn test_decode_wire_voice_waveform_5bit_roundtrip_without_truncation() {
     assert_eq!(unpacked.len(), 100);
     assert_eq!(unpacked, original_bars);
 
-    // Also verify end-to-end through decode_historical_content
+    // Also verify end-to-end through decode_historical_content (including transcript hydration)
     let hm_voice: HistoricalMessage = serde_json::from_value(json!({
         "message_id": 20,
         "sender_id": 1,
-        "text": "Voice message",
+        "text": "[Voice message (6s)]\n帮我发送金刚经",
         "content": {
             "type": "voice",
             "data": {
@@ -302,7 +327,8 @@ fn test_decode_wire_voice_waveform_5bit_roundtrip_without_truncation() {
                 "duration_seconds": 6,
                 "waveform": packed,
                 "mime_type": "audio/wav",
-                "size_bytes": 96000
+                "size_bytes": 96000,
+                "transcript": "帮我发送金刚经"
             }
         }
     }))
@@ -311,10 +337,12 @@ fn test_decode_wire_voice_waveform_5bit_roundtrip_without_truncation() {
         MessageContent::Voice {
             duration_secs,
             waveform_5bit,
+            transcript,
             ..
         } => {
             assert_eq!(duration_secs, 6);
             assert_eq!(waveform_5bit, original_bars);
+            assert_eq!(transcript.as_deref(), Some("帮我发送金刚经"));
         }
         other => panic!("expected Voice, got {other:?}"),
     }
@@ -400,6 +428,7 @@ fn test_optimistic_voice_reconciliation_prevents_duplicate_bubbles() {
             playback_position_secs: 0.0,
             is_playing: false,
             playback_speed: 1.0,
+            transcript: Some("测试语音".to_string()),
         },
         bot_keyboard: None,
         is_pinned: false,
@@ -446,6 +475,7 @@ fn test_optimistic_voice_reconciliation_prevents_duplicate_bubbles() {
             playback_position_secs: 0.0,
             is_playing: false,
             playback_speed: 1.0,
+            transcript: Some("测试语音".to_string()),
         },
         bot_keyboard: None,
         is_pinned: false,

@@ -831,6 +831,22 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                         .collect()
                 })
                 .unwrap_or_default();
+            let transcript = payload
+                .get("transcript")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    let trimmed = hm.text.trim();
+                    if let Some(rest) = trimmed.strip_prefix("[Voice message") {
+                        rest.split_once('\n')
+                            .map(|(_, body)| body.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    }
+                });
             MessageContent::Voice {
                 file_id: payload
                     .get("file_id")
@@ -847,6 +863,7 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                 playback_position_secs: 0.0,
                 is_playing: false,
                 playback_speed: 1.0,
+                transcript,
             }
         }
         Some("videonote") | Some("video_note") => {

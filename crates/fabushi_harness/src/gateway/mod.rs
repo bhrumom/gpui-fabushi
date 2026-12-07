@@ -70,9 +70,9 @@ pub use presets::{
     canonical_preset_alias, find_preset, resolve_preset_endpoints,
 };
 pub use protocol::{
-    GeminiSseDelta, ProtocolError, UnifiedImageAttachment, UnifiedMessage, UnifiedRequest,
-    UnifiedResponse, UnifiedRole, UnifiedStreamChunk, UnifiedToolCall, UnifiedToolSpec,
-    UnifiedUsage, build_gemini_generate_content_payload, inbound_anthropic_to_unified,
+    GeminiSseDelta, ProtocolError, UnifiedAudioAttachment, UnifiedImageAttachment, UnifiedMessage,
+    UnifiedRequest, UnifiedResponse, UnifiedRole, UnifiedStreamChunk, UnifiedToolCall,
+    UnifiedToolSpec, UnifiedUsage, build_gemini_generate_content_payload, inbound_anthropic_to_unified,
     inbound_chat_completions_to_unified, inbound_responses_to_unified, is_cloudcode_pa_url,
     parse_anthropic_response_json, parse_anthropic_sse_event, parse_chat_completions_response_json,
     parse_gemini_response_json, parse_gemini_sse_data, parse_openai_sse_chunk,

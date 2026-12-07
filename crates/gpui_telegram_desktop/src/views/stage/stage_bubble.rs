@@ -3364,6 +3364,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
             playback_position_secs,
             is_playing,
             playback_speed,
+            transcript,
             ..
         } => {
             let a_m = on_action.clone();
@@ -3374,6 +3375,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 *playback_position_secs,
                 *is_playing,
                 *playback_speed,
+                transcript.as_deref(),
                 palette,
                 is_outgoing,
                 cx,

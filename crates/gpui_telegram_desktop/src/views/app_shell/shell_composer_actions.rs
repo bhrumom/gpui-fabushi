@@ -1518,6 +1518,7 @@ impl AppShell {
                         kind,
                         file_id: Some(uploaded_file_id),
                         duration_secs: uploaded_duration,
+                        transcript: None,
                     });
                 } else {
                     if remaining_caption.is_none() {

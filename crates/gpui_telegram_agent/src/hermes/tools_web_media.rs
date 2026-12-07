@@ -7702,6 +7702,7 @@ async fn execute_openai_stt_request(
     http_client: &reqwest::Client,
     endpoint_url: &str,
     api_key: &str,
+    model: &str,
     language: &str,
     audio_bytes: Vec<u8>,
     file_name: &str,
@@ -7711,16 +7712,25 @@ async fn execute_openai_stt_request(
         .file_name(file_name.to_string())
         .mime_str(mime_type)
         .map_err(|e| format!("Invalid audio MIME: {e}"))?;
+    let effective_model = if model.trim().is_empty() {
+        "whisper-1"
+    } else {
+        model.trim()
+    };
     let mut form = reqwest::multipart::Form::new()
-        .text("model", "whisper-1")
+        .text("model", effective_model.to_string())
         .part("file", file_part);
     let clean_lang = language.trim();
     if !clean_lang.is_empty() && !clean_lang.eq_ignore_ascii_case("auto") {
         form = form.text("language", clean_lang.to_string());
     }
-    let resp = http_client
+    let mut req = http_client
         .post(endpoint_url)
-        .bearer_auth(api_key)
+        .timeout(std::time::Duration::from_secs(30));
+    if !api_key.trim().is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = req
         .multipart(form)
         .send()
         .await
@@ -8078,6 +8088,785 @@ async fn tool_text_to_speech(args: Value, ctx: &HermesToolContext) -> HermesTool
     })
 }
 
+/// Structured result of real speech-to-text transcription across supported backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SttTranscriptionResult {
+    pub text: String,
+    pub provider: String,
+}
+
+/// Structured fail-closed error returned when no real STT backend can transcribe audio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SttTranscriptionError {
+    pub provider: String,
+    pub code: String,
+    pub message: String,
+}
+
+fn sanitize_multimodal_stt_output(raw: &str) -> Option<String> {
+    let mut trimmed = raw.trim();
+    if trimmed.starts_with("```") {
+        trimmed = trimmed
+            .trim_start_matches("```")
+            .trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '\n' || c == '\r')
+            .trim_end_matches("```")
+            .trim();
+    }
+    let trimmed = trimmed
+        .trim_matches('"')
+        .trim_matches('“')
+        .trim_matches('”')
+        .trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("[SILENCE]")
+        || trimmed.eq_ignore_ascii_case("[NO_SPEECH]")
+        || trimmed.eq_ignore_ascii_case("[EMPTY]")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn pick_provider_api_key(p: &super::providers::ProviderConfig, now_ms: i64) -> Option<String> {
+    p.credentials
+        .entries
+        .iter()
+        .find(|e| e.is_available(now_ms))
+        .or_else(|| {
+            p.credentials
+                .entries
+                .iter()
+                .find(|e| e.enabled && !e.api_key.trim().is_empty())
+        })
+        .map(|e| e.api_key.trim().to_string())
+        .filter(|k| !k.is_empty())
+}
+
+fn infer_audio_ext_for_stt(file_name: &str, mime_type: &str) -> &'static str {
+    if let Some(ext) = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    {
+        match ext.as_str() {
+            "wav" => return "wav",
+            "ogg" | "oga" | "opus" => return "ogg",
+            "mp3" => return "mp3",
+            "m4a" | "mp4" => return "m4a",
+            "flac" => return "flac",
+            "webm" => return "webm",
+            _ => {}
+        }
+    }
+    match mime_type.trim().to_ascii_lowercase().as_str() {
+        "audio/ogg" | "audio/opus" => "ogg",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/webm" => "webm",
+        _ => "wav",
+    }
+}
+
+fn find_executable_in_path(name: &str) -> Option<std::path::PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = Path::new(trimmed);
+    if direct.is_absolute() || trimmed.contains(std::path::MAIN_SEPARATOR) {
+        return direct.is_file().then(|| direct.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(trimmed);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{trimmed}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+async fn try_local_whisper_cli_stt(
+    audio_bytes: &[u8],
+    file_name: &str,
+    mime_type: &str,
+    language: &str,
+) -> Option<SttTranscriptionResult> {
+    const MAX_LOCAL_WHISPER_BYTES: usize = 25 * 1024 * 1024;
+    if audio_bytes.is_empty() || audio_bytes.len() > MAX_LOCAL_WHISPER_BYTES {
+        return None;
+    }
+
+    let explicit_bin = fabushi_harness::brand::BrandEnvResolver::resolve("WHISPER_BIN")
+        .map(|v| v.value.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let explicit_model = fabushi_harness::brand::BrandEnvResolver::resolve("WHISPER_MODEL")
+        .map(|v| v.value.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (bin_path, flavor) = if let Some(ref b) = explicit_bin {
+        let path = find_executable_in_path(b)?;
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let flav = if fname.contains("mlx_whisper") {
+            "mlx_whisper"
+        } else if fname.contains("whisper-cli") || fname.contains("whisper-cpp") || fname == "main"
+        {
+            "whisper_cpp"
+        } else {
+            "openai_whisper_cli"
+        };
+        (path, flav)
+    } else if let Some(path) = find_executable_in_path("whisper-cli")
+        .or_else(|| find_executable_in_path("whisper-cpp"))
+        .filter(|_| explicit_model.as_deref().is_some_and(|m| Path::new(m).is_file()))
+    {
+        (path, "whisper_cpp")
+    } else if let Some(path) = find_executable_in_path("mlx_whisper") {
+        (path, "mlx_whisper")
+    } else if let Some(path) = find_executable_in_path("whisper") {
+        (path, "openai_whisper_cli")
+    } else {
+        return None;
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("fabushi_stt_{}", uuid::Uuid::new_v4().simple()));
+    if fs::create_dir_all(&tmp_dir).is_err() {
+        return None;
+    }
+    let ext = infer_audio_ext_for_stt(file_name, mime_type);
+    let input_path = tmp_dir.join(format!("input.{ext}"));
+    if fs::write(&input_path, audio_bytes).is_err() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return None;
+    }
+
+    let clean_lang = language.trim();
+    let has_lang = !clean_lang.is_empty() && !clean_lang.eq_ignore_ascii_case("auto");
+
+    let mut cmd = tokio::process::Command::new(&bin_path);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    match flavor {
+        "whisper_cpp" => {
+            let Some(ref model_path) = explicit_model else {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return None;
+            };
+            cmd.arg("-m")
+                .arg(model_path)
+                .arg("-f")
+                .arg(&input_path)
+                .arg("-nt")
+                .arg("-np");
+            if has_lang {
+                cmd.arg("-l").arg(clean_lang);
+            } else {
+                cmd.arg("-l").arg("auto");
+            }
+        }
+        "mlx_whisper" => {
+            cmd.arg(&input_path)
+                .arg("--output-format")
+                .arg("txt")
+                .arg("--output-dir")
+                .arg(&tmp_dir);
+            if let Some(ref model_path) = explicit_model {
+                cmd.arg("--model").arg(model_path);
+            }
+            if has_lang {
+                cmd.arg("--language").arg(clean_lang);
+            }
+        }
+        _ => {
+            cmd.arg(&input_path)
+                .arg("--output_format")
+                .arg("txt")
+                .arg("--output_dir")
+                .arg(&tmp_dir)
+                .arg("--verbose")
+                .arg("False");
+            if let Some(ref model_name) = explicit_model {
+                cmd.arg("--model").arg(model_name);
+            }
+            if has_lang {
+                cmd.arg("--language").arg(clean_lang);
+            }
+        }
+    }
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return None;
+        }
+    };
+    #[cfg(unix)]
+    let child_pid = child.id();
+
+    let output_res = tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        child.wait_with_output(),
+    )
+    .await;
+
+    let transcript = match output_res {
+        Ok(Ok(out)) if out.status.success() => {
+            let txt_file = tmp_dir.join("input.txt");
+            let from_file = fs::read_to_string(&txt_file)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            from_file.or_else(|| {
+                let stdout_str = String::from_utf8_lossy(&out.stdout);
+                let cleaned = stdout_str.trim().to_string();
+                (!cleaned.is_empty()).then_some(cleaned)
+            })
+        }
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child_pid {
+                let _ = tokio::process::Command::new("kill")
+                    .arg("-KILL")
+                    .arg(format!("-{pid}"))
+                    .status()
+                    .await;
+            }
+            None
+        }
+        _ => None,
+    };
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    transcript.map(|text| SttTranscriptionResult {
+        text,
+        provider: format!("local_cli:{flavor}"),
+    })
+}
+
+async fn try_multimodal_router_stt(
+    router: &super::providers::ProviderRouter,
+    audio_bytes: &[u8],
+    file_name: &str,
+    mime_type: &str,
+    language: &str,
+    requested_provider: &str,
+) -> Result<Option<SttTranscriptionResult>, String> {
+    const MAX_MULTIMODAL_AUDIO_BYTES: usize = 16 * 1024 * 1024;
+    if audio_bytes.is_empty() || audio_bytes.len() > MAX_MULTIMODAL_AUDIO_BYTES {
+        return Ok(None);
+    }
+    let (active_id, _, _) = router.active_info();
+    let mut providers = router.list_providers();
+    // Prioritize active provider first, then Gemini/Vertex native audio providers, then audio-capable OpenAI chat providers.
+    providers.sort_by_key(|p| {
+        let is_active = if p.id == active_id { 0 } else { 1 };
+        let mode_rank = match p.api_mode {
+            super::providers::ApiMode::GeminiGenerateContent => 0,
+            super::providers::ApiMode::GoogleVertex => 1,
+            super::providers::ApiMode::ChatCompletions => 2,
+            _ => 9,
+        };
+        (is_active, mode_rank)
+    });
+
+    let b64 = base64_encode(audio_bytes);
+    let lang_hint = if !language.trim().is_empty() && !language.eq_ignore_ascii_case("auto") {
+        format!(" Expected spoken language hint: {}.", language.trim())
+    } else {
+        String::new()
+    };
+    let stt_prompt = format!(
+        "Transcribe the attached voice message audio verbatim in its original spoken language \
+         (preserve Chinese, English, mixed speech, and proper nouns accurately).{lang_hint} \
+         Output ONLY the exact transcribed text with no commentary, no markdown, no timestamps, \
+         and no surrounding quotation marks. If there is no intelligible speech, output exactly: [SILENCE]"
+    );
+
+    let mut last_err: Option<String> = None;
+    for cfg in providers {
+        if !cfg.enabled || cfg.api_mode == super::providers::ApiMode::LocalHermes {
+            continue;
+        }
+        if !router.provider_availability(&cfg.id).usable {
+            continue;
+        }
+        let allow_gemini = matches!(
+            requested_provider,
+            "auto" | "gemini" | "vertex" | "multimodal"
+        );
+        let allow_openai_audio = matches!(
+            requested_provider,
+            "auto" | "openai" | "multimodal"
+        );
+
+        let chosen_model: Option<String> = match cfg.api_mode {
+            super::providers::ApiMode::GeminiGenerateContent
+            | super::providers::ApiMode::GoogleVertex
+                if allow_gemini =>
+            {
+                let pick_fast_gemini = |m: &str| {
+                    let lo = m.to_ascii_lowercase();
+                    lo.contains("gemini") && lo.contains("flash")
+                };
+                if !cfg.default_model.trim().is_empty()
+                    && cfg.default_model.to_ascii_lowercase().contains("gemini")
+                {
+                    Some(cfg.default_model.clone())
+                } else if let Some(m) = cfg
+                    .fallback_models
+                    .iter()
+                    .find(|m| pick_fast_gemini(m))
+                    .or_else(|| {
+                        cfg.fallback_models
+                            .iter()
+                            .find(|m| m.to_ascii_lowercase().contains("gemini"))
+                    })
+                {
+                    Some(m.clone())
+                } else if !cfg.default_model.trim().is_empty() {
+                    Some(cfg.default_model.clone())
+                } else {
+                    Some("gemini-2.5-flash".to_string())
+                }
+            }
+            super::providers::ApiMode::ChatCompletions if allow_openai_audio => {
+                let is_audio_chat_model = |m: &str| {
+                    let lo = m.to_ascii_lowercase();
+                    lo.contains("-audio") || lo.contains("gpt-audio")
+                };
+                if is_audio_chat_model(&cfg.default_model) {
+                    Some(cfg.default_model.clone())
+                } else {
+                    cfg.fallback_models
+                        .iter()
+                        .find(|m| is_audio_chat_model(m))
+                        .cloned()
+                }
+            }
+            _ => None,
+        };
+
+        let Some(model) = chosen_model else {
+            continue;
+        };
+
+        let mut user_msg = super::providers::ProviderChatMessage::user(stt_prompt.clone());
+        user_msg.audio.push(super::providers::ProviderAudioAttachment {
+            mime_type: mime_type.to_string(),
+            data_base64: b64.clone(),
+            filename: Some(file_name.to_string()),
+        });
+        let mut req = super::providers::ProviderRequest::new(model, vec![user_msg]);
+        req.temperature = Some(0.0);
+        req.max_tokens = Some(1024);
+        req.stream = false;
+
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            router.complete_on_provider(&cfg.id, req, None),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
+                if let Some(clean) = sanitize_multimodal_stt_output(&resp.content) {
+                    return Ok(Some(SttTranscriptionResult {
+                        text: clean,
+                        provider: format!("multimodal_stt:{}", cfg.id),
+                    }));
+                }
+                last_err = Some(format!(
+                    "Multimodal STT provider '{}' returned empty/silent transcript",
+                    cfg.id
+                ));
+            }
+            Ok(Err(e)) => {
+                last_err = Some(format!("Multimodal STT provider '{}' failed: {e}", cfg.id));
+            }
+            Err(_) => {
+                last_err = Some(format!("Multimodal STT provider '{}' timed out", cfg.id));
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        Err(err)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Transcribes raw audio bytes using all available real STT backends in priority order:
+/// 1. Explicit `FABUSHI_STT_ENDPOINT_URL`
+/// 2. Explicit `FABUSHI_STT_API_KEY` / `OPENAI_API_KEY` (OpenAI Whisper)
+/// 3. Explicit `GROQ_API_KEY` (Groq Whisper)
+/// 4. Configured `ProviderRouter` Whisper-compatible endpoints (OpenAI / Groq / active ChatCompletions)
+/// 5. Configured `ProviderRouter` native multimodal audio models (Gemini / Google Vertex / Antigravity OAuth & API keys, or OpenAI audio chat models)
+/// 6. Real local Whisper CLI binary (`FABUSHI_WHISPER_BIN` / `whisper-cli` / `mlx_whisper` / `whisper`) if installed
+///
+/// Strictly fail-closed: never fabricates or returns placeholder text.
+pub async fn transcribe_audio_bytes_with_router(
+    http_client: &reqwest::Client,
+    provider_router: Option<&super::providers::ProviderRouter>,
+    audio_bytes: &[u8],
+    file_name: &str,
+    mime_type: &str,
+    language: &str,
+    requested_provider: &str,
+) -> Result<SttTranscriptionResult, SttTranscriptionError> {
+    if audio_bytes.is_empty() {
+        return Err(SttTranscriptionError {
+            provider: "stt".into(),
+            code: "INVALID_AUDIO".into(),
+            message: "Audio payload is empty".into(),
+        });
+    }
+    let provider = requested_provider.trim().to_ascii_lowercase();
+    let provider = if provider.is_empty() {
+        "auto".to_string()
+    } else {
+        provider
+    };
+    if !matches!(
+        provider.as_str(),
+        "auto" | "openai" | "whisper" | "groq" | "gemini" | "vertex" | "multimodal" | "local"
+    ) {
+        return Err(SttTranscriptionError {
+            provider: provider.clone(),
+            code: "PROVIDER_UNSUPPORTED".into(),
+            message: format!("Unsupported speech-to-text provider '{provider}'."),
+        });
+    }
+
+    if provider == "local" {
+        if let Some(res) = try_local_whisper_cli_stt(audio_bytes, file_name, mime_type, language).await {
+            return Ok(res);
+        }
+        return Err(SttTranscriptionError {
+            provider: "local".into(),
+            code: "PROVIDER_UNSUPPORTED".into(),
+            message: "Local placeholder STT fallback is disabled and no local Whisper CLI binary was found. Configure OPENAI_API_KEY, GROQ_API_KEY, FABUSHI_STT_ENDPOINT_URL, a Gemini/Vertex provider, or install whisper/mlx_whisper.".into(),
+        });
+    }
+
+    let env_model = fabushi_harness::brand::BrandEnvResolver::resolve("STT_MODEL")
+        .map(|v| v.value.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let custom_endpoint = fabushi_harness::brand::BrandEnvResolver::resolve("STT_ENDPOINT_URL")
+        .map(|v| v.value.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_stt_key = fabushi_harness::brand::BrandEnvResolver::resolve("STT_API_KEY")
+        .map(|v| v.value.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_openai_key = std::env::var("OPENAI_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_groq_key = std::env::var("GROQ_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut last_attempt_err: Option<SttTranscriptionError> = None;
+
+    // 1. Explicit custom STT endpoint
+    if let Some(ref ep) = custom_endpoint {
+        if matches!(provider.as_str(), "auto" | "openai" | "whisper") {
+            if let Err(err) = resolve_and_validate_public_http_url(ep).await {
+                return Err(SttTranscriptionError {
+                    provider: "custom_stt".into(),
+                    code: "BLOCKED_ENDPOINT".into(),
+                    message: format!("Blocked unsafe STT endpoint URL: {err}"),
+                });
+            }
+            let key = env_stt_key
+                .as_deref()
+                .or(env_openai_key.as_deref())
+                .unwrap_or("");
+            let model = env_model.as_deref().unwrap_or("whisper-1");
+            match execute_openai_stt_request(
+                http_client,
+                ep,
+                key,
+                model,
+                language,
+                audio_bytes.to_vec(),
+                file_name,
+                mime_type,
+            )
+            .await
+            {
+                Ok(text) => {
+                    return Ok(SttTranscriptionResult {
+                        text,
+                        provider: "custom_stt".into(),
+                    });
+                }
+                Err(err) => {
+                    last_attempt_err = Some(SttTranscriptionError {
+                        provider: "custom_stt".into(),
+                        code: "PROVIDER_REQUEST_FAILED".into(),
+                        message: err,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Explicit OPENAI_API_KEY / FABUSHI_STT_API_KEY (without custom endpoint)
+    if custom_endpoint.is_none() && matches!(provider.as_str(), "auto" | "openai" | "whisper") {
+        if let Some(key) = env_stt_key.as_deref().or(env_openai_key.as_deref()) {
+            let model = env_model.as_deref().unwrap_or("whisper-1");
+            match execute_openai_stt_request(
+                http_client,
+                "https://api.openai.com/v1/audio/transcriptions",
+                key,
+                model,
+                language,
+                audio_bytes.to_vec(),
+                file_name,
+                mime_type,
+            )
+            .await
+            {
+                Ok(text) => {
+                    return Ok(SttTranscriptionResult {
+                        text,
+                        provider: "openai_whisper".into(),
+                    });
+                }
+                Err(err) => {
+                    last_attempt_err = Some(SttTranscriptionError {
+                        provider: "openai_whisper".into(),
+                        code: "PROVIDER_REQUEST_FAILED".into(),
+                        message: err,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Explicit GROQ_API_KEY
+    if matches!(provider.as_str(), "auto" | "groq" | "whisper") {
+        if let Some(key) = env_groq_key.as_deref() {
+            let model = env_model.as_deref().unwrap_or("whisper-large-v3-turbo");
+            match execute_openai_stt_request(
+                http_client,
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                key,
+                model,
+                language,
+                audio_bytes.to_vec(),
+                file_name,
+                mime_type,
+            )
+            .await
+            {
+                Ok(text) => {
+                    return Ok(SttTranscriptionResult {
+                        text,
+                        provider: "groq_whisper".into(),
+                    });
+                }
+                Err(err) => {
+                    last_attempt_err = Some(SttTranscriptionError {
+                        provider: "groq_whisper".into(),
+                        code: "PROVIDER_REQUEST_FAILED".into(),
+                        message: err,
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Configured ProviderRouter Whisper-compatible providers (OpenAI / Groq / active OpenAI-compat)
+    if let Some(router) = provider_router {
+        if matches!(provider.as_str(), "auto" | "openai" | "whisper" | "groq") {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let (active_id, _, _) = router.active_info();
+            let providers = router.list_providers();
+            let mut whisper_candidates: Vec<(String, String, String, &'static str)> = Vec::new();
+            let mut seen_endpoints: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+
+            for p in &providers {
+                if !p.enabled || p.is_subscription {
+                    continue;
+                }
+                let Some(key) = pick_provider_api_key(p, now_ms) else {
+                    continue;
+                };
+                let base_lower = p.base_url.to_ascii_lowercase();
+                if matches!(provider.as_str(), "auto" | "openai" | "whisper")
+                    && (p.id.eq_ignore_ascii_case("openai")
+                        || base_lower.contains("api.openai.com"))
+                {
+                    let ep = "https://api.openai.com/v1/audio/transcriptions".to_string();
+                    if seen_endpoints.insert(ep.clone()) {
+                        whisper_candidates.push((
+                            ep,
+                            key,
+                            env_model.clone().unwrap_or_else(|| "whisper-1".into()),
+                            "openai_whisper",
+                        ));
+                    }
+                } else if matches!(provider.as_str(), "auto" | "groq" | "whisper")
+                    && (p.id.eq_ignore_ascii_case("groq") || base_lower.contains("api.groq.com"))
+                {
+                    let ep = "https://api.groq.com/openai/v1/audio/transcriptions".to_string();
+                    if seen_endpoints.insert(ep.clone()) {
+                        whisper_candidates.push((
+                            ep,
+                            key,
+                            env_model
+                                .clone()
+                                .unwrap_or_else(|| "whisper-large-v3-turbo".into()),
+                            "groq_whisper",
+                        ));
+                    }
+                }
+            }
+
+            if matches!(provider.as_str(), "auto" | "openai" | "whisper") {
+                if let Some(cfg) = providers.iter().find(|p| {
+                    p.enabled
+                        && !p.is_subscription
+                        && p.id == active_id
+                        && matches!(
+                            p.api_mode,
+                            super::providers::ApiMode::ChatCompletions
+                                | super::providers::ApiMode::CodexResponses
+                        )
+                        && !p.base_url.trim().is_empty()
+                }) {
+                    if let Some(key) = pick_provider_api_key(cfg, now_ms) {
+                        let base = cfg.base_url.trim().trim_end_matches('/');
+                        let ep = if base.to_ascii_lowercase().contains("api.openai.com") {
+                            "https://api.openai.com/v1/audio/transcriptions".to_string()
+                        } else if base.ends_with("/audio/transcriptions") {
+                            base.to_string()
+                        } else {
+                            format!("{base}/audio/transcriptions")
+                        };
+                        if seen_endpoints.insert(ep.clone()) {
+                            whisper_candidates.push((
+                                ep,
+                                key,
+                                env_model.clone().unwrap_or_else(|| "whisper-1".into()),
+                                "configured_provider_stt",
+                            ));
+                        }
+                    }
+                }
+            }
+
+            for (ep, key, model, label) in whisper_candidates {
+                if let Err(err) = resolve_and_validate_public_http_url(&ep).await {
+                    last_attempt_err = Some(SttTranscriptionError {
+                        provider: label.into(),
+                        code: "BLOCKED_ENDPOINT".into(),
+                        message: format!("Blocked unsafe STT endpoint URL: {err}"),
+                    });
+                    continue;
+                }
+                match execute_openai_stt_request(
+                    http_client,
+                    &ep,
+                    &key,
+                    &model,
+                    language,
+                    audio_bytes.to_vec(),
+                    file_name,
+                    mime_type,
+                )
+                .await
+                {
+                    Ok(text) => {
+                        return Ok(SttTranscriptionResult {
+                            text,
+                            provider: label.into(),
+                        });
+                    }
+                    Err(err) => {
+                        last_attempt_err = Some(SttTranscriptionError {
+                            provider: label.into(),
+                            code: "PROVIDER_REQUEST_FAILED".into(),
+                            message: err,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5. Configured ProviderRouter multimodal audio models (Gemini / Google Vertex / Antigravity OAuth & API keys, OpenAI audio chat)
+        if matches!(
+            provider.as_str(),
+            "auto" | "gemini" | "vertex" | "multimodal" | "openai"
+        ) {
+            match try_multimodal_router_stt(
+                router,
+                audio_bytes,
+                file_name,
+                mime_type,
+                language,
+                &provider,
+            )
+            .await
+            {
+                Ok(Some(res)) => return Ok(res),
+                Ok(None) => {}
+                Err(err) => {
+                    if last_attempt_err.is_none() {
+                        last_attempt_err = Some(SttTranscriptionError {
+                            provider: "multimodal_stt".into(),
+                            code: "PROVIDER_REQUEST_FAILED".into(),
+                            message: err,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Local installed Whisper CLI binary (e.g. whisper-cli / mlx_whisper / whisper)
+    if provider == "auto" {
+        if let Some(res) = try_local_whisper_cli_stt(audio_bytes, file_name, mime_type, language).await
+        {
+            return Ok(res);
+        }
+    }
+
+    if let Some(err) = last_attempt_err {
+        return Err(err);
+    }
+
+    Err(SttTranscriptionError {
+        provider: if provider == "auto" {
+            "openai_whisper".into()
+        } else {
+            provider
+        },
+        code: "PROVIDER_NOT_CONFIGURED".into(),
+        message: "Speech-to-text provider is unavailable: configure OPENAI_API_KEY, GROQ_API_KEY, FABUSHI_STT_ENDPOINT_URL + FABUSHI_STT_API_KEY, or an enabled Gemini/Vertex audio provider.".into(),
+    })
+}
+
 async fn tool_speech_to_text(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let provider = args
         .get("provider")
@@ -8143,160 +8932,32 @@ async fn tool_speech_to_text(args: Value, ctx: &HermesToolContext) -> HermesTool
         return HermesToolResult::err("speech_to_text", "Provide 'audio_path' or 'audio_base64'");
     };
 
-    if provider == "local" {
-        return media_provider_unavailable(
-            "speech_to_text",
-            "local",
-            "PROVIDER_UNSUPPORTED",
-            "Local placeholder STT fallback is disabled. Configure OPENAI_API_KEY or FABUSHI_STT_ENDPOINT_URL to transcribe audio with a real Whisper/STT provider.",
-            Some(json!({ "byte_len": audio_bytes.len(), "language": language })),
-        );
-    }
-
-    let custom_endpoint = fabushi_harness::brand::BrandEnvResolver::resolve("STT_ENDPOINT_URL")
-        .map(|v| v.value.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let mut api_key = fabushi_harness::brand::BrandEnvResolver::resolve("STT_API_KEY")
-        .map(|v| v.value)
-        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let mut derived_provider_endpoint: Option<String> = None;
-
-    if api_key.is_none() && custom_endpoint.is_none() {
-        if let Some(ref router) = ctx.provider_router {
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            let (active_id, _, _) = router.active_info();
-            let providers = router.list_providers();
-            let pick_key = |p: &super::providers::ProviderConfig| -> Option<String> {
-                p.credentials
-                    .entries
-                    .iter()
-                    .find(|e| e.is_available(now_ms))
-                    .or_else(|| {
-                        p.credentials
-                            .entries
-                            .iter()
-                            .find(|e| e.enabled && !e.api_key.trim().is_empty())
-                    })
-                    .map(|e| e.api_key.trim().to_string())
-                    .filter(|k| !k.is_empty())
-            };
-            let candidate = providers
-                .iter()
-                .find(|p| {
-                    p.enabled
-                        && !p.is_subscription
-                        && (p.id.eq_ignore_ascii_case("openai")
-                            || p.base_url.to_ascii_lowercase().contains("api.openai.com"))
-                        && pick_key(p).is_some()
-                })
-                .or_else(|| {
-                    providers.iter().find(|p| {
-                        p.enabled
-                            && !p.is_subscription
-                            && p.id == active_id
-                            && matches!(
-                                p.api_mode,
-                                super::providers::ApiMode::ChatCompletions
-                                    | super::providers::ApiMode::CodexResponses
-                            )
-                            && !p.base_url.trim().is_empty()
-                            && pick_key(p).is_some()
-                    })
-                });
-            if let Some(cfg) = candidate {
-                if let Some(key) = pick_key(cfg) {
-                    let base = cfg.base_url.trim().trim_end_matches('/');
-                    let ep = if base.is_empty()
-                        || base.to_ascii_lowercase().contains("api.openai.com")
-                    {
-                        "https://api.openai.com/v1/audio/transcriptions".to_string()
-                    } else if base.ends_with("/audio/transcriptions") {
-                        base.to_string()
-                    } else {
-                        format!("{base}/audio/transcriptions")
-                    };
-                    api_key = Some(key);
-                    derived_provider_endpoint = Some(ep);
-                }
-            }
-        }
-    }
-
-    let (endpoint, provider_label) = if let Some(ref ep) = custom_endpoint {
-        if let Err(err) = resolve_and_validate_public_http_url(ep).await {
-            return media_provider_unavailable(
-                "speech_to_text",
-                "custom_stt",
-                "BLOCKED_ENDPOINT",
-                format!("Blocked unsafe STT endpoint URL: {err}"),
-                None,
-            );
-        }
-        (ep.clone(), "custom_stt")
-    } else if let Some(ref ep) = derived_provider_endpoint {
-        if let Err(err) = resolve_and_validate_public_http_url(ep).await {
-            return media_provider_unavailable(
-                "speech_to_text",
-                "configured_provider_stt",
-                "BLOCKED_ENDPOINT",
-                format!("Blocked unsafe STT endpoint URL: {err}"),
-                None,
-            );
-        }
-        (ep.clone(), "openai_whisper")
-    } else if matches!(provider.as_str(), "openai" | "whisper" | "auto") {
-        (
-            "https://api.openai.com/v1/audio/transcriptions".to_string(),
-            "openai_whisper",
-        )
-    } else {
-        return media_provider_unavailable(
-            "speech_to_text",
-            &provider,
-            "PROVIDER_UNSUPPORTED",
-            format!("Unsupported speech-to-text provider '{provider}'."),
-            None,
-        );
-    };
-
-    let Some(ref key) = api_key else {
-        return media_provider_unavailable(
-            "speech_to_text",
-            provider_label,
-            "PROVIDER_NOT_CONFIGURED",
-            "Speech-to-text provider is unavailable: configure OPENAI_API_KEY or FABUSHI_STT_ENDPOINT_URL + FABUSHI_STT_API_KEY.",
-            Some(json!({ "byte_len": audio_bytes.len(), "language": language })),
-        );
-    };
-
-    match execute_openai_stt_request(
+    match transcribe_audio_bytes_with_router(
         &ctx.http_client,
-        &endpoint,
-        key,
-        language,
-        audio_bytes,
+        ctx.provider_router.as_ref(),
+        &audio_bytes,
         &file_name,
         &mime_type,
+        language,
+        &provider,
     )
     .await
     {
-        Ok(text) => HermesToolResult::ok(
+        Ok(res) => HermesToolResult::ok(
             "speech_to_text",
-            text.clone(),
+            res.text.clone(),
             Some(json!({
-                "provider": provider_label,
-                "transcript": text,
+                "provider": res.provider,
+                "transcript": res.text,
                 "language": language,
             })),
         ),
         Err(err) => media_provider_unavailable(
             "speech_to_text",
-            provider_label,
-            "PROVIDER_REQUEST_FAILED",
-            err,
-            None,
+            &err.provider,
+            &err.code,
+            err.message,
+            Some(json!({ "byte_len": audio_bytes.len(), "language": language })),
         ),
     }
 }

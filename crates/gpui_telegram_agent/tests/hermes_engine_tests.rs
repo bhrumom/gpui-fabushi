@@ -931,6 +931,7 @@ async fn test_api_modes_fallback_moa_commands_trajectory_and_acp_runner() {
                 reasoning: None,
                 cache_control: Some(CacheControl::ephemeral()),
                 images: Vec::new(),
+                audio: Vec::new(),
                 phase: None,
             },
         ],
@@ -2319,6 +2320,170 @@ async fn test_auto_compaction_emits_matching_id_for_running_and_completed_events
         saw_completed_pair,
         "auto-compaction test must exercise at least one Running -> Completed pair: {compaction_events:?}"
     );
+}
+
+#[tokio::test]
+async fn test_transcribe_audio_bytes_multimodal_gemini_input_audio_and_adaptive_voice_toolsets() {
+    use gpui_telegram_agent::fabushi_bot::FabushiBotHost;
+    use gpui_telegram_agent::hermes::providers::ProviderAudioAttachment;
+    use gpui_telegram_agent::hermes::tools_web_media::transcribe_audio_bytes_with_router;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Verify ChatCompletions payload builder emits `input_audio` for audio attachments.
+    let mut audio_msg = ProviderChatMessage::user("Transcribe this");
+    audio_msg.audio.push(ProviderAudioAttachment {
+        mime_type: "audio/wav".to_string(),
+        data_base64: "UklGRg==".to_string(),
+        filename: Some("voice.wav".to_string()),
+    });
+    let payload = build_chat_completions_payload(&ProviderRequest::new(
+        "gpt-4o-audio-preview",
+        vec![audio_msg],
+    ));
+    let parts = payload["messages"][0]["content"]
+        .as_array()
+        .expect("multipart content array");
+    assert!(
+        parts.iter().any(|p| {
+            p["type"] == "input_audio"
+                && p["input_audio"]["format"] == "wav"
+                && p["input_audio"]["data"] == "UklGRg=="
+        }),
+        "build_chat_completions_payload must emit input_audio part: {payload}"
+    );
+
+    // 2. Verify adaptive turn classifier includes AudioStt + File for voice messages.
+    let voice_plan =
+        FabushiBotHost::classify_adaptive_turn("[Voice message]", "gpt-6.2-sol", "medium", false, false);
+    if let Some(ref ts) = voice_plan.toolsets {
+        assert!(
+            ts.contains(&ToolsetId::AudioStt),
+            "adaptive turn for [Voice message] must enable ToolsetId::AudioStt: {ts:?}"
+        );
+        assert!(
+            ts.contains(&ToolsetId::File),
+            "adaptive turn for [Voice message] must enable ToolsetId::File: {ts:?}"
+        );
+    }
+
+    // 3. Spin up a local mock Gemini GenerateContent server verifying inlineData audio STT.
+    let saw_inline_audio = Arc::new(AtomicBool::new(false));
+    let saw_flag = Arc::clone(&saw_inline_audio);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gemini");
+    let addr = listener.local_addr().unwrap();
+    let _server_handle = std::thread::spawn(move || {
+        for stream in listener.incoming().flatten().take(2) {
+            let mut stream = stream;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut content_len: usize = 0;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = match stream.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if buf.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                let body_str = String::from_utf8_lossy(&buf[end..]);
+                if body_str.contains("\"inlineData\"") && body_str.contains("\"audio/wav\"") {
+                    saw_flag.store(true, Ordering::SeqCst);
+                }
+            }
+            let body = json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"text": "明天上午十点开会讨论新版本"}]
+                    },
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 12,
+                    "candidatesTokenCount": 9,
+                    "totalTokenCount": 21
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let router = ProviderRouter::new();
+    router.set_allow_local_fallback(false);
+    router.register_provider(ProviderConfig::gemini(
+        "mock_gemini_stt",
+        "Mock Gemini STT",
+        format!("http://{addr}/v1beta"),
+        "gemini-2.5-flash",
+        "test-gemini-key",
+    ));
+    router
+        .set_active("mock_gemini_stt", Some("gemini-2.5-flash"))
+        .expect("activate mock gemini");
+
+    let (wav_bytes, _, _) = synthesize_speech_wav("hello voice test", 16_000).expect("wav");
+    let http = router.http_client();
+    let res = transcribe_audio_bytes_with_router(
+        &http,
+        Some(&router),
+        &wav_bytes,
+        "voice.wav",
+        "audio/wav",
+        "auto",
+        "gemini",
+    )
+    .await
+    .expect("Gemini multimodal STT should transcribe WAV bytes");
+    assert_eq!(res.text, "明天上午十点开会讨论新版本");
+    assert!(res.provider.starts_with("multimodal_stt:"));
+    assert!(
+        saw_inline_audio.load(Ordering::SeqCst),
+        "mock Gemini endpoint must have received inlineData audio/wav payload"
+    );
+
+    // 4. Verify fail-closed when no STT provider is configured.
+    let empty_router = ProviderRouter::new();
+    empty_router.set_allow_local_fallback(false);
+    let err = transcribe_audio_bytes_with_router(
+        &http,
+        Some(&empty_router),
+        &wav_bytes,
+        "voice.wav",
+        "audio/wav",
+        "auto",
+        "gemini",
+    )
+    .await
+    .expect_err("unconfigured gemini STT must fail closed without fabricating text");
+    assert_eq!(err.code, "PROVIDER_NOT_CONFIGURED");
 }
 
 

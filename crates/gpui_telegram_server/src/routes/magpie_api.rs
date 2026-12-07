@@ -3146,6 +3146,7 @@ fn inbound_gemini_to_unified(
                             tool_calls: Vec::new(),
                             reasoning: None,
                             images: Vec::new(),
+                            audio: Vec::new(),
                         });
                     }
                 }
@@ -3171,6 +3172,7 @@ fn inbound_gemini_to_unified(
                     tool_calls,
                     reasoning: (!reasoning_parts.is_empty()).then(|| reasoning_parts.join("\n")),
                     images,
+                    audio: Vec::new(),
                 });
             }
         }
@@ -3321,6 +3323,15 @@ fn unified_to_provider_request(req: UnifiedRequest) -> ProviderRequest {
                         filename: img.filename,
                     })
                     .collect(),
+                audio: msg
+                    .audio
+                    .into_iter()
+                    .map(|aud| gpui_telegram_agent::hermes::HermesAudioAttachment {
+                        mime_type: aud.mime_type,
+                        data_base64: aud.data_base64,
+                        filename: aud.filename,
+                    })
+                    .collect(),
                 phase: None,
             }),
             UnifiedRole::Assistant => messages.push(ProviderChatMessage {
@@ -3341,6 +3352,7 @@ fn unified_to_provider_request(req: UnifiedRequest) -> ProviderRequest {
                 reasoning: msg.reasoning,
                 cache_control: None,
                 images: Vec::new(),
+                audio: Vec::new(),
                 phase: None,
             }),
             UnifiedRole::Tool => messages.push(ProviderChatMessage {
@@ -3352,6 +3364,7 @@ fn unified_to_provider_request(req: UnifiedRequest) -> ProviderRequest {
                 reasoning: None,
                 cache_control: None,
                 images: Vec::new(),
+                audio: Vec::new(),
                 phase: None,
             }),
         }

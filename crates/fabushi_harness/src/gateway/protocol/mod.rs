@@ -39,6 +39,15 @@ pub struct UnifiedImageAttachment {
     pub filename: Option<String>,
 }
 
+/// Inline base64 audio attachment carried inside a `UnifiedMessage` for multimodal audio models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedAudioAttachment {
+    pub mime_type: String,
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
 /// Canonical chat message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnifiedMessage {
@@ -54,6 +63,8 @@ pub struct UnifiedMessage {
     pub reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<UnifiedImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<UnifiedAudioAttachment>,
 }
 
 /// Canonical token usage summary.
@@ -334,7 +345,7 @@ pub fn build_gemini_generate_content_payload(req: &UnifiedRequest) -> Value {
                 );
                 last_turn_is_tool_response = false;
                 let mut parts = Vec::new();
-                if !msg.content.is_empty() || msg.images.is_empty() {
+                if !msg.content.is_empty() || (msg.images.is_empty() && msg.audio.is_empty()) {
                     parts.push(json!({ "text": msg.content }));
                 }
                 for img in &msg.images {
@@ -342,6 +353,14 @@ pub fn build_gemini_generate_content_payload(req: &UnifiedRequest) -> Value {
                         "inlineData": {
                             "mimeType": img.mime_type,
                             "data": img.data_base64,
+                        }
+                    }));
+                }
+                for aud in &msg.audio {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": aud.mime_type,
+                            "data": aud.data_base64,
                         }
                     }));
                 }

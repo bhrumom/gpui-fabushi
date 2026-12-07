@@ -2410,6 +2410,8 @@ pub(crate) struct BotStreamTurnParams {
     pub help_bot_commands_suffix: Option<String>,
     pub floor_fence: Option<BotTurnFloorFence>,
     pub is_explicitly_addressed: bool,
+    pub inbound_msg_id: Option<MsgId>,
+    pub inbound_content: Option<MessageContent>,
 }
 
 fn attach_companion_webapp_button(
@@ -3053,11 +3055,41 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
         false
     };
 
+    let user_uid_str = params.sender_id.0.to_string();
+    let user_router = target_engine.resolve_providers(Some(&user_uid_str));
+    let core_router = state.fabushi_core().providers().clone();
+    let bot_workspace_root = target_engine.config().workspace_root.clone();
+    let media_prep = crate::routes::bot_media_ingress::prepare_server_bot_turn_media(
+        state,
+        params.chat_id,
+        params.sender_id,
+        params.inbound_msg_id,
+        params.inbound_content.as_ref(),
+        &bot_workspace_root,
+        &user_router,
+        &core_router,
+        &params.prompt,
+    )
+    .await;
+
+    if media_prep.has_voice_or_audio || media_prep.has_staged_files {
+        tracing::debug!(
+            chat_id = params.chat_id.0,
+            bot_user_id = params.bot_user_id.0,
+            has_voice_or_audio = media_prep.has_voice_or_audio,
+            has_staged_files = media_prep.has_staged_files,
+            has_transcript = media_prep.transcript.is_some(),
+            image_count = media_prep.images.len(),
+            "Prepared inbound media/voice context for server bot turn"
+        );
+    }
+
+    let effective_user_prompt = media_prep.effective_prompt;
     let final_prompt = match profile_delta_prefix {
-        Some(ref delta) if !params.prompt.trim_start().starts_with('/') => {
-            format!("{delta}\n\n{}", params.prompt)
+        Some(ref delta) if !effective_user_prompt.trim_start().starts_with('/') => {
+            format!("{delta}\n\n{effective_user_prompt}")
         }
-        _ => params.prompt.clone(),
+        _ => effective_user_prompt.clone(),
     };
 
     let now_ms = Utc::now().timestamp_millis();
@@ -3083,7 +3115,7 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
         .map(|inst| inst.settings().thinking_level)
         .unwrap_or_else(|| "auto".to_string());
     let adaptive_profile = FabushiBotHost::classify_adaptive_turn(
-        &params.prompt,
+        &effective_user_prompt,
         effective_model.as_deref().unwrap_or(""),
         &configured_thinking,
         !params.companion_apps.is_empty(),
@@ -3091,6 +3123,15 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
     );
 
     let mut adaptive_toolsets = adaptive_profile.toolsets;
+    if media_prep.has_voice_or_audio || media_prep.has_staged_files {
+        if let Some(ref mut sets) = adaptive_toolsets {
+            for needed in [ToolsetId::AudioStt, ToolsetId::File, ToolsetId::Vision] {
+                if !sets.contains(&needed) {
+                    sets.push(needed);
+                }
+            }
+        }
+    }
     if is_group_chat {
         if let Some(ref mut sets) = adaptive_toolsets {
             if !sets.contains(&ToolsetId::Subagents) {
@@ -3099,7 +3140,7 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
         }
     }
     if has_online_computer
-        && (has_bound_computer || prompt_has_computer_exec_intent(&params.prompt))
+        && (has_bound_computer || prompt_has_computer_exec_intent(&effective_user_prompt))
     {
         if let Some(ref mut sets) = adaptive_toolsets {
             if !sets.contains(&ToolsetId::ComputerUse) {
@@ -3109,10 +3150,11 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
     }
 
     let mut req = HermesTurnRequest::new(final_prompt)
-        .with_chat_bot(params.chat_id.0, params.bot_user_id.0.to_string());
+        .with_chat_bot(params.chat_id.0, params.bot_user_id.0.to_string())
+        .with_images(media_prep.images);
     req.session_id = session_id_opt;
     req.bot_name = params.bot_display_name.clone();
-    req.user_id = Some(params.sender_id.0.to_string());
+    req.user_id = Some(user_uid_str);
     req.source = "fabushi_bot".to_string();
     req.preset = Some(
         bot_inst
@@ -3129,7 +3171,7 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
     req.caller_is_admin = caller_scope.is_admin;
     req.caller_owns_bot = Some(owns_bot);
 
-    let stream_provs = target_engine.resolve_providers(req.user_id.as_deref());
+    let stream_provs = user_router;
     if crate::routes::magpie_api::validate_router_providers_for_execution(
         state,
         &stream_provs,
@@ -8126,6 +8168,11 @@ pub async fn hermes_talk_turn(
 
     let mut transcript = raw_transcript;
     if transcript.is_empty() {
+        let talk_bot_id = parse_bot_id_u64(payload.get("bot_id"));
+        let talk_engine = resolve_hermes_for_bot(&state, talk_bot_id);
+        let talk_uid = auth.user_id.0.to_string();
+        let talk_router = talk_engine.resolve_providers(Some(&talk_uid));
+        let talk_http = talk_router.http_client();
         if let Some(wav_b64) = audio_wav_b64 {
             let wav_bytes = match base64::engine::general_purpose::STANDARD.decode(wav_b64) {
                 Ok(b) if !b.is_empty() => b,
@@ -8147,16 +8194,30 @@ pub async fn hermes_talk_turn(
                     );
                 }
             };
-            let rms =
-                gpui_telegram_media::media::audio::wav::compute_pcm_rms_level(&decoded.samples);
-            let duration_ms = payload
-                .get("duration_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or_else(|| decoded.duration_ms.max(0) as u64);
-            transcript = format!(
-                "Spoken audio input ({duration_ms}ms, {}Hz, rms={rms})",
-                decoded.sample_rate
-            );
+            if let Ok(stt) = gpui_telegram_agent::hermes::tools_web_media::transcribe_audio_bytes_with_router(
+                &talk_http,
+                Some(&talk_router),
+                &wav_bytes,
+                "talk.wav",
+                "audio/wav",
+                "auto",
+                "auto",
+            )
+            .await
+            {
+                transcript = stt.text;
+            } else {
+                let rms =
+                    gpui_telegram_media::media::audio::wav::compute_pcm_rms_level(&decoded.samples);
+                let duration_ms = payload
+                    .get("duration_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_else(|| decoded.duration_ms.max(0) as u64);
+                transcript = format!(
+                    "Spoken audio input ({duration_ms}ms, {}Hz, rms={rms})",
+                    decoded.sample_rate
+                );
+            }
         } else if let Some(pcm_b64) = audio_pcm_b64 {
             let pcm_bytes = match base64::engine::general_purpose::STANDARD.decode(pcm_b64) {
                 Ok(b) if b.len() >= 2 => b,
@@ -8177,13 +8238,34 @@ pub async fn hermes_talk_turn(
                 .and_then(|v| v.as_u64())
                 .map(|sr| sr.clamp(8000, 48000) as u32)
                 .unwrap_or(16_000);
-            let rms = gpui_telegram_media::media::audio::wav::compute_pcm_rms_level(&samples);
-            let duration_ms = payload
-                .get("duration_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or_else(|| ((samples.len() as u64) * 1000) / u64::from(sample_rate));
-            transcript =
-                format!("Spoken audio input ({duration_ms}ms, {sample_rate}Hz, rms={rms})");
+            let stt_ok = if let Ok(encoded_wav) =
+                gpui_telegram_media::encode_wav_i16(&samples, sample_rate, 1)
+            {
+                gpui_telegram_agent::hermes::tools_web_media::transcribe_audio_bytes_with_router(
+                    &talk_http,
+                    Some(&talk_router),
+                    &encoded_wav,
+                    "talk.wav",
+                    "audio/wav",
+                    "auto",
+                    "auto",
+                )
+                .await
+                .ok()
+            } else {
+                None
+            };
+            if let Some(stt) = stt_ok {
+                transcript = stt.text;
+            } else {
+                let rms = gpui_telegram_media::media::audio::wav::compute_pcm_rms_level(&samples);
+                let duration_ms = payload
+                    .get("duration_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_else(|| ((samples.len() as u64) * 1000) / u64::from(sample_rate));
+                transcript =
+                    format!("Spoken audio input ({duration_ms}ms, {sample_rate}Hz, rms={rms})");
+            }
         } else if !barge_in {
             return err_resp(
                 StatusCode::BAD_REQUEST,

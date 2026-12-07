@@ -95,6 +95,98 @@ mod macos_mic_tcc {
     }
 }
 
+mod macos_speech_stt {
+    use std::path::Path;
+
+    #[cfg(target_os = "macos")]
+    mod imp {
+        use std::ffi::{CStr, CString, c_char, c_void};
+        use std::path::Path;
+
+        unsafe extern "C" {
+            fn fabushi_macos_transcribe_audio_file(
+                audio_path_utf8: *const c_char,
+                locale_hint_utf8: *const c_char,
+                timeout_ms: i32,
+                callback: extern "C" fn(
+                    transcript_utf8: *const c_char,
+                    error_utf8: *const c_char,
+                    ctx: *mut c_void,
+                ),
+                ctx: *mut c_void,
+            );
+        }
+
+        extern "C" fn transcribe_trampoline(
+            transcript_utf8: *const c_char,
+            _error_utf8: *const c_char,
+            ctx: *mut c_void,
+        ) {
+            if ctx.is_null() {
+                return;
+            }
+            let tx = unsafe { Box::from_raw(ctx as *mut tokio::sync::oneshot::Sender<Option<String>>) };
+            let out = if !transcript_utf8.is_null() {
+                unsafe { CStr::from_ptr(transcript_utf8) }
+                    .to_str()
+                    .ok()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            } else {
+                None
+            };
+            let _ = tx.send(out);
+        }
+
+        pub async fn transcribe_wav_file(
+            path: &Path,
+            locale_hint: Option<&str>,
+            timeout_ms: i32,
+        ) -> Option<String> {
+            let path_str = path.to_str()?;
+            let c_path = CString::new(path_str).ok()?;
+            let c_locale = locale_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| CString::new(s).ok());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let raw_ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+            unsafe {
+                fabushi_macos_transcribe_audio_file(
+                    c_path.as_ptr(),
+                    c_locale.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                    timeout_ms,
+                    transcribe_trampoline,
+                    raw_ctx,
+                );
+            }
+            let wait_ms = (timeout_ms.clamp(2000, 15000) as u64).saturating_add(1500);
+            tokio::time::timeout(std::time::Duration::from_millis(wait_ms), rx)
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .flatten()
+        }
+    }
+
+    pub async fn transcribe_wav_file(
+        path: &Path,
+        locale_hint: Option<&str>,
+        timeout_ms: i32,
+    ) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            imp::transcribe_wav_file(path, locale_hint, timeout_ms).await
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (path, locale_hint, timeout_ms);
+            None
+        }
+    }
+}
+
 enum LiveTransportEvent {
     IceCandidate {
         candidate: String,
@@ -2623,6 +2715,22 @@ impl AppShell {
             && self.is_group_chat_by_id(chat_id, cx)
             && self.should_run_local_group_orchestration(chat_id, cx);
         let skip_server_bot_reply = local_bot_target.is_some() || run_local_group;
+        let floating_tabs_ctx_for_server = if !skip_server_bot_reply {
+            self.collect_chat_floating_tabs_context(chat_id, cx)
+        } else {
+            None
+        };
+        let local_stt_router = self.bot_browser.local_fabushi.as_ref().map(|host| {
+            let uid_str = my_id.to_string();
+            let user_router = host.core_engine().resolve_providers(Some(&uid_str));
+            let core_router = host.core_engine().providers().clone();
+            (user_router, core_router)
+        });
+        let stt_locale_hint = if lang.starts_with("zh") {
+            "zh-CN".to_string()
+        } else {
+            "en-US".to_string()
+        };
         let sender = self
             .session_sync
             .username
@@ -2663,6 +2771,7 @@ impl AppShell {
                     playback_position_secs: 0.0,
                     is_playing: false,
                     playback_speed: 1.0,
+                    transcript: None,
                 },
                 bot_keyboard: None,
                 is_pinned: false,
@@ -2676,25 +2785,98 @@ impl AppShell {
                 return;
             }
             let upload_fence = fence.clone();
-            let uploaded = fence
+            let wav_for_stt = if !allow_headless {
+                Some(wav.clone())
+            } else {
+                None
+            };
+            let wav_path_for_stt = local_wav_path.clone();
+            let (uploaded, voice_transcript) = fence
                 .client
                 .runtime()
                 .spawn(async move {
-                    upload_fence
-                        .client
-                        .upload_media_with_token(
-                            &upload_fence.token,
-                            upload_fence.client_epoch,
-                            "voice.wav",
-                            "audio/wav",
-                            wav,
-                        )
-                        .await
-                        .ok()
+                    let upload_fut = async move {
+                        upload_fence
+                            .client
+                            .upload_media_with_token(
+                                &upload_fence.token,
+                                upload_fence.client_epoch,
+                                "voice.wav",
+                                "audio/wav",
+                                wav,
+                            )
+                            .await
+                            .ok()
+                    };
+                    let stt_fut = async move {
+                        let Some(audio_bytes) = wav_for_stt else {
+                            return None;
+                        };
+                        let stt_inner = async move {
+                            // 1. Try configured local provider/env STT (Whisper, Groq, Gemini/Vertex multimodal, local whisper CLI)
+                            let (user_r, core_r) = match local_stt_router {
+                                Some((u, c)) => (Some(u), Some(c)),
+                                None => (None, None),
+                            };
+                            let http_client = user_r
+                                .as_ref()
+                                .map(|r| r.http_client())
+                                .unwrap_or_else(reqwest::Client::new);
+                            if let Ok(res) =
+                                gpui_telegram_agent::hermes::tools_web_media::transcribe_audio_bytes_with_router(
+                                    &http_client,
+                                    user_r.as_ref(),
+                                    &audio_bytes,
+                                    "voice.wav",
+                                    "audio/wav",
+                                    "auto",
+                                    "auto",
+                                )
+                                .await
+                            {
+                                return Some(res.text);
+                            }
+                            if let Some(ref core) = core_r {
+                                if let Ok(res) =
+                                    gpui_telegram_agent::hermes::tools_web_media::transcribe_audio_bytes_with_router(
+                                        &http_client,
+                                        Some(core),
+                                        &audio_bytes,
+                                        "voice.wav",
+                                        "audio/wav",
+                                        "auto",
+                                        "auto",
+                                    )
+                                    .await
+                                {
+                                    return Some(res.text);
+                                }
+                            }
+                            // 2. Fallback to native macOS Speech.framework SFSpeechRecognizer
+                            if local_saved {
+                                if let Some(t) = macos_speech_stt::transcribe_wav_file(
+                                    &wav_path_for_stt,
+                                    Some(&stt_locale_hint),
+                                    8_000,
+                                )
+                                .await
+                                {
+                                    return Some(t);
+                                }
+                            }
+                            None
+                        };
+                        tokio::time::timeout(Duration::from_secs(12), stt_inner)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|t| t.trim().to_string())
+                            .filter(|t| !t.is_empty())
+                    };
+                    tokio::join!(upload_fut, stt_fut)
                 })
                 .await
-                .ok()
-                .flatten();
+                .unwrap_or((None, None));
             let Some(up) = uploaded else {
                 let _ = weak.update(app, |shell, cx| {
                     if !fence.is_valid(shell) {
@@ -2730,6 +2912,7 @@ impl AppShell {
             }
             let uploaded_file_id = up.file_id.clone();
             let uploaded_size = up.size_bytes.max(wav_len);
+            let transcript_for_stage = voice_transcript.clone();
             let _ = weak.update(app, |shell, cx| {
                 if !fence.is_valid(shell) {
                     return;
@@ -2737,20 +2920,30 @@ impl AppShell {
                 shell.stage.update(cx, |st, scx| {
                     if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
                         if let MessageContent::Voice {
-                            ref mut file_id, ..
+                            ref mut file_id,
+                            ref mut transcript,
+                            ..
                         } = m.content
                         {
                             *file_id = Some(uploaded_file_id.clone());
+                            if transcript_for_stage.is_some() {
+                                *transcript = transcript_for_stage.clone();
+                            }
                             scx.notify();
                         }
                     }
                     if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
                         if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
                             if let MessageContent::Voice {
-                                ref mut file_id, ..
+                                ref mut file_id,
+                                ref mut transcript,
+                                ..
                             } = m.content
                             {
                                 *file_id = Some(uploaded_file_id.clone());
+                                if transcript_for_stage.is_some() {
+                                    *transcript = transcript_for_stage.clone();
+                                }
                             }
                         }
                     }
@@ -2760,6 +2953,7 @@ impl AppShell {
                 return;
             }
             let send_fence = fence.clone();
+            let transcript_for_wire = voice_transcript.clone();
             let send_res = fence
                 .client
                 .runtime()
@@ -2771,15 +2965,20 @@ impl AppShell {
                     {
                         return None;
                     }
+                    let wire_text = transcript_for_wire
+                        .as_deref()
+                        .map(|t| format!("[Voice message ({dur_secs}s)]\n{t}"))
+                        .unwrap_or_else(|| "Voice message".into());
                     let req = RichSendMessageRequest {
                         chat_id: chat_id as i64,
-                        text: Some("Voice message".into()),
+                        text: Some(wire_text),
                         content: Some(ProtoMessageContent::Voice(VoiceItem {
                             file_id: up.file_id,
                             duration_seconds: dur_secs,
                             waveform: wave,
                             mime_type: "audio/wav".into(),
                             size_bytes: uploaded_size,
+                            transcript: transcript_for_wire,
                         })),
                         entities: Vec::new(),
                         reply_to: None,
@@ -2793,6 +2992,7 @@ impl AppShell {
                         inline_keyboard: None,
                         send_as_peer_id,
                         skip_server_bot_reply,
+                        floating_tabs_context: floating_tabs_ctx_for_server,
                         ..Default::default()
                     };
                     send_fence
@@ -2881,6 +3081,7 @@ impl AppShell {
                         kind: "voice",
                         file_id: Some(uploaded_file_id),
                         duration_secs: Some(dur_secs),
+                        transcript: voice_transcript,
                     };
                     let bot_attachments = vec![voice_att];
                     let prompt = super::shell_bot_browser::default_attachment_prompt(

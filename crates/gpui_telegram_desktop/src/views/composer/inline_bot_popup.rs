@@ -246,6 +246,7 @@ pub fn inline_bot_result_to_proto_message(
                     waveform: vec![4, 12, 20, 14, 8, 16, 10, 6],
                     mime_type: "audio/ogg".into(),
                     size_bytes: 0,
+                    transcript: None,
                 }),
                 txt,
                 kb,

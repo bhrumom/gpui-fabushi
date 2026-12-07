@@ -256,7 +256,19 @@ impl RowHeightCache {
                 let caption_lines = caption.as_ref().map_or(0, |c| c.split('\n').count()) as f32;
                 (240.0 + caption_lines * 18.0 + margin).min(600.0)
             }
-            MessageContent::Voice { .. } => 56.0 + margin,
+            MessageContent::Voice { transcript, .. } => {
+                let extra = transcript
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| {
+                        let chars = t.chars().count();
+                        let wrapped_lines = ((chars + 23) / 24).max(1).min(8) as f32;
+                        12.0 + wrapped_lines * 18.0
+                    })
+                    .unwrap_or(0.0);
+                56.0 + extra + margin
+            }
             MessageContent::VideoNote { diameter, .. } => {
                 (*diameter as f32).clamp(180.0, 260.0) + margin
             }

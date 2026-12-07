@@ -86,6 +86,7 @@ use context::{
 use fabushi_harness::group_coord::GroupWorkspaceBridge;
 use gpui_telegram_core::error::{Result, TelegramError};
 use memory::{HonchoDialectics, MemoryManager, MemoryTarget, ObservationCategory, SoulProfile};
+pub use providers::ProviderAudioAttachment as HermesAudioAttachment;
 pub use providers::ProviderImageAttachment as HermesImageAttachment;
 use providers::{
     ApiMode, CacheControl, MoaCoordinator, MoaModelSpec, ProviderChatMessage,
@@ -8282,6 +8283,7 @@ impl HermesEngine {
                     name: None,
                     cache_control: None,
                     images: Vec::new(),
+                    audio: Vec::new(),
                     phase: None,
                 });
             }
@@ -9896,6 +9898,7 @@ fn records_to_provider_messages(
                 name: None,
                 cache_control: None,
                 images: Vec::new(),
+                audio: Vec::new(),
                 phase: None,
             }),
             "user" => out.push(ProviderChatMessage::user(content)),
@@ -10472,6 +10475,7 @@ mod tests {
                 tool_call_id: Some(format!("call_sub_{i}")),
                 name: Some("browser_subagent".to_string()),
                 images: Vec::new(),
+                audio: Vec::new(),
                 cache_control: None,
                 phase: None,
             });

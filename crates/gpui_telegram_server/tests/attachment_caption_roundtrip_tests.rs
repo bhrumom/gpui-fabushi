@@ -229,3 +229,143 @@ async fn test_document_and_audio_caption_roundtrip_and_text_backfill() {
             .contains("会议录音请整理重点")
     );
 }
+
+#[tokio::test]
+async fn test_voice_transcript_roundtrip_and_top_level_backfill() {
+    let dir = TempDir::new().expect("tempdir");
+    let app = test_router(&dir);
+
+    let (st1, u1) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/register",
+        None,
+        Some(json!({
+            "username": "alice_voice_tr",
+            "password": "Password123!",
+            "first_name": "Alice",
+            "device_name": "test"
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::CREATED, "{u1}");
+    let tok1 = u1["token"].as_str().unwrap().to_string();
+
+    let (st2, u2) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/register",
+        None,
+        Some(json!({
+            "username": "bob_voice_tr",
+            "password": "Password123!",
+            "first_name": "Bob",
+            "device_name": "test"
+        })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CREATED, "{u2}");
+    let bob_id = u2["user_id"].as_i64().unwrap();
+
+    let (st_chat, chat_val) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/chats",
+        Some(&tok1),
+        Some(json!({
+            "title": "Voice Chat",
+            "peer_user_id": bob_id
+        })),
+    )
+    .await;
+    assert!(st_chat == StatusCode::OK || st_chat == StatusCode::CREATED, "{chat_val}");
+    let chat_id = chat_val["chat_id"]
+        .as_i64()
+        .or_else(|| chat_val["id"].as_i64())
+        .expect("chat_id");
+
+    // 1. Voice with explicit content.data.transcript
+    let (st_v1, v1) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chats/{chat_id}/messages"),
+        Some(&tok1),
+        Some(json!({
+            "content": {
+                "type": "Voice",
+                "data": {
+                    "file_id": "fid_voice_tr_1",
+                    "duration_seconds": 4,
+                    "waveform": [4, 16, 28, 12],
+                    "mime_type": "audio/wav",
+                    "size_bytes": 64000,
+                    "transcript": "你好，帮我查一下今天天气"
+                }
+            }
+        })),
+    )
+    .await;
+    assert!(st_v1 == StatusCode::OK || st_v1 == StatusCode::CREATED, "{v1}");
+
+    // 2. Voice with top-level transcript fallback
+    let (st_v2, v2) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chats/{chat_id}/messages"),
+        Some(&tok1),
+        Some(json!({
+            "transcript": "顶层字段语音转写",
+            "content": {
+                "type": "Voice",
+                "data": {
+                    "file_id": "fid_voice_tr_2",
+                    "duration_seconds": 2,
+                    "waveform": [8, 12],
+                    "mime_type": "audio/wav",
+                    "size_bytes": 32000
+                }
+            }
+        })),
+    )
+    .await;
+    assert!(st_v2 == StatusCode::OK || st_v2 == StatusCode::CREATED, "{v2}");
+
+    let (st_hist, hist) = req_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chats/{chat_id}/messages?limit=20"),
+        Some(&tok1),
+        None,
+    )
+    .await;
+    assert_eq!(st_hist, StatusCode::OK, "{hist}");
+    let msgs = hist["messages"]
+        .as_array()
+        .or_else(|| hist.as_array())
+        .expect("messages array");
+
+    let mv1 = msgs
+        .iter()
+        .find(|m| m["content"]["data"]["file_id"] == "fid_voice_tr_1")
+        .expect("v1 in history");
+    assert_eq!(mv1["content"]["data"]["transcript"], "你好，帮我查一下今天天气");
+    assert!(
+        mv1["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("你好，帮我查一下今天天气")
+    );
+
+    let mv2 = msgs
+        .iter()
+        .find(|m| m["content"]["data"]["file_id"] == "fid_voice_tr_2")
+        .expect("v2 in history");
+    assert_eq!(mv2["content"]["data"]["transcript"], "顶层字段语音转写");
+    assert!(
+        mv2["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("顶层字段语音转写")
+    );
+}
+

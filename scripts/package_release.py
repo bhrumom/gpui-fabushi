@@ -621,6 +621,8 @@ def build_macos_app_bundle(
     </dict>
     <key>NSMicrophoneUsageDescription</key>
     <string>Fabushi needs microphone access for voice messages and calls.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Fabushi uses macOS Speech Recognition to transcribe voice messages so AI bots can understand and reply to them.</string>
     <key>NSCameraUsageDescription</key>
     <string>Fabushi needs camera access for video calls and media capture.</string>
     <key>NSScreenCaptureUsageDescription</key>

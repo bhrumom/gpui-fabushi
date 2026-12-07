@@ -1204,7 +1204,24 @@ impl FabushiBotHost {
         .iter()
         .any(|kw| lower.contains(kw) || trimmed.contains(kw));
 
-        if is_miniapp_or_action {
+        let has_media_or_voice_attachment = [
+            "[user attached files",
+            "speech_to_text",
+            "audio_path",
+            "workspace_relative_path",
+            "workspace_absolute_path",
+            "[voice message",
+            "[语音消息",
+            "语音",
+            "音频",
+            "voice message",
+            "transcribe",
+            "转写",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw) || trimmed.contains(kw));
+
+        if is_miniapp_or_action || has_media_or_voice_attachment {
             let mut sets = vec![
                 ToolsetId::Core,
                 ToolsetId::File,
@@ -1218,6 +1235,10 @@ impl FabushiBotHost {
                 ToolsetId::Mcp,
                 ToolsetId::Connections,
             ];
+            if has_media_or_voice_attachment {
+                sets.push(ToolsetId::AudioStt);
+                sets.push(ToolsetId::Vision);
+            }
             if has_online_computer
                 && (lower.contains("computer")
                     || trimmed.contains("电脑")

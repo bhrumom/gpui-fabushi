@@ -306,6 +306,8 @@ pub struct VoiceItem {
     pub mime_type: String,
     #[serde(default)]
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

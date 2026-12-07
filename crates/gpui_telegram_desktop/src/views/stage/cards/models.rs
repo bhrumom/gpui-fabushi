@@ -212,6 +212,8 @@ pub enum MessageContent {
         playback_position_secs: f32,
         is_playing: bool,
         playback_speed: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript: Option<String>,
     },
     /// 3b. Canonical Round Video Note Message (240px circular video)
     VideoNote {

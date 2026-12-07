@@ -3262,6 +3262,36 @@ pub(crate) async fn handle_ai_bot_reply_with_floating_context(
     is_explicitly_addressed: bool,
     floating_tabs_context: Option<&str>,
 ) {
+    handle_ai_bot_reply_with_media(
+        state,
+        chat_id,
+        sender_id,
+        bot_user_id,
+        text,
+        topic_id,
+        floor_fence,
+        is_explicitly_addressed,
+        floating_tabs_context,
+        None,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_ai_bot_reply_with_media(
+    state: &Arc<AppState>,
+    chat_id: ChatId,
+    sender_id: UserId,
+    bot_user_id: UserId,
+    text: &str,
+    topic_id: Option<TopicId>,
+    floor_fence: Option<crate::routes::hermes::BotTurnFloorFence>,
+    is_explicitly_addressed: bool,
+    floating_tabs_context: Option<&str>,
+    inbound_msg_id: Option<MsgId>,
+    inbound_content: Option<MessageContent>,
+) {
     let _ = state.self_weak.set(Arc::downgrade(state));
     if floor_fence.as_ref().is_some_and(|f| !f.is_active()) {
         return;
@@ -3475,6 +3505,8 @@ pub(crate) async fn handle_ai_bot_reply_with_floating_context(
             help_bot_commands_suffix,
             floor_fence,
             is_explicitly_addressed,
+            inbound_msg_id,
+            inbound_content,
         },
     )
     .await;

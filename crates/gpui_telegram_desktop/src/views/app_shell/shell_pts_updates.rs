@@ -2563,20 +2563,38 @@ impl AppShell {
                     preview,
                 )
             }
-            gpui_telegram_proto::message::MessageContent::Voice(v) => (
-                MessageContent::Voice {
-                    file_id: Some(v.file_id.clone()),
-                    duration_secs: v.duration_seconds,
-                    waveform_5bit: crate::views::app_shell::shell_truth::decode_wire_voice_waveform_bars(
-                        &v.waveform,
-                    ),
-                    playback_position_secs: 0.0,
-                    is_playing: false,
-                    playback_speed: 1.0,
-                },
-                format!("Voice ({}s)", v.duration_seconds),
-                format!("🎤 语音 ({}s)", v.duration_seconds),
-            ),
+            gpui_telegram_proto::message::MessageContent::Voice(v) => {
+                let clean_transcript = v
+                    .transcript
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let plain = match clean_transcript.as_deref() {
+                    Some(t) => format!("Voice ({}s): {t}", v.duration_seconds),
+                    None => format!("Voice ({}s)", v.duration_seconds),
+                };
+                let preview = match clean_transcript.as_deref() {
+                    Some(t) => format!("🎤 {t}"),
+                    None => format!("🎤 语音 ({}s)", v.duration_seconds),
+                };
+                (
+                    MessageContent::Voice {
+                        file_id: Some(v.file_id.clone()),
+                        duration_secs: v.duration_seconds,
+                        waveform_5bit:
+                            crate::views::app_shell::shell_truth::decode_wire_voice_waveform_bars(
+                                &v.waveform,
+                            ),
+                        playback_position_secs: 0.0,
+                        is_playing: false,
+                        playback_speed: 1.0,
+                        transcript: clean_transcript,
+                    },
+                    plain,
+                    preview,
+                )
+            }
             gpui_telegram_proto::message::MessageContent::VideoNote(vn) => {
                 let resolved_url =
                     crate::views::stage::rich_meta::lookup_local_media_path(&vn.file_id)

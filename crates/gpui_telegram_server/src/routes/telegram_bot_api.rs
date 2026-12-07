@@ -517,6 +517,9 @@ pub(crate) fn build_tg_message_json_from_content(
                     "file_size": v.size_bytes,
                 }),
             );
+            if let Some(t) = v.transcript.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("caption".into(), json!(t));
+            }
         }
         MessageContent::VideoNote(v) => {
             let uid: String = v.file_id.chars().take(16).collect();

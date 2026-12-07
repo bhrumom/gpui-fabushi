@@ -7,6 +7,7 @@ pub mod automation_apps;
 pub mod billing;
 pub mod billing_cn;
 pub mod billing_stripe;
+pub mod bot_media_ingress;
 pub mod bot_ws;
 pub mod bots_miniapps;
 pub mod chat_extras;

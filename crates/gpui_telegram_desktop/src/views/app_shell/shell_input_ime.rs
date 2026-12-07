@@ -464,12 +464,7 @@ impl AppShell {
                 .bot_profile_box
                 .as_ref()
                 .is_some_and(|b| b.read(cx).is_visible)
-            || (self.miniapps.miniapp_overlay.as_ref().is_some_and(|ov| {
-                let r = ov.read(cx);
-                r.presentation_mode
-                    == crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet
-                    && r.is_open
-            }) && !self.miniapps.is_miniapp_minimized)
+            || self.has_active_modal_miniapp_overlay(cx)
     }
 
     /// Returns `true` when any shell modal/drawer/overlay/popover/lockscreen/search blocks

@@ -1045,7 +1045,7 @@ impl Element for ComposerTextElement {
             let caret_y = caret_pos.y + px((lh - caret_h) * 0.5);
             let caret_x = caret_pos
                 .x
-                .min((bounds.right() - px(1.5)).max(bounds.left()))
+                .min((bounds.right() - px(2.0)).max(bounds.left()))
                 .max(bounds.left());
 
             if self.is_focused {
@@ -1076,10 +1076,10 @@ impl Element for ComposerTextElement {
             {
                 window.paint_quad(
                     fill(
-                        Bounds::new(point(caret_x, caret_y), size(px(1.5), px(caret_h))),
+                        Bounds::new(point(caret_x, caret_y), size(px(2.0), px(caret_h))),
                         self.caret_color,
                     )
-                    .corner_radii(px(0.75)),
+                    .corner_radii(px(1.0)),
                 );
             }
         }
@@ -1533,7 +1533,7 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
         let pill_radius = toolbar_layout.card_radius_px;
         let pill_min_h = toolbar_layout.card_min_height_px;
         let pill_border: Rgba = if is_focused {
-            ob.text_dim()
+            ob.text_muted()
         } else {
             ob.border_strong_hairline()
         };

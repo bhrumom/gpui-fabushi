@@ -3130,3 +3130,28 @@ Verified on **2026-12-07** after cleanly rebasing **FAMAP v1 (Fabushi AI-Native 
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 source/CAP violations).
+
+---
+
+### Fabushi v2.8.1 — Input Focus & Blinking Caret Restoration with Embedded MiniApps & Two-Way WKWebView Handoff (2026-12-07)
+
+- **Root-Cause Fixes**:
+  1. **Embedded MiniApp Blocking-Overlay Isolation (`shell.rs`, `shell_input_ime.rs`)**:
+     - Added `AppShell::has_active_modal_miniapp_overlay(cx)` so only legacy fullscreen `MiniAppPresentationMode::ModalSheet` overlays occlude workspace focus/IME; right-sidebar (`SidePanel`) and chat-bound floating (`FloatingWindow`) Mini Apps no longer wipe `composer.is_input_focused` or cancel active CJK IME preedit on click/render.
+  2. **Two-Way Embedded MiniApp `WKWebView` Focus Handoff (`macos_wkwebview.rs`, `bot_attach_web_view.rs`, `shell.rs`, `shell_miniapps_bots.rs`, `shell_observers.rs`)**:
+     - Propagated `WkWebViewEvent::BecameFirstResponder` + `pending_native_focus_claim` on native mouse-down when `allow_first_responder == true`, wired `consume_embedded_miniapp_focus_claims` / `clear_embedded_miniapp_focus_claims` so clicking inside an embedded Mini App cleanly blurs GPUI inline inputs (no dual carets or focus stealing), and clicking back into GPUI inputs restores keyboard/IME focus.
+     - Extended `should_native_webview_own_keyboard(cx)` to guard all Chats inline text inputs (composer, stage/model-picker/side-chats search, bot assist card, inspector bot input, quick drawer search, side terminals, Apple compose).
+  3. **Caret Blink Scheduler Hardening, Window Activation Wakeup & Crisp `2pt` Caret Feedback (`text_input_display.rs`, `composer_ui.rs`, `shell.rs`)**:
+     - Updated `register_caret_blink_tick` to accept `now_ms` and replace stale past entries so caret blinking never stalls; added one-time `observe_window_activation` in `AppShell::render` to wake carets immediately upon window reactivation; upgraded text input carets to crisp `2pt` (`px(2.0)`) and raised Apple/OpenBot focused composer pill border contrast to `ob.text_muted()`.
+- **Automated Verification Results**:
+  - `crates/gpui_telegram_desktop --test desktop_text_input_ime_tests`: **7 / 7 PASS** (including `test_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp`).
+  - `crates/gpui_telegram_desktop --test floating_tabs_miniapp_tests`: **9 / 9 PASS**.
+  - `crates/gpui_telegram_desktop --test muse_apple_ui_alignment_tests`: **10 / 10 PASS**.
+  - `crates/gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS**.
+  - `crates/fabushi_app` (`cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`): **PASS** (0 errors).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.8.1` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy` `0.0.1` untouched per Redline #6; 4 `inherited/*` untouched per Redline #1), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json`.
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations).

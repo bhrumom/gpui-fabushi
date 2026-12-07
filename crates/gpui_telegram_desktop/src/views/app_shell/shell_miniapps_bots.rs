@@ -236,6 +236,11 @@ impl AppShell {
                 }
                 prev_miniapp_visible = cur_visible;
                 prev_miniapp_input = cur_input;
+                if ov.read(cx).has_pending_native_focus_claim()
+                    && shell.consume_embedded_miniapp_focus_claims(cx)
+                {
+                    cx.notify();
+                }
                 shell.drain_miniapp_overlay_actions(&ov, cx);
             },
         )

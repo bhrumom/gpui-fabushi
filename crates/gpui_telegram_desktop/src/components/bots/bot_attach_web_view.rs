@@ -397,6 +397,9 @@ pub struct BotAttachWebView {
     pub fapp_host: Option<Arc<DesktopFappHost>>,
     /// Latest `fabushi.host.v1` JSON-RPC response dispatched by this view (inspectable in headless tests).
     pub last_fapp_rpc_response: Option<HostBridgeResponse>,
+    /// Set when the embedded native `WKWebView` claims macOS `firstResponder` via click/focus so
+    /// `AppShell` cleanly blurs GPUI inline text inputs (composer/search) without stealing focus back.
+    pub pending_native_focus_claim: bool,
     #[cfg(target_os = "macos")]
     pub(crate) macos_webview: Option<MacOsWkWebView>,
     #[cfg(target_os = "macos")]
@@ -498,6 +501,7 @@ impl BotAttachWebView {
             paired_fapp_installed: false,
             fapp_host: None,
             last_fapp_rpc_response: None,
+            pending_native_focus_claim: false,
             #[cfg(target_os = "macos")]
             macos_webview: None,
             #[cfg(target_os = "macos")]
@@ -1068,6 +1072,7 @@ impl BotAttachWebView {
         self.cached_page_text_snapshot = None;
         self.cached_page_title = None;
         self.cached_page_url = None;
+        self.pending_native_focus_claim = false;
     }
 
     /// Clears previous Mini App runtime/WebMCP/native WebView state before starting a new `/launch`
@@ -1134,6 +1139,7 @@ impl BotAttachWebView {
         self.cached_page_text_snapshot = None;
         self.cached_page_title = None;
         self.cached_page_url = None;
+        self.pending_native_focus_claim = false;
     }
 
     pub fn minimize(&mut self) {
@@ -1143,6 +1149,7 @@ impl BotAttachWebView {
         self.write_access_prompt_open = false;
         self.custom_popup = None;
         self.focused_input = None;
+        self.pending_native_focus_claim = false;
         self.hide_native_webview();
     }
 
@@ -2094,6 +2101,45 @@ impl BotAttachWebView {
         });
     }
 
+    /// Returns `true` when the embedded native `WKWebView` claimed macOS `firstResponder`
+    /// (user clicked inside a SidePanel/Floating MiniApp) and `AppShell` has not consumed it yet.
+    pub fn has_pending_native_focus_claim(&self) -> bool {
+        if self.pending_native_focus_claim {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(ref wv) = self.macos_webview {
+            return !wv.is_hidden() && wv.has_pending_became_first_responder();
+        }
+        false
+    }
+
+    /// Consumes any pending native `WKWebView` focus claim so `AppShell` blurs GPUI inline inputs.
+    pub fn take_native_focus_claim(&mut self) -> bool {
+        let pending = std::mem::take(&mut self.pending_native_focus_claim);
+        #[cfg(target_os = "macos")]
+        {
+            let native = self
+                .macos_webview
+                .as_ref()
+                .is_some_and(|wv| wv.take_became_first_responder());
+            pending || native
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            pending
+        }
+    }
+
+    /// Clears any stale pending native `WKWebView` focus claim (e.g. when the user clicks back into GPUI).
+    pub fn clear_native_focus_claim(&mut self) {
+        self.pending_native_focus_claim = false;
+        #[cfg(target_os = "macos")]
+        if let Some(ref wv) = self.macos_webview {
+            wv.clear_became_first_responder();
+        }
+    }
+
     /// Drains queued JS->Rust bridge & lifecycle events and completed BGRA8 freeze-frame snapshots
     /// from the native `WKWebView` and dispatches them.
     pub fn drain_native_bridge_events(&mut self) -> bool {
@@ -2169,6 +2215,12 @@ impl BotAttachWebView {
                     WkWebViewEvent::FabushiAppCrashed { reason, .. } => {
                         self.handle_bridge_event("__fabushi_app_crashed", &reason);
                         changed = true;
+                    }
+                    WkWebViewEvent::BecameFirstResponder => {
+                        if self.allows_native_webview_keyboard_focus() {
+                            self.pending_native_focus_claim = true;
+                            changed = true;
+                        }
                     }
                     _ => {}
                 }

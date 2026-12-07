@@ -223,6 +223,7 @@ pub struct AppShell {
     pub floating_tabs: ShellFloatingTabsState,
     pub theme_state: ShellThemeVisualState,
     pub last_window_appearance: Option<WindowAppearance>,
+    pub(crate) window_activation_observed: bool,
     pub scheduled_toast_id: Option<u64>,
     pub last_observed_toast_chat_id: Option<u64>,
     pub proxy_op_generation: u64,
@@ -478,6 +479,7 @@ impl AppShell {
             floating_tabs: ShellFloatingTabsState::new(),
             theme_state: init_theme_state,
             last_window_appearance: None,
+            window_activation_observed: false,
             scheduled_toast_id: None,
             last_observed_toast_chat_id: None,
             proxy_op_generation: 0,
@@ -3977,17 +3979,26 @@ impl AppShell {
         self.compose_isolation_snapshot = None;
     }
 
+    /// Returns `true` only when a legacy fullscreen/modal-sheet `MiniAppOverlay` (Z #5a)
+    /// is open and unminimized. Embedded right-sidebar (`SidePanel`) and chat-bound floating
+    /// (`FloatingWindow`) Mini Apps coexist with the chat workspace and must never occlude
+    /// composer focus, inline searches, global shortcuts, or toasts.
+    pub(crate) fn has_active_modal_miniapp_overlay(&self, cx: &App) -> bool {
+        !self.miniapps.is_miniapp_minimized
+            && self.miniapps.miniapp_overlay.as_ref().is_some_and(|ov| {
+                let r = ov.read(cx);
+                r.presentation_mode
+                    == crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet
+                    && r.is_open
+            })
+    }
+
     pub(crate) fn has_blocking_fullscreen_overlay(&self, cx: &App) -> bool {
         self.overlays.computer_overlay.is_some()
             || self.rtc_talk.talk_mode_overlay.is_some()
             || self.overlays.media_viewer_overlay.is_some()
             || self.overlays.iv_viewer_overlay.is_some()
-            || (self
-                .miniapps
-                .miniapp_overlay
-                .as_ref()
-                .is_some_and(|ov| ov.read(cx).is_open)
-                && !self.miniapps.is_miniapp_minimized)
+            || self.has_active_modal_miniapp_overlay(cx)
     }
 
     /// Returns `true` when no strictly higher-Z layer (Z #15..#17: `ComputerWorkbench`,
@@ -4143,7 +4154,10 @@ impl AppShell {
         let miniapp_input_focused = !self.miniapps.is_miniapp_minimized
             && self.miniapps.miniapp_overlay.as_ref().is_some_and(|w| {
                 let ov = w.read(cx);
-                ov.is_open && ov.has_focused_text_input()
+                ov.presentation_mode
+                    == crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet
+                    && ov.is_open
+                    && ov.has_focused_text_input()
             });
         if !create_bot_visible && !miniapp_input_focused {
             self.clear_ime_if_no_tier2_to_5_overlay(cx);
@@ -4510,12 +4524,7 @@ impl AppShell {
             || self.global_search_modal.is_some()
             || self.channel_create_dialog.is_some()
             || self.is_publish_review_modal_active(cx)
-            || (self
-                .miniapps
-                .miniapp_overlay
-                .as_ref()
-                .is_some_and(|ov| ov.read(cx).is_open)
-                && !self.miniapps.is_miniapp_minimized)
+            || self.has_active_modal_miniapp_overlay(cx)
     }
 
     pub fn is_chat_visible_for_toast(&self, chat_id: u64, cx: &gpui::App) -> bool {
@@ -4851,10 +4860,29 @@ impl AppShell {
             let rail = self.apple_sidebar.read(cx);
             rail.more_menu_open || rail.help_menu_open
         };
+        let stage_inline_input_active = {
+            let st = self.stage.read(cx);
+            st.search_open
+                || st.model_picker.search_focused
+                || st.side_chats_search_focused
+                || st.active_bot_card_field.is_some()
+        };
+        let apple_compose_inline_active = {
+            let sb = self.sidebar.read(cx);
+            self.theme_state.palette.is_apple_style()
+                && sb.is_plus_menu_open
+                && !sb.is_contacts_modal_open
+                && sb.active_creation_modal.is_none()
+        };
         let chat_native_unblocked = self.active_panel == ActiveWorkspacePanel::Chats
             && no_miniapp_blocker
             && !rail_menu_open
             && !self.composer.read(cx).is_input_focused
+            && !stage_inline_input_active
+            && !apple_compose_inline_active
+            && !self.inspector.read(cx).is_bot_input_active()
+            && !self.content_hub.read(cx).has_focused_input(false)
+            && self.active_focused_side_terminal_id(cx).is_none()
             && !self.bot_fusion.side_panel.browser_address_focused
             && !self.bot_fusion.side_panel.browser_page_menu_open
             && !self.bot_fusion.side_panel.add_menu_open
@@ -4926,6 +4954,116 @@ impl AppShell {
             })
     }
 
+    /// Consumes any pending macOS `WKWebView` first-responder claim from an active embedded
+    /// SidePanel or FloatingWindow Mini App and blurs GPUI inline text inputs (composer/search/etc.)
+    /// so keyboard focus hands off cleanly without `restore_native_host_focus` stealing it back.
+    pub fn consume_embedded_miniapp_focus_claims(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.is_authenticated
+            || self.active_panel != ActiveWorkspacePanel::Chats
+            || self.has_blocking_overlay(cx)
+            || self.has_miniapp_top_modal(cx)
+            || self.main_menu_drawer.read(cx).is_open
+        {
+            return false;
+        }
+        let rail_menu_open = {
+            let rail = self.apple_sidebar.read(cx);
+            rail.more_menu_open || rail.help_menu_open
+        };
+        if rail_menu_open {
+            return false;
+        }
+        let mut candidates: Vec<Entity<crate::components::bots::bot_attach_web_view::BotAttachWebView>> =
+            Vec::new();
+        if self.bot_fusion.side_panel.state.open {
+            if let Some(tab) = self.bot_fusion.side_panel.active_miniapp_tab() {
+                candidates.push(tab.webview.clone());
+            }
+        }
+        if let Some(active_cid) = self.stage.read(cx).active_chat_id {
+            for fw in self.floating_tabs.windows_for_chat(active_cid) {
+                if !fw.collapsed {
+                    if let FloatingTabContent::MiniApp(ref tab) = fw.content {
+                        candidates.push(tab.webview.clone());
+                    }
+                }
+            }
+        }
+        let mut claimed = false;
+        for wv in candidates {
+            let eligible = {
+                let r = wv.read(cx);
+                r.allows_native_webview_keyboard_focus() && r.has_pending_native_focus_claim()
+            };
+            if eligible && wv.update(cx, |w, _| w.take_native_focus_claim()) {
+                claimed = true;
+            }
+        }
+        if !claimed {
+            return false;
+        }
+        self.clear_all_ime_preedits(cx);
+        self.blur_composer_and_cancel_ime(cx);
+        self.sidebar.update(cx, |sb, scx| {
+            if sb.search_focused {
+                sb.search_focused = false;
+                scx.notify();
+            }
+        });
+        self.stage.update(cx, |st, stcx| {
+            let mut changed = false;
+            if st.active_bot_card_field.is_some() {
+                st.blur_bot_card_input();
+                changed = true;
+            }
+            if st.search_open {
+                st.search_open = false;
+                changed = true;
+            }
+            if st.model_picker.search_focused {
+                st.model_picker.search_focused = false;
+                changed = true;
+            }
+            if st.side_chats_search_focused {
+                st.side_chats_search_focused = false;
+                changed = true;
+            }
+            if changed {
+                stcx.notify();
+            }
+        });
+        self.inspector.update(cx, |ins, icx| {
+            if ins.is_bot_input_active() {
+                ins.blur_bot_input();
+                icx.notify();
+            }
+        });
+        if self.content_hub.read(cx).active_input
+            == crate::views::content_hub::ContentHubInputTarget::QuickDrawerSearch
+        {
+            self.content_hub.update(cx, |h, hcx| {
+                h.blur_input();
+                hcx.notify();
+            });
+        }
+        self.blur_side_terminals(cx);
+        self.bot_fusion.side_panel.new_tab_search_focused = false;
+        self.bot_fusion.side_panel.custom_tab_editor_focused = false;
+        self.bot_fusion.side_panel.browser_address_focused = false;
+        self.bot_fusion.side_panel.browser_page_menu_open = false;
+        true
+    }
+
+    /// Clears any stale native focus claim flags on embedded SidePanel/Floating Mini App WebViews
+    /// whenever the user clicks back into GPUI UI so GPUI inputs never get spuriously blurred.
+    pub fn clear_embedded_miniapp_focus_claims(&mut self, cx: &mut Context<Self>) {
+        for ov in self.all_miniapp_entities() {
+            if ov.read(cx).has_pending_native_focus_claim() {
+                ov.update(cx, |w, _| w.clear_native_focus_claim());
+            }
+        }
+    }
+
     /// Restores macOS `NSWindow.firstResponder` to the host `GPUIView` so GPUI keyboard/IME
     /// input works reliably after any native `WKWebView` interaction or Floating PiP activity.
     pub fn restore_native_host_focus(&self, window: &Window) {
@@ -4938,6 +5076,32 @@ impl AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.window_activation_observed {
+            self.window_activation_observed = true;
+            cx.observe_window_activation(window, |this, win, cx| {
+                if win.is_window_active() {
+                    crate::components::ui::notify_caret_activity();
+                    if this.composer.read(cx).is_input_focused {
+                        this.composer.update(cx, |_, ccx| ccx.notify());
+                    }
+                    if this.sidebar.read(cx).search_focused {
+                        this.sidebar.update(cx, |_, scx| scx.notify());
+                    }
+                    let stage_has_input = {
+                        let st = this.stage.read(cx);
+                        st.search_open
+                            || st.model_picker.search_focused
+                            || st.side_chats_search_focused
+                            || st.active_bot_card_field.is_some()
+                    };
+                    if stage_has_input {
+                        this.stage.update(cx, |_, stcx| stcx.notify());
+                    }
+                }
+                cx.notify();
+            })
+            .detach();
+        }
         crate::ui::defer_drop_evicted_render_images(window);
         #[cfg(target_os = "macos")]
         if let Some(ns_view_addr) =
@@ -5072,6 +5236,12 @@ impl Render for AppShell {
                     });
                 }
             }
+        }
+        if self.is_authenticated
+            && self.active_panel == ActiveWorkspacePanel::Chats
+            && !modal_occluded
+        {
+            let _ = self.consume_embedded_miniapp_focus_claims(cx);
         }
 
         let vp = window.viewport_size();
@@ -5414,12 +5584,7 @@ impl Render for AppShell {
             || self.overlays.media_viewer_overlay.is_some()
             || self.overlays.iv_viewer_overlay.is_some()
             || self.overlays.computer_overlay.is_some()
-            || (self
-                .miniapps
-                .miniapp_overlay
-                .as_ref()
-                .is_some_and(|ov| ov.read(cx).is_open)
-                && !self.miniapps.is_miniapp_minimized);
+            || self.has_active_modal_miniapp_overlay(cx);
         self.sync_compose_state_to_composer(false, cx);
         self.drain_and_handle_openbot_inspector_action(cx);
         let bot_fusion_strip = if show_chat_sidebar && !hide_composer && !is_apple_compose_mode {
@@ -6181,7 +6346,8 @@ impl Render for AppShell {
         div()
             .id("app-shell-authenticated-root")
             .track_focus(&self.focus_handle)
-            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, _| {
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                this.clear_embedded_miniapp_focus_claims(cx);
                 this.restore_native_host_focus(window);
             }))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {

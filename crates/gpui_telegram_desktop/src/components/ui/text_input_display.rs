@@ -162,11 +162,12 @@ pub fn compute_caret_blink_phase(now_ms: u64, last_activity_ms: u64) -> (bool, u
 fn register_caret_blink_tick<K: Eq + std::hash::Hash>(
     ticks: &mut HashMap<K, CaretBlinkTick>,
     key: K,
+    now_ms: u64,
     fire_at_ms: u64,
 ) -> Option<u64> {
     if let Some(existing) = ticks.get(&key) {
-        // Keep the earliest pending wake-up; coalesce equal or later redundant schedules.
-        if existing.fire_at_ms <= fire_at_ms {
+        // Keep a still-future earliest wake-up; replace stale/past entries so blinking never stalls.
+        if existing.fire_at_ms > now_ms && existing.fire_at_ms <= fire_at_ms {
             return None;
         }
     }
@@ -220,7 +221,7 @@ pub fn evaluate_and_schedule_caret_blink(
     let key = (win_handle, view_id);
     let fire_at_ms = now_ms.saturating_add(delay_ms);
     let scheduled = PENDING_BLINK_TICKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let Some(generation) = register_caret_blink_tick(&mut scheduled.lock(), key, fire_at_ms) else {
+    let Some(generation) = register_caret_blink_tick(&mut scheduled.lock(), key, now_ms, fire_at_ms) else {
         return visible;
     };
     cx.spawn(async move |app: &mut AsyncApp| {
@@ -528,7 +529,7 @@ impl Element for BlinkingCaretElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
-        style.size.width = px(1.5).into();
+        style.size.width = px(2.0).into();
         style.size.height = self.height.into();
         style.flex_shrink = 0.0;
         (window.request_layout(style, [], cx), ())
@@ -555,7 +556,12 @@ impl Element for BlinkingCaretElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let anchor_h = bounds.size.height.max(px(16.0));
+        let caret_h = if bounds.size.height > px(0.0) {
+            bounds.size.height
+        } else {
+            self.height
+        };
+        let anchor_h = caret_h.max(px(16.0));
         let caret_anchor = Bounds::new(bounds.origin, size(px(2.0), anchor_h));
         if self.preserve_preedit {
             let existing_preedit = IME_ANCHOR_REGISTRY
@@ -574,10 +580,10 @@ impl Element for BlinkingCaretElement {
         if evaluate_and_schedule_caret_blink(window, cx, self.force_visible) {
             window.paint_quad(
                 fill(
-                    Bounds::new(bounds.origin, size(px(1.5), bounds.size.height)),
+                    Bounds::new(bounds.origin, size(px(2.0), caret_h)),
                     self.color,
                 )
-                .corner_radii(px(0.75)),
+                .corner_radii(px(1.0)),
             );
         }
     }
@@ -709,10 +715,10 @@ impl Element for SingleLineInputElement {
                 if show_caret {
                     window.paint_quad(
                         fill(
-                            Bounds::new(point(caret_x, caret_y), size(px(1.5), caret_h)),
+                            Bounds::new(point(caret_x, caret_y), size(px(2.0), caret_h)),
                             self.caret_color,
                         )
-                        .corner_radii(px(0.75)),
+                        .corner_radii(px(1.0)),
                     );
                 }
                 if !ph_text.is_empty() {
@@ -731,7 +737,7 @@ impl Element for SingleLineInputElement {
                         None,
                     );
                     let ph_origin = point(
-                        bounds.origin.x + px(if self.focused { 2.5 } else { 0.0 }),
+                        bounds.origin.x + px(if self.focused { 3.5 } else { 0.0 }),
                         bounds.origin.y,
                     );
                     let _ = shaped.paint(ph_origin, line_h, window, cx);
@@ -795,7 +801,7 @@ impl Element for SingleLineInputElement {
 
         let text_origin = point(bounds.origin.x - scroll_x, bounds.origin.y);
         let caret_x = (bounds.origin.x + caret_raw_x - scroll_x)
-            .clamp(bounds.left(), (bounds.right() - px(1.5)).max(bounds.left()));
+            .clamp(bounds.left(), (bounds.right() - px(2.0)).max(bounds.left()));
 
         if self.focused {
             let caret_anchor = Bounds::new(point(caret_x, caret_y), size(px(2.0), caret_h));
@@ -821,10 +827,10 @@ impl Element for SingleLineInputElement {
             if show_caret {
                 window.paint_quad(
                     fill(
-                        Bounds::new(point(caret_x, caret_y), size(px(1.5), caret_h)),
+                        Bounds::new(point(caret_x, caret_y), size(px(2.0), caret_h)),
                         self.caret_color,
                     )
-                    .corner_radii(px(0.75)),
+                    .corner_radii(px(1.0)),
                 );
             }
         });
@@ -994,4 +1000,29 @@ pub fn render_unified_multiline_input(
         }
     }
     row.into_any_element()
+}
+
+#[cfg(test)]
+mod caret_blink_scheduler_tests {
+    use super::*;
+
+    #[std::prelude::v1::test]
+    fn register_caret_blink_tick_coalesces_future_and_replaces_stale_past_entries() {
+        let mut ticks: HashMap<u32, CaretBlinkTick> = HashMap::new();
+        let gen1 = register_caret_blink_tick(&mut ticks, 1, 1000, 1530)
+            .expect("first tick must register");
+        // Coalesce later wake-up when existing tick is still in the future
+        assert!(register_caret_blink_tick(&mut ticks, 1, 1200, 1730).is_none());
+        // Preempt with an earlier still-future wake-up
+        let gen2 = register_caret_blink_tick(&mut ticks, 1, 1200, 1400)
+            .expect("earlier future tick must preempt");
+        assert_ne!(gen1, gen2);
+        // Once now_ms advances past existing.fire_at_ms (stale/dropped tick), must replace cleanly
+        let gen3 = register_caret_blink_tick(&mut ticks, 1, 2000, 2530)
+            .expect("stale past tick must be replaced so blinking never stalls");
+        assert_ne!(gen2, gen3);
+        assert!(!consume_caret_blink_tick(&mut ticks, &1, gen2));
+        assert!(consume_caret_blink_tick(&mut ticks, &1, gen3));
+        assert!(ticks.is_empty());
+    }
 }

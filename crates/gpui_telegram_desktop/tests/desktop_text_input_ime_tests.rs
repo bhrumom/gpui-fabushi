@@ -63,6 +63,9 @@ fn dispatch_headless_target(target: &str, from_exit_handler: bool) -> ! {
                         "test_macos_window_ime_bounds_never_float_to_top" => {
                             body_macos_window_ime_bounds_never_float_to_top(cx);
                         }
+                        "test_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp" => {
+                            body_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp(cx);
+                        }
                         other => panic!("unknown headless test target: {other}"),
                     }
                 }));
@@ -501,4 +504,181 @@ fn body_macos_window_ime_bounds_never_float_to_top(cx: &mut App) {
         });
     })
     .expect("update offscreen macOS window");
+}
+
+#[test]
+fn test_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp() {
+    run_in_headless_subprocess(
+        "test_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp",
+    );
+}
+
+fn body_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp(cx: &mut App) {
+    use gpui_telegram_desktop::components::bots::bot_attach_web_view::MiniAppPresentationMode;
+    use gpui_telegram_desktop::views::app_shell::shell_floating_tabs::{
+        FloatingTabContent, SidePanelMiniAppTab,
+    };
+
+    let shell = new_test_shell(true, cx);
+
+    // 1. Open an embedded Right-Sidebar Mini App (like 全球法布施) and assign miniapp_overlay
+    //    exactly as launch_miniapp_with_url_inner / select_side_panel_miniapp_tab does.
+    let side_wv = shell.update(cx, |s, cx| {
+        s.active_panel = ActiveWorkspacePanel::Chats;
+        s.stage.update(cx, |st, _| {
+            st.active_chat_id = Some(42);
+            st.show_bot_start_bar = false;
+        });
+        let wv = s.spawn_miniapp_webview_entity(MiniAppPresentationMode::SidePanel, cx);
+        wv.update(cx, |w, _| {
+            w.is_open = true;
+            w.disclaimer_accepted = true;
+            w.is_loading = false;
+            w.is_floating_pip = false;
+        });
+        let inst_id = s.bot_fusion.side_panel.alloc_miniapp_instance_id();
+        s.bot_fusion.side_panel.open_miniapp_tab(SidePanelMiniAppTab {
+            instance_id: inst_id,
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "dharma".to_string(),
+            app_title: "全球法布施".to_string(),
+            url: "https://example.com/dharma".to_string(),
+            app_id: None,
+            source_chat_id: Some(42),
+            webview: wv.clone(),
+        });
+        s.miniapps.miniapp_overlay = Some(wv.clone());
+        s.miniapps.is_miniapp_minimized = false;
+
+        assert!(
+            !s.has_blocking_overlay(cx),
+            "SidePanel MiniApp must NOT act as a fullscreen blocking overlay"
+        );
+        wv
+    });
+
+    // 2. Clicking the Composer while SidePanel MiniApp is open must keep is_input_focused = true
+    //    across AppShell::render's sync_compose_state_to_composer(false, cx) and preserve IME preedit!
+    shell.update(cx, |s, cx| {
+        s.composer.update(cx, |c, ccx| {
+            c.is_input_focused = true;
+            ccx.notify();
+        });
+        s.sync_compose_state_to_composer(false, cx);
+        assert!(
+            s.composer.read(cx).is_input_focused,
+            "Clicking composer while SidePanel MiniApp is open must retain focus & blinking caret"
+        );
+        assert!(
+            !s.should_native_webview_own_keyboard(cx),
+            "Native WKWebView must NOT own keyboard while Composer is focused"
+        );
+
+        s.update_ime_marked_text("ni'hao", cx);
+        s.sync_compose_state_to_composer(false, cx);
+        assert_eq!(
+            s.composer.read(cx).ime_machine.preedit_text(),
+            Some("ni'hao"),
+            "Active CJK IME preedit in Composer must not be canceled while SidePanel MiniApp is open"
+        );
+    });
+
+    // 3. Clicking inside the SidePanel MiniApp WKWebView claims native focus and cleanly blurs Composer
+    //    so there are no dual cursors and WKWebView retains keyboard focus.
+    side_wv.update(cx, |w, wcx| {
+        w.pending_native_focus_claim = true;
+        wcx.notify();
+    });
+    shell.update(cx, |s, cx| {
+        assert!(
+            !s.composer.read(cx).is_input_focused,
+            "Native WKWebView focus claim from SidePanel MiniApp must blur Composer"
+        );
+        assert!(
+            s.should_native_webview_own_keyboard(cx),
+            "SidePanel MiniApp WKWebView must own keyboard after claiming focus"
+        );
+    });
+
+    // 4. Clicking back on Composer clears stale claims and restores Composer focus + caret.
+    shell.update(cx, |s, cx| {
+        s.clear_embedded_miniapp_focus_claims(cx);
+        s.composer.update(cx, |c, ccx| {
+            c.is_input_focused = true;
+            ccx.notify();
+        });
+        s.sync_compose_state_to_composer(false, cx);
+        assert!(s.composer.read(cx).is_input_focused);
+        assert!(!s.should_native_webview_own_keyboard(cx));
+    });
+
+    // 5. FloatingWindow MiniApp bound to active chat must likewise allow Composer focus & two-way handoff.
+    let float_wv = shell.update(cx, |s, cx| {
+        s.bot_fusion.side_panel.state.open = false;
+        let wv = s.spawn_miniapp_webview_entity(MiniAppPresentationMode::FloatingWindow, cx);
+        wv.update(cx, |w, _| {
+            w.is_open = true;
+            w.disclaimer_accepted = true;
+            w.is_loading = false;
+            w.is_floating_pip = false;
+        });
+        let inst_id = s.bot_fusion.side_panel.alloc_miniapp_instance_id();
+        s.floating_tabs.add_window(
+            42,
+            FloatingTabContent::MiniApp(SidePanelMiniAppTab {
+                instance_id: inst_id,
+                bot_username: "fabushi_bot".to_string(),
+                short_name: "dharma_float".to_string(),
+                app_title: "悬浮法布施".to_string(),
+                url: "https://example.com/dharma".to_string(),
+                app_id: None,
+                source_chat_id: Some(42),
+                webview: wv.clone(),
+            }),
+            None,
+        );
+        s.miniapps.miniapp_overlay = Some(wv.clone());
+        s.miniapps.is_miniapp_minimized = false;
+
+        assert!(!s.has_blocking_overlay(cx));
+        s.sync_compose_state_to_composer(false, cx);
+        assert!(
+            s.composer.read(cx).is_input_focused,
+            "FloatingWindow MiniApp must NOT wipe Composer focus"
+        );
+        assert!(!s.should_native_webview_own_keyboard(cx));
+        wv
+    });
+    float_wv.update(cx, |w, wcx| {
+        w.pending_native_focus_claim = true;
+        wcx.notify();
+    });
+    shell.update(cx, |s, cx| {
+        assert!(!s.composer.read(cx).is_input_focused);
+        assert!(s.should_native_webview_own_keyboard(cx));
+    });
+
+    // 6. Legacy fullscreen ModalSheet MiniApp MUST still block Composer focus.
+    shell.update(cx, |s, cx| {
+        let modal_wv = s.spawn_miniapp_webview_entity(MiniAppPresentationMode::ModalSheet, cx);
+        modal_wv.update(cx, |w, _| {
+            w.is_open = true;
+            w.disclaimer_accepted = true;
+            w.is_loading = false;
+            w.is_floating_pip = false;
+        });
+        s.miniapps.miniapp_overlay = Some(modal_wv);
+        s.miniapps.is_miniapp_minimized = false;
+        s.composer.update(cx, |c, _| c.is_input_focused = true);
+
+        assert!(
+            s.has_blocking_overlay(cx),
+            "ModalSheet MiniApp MUST remain a blocking overlay"
+        );
+        s.sync_compose_state_to_composer(false, cx);
+        assert!(
+            !s.composer.read(cx).is_input_focused,
+            "ModalSheet MiniApp MUST blur Composer"
+        );
+    });
 }

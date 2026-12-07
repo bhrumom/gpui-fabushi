@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.8.1",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.8.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复点击聊天输入框（及搜索框等内联输入控件）时不显示输入光标、焦点被立即清空的问题：当右侧边栏或浮动窗口打开小程序（`SidePanel` / `FloatingWindow`）时，不再将其误判为全屏模态遮罩层，仅真正的全屏模态小程序（`ModalSheet`）阻塞底层输入焦点与中文输入法（IME）预编辑。",
+            "完善内嵌小程序原生 `WKWebView` 与桌面输入框之间的双向焦点交接：点击输入框立即收回键盘焦点并清晰显示闪烁光标与聚焦边框，点击右侧或浮动小程序内输入框时自动失焦聊天输入框，彻底杜绝双光标或焦点回抢。",
+            "修复闪烁光标调度器在陈旧唤醒时间戳后可能停滞的问题，在窗口切回前台激活时主动唤醒光标闪烁，并将输入框光标升级为更清晰的 `2pt` 视觉宽度与高对比聚焦态边框。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed clicking the chat message composer (and inline search inputs) failing to show a blinking caret or focus state whenever an embedded right-sidebar (`SidePanel`) or chat-bound floating (`FloatingWindow`) Mini App was open: scoped blocking-overlay checks strictly to fullscreen `ModalSheet` Mini Apps so embedded Mini Apps coexist cleanly with composer focus and IME preedit.",
+            "Added clean two-way focus handoff between embedded Mini App `WKWebView` surfaces and GPUI inline text inputs so clicking inside a Mini App cleanly blurs the composer without dual carets or focus stealing, and clicking back into the composer immediately restores keyboard/IME focus.",
+            "Hardened caret blink scheduling against stale missed timestamps, triggered immediate caret wakeup when the window regains activation, and upgraded text input carets to crisp `2pt` width with higher-contrast focused composer borders."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.8.0",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.8.0",

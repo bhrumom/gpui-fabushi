@@ -1749,6 +1749,7 @@ impl AppShell {
                     });
                 }
                 shell.blur_side_terminals(cx);
+                shell.clear_embedded_miniapp_focus_claims(cx);
                 shell.bot_fusion.side_panel.new_tab_search_focused = false;
                 shell.bot_fusion.side_panel.custom_tab_editor_focused = false;
                 shell.bot_fusion.side_panel.browser_address_focused = false;

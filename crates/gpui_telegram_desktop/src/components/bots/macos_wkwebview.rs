@@ -1893,7 +1893,8 @@ extern "C" fn gpui_wkwebview_hit_test(this: &Object, _cmd: Sel, point: CgPoint) 
 
 extern "C" fn gpui_wkwebview_mouse_down(this: &Object, _cmd: Sel, event: *mut Object) {
     unsafe {
-        let allow_fr = get_shared_from_ivar(this)
+        let shared = get_shared_from_ivar(this);
+        let allow_fr = shared
             .map(|s| s.allow_first_responder.load(Ordering::Acquire))
             .unwrap_or(true);
         if let Some(wk_cls) = Class::get("WKWebView") {
@@ -1901,6 +1902,12 @@ extern "C" fn gpui_wkwebview_mouse_down(this: &Object, _cmd: Sel, event: *mut Ob
         }
         if !allow_fr {
             restore_superview_first_responder_for_webview(this as *const Object as *mut Object);
+        } else if let Some(shared) = shared {
+            if shared.alive.load(Ordering::Acquire)
+                && !shared.became_first_responder.swap(true, Ordering::AcqRel)
+            {
+                shared.push_event(WkWebViewEvent::BecameFirstResponder);
+            }
         }
     }
 }
@@ -5252,6 +5259,18 @@ impl MacOsWkWebView {
 
     pub fn set_allow_first_responder(&mut self, allow: bool) {
         self.inner.set_allow_first_responder(allow);
+    }
+
+    pub fn has_pending_became_first_responder(&self) -> bool {
+        self.inner.has_pending_became_first_responder()
+    }
+
+    pub fn take_became_first_responder(&self) -> bool {
+        self.inner.take_became_first_responder()
+    }
+
+    pub fn clear_became_first_responder(&self) {
+        self.inner.clear_became_first_responder();
     }
 
     pub fn restore_parent_first_responder(&self) {

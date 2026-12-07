@@ -405,3 +405,100 @@ fn fullview_minimized_bot_avatar_has_no_dark_circle_backdrop() {
         "minimized floating bot avatar must still occlude pointer events over the browser surface"
     );
 }
+
+#[test]
+fn ai_composer_uses_two_tier_card_while_human_idle_stays_compact_pill() {
+    use gpui_telegram_desktop::views::composer::composer_ui::{
+        OPENBOT_COMPOSER_COMPACT_HEIGHT_PX, OPENBOT_COMPOSER_EXPANDED_MIN_HEIGHT_PX,
+        OPENBOT_COMPOSER_TWO_TIER_MIN_HEIGHT_PX, compute_composer_toolbar_layout,
+    };
+
+    // Plain human / group single-line idle chat stays compact 48px pill
+    let human_idle = compute_composer_toolbar_layout(false, false, true);
+    assert!(!human_idle.uses_two_tier_card);
+    assert!(!human_idle.model_selector_in_toolbar_row);
+    assert!(!human_idle.bot_menu_inline_in_toolbar);
+    assert!((human_idle.card_min_height_px - OPENBOT_COMPOSER_COMPACT_HEIGHT_PX).abs() < f32::EPSILON);
+
+    // AI bot chat promotes to unified two-tier card so text input spans 100% width
+    let bot_idle = compute_composer_toolbar_layout(true, false, true);
+    assert!(bot_idle.uses_two_tier_card);
+    assert!(bot_idle.text_input_full_width);
+    assert!(bot_idle.model_selector_in_toolbar_row);
+    assert!(bot_idle.bot_menu_inline_in_toolbar);
+    assert!(
+        (bot_idle.card_min_height_px - OPENBOT_COMPOSER_TWO_TIER_MIN_HEIGHT_PX).abs()
+            < f32::EPSILON
+    );
+
+    // Multi-line expanded chat keeps two-tier card with expanded min height
+    let expanded = compute_composer_toolbar_layout(true, true, true);
+    assert!(expanded.uses_two_tier_card);
+    assert!(
+        (expanded.card_min_height_px - OPENBOT_COMPOSER_EXPANDED_MIN_HEIGHT_PX).abs()
+            < f32::EPSILON
+    );
+
+    // Verify composer_ui mounts model selector in bottom #cmp-toolbar-row with shrink-safe bounds
+    let cmp_src = include_str!("../src/views/composer/composer_ui.rs");
+    assert!(
+        cmp_src.contains(".id(\"cmp-toolbar-row\")"),
+        "two-tier AI composer must mount controls inside #cmp-toolbar-row"
+    );
+    let pill_idx = cmp_src
+        .find(".id(\"cmp-model-picker-btn\")")
+        .expect("cmp-model-picker-btn must exist");
+    let pill_block = &cmp_src[pill_idx..(pill_idx + 520).min(cmp_src.len())];
+    assert!(
+        pill_block.contains(".min_w(px(0.0))") && pill_block.contains(".flex_shrink()"),
+        "model selector chip must allow responsive shrinking on narrow split viewports"
+    );
+
+    // Verify popover anchors left-aligned within the centered 760px composer column
+    let bars_src = include_str!("../src/views/stage/stage_bars.rs");
+    let pop_idx = bars_src
+        .find(".id(\"openbot-model-picker-anchor-strip\")")
+        .expect("openbot-model-picker-anchor-strip must exist");
+    let pop_block = &bars_src[pop_idx..(pop_idx + 900).min(bars_src.len())];
+    assert!(
+        pop_block.contains(".max_w(px(760.0))") && pop_block.contains(".justify_start()"),
+        "model picker popover must anchor directly above the bottom-left composer model chip"
+    );
+}
+
+#[test]
+fn all_apple_messages_reveal_hover_time_dock_and_voice_populates_timestamp() {
+    use gpui_telegram_desktop::views::stage::stage_bubble::{
+        BubbleGroupLayout, compute_openbot_bubble_layout,
+    };
+
+    let dark = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0, 15, 16);
+    let grp = BubbleGroupLayout {
+        attached_to_prev: false,
+        attached_to_next: false,
+        show_sender_name: false,
+        show_bottom_avatar: false,
+        show_tail: false,
+        reserve_avatar_column: false,
+    };
+    let msg = sample_text_msg(1, false, "Bot reply");
+    let snap = compute_openbot_bubble_layout(&msg, grp, true, false, &dark, "zh-CN");
+    assert!((snap.time_opacity_rest - 0.0).abs() < f32::EPSILON);
+    assert!((snap.time_opacity_hover - 1.0).abs() < f32::EPSILON);
+
+    let bubble_src = include_str!("../src/views/stage/stage_bubble.rs");
+    assert!(
+        bubble_src.contains("message-hover-dock-") && bubble_src.contains("message-hover-time-"),
+        "stage_bubble must render unified hover dock with message-hover-time- for all Apple bubbles"
+    );
+
+    let rtc_src = include_str!("../src/views/app_shell/shell_calls_rtc.rs");
+    let voice_idx = rtc_src
+        .find("MessageContent::Voice {")
+        .expect("voice optimistic message builder must exist");
+    let voice_header = &rtc_src[voice_idx.saturating_sub(420)..voice_idx];
+    assert!(
+        !voice_header.contains("timestamp: String::new()"),
+        "optimistic voice messages must populate authoritative timestamp instead of empty string"
+    );
+}

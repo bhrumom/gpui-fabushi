@@ -610,6 +610,7 @@ impl AppShell {
         };
         self.stage.update(cx, |st, st_cx| {
             let meta = st.message_meta.entry(nonce).or_default();
+            meta.timestamp_unix = chrono::Utc::now().timestamp();
             meta.via_bot_id = resolved_bot_id;
             meta.via_bot_username = Some(clean_bot_uname.clone());
             st.add_message(optimistic);

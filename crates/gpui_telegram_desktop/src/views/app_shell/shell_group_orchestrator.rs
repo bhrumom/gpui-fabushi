@@ -3373,9 +3373,17 @@ fn upsert_group_bot_stage_message(
                     st.scroll_to_bottom();
                 }
             } else {
+                let meta = st.message_meta.entry(nonce).or_default();
+                if meta.timestamp_unix <= 0 {
+                    meta.timestamp_unix = chrono::Utc::now().timestamp();
+                }
                 st.add_message(make_model());
             }
         } else {
+            let meta = st.message_meta.entry(nonce).or_default();
+            if meta.timestamp_unix <= 0 {
+                meta.timestamp_unix = chrono::Utc::now().timestamp();
+            }
             let hist = st.chat_histories.entry(chat_id).or_default();
             if !update_list(hist) {
                 hist.push(make_model());

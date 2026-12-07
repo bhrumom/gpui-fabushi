@@ -19,6 +19,7 @@ pub enum BotMenuButtonMode {
 pub struct HistoryViewBotMenuButtonViewControls {
     pub text: String,
     pub is_small: bool,
+    pub is_inline_toolbar: bool,
     pub is_active: bool,
     pub mode: BotMenuButtonMode,
     pub width_px: f32,
@@ -36,6 +37,7 @@ impl HistoryViewBotMenuButtonViewControls {
         Self {
             text: "Menu".to_string(),
             is_small: false,
+            is_inline_toolbar: false,
             is_active: false,
             mode: BotMenuButtonMode::Hidden,
             width_px: 80.0,
@@ -134,6 +136,7 @@ impl Default for HistoryViewBotMenuButtonViewControls {
 impl Render for HistoryViewBotMenuButtonViewControls {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_small = self.is_small;
+        let is_inline = self.is_inline_toolbar;
         let text = self.text.clone();
         let accent = if self.accent_color != 0 { self.accent_color } else { 0x0A84FF };
         let soft_bg = TdesktopThemePalette::rgba_with_alpha(accent, 0.14);
@@ -149,7 +152,7 @@ impl Render for HistoryViewBotMenuButtonViewControls {
             .flex()
             .items_center()
             .min_w(px(0.0))
-            .gap(px(4.0))
+            .gap(px(if is_inline { 3.5 } else { 4.0 }))
             .child("☰");
 
         if !is_small {
@@ -161,6 +164,11 @@ impl Render for HistoryViewBotMenuButtonViewControls {
             );
         }
 
+        let btn_h = if is_inline { 26.0 } else { 36.0 };
+        let btn_max_w = if is_inline { 112.0 } else { 180.0 };
+        let btn_px = if is_inline { 8.5 } else { 12.0 };
+        let btn_font = if is_inline { 11.5 } else { 12.0 };
+
         div()
             .id("composer-bot-menu-btn")
             .cursor_pointer()
@@ -168,14 +176,14 @@ impl Render for HistoryViewBotMenuButtonViewControls {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(36.0))
-            .when(is_small, |d| d.w(px(36.0)).px(px(0.0)))
-            .when(!is_small, |d| d.max_w(px(180.0)).px(px(12.0)))
+            .h(px(btn_h))
+            .when(is_small, |d| d.w(px(btn_h)).px(px(0.0)))
+            .when(!is_small, |d| d.max_w(px(btn_max_w)).px(px(btn_px)))
             .rounded_full()
             .bg(soft_bg)
             .border_1()
             .border_color(soft_border)
-            .text_size(px(12.0))
+            .text_size(px(btn_font))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(accent))
             .hover(move |s| s.bg(soft_hover))

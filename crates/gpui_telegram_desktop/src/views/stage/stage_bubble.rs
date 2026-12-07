@@ -72,7 +72,167 @@ pub const OPENBOT_BUBBLE_RADIUS_GROUPED_PX: f32 = 6.0;
 pub const OPENBOT_ERROR_PRE_MAX_HEIGHT_PX: f32 = 160.0;
 pub const OPENBOT_REPLY_QUOTE_BORDER_PX: f32 = 2.0;
 pub const OPENBOT_REPLY_QUOTE_MAX_HEIGHT_PX: f32 = 60.0;
-pub const OPENBOT_BESIDE_ACTIONS_RESERVE_PX: f32 = 96.0;
+pub const OPENBOT_BESIDE_ACTIONS_RESERVE_PX: f32 = 120.0;
+
+/// Structured hover-revealed timestamp & sent-status metadata for a message bubble.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoverMessageTimeInfo {
+    /// Localized date + clock time (e.g. `今天 09:05`, `昨天 21:30`, `12月5日 14:20`, or fallback `09:05`).
+    pub primary_time: String,
+    /// Optional concise secondary metadata (e.g. `已读`, `已发送 · 已编辑`, `1.2K 次浏览`).
+    pub secondary_meta: Option<String>,
+    /// True when an outgoing message failed to send so the status tints in danger red.
+    pub is_failed: bool,
+}
+
+impl HoverMessageTimeInfo {
+    pub fn is_empty(&self) -> bool {
+        self.primary_time.is_empty() && self.secondary_meta.is_none()
+    }
+}
+
+fn en_short_month_name(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    }
+}
+
+/// Formats rich localized sent-time and delivery metadata displayed when hovering over any message.
+pub fn format_message_hover_time_info(
+    msg: &MessageItemModel,
+    meta: Option<&MessageRichMeta>,
+    is_outgoing: bool,
+    now_local: chrono::DateTime<chrono::Local>,
+    lang_id: &str,
+) -> HoverMessageTimeInfo {
+    use chrono::{Datelike, Timelike};
+
+    let is_zh = lang_id.starts_with("zh");
+    let raw_unix = meta.map(|m| m.timestamp_unix).filter(|&v| v > 0);
+    let primary_time = if let Some(ts) = raw_unix {
+        let dt_utc = if ts >= 10_000_000_000 {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ts)
+        } else {
+            chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0)
+        };
+        if let Some(dt) = dt_utc.map(|d| d.with_timezone(&chrono::Local)) {
+            let dt_date = dt.date_naive();
+            let now_date = now_local.date_naive();
+            let hh = dt.hour();
+            let mm = dt.minute();
+            if dt_date == now_date {
+                if is_zh {
+                    format!("今天 {:02}:{:02}", hh, mm)
+                } else {
+                    format!("Today {:02}:{:02}", hh, mm)
+                }
+            } else if now_date.pred_opt() == Some(dt_date) {
+                if is_zh {
+                    format!("昨天 {:02}:{:02}", hh, mm)
+                } else {
+                    format!("Yesterday {:02}:{:02}", hh, mm)
+                }
+            } else if dt_date.year() == now_date.year() {
+                if is_zh {
+                    format!("{}月{}日 {:02}:{:02}", dt.month(), dt.day(), hh, mm)
+                } else {
+                    format!(
+                        "{} {}, {:02}:{:02}",
+                        en_short_month_name(dt.month()),
+                        dt.day(),
+                        hh,
+                        mm
+                    )
+                }
+            } else if is_zh {
+                format!(
+                    "{}/{:02}/{:02} {:02}:{:02}",
+                    dt.year(),
+                    dt.month(),
+                    dt.day(),
+                    hh,
+                    mm
+                )
+            } else {
+                format!(
+                    "{}-{:02}-{:02} {:02}:{:02}",
+                    dt.year(),
+                    dt.month(),
+                    dt.day(),
+                    hh,
+                    mm
+                )
+            }
+        } else {
+            msg.timestamp.trim().to_string()
+        }
+    } else {
+        msg.timestamp.trim().to_string()
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    let is_failed = is_outgoing && msg.delivery_status == DeliveryStatus::Failed;
+    if is_outgoing && !msg.is_local_only() {
+        let status_txt = match msg.delivery_status {
+            DeliveryStatus::Sending => tr_str(lang_id, "发送中", "Sending"),
+            DeliveryStatus::Sent => tr_str(lang_id, "已发送", "Sent"),
+            DeliveryStatus::Read => tr_str(lang_id, "已读", "Read"),
+            DeliveryStatus::Failed => tr_str(lang_id, "发送失败", "Failed"),
+        };
+        parts.push(status_txt.to_string());
+    }
+
+    let is_edited = matches!(
+        msg.content,
+        MessageContent::Text {
+            is_edited: true,
+            ..
+        }
+    ) || meta.and_then(|m| m.edit_date.as_ref()).is_some();
+    if is_edited {
+        let edit_clock = meta
+            .and_then(|m| m.edit_date.as_deref())
+            .map(str::trim)
+            .filter(|s| s.contains(':'));
+        let edit_txt = match edit_clock {
+            Some(clock) if is_zh => format!("已编辑 {clock}"),
+            Some(clock) => format!("Edited {clock}"),
+            None if is_zh => "已编辑".to_string(),
+            None => "Edited".to_string(),
+        };
+        parts.push(edit_txt);
+    }
+
+    if let Some(vc) = meta.and_then(|m| m.views_count) {
+        if is_zh {
+            parts.push(format!("{} 次浏览", format_view_count(vc)));
+        } else {
+            parts.push(format!("{} views", format_view_count(vc)));
+        }
+    }
+
+    if meta.is_some_and(|m| m.is_silent) {
+        parts.push(tr_str(lang_id, "静音", "Silent").to_string());
+    }
+
+    let secondary_meta = (!parts.is_empty()).then(|| parts.join(" · "));
+    HoverMessageTimeInfo {
+        primary_time,
+        secondary_meta,
+        is_failed,
+    }
+}
 
 /// Single-source-of-truth error drawer button label (`"Show error"` / `"Hide error"`).
 pub fn openbot_error_drawer_btn_label(expanded: bool, lang_id: &str) -> &'static str {
@@ -97,6 +257,7 @@ pub struct OpenBotBubbleLayoutSnapshot {
     pub actions_beside: bool,
     pub actions_opacity_rest: f32,
     pub time_opacity_rest: f32,
+    pub time_opacity_hover: f32,
     pub actions_opacity_hover: f32,
     pub structured_error_quarantined: bool,
     pub contains_raw_json_wall: bool,
@@ -161,6 +322,7 @@ pub fn compute_openbot_bubble_layout(
         actions_beside: palette.is_apple_style(),
         actions_opacity_rest: 0.0,
         time_opacity_rest: 0.0,
+        time_opacity_hover: 1.0,
         actions_opacity_hover: 1.0,
         structured_error_quarantined,
         contains_raw_json_wall,
@@ -2151,15 +2313,7 @@ pub fn render_message_row_openbot<V: 'static>(
                             )
                         })
                         .child(sender_name),
-                )
-                .when(is_row_hovered && !msg.timestamp.is_empty(), |row| {
-                    row.child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(ob.text_dim())
-                            .child(msg.timestamp.clone()),
-                    )
-                }),
+                ),
         );
     }
 
@@ -2178,8 +2332,8 @@ pub fn render_message_row_openbot<V: 'static>(
                             "msg-act-{}-{}",
                             id_suffix, msg_id
                         )))
-                        .w(px(24.0))
-                        .h(px(24.0))
+                        .w(px(22.0))
+                        .h(px(22.0))
                         .rounded(px(6.0))
                         .hover(move |s| s.bg(hover_bg))
                         .cursor_pointer()
@@ -2201,29 +2355,27 @@ pub fn render_message_row_openbot<V: 'static>(
                 .flex_row()
                 .items_center()
                 .flex_shrink_0()
-                .gap(px(2.0))
-                .when(!is_outgoing, |el| el.pl(px(6.0)))
-                .when(is_outgoing, |el| el.pr(px(6.0)));
+                .gap(px(2.0));
 
             if !msg.is_local_only() {
                 action_row = action_row
                     .child(make_btn(
                         "react",
                         OpenBotStageIcon::Smile,
-                        16.0,
+                        15.0,
                         BubbleUiAction::ToggleReactionPicker(msg_id),
                     ))
                     .child(make_btn(
                         "reply",
                         OpenBotStageIcon::Reply,
-                        16.0,
+                        15.0,
                         BubbleUiAction::Context(ContextMenuAction::Reply(msg_id)),
                     ))
                     .child(
                         div()
                             .id(SharedString::from(format!("msg-act-more-{}", msg_id)))
-                            .w(px(24.0))
-                            .h(px(24.0))
+                            .w(px(22.0))
+                            .h(px(22.0))
                             .rounded(px(6.0))
                             .hover(move |s| s.bg(hover_bg))
                             .cursor_pointer()
@@ -2243,7 +2395,7 @@ pub fn render_message_row_openbot<V: 'static>(
                             )
                             .child(openbot_stage_icon(
                                 OpenBotStageIcon::MoreHorizontal,
-                                16.0,
+                                15.0,
                                 icon_c,
                             )),
                     );
@@ -2252,17 +2404,119 @@ pub fn render_message_row_openbot<V: 'static>(
                     .child(make_btn(
                         "copy",
                         OpenBotStageIcon::Copy,
-                        15.0,
+                        14.0,
                         BubbleUiAction::CopyMessageText(msg_id),
                     ))
                     .child(make_btn(
                         "reply",
                         OpenBotStageIcon::Reply,
-                        16.0,
+                        15.0,
                         BubbleUiAction::Context(ContextMenuAction::Reply(msg_id)),
                     ));
             }
-            Some(action_row.into_any_element())
+
+            let hover_time = format_message_hover_time_info(
+                msg,
+                meta,
+                is_outgoing,
+                chrono::Local::now(),
+                lang_id,
+            );
+            let delivery_icon_el: Option<AnyElement> = (is_outgoing && !msg.is_local_only())
+                .then(|| {
+                    let (icon, tint) = match msg.delivery_status {
+                        DeliveryStatus::Sending => (IconName::ClockSending, palette.text_secondary),
+                        DeliveryStatus::Sent => (IconName::CheckSingle, palette.text_secondary),
+                        DeliveryStatus::Read => (IconName::CheckDouble, palette.accent),
+                        DeliveryStatus::Failed => (IconName::Close, 0xFF453A),
+                    };
+                    tg_icon(icon, 11.0, tint).into_any_element()
+                });
+            let hover_time_el: Option<AnyElement> = (!hover_time.is_empty()).then(|| {
+                let secondary_color = if hover_time.is_failed {
+                    ob.danger()
+                } else {
+                    ob.text_dim()
+                };
+                let split_secondary = hover_time
+                    .secondary_meta
+                    .as_deref()
+                    .is_some_and(|s| s.contains(" · "))
+                    && !hover_time.primary_time.is_empty();
+                let inline_secondary = if split_secondary {
+                    None
+                } else {
+                    hover_time.secondary_meta.clone()
+                };
+                let stacked_secondary = if split_secondary {
+                    hover_time.secondary_meta.clone()
+                } else {
+                    None
+                };
+                div()
+                    .id(SharedString::from(format!("message-hover-time-{}", msg_id)))
+                    .flex()
+                    .flex_col()
+                    .when(!is_outgoing, |el| el.items_start())
+                    .when(is_outgoing, |el| el.items_end())
+                    .px(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.5))
+                            .whitespace_nowrap()
+                            .when_some(delivery_icon_el, |row, ic| row.child(ic))
+                            .when(!hover_time.primary_time.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .line_height(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ob.text_muted())
+                                        .child(hover_time.primary_time.clone()),
+                                )
+                            })
+                            .when_some(inline_secondary, |row, sec| {
+                                let txt = if hover_time.primary_time.is_empty() {
+                                    sec
+                                } else {
+                                    format!("· {sec}")
+                                };
+                                row.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .line_height(px(13.0))
+                                        .text_color(secondary_color)
+                                        .child(txt),
+                                )
+                            }),
+                    )
+                    .when_some(stacked_secondary, |col, sec| {
+                        col.child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(px(10.0))
+                                .line_height(px(12.0))
+                                .text_color(secondary_color)
+                                .child(sec),
+                        )
+                    })
+                    .into_any_element()
+            });
+
+            let hover_dock = div()
+                .id(SharedString::from(format!("message-hover-dock-{}", msg_id)))
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .pb(px(2.0))
+                .gap(px(1.0))
+                .when(!is_outgoing, |el| el.items_start().pl(px(8.0)))
+                .when(is_outgoing, |el| el.items_end().pr(px(8.0)))
+                .child(action_row)
+                .when_some(hover_time_el, |col, time_row| col.child(time_row));
+            Some(hover_dock.into_any_element())
         } else {
             None
         };
@@ -2271,7 +2525,7 @@ pub fn render_message_row_openbot<V: 'static>(
             .id(SharedString::from(format!("message-shell-{}", msg_id)))
             .flex()
             .flex_row()
-            .items_center()
+            .items_end()
             .when(is_outgoing, |el| el.justify_end())
             .when(!is_outgoing, |el| el.justify_start());
         if is_outgoing {
@@ -5059,5 +5313,145 @@ mod tests {
             compute_media_definite_widths(&text, None, false, true, 12.0, 520.0),
             None
         );
+    }
+
+    #[std::prelude::v1::test]
+    fn hover_message_time_info_formats_localized_dates_delivery_and_fallbacks() {
+        use chrono::TimeZone;
+
+        let now_local = chrono::Local
+            .with_ymd_and_hms(2026, 12, 7, 15, 30, 0)
+            .single()
+            .expect("valid local datetime");
+
+        let make_msg = |direction: MessageDirection,
+                        status: DeliveryStatus,
+                        timestamp: &str,
+                        is_edited: bool| MessageItemModel {
+            id: 77,
+            sender_id: 1,
+            sender_name: "Me".to_string(),
+            avatar_initials: "ME".to_string(),
+            avatar_color: 0x0A84FF,
+            direction,
+            timestamp: timestamp.to_string(),
+            delivery_status: status,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::Text {
+                text: "Hello".to_string(),
+                is_edited,
+            },
+            bot_keyboard: None,
+            is_pinned: false,
+        };
+
+        // 1. Today incoming with Unix seconds -> "今天 HH:MM" / "Today HH:MM"
+        let today_dt = chrono::Local
+            .with_ymd_and_hms(2026, 12, 7, 9, 5, 0)
+            .single()
+            .unwrap();
+        let mut meta_today = MessageRichMeta::default();
+        meta_today.timestamp_unix = today_dt.timestamp();
+        let incoming = make_msg(MessageDirection::Incoming, DeliveryStatus::Read, "09:05", false);
+        let zh_today =
+            format_message_hover_time_info(&incoming, Some(&meta_today), false, now_local, "zh-CN");
+        assert_eq!(zh_today.primary_time, "今天 09:05");
+        assert_eq!(zh_today.secondary_meta, None);
+        assert!(!zh_today.is_failed);
+        let en_today =
+            format_message_hover_time_info(&incoming, Some(&meta_today), false, now_local, "en");
+        assert_eq!(en_today.primary_time, "Today 09:05");
+        assert_eq!(en_today.secondary_meta, None);
+
+        // 2. Yesterday outgoing with Unix milliseconds + Read + Edited clock
+        let yesterday_dt = chrono::Local
+            .with_ymd_and_hms(2026, 12, 6, 21, 30, 0)
+            .single()
+            .unwrap();
+        let mut meta_yest = MessageRichMeta::default();
+        meta_yest.timestamp_unix = yesterday_dt.timestamp_millis();
+        meta_yest.edit_date = Some("21:35".to_string());
+        let outgoing_read =
+            make_msg(MessageDirection::Outgoing, DeliveryStatus::Read, "21:30", true);
+        let zh_yest = format_message_hover_time_info(
+            &outgoing_read,
+            Some(&meta_yest),
+            true,
+            now_local,
+            "zh-CN",
+        );
+        assert_eq!(zh_yest.primary_time, "昨天 21:30");
+        assert_eq!(
+            zh_yest.secondary_meta.as_deref(),
+            Some("已读 · 已编辑 21:35")
+        );
+        let en_yest =
+            format_message_hover_time_info(&outgoing_read, Some(&meta_yest), true, now_local, "en");
+        assert_eq!(en_yest.primary_time, "Yesterday 21:30");
+        assert_eq!(
+            en_yest.secondary_meta.as_deref(),
+            Some("Read · Edited 21:35")
+        );
+
+        // 3. Same-year earlier date + views count
+        let same_yr_dt = chrono::Local
+            .with_ymd_and_hms(2026, 11, 5, 14, 20, 0)
+            .single()
+            .unwrap();
+        let mut meta_same_yr = MessageRichMeta::default();
+        meta_same_yr.timestamp_unix = same_yr_dt.timestamp();
+        meta_same_yr.views_count = Some(1500);
+        let zh_same_yr = format_message_hover_time_info(
+            &incoming,
+            Some(&meta_same_yr),
+            false,
+            now_local,
+            "zh-CN",
+        );
+        assert_eq!(zh_same_yr.primary_time, "11月5日 14:20");
+        assert_eq!(zh_same_yr.secondary_meta.as_deref(), Some("1.5K 次浏览"));
+        let en_same_yr = format_message_hover_time_info(
+            &incoming,
+            Some(&meta_same_yr),
+            false,
+            now_local,
+            "en",
+        );
+        assert_eq!(en_same_yr.primary_time, "Nov 5, 14:20");
+        assert_eq!(en_same_yr.secondary_meta.as_deref(), Some("1.5K views"));
+
+        // 4. Previous year date
+        let prev_yr_dt = chrono::Local
+            .with_ymd_and_hms(2025, 3, 9, 8, 4, 0)
+            .single()
+            .unwrap();
+        let mut meta_prev_yr = MessageRichMeta::default();
+        meta_prev_yr.timestamp_unix = prev_yr_dt.timestamp();
+        let zh_prev_yr = format_message_hover_time_info(
+            &incoming,
+            Some(&meta_prev_yr),
+            false,
+            now_local,
+            "zh-CN",
+        );
+        assert_eq!(zh_prev_yr.primary_time, "2025/03/09 08:04");
+        let en_prev_yr = format_message_hover_time_info(
+            &incoming,
+            Some(&meta_prev_yr),
+            false,
+            now_local,
+            "en",
+        );
+        assert_eq!(en_prev_yr.primary_time, "2025-03-09 08:04");
+
+        // 5. Fallback to msg.timestamp when meta is absent + Failed status flag
+        let failed_out =
+            make_msg(MessageDirection::Outgoing, DeliveryStatus::Failed, "09:18", false);
+        let fallback_info =
+            format_message_hover_time_info(&failed_out, None, true, now_local, "zh-CN");
+        assert_eq!(fallback_info.primary_time, "09:18");
+        assert_eq!(fallback_info.secondary_meta.as_deref(), Some("发送失败"));
+        assert!(fallback_info.is_failed);
     }
 }

@@ -7976,6 +7976,7 @@ impl AppShell {
                 fallback_anchor,
                 now_ms,
             );
+            st.message_meta.entry(local_id).or_default().timestamp_unix = now_ms / 1000;
             st.insert_local_main_chat_message(chat_id, model.clone());
             st_cx.notify();
             anchor_pair

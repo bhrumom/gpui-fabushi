@@ -2640,7 +2640,11 @@ impl AppShell {
                 local_wav_path.clone(),
             );
         }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ts =
+            crate::views::app_shell::shell_truth::format_authoritative_timestamp(Some(now_ms));
         self.stage.update(cx, |st, scx| {
+            st.message_meta.entry(msg_id).or_default().timestamp_unix = now_ms / 1000;
             st.add_message(MessageItemModel {
                 id: msg_id,
                 sender_id: my_id,
@@ -2648,7 +2652,7 @@ impl AppShell {
                 avatar_color: peer_avatar_color(my_id),
                 sender_name: sender,
                 direction: MessageDirection::Outgoing,
-                timestamp: String::new(),
+                timestamp: now_ts,
                 delivery_status: DeliveryStatus::Sending,
                 reply_to: None,
                 reactions: Vec::new(),

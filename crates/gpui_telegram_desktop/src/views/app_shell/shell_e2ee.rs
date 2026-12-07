@@ -1408,6 +1408,8 @@ impl AppShell {
         };
         self.stage.update(cx, |st, scx| {
             if st.active_chat_id == Some(chat_id) {
+                st.message_meta.entry(msg_id).or_default().timestamp_unix =
+                    chrono::Utc::now().timestamp();
                 st.add_message(optimistic);
                 scx.notify();
             }

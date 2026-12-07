@@ -156,8 +156,10 @@ impl AppShell {
         }
 
         self.stage.update(cx, |st, st_cx| {
+            let meta = st.message_meta.entry(msg_id).or_default();
+            meta.timestamp_unix = chrono::Utc::now().timestamp();
             if !rich_entities.is_empty() {
-                st.message_meta.entry(msg_id).or_default().entities = rich_entities;
+                meta.entities = rich_entities;
             }
             st.add_message(MessageItemModel {
                 id: msg_id,

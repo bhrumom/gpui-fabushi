@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.7.2",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.7.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "重新设计 AI 聊天输入框与模型选择器布局：将 AI 对话输入区升级为统一双层卡片，顶部 100% 完整宽度专用于文本输入，底部紧凑工具栏左侧整合附件「+」、紧凑小程序菜单与自适应截断的模型/推理强度选择器（`#cmp-toolbar-row`），彻底解决窄屏或开启右侧小程序分栏时模型选择器挤占输入区的问题；同时将模型选择弹窗精准对齐至底部左侧选择器正上方。",
+            "全面支持消息悬浮时间与发送状态信息显示：将鼠标移至任意消息（单聊/群聊、收发双方、文字/语音/图片/文件及连续分组消息）上时，气泡旁操作栏同步无抖动展示本地化发送日期与时间（`今天 HH:MM`、`昨天 HH:MM`、`M月D日 HH:MM`、`YYYY/MM/DD HH:MM`）以及送达状态（发送中/已发送/已读/发送失败）、已编辑时间与浏览量等元信息。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复发送语音消息、文本消息、E2EE 加密消息、流式机器人回复及群聊机器人回复在本地乐观渲染阶段缺失时间戳或 `timestamp_unix` 的问题，并修复历史记录刷新合并元数据时的 `timestamp_unix` 覆盖丢失问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "Redesigned the AI chat composer and model selector into a unified two-tier card: the upper row dedicates 100% of the composer width to unobstructed typing, while the compact bottom toolbar (`#cmp-toolbar-row`) neatly groups `+` attachments, the inline bot menu pill, and a shrink-safe provider/model + reasoning-effort chip on the left alongside voice and send actions on the right — eliminating cramped input fields in split-screen Mini App viewports and aligning the model picker popover directly above the bottom-left selector.",
+            "Added zero-jitter hover timestamp and delivery metadata across every message bubble (1:1 DM and group chats, incoming and outgoing, grouped messages, text, voice, media, and cards): hovering any message now reveals localized sent date & time (`Today HH:MM`, `Yesterday HH:MM`, `Mon D, HH:MM`, `YYYY-MM-DD HH:MM`) together with delivery status (`Sending`/`Sent`/`Read`/`Failed`), edit time, and view counts."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed missing optimistic timestamps and `timestamp_unix` metadata on newly sent voice, text, E2EE, inline-bot, streaming bot reply, and group bot messages, and preserved authoritative `timestamp_unix` when reconciling historical message metadata."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.7.1",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.7.1",

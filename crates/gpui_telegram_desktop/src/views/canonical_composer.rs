@@ -2221,6 +2221,15 @@ impl Render for CanonicalComposer {
                     let label = self.bot_menu_controls.text.clone();
                     self.bot_menu_controls.refresh(label, should_be_small);
                 }
+                let model_selector_active =
+                    !self.is_compose_isolated && self.model_selector_visible;
+                let composer_toolbar_layout =
+                    crate::views::composer::composer_ui::compute_composer_toolbar_layout(
+                        model_selector_active,
+                        !cmp_strip_layout.compact || self.wrapped_expanded_sticky,
+                        is_apple,
+                    );
+                let bot_menu_inline = composer_toolbar_layout.bot_menu_inline_in_toolbar;
                 let show_web_menu = !self.is_compose_isolated && self.bot_menu_controls.is_active;
                 let show_slash_btn = cmp_strip_layout.detached_slash_present
                     && !self.is_compose_isolated
@@ -2229,6 +2238,7 @@ impl Render for CanonicalComposer {
                     let menu_ent = self.ensure_bot_menu_entity(cx);
                     let label = self.bot_menu_controls.text.clone();
                     menu_ent.update(cx, |ctrl, _| {
+                        ctrl.is_inline_toolbar = bot_menu_inline;
                         if ctrl.is_small != should_be_small {
                             ctrl.refresh(label, should_be_small);
                         }
@@ -2246,6 +2256,7 @@ impl Render for CanonicalComposer {
                     let menu_ent = self.ensure_bot_menu_entity(cx);
                     let label = self.bot_menu_controls.text.clone();
                     menu_ent.update(cx, |ctrl, _| {
+                        ctrl.is_inline_toolbar = bot_menu_inline;
                         if ctrl.is_small != should_be_small {
                             ctrl.refresh(label, should_be_small);
                         }

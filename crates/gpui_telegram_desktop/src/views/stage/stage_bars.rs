@@ -3346,23 +3346,47 @@ pub fn render_openbot_model_picker_popover<V: 'static>(
         picker_state.clone()
     };
 
+    let a_dismiss_strip = on_action.clone();
     let card = div()
-        .id("openbot-model-picker-popover")
+        .id("openbot-model-picker-anchor-strip")
         .absolute()
+        .left_0()
+        .right_0()
         .bottom(px(10.0))
-        .right(px(20.0))
-        .child(render_openbot_provider_model_picker_card(
-            "stage-model",
-            &effective_state,
-            props.active_model,
-            props.active_effort,
-            palette,
-            lang_id,
-            cx,
-            move |this, action, cx| {
-                a_picker(this, TopBarUiAction::ModelPickerAction(action), cx);
-            },
-        ));
+        .px(px(16.0))
+        .flex()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                a_dismiss_strip(this, TopBarUiAction::ToggleModelPicker, cx);
+            }),
+        )
+        .child(
+            div()
+                .w_full()
+                .max_w(px(760.0))
+                .flex()
+                .justify_start()
+                .child(
+                    div()
+                        .id("openbot-model-picker-popover")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(render_openbot_provider_model_picker_card(
+                            "stage-model",
+                            &effective_state,
+                            props.active_model,
+                            props.active_effort,
+                            palette,
+                            lang_id,
+                            cx,
+                            move |this, action, cx| {
+                                a_picker(this, TopBarUiAction::ModelPickerAction(action), cx);
+                            },
+                        )),
+                ),
+        );
 
     div()
         .id("openbot-model-picker-backdrop")

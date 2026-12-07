@@ -3006,3 +3006,34 @@ Verified on **2026-12-06** after cleanly integrating the unified Fabushi Interna
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations; macOS/Windows/Linux release packaging verified in GitHub Actions release pipeline).
+
+
+---
+
+## Fabushi v2.7.2 AI Composer Redesign & Universal Hover Message Time Verification (2026-12-07, Append-Only)
+
+- **Scope Verified**:
+  1. **Unified Two-Tier AI Composer & Compact Model Selector Redesign (`composer_ui.rs`, `canonical_composer.rs`, `history_view_bot_menu_button.rs`, `stage_bars.rs`)**:
+     - Added `ComposerToolbarLayout` + `compute_composer_toolbar_layout` separating single-row compact 48px capsule (plain human/group single-line idle chats) from a unified two-tier AI composer card (`min_h 74px`, `radius 18px`) whenever the model selector is active or the input expands multi-line.
+     - Dedicated 100% full horizontal width of the upper tier (`#cmp-text-scroll`) to text editing; moved `+` attachments, inline compact bot menu (`is_inline_toolbar = true`, `h 26px`), and shrink-safe provider/model + inline reasoning-effort selector (`cmp-model-picker-btn`, `min_w(0)` + `flex_shrink()`) into `#cmp-toolbar-row` on the bottom-left alongside right-aligned context ring, mic, and send/live-voice actions.
+     - Re-anchored `openbot-model-picker-popover` inside a centered `max_w(760px)` bottom-left anchor strip (`openbot-model-picker-anchor-strip`) so the two-column provider/model picker opens directly above the bottom-left model chip on both narrow split-screen Mini App viewports and wide desktop windows.
+  2. **Universal Zero-Jitter Hover Message Timestamp & Sent-Status Dock (`stage_bubble.rs`, `conversation_stage.rs`, `shell_calls_rtc.rs`, `shell_ws_sync.rs`, `shell_e2ee.rs`, `shell_bot_interactive.rs`, `shell_bot_browser.rs`, `shell_group_orchestrator.rs`, `shell_truth.rs`)**:
+     - Implemented `HoverMessageTimeInfo` + `format_message_hover_time_info` rendering localized sent dates & times (`今天 HH:MM` / `Today HH:MM`, `昨天 HH:MM` / `Yesterday HH:MM`, `M月D日 HH:MM` / `Mon D, HH:MM`, `YYYY/MM/DD HH:MM` / `YYYY-MM-DD HH:MM`, with `msg.timestamp` fallback), outgoing delivery icons & statuses (`发送中`/`已发送`/`已读`/`发送失败`), edit timestamps, view counts, and silent flags.
+     - Unified hover time & action rendering inside bottom-aligned `message-hover-dock-{msg_id}` / `message-hover-time-{msg_id}` beside every Apple/OpenBot message bubble (1:1 DM & group, incoming & outgoing, grouped messages, voice, media, local bot cards) while removing the partial group-header-only hover duplicate and bumping `OPENBOT_BESIDE_ACTIONS_RESERVE_PX` to `120.0`.
+     - Fixed missing optimistic `timestamp` on outgoing voice messages (`shell_calls_rtc.rs`) and populated `timestamp_unix` across optimistic text, voice, E2EE, inline-bot, local bot card, streaming bot reply, and group bot reply paths, plus preserved `timestamp_unix` on historical metadata merges (`shell_truth.rs`).
+- **Automated Verification Results**:
+  - `crates/gpui_telegram_desktop --lib`: **246 / 246 PASS** (including `hover_message_time_info_formats_localized_dates_delivery_and_fallbacks`).
+  - `crates/gpui_telegram_desktop --test muse_apple_ui_alignment_tests`: **10 / 10 PASS** (including `ai_composer_uses_two_tier_card_while_human_idle_stays_compact_pill` and `all_apple_messages_reveal_hover_time_dock_and_voice_populates_timestamp`).
+  - `crates/gpui_telegram_desktop --test desktop_views_tests`: **18 / 18 PASS**.
+  - `crates/gpui_telegram_desktop --test openbot_context_usage_tests`: **8 / 8 PASS**.
+  - `crates/gpui_telegram_desktop --test attachment_voice_regression_tests`: **6 / 6 PASS**.
+  - `crates/gpui_telegram_desktop --test openbot_ui_fusion_tests`: **5 / 5 PASS**.
+  - `crates/gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS**.
+  - `crates/gpui_telegram_desktop --test openbot_avatar_theme_tests` (headless probes including `audit_headless_shell_layout` `d1`–`d12`): **10 / 10 headless PASS** (`throttled_window_frame_animation_loop_does_not_panic_and_repaints` requires live X11/GPU display).
+  - `crates/fabushi_app` (`cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`): **PASS** (0 errors).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.7.2` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy` `0.0.1` untouched per Redline #6; 4 `inherited/*` untouched per Redline #1), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json`.
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations).

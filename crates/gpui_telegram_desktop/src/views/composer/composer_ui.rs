@@ -748,11 +748,13 @@ fn extract_composer_inline_chip_spans(
 }
 
 pub const OPENBOT_COMPOSER_COMPACT_HEIGHT_PX: f32 = 48.0;
+pub const OPENBOT_COMPOSER_TWO_TIER_MIN_HEIGHT_PX: f32 = 74.0;
 pub const OPENBOT_COMPOSER_EXPANDED_MIN_HEIGHT_PX: f32 = 96.0;
 pub const OPENBOT_COMPOSER_EDITOR_MIN_HEIGHT_PX: f32 = 48.0;
 pub const OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX: f32 = 136.0;
 pub const OPENBOT_COMPOSER_WRAP_THRESHOLD_PX: f32 = 39.0;
 pub const OPENBOT_COMPOSER_COMPACT_RADIUS_PX: f32 = 24.0;
+pub const OPENBOT_COMPOSER_TWO_TIER_RADIUS_PX: f32 = 18.0;
 pub const OPENBOT_COMPOSER_EXPANDED_RADIUS_PX: f32 = 14.0;
 pub const OPENBOT_COMPOSER_ACTION_BTN_PX: f32 = 28.0;
 pub const OPENBOT_DICTATION_WAVEFORM_BARS: usize = 12;
@@ -1190,6 +1192,60 @@ pub fn compute_openbot_composer_strip_layout(
     }
 }
 
+/// Pure-Rust layout contract deciding whether the Apple/OpenBot composer uses a unified
+/// two-tier card (full-width text row above a dedicated bottom toolbar holding `+`, optional
+/// bot menu chip, compact model/effort selector, and right action cluster) vs. a single-row
+/// compact capsule for plain human/group single-line messages.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComposerToolbarLayout {
+    pub uses_two_tier_card: bool,
+    pub text_input_full_width: bool,
+    pub model_selector_in_toolbar_row: bool,
+    pub bot_menu_inline_in_toolbar: bool,
+    pub card_min_height_px: f32,
+    pub card_radius_px: f32,
+}
+
+pub fn compute_composer_toolbar_layout(
+    has_model_selector: bool,
+    is_expanded: bool,
+    is_apple: bool,
+) -> ComposerToolbarLayout {
+    if !is_apple {
+        return ComposerToolbarLayout {
+            uses_two_tier_card: false,
+            text_input_full_width: false,
+            model_selector_in_toolbar_row: false,
+            bot_menu_inline_in_toolbar: false,
+            card_min_height_px: 44.0,
+            card_radius_px: 14.0,
+        };
+    }
+    let uses_two_tier_card = has_model_selector || is_expanded;
+    let card_min_height_px = if is_expanded {
+        OPENBOT_COMPOSER_EXPANDED_MIN_HEIGHT_PX
+    } else if uses_two_tier_card {
+        OPENBOT_COMPOSER_TWO_TIER_MIN_HEIGHT_PX
+    } else {
+        OPENBOT_COMPOSER_COMPACT_HEIGHT_PX
+    };
+    let card_radius_px = if is_expanded {
+        OPENBOT_COMPOSER_EXPANDED_RADIUS_PX
+    } else if uses_two_tier_card {
+        OPENBOT_COMPOSER_TWO_TIER_RADIUS_PX
+    } else {
+        OPENBOT_COMPOSER_COMPACT_RADIUS_PX
+    };
+    ComposerToolbarLayout {
+        uses_two_tier_card,
+        text_input_full_width: uses_two_tier_card,
+        model_selector_in_toolbar_row: has_model_selector,
+        bot_menu_inline_in_toolbar: uses_two_tier_card,
+        card_min_height_px,
+        card_radius_px,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_text_input_strip_openbot<V: 'static>(
     text: &str,
@@ -1470,16 +1526,12 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
     };
 
     if is_apple {
-        let pill_radius = if is_expanded {
-            OPENBOT_COMPOSER_EXPANDED_RADIUS_PX
-        } else {
-            OPENBOT_COMPOSER_COMPACT_RADIUS_PX
-        };
-        let pill_min_h = if is_expanded {
-            OPENBOT_COMPOSER_EXPANDED_MIN_HEIGHT_PX
-        } else {
-            OPENBOT_COMPOSER_COMPACT_HEIGHT_PX
-        };
+        let has_visible_model_selector = model_selector.is_some_and(|m| m.visible);
+        let toolbar_layout =
+            compute_composer_toolbar_layout(has_visible_model_selector, is_expanded, is_apple);
+        let use_two_tier = toolbar_layout.uses_two_tier_card;
+        let pill_radius = toolbar_layout.card_radius_px;
+        let pill_min_h = toolbar_layout.card_min_height_px;
         let pill_border: Rgba = if is_focused {
             ob.text_dim()
         } else {
@@ -1627,27 +1679,54 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
             let bg_norm: Rgba = if m.picker_open {
                 ob.bg_control_active()
             } else {
-                Rgba::default()
+                ob.bg_control()
             };
-            let bg_hov = if m.picker_open {
+            let bg_hov: Rgba = if m.picker_open {
                 ob.bg_control_active()
             } else {
-                hover_bg
+                ob.bg_control_hover()
+            };
+            let border_col: Rgba = if m.picker_open {
+                ob.border_strong_hairline()
+            } else {
+                ob.border_hairline()
             };
             let a_m = a_model.clone();
             let unconnected = !m.provider_connected && m.model_label.trim().is_empty();
+            let icon_tint = if m.picker_open {
+                ob.text_primary()
+            } else if !unconnected {
+                ob.text_secondary()
+            } else {
+                ob.text_dim()
+            };
+            let model_icon_el: AnyElement = if !unconnected && !m.model_label.trim().is_empty() {
+                crate::components::openbot_model_picker::render_provider_icon(
+                    crate::components::openbot_model_picker::infer_provider_icon_key_from_model(
+                        m.model_label,
+                    ),
+                    12.0,
+                    icon_tint,
+                    false,
+                )
+            } else {
+                openbot_stage_icon(OpenBotStageIcon::Sparkles, 11.5, icon_tint)
+            };
             div()
                 .id("cmp-model-picker-btn")
-                .h(px(28.0))
+                .h(px(26.0))
+                .min_w(px(0.0))
+                .flex_shrink()
                 .px(px(8.0))
                 .rounded_full()
                 .cursor_pointer()
                 .bg(bg_norm)
+                .border_1()
+                .border_color(border_col)
                 .hover(move |s| s.bg(bg_hov))
                 .flex()
                 .items_center()
                 .gap(px(4.0))
-                .flex_shrink_0()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -1659,22 +1738,16 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                         }
                     }),
                 )
-                .child(openbot_stage_icon(
-                    OpenBotStageIcon::Sparkles,
-                    12.5,
-                    if m.picker_open || !unconnected {
-                        ob.text_secondary()
-                    } else {
-                        ob.text_dim()
-                    },
-                ))
+                .child(model_icon_el)
                 .child(
                     div()
-                        .max_w(px(138.0))
+                        .min_w(px(0.0))
+                        .flex_shrink()
+                        .max_w(px(156.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_size(px(13.0))
+                        .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if m.picker_open {
                             ob.text_primary()
@@ -1686,14 +1759,12 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                 .when_some(effort, |el, eff| {
                     el.child(
                         div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded_full()
-                            .bg(ob.bg_control())
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(ob.text_muted())
-                            .child(eff),
+                            .child(format!("· {eff}")),
                     )
                 })
                 .child(openbot_stage_icon(
@@ -1702,7 +1773,7 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                     } else {
                         OpenBotStageIcon::ChevronDown
                     },
-                    11.0,
+                    10.0,
                     ob.text_dim(),
                 ))
                 .into_any_element()
@@ -1723,7 +1794,6 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
             .items_center()
             .gap(px(4.0))
             .flex_shrink_0()
-            .when_some(model_pill_el, |cluster, pill| cluster.child(pill))
             .when_some(context_ring_el, |cluster, ring| cluster.child(ring))
             .when(has_bot_keyboard, |cluster| {
                 cluster.child(
@@ -1755,6 +1825,12 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
             .child(mic_btn)
             .child(send_btn);
 
+        let (outer_bot_menu, toolbar_bot_menu) = if toolbar_layout.bot_menu_inline_in_toolbar {
+            (None, bot_menu_view)
+        } else {
+            (bot_menu_view, None)
+        };
+
         return div()
             .w_full()
             .px(px(16.0))
@@ -1770,7 +1846,7 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                     .flex()
                     .items_end()
                     .gap(px(8.0))
-                    .when_some(bot_menu_view, |row, btn| {
+                    .when_some(outer_bot_menu, |row, btn| {
                         row.child(
                             div()
                                 .h(px(48.0))
@@ -1786,8 +1862,6 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                             .flex_1()
                             .min_w(px(0.0))
                             .min_h(px(pill_min_h))
-                            .px(px(10.0))
-                            .py(px(if is_expanded { 10.0 } else { 8.0 }))
                             .rounded(px(pill_radius))
                             .bg(ob.bg_surface())
                             .border_1()
@@ -1796,8 +1870,10 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 a_foc(this, ComposerBarAction::FocusInput, cx);
                             }));
-                        if !is_expanded {
+                        if !use_two_tier {
                             pill_base
+                                .px(px(10.0))
+                                .py(px(8.0))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -1815,34 +1891,52 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                                 .child(right_cluster)
                         } else {
                             let _ = overflow_scroll;
+                            let text_container = div()
+                                .id("cmp-text-scroll")
+                                .w_full()
+                                .min_w(px(0.0))
+                                .px(px(14.0))
+                                .pt(px(10.0))
+                                .pb(px(4.0))
+                                .overflow_hidden()
+                                .when(is_expanded, |el| {
+                                    el.min_h(px(OPENBOT_COMPOSER_EDITOR_MIN_HEIGHT_PX))
+                                        .max_h(px(OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX))
+                                        .overflow_y_scroll()
+                                        .when_some(editor_scroll.as_ref(), |sc, s| {
+                                            sc.track_scroll(&s.scroll_handle)
+                                        })
+                                })
+                                .when(!is_expanded, |el| el.min_h(px(24.0)))
+                                .child(text_el);
+                            let left_toolbar = div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(attach_btn)
+                                .when_some(toolbar_bot_menu, |bar, btn| bar.child(btn))
+                                .when_some(model_pill_el, |bar, pill| bar.child(pill));
                             pill_base
                                 .flex()
                                 .flex_col()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(2.0))
+                                .child(text_container)
                                 .child(
                                     div()
-                                        .id("cmp-text-scroll")
+                                        .id("cmp-toolbar-row")
                                         .w_full()
-                                        .min_w(px(0.0))
-                                        .min_h(px(OPENBOT_COMPOSER_EDITOR_MIN_HEIGHT_PX))
-                                        .max_h(px(OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX))
-                                        .overflow_hidden()
-                                        .overflow_y_scroll()
-                                        .when_some(editor_scroll.as_ref(), |el, s| {
-                                            el.track_scroll(&s.scroll_handle)
-                                        })
-                                        .px(px(4.0))
-                                        .py(px(2.0))
-                                        .child(text_el),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
+                                        .px(px(8.0))
+                                        .pt(px(2.0))
+                                        .pb(px(7.0))
+                                        .cursor_default()
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .child(attach_btn)
+                                        .gap(px(6.0))
+                                        .child(left_toolbar)
                                         .child(right_cluster),
                                 )
                         }

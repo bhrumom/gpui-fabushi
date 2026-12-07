@@ -2378,6 +2378,9 @@ pub fn apply_fenced_history_response_preserving_with_locals(
     for hm in &messages {
         let extracted = extract_historical_message_meta(hm);
         if let Some(existing) = stage.message_meta.get_mut(&hm.message_id) {
+            if extracted.timestamp_unix > 0 {
+                existing.timestamp_unix = extracted.timestamp_unix;
+            }
             existing.entities = extracted.entities;
             existing.grouped_id = extracted.grouped_id.or(existing.grouped_id);
             existing.is_spoiler_media = extracted.is_spoiler_media;

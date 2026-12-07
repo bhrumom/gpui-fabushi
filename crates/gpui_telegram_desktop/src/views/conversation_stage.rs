@@ -2995,6 +2995,10 @@ impl ConversationStage {
             bot_keyboard: None,
             is_pinned: false,
         };
+        let meta = self.message_meta.entry(msg_id).or_default();
+        if meta.timestamp_unix <= 0 {
+            meta.timestamp_unix = chrono::Utc::now().timestamp();
+        }
         if self.active_chat_id == Some(chat_id) {
             if let Some(pos) = self.messages.iter().rposition(|m| m.id == msg_id) {
                 self.messages[pos].content = MessageContent::Text {

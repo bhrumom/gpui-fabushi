@@ -193,3 +193,140 @@ fn miniapp_webview_extracts_live_page_text_snapshot_for_bot_awareness() {
     assert!(summary.contains("Total balance: 128.50 USDT"));
     assert!(summary.contains("@wallet_bot"));
 }
+
+#[test]
+fn bottom_left_account_popover_keeps_right_sidebar_miniapp_live_with_dismiss_passthrough() {
+    use gpui_telegram_desktop::views::app_shell::webview_occlusion::{
+        ShellNativeOcclusionContext, WindowRectPx, account_popover_rect,
+    };
+
+    let mut wv = BotAttachWebView::new();
+    wv.presentation_mode = MiniAppPresentationMode::SidePanel;
+    wv.is_open = true;
+    wv.disclaimer_accepted = true;
+    assert!(wv.allows_native_webview_keyboard_focus());
+
+    let mut occ_ctx = ShellNativeOcclusionContext::default();
+    occ_ctx
+        .anchored_popovers
+        .push(account_popover_rect(900.0, 10.0, 58.0, 240.0));
+
+    let right_sidebar = WindowRectPx::from_xywh(900.0, 44.0, 540.0, 856.0);
+    let decision = occ_ctx.evaluate_for_surface(Some(right_sidebar), true, false);
+    wv.set_occlusion_decision(decision);
+
+    assert!(
+        !wv.external_modal_occluding,
+        "disjoint bottom-left Account Popover must NOT hide right-sidebar Mini App"
+    );
+    assert!(
+        wv.popover_dismiss_passthrough,
+        "disjoint right-sidebar Mini App must enable hitTest passthrough to dismiss popover on click"
+    );
+    assert!(
+        !wv.allows_native_webview_keyboard_focus(),
+        "WKWebView must not steal keyboard focus while popover is open"
+    );
+
+    // Dismissing the popover restores normal interactive focus without ever hiding the WebView.
+    let clear_decision = ShellNativeOcclusionContext::default()
+        .evaluate_for_surface(Some(right_sidebar), true, false);
+    wv.set_occlusion_decision(clear_decision);
+    assert!(!wv.external_modal_occluding);
+    assert!(!wv.popover_dismiss_passthrough);
+    assert!(wv.allows_native_webview_keyboard_focus());
+}
+
+#[test]
+fn settings_modal_occlusion_preserves_bgra8_freeze_frame_snapshot_until_destroyed() {
+    use gpui_telegram_desktop::views::app_shell::webview_occlusion::{
+        ShellNativeOcclusionContext, WindowRectPx, bgra8_snapshot_to_render_image,
+        snapshot_matches_bounds_aspect,
+    };
+
+    let mut wv = BotAttachWebView::new();
+    wv.presentation_mode = MiniAppPresentationMode::SidePanel;
+    wv.is_open = true;
+    wv.disclaimer_accepted = true;
+
+    let mut pixels = vec![0u8; 40 * 80 * 4];
+    for px in pixels.chunks_exact_mut(4) {
+        px.copy_from_slice(&[240, 200, 160, 255]);
+    }
+    let img = bgra8_snapshot_to_render_image(40, 80, pixels)
+        .expect("valid opaque BGRA8 snapshot must construct RenderImage");
+    wv.apply_occlusion_snapshot_image(img, 40, 80);
+    assert!(wv.cached_occlusion_snapshot.is_some());
+    assert_eq!(wv.cached_occlusion_snapshot_size, Some((40, 80)));
+    assert!(!wv.snapshot_dirty);
+
+    let settings_ctx = ShellNativeOcclusionContext {
+        has_full_window_modal: true,
+        ..Default::default()
+    };
+    let right_sidebar = WindowRectPx::from_xywh(900.0, 44.0, 400.0, 800.0);
+    let decision = settings_ctx.evaluate_for_surface(Some(right_sidebar), true, false);
+    wv.set_occlusion_decision(decision);
+
+    assert!(wv.external_modal_occluding);
+    assert!(!wv.popover_dismiss_passthrough);
+    assert!(
+        wv.cached_occlusion_snapshot.is_some(),
+        "opening Settings modal must keep cached BGRA8 freeze-frame image so Mini App never black-screens"
+    );
+    assert!(snapshot_matches_bounds_aspect(
+        wv.cached_occlusion_snapshot_size,
+        Some(gpui::Bounds {
+            origin: gpui::Point {
+                x: gpui::px(900.0),
+                y: gpui::px(44.0),
+            },
+            size: gpui::Size {
+                width: gpui::px(400.0),
+                height: gpui::px(800.0),
+            },
+        }),
+    ));
+
+    // Destroying the WebView clears the cached freeze-frame cleanly.
+    wv.destroy_native_webview();
+    assert!(wv.cached_occlusion_snapshot.is_none());
+    assert!(wv.cached_occlusion_snapshot_size.is_none());
+}
+
+#[test]
+fn chat_floating_profile_and_side_panel_dropdowns_scope_occlusion_to_their_columns() {
+    use gpui_telegram_desktop::views::app_shell::webview_occlusion::{
+        ShellNativeOcclusionContext, WindowRectPx, rail_help_menu_rect, rail_more_menu_rect,
+    };
+
+    let side_rect = WindowRectPx::from_xywh(920.0, 44.0, 520.0, 856.0);
+    let chat_float_rect = WindowRectPx::from_xywh(420.0, 140.0, 380.0, 480.0);
+
+    // Chat floating profile card occludes chat floating windows, NOT the right sidebar.
+    let profile_ctx = ShellNativeOcclusionContext {
+        chat_floating_profile_open: true,
+        ..Default::default()
+    };
+    assert!(!profile_ctx.evaluate_for_surface(Some(side_rect), true, false).visually_occluded);
+    assert!(profile_ctx.evaluate_for_surface(Some(chat_float_rect), false, true).visually_occluded);
+
+    // Right sidebar dropdown occludes docked right sidebar, NOT chat floating windows.
+    let sp_drop_ctx = ShellNativeOcclusionContext {
+        side_panel_dropdown_open: true,
+        ..Default::default()
+    };
+    assert!(sp_drop_ctx.evaluate_for_surface(Some(side_rect), true, false).visually_occluded);
+    assert!(!sp_drop_ctx.evaluate_for_surface(Some(chat_float_rect), false, true).visually_occluded);
+
+    // Left rail More/Help popovers keep both right sidebar and right-of-rail chat floating windows live.
+    let rail_ctx = ShellNativeOcclusionContext {
+        anchored_popovers: vec![rail_more_menu_rect(900.0, 58.0), rail_help_menu_rect(900.0)],
+        ..Default::default()
+    };
+    let sp_dec = rail_ctx.evaluate_for_surface(Some(side_rect), true, false);
+    assert!(!sp_dec.visually_occluded && sp_dec.popover_dismiss_passthrough);
+    let fl_dec = rail_ctx.evaluate_for_surface(Some(chat_float_rect), false, true);
+    assert!(!fl_dec.visually_occluded && fl_dec.popover_dismiss_passthrough);
+}
+

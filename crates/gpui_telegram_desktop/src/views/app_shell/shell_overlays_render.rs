@@ -242,16 +242,86 @@ impl AppShell {
         fullscreen_occluded_layer(overlay)
     }
 
-    /// Returns `true` when any modal, overlay, non-Chats workspace panel, or sidebar modal
-    /// sits above the Mini App overlay and therefore occludes its native `WKWebView`.
-    pub fn has_miniapp_top_modal(&self, cx: &App) -> bool {
-        let sidebar_modal_open = {
-            let sb = self.sidebar.read(cx);
-            sb.is_contacts_modal_open
-                || sb.active_creation_modal.is_some()
-                || sb.is_account_popover_open
+    /// Builds the per-frame spatial occlusion context distinguishing full-window dimmed/opaque
+    /// modals (which yield native `WKWebView` Z-order to a BGRA8 freeze-frame snapshot) from
+    /// non-dimming anchored popovers (bottom-left Account Popover, left PageRail More/Help menus)
+    /// that only occlude surfaces whose window bounds they actually intersect.
+    pub fn build_native_occlusion_context(
+        &self,
+        vp_h: f32,
+        include_legacy_miniapp_sheet: bool,
+        cx: &App,
+    ) -> crate::views::app_shell::webview_occlusion::ShellNativeOcclusionContext {
+        use crate::views::app_shell::webview_occlusion::{
+            ShellNativeOcclusionContext, account_popover_rect, rail_help_menu_rect,
+            rail_more_menu_rect,
         };
-        self.miniapps.pending_miniapp_confirm.is_some()
+        let pal = self.theme_state.palette;
+        let (
+            contacts_open,
+            creation_modal_open,
+            account_popover_open,
+            sidebar_collapsed,
+            is_apple_compose_mode,
+        ) = {
+            let sb = self.sidebar.read(cx);
+            (
+                sb.is_contacts_modal_open,
+                sb.active_creation_modal.is_some(),
+                sb.is_account_popover_open,
+                sb.is_collapsed,
+                pal.is_apple_style() && sb.is_plus_menu_open,
+            )
+        };
+        let effective_vp_h = if vp_h > 0.0 { vp_h } else { 800.0 };
+        let (rail_more_open, rail_help_open, rail_more_left) = {
+            let rail = self.apple_sidebar.read(cx);
+            (
+                rail.more_menu_open,
+                rail.help_menu_open,
+                rail.compute_layout(effective_vp_h).more_menu_left_px,
+            )
+        };
+        let bot_identity_edit_modal_open = {
+            let insp = self.inspector.read(cx);
+            insp.is_open
+                && insp.avatar_editor_open
+                && insp.profile.is_bot
+                && insp.profile.is_viewer_owner
+                && insp.active_fabushi_bot.is_some()
+        };
+        let chat_floating_profile_open = !is_apple_compose_mode
+            && self.stage.read(cx).profile_popover_open
+            && {
+                let insp = self.inspector.read(cx);
+                insp.floating_card_mode && insp.is_open
+            };
+        let legacy_modal_sheet_open = include_legacy_miniapp_sheet
+            && !self.miniapps.is_miniapp_minimized
+            && self.miniapps.miniapp_overlay.as_ref().is_some_and(|ov| {
+                let r = ov.read(cx);
+                r.presentation_mode == MiniAppPresentationMode::ModalSheet && r.is_open
+            });
+
+        let has_full_window_modal = !self.is_authenticated
+            || contacts_open
+            || creation_modal_open
+            || self.main_menu_drawer.read(cx).is_open
+            || self.downloads_manager.read(cx).is_open
+            || self.modal_container.read(cx).is_modal_active()
+            || self.is_publish_review_modal_active(cx)
+            || bot_identity_edit_modal_open
+            || self.global_search_modal.is_some()
+            || self.usage_dialog.is_some()
+            || self.command_palette.is_some()
+            || self.channel_create_dialog.is_some()
+            || self.overlays.whats_new.open
+            || self.overlays.is_passcode_locked
+            || self.rtc_talk.talk_mode_overlay.is_some()
+            || self.overlays.media_viewer_overlay.is_some()
+            || self.overlays.iv_viewer_overlay.is_some()
+            || self.overlays.computer_overlay.is_some()
+            || self.miniapps.pending_miniapp_confirm.is_some()
             || self.miniapps.pending_fapp_permission_diff.is_some()
             || self.miniapps.miniapp_tos_modal_open
             || self
@@ -264,60 +334,128 @@ impl AppShell {
                 .create_bot_box
                 .as_ref()
                 .is_some_and(|b| b.read(cx).is_visible)
-            || self.rtc_talk.talk_mode_overlay.is_some()
-            || self.overlays.media_viewer_overlay.is_some()
-            || self.overlays.iv_viewer_overlay.is_some()
-            || self.overlays.computer_overlay.is_some()
-            || self.overlays.is_passcode_locked
+            || legacy_modal_sheet_open
             || matches!(
                 self.active_panel,
                 ActiveWorkspacePanel::Calls
                     | ActiveWorkspacePanel::TaskCenter
                     | ActiveWorkspacePanel::McpTools
                     | ActiveWorkspacePanel::Settings
-            )
-            || self.is_publish_review_modal_active(cx)
-            || sidebar_modal_open
-            || self.modal_container.read(cx).is_modal_active()
+            );
+
+        let mut anchored_popovers = Vec::new();
+        if account_popover_open {
+            let bottom_px = if sidebar_collapsed {
+                pal.scaled_px(52.0)
+            } else {
+                pal.scaled_px(58.0)
+            };
+            anchored_popovers.push(account_popover_rect(
+                effective_vp_h,
+                pal.scaled_px(10.0),
+                bottom_px,
+                pal.scaled_px(240.0),
+            ));
+        }
+        if rail_more_open {
+            anchored_popovers.push(rail_more_menu_rect(effective_vp_h, rail_more_left));
+        }
+        if rail_help_open {
+            anchored_popovers.push(rail_help_menu_rect(effective_vp_h));
+        }
+
+        let side_panel_dropdown_open = self.bot_fusion.side_panel.add_menu_open
+            || self.bot_fusion.side_panel.more_menu_open
+            || self.bot_fusion.side_panel.browser_page_menu_open;
+
+        ShellNativeOcclusionContext {
+            has_full_window_modal,
+            anchored_popovers,
+            side_panel_dropdown_open,
+            chat_floating_profile_open,
+        }
+    }
+
+    /// Returns `true` when any modal, overlay, non-Chats workspace panel, or sidebar popover
+    /// sits above Mini Apps and therefore blocks native `WKWebView` keyboard focus ownership.
+    pub fn has_miniapp_top_modal(&self, cx: &App) -> bool {
+        let ctx = self.build_native_occlusion_context(800.0, false, cx);
+        ctx.has_full_window_modal || ctx.has_any_anchored_popover()
     }
 
     /// Renders the minimized MiniApp pill, open MiniApp host sheet, confirmation/ToS modals,
-    /// `BotProfileBox`, and NL Bot creator modal.
+    /// `BotProfileBox`, and NL Bot creator modal (using fallback layout rects).
     pub fn render_miniapp_overlays(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let occ_with_sheet = self.build_native_occlusion_context(800.0, true, cx);
+        let occ_without_sheet = self.build_native_occlusion_context(800.0, false, cx);
+        self.render_miniapp_overlays_with_layout(
+            &occ_with_sheet,
+            &occ_without_sheet,
+            None,
+            None,
+            cx,
+        )
+    }
+
+    /// Renders the minimized MiniApp pill, open MiniApp host sheet, confirmation/ToS modals,
+    /// `BotProfileBox`, and NL Bot creator modal while evaluating per-surface spatial occlusion
+    /// against `side_panel_rect` and `chat_col_rect`.
+    pub fn render_miniapp_overlays_with_layout(
+        &self,
+        occ_ctx_with_sheet: &crate::views::app_shell::webview_occlusion::ShellNativeOcclusionContext,
+        occ_ctx_for_sheet: &crate::views::app_shell::webview_occlusion::ShellNativeOcclusionContext,
+        side_panel_rect: Option<crate::views::app_shell::webview_occlusion::WindowRectPx>,
+        chat_col_rect: Option<crate::views::app_shell::webview_occlusion::WindowRectPx>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        use crate::views::app_shell::webview_occlusion::WindowRectPx;
         let mut layers = Vec::new();
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id();
 
-        let has_top_modal = self.has_miniapp_top_modal(cx);
         let active_chat_id = self.stage.read(cx).active_chat_id;
         let side_panel_visible = self.active_panel == ActiveWorkspacePanel::Chats
             && self.bot_fusion.side_panel.state.open
             && !(self.bot_fusion.side_panel.state.maximized
                 && self.bot_fusion.side_panel.full_view_showing_bot);
 
-        // 1. Sync docked right-sidebar MiniApp tabs: hide native WKWebViews for inactive/occluded tabs.
+        // 1. Sync docked right-sidebar MiniApp tabs with per-surface spatial occlusion:
+        //    disjoint popovers (e.g. bottom-left Account Popover) keep the live WKWebView visible
+        //    with click-to-dismiss passthrough instead of black-screening; full-window modals
+        //    (e.g. Settings) hide the native WKWebView while GPUI paints its BGRA8 freeze-frame.
         for tab in &self.bot_fusion.side_panel.miniapp_tabs {
+            let (cur_occ, cur_pass, cur_vis, ai_ctrl, disc_ok, last_bounds) = {
+                let r = tab.webview.read(cx);
+                (
+                    r.external_modal_occluding,
+                    r.popover_dismiss_passthrough,
+                    r.is_native_webview_visible(),
+                    r.control_mode == MiniAppControlMode::AiControlling,
+                    r.disclaimer_accepted,
+                    r.last_canvas_bounds,
+                )
+            };
+            let surface_rect = last_bounds
+                .map(WindowRectPx::from_bounds)
+                .filter(WindowRectPx::is_valid)
+                .or(side_panel_rect);
+            let decision = occ_ctx_with_sheet.evaluate_for_surface(surface_rect, true, false);
             let is_active_tab = side_panel_visible
-                && !has_top_modal
+                && !decision.visually_occluded
                 && self
                     .bot_fusion
                     .side_panel
                     .active_miniapp_tab_id
                     .as_deref()
                     == Some(tab.instance_id.as_str());
-            let (cur_occ, cur_vis, ai_ctrl, disc_ok) = {
-                let r = tab.webview.read(cx);
-                (
-                    r.external_modal_occluding,
-                    r.is_native_webview_visible(),
-                    r.control_mode == MiniAppControlMode::AiControlling,
-                    r.disclaimer_accepted,
-                )
-            };
             let should_hide = !is_active_tab;
-            if cur_occ != has_top_modal || (should_hide && cur_vis) || (should_hide && ai_ctrl) {
+            if cur_occ != decision.visually_occluded
+                || cur_pass != decision.popover_dismiss_passthrough
+                || (should_hide && cur_vis)
+                || (should_hide && ai_ctrl)
+            {
                 tab.webview.update(cx, |w, _| {
-                    w.external_modal_occluding = has_top_modal;
+                    w.set_occlusion_decision(decision);
                     if should_hide {
                         if ai_ctrl && disc_ok {
                             w.park_native_webview_for_pip();
@@ -329,27 +467,41 @@ impl AppShell {
             }
         }
 
-        // 2. Sync chat-bound floating MiniApp windows: strictly visible ONLY in `bound_chat_id`.
+        // 2. Sync chat-bound floating MiniApp windows: strictly visible ONLY in `bound_chat_id`
+        //    and evaluated spatially against open popovers/modals.
         for fw in &self.floating_tabs.windows {
             if let FloatingTabContent::MiniApp(ref tab) = fw.content {
-                let is_visible_here = self.active_panel == ActiveWorkspacePanel::Chats
-                    && active_chat_id == Some(fw.bound_chat_id)
-                    && !fw.collapsed
-                    && !has_top_modal;
-                let (cur_occ, cur_vis, ai_ctrl, disc_ok) = {
+                let (cur_occ, cur_pass, cur_vis, ai_ctrl, disc_ok, last_bounds) = {
                     let r = tab.webview.read(cx);
                     (
                         r.external_modal_occluding,
+                        r.popover_dismiss_passthrough,
                         r.is_native_webview_visible(),
                         r.control_mode == MiniAppControlMode::AiControlling,
                         r.disclaimer_accepted,
+                        r.last_canvas_bounds,
                     )
                 };
+                let fallback_rect = chat_col_rect.map(|c| {
+                    WindowRectPx::from_xywh(c.x + fw.pos_x, c.y + fw.pos_y, fw.width, fw.height)
+                });
+                let surface_rect = last_bounds
+                    .map(WindowRectPx::from_bounds)
+                    .filter(WindowRectPx::is_valid)
+                    .or(fallback_rect);
+                let decision = occ_ctx_with_sheet.evaluate_for_surface(surface_rect, false, true);
+                let is_visible_here = self.active_panel == ActiveWorkspacePanel::Chats
+                    && active_chat_id == Some(fw.bound_chat_id)
+                    && !fw.collapsed
+                    && !decision.visually_occluded;
                 let should_hide = !is_visible_here;
-                if cur_occ != has_top_modal || (should_hide && cur_vis) || (should_hide && ai_ctrl)
+                if cur_occ != decision.visually_occluded
+                    || cur_pass != decision.popover_dismiss_passthrough
+                    || (should_hide && cur_vis)
+                    || (should_hide && ai_ctrl)
                 {
                     tab.webview.update(cx, |w, _| {
-                        w.external_modal_occluding = has_top_modal;
+                        w.set_occlusion_decision(decision);
                         if should_hide {
                             if ai_ctrl && disc_ok {
                                 w.park_native_webview_for_pip();
@@ -375,6 +527,12 @@ impl AppShell {
             let ov_read = ov.read(cx);
             let effective_open = ov_read.is_open && !self.miniapps.is_miniapp_minimized;
             let is_bg_pip = ov_read.is_floating_pip && !effective_open;
+            let surface_rect = ov_read
+                .last_canvas_bounds
+                .map(WindowRectPx::from_bounds)
+                .filter(WindowRectPx::is_valid);
+            let decision = occ_ctx_for_sheet.evaluate_for_surface(surface_rect, false, false);
+            let has_top_modal = decision.visually_occluded;
             pip_live_enabled = ov_read.pip_live_preview;
             is_live_pip = is_bg_pip
                 && ov_read.pip_live_preview
@@ -383,12 +541,13 @@ impl AppShell {
             let should_hide_native =
                 (!effective_open && !is_bg_pip) || (effective_open && has_top_modal);
             let needs_park_pip = is_bg_pip && !is_live_pip && ov_read.disclaimer_accepted;
-            let needs_sync = ov_read.external_modal_occluding != has_top_modal
+            let needs_sync = ov_read.external_modal_occluding != decision.visually_occluded
+                || ov_read.popover_dismiss_passthrough != decision.popover_dismiss_passthrough
                 || (should_hide_native && ov_read.is_native_webview_visible());
             let _ = ov_read;
             if needs_sync || needs_park_pip || is_live_pip {
                 ov.update(cx, |w, _| {
-                    w.external_modal_occluding = has_top_modal;
+                    w.set_occlusion_decision(decision);
                     if should_hide_native {
                         w.hide_native_webview();
                     } else if needs_park_pip {
@@ -2527,9 +2686,11 @@ impl AppShell {
             .id("account-popover-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.sidebar.update(cx, |s, scx| {
                         s.is_account_popover_open = false;
                         scx.notify();

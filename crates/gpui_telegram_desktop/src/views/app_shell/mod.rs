@@ -89,6 +89,7 @@ pub mod support_helper;
 pub mod support_preload;
 pub mod support_templates;
 pub mod themes;
+pub mod webview_occlusion;
 pub mod window_adaptive;
 pub mod window_chat_preview;
 pub mod window_chat_switch_process;

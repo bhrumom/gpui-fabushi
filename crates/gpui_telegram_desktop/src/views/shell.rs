@@ -4980,78 +4980,27 @@ impl Render for AppShell {
         let drag_passthrough = cx.has_active_drag() || self.floating_tabs.resizing_window.is_some();
         self.sync_webview_drag_passthrough(drag_passthrough, cx);
         let active_chat_for_floating = self.stage.read(cx).active_chat_id;
-        let visible_floating_browser_tabs = if self.is_authenticated
-            && self.active_panel == ActiveWorkspacePanel::Chats
-            && !modal_occluded
-        {
-            self.floating_tabs
-                .visible_browser_tab_ids_for_chat(active_chat_for_floating)
-        } else {
-            std::collections::HashSet::new()
-        };
-        let browser_occluded = modal_occluded || self.active_panel != ActiveWorkspacePanel::Browser;
         let want_side_panel_browser = self.is_authenticated
             && self.active_panel == ActiveWorkspacePanel::Chats
             && self.is_side_panel_browser_visible();
-        if let Some(ref bw) = self.browser_workspace {
-            let bw_read = bw.read(cx);
-            let want_visible =
-                self.is_authenticated && self.active_panel == ActiveWorkspacePanel::Browser;
-            let should_hide_native = modal_occluded || (!want_visible && !want_side_panel_browser);
-            let entering_occlusion_or_leaving = (!want_visible && bw_read.is_workspace_visible())
-                || (browser_occluded && !bw_read.is_externally_occluded())
-                || (browser_occluded
-                    && bw_read.active_input != crate::views::browser::ActiveBrowserInput::None);
-            let needs_fabushi_sync = match (&bw_read.local_fabushi, &self.bot_browser.local_fabushi)
-            {
-                (Some(cur), Some(host)) => !Arc::ptr_eq(cur, host),
-                (None, Some(_)) => true,
-                _ => false,
-            };
-            let needs_side_panel_sync = bw_read.is_side_panel_preview_active()
-                != want_side_panel_browser
-                || bw_read.is_side_panel_occluded() != modal_occluded;
-            let needs_floating_sync =
-                bw_read.floating_visible_tab_ids != visible_floating_browser_tabs;
-            if bw_read.is_externally_occluded() != browser_occluded
-                || bw_read.is_workspace_visible() != want_visible
-                || (should_hide_native && bw_read.is_native_webview_visible())
-                || entering_occlusion_or_leaving
-                || needs_fabushi_sync
-                || needs_side_panel_sync
-                || needs_floating_sync
-            {
-                if entering_occlusion_or_leaving {
+        if !self.is_authenticated {
+            if let Some(ref bw) = self.browser_workspace {
+                let bw_read = bw.read(cx);
+                if bw_read.is_workspace_visible()
+                    || !bw_read.is_externally_occluded()
+                    || !bw_read.is_side_panel_occluded()
+                    || bw_read.is_native_webview_visible()
+                    || !bw_read.floating_visible_tab_ids.is_empty()
+                {
                     self.ime.clear_preedit();
                     self.bot_browser.ime_preedit_input_gen = None;
-                }
-                let fabushi_opt = self.bot_browser.local_fabushi.clone();
-                let floating_tabs_set = visible_floating_browser_tabs;
-                bw.update(cx, |w, wcx| {
-                    if let Some(host) = fabushi_opt {
-                        w.set_local_fabushi(host);
-                    }
-                    if entering_occlusion_or_leaving
-                        && w.active_input != crate::views::browser::ActiveBrowserInput::None
-                    {
-                        w.set_active_input(
-                            crate::views::browser::ActiveBrowserInput::None,
-                            None,
-                            wcx,
-                        );
-                    }
-                    w.sync_floating_visible_tabs(floating_tabs_set, modal_occluded);
-                    w.sync_visibility_state(
-                        want_visible,
-                        browser_occluded,
-                        modal_occluded,
-                        want_side_panel_browser,
-                        wcx,
-                    );
-                    if should_hide_native {
+                    bw.update(cx, |w, wcx| {
+                        w.set_popover_passthrough(false);
+                        w.sync_floating_visible_tabs(std::collections::HashSet::new(), true);
+                        w.sync_visibility_state(false, true, true, false, wcx);
                         w.set_native_webview_hidden(true);
-                    }
-                });
+                    });
+                }
             }
         }
 
@@ -5682,10 +5631,150 @@ impl Render for AppShell {
                 app.notify(entity_id);
             });
         }
+        let occ_ctx_with_sheet = self.build_native_occlusion_context(effective_vp_h, true, cx);
+        let occ_ctx_for_sheet = self.build_native_occlusion_context(effective_vp_h, false, cx);
+        let side_panel_rect = crate::views::app_shell::webview_occlusion::WindowRectPx::from_xywh(
+            shell_frame.side_panel_rect.x,
+            shell_frame.side_panel_rect.y,
+            shell_frame.side_panel_rect.width,
+            shell_frame.side_panel_rect.height,
+        );
+        let side_panel_rect_opt = side_panel_rect.is_valid().then_some(side_panel_rect);
+        let chat_col_rect = crate::views::app_shell::webview_occlusion::WindowRectPx::from_xywh(
+            shell_frame.stage_column_rect.x,
+            shell_frame.stage_column_rect.y,
+            shell_frame.stage_column_rect.width,
+            shell_frame.stage_column_rect.height,
+        );
+        let chat_col_rect_opt = chat_col_rect.is_valid().then_some(chat_col_rect);
+        let full_browser_rect =
+            crate::views::app_shell::webview_occlusion::WindowRectPx::from_xywh(
+                shell_frame.canvas_card_rect.x,
+                shell_frame.canvas_card_rect.y,
+                shell_frame.canvas_card_rect.width,
+                shell_frame.canvas_card_rect.height,
+            );
+        let full_browser_rect_opt = full_browser_rect.is_valid().then_some(full_browser_rect);
+
+        let full_browser_decision =
+            occ_ctx_with_sheet.evaluate_for_surface(full_browser_rect_opt, false, false);
+        let side_browser_decision =
+            occ_ctx_with_sheet.evaluate_for_surface(side_panel_rect_opt, true, false);
+        let mut visible_floating_browser_tabs = std::collections::HashSet::new();
+        let mut any_floating_browser_passthrough = false;
+        if self.active_panel == ActiveWorkspacePanel::Chats {
+            if let Some(active_cid) = active_chat_for_floating {
+                for fw in self.floating_tabs.windows_for_chat(active_cid) {
+                    if fw.collapsed {
+                        continue;
+                    }
+                    if let FloatingTabContent::BrowserTab { ref tab_id, .. } = fw.content {
+                        let win_rect = chat_col_rect_opt.map(|c| {
+                            crate::views::app_shell::webview_occlusion::WindowRectPx::from_xywh(
+                                c.x + fw.pos_x,
+                                c.y + fw.pos_y,
+                                fw.width,
+                                fw.height,
+                            )
+                        });
+                        let dec = occ_ctx_with_sheet.evaluate_for_surface(win_rect, false, true);
+                        if !dec.visually_occluded {
+                            visible_floating_browser_tabs.insert(tab_id.clone());
+                            if dec.popover_dismiss_passthrough {
+                                any_floating_browser_passthrough = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let want_browser_visible = self.active_panel == ActiveWorkspacePanel::Browser;
+        let browser_occluded =
+            full_browser_decision.visually_occluded || !want_browser_visible;
+        let side_browser_occluded = side_browser_decision.visually_occluded;
+        let browser_popover_passthrough = (!browser_occluded
+            && full_browser_decision.popover_dismiss_passthrough)
+            || (want_side_panel_browser
+                && !side_browser_occluded
+                && side_browser_decision.popover_dismiss_passthrough)
+            || any_floating_browser_passthrough;
+        if let Some(ref bw) = self.browser_workspace {
+            let bw_read = bw.read(cx);
+            let should_hide_native =
+                browser_occluded && (!want_side_panel_browser || side_browser_occluded);
+            let entering_occlusion_or_leaving =
+                (!want_browser_visible && bw_read.is_workspace_visible())
+                    || (browser_occluded && !bw_read.is_externally_occluded())
+                    || (browser_occluded
+                        && bw_read.active_input
+                            != crate::views::browser::ActiveBrowserInput::None);
+            let needs_fabushi_sync = match (&bw_read.local_fabushi, &self.bot_browser.local_fabushi)
+            {
+                (Some(cur), Some(host)) => !Arc::ptr_eq(cur, host),
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            let needs_side_panel_sync = bw_read.is_side_panel_preview_active()
+                != want_side_panel_browser
+                || bw_read.is_side_panel_occluded() != side_browser_occluded;
+            let needs_floating_sync =
+                bw_read.floating_visible_tab_ids != visible_floating_browser_tabs;
+            let needs_popover_pass_sync =
+                bw_read.popover_passthrough != browser_popover_passthrough;
+            if bw_read.is_externally_occluded() != browser_occluded
+                || bw_read.is_workspace_visible() != want_browser_visible
+                || (should_hide_native && bw_read.is_native_webview_visible())
+                || entering_occlusion_or_leaving
+                || needs_fabushi_sync
+                || needs_side_panel_sync
+                || needs_floating_sync
+                || needs_popover_pass_sync
+            {
+                if entering_occlusion_or_leaving {
+                    self.ime.clear_preedit();
+                    self.bot_browser.ime_preedit_input_gen = None;
+                }
+                let fabushi_opt = self.bot_browser.local_fabushi.clone();
+                let floating_tabs_set = visible_floating_browser_tabs;
+                let full_modal = occ_ctx_with_sheet.has_full_window_modal;
+                bw.update(cx, |w, wcx| {
+                    if let Some(host) = fabushi_opt {
+                        w.set_local_fabushi(host);
+                    }
+                    if entering_occlusion_or_leaving
+                        && w.active_input != crate::views::browser::ActiveBrowserInput::None
+                    {
+                        w.set_active_input(
+                            crate::views::browser::ActiveBrowserInput::None,
+                            None,
+                            wcx,
+                        );
+                    }
+                    w.set_popover_passthrough(browser_popover_passthrough);
+                    w.sync_floating_visible_tabs(floating_tabs_set, full_modal);
+                    w.sync_visibility_state(
+                        want_browser_visible,
+                        browser_occluded,
+                        side_browser_occluded,
+                        want_side_panel_browser,
+                        wcx,
+                    );
+                    if should_hide_native {
+                        w.set_native_webview_hidden(true);
+                    }
+                });
+            }
+        }
         let chat_floating_windows: Vec<AnyElement> =
             if show_chat_pane && !is_apple_compose_mode {
                 if let Some(active_cid) = active_chat_for_floating {
-                    self.render_chat_floating_windows(active_cid, modal_occluded, &pal, cx)
+                    self.render_chat_floating_windows(
+                        active_cid,
+                        &occ_ctx_with_sheet,
+                        chat_col_rect_opt,
+                        &pal,
+                        cx,
+                    )
                 } else {
                     Vec::new()
                 }
@@ -6751,7 +6840,13 @@ impl Render for AppShell {
             .when(self.downloads_manager.read(cx).active_count() > 0 && !self.downloads_manager.read(cx).is_open, |el| el.child(self.render_active_transfers_pill(cx)))
             .when(self.downloads_manager.read(cx).is_open, |el| el.child(self.render_downloads_manager_overlay(cx)))
             .when_some(self.overlays.iv_viewer_overlay.clone(), |el, ov| el.child(self.render_iv_viewer_overlay(ov)))
-            .children(self.render_miniapp_overlays(cx))
+            .children(self.render_miniapp_overlays_with_layout(
+                &occ_ctx_with_sheet,
+                &occ_ctx_for_sheet,
+                side_panel_rect_opt,
+                chat_col_rect_opt,
+                cx,
+            ))
             .when(contacts_open, |el| el.child(self.render_contacts_modal_overlay(cx)))
             .when_some(creation_modal, |el, kind| el.child(self.render_sidebar_creation_modal_overlay(kind, cx)))
             .when(self.active_panel == ActiveWorkspacePanel::Calls, |el| el.child(self.render_calls_modal_overlay(cx)))

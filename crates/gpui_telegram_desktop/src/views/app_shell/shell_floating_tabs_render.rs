@@ -26,7 +26,8 @@ impl AppShell {
     pub fn render_chat_floating_windows(
         &mut self,
         active_chat_id: u64,
-        modal_occluded: bool,
+        occ_ctx: &crate::views::app_shell::webview_occlusion::ShellNativeOcclusionContext,
+        chat_col_rect: Option<crate::views::app_shell::webview_occlusion::WindowRectPx>,
         pal: &TdesktopThemePalette,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -241,6 +242,17 @@ impl AppShell {
                         ),
                 );
 
+            let win_rect = chat_col_rect.map(|c| {
+                crate::views::app_shell::webview_occlusion::WindowRectPx::from_xywh(
+                    c.x + fw.pos_x,
+                    c.y + fw.pos_y,
+                    fw.width,
+                    fw.height,
+                )
+            });
+            let win_occluded = occ_ctx
+                .evaluate_for_surface(win_rect, false, true)
+                .visually_occluded;
             let body_el: Option<AnyElement> = if fw.collapsed {
                 None
             } else {
@@ -250,7 +262,7 @@ impl AppShell {
                     &fw.content,
                     fw.width,
                     body_h,
-                    modal_occluded || is_dragging_or_resizing,
+                    win_occluded || is_dragging_or_resizing,
                     pal,
                     &lang,
                     cx,
@@ -363,7 +375,7 @@ impl AppShell {
         match content {
             FloatingTabContent::MiniApp(tab) => tab.webview.clone().into_any_element(),
             FloatingTabContent::BrowserTab { tab_id, title, url } => {
-                let (live_title, live_url, loading, cached_text) = self
+                let (live_title, live_url, loading, cached_text, cached_preview) = self
                     .browser_workspace
                     .as_ref()
                     .map(|bw| {
@@ -379,9 +391,10 @@ impl AppShell {
                             .unwrap_or_else(|| url.clone());
                         let ld = entry.is_some_and(|t| t.loading);
                         let txt = r.tab_text_snapshots.get(tab_id).cloned();
-                        (lt, lu, ld, txt)
+                        let preview = entry.and_then(|t| t.preview.image.clone());
+                        (lt, lu, ld, txt, preview)
                     })
-                    .unwrap_or_else(|| (title.clone(), url.clone(), false, None));
+                    .unwrap_or_else(|| (title.clone(), url.clone(), false, None, None));
 
                 let host_label = browser_compact_host_label(&live_url);
                 let host_display = if host_label.is_empty() {
@@ -421,47 +434,55 @@ impl AppShell {
                         .bg(ob.bg_canvas())
                         .overflow_hidden()
                         .when(!cfg!(target_os = "macos") || occluded, |el| {
-                            let excerpt = cached_text
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(|s| s.chars().take(1200).collect::<String>())
-                                .unwrap_or_else(|| {
-                                    if is_zh {
-                                        format!("实时网页标签：{live_title}\n地址：{live_url}")
-                                    } else {
-                                        format!("Live browser tab: {live_title}\nURL: {live_url}")
-                                    }
-                                });
-                            el.child(
-                                div()
-                                    .id(("chat-floating-browser-fallback", idx))
-                                    .size_full()
-                                    .p(px(12.0))
-                                    .overflow_y_scroll()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(ob.text_primary())
-                                            .child(live_title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(ob.text_muted())
-                                            .child(live_url.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(ob.text_secondary())
-                                            .child(excerpt),
-                                    ),
-                            )
+                            if let Some(preview_img) = cached_preview.clone() {
+                                el.child(
+                                    img(preview_img)
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                            } else {
+                                let excerpt = cached_text
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.chars().take(1200).collect::<String>())
+                                    .unwrap_or_else(|| {
+                                        if is_zh {
+                                            format!("实时网页标签：{live_title}\n地址：{live_url}")
+                                        } else {
+                                            format!("Live browser tab: {live_title}\nURL: {live_url}")
+                                        }
+                                    });
+                                el.child(
+                                    div()
+                                        .id(("chat-floating-browser-fallback", idx))
+                                        .size_full()
+                                        .p(px(12.0))
+                                        .overflow_y_scroll()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(ob.text_primary())
+                                                .child(live_title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(ob.text_muted())
+                                                .child(live_url.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(ob.text_secondary())
+                                                .child(excerpt),
+                                        ),
+                                )
+                            }
                         })
                         .child(sync_canvas)
                         .into_any_element()

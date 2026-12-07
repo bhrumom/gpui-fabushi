@@ -12926,18 +12926,11 @@ impl AppShell {
                 let viewport_body: AnyElement = if is_live_side_wkwebview {
                     #[cfg(target_os = "macos")]
                     {
-                        let (rail_more_open, rail_help_open) = {
-                            let rail = self.apple_sidebar.read(cx);
-                            (rail.more_menu_open, rail.help_menu_open)
-                        };
+                        let side_panel_occluded = bw.read(cx).is_side_panel_occluded();
                         let side_popover_covering = page_menu_open
                             || self.bot_fusion.side_panel.add_menu_open
                             || self.bot_fusion.side_panel.more_menu_open
-                            || self.has_browser_visual_occlusion_overlay(cx)
-                            || rail_more_open
-                            || rail_help_open
-                            || self.global_search_modal.is_some()
-                            || self.channel_create_dialog.is_some()
+                            || side_panel_occluded
                             || (maximized
                                 && self.bot_fusion.side_panel.full_view_bot_dock_mode
                                     == FullViewBotDockMode::ExpandedChat);
@@ -12964,7 +12957,7 @@ impl AppShell {
                                                 img(preview_img)
                                                     .w_full()
                                                     .h_full()
-                                                    .object_fit(ObjectFit::Contain),
+                                                    .object_fit(ObjectFit::Cover),
                                             )
                                         })
                                     })

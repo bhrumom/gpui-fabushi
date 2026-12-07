@@ -3037,3 +3037,27 @@ Verified on **2026-12-06** after cleanly integrating the unified Fabushi Interna
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations).
+
+
+---
+
+## Fabushi v2.7.3 Native WKWebView Spatial Occlusion & BGRA8 Freeze-Frame Verification (2026-12-07, Append-Only)
+
+- **Scope Verified**:
+  1. **Spatial Native WebView Occlusion Engine (`webview_occlusion.rs`, `shell_overlays_render.rs`, `shell.rs`, `shell_bot_fusion.rs`, `shell_floating_tabs_render.rs`)**:
+     - Added [`ShellNativeOcclusionContext`](file:///home/antigravity/bhrumom/gpui-fabushi/crates/gpui_telegram_desktop/src/views/app_shell/webview_occlusion.rs) (`WindowRectPx`, `NativeWebViewOcclusionDecision`, `evaluate_for_surface`) with exact window-space popover rect geometry (including 6px shadow margin) for bottom-left `#account-popover-card`, `#rail-more-menu`, and `#rail-help-menu`, plus full-window modal detection covering `SettingsRouter`, `downloads_manager`, `main_menu_drawer`, `global_search_modal`, `usage_dialog`, `command_palette`, `channel_create_dialog`, `whats_new`, `bot_identity_edit_modal`, `ModalContainer`, and column-scoped dropdown/floating-profile guards.
+     - Disjoint transparent-backdrop popovers (e.g. bottom-left Account Popover) now keep right-sidebar Mini App and Browser `WKWebView` surfaces live & visible (zero black screen) while enabling `popover_dismiss_passthrough` (`hitTest:` -> `nil`, `firstResponder` disabled) and `.occlude()` + `cx.stop_propagation()` on `#account-popover-backdrop` so outside clicks cleanly dismiss the popover.
+  2. **Zero-PNG Direct BGRA8 Freeze-Frame Snapshot Pipeline (`macos_wkwebview.rs`, `bot_attach_web_view.rs`, `webview_chrome_render.rs`, `workspace.rs`)**:
+     - Added CoreGraphics `CGBitmapContextCreate` (`0x2002`) direct IOSurface BGRA8 freeze-frame capture (`request_bgra_snapshot`, `take_pending_bgra_snapshot`, `unpremultiply_bgra8_in_place`, `bgra8_has_visible_pixels`, `bgra8_snapshot_to_render_image`) with `WKSnapshotConfiguration` (`afterScreenUpdates: NO`, width capped at `1200pt`), RAII `SnapshotInFlightGuard`, post-load SPA hydration captures (`+200ms`/`+950ms` for MiniApps, `+650ms` for Browser tabs), and debounced/immediate `__gpui_visual_dirty` JS bridge pings on interaction/blur/mouseleave.
+     - Whenever a full-window modal (e.g. Settings) or internal MiniApp menu hides the native `WKWebView`, `#miniapp-webview-viewport` (`#miniapp-occlusion-freeze-frame`), `pip_live_preview`, `BrowserWorkspace`, right-sidebar browser, and floating chat browser windows immediately display the warm BGRA8 freeze-frame snapshot (with clean icon/title fallback before first paint) and evict GPU textures safely via `enqueue_evicted_render_image` / `drop_exclusive_image_app`.
+- **Automated Verification Results**:
+  - `crates/gpui_telegram_desktop --lib webview_occlusion`: **7 / 7 PASS** (disjoint bottom-left popover live + passthrough, overlapping popover occlusion, full-window modal occlusion, column-scoped dropdown/profile isolation, BGRA8 unpremultiply/alpha guard/RenderImage conversion, aspect-fit matching).
+  - `crates/gpui_telegram_desktop --test floating_tabs_miniapp_tests`: **9 / 9 PASS** (including `bottom_left_account_popover_keeps_right_sidebar_miniapp_live_with_dismiss_passthrough`, `settings_modal_occlusion_preserves_bgra8_freeze_frame_snapshot_until_destroyed`, and `chat_floating_profile_and_side_panel_dropdowns_scope_occlusion_to_their_columns`).
+  - `crates/gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS**.
+  - `crates/fabushi_app` (`cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`): **PASS** (0 errors).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.7.3` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy` `0.0.1` untouched per Redline #6; 4 `inherited/*` untouched per Redline #1), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json`.
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations).

@@ -8,7 +8,7 @@ use fabushi_harness::apps::{
     HostBridgeResponse, HostShellAction, InstallerError, RPC_ERR_INVALID_REQUEST,
     RPC_ERR_OFFLINE_UNAVAILABLE,
 };
-use gpui::{Bounds, Context, Pixels, Window};
+use gpui::{Bounds, Context, Pixels, RenderImage, Window};
 use gpui_telegram_proto::miniapp_contracts::{
     CloudStorageItem, MiniAppActionButton, MiniAppActionRequest, MiniAppActionResponse,
     MiniAppControlMode, MiniAppLaunchContext, MiniAppUiSchema, MiniAppWebMcpCommand,
@@ -24,6 +24,7 @@ use gpui::{AsyncApp, WeakEntity};
 #[cfg(target_os = "macos")]
 use super::macos_wkwebview::{MacOsWkWebView, WkWebViewEvent};
 use crate::theme::TdesktopThemePalette;
+use crate::views::app_shell::webview_occlusion::NativeWebViewOcclusionDecision;
 
 /// Returns `true` when `next_url` points to the same base document as `current_url` and only
 /// differs in its `#fragment` (e.g. `#tgWebAppData=` refreshing after `/launch`). WebKit treats
@@ -268,6 +269,19 @@ pub struct BotAttachWebView {
     pub last_load_error: Option<String>,
     pub presentation_mode: MiniAppPresentationMode,
     pub drag_passthrough: bool,
+    /// True when a disjoint transparent-backdrop popover (such as the bottom-left Account Popover)
+    /// is open: native `WKWebView` stays live & visible (no black screen), while `hitTest:` returns
+    /// `nil` and `firstResponder` is disabled so clicks cleanly dismiss the popover.
+    pub popover_dismiss_passthrough: bool,
+    /// Most recently painted window-space viewport bounds of `#miniapp-webview-viewport`.
+    pub last_canvas_bounds: Option<Bounds<Pixels>>,
+    /// Warm straight-alpha BGRA8 freeze-frame snapshot of the live `WKWebView`, rendered cleanly
+    /// whenever an overlapping dimmed modal (e.g. Settings) or internal menu hides the native view.
+    pub cached_occlusion_snapshot: Option<Arc<RenderImage>>,
+    /// Pixel dimensions `(width, height)` of [`Self::cached_occlusion_snapshot`].
+    pub cached_occlusion_snapshot_size: Option<(u32, u32)>,
+    /// Marks the warm occlusion snapshot dirty after load, resize, navigation, or user interaction.
+    pub snapshot_dirty: bool,
     pub cached_page_text_snapshot: Option<String>,
     pub cached_page_title: Option<String>,
     pub cached_page_url: Option<String>,
@@ -283,6 +297,18 @@ pub struct BotAttachWebView {
     pub(crate) macos_webview: Option<MacOsWkWebView>,
     #[cfg(target_os = "macos")]
     pub(crate) bridge_listener_started: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) last_snapshot_requested_at: Option<std::time::Instant>,
+    #[cfg(target_os = "macos")]
+    pub(crate) snapshot_refresh_gen: u64,
+}
+
+impl Drop for BotAttachWebView {
+    fn drop(&mut self) {
+        if let Some(old) = self.cached_occlusion_snapshot.take() {
+            crate::ui::enqueue_evicted_render_image(old);
+        }
+    }
 }
 
 impl BotAttachWebView {
@@ -347,6 +373,11 @@ impl BotAttachWebView {
             last_load_error: None,
             presentation_mode: MiniAppPresentationMode::ModalSheet,
             drag_passthrough: false,
+            popover_dismiss_passthrough: false,
+            last_canvas_bounds: None,
+            cached_occlusion_snapshot: None,
+            cached_occlusion_snapshot_size: None,
+            snapshot_dirty: true,
             cached_page_text_snapshot: None,
             cached_page_title: None,
             cached_page_url: None,
@@ -358,6 +389,10 @@ impl BotAttachWebView {
             macos_webview: None,
             #[cfg(target_os = "macos")]
             bridge_listener_started: false,
+            #[cfg(target_os = "macos")]
+            last_snapshot_requested_at: None,
+            #[cfg(target_os = "macos")]
+            snapshot_refresh_gen: 0,
         }
     }
 
@@ -1320,12 +1355,143 @@ impl BotAttachWebView {
             && !self.is_loading
             && self.last_load_error.is_none()
             && !self.external_modal_occluding
+            && !self.popover_dismiss_passthrough
             && !self.drag_passthrough
             && !self.write_access_prompt_open
             && !self.menu_open
             && !self.confirm_close_open
             && self.custom_popup.is_none()
             && self.focused_input.is_none()
+    }
+
+    /// Applies a spatial occlusion decision from [`ShellNativeOcclusionContext`].
+    ///
+    /// When transitioning into `popover_dismiss_passthrough` (e.g. bottom-left Account Popover
+    /// opened while this Mini App stays live and unoccluded), immediately captures a fresh BGRA8
+    /// freeze-frame snapshot while the `WKWebView` is still visible so clicking Settings next has
+    /// a 0ms pixel-exact frame ready.
+    pub fn set_occlusion_decision(&mut self, decision: NativeWebViewOcclusionDecision) {
+        let entering_popover_passthrough =
+            !self.popover_dismiss_passthrough && decision.popover_dismiss_passthrough;
+        self.external_modal_occluding = decision.visually_occluded;
+        self.set_popover_dismiss_passthrough(decision.popover_dismiss_passthrough);
+        if decision.popover_dismiss_passthrough || decision.visually_occluded {
+            self.set_native_webview_allow_focus(false);
+        }
+        if entering_popover_passthrough && !decision.visually_occluded {
+            self.request_native_occlusion_snapshot(true);
+        }
+    }
+
+    /// Updates click-to-dismiss hit-test passthrough on the attached `WKWebView` while keeping
+    /// the surface visually live during disjoint popovers.
+    pub fn set_popover_dismiss_passthrough(&mut self, passthrough: bool) {
+        self.popover_dismiss_passthrough = passthrough;
+        #[cfg(target_os = "macos")]
+        if let Some(ref wv) = self.macos_webview {
+            wv.set_popover_passthrough(passthrough);
+        }
+    }
+
+    /// Clears any cached BGRA8 freeze-frame snapshot and safely queues its GPU atlas release.
+    pub fn clear_occlusion_snapshot(&mut self) {
+        if let Some(old) = self.cached_occlusion_snapshot.take() {
+            crate::ui::enqueue_evicted_render_image(old);
+        }
+        self.cached_occlusion_snapshot_size = None;
+        self.snapshot_dirty = true;
+    }
+
+    /// Installs a freshly captured BGRA8 freeze-frame `RenderImage` and safely evicts the prior one.
+    pub fn apply_occlusion_snapshot_image(
+        &mut self,
+        img: Arc<RenderImage>,
+        width: u32,
+        height: u32,
+    ) {
+        if let Some(old) = self.cached_occlusion_snapshot.replace(img) {
+            crate::ui::enqueue_evicted_render_image(old);
+        }
+        self.cached_occlusion_snapshot_size = Some((width, height));
+        self.snapshot_dirty = false;
+    }
+
+    /// Requests a fast asynchronous GPU IOSurface BGRA8 freeze-frame capture from the live macOS
+    /// `WKWebView` (throttled to prevent redundant captures unless `force == true`).
+    pub fn request_native_occlusion_snapshot(&mut self, force: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.is_open
+                || self.is_loading
+                || self.last_load_error.is_some()
+                || self.external_modal_occluding
+                || MacOsWkWebView::is_headless_or_offline_test_env()
+            {
+                return false;
+            }
+            if !force {
+                if let Some(last) = self.last_snapshot_requested_at {
+                    if last.elapsed() < std::time::Duration::from_millis(350) {
+                        return false;
+                    }
+                }
+            }
+            let Some(ref wv) = self.macos_webview else {
+                return false;
+            };
+            if wv.is_hidden() {
+                return false;
+            }
+            if wv.request_bgra_snapshot() {
+                self.last_snapshot_requested_at = Some(std::time::Instant::now());
+                self.snapshot_dirty = false;
+                return true;
+            }
+            false
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = force;
+            false
+        }
+    }
+
+    /// Schedules lightweight post-load follow-up BGRA8 captures (+200ms and +950ms) so SPA/React
+    /// Mini Apps always warm their freeze-frame snapshot after asynchronous UI hydration finishes.
+    pub fn schedule_post_load_snapshot_refreshes(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            if MacOsWkWebView::is_headless_or_offline_test_env() {
+                return;
+            }
+            self.snapshot_refresh_gen = self.snapshot_refresh_gen.wrapping_add(1);
+            let expected_gen = self.snapshot_refresh_gen;
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                for delay_ms in [200_u64, 750_u64] {
+                    app.background_executor()
+                        .timer(std::time::Duration::from_millis(delay_ms))
+                        .await;
+                    let keep_going = weak
+                        .update(app, |this, _| {
+                            if this.snapshot_refresh_gen != expected_gen || !this.is_open {
+                                return false;
+                            }
+                            this.snapshot_dirty = true;
+                            this.request_native_occlusion_snapshot(true);
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cx;
+        }
     }
 
     /// Returns `true` only once `/launch` has finished and launch metadata is ready so the
@@ -1658,12 +1824,17 @@ impl BotAttachWebView {
 
     /// Detaches and releases the native child `WKWebView` (`removeFromSuperview`).
     pub fn destroy_native_webview(&mut self) {
+        self.clear_occlusion_snapshot();
+        self.last_canvas_bounds = None;
+        self.popover_dismiss_passthrough = false;
         #[cfg(target_os = "macos")]
         {
             if let Some(mut wv) = self.macos_webview.take() {
                 wv.destroy();
             }
             self.bridge_listener_started = false;
+            self.last_snapshot_requested_at = None;
+            self.snapshot_refresh_gen = self.snapshot_refresh_gen.wrapping_add(1);
         }
     }
 
@@ -1675,6 +1846,7 @@ impl BotAttachWebView {
         self.webmcp_needs_rediscover = true;
         self.webmcp_ready_probe_sent = false;
         self.webmcp_discovered_tools.clear();
+        self.snapshot_dirty = true;
         #[cfg(target_os = "macos")]
         if self.macos_webview.is_some() {
             let resolved_url = self.resolved_webview_url();
@@ -1701,32 +1873,65 @@ impl BotAttachWebView {
         });
     }
 
-    /// Drains queued JS->Rust bridge & lifecycle events from the native `WKWebView` and dispatches them.
+    /// Drains queued JS->Rust bridge & lifecycle events and completed BGRA8 freeze-frame snapshots
+    /// from the native `WKWebView` and dispatches them.
     pub fn drain_native_bridge_events(&mut self) -> bool {
         #[cfg(target_os = "macos")]
         {
+            let mut changed = false;
+            if let Some(snap) = self
+                .macos_webview
+                .as_ref()
+                .and_then(|wv| wv.take_pending_bgra_snapshot())
+            {
+                let (w, h) = (snap.width, snap.height);
+                if let Some(img) =
+                    crate::views::app_shell::webview_occlusion::bgra8_snapshot_to_render_image(
+                        w, h, snap.bgra,
+                    )
+                {
+                    self.apply_occlusion_snapshot_image(img, w, h);
+                    if self.external_modal_occluding
+                        || self.menu_open
+                        || self.write_access_prompt_open
+                        || self.confirm_close_open
+                        || self.custom_popup.is_some()
+                    {
+                        changed = true;
+                    }
+                }
+            }
             let events = match self.macos_webview.as_ref() {
                 Some(wv) => wv.drain_miniapp_events(),
-                None => return false,
+                None => return changed,
             };
             if events.is_empty() {
-                return false;
+                return changed;
             }
-            let mut changed = false;
             for ev in events {
                 match ev {
                     WkWebViewEvent::BridgeMessage {
                         event_type,
                         event_data,
                     } => {
-                        self.handle_bridge_event(&event_type, &event_data);
-                        changed = true;
+                        if event_type == "__gpui_visual_dirty" {
+                            self.snapshot_dirty = true;
+                        } else {
+                            self.handle_bridge_event(&event_type, &event_data);
+                            changed = true;
+                        }
                     }
                     WkWebViewEvent::NavigationFailed { url, error } => {
                         self.handle_native_navigation_failed(&url, &error);
                         changed = true;
                     }
+                    WkWebViewEvent::LoadingChanged { is_loading } => {
+                        if !is_loading {
+                            self.snapshot_dirty = true;
+                        }
+                    }
                     WkWebViewEvent::NavigationChanged { url, .. } => {
+                        self.snapshot_dirty = true;
                         if (url.starts_with("http://")
                             || url.starts_with("https://")
                             || is_fabushi_app_uri(&url))
@@ -1755,6 +1960,18 @@ impl BotAttachWebView {
         visible: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        let bw = f32::from(bounds.size.width);
+        let bh = f32::from(bounds.size.height);
+        if bw > 1.0 && bh > 1.0 {
+            if let Some(prev) = self.last_canvas_bounds {
+                if (f32::from(prev.size.width) - bw).abs() > 2.0
+                    || (f32::from(prev.size.height) - bh).abs() > 2.0
+                {
+                    self.snapshot_dirty = true;
+                }
+            }
+            self.last_canvas_bounds = Some(bounds);
+        }
         #[cfg(target_os = "macos")]
         {
             if MacOsWkWebView::is_headless_or_offline_test_env() {
@@ -1784,7 +2001,15 @@ impl BotAttachWebView {
                             while rx.recv().await.is_some() {
                                 let alive = weak
                                     .update(app, |this, cx| {
-                                        if this.drain_native_bridge_events() {
+                                        let was_ready = this.webmcp_page_ready;
+                                        let had_change = this.drain_native_bridge_events();
+                                        if !was_ready && this.webmcp_page_ready {
+                                            this.schedule_post_load_snapshot_refreshes(cx);
+                                        }
+                                        if this.snapshot_dirty && !this.external_modal_occluding {
+                                            this.request_native_occlusion_snapshot(false);
+                                        }
+                                        if had_change {
                                             cx.notify();
                                         }
                                     })
@@ -1804,8 +2029,10 @@ impl BotAttachWebView {
             let has_load_error = self.last_load_error.is_some();
             let effective_visible = visible && !has_load_error;
             let allow_focus = self.allows_native_webview_keyboard_focus() && effective_visible;
+            let mut loaded_new_url = false;
             if let Some(ref mut wv) = self.macos_webview {
                 wv.set_drag_passthrough(self.drag_passthrough);
+                wv.set_popover_passthrough(self.popover_dismiss_passthrough);
                 wv.set_allow_first_responder(allow_focus);
                 if can_load
                     && (resolved_url.starts_with("http://")
@@ -1821,6 +2048,8 @@ impl BotAttachWebView {
                     if !same_url {
                         self.webmcp_ready_probe_sent = false;
                         self.last_load_error = None;
+                        self.snapshot_dirty = true;
+                        loaded_new_url = true;
                     }
                     wv.load_url(&resolved_url);
                     if same_url
@@ -1848,12 +2077,20 @@ impl BotAttachWebView {
                     wv.sync_bounds(bounds, false);
                 }
             }
+            if loaded_new_url {
+                self.schedule_post_load_snapshot_refreshes(cx);
+            } else if effective_visible
+                && !self.is_loading
+                && (self.cached_occlusion_snapshot.is_none() || self.snapshot_dirty)
+            {
+                self.request_native_occlusion_snapshot(false);
+            }
             self.flush_pending_webmcp_queue();
             had_events
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (window, bounds, visible, cx);
+            let _ = (window, visible, cx);
             false
         }
     }
@@ -2042,6 +2279,7 @@ impl BotAttachWebView {
             }
             "web_app_ready" => {
                 self.last_load_error = None;
+                self.snapshot_dirty = true;
                 self.request_page_text_snapshot();
             }
             "web_app_action" => {
@@ -2109,6 +2347,7 @@ impl BotAttachWebView {
                 self.webmcp_page_ready = true;
                 self.webmcp_iframe_ready = true;
                 self.webmcp_ready_probe_sent = false;
+                self.snapshot_dirty = true;
                 if let Some(tools_val) = parsed.get("tools") {
                     if let Ok(tools) =
                         serde_json::from_value::<Vec<WebMcpToolDescriptor>>(tools_val.clone())

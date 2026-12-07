@@ -82,6 +82,11 @@ impl Render for BotAttachWebView {
                         let pal = self.palette;
                         let lang = self.language_id.as_str();
                         let load_err = self.last_load_error.clone();
+                        let pip_snap = (!live_visible
+                            && !self.is_loading
+                            && load_err.is_none())
+                        .then(|| self.cached_occlusion_snapshot.clone())
+                        .flatten();
                         return div()
                             .id("miniapp-pip-live-canvas-wrap")
                             .relative()
@@ -91,6 +96,16 @@ impl Render for BotAttachWebView {
                             .w_full()
                             .h_full()
                             .bg(rgb(0x0B0E14))
+                            .when_some(pip_snap, |el, snap_img| {
+                                el.child(
+                                    img(snap_img)
+                                        .absolute()
+                                        .inset_0()
+                                        .w_full()
+                                        .h_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                            })
                             .child(pip_sync_canvas.absolute().inset_0())
                             .when(self.is_loading && load_err.is_none(), |el| {
                                 el.child(
@@ -313,6 +328,24 @@ impl Render for BotAttachWebView {
             };
             let show_native_loading =
                 !use_headless_fallback && self.is_loading && sheet_load_err.is_none();
+            let show_occlusion_freeze_frame =
+                !use_headless_fallback && !native_visible && !show_native_loading && sheet_load_err.is_none();
+            let freeze_frame_img = if show_occlusion_freeze_frame {
+                self.cached_occlusion_snapshot.clone()
+            } else {
+                None
+            };
+            let freeze_frame_fit = if crate::views::app_shell::webview_occlusion::snapshot_matches_bounds_aspect(
+                self.cached_occlusion_snapshot_size,
+                self.last_canvas_bounds,
+            ) {
+                ObjectFit::Fill
+            } else {
+                ObjectFit::Cover
+            };
+            let show_freeze_placeholder = show_occlusion_freeze_frame && freeze_frame_img.is_none();
+            let placeholder_title = app_title.clone();
+            let placeholder_bot = bot_sub.clone();
 
             div()
                 .id("miniapp-webview-viewport")
@@ -325,6 +358,44 @@ impl Render for BotAttachWebView {
                 .overflow_hidden()
                 .bg(rgb(body_bg))
                 .when_some(fallback_content, |el, panel| el.child(panel))
+                .when_some(freeze_frame_img, |el, snap_img| {
+                    el.child(
+                        img(snap_img)
+                            .id("miniapp-occlusion-freeze-frame")
+                            .absolute()
+                            .inset_0()
+                            .w_full()
+                            .h_full()
+                            .object_fit(freeze_frame_fit),
+                    )
+                })
+                .when(show_freeze_placeholder, |el| {
+                    el.child(
+                        div()
+                            .id("miniapp-occlusion-placeholder")
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.0))
+                            .child(tg_icon(IconName::HubAppStore, 24.0, pal.text_secondary))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(placeholder_title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(placeholder_bot),
+                            ),
+                    )
+                })
                 .child(bounds_canvas)
                 .when(show_native_loading, |el| {
                     el.child(

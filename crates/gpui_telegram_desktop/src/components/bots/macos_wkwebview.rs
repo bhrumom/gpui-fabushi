@@ -47,6 +47,25 @@ unsafe extern "C" {
     fn CFGetTypeID(cf: *const c_void) -> usize;
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGImageGetWidth(image: *mut c_void) -> usize;
+    fn CGImageGetHeight(image: *mut c_void) -> usize;
+    fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+    fn CGColorSpaceRelease(space: *mut c_void);
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: *mut c_void,
+        bitmap_info: u32,
+    ) -> *mut c_void;
+    fn CGContextDrawImage(ctx: *mut c_void, rect: CgRect, image: *mut c_void);
+    fn CGContextRelease(ctx: *mut c_void);
+}
+
 unsafe extern "C" {
     static _NSConcreteStackBlock: usize;
     fn _Block_copy(aBlock: *const c_void) -> *mut c_void;
@@ -574,6 +593,32 @@ pub const TELEGRAM_WEBVIEW_PROXY_BOOT_JS: &str = r#"
     if (document.readyState === 'interactive' || document.readyState === 'complete') {
       domReadyAt = Date.now();
       emitReadySignal();
+    }
+    if (isTopFrame) {
+      var visualDirtyTimer = null;
+      var emitVisualDirtyNow = function() {
+        if (visualDirtyTimer !== null) {
+          clearTimeout(visualDirtyTimer);
+          visualDirtyTimer = null;
+        }
+        postBridgeEvent('__gpui_visual_dirty', {});
+      };
+      var notifyVisualDirty = function() {
+        if (visualDirtyTimer !== null) return;
+        visualDirtyTimer = setTimeout(function() {
+          visualDirtyTimer = null;
+          postBridgeEvent('__gpui_visual_dirty', {});
+        }, 400);
+      };
+      window.addEventListener('click', notifyVisualDirty, { passive: true, capture: true });
+      window.addEventListener('scroll', notifyVisualDirty, { passive: true, capture: true });
+      window.addEventListener('keyup', notifyVisualDirty, { passive: true, capture: true });
+      window.addEventListener('hashchange', notifyVisualDirty, { passive: true });
+      window.addEventListener('popstate', notifyVisualDirty, { passive: true });
+      window.addEventListener('blur', emitVisualDirtyNow, { passive: true });
+      if (document.documentElement) {
+        document.documentElement.addEventListener('mouseleave', emitVisualDirtyNow, { passive: true });
+      }
     }
   })();
 })();
@@ -1295,6 +1340,15 @@ fn deterministic_profile_uuid_string(profile_id: &str) -> String {
     uuid::Uuid::from_bytes(bytes).to_string()
 }
 
+/// Raw straight-alpha BGRA8 snapshot captured directly from `WKWebView`'s GPU IOSurface
+/// (`takeSnapshotWithConfiguration:`) with zero PNG encoding/decoding overhead.
+#[derive(Debug, Clone)]
+pub struct WkWebViewBgraSnapshot {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
 pub struct SharedWebViewState {
     pub id: u64,
     pub alive: AtomicBool,
@@ -1312,7 +1366,10 @@ pub struct SharedWebViewState {
     pub allow_first_responder: AtomicBool,
     pub ignore_hit_test: AtomicBool,
     pub drag_passthrough: AtomicBool,
+    pub popover_passthrough: AtomicBool,
     pub became_first_responder: AtomicBool,
+    pub snapshot_in_flight: AtomicBool,
+    pub pending_bgra_snapshot: Mutex<Option<WkWebViewBgraSnapshot>>,
     pub downloads_dir: RwLock<Option<PathBuf>>,
     pub pinned_fapp_id: RwLock<Option<String>>,
     pub event_queue: Arc<Mutex<VecDeque<WkWebViewEvent>>>,
@@ -1338,7 +1395,10 @@ impl SharedWebViewState {
             allow_first_responder: AtomicBool::new(false),
             ignore_hit_test: AtomicBool::new(true),
             drag_passthrough: AtomicBool::new(false),
+            popover_passthrough: AtomicBool::new(false),
             became_first_responder: AtomicBool::new(false),
+            snapshot_in_flight: AtomicBool::new(false),
+            pending_bgra_snapshot: Mutex::new(None),
             downloads_dir: RwLock::new(config.downloads_dir.clone()),
             pinned_fapp_id: RwLock::new(None),
             event_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -2212,6 +2272,7 @@ extern "C" fn gpui_wkwebview_hit_test(this: &Object, _cmd: Sel, point: CgPoint) 
         if let Some(shared) = get_shared_from_ivar(this) {
             if shared.ignore_hit_test.load(Ordering::Acquire)
                 || shared.drag_passthrough.load(Ordering::Acquire)
+                || shared.popover_passthrough.load(Ordering::Acquire)
             {
                 return ptr::null_mut();
             }
@@ -3790,6 +3851,113 @@ unsafe extern "C" fn snapshot_completion_invoke(
     }
 }
 
+struct BgraSnapshotBlockState {
+    shared: Arc<SharedWebViewState>,
+    completed: AtomicBool,
+}
+
+impl CompletionBlockState for BgraSnapshotBlockState {}
+
+impl Drop for BgraSnapshotBlockState {
+    fn drop(&mut self) {
+        if !self.completed.swap(true, Ordering::AcqRel) {
+            self.shared.snapshot_in_flight.store(false, Ordering::Release);
+        }
+    }
+}
+
+struct SnapshotInFlightGuard<'a>(&'a BgraSnapshotBlockState);
+
+impl Drop for SnapshotInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.0.completed.swap(true, Ordering::AcqRel) {
+            self.0
+                .shared
+                .snapshot_in_flight
+                .store(false, Ordering::Release);
+        }
+    }
+}
+
+unsafe extern "C" fn bgra_snapshot_completion_invoke(
+    blk_ptr: *mut c_void,
+    ns_image: *mut Object,
+    error: *mut Object,
+) {
+    let blk = unsafe { &*(blk_ptr as *const RustCompletionBlock<BgraSnapshotBlockState>) };
+    if blk.state.is_null() {
+        return;
+    }
+    let state = unsafe { &*blk.state };
+    let _guard = SnapshotInFlightGuard(state);
+    if !error.is_null() || ns_image.is_null() || !state.shared.alive.load(Ordering::Acquire) {
+        return;
+    }
+    autoreleasepool(|| unsafe {
+        let cg_img: *mut c_void = msg_send![
+            ns_image,
+            CGImageForProposedRect: ptr::null_mut::<CgRect>()
+            context: ptr::null_mut::<Object>()
+            hints: ptr::null_mut::<Object>()
+        ];
+        if cg_img.is_null() {
+            return;
+        }
+        let width = CGImageGetWidth(cg_img);
+        let height = CGImageGetHeight(cg_img);
+        if width < 2 || height < 2 || width > 4096 || height > 4096 {
+            return;
+        }
+        let Some(bytes_per_row) = width.checked_mul(4) else {
+            return;
+        };
+        let Some(total_bytes) = bytes_per_row.checked_mul(height) else {
+            return;
+        };
+        let mut bgra = vec![0u8; total_bytes];
+        let cs = CGColorSpaceCreateDeviceRGB();
+        if cs.is_null() {
+            return;
+        }
+        // kCGImageAlphaPremultipliedFirst (2) | kCGBitmapByteOrder32Little (2 << 12)
+        const BITMAP_INFO_BGRA8_PREMUL: u32 = 2 | (2 << 12);
+        let ctx = CGBitmapContextCreate(
+            bgra.as_mut_ptr() as *mut c_void,
+            width,
+            height,
+            8,
+            bytes_per_row,
+            cs,
+            BITMAP_INFO_BGRA8_PREMUL,
+        );
+        CGColorSpaceRelease(cs);
+        if ctx.is_null() {
+            return;
+        }
+        let rect = CgRect {
+            origin: CgPoint { x: 0.0, y: 0.0 },
+            size: CgSize {
+                width: width as f64,
+                height: height as f64,
+            },
+        };
+        CGContextDrawImage(ctx, rect, cg_img);
+        CGContextRelease(ctx);
+        if !crate::views::app_shell::webview_occlusion::bgra8_has_visible_pixels(&bgra) {
+            return;
+        }
+        crate::views::app_shell::webview_occlusion::unpremultiply_bgra8_in_place(&mut bgra);
+        if let Ok(mut slot) = state.shared.pending_bgra_snapshot.lock() {
+            *slot = Some(WkWebViewBgraSnapshot {
+                width: width as u32,
+                height: height as u32,
+                bgra,
+            });
+        }
+        let _ = state.shared.wakeup_tx.send(());
+    });
+}
+
 unsafe extern "C" fn get_cookies_completion_invoke(
     blk_ptr: *mut c_void,
     ns_cookies: *mut Object,
@@ -5114,6 +5282,86 @@ impl EmbeddedWkWebView {
             .store(passthrough, Ordering::Release);
     }
 
+    pub fn set_popover_passthrough(&self, passthrough: bool) {
+        self.shared
+            .popover_passthrough
+            .store(passthrough, Ordering::Release);
+    }
+
+    /// Triggers a fast asynchronous GPU IOSurface BGRA8 freeze-frame capture (`afterScreenUpdates: NO`)
+    /// while this `WKWebView` is live and visible. The completed buffer is delivered via
+    /// [`Self::take_pending_bgra_snapshot`] and signals `wakeup_tx`.
+    pub fn request_bgra_snapshot(&self) -> bool {
+        if self.webview.is_null()
+            || self.is_hidden
+            || !self.shared.alive.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let Some((_, _, w, h)) = self.last_frame else {
+            return false;
+        };
+        if w < 16.0 || h < 16.0 {
+            return false;
+        }
+        if self.shared.snapshot_in_flight.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        unsafe {
+            let cfg_cls = class!(WKSnapshotConfiguration);
+            let snap_cfg: *mut Object = msg_send![cfg_cls, new];
+            if !snap_cfg.is_null() {
+                let responds_after: BOOL = msg_send![
+                    snap_cfg,
+                    respondsToSelector: sel!(setAfterScreenUpdates:)
+                ];
+                if responds_after != NO {
+                    let _: () = msg_send![snap_cfg, setAfterScreenUpdates: NO];
+                }
+                if w > 1200.0 {
+                    let responds_width: BOOL = msg_send![
+                        snap_cfg,
+                        respondsToSelector: sel!(setSnapshotWidth:)
+                    ];
+                    if responds_width != NO {
+                        let cap_num: *mut Object =
+                            msg_send![class!(NSNumber), numberWithDouble: 1200.0_f64];
+                        if !cap_num.is_null() {
+                            let _: () = msg_send![snap_cfg, setSnapshotWidth: cap_num];
+                        }
+                    }
+                }
+            }
+            with_heap_completion_block(
+                BgraSnapshotBlockState {
+                    shared: Arc::clone(&self.shared),
+                    completed: AtomicBool::new(false),
+                },
+                bgra_snapshot_completion_invoke as *const c_void,
+                |blk| {
+                    let _: () = msg_send![
+                        self.webview,
+                        takeSnapshotWithConfiguration: snap_cfg
+                        completionHandler: blk
+                    ];
+                },
+            );
+            if !snap_cfg.is_null() {
+                let _: () = msg_send![snap_cfg, release];
+            }
+        }
+        true
+    }
+
+    /// Takes the most recently captured BGRA8 freeze-frame snapshot (zero-copy move).
+    pub fn take_pending_bgra_snapshot(&self) -> Option<WkWebViewBgraSnapshot> {
+        self.shared
+            .pending_bgra_snapshot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
     pub fn bring_to_front(&self) {
         if self.webview.is_null() || self.parent_ns_view.is_null() {
             return;
@@ -5300,6 +5548,10 @@ impl EmbeddedWkWebView {
         unsafe {
             restore_parent_first_responder_if_owned_by_webview(parent_view, ptr::null_mut());
         }
+        self.shared.snapshot_in_flight.store(false, Ordering::Release);
+        if let Ok(mut slot) = self.shared.pending_bgra_snapshot.lock() {
+            *slot = None;
+        }
         self.webview = ptr::null_mut();
         self.parent_ns_view = ptr::null_mut();
         self.loaded_url.clear();
@@ -5413,6 +5665,18 @@ impl MacOsWkWebView {
 
     pub fn set_drag_passthrough(&self, passthrough: bool) {
         self.inner.set_drag_passthrough(passthrough);
+    }
+
+    pub fn set_popover_passthrough(&self, passthrough: bool) {
+        self.inner.set_popover_passthrough(passthrough);
+    }
+
+    pub fn request_bgra_snapshot(&self) -> bool {
+        self.inner.request_bgra_snapshot()
+    }
+
+    pub fn take_pending_bgra_snapshot(&self) -> Option<WkWebViewBgraSnapshot> {
+        self.inner.take_pending_bgra_snapshot()
     }
 
     pub fn bring_to_front(&self) {

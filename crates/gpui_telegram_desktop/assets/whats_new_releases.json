@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.7.3",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.7.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "从根源修复点击左下角个人菜单悬浮窗、左侧导航菜单或设置等悬浮弹窗时，右侧小程序与内置浏览器标签页变黑屏的问题：引入统一的空间遮挡几何判定（`ShellNativeOcclusionContext`）与点击穿透（`popover_dismiss_passthrough`），对于未与右侧区域重叠的透明悬浮菜单保持原生 `WKWebView` 实时可见且点击可干净关闭菜单；对于设置中心、联系人、任务中心、全局搜索等全窗遮罩或重叠弹窗，使用零 PNG 编解码开销的原生 GPU `BGRA8` 定格快照（`takeSnapshotWithConfiguration:`）无缝承接画面，彻底消除黑屏与 Z 轴错层。",
+            "补齐所有全窗弹窗（下载管理器、新功能介绍、用量弹窗、命令面板、右侧边栏下拉菜单等）的统一遮挡一致性，并在小程序自身菜单/弹窗与聊天浮动标签页中同步启用 `BGRA8` 定格快照与交互后/指针离开即时刷新机制。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the root cause of right-sidebar Mini App and Built-in Browser tabs turning black whenever the bottom-left account popover, left rail popovers, or floating Settings/modal dialogs are opened: introduced unified spatial occlusion geometry (`ShellNativeOcclusionContext`) and `hitTest` click-to-dismiss passthrough (`popover_dismiss_passthrough`) so non-overlapping popovers keep native `WKWebView` surfaces live and visible, paired with zero-PNG native GPU `BGRA8` freeze-frame snapshots (`takeSnapshotWithConfiguration:`) so full-window dimmed modals (such as Settings) and overlapping menus composite cleanly with zero black screen.",
+            "Aligned occlusion handling across all shell modals (Downloads, What's New, Usage, Command Palette, right-sidebar dropdowns, and chat-bound floating windows) with pointer-leave/blur and post-hydration snapshot warming."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.7.2",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.7.2",

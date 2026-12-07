@@ -653,6 +653,7 @@ pub struct BrowserWorkspace {
     pub floating_visible_tab_ids: std::collections::HashSet<String>,
     pub tab_text_snapshots: std::collections::HashMap<String, String>,
     pub drag_passthrough: bool,
+    pub popover_passthrough: bool,
 }
 
 impl BrowserWorkspace {
@@ -905,6 +906,7 @@ impl BrowserWorkspace {
             floating_visible_tab_ids: std::collections::HashSet::new(),
             tab_text_snapshots: std::collections::HashMap::new(),
             drag_passthrough: false,
+            popover_passthrough: false,
         }
     }
 
@@ -1663,6 +1665,25 @@ impl BrowserWorkspace {
         #[cfg(target_os = "macos")]
         for wv in self.wkwebviews.values() {
             wv.set_drag_passthrough(passthrough);
+        }
+    }
+
+    /// Toggles click-to-dismiss hit-test pass-through on attached native `WKWebView`s while a
+    /// disjoint transparent popover is open, keeping visible surfaces live and immediately warming
+    /// their BGRA8 freeze-frame snapshots.
+    pub fn set_popover_passthrough(&mut self, passthrough: bool) {
+        #[cfg(target_os = "macos")]
+        let entering = !self.popover_passthrough && passthrough;
+        self.popover_passthrough = passthrough;
+        #[cfg(target_os = "macos")]
+        for wv in self.wkwebviews.values_mut() {
+            wv.set_popover_passthrough(passthrough);
+            if passthrough {
+                wv.set_allow_first_responder(false);
+            }
+            if entering && !wv.is_hidden() {
+                wv.request_bgra_snapshot();
+            }
         }
     }
 
@@ -6808,11 +6829,44 @@ impl BrowserWorkspace {
 
     #[cfg(target_os = "macos")]
     fn drain_wkwebview_events_for_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let mut applied_bgra_snap = false;
+        if let Some(snap) = self
+            .wkwebviews
+            .get(tab_id)
+            .and_then(|wv| wv.take_pending_bgra_snapshot())
+        {
+            let (w, h) = (snap.width, snap.height);
+            if let Some(render_img) =
+                crate::views::app_shell::webview_occlusion::bgra8_snapshot_to_render_image(
+                    w, h, snap.bgra,
+                )
+            {
+                let now_ms = Self::now_epoch_ms();
+                if let Some(tab) = self.session.tab_by_id_mut(tab_id) {
+                    if let Some(old) = tab.preview.image.replace(render_img) {
+                        crate::ui::drop_exclusive_image_app(cx, old);
+                    }
+                    tab.preview.width = w;
+                    tab.preview.height = h;
+                    tab.preview.failed = false;
+                    tab.preview.captured_at_ms = now_ms;
+                    applied_bgra_snap = true;
+                }
+            }
+        }
         let events = match self.wkwebviews.get(tab_id) {
             Some(wv) => wv.drain_webview_events(),
-            None => return,
+            None => {
+                if applied_bgra_snap {
+                    cx.notify();
+                }
+                return;
+            }
         };
         if events.is_empty() {
+            if applied_bgra_snap {
+                cx.notify();
+            }
             return;
         }
         let is_active = self.active_wkwebview_tab_key() == tab_id;
@@ -6821,6 +6875,7 @@ impl BrowserWorkspace {
             BrowserControlMode::AiControlling { .. }
         );
         let mut finished_loading = false;
+        let mut tab_finished_loading = false;
         let mut notify_shell_tabs = false;
         let mut pending_new_tabs: Vec<String> = Vec::new();
         for ev in events {
@@ -6872,6 +6927,9 @@ impl BrowserWorkspace {
                 }
                 WkWebViewEvent::LoadingChanged { is_loading } => {
                     if let Some(tab) = self.session.tab_by_id_mut(tab_id) {
+                        if tab.loading && !is_loading {
+                            tab_finished_loading = true;
+                        }
                         tab.loading = is_loading;
                     }
                     notify_shell_tabs = true;
@@ -6956,6 +7014,23 @@ impl BrowserWorkspace {
                 | WkWebViewEvent::FabushiHostRpc { .. }
                 | WkWebViewEvent::FabushiAppCrashed { .. } => {}
             }
+        }
+        if tab_finished_loading || finished_loading {
+            if let Some(wv) = self.wkwebviews.get(tab_id) {
+                wv.request_bgra_snapshot();
+            }
+            let tid_followup = tab_id.to_string();
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                app.background_executor()
+                    .timer(std::time::Duration::from_millis(650))
+                    .await;
+                let _ = weak.update(app, |this, _| {
+                    if let Some(wv) = this.wkwebviews.get(&tid_followup) {
+                        wv.request_bgra_snapshot();
+                    }
+                });
+            })
+            .detach();
         }
         if is_active {
             self.sync_active_tab_from_fields(cx);
@@ -7144,11 +7219,23 @@ impl BrowserWorkspace {
             }
         }
         self.drain_wkwebview_events_for_tab(&active_key, cx);
-        let allow_focus = visible && !self.drag_passthrough && !self.has_focused_text_input();
+        let allow_focus = visible
+            && !self.drag_passthrough
+            && !self.popover_passthrough
+            && !self.has_focused_text_input();
+        let needs_warm_snap = visible
+            && self
+                .session
+                .tab_by_id(&active_key)
+                .is_some_and(|t| t.preview.image.is_none() && !t.loading);
         if let Some(wv) = self.wkwebviews.get_mut(&active_key) {
             wv.set_drag_passthrough(self.drag_passthrough);
+            wv.set_popover_passthrough(self.popover_passthrough);
             wv.set_allow_first_responder(allow_focus);
             wv.sync_bounds(bounds, visible);
+            if needs_warm_snap {
+                wv.request_bgra_snapshot();
+            }
         }
     }
 
@@ -7213,11 +7300,23 @@ impl BrowserWorkspace {
                 }
             }
             self.drain_wkwebview_events_for_tab(tab_id, cx);
-            let allow_focus = visible && !self.drag_passthrough && !self.has_focused_text_input();
+            let allow_focus = visible
+                && !self.drag_passthrough
+                && !self.popover_passthrough
+                && !self.has_focused_text_input();
+            let needs_warm_snap = visible
+                && self
+                    .session
+                    .tab_by_id(tab_id)
+                    .is_some_and(|t| t.preview.image.is_none() && !t.loading);
             if let Some(wv) = self.wkwebviews.get_mut(tab_id) {
                 wv.set_drag_passthrough(self.drag_passthrough);
+                wv.set_popover_passthrough(self.popover_passthrough);
                 wv.set_allow_first_responder(allow_focus);
                 wv.sync_bounds(bounds, visible);
+                if needs_warm_snap {
+                    wv.request_bgra_snapshot();
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -7674,13 +7773,13 @@ impl Render for BrowserWorkspace {
                             cx.notify();
                         }
                     }))
-                    .when(popover_covered, |host| {
+                    .when(!show_native, |host| {
                         host.when_some(cached_preview.clone(), |h, preview_img| {
                             h.child(
                                 img(preview_img)
                                     .w_full()
                                     .h_full()
-                                    .object_fit(ObjectFit::Contain),
+                                    .object_fit(ObjectFit::Cover),
                             )
                         })
                     })

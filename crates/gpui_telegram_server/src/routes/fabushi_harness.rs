@@ -19,10 +19,11 @@ use axum::{
     routing::{delete, get, patch, post, put},
 };
 use fabushi_harness::feed::{
-    CreateFeedPostInput, FabushiFeedService, FeedActionKind, FeedAuthorIdentity, FeedBrief,
-    FeedDriverError, FeedError, FeedGenerationOutcome, FeedPost, FeedPreviewCard, FeedRankedItem,
-    FeedScheduleState, FeedSnapshot, FeedSourceLink, FeedTasteProfile, FeedTriggerKind,
-    UpdateFeedPostPatch,
+    CreateFeedPostInput, FabushiFeedService, FeedActionKind, FeedAttachmentCard,
+    FeedAuthorIdentity, FeedBrief, FeedCardTone, FeedChecklistItem, FeedDriverError, FeedError,
+    FeedGenerationOutcome, FeedIconKind, FeedPost, FeedPreviewCard, FeedRankedItem,
+    FeedScheduleState, FeedSeverity, FeedSignalKind, FeedSnapshot, FeedSourceLink,
+    FeedTasteProfile, FeedTriggerKind, UpdateFeedPostPatch,
 };
 use fabushi_harness::mcp::{BotRelayGrant, RelayToolAuth, RelayToolRegistration};
 use fabushi_harness::memory::MemoryAddOutcome;
@@ -30,14 +31,14 @@ use fabushi_harness::server_ops::{CreateBotInput, PatchBotInput, ServerOpsError}
 use gpui_telegram_core::types::{ChatId, UserId};
 use gpui_telegram_proto::fabushi_harness_contracts::{
     FABUSHI_CANONICAL_API_PREFIX, FABUSHI_CANONICAL_PREFIX_HEADER, FABUSHI_DEPRECATED_API_PREFIXES,
-    FabushiErrorDetail, FabushiFeedBriefDto, FabushiFeedCreatePostRequest,
-    FabushiFeedDeleteResponse, FabushiFeedGenerateRequest, FabushiFeedGenerateResponse,
-    FabushiFeedMarkReadRequest, FabushiFeedPostDto, FabushiFeedPreviewCardDto,
-    FabushiFeedRankedItemDto, FabushiFeedReorderRequest, FabushiFeedReorderResponse,
-    FabushiFeedScheduleDto, FabushiFeedSnapshotResponse, FabushiFeedSourceLinkDto,
-    FabushiFeedTasteProfileDto, FabushiFeedUpdateBriefRequest, FabushiFeedUpdateBriefResponse,
-    FabushiFeedUpdatePostRequest, FabushiProviderUnavailableDto, FabushiRpcRequest,
-    FabushiRpcResponse,
+    FabushiErrorDetail, FabushiFeedAttachmentCardDto, FabushiFeedBriefDto,
+    FabushiFeedChecklistItemDto, FabushiFeedCreatePostRequest, FabushiFeedDeleteResponse,
+    FabushiFeedGenerateRequest, FabushiFeedGenerateResponse, FabushiFeedMarkReadRequest,
+    FabushiFeedPostDto, FabushiFeedPreviewCardDto, FabushiFeedRankedItemDto,
+    FabushiFeedReorderRequest, FabushiFeedReorderResponse, FabushiFeedScheduleDto,
+    FabushiFeedSnapshotResponse, FabushiFeedSourceLinkDto, FabushiFeedTasteProfileDto,
+    FabushiFeedUpdateBriefRequest, FabushiFeedUpdateBriefResponse, FabushiFeedUpdatePostRequest,
+    FabushiProviderUnavailableDto, FabushiRpcRequest, FabushiRpcResponse,
 };
 use gpui_telegram_proto::miniapp_contracts::{ChatCallbackRequest, PeerBotActionResult};
 use serde::Deserialize;
@@ -2038,6 +2039,122 @@ fn hydrate_feed_post_with_live_bot(
     post
 }
 
+fn feed_attachment_card_to_dto(card: FeedAttachmentCard) -> FabushiFeedAttachmentCardDto {
+    match card {
+        FeedAttachmentCard::Deadline {
+            title,
+            subtitle,
+            due_at_ms,
+            month_label,
+            day_number,
+            weekday_label,
+            time_label,
+            tone,
+            action_url,
+        } => FabushiFeedAttachmentCardDto::Deadline {
+            title,
+            subtitle,
+            due_at_ms,
+            month_label,
+            day_number,
+            weekday_label,
+            time_label,
+            tone: tone.as_str().to_string(),
+            action_url,
+        },
+        FeedAttachmentCard::Status {
+            badge_label,
+            title,
+            subtitle,
+            meta_left,
+            meta_right,
+            tone,
+            action_url,
+        } => FabushiFeedAttachmentCardDto::Status {
+            badge_label,
+            title,
+            subtitle,
+            meta_left,
+            meta_right,
+            tone: tone.as_str().to_string(),
+            action_url,
+        },
+        FeedAttachmentCard::Checklist {
+            title,
+            items,
+            action_url,
+        } => FabushiFeedAttachmentCardDto::Checklist {
+            title,
+            items: items
+                .into_iter()
+                .map(|i| FabushiFeedChecklistItemDto {
+                    label: i.label,
+                    done: i.done,
+                })
+                .collect(),
+            action_url,
+        },
+    }
+}
+
+fn feed_attachment_card_from_dto(dto: FabushiFeedAttachmentCardDto) -> FeedAttachmentCard {
+    match dto {
+        FabushiFeedAttachmentCardDto::Deadline {
+            title,
+            subtitle,
+            due_at_ms,
+            month_label,
+            day_number,
+            weekday_label,
+            time_label,
+            tone,
+            action_url,
+        } => FeedAttachmentCard::Deadline {
+            title,
+            subtitle,
+            due_at_ms,
+            month_label,
+            day_number,
+            weekday_label,
+            time_label,
+            tone: FeedCardTone::from_str_lossy(&tone),
+            action_url,
+        },
+        FabushiFeedAttachmentCardDto::Status {
+            badge_label,
+            title,
+            subtitle,
+            meta_left,
+            meta_right,
+            tone,
+            action_url,
+        } => FeedAttachmentCard::Status {
+            badge_label,
+            title,
+            subtitle,
+            meta_left,
+            meta_right,
+            tone: FeedCardTone::from_str_lossy(&tone),
+            action_url,
+        },
+        FabushiFeedAttachmentCardDto::Checklist {
+            title,
+            items,
+            action_url,
+        } => FeedAttachmentCard::Checklist {
+            title,
+            items: items
+                .into_iter()
+                .map(|i| FeedChecklistItem {
+                    label: i.label,
+                    done: i.done,
+                })
+                .collect(),
+            action_url,
+        },
+    }
+}
+
 fn feed_post_to_dto(post: FeedPost) -> FabushiFeedPostDto {
     FabushiFeedPostDto {
         id: post.id,
@@ -2089,6 +2206,18 @@ fn feed_post_to_dto(post: FeedPost) -> FabushiFeedPostDto {
         trigger_kind: post.trigger_kind.as_str().to_string(),
         created_at_ms: post.created_at_ms,
         updated_at_ms: post.updated_at_ms,
+        signal_kind: post.signal_kind.as_str().to_string(),
+        severity: post.severity.as_str().to_string(),
+        icon_kind: post.icon_kind.as_str().to_string(),
+        attachment_cards: post
+            .attachment_cards
+            .into_iter()
+            .map(feed_attachment_card_to_dto)
+            .collect(),
+        source_origin: post.source_origin,
+        dedup_key: post.dedup_key,
+        dismissed: post.dismissed,
+        target_chat_hint: post.target_chat_hint,
     }
 }
 
@@ -2177,10 +2306,14 @@ fn ensure_user_feed_driver(
     let lang_override = preferred_language
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let resolved_author = author_override.or_else(|| resolve_server_feed_author(state, user_id, None));
+    let resolved_author =
+        author_override.or_else(|| resolve_server_feed_author(state, user_id, None));
     if !feed.has_driver() || lang_override.is_some() || resolved_author.is_some() {
+        let wf = state.harness.workflow_service();
         let mut driver = gpui_telegram_agent::FabushiFeedDriverImpl::new(engine)
-            .with_user_id(user_id.0.to_string());
+            .with_user_id(user_id.0.to_string())
+            .with_workflow_service(Arc::clone(wf))
+            .with_scheduler(Arc::clone(wf.scheduler()));
         if let Some(lang) = lang_override {
             driver = driver.with_preferred_language(lang);
         }
@@ -2378,6 +2511,21 @@ async fn feed_posts_create(
         author_avatar_url,
         trigger_kind: Some(FeedTriggerKind::UserCreated),
         manual_rank: req.manual_rank,
+        signal_kind: req
+            .signal_kind
+            .as_deref()
+            .map(FeedSignalKind::from_str_lossy),
+        severity: req.severity.as_deref().map(FeedSeverity::from_str_lossy),
+        icon_kind: req.icon_kind.as_deref().map(FeedIconKind::from_str_lossy),
+        attachment_cards: req
+            .attachment_cards
+            .into_iter()
+            .map(feed_attachment_card_from_dto)
+            .collect(),
+        source_origin: req.source_origin,
+        dedup_key: req.dedup_key,
+        dismissed: req.dismissed,
+        target_chat_hint: req.target_chat_hint,
     };
     match ws.feed.create_post(input) {
         Ok(post) => created_json(feed_post_to_dto(hydrate_feed_post_with_live_bot(
@@ -2448,6 +2596,34 @@ async fn feed_posts_patch(
             Some(None)
         } else {
             req.manual_rank.map(Some)
+        },
+        signal_kind: req
+            .signal_kind
+            .as_deref()
+            .map(FeedSignalKind::from_str_lossy),
+        severity: req.severity.as_deref().map(FeedSeverity::from_str_lossy),
+        icon_kind: req.icon_kind.as_deref().map(FeedIconKind::from_str_lossy),
+        attachment_cards: req.attachment_cards.map(|cards| {
+            cards
+                .into_iter()
+                .map(feed_attachment_card_from_dto)
+                .collect()
+        }),
+        source_origin: if req.clear_source_origin {
+            Some(None)
+        } else {
+            req.source_origin.map(Some)
+        },
+        dedup_key: if req.clear_dedup_key {
+            Some(None)
+        } else {
+            req.dedup_key.map(Some)
+        },
+        dismissed: req.dismissed,
+        target_chat_hint: if req.clear_target_chat_hint {
+            Some(None)
+        } else {
+            req.target_chat_hint.map(Some)
         },
     };
     match ws.feed.update_post(&post_id, patch) {
@@ -2580,6 +2756,43 @@ async fn feed_posts_read(
     }
 }
 
+async fn feed_posts_dismiss(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(post_id): Path<String>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.feed.dismiss_post(&post_id) {
+        Ok(Some(post)) => ok_json(feed_post_to_dto(hydrate_feed_post_with_live_bot(
+            &state,
+            auth.user_id,
+            post,
+        ))),
+        Ok(None) => crate::routes::err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("Feed post `{post_id}` not found"),
+        ),
+        Err(err) => {
+            let safe_msg = fabushi_harness::engine::p0::bounded_diag_snippet(&err, 512);
+            tracing::error!(
+                phase = "fabushi_feed_dismiss",
+                error_code = "feed_internal_error",
+                error = %safe_msg,
+                "Personal editorial feed dismiss route returned 500 error"
+            );
+            crate::routes::err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "feed_internal_error",
+                &safe_msg,
+            )
+        }
+    }
+}
+
 async fn feed_brief_get(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     let ws = match state.try_harness_workspace_for_user(auth.user_id) {
         Ok(ws) => ws,
@@ -2648,6 +2861,10 @@ pub fn canonical_router() -> Router<Arc<AppState>> {
             post(feed_posts_repost),
         )
         .route("/api/v1/fabushi/feed/posts/{id}/read", post(feed_posts_read))
+        .route(
+            "/api/v1/fabushi/feed/posts/{id}/dismiss",
+            post(feed_posts_dismiss),
+        )
         .route(
             "/api/v1/fabushi/feed/brief",
             get(feed_brief_get).put(feed_brief_put),
@@ -3767,5 +3984,94 @@ mod tests {
         let del_dto: FabushiFeedDeleteResponse =
             serde_json::from_value(read_json(del_resp).await).expect("parse delete");
         assert!(del_dto.deleted);
+
+        // 11. Structured attachment_cards + proactive signal fields + dismiss endpoint
+        let structured_create = json!({
+            "title": "Simular Box main 即将删除",
+            "body": "启动一次 main 保住这台 Box。",
+            "category": "Cloud",
+            "signal_kind": "deadline",
+            "severity": "urgent",
+            "icon_kind": "cloud_server",
+            "source_origin": "session:Simular Box",
+            "dedup_key": "simular_box_delete_2026_12_08",
+            "target_chat_hint": "simular_ops",
+            "attachment_cards": [
+                {
+                    "kind": "deadline",
+                    "title": "Simular Box main 删除",
+                    "subtitle": "启动一次 main，保住这台 Box",
+                    "due_at_ms": 1796755320000_i64,
+                    "month_label": "Dec",
+                    "day_number": "8",
+                    "weekday_label": "Tue",
+                    "time_label": "18:42",
+                    "tone": "critical",
+                    "action_url": "fabushi://chat/simular_ops"
+                }
+            ]
+        })
+        .to_string();
+        let structured_resp = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/feed/posts",
+            Some(&auth_a),
+            Some(&structured_create),
+        )
+        .await;
+        assert_eq!(structured_resp.status(), StatusCode::CREATED);
+        let structured_post: FabushiFeedPostDto =
+            serde_json::from_value(read_json(structured_resp).await).expect("parse structured post");
+        assert_eq!(structured_post.signal_kind, "deadline");
+        assert_eq!(structured_post.severity, "urgent");
+        assert_eq!(structured_post.icon_kind, "cloud_server");
+        assert_eq!(
+            structured_post.source_origin.as_deref(),
+            Some("session:Simular Box")
+        );
+        assert_eq!(
+            structured_post.target_chat_hint.as_deref(),
+            Some("simular_ops")
+        );
+        assert_eq!(structured_post.attachment_cards.len(), 1);
+        assert!(!structured_post.dismissed);
+
+        let dismiss_resp = send_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/fabushi/feed/posts/{}/dismiss", structured_post.id),
+            Some(&auth_a),
+            None,
+        )
+        .await;
+        assert_eq!(dismiss_resp.status(), StatusCode::OK);
+        let dismissed_dto: FabushiFeedPostDto =
+            serde_json::from_value(read_json(dismiss_resp).await).expect("parse dismissed post");
+        assert!(dismissed_dto.dismissed);
+
+        let after_dismiss_resp =
+            send_req(&app, Method::GET, "/api/v1/fabushi/feed", Some(&auth_a), None).await;
+        assert_eq!(after_dismiss_resp.status(), StatusCode::OK);
+        let after_dismiss_snap: FabushiFeedSnapshotResponse =
+            serde_json::from_value(read_json(after_dismiss_resp).await)
+                .expect("parse snap after dismiss");
+        assert!(
+            !after_dismiss_snap
+                .items
+                .iter()
+                .any(|item| item.post.id == structured_post.id),
+            "Dismissed post must be excluded from active feed snapshot"
+        );
+
+        let missing_dismiss = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/feed/posts/fpost_nonexistent/dismiss",
+            Some(&auth_a),
+            None,
+        )
+        .await;
+        assert_eq!(missing_dismiss.status(), StatusCode::NOT_FOUND);
     }
 }

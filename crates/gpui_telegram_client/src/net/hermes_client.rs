@@ -2507,4 +2507,21 @@ impl HermesClient {
             .request_json::<(), _>(Method::POST, &path, Some(token), None)
             .await
     }
+
+    pub async fn fabushi_feed_dismiss(
+        &self,
+        token: &str,
+        post_id: &str,
+    ) -> Result<
+        gpui_telegram_proto::fabushi_harness_contracts::FabushiFeedPostDto,
+        HttpClientError,
+    > {
+        let path = format!(
+            "/api/v1/fabushi/feed/posts/{}/dismiss",
+            percent_encode_rfc3986(post_id)
+        );
+        self.http
+            .request_json(Method::POST, &path, Some(token), None::<&()>)
+            .await
+    }
 }

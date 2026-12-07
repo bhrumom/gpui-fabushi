@@ -287,6 +287,75 @@ pub struct FabushiFeedPreviewCardDto {
     pub image_url: Option<String>,
 }
 
+/// Single checklist item inside a structured [`FabushiFeedAttachmentCardDto::Checklist`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedChecklistItemDto {
+    pub label: String,
+    #[serde(default)]
+    pub done: bool,
+}
+
+fn default_feed_card_tone() -> String {
+    "info".to_string()
+}
+
+fn default_feed_signal_kind() -> String {
+    "digest_briefing".to_string()
+}
+
+fn default_feed_severity() -> String {
+    "normal".to_string()
+}
+
+fn default_feed_icon_kind() -> String {
+    "sparkle_insight".to_string()
+}
+
+/// Structured embedded attachment card rendered inside an editorial feed post.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FabushiFeedAttachmentCardDto {
+    Deadline {
+        title: String,
+        #[serde(default)]
+        subtitle: String,
+        due_at_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        month_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        day_number: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weekday_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_label: Option<String>,
+        #[serde(default = "default_feed_card_tone")]
+        tone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_url: Option<String>,
+    },
+    Status {
+        badge_label: String,
+        title: String,
+        #[serde(default)]
+        subtitle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta_left: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta_right: Option<String>,
+        #[serde(default = "default_feed_card_tone")]
+        tone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_url: Option<String>,
+    },
+    Checklist {
+        title: String,
+        #[serde(default)]
+        items: Vec<FabushiFeedChecklistItemDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_url: Option<String>,
+    },
+}
+
 /// Wire representation of one personal editorial feed post.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FabushiFeedPostDto {
@@ -336,6 +405,22 @@ pub struct FabushiFeedPostDto {
     pub trigger_kind: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(default = "default_feed_signal_kind")]
+    pub signal_kind: String,
+    #[serde(default = "default_feed_severity")]
+    pub severity: String,
+    #[serde(default = "default_feed_icon_kind")]
+    pub icon_kind: String,
+    #[serde(default)]
+    pub attachment_cards: Vec<FabushiFeedAttachmentCardDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    #[serde(default)]
+    pub dismissed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_hint: Option<String>,
 }
 
 /// Ranked editorial feed entry returned by `GET /api/v1/fabushi/feed`.
@@ -465,6 +550,22 @@ pub struct FabushiFeedCreatePostRequest {
     pub author_avatar_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_rank: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_kind: Option<String>,
+    #[serde(default)]
+    pub attachment_cards: Vec<FabushiFeedAttachmentCardDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    #[serde(default)]
+    pub dismissed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_hint: Option<String>,
 }
 
 /// Request payload for `PATCH /api/v1/fabushi/feed/posts/{id}`.
@@ -508,6 +609,28 @@ pub struct FabushiFeedUpdatePostRequest {
     pub manual_rank: Option<i64>,
     #[serde(default)]
     pub clear_manual_rank: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_cards: Option<Vec<FabushiFeedAttachmentCardDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_origin: Option<String>,
+    #[serde(default)]
+    pub clear_source_origin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    #[serde(default)]
+    pub clear_dedup_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_hint: Option<String>,
+    #[serde(default)]
+    pub clear_target_chat_hint: bool,
 }
 
 /// Request payload for `POST /api/v1/fabushi/feed/reorder`.
@@ -683,6 +806,49 @@ mod tests {
                     trigger_kind: "on_demand".to_string(),
                     created_at_ms: 1_700_000_000_000,
                     updated_at_ms: 1_700_000_000_000,
+                    signal_kind: "deadline".to_string(),
+                    severity: "high".to_string(),
+                    icon_kind: "calendar_deadline".to_string(),
+                    attachment_cards: vec![
+                        FabushiFeedAttachmentCardDto::Deadline {
+                            title: "Simular Box main 删除".to_string(),
+                            subtitle: "启动一次 main，保住这台 Box".to_string(),
+                            due_at_ms: 1_700_100_000_000,
+                            month_label: Some("Dec".to_string()),
+                            day_number: Some("8".to_string()),
+                            weekday_label: Some("Tue".to_string()),
+                            time_label: Some("18:42".to_string()),
+                            tone: "critical".to_string(),
+                            action_url: Some("fabushi://chat/main".to_string()),
+                        },
+                        FabushiFeedAttachmentCardDto::Status {
+                            badge_label: "等待人工确认".to_string(),
+                            title: "Workflow checkpoint".to_string(),
+                            subtitle: "Browser login required".to_string(),
+                            meta_left: Some("workflow:nightly".to_string()),
+                            meta_right: Some("run_1".to_string()),
+                            tone: "warning".to_string(),
+                            action_url: Some("fabushi://workflows/run_1".to_string()),
+                        },
+                        FabushiFeedAttachmentCardDto::Checklist {
+                            title: "Release Checklist".to_string(),
+                            items: vec![
+                                FabushiFeedChecklistItemDto {
+                                    label: "Run guardrails".to_string(),
+                                    done: true,
+                                },
+                                FabushiFeedChecklistItemDto {
+                                    label: "Tag v2.14.0".to_string(),
+                                    done: false,
+                                },
+                            ],
+                            action_url: None,
+                        },
+                    ],
+                    source_origin: Some("workflow:nightly".to_string()),
+                    dedup_key: Some("wf:nightly:run_1".to_string()),
+                    dismissed: false,
+                    target_chat_hint: Some("main".to_string()),
                 },
                 usefulness_score: 52.5,
                 is_recent_bucket: true,
@@ -734,5 +900,47 @@ mod tests {
         assert_eq!(legacy_dto.like_count, 0);
         assert_eq!(legacy_dto.reply_count, 0);
         assert_eq!(legacy_dto.repost_count, 0);
+    }
+
+    #[test]
+    fn feed_post_dto_backward_compatible_with_legacy_json() {
+        let legacy_json = r#"{
+            "id": "fpost_legacy",
+            "title": "Legacy Post",
+            "body": "Still parses cleanly.",
+            "icon": "✨",
+            "category": "Tech",
+            "why_shown": "Brief match",
+            "action_kind": "discuss",
+            "action_label": "讨论",
+            "is_read": false,
+            "is_liked": false,
+            "author_name": "Fabushi",
+            "trigger_kind": "on_demand",
+            "created_at_ms": 1700000000000,
+            "updated_at_ms": 1700000000000
+        }"#;
+        let parsed: FabushiFeedPostDto =
+            serde_json::from_str(legacy_json).expect("legacy post json must parse");
+        assert_eq!(parsed.signal_kind, "digest_briefing");
+        assert_eq!(parsed.severity, "normal");
+        assert_eq!(parsed.icon_kind, "sparkle_insight");
+        assert!(parsed.attachment_cards.is_empty());
+        assert_eq!(parsed.source_origin, None);
+        assert_eq!(parsed.dedup_key, None);
+        assert!(!parsed.dismissed);
+        assert_eq!(parsed.target_chat_hint, None);
+
+        let legacy_create = r#"{"title":"New","body":"Body"}"#;
+        let parsed_create: FabushiFeedCreatePostRequest =
+            serde_json::from_str(legacy_create).expect("legacy create json must parse");
+        assert!(parsed_create.attachment_cards.is_empty());
+        assert!(!parsed_create.dismissed);
+
+        let legacy_patch = r#"{"title":"Updated"}"#;
+        let parsed_patch: FabushiFeedUpdatePostRequest =
+            serde_json::from_str(legacy_patch).expect("legacy patch json must parse");
+        assert_eq!(parsed_patch.dismissed, None);
+        assert_eq!(parsed_patch.attachment_cards, None);
     }
 }

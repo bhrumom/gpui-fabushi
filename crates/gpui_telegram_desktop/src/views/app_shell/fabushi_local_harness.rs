@@ -492,6 +492,16 @@ impl FabushiLocalHarness {
         &self.feed_service
     }
 
+    /// Binds this local harness's [`FabushiWorkflowService`] and [`FabushiScheduler`] into the
+    /// desktop composite feed driver so real workflow alerts, checkpoints, and schedules surface
+    /// in the Editorial Feed without duplicating handles.
+    pub fn bind_desktop_feed_driver(
+        &self,
+        driver: &crate::views::app_shell::desktop_feed_driver::DesktopCompositeFeedDriver,
+    ) {
+        driver.attach_harness_services(self.workflow_service(), Arc::clone(&self.scheduler));
+    }
+
     /// Binds a Tokio runtime handle and starts the local zero-polling autonomous Editorial Feed
     /// scheduler idempotently (safe to call from GPUI's main UI thread).
     pub fn start_autonomous_feed_scheduler(&self, runtime: &tokio::runtime::Handle) {

@@ -17,14 +17,16 @@ use gpui_telegram_proto::contracts::CreateChatRequest;
 use crate::i18n::tr_str;
 use crate::theme::TdesktopThemePalette;
 use crate::views::app_shell::provider_reauth::open_external_url_in_system_browser;
+use crate::views::apple_sidebar::AppleSidebarSection;
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::community::{
     ActiveCommunityInput, CommunityWorkspace, CommunityWorkspaceAction, EditorialBotProfile,
     EditorialFeedDisplayMode,
 };
-use crate::views::content_hub::ContentHubInputTarget;
+use crate::views::content_hub::{ContentHubInputTarget, MarketplaceNavTab};
 use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::side_panel::SidePanelPaneKind;
+use crate::views::settings::sections::BillingCenterTab;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 
 impl AppShell {
@@ -39,7 +41,11 @@ impl AppShell {
         let sidebar_w = self.apple_sidebar.read(cx).effective_width();
         let owned_actor_ids = self.collect_shell_owned_community_actor_ids();
         let editorial_bots = self.collect_editorial_bot_profiles();
-        let feed_service = Arc::clone(self.ensure_fabushi_harness().feed_service());
+        let harness = self.ensure_fabushi_harness();
+        if let Some(ref driver) = self.bot_browser.desktop_feed_driver {
+            harness.bind_desktop_feed_driver(driver);
+        }
+        let feed_service = Arc::clone(harness.feed_service());
 
         let cw = if let Some(existing) = self.community_workspace.clone() {
             let needs_attach = existing
@@ -158,6 +164,9 @@ impl AppShell {
             return;
         };
         let harness = self.ensure_fabushi_harness();
+        if let Some(ref driver) = self.bot_browser.desktop_feed_driver {
+            harness.bind_desktop_feed_driver(driver);
+        }
         let feed_service = Arc::clone(harness.feed_service());
         let mut rx = feed_service.subscribe_events();
         self.bot_browser.feed_event_listener_generation = self
@@ -173,6 +182,7 @@ impl AppShell {
                 let should_refresh = match rx.recv().await {
                     Ok(
                         FeedEvent::PostsChanged { .. }
+                        | FeedEvent::PostDismissed { .. }
                         | FeedEvent::BriefUpdated { .. }
                         | FeedEvent::ScheduleUpdated { .. }
                         | FeedEvent::GenerationStarted { .. }
@@ -1079,6 +1089,7 @@ impl AppShell {
                 title,
                 excerpt,
                 author_bot_id,
+                target_chat_hint,
             } => {
                 if self
                     .community_workspace
@@ -1089,7 +1100,12 @@ impl AppShell {
                     let _ = feed_svc.mark_read(&post_id, true);
                     let _ = feed_svc.record_discussion(&post_id, Some(&title));
                 }
-                self.dock_feed_into_messages_for_bot(true, author_bot_id, cx);
+                self.dock_feed_into_messages_targeted(
+                    true,
+                    target_chat_hint.as_deref(),
+                    author_bot_id,
+                    cx,
+                );
                 if let Some(cw) = self.community_workspace.clone() {
                     cw.update(cx, |w, wcx| w.blur_active_input(wcx));
                     self.community_ime_preedit_input_gen = None;
@@ -1122,6 +1138,7 @@ impl AppShell {
                 title,
                 prompt,
                 author_bot_id,
+                target_chat_hint,
             } => {
                 if self
                     .community_workspace
@@ -1132,7 +1149,12 @@ impl AppShell {
                     let _ = feed_svc.mark_read(&post_id, true);
                     let _ = feed_svc.record_action(&post_id, Some(&title));
                 }
-                let target_chat = self.dock_feed_into_messages_for_bot(true, author_bot_id, cx);
+                let target_chat = self.dock_feed_into_messages_targeted(
+                    true,
+                    target_chat_hint.as_deref(),
+                    author_bot_id,
+                    cx,
+                );
                 if let Some(cw) = self.community_workspace.clone() {
                     cw.update(cx, |w, wcx| w.blur_active_input(wcx));
                     self.community_ime_preedit_input_gen = None;
@@ -1171,10 +1193,159 @@ impl AppShell {
                 }
                 cx.notify();
             }
+            CommunityWorkspaceAction::OpenInternalDeepLink { uri } => {
+                self.handle_feed_internal_deep_link(&uri, cx);
+            }
             CommunityWorkspaceAction::OpenProviderSettings => {
                 self.open_ai_providers_settings(cx);
             }
         }
+    }
+
+    /// Routes validated internal `fabushi://` deep-links from Editorial Feed cards/prose into
+    /// native Fabushi Desktop destinations without opening an external browser.
+    pub fn handle_feed_internal_deep_link(&mut self, uri: &str, cx: &mut Context<Self>) {
+        let trimmed = uri.trim();
+        if !fabushi_harness::feed::is_allowed_fabushi_deep_link(trimmed) {
+            return;
+        }
+        let Some(rest) = trimmed.strip_prefix("fabushi://") else {
+            return;
+        };
+        let path = rest
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_matches('/');
+        if let Some(chat_hint) = path.strip_prefix("chat/") {
+            let hint = chat_hint.trim();
+            self.dock_feed_into_messages_with_hint(
+                true,
+                (!hint.is_empty()).then_some(hint),
+                cx,
+            );
+            return;
+        }
+        match path {
+            "settings/providers" => {
+                self.open_ai_providers_settings(cx);
+            }
+            "settings/connectors" => {
+                self.open_marketplace_tab(MarketplaceNavTab::Apps, cx);
+            }
+            "settings/billing" => {
+                self.open_billing_center(BillingCenterTab::Plans, cx);
+            }
+            "workflows" => {
+                self.select_apple_sidebar_section(AppleSidebarSection::Workflows, cx);
+            }
+            "feed/brief" => {
+                let cw = self.ensure_community_workspace_background(cx);
+                cw.update(cx, |w, wcx| {
+                    w.state.editorial.controls_open = true;
+                    w.state.focus_input(ActiveCommunityInput::EditorialBrief);
+                    wcx.notify();
+                });
+                cx.notify();
+            }
+            other if other.starts_with("workflows/") => {
+                self.select_apple_sidebar_section(AppleSidebarSection::Workflows, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Resolves a specific target chat matching `hint` (chat ID, `local_chat_<id>_bot_<bid>`,
+    /// `b:<bot_user_id>`, bot `agent_id`/`username`/`display_name`, or dialog title), falling
+    /// back gracefully to [`Self::resolve_primary_fabushi_bot_chat_target`].
+    fn resolve_feed_bot_chat_target(
+        &self,
+        hint: Option<&str>,
+        preferred_bot_id: Option<i64>,
+        cx: &App,
+    ) -> Option<(u64, Option<String>, bool)> {
+        let is_non_group = |cid: u64| -> bool {
+            self.session_sync
+                .rich_chats_by_id
+                .get(&cid)
+                .is_none_or(|rc| !rc.is_group && !rc.is_channel)
+        };
+        let dialog_title = |cid: u64| -> Option<String> {
+            self.sidebar
+                .read(cx)
+                .dialogs
+                .iter()
+                .find(|d| d.id == cid)
+                .map(|d| d.peer_name.clone())
+                .filter(|s| !s.trim().is_empty())
+        };
+
+        if let Some(raw_hint) = hint.map(str::trim).filter(|s| !s.is_empty()) {
+            let low = raw_hint.to_ascii_lowercase();
+
+            // 1. Direct numeric chat_id or `local_chat_<cid>_bot_<bid>` session key.
+            let parsed_cid = raw_hint.parse::<u64>().ok().or_else(|| {
+                low.strip_prefix("local_chat_")
+                    .and_then(|s| s.split('_').next())
+                    .and_then(|n| n.parse::<u64>().ok())
+            });
+            if let Some(cid) = parsed_cid.filter(|&c| c > 0) {
+                let exists = self.sidebar.read(cx).dialogs.iter().any(|d| d.id == cid)
+                    || self.session_sync.rich_chats_by_id.contains_key(&cid);
+                if exists {
+                    return Some((cid, dialog_title(cid), self.is_chat_bot(cid, cx)));
+                }
+            }
+
+            // 2. Bot user ID (`b:<id>` or `_bot_<id>`), agent_id, username, or display_name.
+            let parsed_bot_uid = low
+                .strip_prefix("b:")
+                .and_then(|n| n.parse::<i64>().ok())
+                .or_else(|| {
+                    low.rsplit_once("_bot_")
+                        .and_then(|(_, n)| n.parse::<i64>().ok())
+                });
+            if let Some(fb) = self.miniapps.fabushi_bots.iter().find(|fb| {
+                fb.companion_chat_id.is_some_and(|c| c > 0)
+                    && (parsed_bot_uid == Some(fb.bot_user_id)
+                        || fb.agent_id.eq_ignore_ascii_case(raw_hint)
+                        || fb.username.trim_start_matches('@').eq_ignore_ascii_case(raw_hint.trim_start_matches('@'))
+                        || fb.display_name.eq_ignore_ascii_case(raw_hint))
+            }) {
+                if let Some(cid) = fb.companion_chat_id.filter(|&c| c > 0).map(|c| c as u64) {
+                    let title = (!fb.display_name.trim().is_empty())
+                        .then(|| fb.display_name.clone())
+                        .or_else(|| dialog_title(cid));
+                    return Some((cid, title, true));
+                }
+            }
+            if let Some(uid) = parsed_bot_uid.filter(|&v| v > 0).map(|v| v as u64) {
+                if let Some((&cid, _)) = self
+                    .session_sync
+                    .chat_peer_user_ids
+                    .iter()
+                    .find(|(cid, pid)| **pid == uid && is_non_group(**cid))
+                {
+                    return Some((cid, dialog_title(cid), true));
+                }
+            }
+
+            // 3. Matching dialog by peer name (exact then substring).
+            let dialogs = &self.sidebar.read(cx).dialogs;
+            if let Some(d) = dialogs
+                .iter()
+                .find(|d| d.peer_name.eq_ignore_ascii_case(raw_hint))
+                .or_else(|| {
+                    dialogs
+                        .iter()
+                        .find(|d| d.peer_name.to_ascii_lowercase().contains(&low))
+                })
+            {
+                return Some((d.id, Some(d.peer_name.clone()), self.is_chat_bot(d.id, cx)));
+            }
+        }
+
+        self.resolve_primary_fabushi_bot_chat_target(preferred_bot_id, cx)
     }
 
     /// Resolves the best target chat `(chat_id, title_hint, is_bot)` for Editorial Feed discussions
@@ -1318,7 +1489,7 @@ impl AppShell {
         prefer_primary_bot: bool,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
-        self.dock_feed_into_messages_for_bot(prefer_primary_bot, None, cx)
+        self.dock_feed_into_messages_targeted(prefer_primary_bot, None, None, cx)
     }
 
     /// Same as [`Self::dock_feed_into_messages`], targeting a specific producing Bot's chat when
@@ -1329,18 +1500,42 @@ impl AppShell {
         preferred_bot_id: Option<i64>,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
+        self.dock_feed_into_messages_targeted(prefer_primary_bot, None, preferred_bot_id, cx)
+    }
+
+    /// Variant of [`Self::dock_feed_into_messages`] honoring an optional `target_chat_hint` so
+    /// feed items tied to a specific bot thread land directly in that conversation.
+    pub fn dock_feed_into_messages_with_hint(
+        &mut self,
+        prefer_primary_bot: bool,
+        target_chat_hint: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        self.dock_feed_into_messages_targeted(prefer_primary_bot, target_chat_hint, None, cx)
+    }
+
+    /// Unified docking helper honoring explicit `target_chat_hint` first, then `preferred_bot_id`,
+    /// then the primary Fabushi bot or active chat.
+    fn dock_feed_into_messages_targeted(
+        &mut self,
+        prefer_primary_bot: bool,
+        target_chat_hint: Option<&str>,
+        preferred_bot_id: Option<i64>,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
         self.leave_community_panel_if_active(cx);
         let active_cid = self
             .stage
             .read(cx)
             .active_chat_id
             .or_else(|| self.sidebar.read(cx).active_chat_id);
-        let chosen_target =
-            if preferred_bot_id.is_some() || prefer_primary_bot || active_cid.is_none() {
-                self.resolve_primary_fabushi_bot_chat_target(preferred_bot_id, cx)
-            } else {
-                active_cid.map(|cid| (cid, None, self.is_chat_bot(cid, cx)))
-            };
+        let chosen_target = if target_chat_hint.is_some_and(|s| !s.trim().is_empty()) {
+            self.resolve_feed_bot_chat_target(target_chat_hint, preferred_bot_id, cx)
+        } else if preferred_bot_id.is_some() || prefer_primary_bot || active_cid.is_none() {
+            self.resolve_primary_fabushi_bot_chat_target(preferred_bot_id, cx)
+        } else {
+            active_cid.map(|cid| (cid, None, self.is_chat_bot(cid, cx)))
+        };
 
         let resolved_cid = if let Some((cid, title_hint, is_bot)) = chosen_target {
             if self.active_panel != ActiveWorkspacePanel::Chats

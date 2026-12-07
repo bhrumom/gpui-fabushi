@@ -74,12 +74,17 @@ pub enum CommunityWorkspaceAction {
         title: String,
         excerpt: String,
         author_bot_id: Option<i64>,
+        target_chat_hint: Option<String>,
     },
     StartFeedPostAction {
         post_id: String,
         title: String,
         prompt: String,
         author_bot_id: Option<i64>,
+        target_chat_hint: Option<String>,
+    },
+    OpenInternalDeepLink {
+        uri: String,
     },
     OpenProviderSettings,
 }

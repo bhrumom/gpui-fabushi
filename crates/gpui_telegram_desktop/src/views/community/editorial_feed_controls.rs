@@ -5,7 +5,10 @@
 //! local schedule visibility, and the optional legacy Community Hub escape hatch cleanly behind
 //! the top-right sliders toggle.
 
-use fabushi_harness::feed::FeedGenerationStage;
+use fabushi_harness::feed::{
+    DEFAULT_FEED_BRIEF, FeedAttachmentCard, FeedGenerationStage, FeedIconKind, FeedSeverity,
+    FeedSignalKind,
+};
 use std::collections::HashSet;
 
 use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Timelike};
@@ -22,8 +25,8 @@ use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_
 use super::state::ActiveCommunityInput;
 use super::workspace::CommunityWorkspace;
 
-/// Default editorial feed brief matching Muse's concise, high-signal editorial tone.
-pub const DEFAULT_EDITORIAL_BRIEF: &str = "Make me a feed about my interests. Keep the tone clear and direct. Ensure it is quick to skim. Try to avoid clickbait.";
+/// Default editorial feed brief synchronized with `fabushi_harness::feed::DEFAULT_FEED_BRIEF`.
+pub const DEFAULT_EDITORIAL_BRIEF: &str = DEFAULT_FEED_BRIEF;
 
 /// Display mode for the unified single-column editorial feed renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,15 +45,17 @@ pub enum EditorialFeedFilter {
     All,
     Unread,
     Actionable,
+    Deadlines,
     Liked,
     Bookmarked,
 }
 
 impl EditorialFeedFilter {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::All,
         Self::Unread,
         Self::Actionable,
+        Self::Deadlines,
         Self::Liked,
         Self::Bookmarked,
     ];
@@ -60,6 +65,7 @@ impl EditorialFeedFilter {
             Self::All => tr_str(lang, "全部", "All"),
             Self::Unread => tr_str(lang, "未读", "Unread"),
             Self::Actionable => tr_str(lang, "待行动", "Actionable"),
+            Self::Deadlines => tr_str(lang, "截止提醒", "Deadlines"),
             Self::Liked => tr_str(lang, "已赞", "Liked"),
             Self::Bookmarked => tr_str(lang, "已收藏", "Saved"),
         }
@@ -117,6 +123,13 @@ pub struct EditorialPostItem {
     pub icon: String,
     pub category: String,
     pub why_shown: String,
+    pub signal_kind: FeedSignalKind,
+    pub severity: FeedSeverity,
+    pub icon_kind: FeedIconKind,
+    pub attachment_cards: Vec<FeedAttachmentCard>,
+    pub source_origin: Option<String>,
+    pub dismissed: bool,
+    pub target_chat_hint: Option<String>,
     pub source_links: Vec<EditorialSourceLink>,
     pub preview_cards: Vec<EditorialPreviewCard>,
     pub action_kind: EditorialActionKind,
@@ -246,11 +259,17 @@ impl EditorialFeedUiState {
     }
 
     pub fn unread_count(&self) -> u32 {
-        self.posts.iter().filter(|p| !p.is_read).count() as u32
+        self.posts
+            .iter()
+            .filter(|p| !p.dismissed && !p.is_read)
+            .count() as u32
     }
 
     pub fn bookmarked_count(&self) -> u32 {
-        self.posts.iter().filter(|p| p.is_bookmarked).count() as u32
+        self.posts
+            .iter()
+            .filter(|p| !p.dismissed && p.is_bookmarked)
+            .count() as u32
     }
 }
 
@@ -483,8 +502,8 @@ pub fn render_editorial_controls_panel(
                         if brief_focused { preedit } else { None },
                         tr_str(
                             lang,
-                            "描述你希望动态关注哪些方向、语气和筛选标准…",
-                            "Describe what your personal feed should cover and how it should read…",
+                            "描述你最关心的截止提醒、工作流阻塞、账号/政策变动或长期关注项目…",
+                            "Describe deadlines, workflow blockers, account/policy notices, and tracked projects…",
                         ),
                         brief_focused,
                         false,
@@ -493,6 +512,67 @@ pub fn render_editorial_controls_panel(
                         &pal,
                     )),
             )
+            // 1-click high-signal Brief focus presets
+            .child({
+                let presets: [(&'static str, &'static str, &'static str); 3] = [
+                    (
+                        "editorial-brief-preset-ops",
+                        tr_str(lang, "截止与阻塞优先", "Deadlines & Blockers"),
+                        tr_str(
+                            lang,
+                            "优先提醒即将到期的服务/续费/删除截止日、失败的工作流或等待确认的任务、OAuth 授权过期以及正在推进项目中的阻塞项。保持直接克制，不要空泛建议。",
+                            "Prioritize concrete upcoming deadlines, renewals/deletions, failed workflows, pending approvals, expired OAuth connectors, and active project blockers. Stay direct and never generate generic tips.",
+                        ),
+                    ),
+                    (
+                        "editorial-brief-preset-eng",
+                        tr_str(lang, "工程与 AI 动态", "AI & Engineering"),
+                        tr_str(
+                            lang,
+                            "聚焦我在推进的工程项目、重要模型/框架版本变更、安全公告与即将到期的工程事项。仅在有真实依据或链接时生成，简洁易扫读。",
+                            "Focus on active engineering work, important AI/framework releases, security advisories, and upcoming technical deadlines. Only surface grounded updates with real evidence.",
+                        ),
+                    ),
+                    (
+                        "editorial-brief-preset-billing",
+                        tr_str(lang, "账单与政策合规", "Billing & Policy"),
+                        tr_str(
+                            lang,
+                            "关注云服务账单额度、免费层回收/停机规则、隐私与 API 政策变更以及需要人工处理的订阅提醒，附上明确截止时间与操作入口。",
+                            "Monitor cloud billing limits, free-tier reclamation notices, policy/API changes, and subscription deadlines with clear due dates and direct action links.",
+                        ),
+                    ),
+                ];
+                let mut row = div().flex().flex_wrap().items_center().gap(px(5.0));
+                for (pid, label, preset_text) in presets {
+                    let text_owned = preset_text.to_string();
+                    row = row.child(
+                        div()
+                            .id(pid)
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(ob.bg_control())
+                            .border_1()
+                            .border_color(ob.border_hairline())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .text_size(px(11.0))
+                            .text_color(ob.text_secondary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.editorial.brief_draft = text_owned.clone();
+                                    this.state.editorial.status_notice = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(label),
+                    );
+                }
+                row
+            })
             .child(
                 div()
                     .flex()

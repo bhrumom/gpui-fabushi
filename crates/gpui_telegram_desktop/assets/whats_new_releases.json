@@ -1,5 +1,62 @@
 [
   {
+    "version": "2.18.0",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.18.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新升级主动情报信息流「动态 v2」（Proactive Intelligence Feed v2）多源真实信号采集引擎：自动汇总活跃 Bot 对话（72 小时内的截止日期、未解决报错与待接管项）、工作流失败与审批/人工接管暂停节点、定时任务（`FabushiScheduler` / Cron）及失败记录、待处理审批、看板截止日期与检查清单、异常 OAuth MCP 连接器健康诊断（`McpRegistry`）与有界只读 MCP 探测、三层记忆/Honcho 实体及实体驱动网页情报；对紧急运维与截止风险提供确定性直出通道，每条动态皆源于真实可溯源证据。",
+            "全面升级桌面端「动态」Muse 级结构化内嵌卡片与情境图标体系：新增 `Deadline` 卡片（带红顶迷你日历徽章与 `今天`/`明天`/`N天后` 动态倒计时）、`Status` 工作流/阻塞/审批状态卡片、`Checklist` 行动清单卡片，以及 12 类支持浅色/深色主题的分层圆角矢量实体图标；与既有 Bot 作者头像卡片及转发/点赞/收藏栏和谐共存，同时新增 `截止提醒`（Deadlines）筛选标签与 3 套一键高信号 Brief 预设。",
+            "新增负反馈隐藏（`不感兴趣 / 隐藏` 及 `POST /api/v1/fabushi/feed/posts/{id}/dismiss`，含防重复推送保护与兴趣衰减）、应用内白名单深链跳转（`fabushi://chat/*`、`workflows/*`、`settings/connectors`、`settings/providers`、`settings/billing`、`feed/brief`）以及平滑叠加在 `v6` Bot 作者结构之上的幂等 SQLite `v7` 迁移（新增 `signal_kind`、`severity`、`icon_kind`、`attachment_cards_json`、`source_origin`、`dedup_key`、`dismissed`、`target_chat_hint` 字段与索引）。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "引入严格的「反空话与证据锚定质量门禁」（`evaluate_draft_quality`）及单次定向修复通道：彻底拦截无实质信息的「话术教导/鸡汤废话」（例如「问『现在呢？』时，带上刚改的那一步」+「试着改写」），零可行动证据时诚实跳过而非硬凑内容；完整保留多段落正文排版与可点击内联链接，并将底部主行动按钮严格统一为规范化的「立即开始」与「讨论」，按 `target_chat_hint` 与 `author_bot_id` 精准直达目标 Bot 对话。",
+            "全面净化兴趣画像与排序算法：扩充中英文日常闲聊与调试停用词过滤及中文虚词切分，自动修复历史低信号画像（`sanitize_taste_profile`），并综合严重度、信号类型、截止时间与内嵌卡片权重进行排序。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "加固服务端多租户动态采集隔离：多租户模式下严格按 `owner_user_id` / `owner_bot_id` 与 `wfjob_<wf_id>` 隔离工作流和定时任务信号，缺失租户标识或访问共享服务端 MCP 注册表时严格 fail-closed，杜绝跨租户数据泄露；同步修复日期扫描极端年份整型溢出防护，并保持 `fabushi://chat/<slug>` 深链中的 `:` 与 `@` 字符一致性。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Upgraded the Proactive Intelligence Feed v2 engine with multi-source grounded signal harvesting across active Bot threads (72h deadlines, unresolved failures, pending handoffs), workflow runs and approval/takeover checkpoints, `FabushiScheduler` / cron jobs and failures, pending approvals, Kanban deadlines and checklists, unhealthy OAuth MCP connectors (`McpRegistry`) and bounded read-only MCP probing, 3-tier memory/Honcho entities, and entity-driven web intelligence — with a deterministic fast-path for urgent operational alerts.",
+            "Added Muse-grade structured embedded attachment cards and contextual entity icons to Desktop Feed: `Deadline` cards (with red-header mini calendar badges and live dynamic countdowns), `Status` workflow/blocker/checkpoint cards, `Checklist` action cards, and 12 layered squircle vector entity icons across light and dark themes — harmoniously paired with Bot-author identity cards and the repost/like/bookmark bar — plus a `Deadlines` filter tab and one-click high-signal Brief presets.",
+            "Added negative-feedback dismissal (`Dismiss / Hide` via `POST /api/v1/fabushi/feed/posts/{id}/dismiss` with deduplication protection and taste decay), allowlisted internal `fabushi://` deep-links (`chat/*`, `workflows/*`, `settings/connectors`, `settings/providers`, `settings/billing`, `feed/brief`), and an idempotent SQLite `v7` schema migration cleanly layered atop `v6` Bot-author cards (`signal_kind`, `severity`, `icon_kind`, `attachment_cards_json`, `source_origin`, `dedup_key`, `dismissed`, `target_chat_hint`)."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Introduced a strict Anti-Platitude & Evidence-Grounding Quality Gate (`evaluate_draft_quality`) with a targeted single-shot repair pass: eliminates low-value communication-coach and generic filler posts (such as phrasing tips with non-canonical CTA labels), skips honestly when zero actionable evidence exists, preserves multi-paragraph editorial prose and clickable inline links, and locks bottom CTAs strictly to canonical `Start Now` / `Discuss` routing directly to target Bot threads.",
+            "Upgraded taste hygiene and ranking with expanded EN/ZH casual-chat and debugging stopword filtering, CJK particle splitting, automatic legacy taste profile self-healing (`sanitize_taste_profile`), and severity/signal-kind/attachment-card weighted ranking."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Hardened strict multi-tenant isolation in server-mode Feed harvesting (`FabushiFeedDriverImpl`): scopes workflow and `wfjob_*` scheduler signals strictly to the caller's tenant (`owner_user_id` / `owner_bot_id`), fails closed when `user_id` is absent or when accessing the shared server-wide MCP registry in multi-tenant mode, guards date scanning against extreme-year integer overflow, and preserves `:` / `@` in `fabushi://chat/<slug>` deep-links."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.17.1",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.17.1",

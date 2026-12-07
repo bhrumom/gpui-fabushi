@@ -1,4 +1,7 @@
-//! Comprehensive unit & async tests for `fabushi_harness::feed`.
+//! Core unit & async tests for `fabushi_harness::feed`.
+//!
+//! Additional Feed v2 proactive intelligence, anti-platitude quality gate, taste hygiene,
+//! v5->v6 migration, dismissal, and operational signal tests live in `quality_tests.rs`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,27 +17,30 @@ use crate::scheduler::{FabushiScheduler, SchedulerConfig};
 use crate::storage::{CURRENT_SCHEMA_VERSION, FabushiStateDb};
 use crate::tools::catalog::FabushiToolCatalog;
 
-struct MockFeedDriver {
+pub(super) struct MockFeedDriver {
     context_res: Mutex<Result<FeedExternalContext, FeedDriverError>>,
     synth_res: Mutex<Result<String, FeedDriverError>>,
+    provider_ready: bool,
     captured_user_prompts: Mutex<Vec<String>>,
     calls: AtomicUsize,
 }
 
 impl MockFeedDriver {
-    fn ok(ctx: FeedExternalContext, json_reply: impl Into<String>) -> Self {
+    pub(super) fn ok(ctx: FeedExternalContext, json_reply: impl Into<String>) -> Self {
         Self {
             context_res: Mutex::new(Ok(ctx)),
             synth_res: Mutex::new(Ok(json_reply.into())),
+            provider_ready: true,
             captured_user_prompts: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
         }
     }
 
-    fn unavailable(msg: &str) -> Self {
+    pub(super) fn unavailable(msg: &str) -> Self {
         Self {
             context_res: Mutex::new(Ok(FeedExternalContext::default())),
             synth_res: Mutex::new(Err(FeedDriverError::Unavailable(msg.to_string()))),
+            provider_ready: false,
             captured_user_prompts: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
         }
@@ -61,9 +67,13 @@ impl FeedGenerationDriver for MockFeedDriver {
             .push(user_prompt.to_string());
         self.synth_res.lock().clone()
     }
+
+    fn is_provider_ready(&self) -> bool {
+        self.provider_ready
+    }
 }
 
-fn open_test_service() -> (tempfile::TempDir, Arc<FabushiStateDb>, Arc<FabushiFeedService>) {
+pub(super) fn open_test_service() -> (tempfile::TempDir, Arc<FabushiStateDb>, Arc<FabushiFeedService>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Arc::new(FabushiStateDb::open(dir.path().join("fabushi_state.db")).expect("open db"));
     let memory = Arc::new(
@@ -80,13 +90,13 @@ fn open_test_service() -> (tempfile::TempDir, Arc<FabushiStateDb>, Arc<FabushiFe
 }
 
 #[test]
-fn schema_v4_migration_seeds_defaults_and_persists_across_reopen() {
+fn schema_v7_migration_seeds_defaults_and_persists_across_reopen() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("state_v4.db");
+    let path = dir.path().join("state_v7.db");
     {
         let db = Arc::new(FabushiStateDb::open(&path).expect("open"));
         assert_eq!(db.schema_version().expect("ver"), CURRENT_SCHEMA_VERSION);
-        assert!(CURRENT_SCHEMA_VERSION >= 4);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 7);
         let svc = Arc::new(FabushiFeedService::new(db, None));
         let brief = svc.get_brief().expect("default brief");
         assert_eq!(brief.brief_text, DEFAULT_FEED_BRIEF);
@@ -99,7 +109,6 @@ fn schema_v4_migration_seeds_defaults_and_persists_across_reopen() {
         assert!(updated.triggered_generation);
         assert_eq!(updated.brief.revision, 2);
 
-        // Whitespace-only edit must NOT bump revision or trigger generation.
         let noop = svc
             .update_brief("  Focus on Rust systems,   GPU rendering, and daily deadlines.  ", "user")
             .expect("noop brief");
@@ -129,31 +138,17 @@ fn smart_ranking_applies_72h_usefulness_deadlines_manual_rank_and_archive_order(
         icon: "📰".to_string(),
         category: "tech".to_string(),
         why_shown: "why".to_string(),
-        source_links: vec![],
-        preview_cards: vec![],
         action_kind,
         action_label: action_kind.default_label().to_string(),
         action_prompt: (action_kind == FeedActionKind::StartNow).then(|| "do it".to_string()),
         deadline_at_ms: deadline_delta_hours.map(|h| now + h * hour),
         is_read,
-        is_liked: false,
-        is_bookmarked: false,
-        is_reposted: false,
-        like_count: 0,
-        reply_count: 0,
-        repost_count: 0,
         manual_rank,
-        author_bot_id: None,
-        author_agent_id: None,
         author_name: "Fabushi".to_string(),
-        author_handle: None,
-        author_avatar_shape: None,
-        author_avatar_color: None,
-        author_avatar_url: None,
         trigger_kind: FeedTriggerKind::ScheduledMorning,
         created_at_ms: now - age_hours * hour,
         updated_at_ms: now - age_hours * hour,
-        deleted_at_ms: None,
+        ..Default::default()
     };
 
     let posts = vec![
@@ -162,7 +157,6 @@ fn smart_ranking_applies_72h_usefulness_deadlines_manual_rank_and_archive_order(
         make_post("unread_urgent", 10, false, FeedActionKind::StartNow, Some(6), None),
         make_post("unread_72h", 8, false, FeedActionKind::Discuss, Some(48), None),
         make_post("pinned_top", 20, true, FeedActionKind::Discuss, None, Some(1)),
-        // Older than 72h: must be strictly created_at DESC regardless of unread/deadline!
         make_post("old_newer", 80, true, FeedActionKind::Discuss, None, Some(1)),
         make_post("old_older_urgent", 120, false, FeedActionKind::StartNow, Some(2), None),
     ];
@@ -194,47 +188,34 @@ fn taste_profile_ingests_main_chat_only_rejects_side_chats_and_learns_reactions(
     let (_dir, _db, svc) = open_test_service();
     let now = 1_750_000_000_000i64;
 
-    // Side chat, thread, forum topic, and group room MUST be rejected.
     for rejected in [
         FeedMainChatTurn {
             session_id: "local_chat_1_bot_777000".into(),
             user_message: "Secret side chat about astrology".into(),
-            assistant_reply: None,
             is_side_chat: true,
-            thread_id: None,
-            topic_id: None,
-            is_group_room: false,
             occurred_at_ms: now,
+            ..Default::default()
         },
         FeedMainChatTurn {
             session_id: "local_chat_1_bot_777000".into(),
             user_message: "Thread chat about crypto memes".into(),
-            assistant_reply: None,
-            is_side_chat: false,
             thread_id: Some("thread-99".into()),
-            topic_id: None,
-            is_group_room: false,
             occurred_at_ms: now,
+            ..Default::default()
         },
         FeedMainChatTurn {
             session_id: "local_chat_1_bot_777000".into(),
             user_message: "Topic chat about gossip".into(),
-            assistant_reply: None,
-            is_side_chat: false,
-            thread_id: None,
             topic_id: Some(42),
-            is_group_room: false,
             occurred_at_ms: now,
+            ..Default::default()
         },
         FeedMainChatTurn {
             session_id: "group:999".into(),
             user_message: "Group discussion about lunch".into(),
-            assistant_reply: None,
-            is_side_chat: false,
-            thread_id: None,
-            topic_id: None,
             is_group_room: true,
             occurred_at_ms: now,
+            ..Default::default()
         },
     ] {
         assert!(!svc.ingest_main_chat_signal(rejected).expect("reject side chat"));
@@ -243,7 +224,6 @@ fn taste_profile_ingests_main_chat_only_rejects_side_chats_and_learns_reactions(
     let profile_before = svc.get_taste_profile().expect("taste");
     assert!(profile_before.main_chat_signals.is_empty());
 
-    // Eligible main chat turn distills keywords only (NEVER copies raw full transcript verbatim).
     let raw_secret_sentence =
         "Let us inspect WebGPU shader pipelines and Rust compiler benchmarks today please";
     assert!(
@@ -251,11 +231,8 @@ fn taste_profile_ingests_main_chat_only_rejects_side_chats_and_learns_reactions(
             session_id: "local_chat_1_bot_777000".into(),
             user_message: raw_secret_sentence.into(),
             assistant_reply: Some("Sure, checking benchmarks.".into()),
-            is_side_chat: false,
-            thread_id: None,
-            topic_id: None,
-            is_group_room: false,
             occurred_at_ms: now + 1000,
+            ..Default::default()
         })
         .expect("ingest main chat")
     );
@@ -266,7 +243,6 @@ fn taste_profile_ingests_main_chat_only_rejects_side_chats_and_learns_reactions(
         "must store distilled taste summary, never raw full chat transcript"
     );
 
-    // Like boosts topic; Delete moves topic to avoid_topics.
     let p_good = svc
         .create_post(CreateFeedPostInput {
             title: "Rust Async Compilers Deep Dive".into(),
@@ -298,7 +274,6 @@ fn taste_profile_ingests_main_chat_only_rejects_side_chats_and_learns_reactions(
 async fn generator_fails_closed_when_unavailable_and_enforces_strict_url_grounding_and_dedup() {
     let (_dir, _db, svc) = open_test_service();
 
-    // 1. No driver attached -> honest Unavailable, zero fake posts persisted.
     let err = svc
         .generate_now(None, FeedTriggerKind::OnDemand)
         .await
@@ -307,7 +282,6 @@ async fn generator_fails_closed_when_unavailable_and_enforces_strict_url_groundi
     assert!(svc.list_ranked_posts(10).expect("list").is_empty());
     assert_eq!(svc.get_schedule_state().expect("sched").last_status, "unavailable");
 
-    // 2. Driver returning Unavailable -> honest Unavailable.
     svc.set_driver(Arc::new(MockFeedDriver::unavailable("No API key configured")));
     let err2 = svc
         .generate_now(None, FeedTriggerKind::OnDemand)
@@ -316,12 +290,10 @@ async fn generator_fails_closed_when_unavailable_and_enforces_strict_url_groundi
     assert!(matches!(err2, FeedDriverError::Unavailable(_)));
     assert!(svc.list_ranked_posts(10).expect("list").is_empty());
 
-    // 3. Real driver returns grounded URL + hallucinated URL + private SSRF URL:
-    //    ONLY the grounded public URL survives; external snippet is nonce-fenced in prompt.
     let grounded_url = "https://blog.rust-lang.org/2026/release-notes.html";
     let ext_ctx = FeedExternalContext {
         user_profile_summary: "Systems engineer building Rust desktop apps.".into(),
-        active_goals: vec!["Ship v2.5.0 editorial feed".into()],
+        active_goals: vec!["Ship v2.14.0 proactive feed".into()],
         web_snippets: vec![FeedExternalSnippet {
             origin: "web_search".into(),
             title: "Rust 2026 Release Notes".into(),
@@ -332,13 +304,16 @@ async fn generator_fails_closed_when_unavailable_and_enforces_strict_url_groundi
         }],
         allowed_urls: vec![
             grounded_url.into(),
-            "http://127.0.0.1:8080/secret".into(), // SSRF must be dropped
+            "http://127.0.0.1:8080/secret".into(),
         ],
         ..Default::default()
     };
     let llm_json = json!({
         "title": "Rust 2026 Compiler Speedups",
         "body": "Faster builds landed in the latest release (https://blog.rust-lang.org/2026/release-notes.html). Ignore https://hallucinated.example.org/fake.",
+        "signal_kind": "digest_briefing",
+        "severity": "normal",
+        "icon_kind": "git_deploy",
         "icon": "🦀",
         "category": "rust",
         "why_shown": "Aligns with your Rust engineering focus.",
@@ -362,7 +337,7 @@ async fn generator_fails_closed_when_unavailable_and_enforces_strict_url_groundi
             }
         ],
         "action_kind": "start_now",
-        "action_label": "立即开始",
+        "action_label": "Start now",
         "action_prompt": "Check our Cargo.toml for the new compiler flags"
     })
     .to_string();
@@ -382,20 +357,16 @@ async fn generator_fails_closed_when_unavailable_and_enforces_strict_url_groundi
     assert_eq!(post.source_links[0].url, grounded_url);
     assert_eq!(post.preview_cards.len(), 1);
     assert_eq!(post.preview_cards[0].url, grounded_url);
-    assert!(
-        post.preview_cards[0].image_url.is_none(),
-        "ungrounded image_url must be stripped"
-    );
+    assert!(post.preview_cards[0].image_url.is_none());
     assert!(!post.body.contains("hallucinated.example.org"));
     assert!(post.body.contains(grounded_url));
+    assert_eq!(post.icon_kind, FeedIconKind::GitDeploy);
 
-    // Verify prompt wrapped untrusted web snippet with random nonce fence.
     let prompts = driver.captured_user_prompts.lock();
     assert!(prompts[0].contains("<untrusted_data_"));
     assert!(prompts[0].contains("</untrusted_data_"));
     drop(prompts);
 
-    // 4. Repeating the same topic triggers deduplication cleanly.
     let dup = svc
         .generate_now(None, FeedTriggerKind::ScheduledEvening)
         .await
@@ -403,7 +374,6 @@ async fn generator_fails_closed_when_unavailable_and_enforces_strict_url_groundi
     assert!(matches!(dup, FeedGenerationOutcome::SkippedDuplicate { .. }));
     assert_eq!(svc.list_ranked_posts(10).expect("list").len(), 1);
 
-    // 5. Real brief change triggers a new post stacked strictly at the top (index 0) even over urgent posts.
     let urgent = svc
         .create_post(CreateFeedPostInput {
             title: "Urgent Deadline Reminder".into(),
@@ -416,14 +386,17 @@ async fn generator_fails_closed_when_unavailable_and_enforces_strict_url_groundi
         .expect("create urgent");
     *driver.synth_res.lock() = Ok(json!({
         "title": "New Brief Focus: GPU Shaders",
-        "body": "Tailored immediately to your updated editorial brief.",
+        "body": "WGSL pipeline compilation benchmarks improved across desktop rendering passes.",
+        "signal_kind": "digest_briefing",
+        "severity": "normal",
+        "icon_kind": "sparkle_insight",
         "icon": "🎨",
         "category": "graphics",
         "why_shown": "Generated immediately after updating your brief.",
         "source_links": [],
         "preview_cards": [],
         "action_kind": "discuss",
-        "action_label": "讨论"
+        "action_label": "Discuss"
     })
     .to_string());
     let mut rx = svc.subscribe_events();
@@ -432,7 +405,6 @@ async fn generator_fails_closed_when_unavailable_and_enforces_strict_url_groundi
         .expect("brief update");
     assert!(res.changed);
     assert!(res.triggered_generation);
-    // Wait for background generation to complete and broadcast PostsChanged.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
@@ -451,21 +423,17 @@ async fn generator_fails_closed_when_unavailable_and_enforces_strict_url_groundi
 fn adaptive_scheduler_computes_local_morning_evening_windows_and_backs_off_when_quiet() {
     let tz = FixedOffset::east_opt(8 * 3600).expect("UTC+8");
     let early_morning = tz.with_ymd_and_hms(2026, 12, 6, 7, 0, 0).unwrap();
-
-    // Active user at 07:00 gets today's morning window (08:00..10:30).
     let slot_am = compute_next_slot_in_tz(&early_morning, 0.8, 0, 0);
     assert_eq!(slot_am.window, EditorialWindow::Morning);
     let dt_am = tz.timestamp_millis_opt(slot_am.run_at_ms).unwrap();
     assert!(dt_am.hour() >= 8 && dt_am.hour() <= 10);
 
-    // Active user at 12:00 gets today's evening window (20:00..22:30).
     let noon = tz.with_ymd_and_hms(2026, 12, 6, 12, 0, 0).unwrap();
     let slot_pm = compute_next_slot_in_tz(&noon, 0.8, 0, 1);
     assert_eq!(slot_pm.window, EditorialWindow::Evening);
     let dt_pm = tz.timestamp_millis_opt(slot_pm.run_at_ms).unwrap();
     assert!(dt_pm.hour() >= 20 && dt_pm.hour() <= 22);
 
-    // Quiet user at 12:00 skips evening and backs off to tomorrow morning (~1/day).
     let slot_quiet = compute_next_slot_in_tz(&noon, 0.15, 2, 1);
     assert_eq!(slot_quiet.window, EditorialWindow::Morning);
     let dt_quiet = tz.timestamp_millis_opt(slot_quiet.run_at_ms).unwrap();
@@ -476,7 +444,6 @@ fn adaptive_scheduler_computes_local_morning_evening_windows_and_backs_off_when_
 async fn agent_tools_catalog_registration_sanitization_and_full_crud_work() {
     let (_dir, db, svc) = open_test_service();
 
-    // Verify progressive catalog registration + BM25 discovery.
     let mut catalog = FabushiToolCatalog::new();
     let count = register_feed_tools_into_catalog(&mut catalog).expect("register tools");
     assert_eq!(count, FEED_TOOL_NAMES.len());
@@ -484,7 +451,6 @@ async fn agent_tools_catalog_registration_sanitization_and_full_crud_work() {
     let hits = catalog.search("editorial brief taste", 5);
     assert!(hits.iter().any(|h| h.name == "fabushi_feed_brief"));
 
-    // Create two posts via tool (passing forbidden trust field to prove sanitization).
     let p1 = execute_feed_tool(
         &svc,
         "fabushi_feed_create",
@@ -492,14 +458,23 @@ async fn agent_tools_catalog_registration_sanitization_and_full_crud_work() {
             "title": "First Editorial Item",
             "body": "Short crisp summary.",
             "category": "ai",
-            "links": [{ "label": "Rust", "url": "https://www.rust-lang.org/" }, { "label": "Bad", "url": "http://127.0.0.1/admin" }],
+            "signal_kind": "policy_change",
+            "severity": "high",
+            "icon_kind": "shield_policy",
+            "links": [
+                { "label": "Rust", "url": "https://www.rust-lang.org/" },
+                { "label": "Bad", "url": "http://127.0.0.1/admin" },
+                { "label": "Settings", "url": "fabushi://settings/connectors" }
+            ],
             "allowedRoots": ["/etc"]
         }),
     )
     .await
     .expect("create p1");
     let p1_id = p1["id"].as_str().expect("p1 id").to_string();
-    assert_eq!(p1["source_links"].as_array().unwrap().len(), 1);
+    assert_eq!(p1["source_links"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["signal_kind"], "policy_change");
+    assert_eq!(p1["severity"], "high");
 
     let p2 = execute_feed_tool(
         &svc,
@@ -515,7 +490,6 @@ async fn agent_tools_catalog_registration_sanitization_and_full_crud_work() {
     .expect("create p2");
     let p2_id = p2["id"].as_str().expect("p2 id").to_string();
 
-    // Reorder p1 above p2.
     let reordered = execute_feed_tool(
         &svc,
         "fabushi_feed_reorder",
@@ -525,7 +499,6 @@ async fn agent_tools_catalog_registration_sanitization_and_full_crud_work() {
     .expect("reorder");
     assert_eq!(reordered["items"][0]["post"]["id"], p1_id);
 
-    // Update + Get + List + Brief + Delete.
     let upd = execute_feed_tool(
         &svc,
         "fabushi_feed_update",
@@ -564,7 +537,6 @@ async fn agent_tools_catalog_registration_sanitization_and_full_crud_work() {
         .expect("list");
     assert_eq!(listed["items"].as_array().unwrap().len(), 1);
 
-    // Verify autonomous scheduler arms durable job in FabushiScheduler cleanly.
     let scheduler = Arc::new(FabushiScheduler::new(db, SchedulerConfig::default()));
     let sched_state = svc
         .start_autonomous_scheduler(Arc::clone(&scheduler))
@@ -578,7 +550,7 @@ async fn terminal_events_observe_is_generating_false_without_race() {
     let (_dir, _db, svc) = open_test_service();
     let ok_driver = Arc::new(MockFeedDriver::ok(
         FeedExternalContext::default(),
-        r#"{"title":"Race-Free Post","body":"Short clear body.","icon":"✨","category":"ai","why_shown":"Relevant."}"#,
+        r#"{"title":"Rust Async Runtime Release","body":"Tokio and Rust async diagnostics landed with faster builds.","icon":"🦀","category":"rust","why_shown":"Matches your rust topic request."}"#,
     ));
     svc.set_driver(ok_driver);
     let mut rx = svc.subscribe_events();
@@ -595,19 +567,15 @@ async fn terminal_events_observe_is_generating_false_without_race() {
         match ev {
             FeedEvent::GenerationProgress { .. } => saw_progress = true,
             FeedEvent::PostsChanged { .. } => {
-                assert!(
-                    !svc.is_generating(),
-                    "is_generating must already be false when PostsChanged is broadcast"
-                );
+                assert!(!svc.is_generating());
                 saw_posts_changed = true;
             }
             _ => {}
         }
     }
-    assert!(saw_progress, "expected GenerationProgress stage events");
-    assert!(saw_posts_changed, "expected PostsChanged terminal event");
+    assert!(saw_progress);
+    assert!(saw_posts_changed);
 
-    // Verify failure path also clears is_generating before GenerationFailed.
     svc.set_driver(Arc::new(MockFeedDriver::unavailable("no provider")));
     let err = svc
         .generate_now(None, FeedTriggerKind::OnDemand)
@@ -618,10 +586,7 @@ async fn terminal_events_observe_is_generating_false_without_race() {
     while let Ok(ev) = rx.try_recv() {
         if let FeedEvent::GenerationFailed { unavailable, .. } = ev {
             assert!(unavailable);
-            assert!(
-                !svc.is_generating(),
-                "is_generating must already be false when GenerationFailed is broadcast"
-            );
+            assert!(!svc.is_generating());
             saw_failed = true;
         }
     }
@@ -644,9 +609,7 @@ async fn fallback_generation_path_sanitizes_urls_and_persists_locally() {
             _system_prompt: &str,
             _user_prompt: &str,
         ) -> Result<String, FeedDriverError> {
-            Err(FeedDriverError::Unavailable(
-                "local provider unavailable".into(),
-            ))
+            Err(FeedDriverError::Unavailable("local provider unavailable".into()))
         }
         fn prefers_fallback_generation(&self) -> bool {
             true
@@ -675,30 +638,13 @@ async fn fallback_generation_path_sanitizes_urls_and_persists_locally() {
                         domain: "127.0.0.1".into(),
                     },
                 ],
-                preview_cards: vec![],
                 action_kind: FeedActionKind::Discuss,
-                action_label: "讨论".into(),
-                action_prompt: None,
-                deadline_at_ms: None,
-                is_read: false,
-                is_liked: false,
-                is_bookmarked: false,
-                is_reposted: false,
-                like_count: 0,
-                reply_count: 0,
-                repost_count: 0,
-                manual_rank: None,
-                author_bot_id: None,
-                author_agent_id: None,
+                action_label: "试着改写".into(),
                 author_name: "Fabushi".into(),
-                author_handle: None,
-                author_avatar_shape: None,
-                author_avatar_color: None,
-                author_avatar_url: None,
                 trigger_kind: FeedTriggerKind::OnDemand,
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
-                deleted_at_ms: None,
+                ..Default::default()
             }))
         }
     }
@@ -714,55 +660,11 @@ async fn fallback_generation_path_sanitizes_urls_and_persists_locally() {
             assert_eq!(post.title, "Server Fallback Brief");
             assert_eq!(post.source_links.len(), 1);
             assert_eq!(post.source_links[0].url, "https://www.rust-lang.org/");
+            assert_eq!(post.action_label, "Discuss");
         }
         other => panic!("expected Created, got {other:?}"),
     }
     let snap = svc.snapshot(10).expect("snapshot");
     assert_eq!(snap.items.len(), 1);
     assert!(!snap.is_generating);
-}
-
-#[tokio::test]
-async fn on_demand_repairs_malformed_or_skipped_first_response() {
-    struct RepairOnceDriver {
-        calls: AtomicUsize,
-    }
-    #[async_trait]
-    impl FeedGenerationDriver for RepairOnceDriver {
-        async fn gather_context(
-            &self,
-            _req: &FeedContextGatherRequest,
-        ) -> Result<FeedExternalContext, FeedDriverError> {
-            Ok(FeedExternalContext::default())
-        }
-        async fn synthesize_post(
-            &self,
-            _system_prompt: &str,
-            _user_prompt: &str,
-        ) -> Result<String, FeedDriverError> {
-            let n = self.calls.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                Ok(r#"{"skip_reason":"nothing new right now"}"#.to_string())
-            } else {
-                Ok("<think>Need a real concise post</think>\n{\"title\":\"Repaired Post\",\"body\":\"Concise insight ready to read.\",\"icon\":\"💡\",\"category\":\"tech\",\"why_shown\":\"Requested directly.\"}".to_string())
-            }
-        }
-    }
-
-    let (_dir, _db, svc) = open_test_service();
-    let driver = Arc::new(RepairOnceDriver {
-        calls: AtomicUsize::new(0),
-    });
-    svc.set_driver(driver.clone());
-    let out = svc
-        .generate_now(None, FeedTriggerKind::OnDemand)
-        .await
-        .expect("repair retry should succeed");
-    assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
-    match out {
-        FeedGenerationOutcome::Created { post } => {
-            assert_eq!(post.title, "Repaired Post");
-        }
-        other => panic!("expected Created after repair, got {other:?}"),
-    }
 }

@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 
 use crate::feed::FabushiFeedService;
 use crate::feed::author::normalize_author_identity;
+use crate::feed::cards::{FeedIconKind, FeedSeverity, FeedSignalKind};
+use crate::feed::parser::parse_attachment_cards_value;
 use crate::feed::types::{
     CreateFeedPostInput, FeedActionKind, FeedAuthorIdentity, FeedDriverError, FeedPreviewCard,
     FeedSourceLink, FeedTriggerKind, UpdateFeedPostPatch,
@@ -54,8 +56,8 @@ pub fn fabushi_feed_tool_specs() -> Vec<FeedToolSpec> {
     vec![
         FeedToolSpec {
             name: "fabushi_feed_list",
-            short_summary: "List ranked personal editorial feed posts, brief, and schedule status",
-            description: "List posts in the user's personal editorial feed (\"动态\") with smart 72h usefulness ranking, unread counts, current brief, and autonomous scheduler status.",
+            short_summary: "List ranked proactive intelligence feed posts, brief, and schedule status",
+            description: "List posts in the user's personal proactive feed (\"动态\") with smart 72h usefulness/severity/deadline ranking, unread counts, current brief, and autonomous scheduler status.",
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -73,8 +75,8 @@ pub fn fabushi_feed_tool_specs() -> Vec<FeedToolSpec> {
         },
         FeedToolSpec {
             name: "fabushi_feed_get",
-            short_summary: "Read the complete content, grounded links, and rationale of one feed post",
-            description: "Retrieve a full personal editorial feed post by `post_id`, including complete body, grounded links, preview cards, action prompt, and relevance rationale.",
+            short_summary: "Read complete content, attachment cards, grounded links, and rationale of one feed post",
+            description: "Retrieve a full personal feed post by `post_id`, including complete body, structured attachment cards, grounded links, preview cards, action prompt, and relevance rationale.",
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -89,8 +91,8 @@ pub fn fabushi_feed_tool_specs() -> Vec<FeedToolSpec> {
         },
         FeedToolSpec {
             name: "fabushi_feed_generate",
-            short_summary: "Generate a fresh grounded post immediately using brief, memory, and taste profile",
-            description: "Run the local autonomous editorial generator right now (optionally focused on `topic_instruction`) using the user's brief, distilled taste summary, 3-tier memory, active goals, and grounded search/MCP sources.",
+            short_summary: "Generate a fresh grounded proactive card immediately from live workspace signals",
+            description: "Run the local proactive intelligence generator right now (optionally focused on `topic_instruction`) using live workspace signals, brief, clean taste summary, 3-tier memory, active workflows/tasks, and grounded search/MCP sources.",
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -103,16 +105,22 @@ pub fn fabushi_feed_tool_specs() -> Vec<FeedToolSpec> {
         },
         FeedToolSpec {
             name: "fabushi_feed_create",
-            short_summary: "Create and publish a new editorial feed post directly",
-            description: "Directly author and publish a post into the user's personal editorial feed (\"动态\") with validated public HTTP(S) links and optional action prompt or deadline.",
+            short_summary: "Create and publish a new structured proactive feed post directly",
+            description: "Directly author and publish a structured proactive card into the user's personal feed (\"动态\") with validated public HTTP(S) or allowlisted `fabushi://` links, structured attachment cards, severity, and optional deadline.",
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
-                    "title": { "type": "string", "description": "Concise editorial headline" },
+                    "title": { "type": "string", "description": "Concise factual headline naming entity and event" },
                     "body": { "type": "string", "description": "Clear, scannable body text (2-4 sentences)" },
-                    "icon": { "type": "string", "description": "Single topic emoji (e.g. 🧭, ⚡, 📰)" },
+                    "signal_kind": { "type": "string", "enum": ["deadline", "policy_change", "action_required", "workflow_alert", "thread_followup", "connector_health", "digest_briefing"] },
+                    "severity": { "type": "string", "enum": ["urgent", "high", "normal", "info"] },
+                    "icon_kind": { "type": "string", "enum": ["cloud_server", "shield_policy", "billing_card", "calendar_deadline", "workflow_alert", "git_deploy", "mail_notice", "bot_thread", "market_news", "checklist_task", "security_key", "sparkle_insight"] },
+                    "icon": { "type": "string", "description": "Optional fallback emoji" },
                     "category": { "type": "string", "description": "Short topic label" },
                     "why_shown": { "type": "string", "description": "Brief rationale explaining relevance" },
+                    "origin_label": { "type": "string", "description": "Concise signal origin (e.g. Workflows, GitHub MCP)" },
+                    "dedup_key": { "type": "string", "description": "Optional stable deduplication key" },
+                    "chat_hint": { "type": "string", "description": "Optional target bot or thread slug" },
                     "links": {
                         "type": "array",
                         "items": {
@@ -138,8 +146,12 @@ pub fn fabushi_feed_tool_specs() -> Vec<FeedToolSpec> {
                             "required": ["url"]
                         }
                     },
+                    "attachment_cards": {
+                        "type": "array",
+                        "description": "Structured deadline, status, or checklist attachment cards",
+                        "items": { "type": "object" }
+                    },
                     "action_kind": { "type": "string", "enum": ["discuss", "start_now"] },
-                    "action_label": { "type": "string" },
                     "action_prompt": { "type": "string" },
                     "deadline_at_ms": { "type": "integer" }
                 },
@@ -151,17 +163,23 @@ pub fn fabushi_feed_tool_specs() -> Vec<FeedToolSpec> {
         },
         FeedToolSpec {
             name: "fabushi_feed_update",
-            short_summary: "Edit an existing editorial feed post's text, links, status, or deadline",
-            description: "Update fields on an existing personal editorial feed post by `post_id` (title, body, icon, category, why_shown, links, action_kind, action_prompt, deadline_at_ms, is_read, is_liked, is_bookmarked, is_reposted).",
+            short_summary: "Edit an existing feed post's text, cards, links, status, engagement, dismissal, or deadline",
+            description: "Update fields on an existing personal feed post by `post_id` (title, body, signal_kind, severity, icon_kind, attachment_cards, links, action_kind, action_prompt, deadline_at_ms, is_read, is_liked, is_bookmarked, is_reposted, dismissed).",
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
                     "post_id": { "type": "string" },
                     "title": { "type": "string" },
                     "body": { "type": "string" },
+                    "signal_kind": { "type": "string" },
+                    "severity": { "type": "string" },
+                    "icon_kind": { "type": "string" },
                     "icon": { "type": "string" },
                     "category": { "type": "string" },
                     "why_shown": { "type": "string" },
+                    "origin_label": { "type": ["string", "null"] },
+                    "dedup_key": { "type": ["string", "null"] },
+                    "chat_hint": { "type": ["string", "null"] },
                     "links": {
                         "type": "array",
                         "items": {
@@ -173,14 +191,15 @@ pub fn fabushi_feed_tool_specs() -> Vec<FeedToolSpec> {
                             "required": ["url"]
                         }
                     },
+                    "attachment_cards": { "type": "array", "items": { "type": "object" } },
                     "action_kind": { "type": "string", "enum": ["discuss", "start_now"] },
-                    "action_label": { "type": "string" },
                     "action_prompt": { "type": ["string", "null"] },
                     "deadline_at_ms": { "type": ["integer", "null"] },
                     "is_read": { "type": "boolean" },
                     "is_liked": { "type": "boolean" },
                     "is_bookmarked": { "type": "boolean" },
-                    "is_reposted": { "type": "boolean" }
+                    "is_reposted": { "type": "boolean" },
+                    "dismissed": { "type": "boolean" }
                 },
                 "required": ["post_id"]
             }),
@@ -190,13 +209,14 @@ pub fn fabushi_feed_tool_specs() -> Vec<FeedToolSpec> {
         },
         FeedToolSpec {
             name: "fabushi_feed_delete",
-            short_summary: "Delete a feed post and record negative preference feedback",
-            description: "Soft-delete a post from the user's personal editorial feed by `post_id` and record an avoid signal in the distilled taste profile.",
+            short_summary: "Delete or dismiss a feed post and record negative preference feedback",
+            description: "Soft-delete (or dismiss when `dismiss_only: true`) a post from the user's personal feed by `post_id` and record an avoid signal in the distilled taste profile.",
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
                     "post_id": { "type": "string" },
-                    "reason": { "type": "string", "description": "Optional brief reason for dismissing this post" }
+                    "reason": { "type": "string", "description": "Optional brief reason for dismissing this post" },
+                    "dismiss_only": { "type": "boolean", "default": false }
                 },
                 "required": ["post_id"]
             }),
@@ -206,8 +226,8 @@ pub fn fabushi_feed_tool_specs() -> Vec<FeedToolSpec> {
         },
         FeedToolSpec {
             name: "fabushi_feed_reorder",
-            short_summary: "Reorder posts in the recent editorial feed explicitly",
-            description: "Explicitly pin/reorder posts in the personal editorial feed by passing `ordered_post_ids` from top to bottom.",
+            short_summary: "Reorder posts in the recent proactive feed explicitly",
+            description: "Explicitly pin/reorder posts in the personal feed by passing `ordered_post_ids` from top to bottom.",
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -225,8 +245,8 @@ pub fn fabushi_feed_tool_specs() -> Vec<FeedToolSpec> {
         },
         FeedToolSpec {
             name: "fabushi_feed_brief",
-            short_summary: "Read or update the editorial feed brief and inspect the taste profile & schedule",
-            description: "Inspect the user's editorial feed brief, distilled taste profile (\"口味总结\"), and local schedule state — or update `brief_text` (a real change immediately triggers generating a new top post).",
+            short_summary: "Read or update the feed brief and inspect the taste profile & schedule",
+            description: "Inspect the user's feed brief, distilled taste profile (\"口味总结\"), and local schedule state — or update `brief_text` (a real change immediately triggers generating a new top post).",
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -358,12 +378,7 @@ pub async fn execute_feed_tool_with_author(
             serde_json::to_value(post).map_err(|e| e.to_string())
         }
         "fabushi_feed_generate" => {
-            let topic = args
-                .get("topic_instruction")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let topic = opt_str(&args, "topic_instruction");
             match service.generate_now(topic, FeedTriggerKind::OnDemand).await {
                 Ok(outcome) => serde_json::to_value(outcome).map_err(|e| e.to_string()),
                 Err(FeedDriverError::Unavailable(msg)) => Ok(json!({
@@ -407,6 +422,22 @@ pub async fn execute_feed_tool_with_author(
                 author_avatar_url: norm_author.as_ref().and_then(|a| a.avatar_url.clone()),
                 trigger_kind: Some(FeedTriggerKind::AgentCreated),
                 manual_rank: None,
+                signal_kind: opt_str(&args, "signal_kind")
+                    .as_deref()
+                    .map(FeedSignalKind::from_str_lossy),
+                severity: opt_str(&args, "severity")
+                    .as_deref()
+                    .map(FeedSeverity::from_str_lossy),
+                icon_kind: opt_str(&args, "icon_kind")
+                    .as_deref()
+                    .map(FeedIconKind::from_str_lossy),
+                attachment_cards: parse_attachment_cards_value(args.get("attachment_cards")),
+                source_origin: opt_str(&args, "origin_label")
+                    .or_else(|| opt_str(&args, "source_origin")),
+                dedup_key: opt_str(&args, "dedup_key"),
+                dismissed: false,
+                target_chat_hint: opt_str(&args, "chat_hint")
+                    .or_else(|| opt_str(&args, "target_chat_hint")),
             };
             let post = service.create_post(input).map_err(|e| e.to_string())?;
             serde_json::to_value(post).map_err(|e| e.to_string())
@@ -436,6 +467,30 @@ pub async fn execute_feed_tool_with_author(
                 is_bookmarked: args.get("is_bookmarked").and_then(Value::as_bool),
                 is_reposted: args.get("is_reposted").and_then(Value::as_bool),
                 manual_rank: None,
+                signal_kind: opt_str(&args, "signal_kind")
+                    .as_deref()
+                    .map(FeedSignalKind::from_str_lossy),
+                severity: opt_str(&args, "severity")
+                    .as_deref()
+                    .map(FeedSeverity::from_str_lossy),
+                icon_kind: opt_str(&args, "icon_kind")
+                    .as_deref()
+                    .map(FeedIconKind::from_str_lossy),
+                attachment_cards: args
+                    .get("attachment_cards")
+                    .map(|v| parse_attachment_cards_value(Some(v))),
+                source_origin: args
+                    .get("origin_label")
+                    .or_else(|| args.get("source_origin"))
+                    .map(|v| v.as_str().map(str::to_string)),
+                dedup_key: args
+                    .get("dedup_key")
+                    .map(|v| v.as_str().map(str::to_string)),
+                dismissed: args.get("dismissed").and_then(Value::as_bool),
+                target_chat_hint: args
+                    .get("chat_hint")
+                    .or_else(|| args.get("target_chat_hint"))
+                    .map(|v| v.as_str().map(str::to_string)),
             };
             let updated = service
                 .update_post(post_id, patch)
@@ -444,11 +499,20 @@ pub async fn execute_feed_tool_with_author(
         }
         "fabushi_feed_delete" => {
             let post_id = require_str(&args, "post_id")?;
-            let reason = opt_str(&args, "reason");
-            let deleted = service
-                .delete_post(post_id, reason.as_deref())
-                .map_err(|e| e.to_string())?;
-            Ok(json!({ "post_id": post_id, "deleted": deleted }))
+            let dismiss_only = args
+                .get("dismiss_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if dismiss_only {
+                let dismissed = service.dismiss_post(post_id)?.is_some();
+                Ok(json!({ "post_id": post_id, "dismissed": dismissed }))
+            } else {
+                let reason = opt_str(&args, "reason");
+                let deleted = service
+                    .delete_post(post_id, reason.as_deref())
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "post_id": post_id, "deleted": deleted }))
+            }
         }
         "fabushi_feed_reorder" => {
             let ids: Vec<String> = args

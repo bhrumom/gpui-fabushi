@@ -10,25 +10,30 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use fabushi_harness::feed::{
-    FeedActionKind, FeedAuthorIdentity, FeedContextGatherRequest, FeedDriverError,
-    FeedExternalContext, FeedGenerationDriver, FeedPost, FeedPreviewCard, FeedSourceLink,
+    FeedActionKind, FeedAttachmentCard, FeedAuthorIdentity, FeedCardTone, FeedChecklistItem,
+    FeedContextGatherRequest, FeedDriverError, FeedExternalContext, FeedGenerationDriver,
+    FeedIconKind, FeedPost, FeedPreviewCard, FeedSeverity, FeedSignalKind, FeedSourceLink,
     FeedTriggerKind,
 };
+use fabushi_harness::scheduler::FabushiScheduler;
+use fabushi_harness::workflows::FabushiWorkflowService;
 use gpui_telegram_agent::FabushiFeedDriverImpl;
 use gpui_telegram_agent::fabushi_bot::FabushiBotHost;
 use gpui_telegram_client::{HttpClientError, TelegramClient};
 use gpui_telegram_proto::fabushi_harness_contracts::{
-    FabushiFeedGenerateRequest, FabushiFeedPostDto,
+    FabushiFeedAttachmentCardDto, FabushiFeedGenerateRequest, FabushiFeedPostDto,
 };
 use parking_lot::RwLock;
 
 /// Live Desktop feed driver installed on `FabushiLocalHarness::feed_service()`.
 ///
-/// Dynamically observes `shared_local_fabushi`, `user_id`, `language_id`, and `author_identity`
-/// so late-booted local hosts, account switches, bot renames, and locale changes take effect
-/// immediately without stale handles.
+/// Dynamically observes `shared_local_fabushi`, `workflow_service`, `scheduler`, `user_id`,
+/// `language_id`, and `author_identity` so late-booted local hosts, account switches, bot renames,
+/// and locale changes take effect immediately without stale handles.
 pub struct DesktopCompositeFeedDriver {
     shared_local_fabushi: Arc<RwLock<Option<Arc<FabushiBotHost>>>>,
+    workflow_service: Arc<RwLock<Option<Arc<FabushiWorkflowService>>>>,
+    scheduler: Arc<RwLock<Option<Arc<FabushiScheduler>>>>,
     client: Arc<TelegramClient>,
     user_id: Arc<RwLock<Option<String>>>,
     language_id: Arc<RwLock<String>>,
@@ -39,6 +44,8 @@ impl std::fmt::Debug for DesktopCompositeFeedDriver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DesktopCompositeFeedDriver")
             .field("has_local_host", &self.shared_local_fabushi.read().is_some())
+            .field("has_workflow_service", &self.workflow_service.read().is_some())
+            .field("has_scheduler", &self.scheduler.read().is_some())
             .field("user_id", &self.user_id.read().as_deref())
             .field("language_id", &self.language_id.read().as_str())
             .field(
@@ -58,6 +65,8 @@ impl DesktopCompositeFeedDriver {
     ) -> Self {
         Self {
             shared_local_fabushi,
+            workflow_service: Arc::new(RwLock::new(None)),
+            scheduler: Arc::new(RwLock::new(None)),
             client,
             user_id: Arc::new(RwLock::new(
                 user_id
@@ -67,6 +76,17 @@ impl DesktopCompositeFeedDriver {
             language_id: Arc::new(RwLock::new(language_id.into())),
             author_identity: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Attaches local [`FabushiWorkflowService`] and [`FabushiScheduler`] handles so real
+    /// workflow failures, human checkpoints, and scheduled jobs feed directly into signal triage.
+    pub fn attach_harness_services(
+        &self,
+        workflow_service: Arc<FabushiWorkflowService>,
+        scheduler: Arc<FabushiScheduler>,
+    ) {
+        *self.workflow_service.write() = Some(workflow_service);
+        *self.scheduler.write() = Some(scheduler);
     }
 
     pub fn set_user_id(&self, user_id: Option<String>) {
@@ -94,6 +114,12 @@ impl DesktopCompositeFeedDriver {
         let host = self.shared_local_fabushi.read().clone()?;
         let engine = host.engine_for_bot(None);
         let mut driver = FabushiFeedDriverImpl::new(engine);
+        if let Some(wf) = self.workflow_service.read().clone() {
+            driver = driver.with_workflow_service(wf);
+        }
+        if let Some(sched) = self.scheduler.read().clone() {
+            driver = driver.with_scheduler(sched);
+        }
         if let Some(uid) = self.user_id.read().clone() {
             driver = driver.with_user_id(uid);
         }
@@ -133,6 +159,12 @@ impl DesktopCompositeFeedDriver {
 impl FeedGenerationDriver for DesktopCompositeFeedDriver {
     fn author_identity(&self) -> Option<FeedAuthorIdentity> {
         self.resolve_author_identity()
+    }
+
+    fn is_provider_ready(&self) -> bool {
+        self.build_local_driver()
+            .is_some_and(|driver| driver.is_provider_ready())
+            || self.can_attempt_server_fallback()
     }
 
     fn prefers_fallback_generation(&self) -> bool {
@@ -235,7 +267,82 @@ impl FeedGenerationDriver for DesktopCompositeFeedDriver {
     }
 }
 
+fn parse_card_tone(raw: &str) -> FeedCardTone {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "critical" | "urgent" | "danger" | "error" => FeedCardTone::Critical,
+        "soon" | "upcoming" => FeedCardTone::Soon,
+        "warning" | "warn" | "amber" => FeedCardTone::Warning,
+        "success" | "ok" | "done" => FeedCardTone::Success,
+        _ => FeedCardTone::Info,
+    }
+}
+
+fn attachment_card_from_dto(dto: FabushiFeedAttachmentCardDto) -> FeedAttachmentCard {
+    match dto {
+        FabushiFeedAttachmentCardDto::Deadline {
+            title,
+            subtitle,
+            due_at_ms,
+            month_label,
+            day_number,
+            weekday_label,
+            time_label,
+            tone,
+            action_url,
+        } => FeedAttachmentCard::Deadline {
+            title,
+            subtitle,
+            due_at_ms,
+            month_label,
+            day_number,
+            weekday_label,
+            time_label,
+            tone: parse_card_tone(&tone),
+            action_url,
+        },
+        FabushiFeedAttachmentCardDto::Status {
+            badge_label,
+            title,
+            subtitle,
+            meta_left,
+            meta_right,
+            tone,
+            action_url,
+        } => FeedAttachmentCard::Status {
+            badge_label,
+            title,
+            subtitle,
+            meta_left,
+            meta_right,
+            tone: parse_card_tone(&tone),
+            action_url,
+        },
+        FabushiFeedAttachmentCardDto::Checklist {
+            title,
+            items,
+            action_url,
+        } => FeedAttachmentCard::Checklist {
+            title,
+            items: items
+                .into_iter()
+                .map(|it| FeedChecklistItem {
+                    label: it.label,
+                    done: it.done,
+                })
+                .collect(),
+            action_url,
+        },
+    }
+}
+
 pub(crate) fn feed_post_from_dto(dto: FabushiFeedPostDto) -> FeedPost {
+    let signal_kind = FeedSignalKind::from_str_lossy(&dto.signal_kind);
+    let severity = FeedSeverity::from_str_lossy(&dto.severity);
+    let icon_kind = if dto.icon_kind.trim().is_empty() {
+        FeedIconKind::infer_from_legacy_icon_and_kind(&dto.icon, signal_kind)
+    } else {
+        FeedIconKind::from_str_lossy(&dto.icon_kind)
+    };
     FeedPost {
         id: dto.id,
         title: dto.title,
@@ -243,6 +350,18 @@ pub(crate) fn feed_post_from_dto(dto: FabushiFeedPostDto) -> FeedPost {
         icon: dto.icon,
         category: dto.category,
         why_shown: dto.why_shown,
+        signal_kind,
+        severity,
+        icon_kind,
+        attachment_cards: dto
+            .attachment_cards
+            .into_iter()
+            .map(attachment_card_from_dto)
+            .collect(),
+        source_origin: dto.source_origin,
+        dedup_key: dto.dedup_key,
+        dismissed: dto.dismissed,
+        target_chat_hint: dto.target_chat_hint,
         source_links: dto
             .source_links
             .into_iter()
@@ -293,6 +412,7 @@ pub(crate) fn feed_post_from_dto(dto: FabushiFeedPostDto) -> FeedPost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_telegram_client::ClientConfig;
 
     #[std::prelude::v1::test]
     fn feed_post_from_dto_preserves_bot_author_and_engagement_fields() {
@@ -306,7 +426,7 @@ mod tests {
             source_links: Vec::new(),
             preview_cards: Vec::new(),
             action_kind: "discuss".to_string(),
-            action_label: "试着改写".to_string(),
+            action_label: "讨论".to_string(),
             action_prompt: None,
             deadline_at_ms: None,
             is_read: false,
@@ -327,6 +447,22 @@ mod tests {
             trigger_kind: "on_demand".to_string(),
             created_at_ms: 1_765_000_000_000,
             updated_at_ms: 1_765_000_000_100,
+            signal_kind: "workflow_alert".to_string(),
+            severity: "high".to_string(),
+            icon_kind: "git_deploy".to_string(),
+            attachment_cards: vec![FabushiFeedAttachmentCardDto::Status {
+                badge_label: "Build".to_string(),
+                title: "Rust 1.90 CI".to_string(),
+                subtitle: "Incremental build improved".to_string(),
+                meta_left: Some("cargo".to_string()),
+                meta_right: Some("ok".to_string()),
+                tone: "success".to_string(),
+                action_url: Some("https://blog.rust-lang.org".to_string()),
+            }],
+            source_origin: Some("workflow:rust-ci".to_string()),
+            dedup_key: Some("rust-1.90".to_string()),
+            dismissed: false,
+            target_chat_hint: Some("b:777001".to_string()),
         };
 
         let post = feed_post_from_dto(dto);
@@ -346,5 +482,28 @@ mod tests {
         assert_eq!(post.like_count, 5);
         assert_eq!(post.reply_count, 2);
         assert_eq!(post.repost_count, 1);
+        assert_eq!(post.signal_kind, FeedSignalKind::WorkflowAlert);
+        assert_eq!(post.severity, FeedSeverity::High);
+        assert_eq!(post.icon_kind, FeedIconKind::GitDeploy);
+        assert_eq!(post.attachment_cards.len(), 1);
+        assert_eq!(post.source_origin.as_deref(), Some("workflow:rust-ci"));
+        assert_eq!(post.dedup_key.as_deref(), Some("rust-1.90"));
+        assert!(!post.dismissed);
+        assert_eq!(post.target_chat_hint.as_deref(), Some("b:777001"));
+    }
+
+    #[std::prelude::v1::test]
+    fn is_provider_ready_fails_closed_when_unconfigured() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(
+            TelegramClient::open_with_dir(ClientConfig::default(), tmp.path())
+                .expect("open isolated TelegramClient"),
+        );
+        let shared_host = Arc::new(RwLock::new(None));
+        let driver = DesktopCompositeFeedDriver::new(shared_host, client, None, "zh-CN");
+        assert!(
+            !driver.is_provider_ready(),
+            "driver must fail closed (false) when neither local host nor server auth token is present"
+        );
     }
 }

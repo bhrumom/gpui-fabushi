@@ -22,7 +22,12 @@ impl FeedGenerationDriver for AttributedMockDriver {
         &self,
         _req: &FeedContextGatherRequest,
     ) -> Result<FeedExternalContext, FeedDriverError> {
-        Ok(FeedExternalContext::default())
+        Ok(FeedExternalContext {
+            preferred_language: Some("zh-CN".into()),
+            active_entities: vec!["Rust".into()],
+            active_tasks: vec!["Rust 异步唤醒链路功耗调优".into()],
+            ..Default::default()
+        })
     }
 
     async fn synthesize_post(
@@ -148,9 +153,9 @@ fn schema_v5_database_upgrades_to_v6_and_backfills_like_and_reply_counts() {
         tx.commit().expect("commit v5");
     }
 
-    let db = Arc::new(FabushiStateDb::open(&path).expect("upgrade v5 -> v6"));
+    let db = Arc::new(FabushiStateDb::open(&path).expect("upgrade v5 -> v7"));
     assert_eq!(db.schema_version().expect("version"), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 6);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 7);
 
     let svc = FabushiFeedService::new(db, None);
     let post = svc
@@ -168,6 +173,9 @@ fn schema_v5_database_upgrades_to_v6_and_backfills_like_and_reply_counts() {
     assert_eq!(post.repost_count, 0);
     assert_eq!(post.author_bot_id, None);
     assert_eq!(post.author_name, "Fabushi");
+    assert!(!post.dismissed);
+    assert_eq!(post.signal_kind, FeedSignalKind::DigestBriefing);
+    assert_eq!(post.severity, FeedSeverity::Normal);
 }
 
 #[tokio::test]

@@ -5391,7 +5391,7 @@ impl CommunityWorkspace {
                 }
                 cx.notify();
             }
-            FeedEvent::PostsChanged { .. } => {
+            FeedEvent::PostsChanged { .. } | FeedEvent::PostDismissed { .. } => {
                 self.refresh_editorial_feed(cx);
                 if !self.state.editorial.is_generating
                     && matches!(self.state.editorial.status_notice, Some((_, false)))
@@ -5891,9 +5891,30 @@ impl CommunityWorkspace {
         self.emit_action(CommunityWorkspaceAction::OpenProviderSettings, cx);
     }
 
-    pub(super) fn open_editorial_url(&mut self, url: String, cx: &mut Context<Self>) {
+    /// Opens either an allowlisted internal `fabushi://` deep-link or a safe public HTTP(S) URL.
+    pub(super) fn open_editorial_link(&mut self, url: String, cx: &mut Context<Self>) {
         let trimmed = url.trim();
-        if is_safe_http_url(trimmed) {
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.starts_with("fabushi://") {
+            if !fabushi_harness::feed::is_allowed_feed_link_url(trimmed) {
+                return;
+            }
+            if trimmed.trim_end_matches('/') == "fabushi://feed/brief" {
+                self.state.editorial.controls_open = true;
+                self.focus_editorial_input(ActiveCommunityInput::EditorialBrief, cx);
+                return;
+            }
+            self.emit_action(
+                CommunityWorkspaceAction::OpenInternalDeepLink {
+                    uri: trimmed.to_string(),
+                },
+                cx,
+            );
+            return;
+        }
+        if super::editorial_feed::is_allowed_editorial_link(trimmed) {
             self.emit_action(
                 CommunityWorkspaceAction::OpenExternalUrl(trimmed.to_string()),
                 cx,
@@ -5914,6 +5935,17 @@ impl CommunityWorkspace {
                 },
                 cx,
             );
+        }
+    }
+
+    pub(super) fn dismiss_editorial_post(&mut self, post_id: String, cx: &mut Context<Self>) {
+        self.state.editorial.open_menu_post_id = None;
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.dismiss_post(&post_id);
+            self.refresh_editorial_feed(cx);
+        } else {
+            self.state.editorial.posts.retain(|p| p.id != post_id);
+            cx.notify();
         }
     }
 
@@ -6084,7 +6116,7 @@ impl CommunityWorkspace {
             .identities
             .as_ref()
             .and_then(|ids| ids.human_actor.as_ref());
-        let Some((title, excerpt, author_bot_id)) = self
+        let Some((title, excerpt, author_bot_id, target_chat_hint)) = self
             .state
             .editorial
             .posts
@@ -6099,7 +6131,12 @@ impl CommunityWorkspace {
                     human_actor.map(|h| h.handle.as_str()),
                     is_zh,
                 );
-                (p.title.clone(), snip, author.bot_user_id)
+                (
+                    p.title.clone(),
+                    snip,
+                    author.bot_user_id,
+                    p.target_chat_hint.clone(),
+                )
             })
         else {
             return;
@@ -6125,6 +6162,7 @@ impl CommunityWorkspace {
                 title,
                 excerpt,
                 author_bot_id,
+                target_chat_hint,
             },
             cx,
         );
@@ -6138,7 +6176,7 @@ impl CommunityWorkspace {
             .identities
             .as_ref()
             .and_then(|ids| ids.human_actor.as_ref());
-        let Some((title, prompt, author_bot_id)) = self
+        let Some((title, prompt, author_bot_id, target_chat_hint)) = self
             .state
             .editorial
             .posts
@@ -6166,7 +6204,12 @@ impl CommunityWorkspace {
                     human_actor.map(|h| h.handle.as_str()),
                     is_zh,
                 );
-                (p.title.clone(), prompt, author.bot_user_id)
+                (
+                    p.title.clone(),
+                    prompt,
+                    author.bot_user_id,
+                    p.target_chat_hint.clone(),
+                )
             })
         else {
             return;
@@ -6192,6 +6235,7 @@ impl CommunityWorkspace {
                 title,
                 prompt,
                 author_bot_id,
+                target_chat_hint,
             },
             cx,
         );
@@ -6488,6 +6532,13 @@ fn map_ranked_feed_item(item: FeedRankedItem) -> EditorialPostItem {
         icon: p.icon,
         category: p.category,
         why_shown: p.why_shown,
+        signal_kind: p.signal_kind,
+        severity: p.severity,
+        icon_kind: p.icon_kind,
+        attachment_cards: p.attachment_cards,
+        source_origin: p.source_origin,
+        dismissed: p.dismissed,
+        target_chat_hint: p.target_chat_hint,
         source_links: p
             .source_links
             .into_iter()

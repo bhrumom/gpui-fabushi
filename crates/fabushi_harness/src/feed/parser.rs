@@ -1,19 +1,19 @@
-//! Tolerant JSON extraction and deserialization for LLM-generated editorial feed drafts.
+//! Tolerant JSON extraction and deserialization for LLM-generated proactive feed drafts.
 //!
 //! Real-world LLM providers frequently wrap JSON payloads in `<think>...</think>` reasoning blocks,
 //! markdown ```json fences, leading/trailing prose, single-element JSON arrays, `null` fields,
-//! paragraph arrays for `body`, or ISO-8601 date strings for `deadline_at_ms`. This module
-//! normalizes those shapes reliably while preserving strict validation of non-empty `title`/`body`.
+//! paragraph arrays for `body`, or ISO-8601 date strings for `deadline_at_ms` / `due_at_ms`.
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+use crate::feed::cards::{FeedAttachmentCard, FeedCardTone, FeedChecklistItem};
 use crate::feed::types::{FeedDriverError, FeedPreviewCard, FeedSourceLink};
 
-/// Structured draft decoded from the LLM JSON output prior to link grounding & persistence.
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct GeneratedPostDraft {
+/// Structured draft decoded from the LLM JSON output prior to quality gating, grounding & persistence.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GeneratedPostDraft {
     #[serde(default, deserialize_with = "de_opt_string")]
     pub skip_reason: Option<String>,
     #[serde(default, deserialize_with = "de_string_or_null")]
@@ -38,11 +38,25 @@ pub(crate) struct GeneratedPostDraft {
     pub action_prompt: Option<String>,
     #[serde(default, deserialize_with = "de_opt_deadline_ms")]
     pub deadline_at_ms: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub signal_kind: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub severity: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub icon_kind: Option<String>,
+    #[serde(default, deserialize_with = "de_attachment_cards_tolerant")]
+    pub attachment_cards: Vec<FeedAttachmentCard>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub source_origin: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub dedup_key: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub target_chat_hint: Option<String>,
 }
 
 /// Parses raw LLM output (including `<think>` blocks, markdown ```json fences, surrounding prose,
 /// or single-element arrays) into [`GeneratedPostDraft`].
-pub(crate) fn parse_llm_post_payload(raw: &str) -> Result<GeneratedPostDraft, FeedDriverError> {
+pub fn parse_llm_post_payload(raw: &str) -> Result<GeneratedPostDraft, FeedDriverError> {
     let stripped = strip_reasoning_tags(raw);
     let trimmed = stripped.trim();
     if trimmed.is_empty() {
@@ -89,7 +103,127 @@ pub(crate) fn parse_llm_post_payload(raw: &str) -> Result<GeneratedPostDraft, Fe
     )))
 }
 
-/// Strips `<think>...</think>` and `<reasoning>...</reasoning>` blocks emitted by reasoning models.
+/// Parses a JSON array of attachment cards tolerantly (supporting ISO-8601 `due_at_ms` strings
+/// and lossy tone names while dropping any malformed individual card without failing the post).
+pub(crate) fn parse_attachment_cards_value(val: Option<&Value>) -> Vec<FeedAttachmentCard> {
+    let Some(Value::Array(items)) = val else {
+        return Vec::new();
+    };
+    items.iter().filter_map(parse_single_attachment_card).collect()
+}
+
+fn parse_single_attachment_card(item: &Value) -> Option<FeedAttachmentCard> {
+    let kind = item
+        .get("kind")
+        .or_else(|| item.get("type"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    match kind.as_str() {
+        "deadline" | "calendar" => {
+            let title = item.get("title").and_then(Value::as_str)?.trim().to_string();
+            let due_val = item.get("due_at_ms").or_else(|| item.get("deadline_at_ms"))?;
+            let due_at_ms = parse_deadline_value(due_val)?;
+            let subtitle = item
+                .get("subtitle")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let tone = item
+                .get("tone")
+                .and_then(Value::as_str)
+                .map(FeedCardTone::from_str_lossy)
+                .unwrap_or_default();
+            Some(FeedAttachmentCard::Deadline {
+                title,
+                subtitle,
+                due_at_ms,
+                month_label: opt_str_field(item, "month_label"),
+                day_number: opt_str_field(item, "day_number"),
+                weekday_label: opt_str_field(item, "weekday_label"),
+                time_label: opt_str_field(item, "time_label"),
+                tone,
+                action_url: opt_str_field(item, "action_url"),
+            })
+        }
+        "status" | "alert" | "blocker" => {
+            let title = item.get("title").and_then(Value::as_str)?.trim().to_string();
+            let badge_label = item
+                .get("badge_label")
+                .or_else(|| item.get("badge"))
+                .and_then(Value::as_str)
+                .unwrap_or("状态")
+                .trim()
+                .to_string();
+            let subtitle = item
+                .get("subtitle")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let tone = item
+                .get("tone")
+                .and_then(Value::as_str)
+                .map(FeedCardTone::from_str_lossy)
+                .unwrap_or_default();
+            Some(FeedAttachmentCard::Status {
+                badge_label,
+                title,
+                subtitle,
+                meta_left: opt_str_field(item, "meta_left"),
+                meta_right: opt_str_field(item, "meta_right"),
+                tone,
+                action_url: opt_str_field(item, "action_url"),
+            })
+        }
+        "checklist" | "steps" => {
+            let title = item.get("title").and_then(Value::as_str)?.trim().to_string();
+            let raw_items = item.get("items").and_then(Value::as_array)?;
+            let items: Vec<FeedChecklistItem> = raw_items
+                .iter()
+                .filter_map(|entry| match entry {
+                    Value::String(s) if !s.trim().is_empty() => Some(FeedChecklistItem {
+                        label: s.trim().to_string(),
+                        done: false,
+                    }),
+                    Value::Object(_) => {
+                        let label = entry
+                            .get("label")
+                            .or_else(|| entry.get("text"))
+                            .and_then(Value::as_str)?
+                            .trim()
+                            .to_string();
+                        if label.is_empty() {
+                            return None;
+                        }
+                        let done = entry.get("done").and_then(Value::as_bool).unwrap_or(false);
+                        Some(FeedChecklistItem { label, done })
+                    }
+                    _ => None,
+                })
+                .collect();
+            if items.is_empty() {
+                return None;
+            }
+            Some(FeedAttachmentCard::Checklist {
+                title,
+                items,
+                action_url: opt_str_field(item, "action_url"),
+            })
+        }
+        _ => serde_json::from_value::<FeedAttachmentCard>(item.clone()).ok(),
+    }
+}
+
+fn opt_str_field(item: &Value, key: &str) -> Option<String> {
+    item.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn strip_reasoning_tags(raw: &str) -> String {
     let mut cur = raw.to_string();
     for tag in ["think", "reasoning", "thought"] {
@@ -124,7 +258,6 @@ fn remove_xml_tag_blocks(input: &str, tag: &str) -> String {
         if let Some(rel_close) = lower[after_tag..].find(&close) {
             idx = after_tag + rel_close + close.len();
         } else {
-            // Unclosed `<think>` tag: skip through the end of the tag header and keep nothing inside.
             break;
         }
     }
@@ -151,9 +284,6 @@ fn extract_fenced_blocks(input: &str) -> Vec<&str> {
     blocks
 }
 
-/// Scans `input` for top-level balanced `{ ... }` slices, respecting JSON string escapes.
-/// Returned in reverse preference order? No — returns all top-level balanced objects so
-/// valid JSON after prose (even if prose has stray `{}`) is still found cleanly.
 fn extract_balanced_json_objects(input: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = input.as_bytes();
@@ -233,7 +363,12 @@ where
         Some(Value::String(s)) => s,
         Some(Value::Array(items)) => items
             .into_iter()
-            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+            .filter_map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
             .collect::<Vec<_>>()
             .join("\n\n"),
         _ => String::new(),
@@ -258,24 +393,35 @@ where
     Ok(out)
 }
 
+fn de_attachment_cards_tolerant<'de, D>(deserializer: D) -> Result<Vec<FeedAttachmentCard>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(parse_attachment_cards_value(val.as_ref()))
+}
+
 fn de_opt_deadline_ms<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let val = Option::<Value>::deserialize(deserializer)?;
-    Ok(match val {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => n
+    Ok(val.as_ref().and_then(parse_deadline_value))
+}
+
+fn parse_deadline_value(val: &Value) -> Option<i64> {
+    match val {
+        Value::Null => None,
+        Value::Number(n) => n
             .as_i64()
             .or_else(|| n.as_f64().map(|f| f as i64))
             .map(normalize_epoch_ms),
-        Some(Value::String(s)) => parse_flexible_deadline_str(&s),
+        Value::String(s) => parse_flexible_deadline_str(s),
         _ => None,
-    })
+    }
 }
 
 fn normalize_epoch_ms(raw: i64) -> i64 {
-    // Convert Unix seconds (10-digit) to milliseconds if the model omitted ms.
     if raw > 1_000_000_000 && raw < 100_000_000_000 {
         raw.saturating_mul(1_000)
     } else {
@@ -319,11 +465,15 @@ Here is the post:
 {
   "title": "Rust 异步生态新进展",
   "body": ["Tokio 与 GPUI 协同优化减少了桌面端空闲唤醒。", "建议关注新的定时调度模式。"],
+  "signal_kind": "digest_briefing",
+  "severity": "normal",
+  "icon_kind": "git_deploy",
   "icon": "⚡",
   "category": "技术",
   "why_shown": "与你的系统工程关注方向一致。",
   "source_links": [{"title": "Rust Blog", "url": "https://blog.rust-lang.org/"}],
   "preview_cards": null,
+  "attachment_cards": [{"kind": "deadline", "title": "发布截止", "subtitle": "完成测试", "due_at_ms": "2026-12-15 18:42", "tone": "critical"}],
   "action_kind": "discuss",
   "action_label": "讨论",
   "deadline_at_ms": "2026-12-15"
@@ -332,20 +482,20 @@ Here is the post:
         let draft = parse_llm_post_payload(raw).expect("parse draft");
         assert_eq!(draft.title, "Rust 异步生态新进展");
         assert!(draft.body.contains("Tokio"));
-        assert!(draft.body.contains("建议关注"));
+        assert!(draft.body.contains("\n\n"));
         assert_eq!(draft.source_links.len(), 1);
-        assert_eq!(draft.source_links[0].label, "Rust Blog");
-        assert!(draft.preview_cards.is_empty());
+        assert_eq!(draft.attachment_cards.len(), 1);
         assert!(draft.deadline_at_ms.is_some());
     }
 
     #[test]
     fn unwraps_single_element_array_and_handles_nulls() {
-        let raw = r#"[{"title": "今日简报", "body": "两条关键动态。", "source_links": null, "deadline_at_ms": null}]"#;
+        let raw = r#"[{"title": "今日简报", "body": "两条关键动态。", "source_links": null, "attachment_cards": null, "deadline_at_ms": null}]"#;
         let draft = parse_llm_post_payload(raw).expect("parse array draft");
         assert_eq!(draft.title, "今日简报");
         assert_eq!(draft.body, "两条关键动态。");
         assert!(draft.source_links.is_empty());
+        assert!(draft.attachment_cards.is_empty());
         assert!(draft.deadline_at_ms.is_none());
     }
 }

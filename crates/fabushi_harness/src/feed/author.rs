@@ -333,12 +333,37 @@ pub(crate) fn apply_update_patch_to_post(
     if let Some(rank_opt) = patch.manual_rank {
         post.manual_rank = rank_opt;
     }
+    if let Some(signal_kind) = patch.signal_kind {
+        post.signal_kind = signal_kind;
+    }
+    if let Some(severity) = patch.severity {
+        post.severity = severity;
+    }
+    if let Some(icon_kind) = patch.icon_kind {
+        post.icon_kind = icon_kind;
+    }
+    if let Some(ref cards) = patch.attachment_cards {
+        post.attachment_cards = cards.clone();
+    }
+    if let Some(ref origin_opt) = patch.source_origin {
+        post.source_origin = clean_opt_str(origin_opt.as_deref());
+    }
+    if let Some(ref key_opt) = patch.dedup_key {
+        post.dedup_key = clean_opt_str(key_opt.as_deref());
+    }
+    if let Some(dismissed) = patch.dismissed {
+        post.dismissed = dismissed;
+    }
+    if let Some(ref hint_opt) = patch.target_chat_hint {
+        post.target_chat_hint = clean_opt_str(hint_opt.as_deref());
+    }
     post.updated_at_ms = now_ms;
     Ok(())
 }
 
-/// Decodes a `feed_posts` v6 SQLite row (`POST_SELECT_COLS` column order) into [`FeedPost`].
+/// Decodes a `feed_posts` v7 SQLite row (`POST_SELECT_COLUMNS` column order) into [`FeedPost`].
 pub(crate) fn row_to_post(r: &rusqlite::Row<'_>) -> rusqlite::Result<FeedPost> {
+    use crate::feed::cards::{FeedAttachmentCard, FeedIconKind, FeedSeverity, FeedSignalKind};
     use crate::feed::types::{FeedActionKind, FeedPreviewCard, FeedSourceLink, FeedTriggerKind};
 
     let links_raw: String = r.get(6)?;
@@ -352,12 +377,26 @@ pub(crate) fn row_to_post(r: &rusqlite::Row<'_>) -> rusqlite::Result<FeedPost> {
     let like_count_int: i64 = r.get(28)?;
     let reply_count_int: i64 = r.get(29)?;
     let repost_count_int: i64 = r.get(30)?;
+    let signal_kind_raw: String = r.get(31)?;
+    let severity_raw: String = r.get(32)?;
+    let icon_kind_raw: String = r.get(33)?;
+    let attachment_raw: String = r.get(34)?;
+    let dismissed_int: i64 = r.get(37)?;
+
+    let icon: String = r.get(3)?;
+    let signal_kind = FeedSignalKind::from_str_lossy(&signal_kind_raw);
+    let parsed_icon_kind = FeedIconKind::from_str_lossy(&icon_kind_raw);
+    let icon_kind = if parsed_icon_kind == FeedIconKind::SparkleInsight {
+        FeedIconKind::infer_from_legacy_icon_and_kind(&icon, signal_kind)
+    } else {
+        parsed_icon_kind
+    };
 
     Ok(FeedPost {
         id: r.get(0)?,
         title: r.get(1)?,
         body: r.get(2)?,
-        icon: r.get(3)?,
+        icon,
         category: r.get(4)?,
         why_shown: r.get(5)?,
         source_links: serde_json::from_str::<Vec<FeedSourceLink>>(&links_raw).unwrap_or_default(),
@@ -385,5 +424,14 @@ pub(crate) fn row_to_post(r: &rusqlite::Row<'_>) -> rusqlite::Result<FeedPost> {
         created_at_ms: r.get(17)?,
         updated_at_ms: r.get(18)?,
         deleted_at_ms: r.get(19)?,
+        signal_kind,
+        severity: FeedSeverity::from_str_lossy(&severity_raw),
+        icon_kind,
+        attachment_cards: serde_json::from_str::<Vec<FeedAttachmentCard>>(&attachment_raw)
+            .unwrap_or_default(),
+        source_origin: r.get(35)?,
+        dedup_key: r.get(36)?,
+        dismissed: dismissed_int != 0,
+        target_chat_hint: r.get(38)?,
     })
 }

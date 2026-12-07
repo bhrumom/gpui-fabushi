@@ -723,11 +723,11 @@ impl AppShell {
         let feed_author = self.resolve_primary_feed_author_identity();
         if let Some(ref existing) = self.fabushi_harness {
             if existing.matches_scope(&self.preferences_dir, scope_slug.as_deref()) {
-                existing.start_autonomous_feed_scheduler(self.client.runtime().handle());
                 if let Some(ref driver) = self.bot_browser.desktop_feed_driver {
                     driver.set_user_id(feed_user_id);
                     driver.set_language_id(feed_lang);
                     driver.set_author_identity(feed_author);
+                    existing.bind_desktop_feed_driver(driver);
                     if !existing.feed_service().has_driver() {
                         existing.feed_service().set_driver(Arc::clone(driver)
                             as Arc<dyn fabushi_harness::feed::FeedGenerationDriver>);
@@ -742,10 +742,12 @@ impl AppShell {
                         ),
                     );
                     driver.set_author_identity(feed_author);
+                    existing.bind_desktop_feed_driver(&driver);
                     existing.feed_service().set_driver(Arc::clone(&driver)
                         as Arc<dyn fabushi_harness::feed::FeedGenerationDriver>);
                     self.bot_browser.desktop_feed_driver = Some(driver);
                 }
+                existing.start_autonomous_feed_scheduler(self.client.runtime().handle());
                 return Arc::clone(existing);
             }
         }
@@ -782,6 +784,7 @@ impl AppShell {
             ),
         );
         driver.set_author_identity(feed_author);
+        harness.bind_desktop_feed_driver(&driver);
         harness.feed_service().set_driver(
             Arc::clone(&driver) as Arc<dyn fabushi_harness::feed::FeedGenerationDriver>
         );

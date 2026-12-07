@@ -21,7 +21,9 @@ pub mod bot_studio_view;
 pub mod community_page_view;
 pub mod composer_modal;
 pub mod editorial_feed;
+pub mod editorial_feed_cards;
 pub mod editorial_feed_controls;
+pub mod editorial_feed_icons;
 pub mod explore_search_view;
 pub mod feed_view;
 pub mod left_nav;
@@ -36,9 +38,14 @@ pub mod workspace;
 
 pub use editorial_feed::{
     extract_domain_label, filtered_editorial_posts, format_compact_tweet_count,
-    format_editorial_deadline_badge, format_editorial_relative_time, is_safe_http_url,
-    parse_editorial_body_links, render_editorial_feed, resolve_editorial_avatar_url,
-    resolve_editorial_post_author, EditorialParsedBody, ResolvedEditorialAuthor,
+    format_editorial_deadline_badge, format_editorial_relative_time, is_allowed_editorial_link,
+    is_safe_http_url, parse_editorial_body_links, render_editorial_feed,
+    resolve_editorial_avatar_url, resolve_editorial_post_author, EditorialParsedBody,
+    ResolvedEditorialAuthor,
+};
+pub use editorial_feed_cards::{
+    compute_deadline_calendar_parts, format_deadline_countdown, render_editorial_attachment_cards,
+    DeadlineCalendarParts, DeadlineUrgency,
 };
 pub use editorial_feed_controls::{
     format_deadline_input_ms, format_editorial_next_run, normalize_brief_for_compare,
@@ -46,6 +53,9 @@ pub use editorial_feed_controls::{
     EditorialBotProfile, EditorialFeedDisplayMode, EditorialFeedFilter, EditorialFeedUiState,
     EditorialPostItem, EditorialPreviewCard, EditorialScheduleInfo, EditorialSourceLink,
     EditorialTasteSummary, DEFAULT_EDITORIAL_BRIEF,
+};
+pub use editorial_feed_icons::{
+    icon_badge_palette, render_editorial_icon_badge, FeedIconBadgePalette,
 };
 
 pub use actor_profile_view::{

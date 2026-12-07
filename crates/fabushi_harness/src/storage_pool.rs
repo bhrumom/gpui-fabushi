@@ -203,6 +203,36 @@ pub(crate) fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> 
         tx.pragma_update(None, "user_version", 6u32)?;
         tx.commit()?;
     }
+    if current < 7 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::feed::schema::migrate_v7(&tx)?;
+        tx.pragma_update(None, "user_version", 7u32)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn seed_v5_schema_for_test(conn: &mut Connection) -> Result<(), StorageError> {
+    configure_connection(conn)?;
+    for migration in MIGRATIONS {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(migration.sql)?;
+        tx.pragma_update(None, "user_version", migration.version)?;
+        tx.commit()?;
+    }
+    {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::feed::schema::migrate_v4(&tx)?;
+        tx.pragma_update(None, "user_version", 4u32)?;
+        tx.commit()?;
+    }
+    {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(MIGRATION_V5_SUBMISSION_DRAFTS_SQL)?;
+        tx.pragma_update(None, "user_version", 5u32)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -527,12 +557,12 @@ mod tests {
             .expect("query before");
         assert_eq!(has_drafts_before, 0);
 
-        run_migrations(&mut conn).expect("upgrade v4 -> v6");
+        run_migrations(&mut conn).expect("upgrade v4 -> v7");
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("version");
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
 
         let has_drafts_after: i64 = conn
             .query_row(
@@ -543,13 +573,24 @@ mod tests {
             .expect("query after");
         assert_eq!(has_drafts_after, 1);
 
-        let has_author_bot_col: i64 = conn
+        let has_v6_cols: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('feed_posts') WHERE name = 'author_bot_id'",
+                "SELECT COUNT(*) FROM pragma_table_info('feed_posts')
+                 WHERE name IN ('author_bot_id', 'author_agent_id', 'author_handle', 'author_avatar_shape', 'author_avatar_color', 'author_avatar_url', 'is_bookmarked', 'is_reposted', 'like_count', 'reply_count', 'repost_count')",
                 [],
                 |row| row.get(0),
             )
-            .expect("query v6 col");
-        assert_eq!(has_author_bot_col, 1);
+            .expect("query feed_posts v6 cols");
+        assert_eq!(has_v6_cols, 11);
+
+        let has_v7_cols: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('feed_posts')
+                 WHERE name IN ('signal_kind', 'severity', 'icon_kind', 'attachment_cards_json', 'source_origin', 'dedup_key', 'dismissed', 'target_chat_hint')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query feed_posts v7 cols");
+        assert_eq!(has_v7_cols, 8);
     }
 }

@@ -1,11 +1,17 @@
-//! Data models, input DTOs, events, and error types for the local autonomous
-//! Fabushi Editorial Feed (`fabushi_harness::feed`).
+//! Data models, input DTOs, events, and error types for Fabushi Proactive Intelligence Feed v2
+//! (`fabushi_harness::feed`).
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Default user-editable editorial feed brief seeded on fresh databases.
-pub const DEFAULT_FEED_BRIEF: &str = "Make me a feed about my interests. Keep the tone clear and direct. Ensure it is quick to skim. Try to avoid clickbait.";
+use crate::feed::cards::{FeedAttachmentCard, FeedIconKind, FeedSeverity, FeedSignalKind};
+use crate::feed::signals::FeedSignalItem;
+
+/// Legacy v1 default brief kept for non-destructive migration & default-brief detection.
+pub const LEGACY_DEFAULT_FEED_BRIEF: &str = "Make me a feed about my interests. Keep the tone clear and direct. Ensure it is quick to skim. Try to avoid clickbait.";
+
+/// Default user-editable proactive feed brief seeded on fresh v6 databases.
+pub const DEFAULT_FEED_BRIEF: &str = "Track concrete upcoming deadlines & expirations, failed workflows or pending approvals/checkpoints, connector auth or policy changes, and verified updates on my active projects and chosen topics. Stay silent when there is no concrete signal—never generate generic communication tips or filler.";
 
 /// Threshold separating the usefulness-ranked recent bucket from older reverse-chronological posts (72 hours).
 pub const RECENT_WINDOW_MS: i64 = 72 * 60 * 60 * 1000;
@@ -96,6 +102,7 @@ pub enum FeedEngagementKind {
     Repost,
     Unrepost,
     Delete,
+    Dismiss,
     Discuss,
     Act,
     Read,
@@ -112,6 +119,7 @@ impl FeedEngagementKind {
             Self::Repost => "repost",
             Self::Unrepost => "unrepost",
             Self::Delete => "delete",
+            Self::Dismiss => "dismiss",
             Self::Discuss => "discuss",
             Self::Act => "act",
             Self::Read => "read",
@@ -128,6 +136,7 @@ impl FeedEngagementKind {
             "repost" => Self::Repost,
             "unrepost" => Self::Unrepost,
             "delete" => Self::Delete,
+            "dismiss" => Self::Dismiss,
             "discuss" => Self::Discuss,
             "act" => Self::Act,
             "unread" => Self::Unread,
@@ -136,7 +145,7 @@ impl FeedEngagementKind {
     }
 }
 
-/// Fine-grained lifecycle stage reported silently while generating an editorial feed post.
+/// Fine-grained lifecycle stage reported silently while generating a feed post.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeedGenerationStage {
@@ -162,6 +171,9 @@ pub enum FeedEvent {
     PostsChanged {
         reason: String,
         post_id: Option<String>,
+    },
+    PostDismissed {
+        post_id: String,
     },
     BriefUpdated {
         revision: i64,
@@ -216,7 +228,7 @@ pub enum FeedError {
     InvalidArgument(String),
 }
 
-/// Grounded external link verified against public HTTP(S) policy and gathered sources.
+/// Grounded external HTTP(S) or allowlisted `fabushi://` link attached to a feed post.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedSourceLink {
     #[serde(default, alias = "title")]
@@ -227,7 +239,7 @@ pub struct FeedSourceLink {
     pub domain: String,
 }
 
-/// Rich editorial preview card attached to a feed post (1 card = hero card; 2+ = 2-up thumbnails).
+/// Rich web preview card attached to a feed post (1 card = hero card; 2+ = 2-up thumbnails).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedPreviewCard {
     #[serde(default)]
@@ -263,8 +275,8 @@ pub struct FeedAuthorIdentity {
     pub avatar_url: Option<String>,
 }
 
-/// Canonical editorial feed post persisted in `feed_posts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Canonical proactive editorial feed post persisted in `feed_posts`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FeedPost {
     pub id: String,
     pub title: String,
@@ -314,6 +326,22 @@ pub struct FeedPost {
     pub updated_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at_ms: Option<i64>,
+    #[serde(default)]
+    pub signal_kind: FeedSignalKind,
+    #[serde(default)]
+    pub severity: FeedSeverity,
+    #[serde(default)]
+    pub icon_kind: FeedIconKind,
+    #[serde(default)]
+    pub attachment_cards: Vec<FeedAttachmentCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    #[serde(default)]
+    pub dismissed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_hint: Option<String>,
 }
 
 /// Ranked post wrapper emitted by [`super::ranking::rank_posts`].
@@ -390,7 +418,7 @@ pub struct FeedScheduleState {
 
 /// Turn metadata passed from Desktop/Agent when a conversation turn completes.
 /// Side chats, threads, forum topics, and group rooms are strictly ignored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FeedMainChatTurn {
     pub session_id: String,
     pub user_message: String,
@@ -405,6 +433,10 @@ pub struct FeedMainChatTurn {
     #[serde(default)]
     pub is_group_room: bool,
     pub occurred_at_ms: i64,
+    #[serde(default)]
+    pub thread_title: Option<String>,
+    #[serde(default)]
+    pub bot_id: Option<String>,
 }
 
 impl FeedMainChatTurn {
@@ -466,7 +498,26 @@ pub struct CreateFeedPostInput {
     pub trigger_kind: Option<FeedTriggerKind>,
     #[serde(default)]
     pub manual_rank: Option<i64>,
+    #[serde(default)]
+    pub signal_kind: Option<FeedSignalKind>,
+    #[serde(default)]
+    pub severity: Option<FeedSeverity>,
+    #[serde(default)]
+    pub icon_kind: Option<FeedIconKind>,
+    #[serde(default)]
+    pub attachment_cards: Vec<FeedAttachmentCard>,
+    #[serde(default)]
+    pub source_origin: Option<String>,
+    #[serde(default)]
+    pub dedup_key: Option<String>,
+    #[serde(default)]
+    pub dismissed: bool,
+    #[serde(default)]
+    pub target_chat_hint: Option<String>,
 }
+
+/// Contract alias for [`CreateFeedPostInput`].
+pub type FeedPostCreate = CreateFeedPostInput;
 
 /// Partial update patch for editing an existing feed post.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -489,7 +540,18 @@ pub struct UpdateFeedPostPatch {
     #[serde(default)]
     pub is_reposted: Option<bool>,
     pub manual_rank: Option<Option<i64>>,
+    pub signal_kind: Option<FeedSignalKind>,
+    pub severity: Option<FeedSeverity>,
+    pub icon_kind: Option<FeedIconKind>,
+    pub attachment_cards: Option<Vec<FeedAttachmentCard>>,
+    pub source_origin: Option<Option<String>>,
+    pub dedup_key: Option<Option<String>>,
+    pub dismissed: Option<bool>,
+    pub target_chat_hint: Option<Option<String>>,
 }
+
+/// Contract alias for [`UpdateFeedPostPatch`].
+pub type FeedPostPatch = UpdateFeedPostPatch;
 
 /// Complete read snapshot rendered by Desktop UI and returned by `/api/v1/fabushi/feed`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -561,4 +623,8 @@ pub struct FeedExternalContext {
     pub preferred_language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<FeedAuthorIdentity>,
+    #[serde(default)]
+    pub signals: Vec<FeedSignalItem>,
+    #[serde(default)]
+    pub active_entities: Vec<String>,
 }

@@ -1,8 +1,13 @@
 //! Distilled editorial Taste Profile ("口味总结") learning from post reactions,
-//! discussions, and strictly MAIN chat turns (never side chats, threads, or group rooms).
+//! dismissals, and strictly MAIN chat turns (never side chats, threads, or group rooms).
 //!
-//! Raw chat transcripts are NEVER stored or forwarded to the post generator; only
-//! compact topic/interest signals and a concise taste summary are persisted.
+//! Taste Hygiene v2 guarantees:
+//! - Casual chat filler, debugging check-ins ("现在呢", "可以了吗", "重新发了链接", "排查",
+//!   "改写"), and conversational discourse words are strictly filtered out and never pollute
+//!   `preferred_topics` or `main_chat_signals`.
+//! - Substantive domain/project tokens are prioritized from `thread_title` and domain terms.
+//! - Previously polluted legacy taste profiles are automatically purified via
+//!   [`sanitize_taste_profile`].
 
 use std::collections::HashSet;
 
@@ -20,13 +25,125 @@ const EN_STOPWORDS: &[&str] = &[
     "them", "then", "than", "will", "would", "could", "should", "can", "are", "was", "were",
     "been", "being", "also", "only", "want", "need", "like", "help", "please", "thanks", "thank",
     "hello", "okay", "sure", "good", "feed", "post", "posts", "brief", "chat", "http", "https",
+    // Casual debugging & chat filler
+    "now", "test", "testing", "check", "checking", "link", "links", "open", "opened", "click",
+    "retry", "again", "still", "broken", "fixed", "done", "wait", "working", "works", "issue",
+    "issues", "problem", "error", "rewrite", "message", "messages", "reply", "screen", "button",
+    "page", "step", "change", "changed", "update", "updated", "thing", "stuff", "really",
+    "actually", "maybe", "already", "their", "today", "tomorrow", "yesterday", "right", "well",
+    "fine", "cool", "great", "look", "looks", "send", "sent", "try", "trying", "tried",
 ];
 
 const ZH_STOPWORDS: &[&str] = &[
-    "我们", "你们", "他们", "这个", "那个", "什么", "怎么", "可以", "一下", "帮我", "请问", "谢谢",
-    "今天", "明天", "现在", "已经", "如果", "因为", "所以", "需要", "想要", "知道", "看看", "关于",
-    "动态", "一下吧", "好的", "没有", "不是", "还是", "进行", "使用",
+    "我们", "你们", "他们", "她们", "它们", "这个", "那个", "这些", "那些", "什么", "怎么",
+    "怎么样", "为什么", "可以", "可以了", "可以吗", "一下", "一下吧", "帮我", "请问", "谢谢",
+    "麻烦", "你好", "哈喽", "在吗", "今天", "明天", "昨天", "现在", "现在呢", "现在能", "已经",
+    "还没", "如果", "因为", "所以", "但是", "不过", "其实", "然后", "应该", "可能", "需要",
+    "想要", "希望", "知道", "看看", "看到", "看到吗", "关于", "动态", "好的", "好吧", "收到",
+    "明白", "没有", "不是", "就是", "都是", "还是", "进行", "使用", "试试", "试一下", "测一下",
+    "测试", "重新", "打开", "打开吗", "能打开", "发了", "发送", "回复", "消息", "语音消息",
+    "图片", "截图", "界面", "按钮", "点击", "页面", "这里", "那里", "刚才", "刚刚", "刚改",
+    "排查", "改写", "试着改写", "链接", "问题", "报错", "修复", "修改", "调整", "更新", "检查",
+    "确认", "直接", "继续", "等等", "搞定", "行不行", "能不能", "有没有", "觉得", "感觉",
+    "不错", "太差", "不行", "对方", "一步", "那一步", "问问", "说话", "聊天", "沟通",
 ];
+
+/// CJK conversational particles/pronouns that mark casual chat fragments rather than domain nouns.
+const ZH_CONVERSATIONAL_MARKERS: &[char] = &[
+    '呢', '吗', '吧', '呀', '啊', '哦', '嘛', '了', '的', '我', '你', '他', '她', '这', '那',
+];
+
+/// Casual temporal/status/request prefixes indicating conversational clauses rather than domain topics.
+const ZH_CONVERSATIONAL_PREFIXES: &[&str] = &[
+    "现在", "刚才", "刚刚", "刚改", "重新", "还能", "能不能", "能打开", "打不开", "能看到",
+    "看不到", "怎么", "为什么", "是不是", "有没有", "可以", "已经", "还没", "再试", "试着",
+    "试试", "帮我", "麻烦", "请问", "下次", "如果", "因为", "所以", "但是", "不过", "其实",
+    "然后", "应该", "可能", "需要", "想要", "希望", "知道", "看看", "觉得", "感觉", "直接",
+    "继续", "等等", "好了", "行了",
+];
+
+/// Unambiguous casual debugging/chat fragments that should never become preferred topics.
+const ZH_CONVERSATIONAL_SUBSTRINGS: &[&str] = &[
+    "重新发", "能打开", "打不开", "能看到", "看不到", "发链接", "打开链接", "试着改", "改写",
+    "排查", "行不行", "好不好", "对不对", "搞定", "语音消息", "刚改",
+];
+
+/// Returns `true` when `token` is casual chat noise, filler, or too weak to serve as a taste topic.
+pub fn is_low_signal_token(token: &str) -> bool {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.eq_ignore_ascii_case("general")
+        || lower.eq_ignore_ascii_case("insight")
+        || lower.eq_ignore_ascii_case("manual")
+    {
+        return true;
+    }
+    if EN_STOPWORDS.contains(&lower.as_str()) || ZH_STOPWORDS.contains(&trimmed) {
+        return true;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit() || c.is_ascii_punctuation()) {
+        return true;
+    }
+    if trimmed.chars().all(|c| c.is_ascii()) {
+        return lower.len() < 3 || lower.len() > 28;
+    }
+    // For CJK tokens, reject 1-char tokens and casual conversational clauses containing
+    // discourse particles, pronouns, or status/debugging prefixes/fragments.
+    let char_count = trimmed.chars().count();
+    if char_count < 2 {
+        return true;
+    }
+    if trimmed.chars().any(|c| ZH_CONVERSATIONAL_MARKERS.contains(&c)) {
+        return true;
+    }
+    if ZH_CONVERSATIONAL_PREFIXES
+        .iter()
+        .any(|p| trimmed.starts_with(p))
+    {
+        return true;
+    }
+    if ZH_CONVERSATIONAL_SUBSTRINGS
+        .iter()
+        .any(|sub| trimmed.contains(sub))
+    {
+        return true;
+    }
+    false
+}
+
+/// Purifies previously persisted taste profiles by stripping casual chat filler tokens and
+/// stale low-signal entries. Returns `true` if any field was cleaned.
+pub fn sanitize_taste_profile(profile: &mut FeedTasteProfile) -> bool {
+    let orig_pref = profile.preferred_topics.len();
+    let orig_avoid = profile.avoid_topics.len();
+    let orig_main = profile.main_chat_signals.len();
+
+    profile.preferred_topics.retain(|t| !is_low_signal_token(t));
+    profile.avoid_topics.retain(|t| !is_low_signal_token(t));
+    profile.main_chat_signals.retain(|sig| {
+        let rest = sig
+            .strip_prefix("main-chat focus:")
+            .unwrap_or(sig)
+            .trim();
+        let kept: Vec<&str> = rest
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !is_low_signal_token(t))
+            .collect();
+        !kept.is_empty()
+    });
+
+    let changed = profile.preferred_topics.len() != orig_pref
+        || profile.avoid_topics.len() != orig_avoid
+        || profile.main_chat_signals.len() != orig_main;
+    if changed {
+        profile.summary_text = synthesize_taste_summary(profile);
+    }
+    changed
+}
 
 /// Distills a main-chat turn into compact topic/activity signals on `profile`.
 ///
@@ -37,8 +154,34 @@ pub fn apply_main_chat_signal(profile: &mut FeedTasteProfile, turn: &FeedMainCha
         return false;
     }
 
-    let mut topics = extract_topic_tokens(&turn.user_message, 4);
-    if topics.is_empty() {
+    sanitize_taste_profile(profile);
+
+    let mut topics = Vec::new();
+    // 1. Prefer substantive domain tokens from `thread_title` when present.
+    if let Some(ref title) = turn.thread_title {
+        for tok in extract_topic_tokens(title, 3) {
+            if !topics.iter().any(|e: &String| e.eq_ignore_ascii_case(&tok)) {
+                topics.push(tok);
+            }
+        }
+    }
+
+    // 2. Extract substantive domain/entity tokens from user message only when it is not a
+    //    tiny casual check-in (e.g. "现在呢？", "好了吗", "ok").
+    let msg_trimmed = turn.user_message.trim();
+    if msg_trimmed.chars().count() >= 8 {
+        for tok in extract_topic_tokens(msg_trimmed, 4) {
+            if topics.len() >= 4 {
+                break;
+            }
+            if !topics.iter().any(|e| e.eq_ignore_ascii_case(&tok)) {
+                topics.push(tok);
+            }
+        }
+    }
+
+    // 3. Fallback to assistant reply only when user message had substantive length.
+    if topics.is_empty() && msg_trimmed.chars().count() >= 10 {
         if let Some(ref reply) = turn.assistant_reply {
             topics = extract_topic_tokens(reply, 3);
         }
@@ -67,6 +210,8 @@ pub fn apply_engagement_signal(
     note: Option<&str>,
     now_ms: i64,
 ) {
+    sanitize_taste_profile(profile);
+
     let category = clean_topic_label(&post.category);
     let title_topics = extract_topic_tokens(&post.title, 3);
     let note_topics = note
@@ -93,11 +238,11 @@ pub fn apply_engagement_signal(
             let liked_marker = format!("liked: {short_title}");
             profile.reaction_signals.retain(|s| s != &liked_marker);
         }
-        FeedEngagementKind::Delete => {
+        FeedEngagementKind::Delete | FeedEngagementKind::Dismiss => {
             if let Some(ref cat) = category {
                 record_avoid_topic(profile, cat);
             }
-            for topic in title_topics.iter().take(2) {
+            for topic in title_topics.iter().take(3) {
                 record_avoid_topic(profile, topic);
             }
             push_bounded_unique(
@@ -105,7 +250,9 @@ pub fn apply_engagement_signal(
                 format!("dismissed: {short_title}"),
                 MAX_REACTION_SIGNALS,
             );
-            profile.activity_score = (profile.activity_score + 0.02).clamp(0.05, 1.0);
+            if kind == FeedEngagementKind::Delete {
+                profile.activity_score = (profile.activity_score + 0.02).clamp(0.05, 1.0);
+            }
         }
         FeedEngagementKind::Discuss | FeedEngagementKind::Act => {
             if let Some(ref cat) = category {
@@ -181,7 +328,6 @@ pub fn decayed_activity_score(current: f64, last_updated_ms: i64, now_ms: i64) -
         return clamped;
     }
     let elapsed_hours = (now_ms - last_updated_ms) as f64 / 3_600_000.0;
-    // Half-life ~72 hours of complete inactivity.
     let factor = 0.5f64.powf(elapsed_hours / 72.0);
     (clamped * factor).clamp(0.05, 1.0)
 }
@@ -238,8 +384,8 @@ pub fn synthesize_taste_summary(profile: &FeedTasteProfile) -> String {
     truncate_chars(&parts.join(" | "), MAX_SUMMARY_CHARS)
 }
 
-/// Extracts concise, normalized topic tokens (ASCII identifiers & CJK phrases) without
-/// copying raw sentences or URLs.
+/// Extracts concise, normalized domain/entity topic tokens (ASCII identifiers & clean CJK terms)
+/// without copying raw sentences, URLs, or casual conversational filler.
 pub fn extract_topic_tokens(text: &str, max_tokens: usize) -> Vec<String> {
     if max_tokens == 0 {
         return Vec::new();
@@ -255,11 +401,7 @@ pub fn extract_topic_tokens(text: &str, max_tokens: usize) -> Vec<String> {
         }
         let lower = buf.to_ascii_lowercase();
         buf.clear();
-        if lower.len() < 3
-            || lower.len() > 28
-            || lower.chars().all(|c| c.is_ascii_digit())
-            || EN_STOPWORDS.contains(&lower.as_str())
-        {
+        if is_low_signal_token(&lower) {
             return;
         }
         if seen.insert(lower.clone()) && out.len() < max_tokens {
@@ -277,7 +419,7 @@ pub fn extract_topic_tokens(text: &str, max_tokens: usize) -> Vec<String> {
             return;
         }
         let phrase: String = chars.iter().take(6).collect();
-        if ZH_STOPWORDS.contains(&phrase.as_str()) {
+        if is_low_signal_token(&phrase) {
             return;
         }
         if seen.insert(phrase.clone()) && out.len() < max_tokens {
@@ -286,8 +428,10 @@ pub fn extract_topic_tokens(text: &str, max_tokens: usize) -> Vec<String> {
     };
 
     for token in text.split_whitespace() {
-        // Skip raw URLs completely so domains/query strings don't pollute taste tags.
-        if token.starts_with("http://") || token.starts_with("https://") {
+        if token.starts_with("http://")
+            || token.starts_with("https://")
+            || token.starts_with("fabushi://")
+        {
             continue;
         }
         for ch in token.chars() {
@@ -296,7 +440,11 @@ pub fn extract_topic_tokens(text: &str, max_tokens: usize) -> Vec<String> {
                 ascii_buf.push(ch);
             } else if is_cjk(ch) {
                 flush_ascii(&mut ascii_buf, &mut out, &mut seen);
-                cjk_buf.push(ch);
+                if ZH_CONVERSATIONAL_MARKERS.contains(&ch) {
+                    flush_cjk(&mut cjk_buf, &mut out, &mut seen);
+                } else {
+                    cjk_buf.push(ch);
+                }
             } else {
                 flush_ascii(&mut ascii_buf, &mut out, &mut seen);
                 flush_cjk(&mut cjk_buf, &mut out, &mut seen);
@@ -355,7 +503,7 @@ fn push_bounded_unique(list: &mut Vec<String>, item: String, cap: usize) {
 
 fn clean_topic_label(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("general") {
+    if is_low_signal_token(trimmed) {
         return None;
     }
     let cleaned = truncate_chars(trimmed, 32);

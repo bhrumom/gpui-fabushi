@@ -7486,6 +7486,10 @@ impl AppShell {
                                         topic_id: None,
                                         is_group_room: false,
                                         occurred_at_ms: chrono::Utc::now().timestamp_millis(),
+                                        thread_title: (!bot_name_ui.trim().is_empty())
+                                            .then(|| bot_name_ui.clone()),
+                                        bot_id: (bot_user_id > 0)
+                                            .then(|| format!("b:{bot_user_id}")),
                                     }
                                 })
                             })

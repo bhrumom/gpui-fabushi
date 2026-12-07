@@ -1,9 +1,11 @@
-//! SQLite schema v4 migration for the local autonomous Fabushi Editorial Feed.
+//! SQLite schema v4, v6, and v7 migrations for the Fabushi Proactive Intelligence Feed.
+
+use std::collections::HashSet;
 
 use chrono::Utc;
 use rusqlite::{Transaction, params};
 
-use crate::feed::types::DEFAULT_FEED_BRIEF;
+use crate::feed::types::{DEFAULT_FEED_BRIEF, LEGACY_DEFAULT_FEED_BRIEF};
 use crate::storage::StorageError;
 
 /// DDL for schema v4 tables persisted inside [`crate::storage::FabushiStateDb`].
@@ -80,31 +82,6 @@ CREATE TABLE IF NOT EXISTS feed_schedule_state (
 );
 ";
 
-/// Applies the v3 -> v4 editorial feed migration atomically inside an `IMMEDIATE` transaction
-/// and seeds default singleton rows (`id = 'default'`).
-pub(crate) fn migrate_v4(tx: &Transaction<'_>) -> Result<(), StorageError> {
-    tx.execute_batch(FEED_SCHEMA_V4_SQL)?;
-    let now_ms = Utc::now().timestamp_millis();
-    tx.execute(
-        "INSERT OR IGNORE INTO feed_brief (id, brief_text, updated_at_ms, updated_by, revision)
-         VALUES ('default', ?1, ?2, 'system', 1)",
-        params![DEFAULT_FEED_BRIEF, now_ms],
-    )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO feed_taste_profile
-         (id, summary_text, preferred_topics_json, avoid_topics_json, reaction_signals_json, main_chat_signals_json, activity_score, updated_at_ms)
-         VALUES ('default', '', '[]', '[]', '[]', '[]', 0.5, ?1)",
-        params![now_ms],
-    )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO feed_schedule_state
-         (id, last_run_at_ms, next_run_at_ms, last_window, last_status, last_error, consecutive_empty, activity_score, runs_today, updated_at_ms)
-         VALUES ('default', NULL, NULL, 'none', 'idle', NULL, 0, 0.5, 0, ?1)",
-        params![now_ms],
-    )?;
-    Ok(())
-}
-
 /// Additive DDL for schema v6 extending `feed_posts` with authoritative Bot identity
 /// and minimalist Twitter/X-style engagement attributes (`is_bookmarked`, `is_reposted`,
 /// `like_count`, `reply_count`, `repost_count`).
@@ -138,8 +115,106 @@ UPDATE feed_posts
  WHERE reply_count = 0;
 ";
 
+const V7_FEED_POST_COLUMNS: &[(&str, &str)] = &[
+    (
+        "signal_kind",
+        "ALTER TABLE feed_posts ADD COLUMN signal_kind TEXT NOT NULL DEFAULT 'digest_briefing'",
+    ),
+    (
+        "severity",
+        "ALTER TABLE feed_posts ADD COLUMN severity TEXT NOT NULL DEFAULT 'normal'",
+    ),
+    (
+        "icon_kind",
+        "ALTER TABLE feed_posts ADD COLUMN icon_kind TEXT NOT NULL DEFAULT 'sparkle_insight'",
+    ),
+    (
+        "attachment_cards_json",
+        "ALTER TABLE feed_posts ADD COLUMN attachment_cards_json TEXT NOT NULL DEFAULT '[]'",
+    ),
+    (
+        "source_origin",
+        "ALTER TABLE feed_posts ADD COLUMN source_origin TEXT",
+    ),
+    ("dedup_key", "ALTER TABLE feed_posts ADD COLUMN dedup_key TEXT"),
+    (
+        "dismissed",
+        "ALTER TABLE feed_posts ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "target_chat_hint",
+        "ALTER TABLE feed_posts ADD COLUMN target_chat_hint TEXT",
+    ),
+];
+
+const V7_FEED_INDEXES_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_feed_posts_dedup_key
+    ON feed_posts(dedup_key)
+    WHERE dedup_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_feed_posts_visible_created
+    ON feed_posts(deleted_at_ms, dismissed, created_at_ms DESC);
+";
+
+/// Applies the v3 -> v4 editorial feed migration atomically inside an `IMMEDIATE` transaction
+/// and seeds default singleton rows (`id = 'default'`).
+pub(crate) fn migrate_v4(tx: &Transaction<'_>) -> Result<(), StorageError> {
+    tx.execute_batch(FEED_SCHEMA_V4_SQL)?;
+    let now_ms = Utc::now().timestamp_millis();
+    tx.execute(
+        "INSERT OR IGNORE INTO feed_brief (id, brief_text, updated_at_ms, updated_by, revision)
+         VALUES ('default', ?1, ?2, 'system', 1)",
+        params![DEFAULT_FEED_BRIEF, now_ms],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO feed_taste_profile
+         (id, summary_text, preferred_topics_json, avoid_topics_json, reaction_signals_json, main_chat_signals_json, activity_score, updated_at_ms)
+         VALUES ('default', '', '[]', '[]', '[]', '[]', 0.5, ?1)",
+        params![now_ms],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO feed_schedule_state
+         (id, last_run_at_ms, next_run_at_ms, last_window, last_status, last_error, consecutive_empty, activity_score, runs_today, updated_at_ms)
+         VALUES ('default', NULL, NULL, 'none', 'idle', NULL, 0, 0.5, 0, ?1)",
+        params![now_ms],
+    )?;
+    Ok(())
+}
+
 /// Applies the v5 -> v6 editorial feed bot-author & engagement attribute migration atomically.
 pub(crate) fn migrate_v6(tx: &Transaction<'_>) -> Result<(), StorageError> {
     tx.execute_batch(FEED_SCHEMA_V6_SQL)?;
+    Ok(())
+}
+
+/// Applies the backward-compatible v6 -> v7 proactive intelligence feed schema upgrade.
+///
+/// Adds structured signal, severity, vector icon, attachment card, dedup, dismissal, and
+/// thread-routing columns to `feed_posts` while preserving all existing v4/v5/v6 rows.
+pub(crate) fn migrate_v7(tx: &Transaction<'_>) -> Result<(), StorageError> {
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = tx.prepare("PRAGMA table_info(feed_posts)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            existing_cols.insert(col?);
+        }
+    }
+    for (col_name, alter_sql) in V7_FEED_POST_COLUMNS {
+        if !existing_cols.contains(*col_name) {
+            tx.execute_batch(alter_sql)?;
+        }
+    }
+    tx.execute_batch(V7_FEED_INDEXES_SQL)?;
+
+    // Non-destructively upgrade untouched system default brief to v2 guidance.
+    let now_ms = Utc::now().timestamp_millis();
+    tx.execute(
+        "UPDATE feed_brief
+         SET brief_text = ?1, updated_at_ms = ?2
+         WHERE id = 'default'
+           AND updated_by = 'system'
+           AND brief_text = ?3",
+        params![DEFAULT_FEED_BRIEF, now_ms, LEGACY_DEFAULT_FEED_BRIEF],
+    )?;
     Ok(())
 }

@@ -584,6 +584,8 @@ impl FabushiHarnessService {
                 ws.feed.set_driver(
                     gpui_telegram_agent::FabushiFeedDriverImpl::new(Arc::clone(&engine))
                         .with_user_id(user_id.0.to_string())
+                        .with_workflow_service(Arc::clone(&self.workflow_service))
+                        .with_scheduler(Arc::clone(self.workflow_service.scheduler()))
                         .into_arc(),
                 );
             }
@@ -648,6 +650,8 @@ impl FabushiHarnessService {
             feed.set_driver(
                 gpui_telegram_agent::FabushiFeedDriverImpl::new(engine)
                     .with_user_id(user_id.0.to_string())
+                    .with_workflow_service(Arc::clone(&self.workflow_service))
+                    .with_scheduler(Arc::clone(self.workflow_service.scheduler()))
                     .into_arc(),
             );
         }

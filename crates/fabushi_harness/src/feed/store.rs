@@ -1,37 +1,27 @@
 //! Durable SQLite repository (`FeedStore`) over [`crate::storage::FabushiStateDb`].
+//!
+//! Post CRUD, deduplicated upsert, dismissal, and reordering live in sibling `store_posts.rs`
+//! so every module in `fabushi_harness` stays strictly well under the 800-line guardrail.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::Utc;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
-use crate::feed::author::{
-    apply_update_patch_to_post, increment_reply_count_in_db, row_to_post,
-    sync_author_bot_identity_in_db,
-};
+use crate::feed::taste::sanitize_taste_profile;
 use crate::feed::types::{
-    DEFAULT_FEED_BRIEF, FeedAuthorIdentity, FeedBrief, FeedEngagement, FeedEngagementKind,
-    FeedError, FeedPost, FeedScheduleState, FeedTasteProfile, RECENT_WINDOW_MS,
-    UpdateFeedPostPatch,
+    DEFAULT_FEED_BRIEF, FeedBrief, FeedEngagement, FeedEngagementKind, FeedError,
+    FeedScheduleState, FeedTasteProfile,
 };
 use crate::storage::FabushiStateDb;
 
-const SINGLETON_ID: &str = "default";
-const POST_SELECT_COLS: &str = "id, title, body, icon, category, why_shown,
-    source_links_json, preview_cards_json,
-    action_kind, action_label, action_prompt, deadline_at_ms,
-    is_read, is_liked, manual_rank, author_name, trigger_kind,
-    created_at_ms, updated_at_ms, deleted_at_ms,
-    author_bot_id, author_agent_id, author_handle,
-    author_avatar_shape, author_avatar_color, author_avatar_url,
-    is_bookmarked, is_reposted, like_count, reply_count, repost_count";
+pub(crate) const SINGLETON_ID: &str = "default";
 
-/// SQLite-backed persistence layer for the Fabushi Editorial Feed.
+/// SQLite-backed persistence layer for the Fabushi Proactive Intelligence Feed.
 #[derive(Clone)]
 pub struct FeedStore {
-    db: Arc<FabushiStateDb>,
+    pub(crate) db: Arc<FabushiStateDb>,
 }
 
 impl FeedStore {
@@ -157,352 +147,6 @@ impl FeedStore {
         Ok(result)
     }
 
-    pub fn insert_post(&self, post: &FeedPost) -> Result<(), FeedError> {
-        let source_links_json = serde_json::to_string(&post.source_links)?;
-        let preview_cards_json = serde_json::to_string(&post.preview_cards)?;
-        self.db.with_conn_mut(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "INSERT INTO feed_posts (
-                    id, title, body, icon, category, why_shown,
-                    source_links_json, preview_cards_json,
-                    action_kind, action_label, action_prompt, deadline_at_ms,
-                    is_read, is_liked, manual_rank, author_name, trigger_kind,
-                    created_at_ms, updated_at_ms, deleted_at_ms,
-                    author_bot_id, author_agent_id, author_handle,
-                    author_avatar_shape, author_avatar_color, author_avatar_url,
-                    is_bookmarked, is_reposted, like_count, reply_count, repost_count
-                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6,
-                    ?7, ?8,
-                    ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17,
-                    ?18, ?19, ?20,
-                    ?21, ?22, ?23,
-                    ?24, ?25, ?26,
-                    ?27, ?28, ?29, ?30, ?31
-                 )",
-            )?;
-            stmt.execute(params![
-                post.id,
-                post.title,
-                post.body,
-                post.icon,
-                post.category,
-                post.why_shown,
-                source_links_json,
-                preview_cards_json,
-                post.action_kind.as_str(),
-                post.action_label,
-                post.action_prompt,
-                post.deadline_at_ms,
-                i64::from(post.is_read),
-                i64::from(post.is_liked),
-                post.manual_rank,
-                post.author_name,
-                post.trigger_kind.as_str(),
-                post.created_at_ms,
-                post.updated_at_ms,
-                post.deleted_at_ms,
-                post.author_bot_id,
-                post.author_agent_id,
-                post.author_handle,
-                post.author_avatar_shape,
-                post.author_avatar_color,
-                post.author_avatar_url,
-                i64::from(post.is_bookmarked),
-                i64::from(post.is_reposted),
-                i64::from(post.like_count),
-                i64::from(post.reply_count),
-                i64::from(post.repost_count),
-            ])?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    pub fn get_post(&self, post_id: &str) -> Result<Option<FeedPost>, FeedError> {
-        let sql = format!(
-            "SELECT {POST_SELECT_COLS} FROM feed_posts WHERE id = ?1 AND deleted_at_ms IS NULL"
-        );
-        let row = self.db.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(&sql)?;
-            let item = stmt.query_row(params![post_id], row_to_post).optional()?;
-            Ok(item)
-        })?;
-        Ok(row)
-    }
-
-    pub fn list_active_posts(&self, limit: usize) -> Result<Vec<FeedPost>, FeedError> {
-        let sql_limit = i64::try_from(limit.clamp(1, 500)).unwrap_or(200);
-        let sql = format!(
-            "SELECT {POST_SELECT_COLS} FROM feed_posts WHERE deleted_at_ms IS NULL ORDER BY created_at_ms DESC LIMIT ?1"
-        );
-        let rows = self.db.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(&sql)?;
-            let mapped = stmt.query_map(params![sql_limit], row_to_post)?;
-            let mut out = Vec::new();
-            for item in mapped {
-                out.push(item?);
-            }
-            Ok(out)
-        })?;
-        Ok(rows)
-    }
-
-    pub fn min_recent_manual_rank(&self, now_ms: i64) -> Result<Option<i64>, FeedError> {
-        let cutoff = now_ms.saturating_sub(RECENT_WINDOW_MS);
-        let min_val = self.db.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT MIN(manual_rank)
-                 FROM feed_posts
-                 WHERE deleted_at_ms IS NULL
-                   AND manual_rank IS NOT NULL
-                   AND created_at_ms >= ?1",
-            )?;
-            let val: Option<i64> = stmt
-                .query_row(params![cutoff], |r| r.get::<_, Option<i64>>(0))
-                .optional()?
-                .flatten();
-            Ok(val)
-        })?;
-        Ok(min_val)
-    }
-
-    pub fn update_post(
-        &self,
-        post_id: &str,
-        patch: &UpdateFeedPostPatch,
-        now_ms: i64,
-    ) -> Result<FeedPost, FeedError> {
-        let mut post = self
-            .get_post(post_id)?
-            .ok_or_else(|| FeedError::NotFound(post_id.to_string()))?;
-
-        apply_update_patch_to_post(&mut post, patch, now_ms)?;
-
-        let source_links_json = serde_json::to_string(&post.source_links)?;
-        let preview_cards_json = serde_json::to_string(&post.preview_cards)?;
-        self.db.with_conn_mut(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "UPDATE feed_posts SET
-                    title = ?2, body = ?3, icon = ?4, category = ?5, why_shown = ?6,
-                    source_links_json = ?7, preview_cards_json = ?8,
-                    action_kind = ?9, action_label = ?10, action_prompt = ?11, deadline_at_ms = ?12,
-                    is_read = ?13, is_liked = ?14, is_bookmarked = ?15, is_reposted = ?16,
-                    like_count = ?17, repost_count = ?18, manual_rank = ?19, updated_at_ms = ?20
-                 WHERE id = ?1 AND deleted_at_ms IS NULL",
-            )?;
-            stmt.execute(params![
-                post.id,
-                post.title,
-                post.body,
-                post.icon,
-                post.category,
-                post.why_shown,
-                source_links_json,
-                preview_cards_json,
-                post.action_kind.as_str(),
-                post.action_label,
-                post.action_prompt,
-                post.deadline_at_ms,
-                i64::from(post.is_read),
-                i64::from(post.is_liked),
-                i64::from(post.is_bookmarked),
-                i64::from(post.is_reposted),
-                i64::from(post.like_count),
-                i64::from(post.repost_count),
-                post.manual_rank,
-                post.updated_at_ms,
-            ])?;
-            Ok(())
-        })?;
-        Ok(post)
-    }
-
-    pub fn soft_delete_post(
-        &self,
-        post_id: &str,
-        now_ms: i64,
-    ) -> Result<Option<FeedPost>, FeedError> {
-        let Some(mut post) = self.get_post(post_id)? else {
-            return Ok(None);
-        };
-        self.db.with_conn_mut(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "UPDATE feed_posts
-                 SET deleted_at_ms = ?2, updated_at_ms = ?2
-                 WHERE id = ?1 AND deleted_at_ms IS NULL",
-            )?;
-            stmt.execute(params![post_id, now_ms])?;
-            Ok(())
-        })?;
-        post.deleted_at_ms = Some(now_ms);
-        post.updated_at_ms = now_ms;
-        Ok(Some(post))
-    }
-
-    pub fn set_post_read(
-        &self,
-        post_id: &str,
-        is_read: bool,
-        now_ms: i64,
-    ) -> Result<FeedPost, FeedError> {
-        self.update_post(
-            post_id,
-            &UpdateFeedPostPatch {
-                is_read: Some(is_read),
-                ..Default::default()
-            },
-            now_ms,
-        )
-    }
-
-    pub fn mark_all_read(&self, now_ms: i64) -> Result<usize, FeedError> {
-        let count = self.db.with_conn_mut(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "UPDATE feed_posts
-                 SET is_read = 1, updated_at_ms = ?1
-                 WHERE deleted_at_ms IS NULL AND is_read = 0",
-            )?;
-            let updated = stmt.execute(params![now_ms])?;
-            Ok(updated)
-        })?;
-        Ok(count)
-    }
-
-    pub fn toggle_like(&self, post_id: &str, now_ms: i64) -> Result<(FeedPost, bool), FeedError> {
-        let current = self
-            .get_post(post_id)?
-            .ok_or_else(|| FeedError::NotFound(post_id.to_string()))?;
-        let next_liked = !current.is_liked;
-        let updated = self.update_post(
-            post_id,
-            &UpdateFeedPostPatch {
-                is_liked: Some(next_liked),
-                ..Default::default()
-            },
-            now_ms,
-        )?;
-        Ok((updated, next_liked))
-    }
-
-    pub fn toggle_bookmark(
-        &self,
-        post_id: &str,
-        now_ms: i64,
-    ) -> Result<(FeedPost, bool), FeedError> {
-        let current = self
-            .get_post(post_id)?
-            .ok_or_else(|| FeedError::NotFound(post_id.to_string()))?;
-        let next = !current.is_bookmarked;
-        let updated = self.update_post(
-            post_id,
-            &UpdateFeedPostPatch {
-                is_bookmarked: Some(next),
-                ..Default::default()
-            },
-            now_ms,
-        )?;
-        Ok((updated, next))
-    }
-
-    pub fn toggle_repost(&self, post_id: &str, now_ms: i64) -> Result<(FeedPost, bool), FeedError> {
-        let current = self
-            .get_post(post_id)?
-            .ok_or_else(|| FeedError::NotFound(post_id.to_string()))?;
-        let next = !current.is_reposted;
-        let updated = self.update_post(
-            post_id,
-            &UpdateFeedPostPatch {
-                is_reposted: Some(next),
-                ..Default::default()
-            },
-            now_ms,
-        )?;
-        Ok((updated, next))
-    }
-
-    pub fn increment_reply_count(&self, post_id: &str, now_ms: i64) -> Result<FeedPost, FeedError> {
-        if !increment_reply_count_in_db(&self.db, post_id, now_ms)? {
-            return Err(FeedError::NotFound(post_id.to_string()));
-        }
-        self.get_post(post_id)?
-            .ok_or_else(|| FeedError::NotFound(post_id.to_string()))
-    }
-
-    pub fn sync_author_bot_identity(
-        &self,
-        identity: &FeedAuthorIdentity,
-        claim_unattributed_official: bool,
-        now_ms: i64,
-    ) -> Result<usize, FeedError> {
-        sync_author_bot_identity_in_db(&self.db, identity, claim_unattributed_official, now_ms)
-    }
-
-    /// Assigns sequential `manual_rank = 1, 2, ...` to `ordered_post_ids` and shifts any
-    /// remaining previously-ranked posts sequentially below them so ranks never collide.
-    pub fn reorder_posts(
-        &self,
-        ordered_post_ids: &[String],
-        now_ms: i64,
-    ) -> Result<usize, FeedError> {
-        let mut deduped = Vec::new();
-        let mut seen = HashSet::new();
-        for raw in ordered_post_ids {
-            let id = raw.trim();
-            if !id.is_empty() && seen.insert(id.to_string()) {
-                deduped.push(id.to_string());
-            }
-        }
-        if deduped.is_empty() {
-            return Err(FeedError::InvalidArgument(
-                "ordered_post_ids must contain at least one post id".to_string(),
-            ));
-        }
-
-        let updated = self.db.with_conn_mut(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let mut existing_ranked = Vec::new();
-            {
-                let mut stmt = tx.prepare_cached(
-                    "SELECT id FROM feed_posts
-                     WHERE deleted_at_ms IS NULL AND manual_rank IS NOT NULL
-                     ORDER BY manual_rank ASC, created_at_ms DESC",
-                )?;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-                for row in rows {
-                    existing_ranked.push(row?);
-                }
-            }
-
-            let mut rank = 1i64;
-            let mut touched = 0usize;
-            {
-                let mut upd = tx.prepare_cached(
-                    "UPDATE feed_posts
-                     SET manual_rank = ?2, updated_at_ms = ?3
-                     WHERE id = ?1 AND deleted_at_ms IS NULL",
-                )?;
-                for id in &deduped {
-                    if upd.execute(params![id, rank, now_ms])? > 0 {
-                        rank += 1;
-                        touched += 1;
-                    }
-                }
-                for id in existing_ranked {
-                    if !seen.contains(&id) {
-                        if upd.execute(params![id, rank, now_ms])? > 0 {
-                            rank += 1;
-                        }
-                    }
-                }
-            }
-            tx.commit()?;
-            Ok(touched)
-        })?;
-        Ok(updated)
-    }
-
     pub fn record_engagement(
         &self,
         post_id: &str,
@@ -565,7 +209,7 @@ impl FeedStore {
                 .optional()?;
             Ok(item)
         })?;
-        Ok(row.unwrap_or(FeedTasteProfile {
+        let mut profile = row.unwrap_or(FeedTasteProfile {
             id: SINGLETON_ID.to_string(),
             summary_text: String::new(),
             preferred_topics: Vec::new(),
@@ -574,7 +218,11 @@ impl FeedStore {
             main_chat_signals: Vec::new(),
             activity_score: 0.5,
             updated_at_ms: now_ms,
-        }))
+        });
+        if sanitize_taste_profile(&mut profile) {
+            let _ = self.save_taste_profile(&profile);
+        }
+        Ok(profile)
     }
 
     pub fn save_taste_profile(&self, profile: &FeedTasteProfile) -> Result<(), FeedError> {

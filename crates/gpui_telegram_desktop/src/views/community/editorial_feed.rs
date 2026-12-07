@@ -24,14 +24,19 @@ use crate::i18n::tr_str;
 use crate::theme::{IconName, tg_icon_rgba};
 use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
 
-use fabushi_harness::feed::FeedGenerationStage;
+use fabushi_harness::feed::{
+    FeedActionKind, FeedAttachmentCard, FeedCardTone, FeedGenerationStage, FeedSignalKind,
+    canonical_action_label, is_allowed_feed_link_url,
+};
 
+use super::editorial_feed_cards::render_editorial_attachment_cards;
 use super::editorial_feed_controls::{
     EditorialActionKind, EditorialBotProfile, EditorialFeedDisplayMode, EditorialFeedFilter,
     EditorialPostItem, EditorialPreviewCard, EditorialSourceLink, editorial_ime_anchor,
     format_generation_stage_label, render_editorial_controls_panel,
     render_editorial_status_banner, render_provider_unavailable_banner,
 };
+use super::editorial_feed_icons::{icon_badge_palette, render_editorial_icon_badge};
 use super::state::ActiveCommunityInput;
 use super::workspace::CommunityWorkspace;
 
@@ -60,9 +65,22 @@ pub fn is_safe_http_url(raw: &str) -> bool {
     !host.is_empty() && !host.contains(char::is_whitespace)
 }
 
+/// Validates that a link is either a safe public HTTP(S) URL or an allowlisted internal `fabushi://` route.
+pub fn is_allowed_editorial_link(raw: &str) -> bool {
+    is_allowed_feed_link_url(raw)
+}
+
 /// Extracts a concise display domain (`site2us.com`, `github.com`) from an HTTP(S) URL.
 pub fn extract_domain_label(url: &str) -> String {
     let trimmed = url.trim();
+    if let Some(internal) = trimmed.strip_prefix("fabushi://") {
+        return internal
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("fabushi")
+            .trim_matches('/')
+            .to_string();
+    }
     let without_scheme = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
@@ -75,8 +93,8 @@ pub fn extract_domain_label(url: &str) -> String {
     host.strip_prefix("www.").unwrap_or(host).to_string()
 }
 
-/// Parses inline Markdown `[label](https://...)` links and matches grounded `source_links`
-/// labels in-place so blue clickable links flow seamlessly inside Chinese/English prose.
+/// Parses inline Markdown `[label](https://...)` / `[label](fabushi://...)` links and matches
+/// grounded `source_links` labels in-place so blue clickable links flow seamlessly inside prose.
 pub fn parse_editorial_body_links(
     body: &str,
     source_links: &[EditorialSourceLink],
@@ -99,7 +117,7 @@ pub fn parse_editorial_body_links(
                     let url = body[url_start..url_end].trim();
                     if !label.is_empty()
                         && !label.contains('\n')
-                        && is_safe_http_url(url)
+                        && is_allowed_editorial_link(url)
                     {
                         let start_pos = plain.len();
                         plain.push_str(label);
@@ -119,7 +137,7 @@ pub fn parse_editorial_body_links(
 
     let mut extra_links = Vec::new();
     for link in source_links {
-        if !is_safe_http_url(&link.url) {
+        if !is_allowed_editorial_link(&link.url) {
             continue;
         }
         if matched_urls.iter().any(|u| u == &link.url) {
@@ -127,7 +145,7 @@ pub fn parse_editorial_body_links(
         }
         let lbl = link.label.trim();
         let mut attached_inline = false;
-        if !lbl.is_empty() {
+        if !lbl.is_empty() && !lbl.contains('\n') {
             if let Some(pos) = plain.find(lbl) {
                 let candidate = pos..(pos + lbl.len());
                 let overlaps = inline_links
@@ -297,7 +315,7 @@ pub fn format_editorial_deadline_badge(
     now_ms: i64,
     is_zh: bool,
 ) -> (String, bool, bool) {
-    let diff_ms = deadline_at_ms - now_ms;
+    let diff_ms = deadline_at_ms.saturating_sub(now_ms);
     if diff_ms <= 0 {
         return (
             if is_zh {
@@ -352,21 +370,40 @@ pub fn format_editorial_deadline_badge(
     )
 }
 
-/// Filters ranked editorial posts by the active filter pill.
+/// Filters ranked editorial posts by the active filter pill (always excluding dismissed posts).
 pub fn filtered_editorial_posts(
     posts: &[EditorialPostItem],
     filter: EditorialFeedFilter,
 ) -> Vec<&EditorialPostItem> {
     posts
         .iter()
-        .filter(|p| match filter {
-            EditorialFeedFilter::All => true,
-            EditorialFeedFilter::Unread => !p.is_read,
-            EditorialFeedFilter::Actionable => {
-                p.action_kind == EditorialActionKind::StartNow || p.action_prompt.is_some()
+        .filter(|p| {
+            if p.dismissed {
+                return false;
             }
-            EditorialFeedFilter::Liked => p.is_liked,
-            EditorialFeedFilter::Bookmarked => p.is_bookmarked,
+            match filter {
+                EditorialFeedFilter::All => true,
+                EditorialFeedFilter::Unread => !p.is_read,
+                EditorialFeedFilter::Actionable => {
+                    p.action_kind == EditorialActionKind::StartNow
+                        || matches!(
+                            p.signal_kind,
+                            FeedSignalKind::ActionRequired
+                                | FeedSignalKind::WorkflowAlert
+                                | FeedSignalKind::ConnectorHealth
+                        )
+                        || p.action_prompt.is_some()
+                }
+                EditorialFeedFilter::Deadlines => {
+                    p.deadline_at_ms.is_some()
+                        || p.signal_kind == FeedSignalKind::Deadline
+                        || p.attachment_cards
+                            .iter()
+                            .any(|c| matches!(c, FeedAttachmentCard::Deadline { .. }))
+                }
+                EditorialFeedFilter::Liked => p.is_liked,
+                EditorialFeedFilter::Bookmarked => p.is_bookmarked,
+            }
         })
         .collect()
 }
@@ -729,7 +766,7 @@ pub fn render_editorial_feed(
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     let visible_posts = filtered_editorial_posts(&ed.posts, ed.filter);
-    let total_posts = ed.posts.len();
+    let total_posts = ed.posts.iter().filter(|p| !p.dismissed).count();
 
     // Top-left `[| ]` dock/split toggle icon button matching `image.png` & `image_3.png`.
     let mut dock_toggle_btn = Some(
@@ -920,7 +957,7 @@ pub fn render_editorial_feed(
         })
         .w_full()
         .min_w(px(0.0))
-        .when(!docked, |el| el.max_w(px(620.0)).mx_auto().px(px(24.0)))
+        .when(!docked, |el| el.max_w(px(680.0)).mx_auto().px(px(28.0)))
         .when(docked, |el| el.px(px(14.0)))
         .pb(px(48.0))
         .grid()
@@ -1088,6 +1125,136 @@ pub fn render_editorial_feed(
     root.child(scroll_area).into_any_element()
 }
 
+fn split_body_paragraphs(
+    parsed: &EditorialParsedBody,
+) -> Vec<(String, Vec<(Range<usize>, String)>)> {
+    let text = parsed.plain_text.as_str();
+    let mut paragraphs = Vec::new();
+    let mut offset = 0usize;
+    for raw_line in text.split('\n') {
+        let line_len = raw_line.len();
+        let line_start = offset;
+        let line_end = line_start + line_len;
+        offset = line_end + 1;
+
+        let trimmed_start = raw_line.len() - raw_line.trim_start().len();
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let abs_start = line_start + trimmed_start;
+        let abs_end = abs_start + trimmed.len();
+
+        let mut para_links: Vec<(Range<usize>, String)> = Vec::new();
+        for (range, url) in &parsed.inline_links {
+            if range.start >= abs_start && range.end <= abs_end && range.start < range.end {
+                let rel = (range.start - abs_start)..(range.end - abs_start);
+                if para_links
+                    .last()
+                    .is_none_or(|(prev, _)| prev.end <= rel.start)
+                {
+                    para_links.push((rel, url.clone()));
+                }
+            }
+        }
+        paragraphs.push((trimmed.to_string(), para_links));
+    }
+    if paragraphs.is_empty() && !text.trim().is_empty() {
+        paragraphs.push((text.trim().to_string(), Vec::new()));
+    }
+    paragraphs
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_editorial_body_paragraphs(
+    post_id: &str,
+    post_idx: usize,
+    parsed: &EditorialParsedBody,
+    docked: bool,
+    pal: &crate::theme::TdesktopThemePalette,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    let font_px = if docked { 13.5 } else { 14.0 };
+    let line_h_px = if docked { 21.0 } else { 22.5 };
+    let paragraphs = split_body_paragraphs(parsed);
+
+    let mut stack = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.5));
+    for (pidx, (para_text, para_links)) in paragraphs.into_iter().enumerate() {
+        if para_links.is_empty() {
+            stack = stack.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .overflow_hidden()
+                    .text_size(px(font_px))
+                    .line_height(px(line_h_px))
+                    .text_color(ob.text_secondary())
+                    .child(para_text),
+            );
+        } else {
+            let mut highlights: Vec<(Range<usize>, HighlightStyle)> =
+                Vec::with_capacity(para_links.len());
+            let mut ranges: Vec<Range<usize>> = Vec::with_capacity(para_links.len());
+            let mut urls: Vec<String> = Vec::with_capacity(para_links.len());
+            for (range, url) in para_links {
+                let mut hs = HighlightStyle::default();
+                hs.color = Some(Hsla::from(ob.accent_text()));
+                highlights.push((range.clone(), hs));
+                ranges.push(range);
+                urls.push(url);
+            }
+            let styled =
+                StyledText::new(SharedString::from(para_text)).with_highlights(highlights);
+            let weak = cx.weak_entity();
+            let post_id_for_read = post_id.to_string();
+            let interactive = InteractiveText::new(
+                SharedString::from(format!("editorial-body-txt-{post_id}-{post_idx}-{pidx}")),
+                styled,
+            )
+            .on_click(ranges, move |range_ix, _, app_cx| {
+                if let Some(url) = urls.get(range_ix).cloned() {
+                    let pid = post_id_for_read.clone();
+                    let _ = weak.update(app_cx, |this, view_cx| {
+                        this.mark_editorial_post_read(pid, view_cx);
+                        this.open_editorial_link(url, view_cx);
+                    });
+                }
+            });
+            stack = stack.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .overflow_hidden()
+                    .text_size(px(font_px))
+                    .line_height(px(line_h_px))
+                    .text_color(ob.text_secondary())
+                    .child(interactive),
+            );
+        }
+    }
+    stack.into_any_element()
+}
+
+fn signal_kind_chip_label(kind: FeedSignalKind, is_zh: bool) -> Option<&'static str> {
+    match kind {
+        FeedSignalKind::Deadline => Some(if is_zh { "截止" } else { "Deadline" }),
+        FeedSignalKind::PolicyChange => Some(if is_zh { "政策" } else { "Policy" }),
+        FeedSignalKind::ActionRequired => Some(if is_zh { "待办" } else { "Action" }),
+        FeedSignalKind::WorkflowAlert => Some(if is_zh { "工作流" } else { "Workflow" }),
+        FeedSignalKind::ConnectorHealth => Some(if is_zh { "连接器" } else { "Connector" }),
+        FeedSignalKind::ThreadFollowup => Some(if is_zh { "跟进" } else { "Follow-up" }),
+        FeedSignalKind::DigestBriefing => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_editorial_post_item(
     ws: &CommunityWorkspace,
@@ -1127,90 +1294,73 @@ fn render_editorial_post_item(
         human_actor.map(|h| h.handle.as_str()),
         is_zh,
     );
+    let author_bot_id = author.bot_user_id;
 
     let parsed = cached_parse_editorial_body_links(&post.id, &post.body, &post.source_links);
+    let body_el = render_editorial_body_paragraphs(&post.id, idx, &parsed, docked, &pal, cx);
 
-    // Strictly wrapped body prose with clickable blue grounded links (`InteractiveText`).
-    let body_el: AnyElement = if parsed.inline_links.is_empty() {
+    // Icon & Author Harmony:
+    // - Explicit Bot or Human authored posts show the crisp clickable author avatar + Twitter/X
+    //   author header (with a subtle tinted signal-kind pill when applicable).
+    // - Proactive system intelligence / alert posts without a specific custom Bot identity render
+    //   the rich layered Muse contextual vector icon badge (`34×34` / `30×30`).
+    let has_explicit_bot_identity = !post.is_user_created
+        && (post.author_bot_id.is_some()
+            || post
+                .author_agent_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || post
+                .author_avatar_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || post
+                .author_avatar_shape
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()));
+    let use_author_avatar_gutter = post.is_user_created || has_explicit_bot_identity;
+
+    let left_gutter: AnyElement = if use_author_avatar_gutter {
+        let avatar_px = if docked { 34.0 } else { 40.0 };
         div()
-            .w_full()
-            .min_w(px(0.0))
-            .whitespace_normal()
-            .overflow_hidden()
-            .text_size(px(if docked { 13.5 } else { 14.5 }))
-            .line_height(px(if docked { 20.5 } else { 22.0 }))
-            .text_color(ob.text_secondary())
-            .child(parsed.plain_text.clone())
+            .id(SharedString::from(format!("editorial-author-avi-{idx}")))
+            .w(px(avatar_px))
+            .pt(px(1.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .when_some(author_bot_id, |el, bid| {
+                el.cursor_pointer()
+                    .hover(|s| s.opacity(0.88))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_editorial_author_bot_chat(bid, cx);
+                        }),
+                    )
+            })
+            .child(render_editorial_author_avatar(
+                &author,
+                avatar_px,
+                &ws.media_base_url,
+                &pal,
+            ))
             .into_any_element()
     } else {
-        let mut highlights: Vec<(Range<usize>, HighlightStyle)> =
-            Vec::with_capacity(parsed.inline_links.len());
-        let mut ranges: Vec<Range<usize>> = Vec::with_capacity(parsed.inline_links.len());
-        let mut urls: Vec<String> = Vec::with_capacity(parsed.inline_links.len());
-        for (range, url) in &parsed.inline_links {
-            let mut hs = HighlightStyle::default();
-            hs.color = Some(Hsla::from(ob.accent_text()));
-            highlights.push((range.clone(), hs));
-            ranges.push(range.clone());
-            urls.push(url.clone());
-        }
-        let styled =
-            StyledText::new(SharedString::from(parsed.plain_text.clone())).with_highlights(highlights);
-        let weak = cx.weak_entity();
-        let post_id_for_read = post.id.clone();
-        let interactive = InteractiveText::new(
-            SharedString::from(format!("editorial-body-txt-{}-{idx}", post.id)),
-            styled,
-        )
-        .on_click(ranges, move |range_ix, _, app_cx| {
-            if let Some(url) = urls.get(range_ix).cloned() {
-                let pid = post_id_for_read.clone();
-                let _ = weak.update(app_cx, |this, view_cx| {
-                    this.mark_editorial_post_read(pid, view_cx);
-                    this.open_editorial_url(url, view_cx);
-                });
-            }
-        });
         div()
-            .w_full()
-            .min_w(px(0.0))
-            .whitespace_normal()
-            .overflow_hidden()
-            .text_size(px(if docked { 13.5 } else { 14.5 }))
-            .line_height(px(if docked { 20.5 } else { 22.0 }))
-            .text_color(ob.text_secondary())
-            .child(interactive)
+            .pt(px(1.5))
+            .flex_shrink_0()
+            .child(render_editorial_icon_badge(
+                post.icon_kind,
+                post.severity,
+                !post.is_read,
+                docked,
+                &pal,
+            ))
             .into_any_element()
     };
-
-    // Left Twitter/X-style Bot avatar column (clickable to open that Bot's chat).
-    let avatar_px = if docked { 34.0 } else { 40.0 };
-    let author_bot_id = author.bot_user_id;
-    let left_avatar = div()
-        .id(SharedString::from(format!("editorial-author-avi-{idx}")))
-        .w(px(avatar_px))
-        .pt(px(1.0))
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .items_center()
-        .when_some(author_bot_id, |el, bid| {
-            el.cursor_pointer()
-                .hover(|s| s.opacity(0.88))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.open_editorial_author_bot_chat(bid, cx);
-                    }),
-                )
-        })
-        .child(render_editorial_author_avatar(
-            &author,
-            avatar_px,
-            &ws.media_base_url,
-            &pal,
-        ));
 
     let pid_title = post.id.clone();
     let pid_menu = post.id.clone();
@@ -1221,179 +1371,266 @@ fn render_editorial_post_item(
     let pid_action = post.id.clone();
     let is_start_now = post.action_kind == EditorialActionKind::StartNow;
 
-    let action_btn_label = if !post.action_label.trim().is_empty() {
-        post.action_label.trim().to_string()
-    } else if is_start_now {
-        tr_str(lang, "立即开始", "Start now").to_string()
+    // ALWAYS use canonical CTA label (`立即开始` / `讨论`) — never leak arbitrary LLM text.
+    let harness_action = if is_start_now {
+        FeedActionKind::StartNow
     } else {
-        tr_str(lang, "讨论", "Reply").to_string()
+        FeedActionKind::Discuss
     };
+    let action_btn_label = canonical_action_label(harness_action, is_zh);
 
-    let author_name_el = div()
-        .id(SharedString::from(format!("editorial-author-name-{idx}")))
-        .flex_shrink_0()
-        .max_w(px(if docked { 145.0 } else { 220.0 }))
-        .min_w(px(0.0))
-        .truncate()
-        .text_size(px(if docked { 13.5 } else { 14.0 }))
-        .line_height(px(19.0))
-        .font_weight(FontWeight::BOLD)
-        .text_color(ob.text_primary())
-        .when_some(author_bot_id, |el, bid| {
-            el.cursor_pointer()
-                .hover(|s| s.opacity(0.80))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.open_editorial_author_bot_chat(bid, cx);
-                    }),
-                )
+    let signal_chip: Option<AnyElement> = signal_kind_chip_label(post.signal_kind, is_zh).map(|lbl| {
+        let spec = icon_badge_palette(post.icon_kind, is_dark);
+        div()
+            .flex_shrink_0()
+            .px(px(5.5))
+            .py(px(1.0))
+            .rounded(px(4.5))
+            .bg(rgb(spec.tile_bg))
+            .border_1()
+            .border_color(rgb(spec.tile_border))
+            .text_size(px(9.5))
+            .line_height(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(spec.fg_primary))
+            .child(lbl)
+            .into_any_element()
+    });
+
+    let more_btn = div()
+        .id(SharedString::from(format!("editorial-more-btn-{idx}")))
+        .cursor_pointer()
+        .w(px(24.0))
+        .h(px(24.0))
+        .rounded_full()
+        .bg(if is_menu_open {
+            ob.bg_control_hover()
+        } else {
+            Rgba::default()
         })
-        .child(author.display_name.clone());
-
-    // Single-line Twitter/X author header: Bot Name + subtle BOT tag + @handle + · timestamp | unread dot + ···
-    let author_row = div()
-        .relative()
-        .w_full()
-        .min_w(px(0.0))
+        .hover(|s| s.bg(ob.hover()))
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .overflow_hidden()
-                .child(author_name_el)
-                .when(author.is_bot, |row| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(4.5))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(ob.bg_control())
-                            .text_size(px(9.5))
-                            .line_height(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ob.text_muted())
-                            .child("BOT"),
-                    )
-                })
-                .when_some(author.handle.as_ref(), |row, handle| {
-                    row.child(
-                        div()
-                            .flex_shrink()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_size(px(12.5))
-                            .line_height(px(18.0))
-                            .text_color(ob.text_muted())
-                            .child(format!("@{handle}")),
-                    )
-                })
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_size(px(12.5))
-                        .line_height(px(18.0))
-                        .text_color(ob.text_dim())
-                        .child(format!("· {rel_time}")),
-                ),
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_editorial_post_menu(pid_menu.clone(), cx);
+            }),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .when(!post.is_read, |row| {
-                    row.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(ob.accent()))
-                })
-                .child(
-                    div()
-                        .id(SharedString::from(format!("editorial-more-btn-{idx}")))
-                        .cursor_pointer()
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded_full()
-                        .bg(if is_menu_open {
-                            ob.bg_control_hover()
-                        } else {
-                            Rgba::default()
-                        })
-                        .hover(|s| s.bg(ob.hover()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_editorial_post_menu(pid_menu.clone(), cx);
-                            }),
-                        )
-                        .child(openbot_stage_icon(
-                            OpenBotStageIcon::MoreHorizontal,
-                            14.5,
-                            ob.text_muted(),
-                        )),
-                ),
-        );
+        .child(openbot_stage_icon(
+            OpenBotStageIcon::MoreHorizontal,
+            14.5,
+            ob.text_muted(),
+        ));
+
+    let has_title = !post.title.trim().is_empty();
+    let show_author_header = use_author_avatar_gutter || !has_title;
 
     let mut right_col = div()
         .flex_1()
         .min_w(px(0.0))
         .flex()
         .flex_col()
-        .gap(px(5.0))
-        .child(author_row);
+        .gap(px(if show_author_header { 6.0 } else { 8.0 }));
 
-    // Inline crisp overflow menu right below header when `···` is toggled.
-    if is_menu_open {
-        right_col = right_col.child(render_editorial_post_menu(
-            post,
-            author_bot_id,
-            idx,
-            total_visible,
-            &pal,
-            lang,
-            cx,
-        ));
-    }
+    if show_author_header {
+        let author_name_el = div()
+            .id(SharedString::from(format!("editorial-author-name-{idx}")))
+            .flex_shrink_0()
+            .max_w(px(if docked { 145.0 } else { 220.0 }))
+            .min_w(px(0.0))
+            .truncate()
+            .text_size(px(if docked { 13.5 } else { 14.0 }))
+            .line_height(px(19.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(ob.text_primary())
+            .when_some(author_bot_id, |el, bid| {
+                el.cursor_pointer()
+                    .hover(|s| s.opacity(0.80))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_editorial_author_bot_chat(bid, cx);
+                        }),
+                    )
+            })
+            .child(author.display_name.clone());
 
-    // Optional concise headline (strictly wrapped, clicking marks read).
-    if !post.title.trim().is_empty() {
+        // Single-line Twitter/X author header: Bot Name + BOT tag + optional signal chip + @handle + · timestamp | unread dot + ···
+        let author_row = div()
+            .relative()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .overflow_hidden()
+                    .child(author_name_el)
+                    .when(author.is_bot, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.5))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(ob.bg_control())
+                                .text_size(px(9.5))
+                                .line_height(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_muted())
+                                .child("BOT"),
+                        )
+                    })
+                    .when_some(signal_chip, |row, chip| row.child(chip))
+                    .when_some(author.handle.as_ref(), |row, handle| {
+                        row.child(
+                            div()
+                                .flex_shrink()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
+                                .text_color(ob.text_muted())
+                                .child(format!("@{handle}")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .text_color(ob.text_dim())
+                            .child(format!("· {rel_time}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .when(!post.is_read, |row| {
+                        row.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(ob.accent()))
+                    })
+                    .child(more_btn),
+            );
+        right_col = right_col.child(author_row);
+
+        // Inline crisp overflow menu right below header when `···` is toggled.
+        if is_menu_open {
+            right_col = right_col.child(render_editorial_post_menu(
+                post,
+                author_bot_id,
+                idx,
+                total_visible,
+                &pal,
+                lang,
+                cx,
+            ));
+        }
+
+        // Optional concise headline (strictly wrapped, clicking marks read).
+        if has_title {
+            right_col = right_col.child(
+                div()
+                    .id(SharedString::from(format!("editorial-title-{idx}")))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .text_size(px(if docked { 14.0 } else { 15.0 }))
+                    .line_height(px(if docked { 20.0 } else { 21.5 }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ob.text_primary())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.mark_editorial_post_read(pid_title.clone(), cx);
+                        }),
+                    )
+                    .child(post.title.clone()),
+            );
+        }
+    } else {
+        // Muse-style proactive intelligence alert header: bold wrapped headline + signal chip + relative time + `···`
         right_col = right_col.child(
             div()
-                .id(SharedString::from(format!("editorial-title-{idx}")))
+                .relative()
                 .w_full()
                 .min_w(px(0.0))
-                .whitespace_normal()
-                .overflow_hidden()
-                .cursor_pointer()
-                .text_size(px(if docked { 14.0 } else { 15.0 }))
-                .line_height(px(if docked { 20.0 } else { 21.5 }))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ob.text_primary())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.mark_editorial_post_read(pid_title.clone(), cx);
-                    }),
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("editorial-title-{idx}")))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .text_size(px(if docked { 14.5 } else { 15.5 }))
+                        .line_height(px(21.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.mark_editorial_post_read(pid_title.clone(), cx);
+                            }),
+                        )
+                        .child(post.title.clone()),
                 )
-                .child(post.title.clone()),
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .pt(px(1.5))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when_some(signal_chip, |row, chip| row.child(chip))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(px(12.0))
+                                .text_color(ob.text_dim())
+                                .child(rel_time),
+                        )
+                        .child(more_btn),
+                ),
         );
+
+        // Inline crisp overflow menu right below header when `···` is toggled.
+        if is_menu_open {
+            right_col = right_col.child(render_editorial_post_menu(
+                post,
+                author_bot_id,
+                idx,
+                total_visible,
+                &pal,
+                lang,
+                cx,
+            ));
+        }
     }
 
-    // Body prose with inline blue links.
+    // Body prose with preserved paragraphs, strict wrapping, and clickable blue inline links (`https://` + `fabushi://`).
     right_col = right_col.child(body_el);
 
     // Remaining non-inlined grounded source links (compact subtle inline row).
@@ -1427,7 +1664,7 @@ fn render_editorial_post_item(
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.mark_editorial_post_read(pid_link.clone(), cx);
-                            this.open_editorial_url(url.clone(), cx);
+                            this.open_editorial_link(url.clone(), cx);
                         }),
                     )
                     .child(lbl),
@@ -1436,70 +1673,116 @@ fn render_editorial_post_item(
         right_col = right_col.child(links_row);
     }
 
-    // Optional deadline badge (subtle amber/accent if approaching, muted if expired).
-    if let Some(deadline_ms) = post.deadline_at_ms {
-        let (badge_txt, is_urgent, is_expired) =
-            format_editorial_deadline_badge(deadline_ms, now_ms, is_zh);
-        let badge_col = if is_urgent {
-            ob.warning()
-        } else if is_expired {
-            ob.text_dim()
-        } else {
-            ob.text_muted()
-        };
-        right_col = right_col.child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .child(openbot_stage_icon(
-                    OpenBotStageIcon::CalendarClock,
-                    11.5,
-                    badge_col,
-                ))
-                .child(
-                    div()
-                        .min_w(px(0.0))
-                        .whitespace_normal()
-                        .text_size(px(11.5))
-                        .font_weight(if is_urgent {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(badge_col)
-                        .child(badge_txt),
-                ),
-        );
+    // Embedded structured attachment cards (`Deadline`, `Status`, `Checklist`), with automatic
+    // Muse calendar-card synthesis for legacy posts that only populated `deadline_at_ms`.
+    if !post.attachment_cards.is_empty() {
+        right_col = right_col.child(render_editorial_attachment_cards(
+            &post.id,
+            &post.attachment_cards,
+            post.action_kind,
+            idx,
+            docked,
+            now_ms,
+            is_zh,
+            &pal,
+            lang,
+            cx,
+        ));
+    } else if let Some(deadline_ms) = post.deadline_at_ms {
+        let fallback_card = [FeedAttachmentCard::Deadline {
+            title: post.title.clone(),
+            subtitle: String::new(),
+            due_at_ms: deadline_ms,
+            month_label: None,
+            day_number: None,
+            weekday_label: None,
+            time_label: None,
+            tone: if deadline_ms.saturating_sub(now_ms) <= 48 * 3_600_000 {
+                FeedCardTone::Critical
+            } else {
+                FeedCardTone::Soon
+            },
+            action_url: post.source_links.first().map(|l| l.url.clone()),
+        }];
+        right_col = right_col.child(render_editorial_attachment_cards(
+            &post.id,
+            &fallback_card,
+            post.action_kind,
+            idx,
+            docked,
+            now_ms,
+            is_zh,
+            &pal,
+            lang,
+            cx,
+        ));
     }
 
-    // Optional expandable "为什么给你看这个" rationale line.
-    if is_why_expanded && !post.why_shown.trim().is_empty() {
+    // Optional expandable "为什么看到这条" rationale box (includes `source_origin` + `why_shown`).
+    let origin_clean = post
+        .source_origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let why_clean = post.why_shown.trim();
+    if is_why_expanded && (!why_clean.is_empty() || origin_clean.is_some()) {
         right_col = right_col.child(
             div()
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
-                .px(px(10.0))
-                .py(px(7.0))
+                .px(px(11.0))
+                .py(px(8.0))
                 .rounded(px(9.0))
                 .bg(ob.bg_surface())
                 .border_1()
                 .border_color(ob.border_hairline())
-                .text_size(px(12.0))
-                .line_height(px(18.0))
-                .text_color(ob.text_muted())
-                .child(format!(
-                    "{}：{}",
-                    tr_str(lang, "为什么给你看这个", "Why this is here"),
-                    post.why_shown.trim()
-                )),
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .when_some(origin_clean.map(ToString::to_string), |col, origin| {
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(6.5))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(ob.bg_control())
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_secondary())
+                                    .child(format!(
+                                        "{}: {}",
+                                        tr_str(lang, "来源", "Source"),
+                                        origin
+                                    )),
+                            ),
+                    )
+                })
+                .when(!why_clean.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .whitespace_normal()
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(ob.text_muted())
+                            .child(format!(
+                                "{}：{}",
+                                tr_str(lang, "为什么看到这条", "Why this is here"),
+                                why_clean
+                            )),
+                    )
+                }),
         );
     }
 
-    // Optional Preview Card(s) — flush Twitter/X-style 1-up card or 2-up thumbnails.
+    // Optional external URL Preview Card(s) — 1-up card or 2-up thumbnails.
     if !post.preview_cards.is_empty() {
         right_col = right_col.child(render_editorial_preview_cards(
             &post.id,
@@ -1511,7 +1794,8 @@ fn render_editorial_post_item(
         ));
     }
 
-    // Minimalist Twitter/X bottom action bar: Reply/Act, Repost, Like, Bookmark, Share to Chat.
+    // Unified bottom action bar: canonical Muse CTA (`✨ 立即开始` / `💬 讨论`) + Twitter/X engagement
+    // controls (Repost, Like, Bookmark, Share to Chat).
     let heart_color: Rgba = if post.is_liked {
         if is_dark {
             rgb(0xF91880).into()
@@ -1535,6 +1819,16 @@ fn render_editorial_post_item(
     } else {
         ob.text_muted()
     };
+    let cta_icon_color: Rgba = if is_start_now {
+        ob.accent_text()
+    } else {
+        ob.text_muted()
+    };
+    let cta_text_color: Rgba = if is_start_now {
+        ob.accent_text()
+    } else {
+        ob.text_muted()
+    };
     let reply_count_txt = format_compact_tweet_count(post.reply_count);
     let repost_count_txt = format_compact_tweet_count(post.repost_count);
     let like_count_txt = format_compact_tweet_count(post.like_count);
@@ -1550,12 +1844,12 @@ fn render_editorial_post_item(
             .items_center()
             .justify_between()
             .gap(px(4.0))
-            // 1. Reply / Discuss / StartNow (routes directly to this Bot's chat)
+            // 1. Canonical Primary CTA (`立即开始` / `讨论`) routing to target chat / Bot chat
             .child(
                 div()
                     .id(SharedString::from(format!("editorial-action-btn-{idx}")))
                     .cursor_pointer()
-                    .px(px(6.0))
+                    .px(px(7.0))
                     .py(px(4.0))
                     .rounded_full()
                     .hover(|s| s.bg(ob.hover()))
@@ -1580,21 +1874,18 @@ fn render_editorial_post_item(
                             OpenBotStageIcon::MessageCircle
                         },
                         14.5,
-                        if is_start_now {
-                            ob.accent_text()
-                        } else {
-                            ob.text_muted()
-                        },
+                        cta_icon_color,
                     ))
                     .child(
                         div()
                             .whitespace_nowrap()
-                            .text_size(px(12.0))
-                            .text_color(if is_start_now {
-                                ob.accent_text()
+                            .text_size(px(12.5))
+                            .font_weight(if is_start_now {
+                                FontWeight::MEDIUM
                             } else {
-                                ob.text_muted()
+                                FontWeight::NORMAL
                             })
+                            .text_color(cta_text_color)
                             .child(action_btn_label),
                     )
                     .when_some(reply_count_txt, |btn, cnt| {
@@ -1719,19 +2010,21 @@ fn render_editorial_post_item(
             ),
     );
 
+    let is_last = idx + 1 >= total_visible;
     div()
         .id(SharedString::from(format!("editorial-post-row-{idx}")))
         .w_full()
         .min_w(px(0.0))
-        .py(px(if docked { 13.0 } else { 16.0 }))
+        .py(px(if docked { 14.0 } else { 17.0 }))
         .px(px(if docked { 4.0 } else { 8.0 }))
-        .border_b_1()
-        .border_color(ob.border_hairline())
+        .when(!is_last, |el| {
+            el.border_b_1().border_color(ob.border_hairline())
+        })
         .hover(|s| s.bg(ob.hover()))
         .flex()
         .items_start()
-        .gap(px(if docked { 10.0 } else { 12.0 }))
-        .child(left_avatar)
+        .gap(px(if docked { 10.0 } else { 13.0 }))
+        .child(left_gutter)
         .child(right_col)
         .into_any_element()
 }
@@ -1769,6 +2062,7 @@ fn render_editorial_preview_cards(
             .mt(px(4.0))
             .w_full()
             .min_w(px(0.0))
+            .max_w(px(if docked { 392.0 } else { 540.0 }))
             .rounded(px(12.0))
             .bg(ob.bg_surface_raised())
             .border_1()
@@ -1783,8 +2077,8 @@ fn render_editorial_preview_cards(
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.mark_editorial_post_read(pid.clone(), cx);
-                    if is_safe_http_url(&url) {
-                        this.open_editorial_url(url.clone(), cx);
+                    if is_allowed_editorial_link(&url) {
+                        this.open_editorial_link(url.clone(), cx);
                     }
                 }),
             );
@@ -1907,6 +2201,7 @@ fn render_editorial_preview_cards(
         .mt(px(4.0))
         .w_full()
         .min_w(px(0.0))
+        .max_w(px(if docked { 392.0 } else { 540.0 }))
         .flex()
         .items_start()
         .gap(px(8.0));
@@ -1941,8 +2236,8 @@ fn render_editorial_preview_cards(
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.mark_editorial_post_read(pid.clone(), cx);
-                    if is_safe_http_url(&url) {
-                        this.open_editorial_url(url.clone(), cx);
+                    if is_allowed_editorial_link(&url) {
+                        this.open_editorial_link(url.clone(), cx);
                     }
                 }),
             );
@@ -2026,6 +2321,7 @@ fn render_editorial_post_menu(
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let ob = pal.openbot_palette();
+    let pid_dismiss = post.id.clone();
     let pid_edit = post.id.clone();
     let pid_up = post.id.clone();
     let pid_down = post.id.clone();
@@ -2034,7 +2330,12 @@ fn render_editorial_post_menu(
     let pid_del = post.id.clone();
     let can_up = idx > 0;
     let can_down = idx + 1 < total_visible;
-    let has_why = !post.why_shown.trim().is_empty();
+    let origin_clean = post
+        .source_origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_why = !post.why_shown.trim().is_empty() || origin_clean.is_some();
 
     let mut bar = div()
         .id(SharedString::from(format!("editorial-post-menu-{idx}")))
@@ -2049,15 +2350,32 @@ fn render_editorial_post_menu(
         .flex_wrap()
         .items_center()
         .gap(px(4.0))
+        .when_some(origin_clean.map(ToString::to_string), |row, origin| {
+            row.child(
+                div()
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(ob.bg_control())
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ob.text_muted())
+                    .child(format!(
+                        "{}: {}",
+                        tr_str(lang, "来源", "Source"),
+                        origin
+                    )),
+            )
+        })
         .child(menu_chip(
-            format!("ed-m-edit-{idx}"),
-            OpenBotStageIcon::Edit,
-            tr_str(lang, "编辑", "Edit"),
+            format!("ed-m-dismiss-{idx}"),
+            OpenBotStageIcon::Close,
+            tr_str(lang, "不感兴趣 / 隐藏", "Hide / Less like this"),
             ob.text_primary(),
             ob.hover(),
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.begin_edit_editorial_post(pid_edit.clone(), cx);
+                this.dismiss_editorial_post(pid_dismiss.clone(), cx);
             }),
         ));
 
@@ -2074,6 +2392,48 @@ fn render_editorial_post_menu(
             }),
         ));
     }
+
+    if has_why {
+        bar = bar.child(menu_chip(
+            format!("ed-m-why-{idx}"),
+            OpenBotStageIcon::Sparkles,
+            tr_str(lang, "为什么看到这条", "Why this"),
+            ob.text_secondary(),
+            ob.hover(),
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_editorial_post_why_shown(pid_why.clone(), cx);
+            }),
+        ));
+    }
+
+    bar = bar.child(menu_chip(
+        format!("ed-m-read-{idx}"),
+        OpenBotStageIcon::Check,
+        if post.is_read {
+            tr_str(lang, "标为未读", "Mark unread")
+        } else {
+            tr_str(lang, "标为已读", "Mark read")
+        },
+        ob.text_secondary(),
+        ob.hover(),
+        cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.toggle_editorial_post_read(pid_read.clone(), cx);
+        }),
+    ));
+
+    bar = bar.child(menu_chip(
+        format!("ed-m-edit-{idx}"),
+        OpenBotStageIcon::Edit,
+        tr_str(lang, "编辑", "Edit"),
+        ob.text_secondary(),
+        ob.hover(),
+        cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.begin_edit_editorial_post(pid_edit.clone(), cx);
+        }),
+    ));
 
     if can_up {
         bar = bar.child(menu_chip(
@@ -2098,36 +2458,6 @@ fn render_editorial_post_menu(
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.move_editorial_post(pid_down.clone(), 1, cx);
-            }),
-        ));
-    }
-
-    bar = bar.child(menu_chip(
-        format!("ed-m-read-{idx}"),
-        OpenBotStageIcon::Check,
-        if post.is_read {
-            tr_str(lang, "标为未读", "Mark unread")
-        } else {
-            tr_str(lang, "标为已读", "Mark read")
-        },
-        ob.text_secondary(),
-        ob.hover(),
-        cx.listener(move |this, _, _, cx| {
-            cx.stop_propagation();
-            this.toggle_editorial_post_read(pid_read.clone(), cx);
-        }),
-    ));
-
-    if has_why {
-        bar = bar.child(menu_chip(
-            format!("ed-m-why-{idx}"),
-            OpenBotStageIcon::Sparkles,
-            tr_str(lang, "为什么看这个", "Why this"),
-            ob.text_secondary(),
-            ob.hover(),
-            cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.toggle_editorial_post_why_shown(pid_why.clone(), cx);
             }),
         ));
     }
@@ -2658,29 +2988,29 @@ fn render_editorial_empty_state(
     let starter_topics: [(&'static str, &'static str, &'static str); 3] = [
         (
             "editorial-starter-topic-ai",
-            tr_str(lang, "科技与 AI", "Tech & AI"),
+            tr_str(lang, "AI 与工程发布", "AI & Engineering"),
             tr_str(
                 lang,
-                "AI、大模型与前沿工程动态",
-                "Notable AI, developer tools, and engineering updates today",
+                "最新大模型、开发工具链与重要工程版本变更",
+                "Recent AI model releases, developer tools, and notable engineering updates",
             ),
         ),
         (
-            "editorial-starter-topic-news",
-            tr_str(lang, "今日热点", "Today's Highlights"),
+            "editorial-starter-topic-cloud",
+            tr_str(lang, "云服务与额度政策", "Cloud & Quotas"),
             tr_str(
                 lang,
-                "今日值得关注的重要科技与行业新闻",
-                "Important tech and world highlights worth knowing today",
+                "主流云服务免费层回收、API 变更与安全合规公告",
+                "Major cloud free-tier policy changes, API deprecations, and security advisories",
             ),
         ),
         (
-            "editorial-starter-topic-craft",
-            tr_str(lang, "效率与工作流", "Workflow & Craft"),
+            "editorial-starter-topic-security",
+            tr_str(lang, "安全与重要截止", "Security & Deadlines"),
             tr_str(
                 lang,
-                "提升个人效率、工具链与工作流的实用发现",
-                "Practical tools and ideas for better personal workflows",
+                "近期需要关注的重要安全补丁、迁移截止日与服务变更",
+                "Notable security patches, migration deadlines, and upcoming service cutoffs",
             ),
         ),
     ];
@@ -2689,7 +3019,7 @@ fn render_editorial_empty_state(
         .id("editorial-feed-empty-state")
         .w_full()
         .min_w(px(0.0))
-        .py(px(if docked { 40.0 } else { 56.0 }))
+        .py(px(if docked { 38.0 } else { 54.0 }))
         .px(px(16.0))
         .flex()
         .flex_col()
@@ -2723,30 +3053,30 @@ fn render_editorial_empty_state(
                 .child(if filtered_out {
                     tr_str(lang, "当前筛选下暂无动态", "No posts match this filter")
                 } else {
-                    tr_str(lang, "动态暂时为空", "Your feed is quiet")
+                    tr_str(lang, "暂无需处理的动态", "All caught up")
                 }),
         )
         .child(
             div()
                 .w_full()
                 .min_w(px(0.0))
-                .max_w(px(380.0))
+                .max_w(px(400.0))
                 .whitespace_normal()
                 .text_center()
                 .text_size(px(12.5))
-                .line_height(px(19.0))
+                .line_height(px(19.5))
                 .text_color(ob.text_muted())
                 .child(if filtered_out {
                     tr_str(
                         lang,
-                        "切换回「全部」查看最近与历史动态。",
-                        "Switch back to All to view all posts.",
+                        "切换回「全部」查看全部主动提醒与精选动态。",
+                        "Switch back to All to view every proactive update.",
                     )
                 } else {
                     tr_str(
                         lang,
-                        "助手会根据你的 Brief、记忆与实时信息，在早晚安静地为你整理真正相关的动态。",
-                        "Your assistant quietly curates relevant updates from your Brief, memory, and fresh sources.",
+                        "只有检测到真实的截止日、工作流阻塞、待审批项、连接器异常或高价值追踪更新时，这里才会推送——绝不为了凑数编造空泛建议。",
+                        "Updates appear only when grounded in real deadlines, workflow blockers, approvals, connector alerts, or tracked topics — never filler tips.",
                     )
                 }),
         )
@@ -2815,9 +3145,9 @@ fn render_editorial_empty_state(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(0xFFFFFF))
                                     .child(if is_generating {
-                                        tr_str(lang, "正在生成…", "Generating…")
+                                        tr_str(lang, "正在扫描…", "Scanning…")
                                     } else {
-                                        tr_str(lang, "立即生成第一条动态", "Generate first post")
+                                        tr_str(lang, "立即扫描动态", "Scan for updates")
                                     }),
                             ),
                     )
@@ -2844,6 +3174,29 @@ fn render_editorial_empty_state(
                                 }),
                             )
                             .child(tr_str(lang, "编辑 Brief", "Edit Brief")),
+                    )
+                    .child(
+                        div()
+                            .id("editorial-empty-connectors")
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(7.5))
+                            .rounded(px(9.5))
+                            .bg(ob.bg_control())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .text_size(px(12.5))
+                            .text_color(ob.text_secondary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_editorial_link(
+                                        "fabushi://settings/connectors".to_string(),
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(tr_str(lang, "管理连接器", "Connectors")),
                     )
                 }),
         )
@@ -2895,8 +3248,8 @@ fn render_editorial_empty_state(
                             .text_color(ob.text_muted())
                             .child(tr_str(
                                 lang,
-                                "或直接选一个主题开始",
-                                "Or start directly from a topic",
+                                "或按追踪方向立即检索",
+                                "Or scan a tracked domain right now",
                             )),
                     )
                     .child(chips),
@@ -2908,19 +3261,70 @@ fn render_editorial_empty_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fabushi_harness::feed::{FeedIconKind, FeedSeverity};
+
+    fn sample_post(id: &str) -> EditorialPostItem {
+        EditorialPostItem {
+            id: id.to_string(),
+            title: "Sample".to_string(),
+            body: "Body".to_string(),
+            icon: String::new(),
+            category: "ops".to_string(),
+            why_shown: "Grounded".to_string(),
+            signal_kind: FeedSignalKind::DigestBriefing,
+            severity: FeedSeverity::Normal,
+            icon_kind: FeedIconKind::SparkleInsight,
+            attachment_cards: Vec::new(),
+            source_origin: None,
+            dismissed: false,
+            target_chat_hint: None,
+            source_links: Vec::new(),
+            preview_cards: Vec::new(),
+            action_kind: EditorialActionKind::Discuss,
+            action_label: "讨论".to_string(),
+            action_prompt: None,
+            deadline_at_ms: None,
+            is_read: false,
+            is_liked: false,
+            is_bookmarked: false,
+            is_reposted: false,
+            like_count: 0,
+            reply_count: 0,
+            repost_count: 0,
+            author_bot_id: None,
+            author_agent_id: None,
+            author_name: "Fabushi".to_string(),
+            author_handle: None,
+            author_avatar_shape: None,
+            author_avatar_color: None,
+            author_avatar_url: None,
+            is_user_created: false,
+            manual_rank: None,
+            created_at_ms: 1_765_000_000_000,
+            usefulness_score: 50.0,
+            is_recent_bucket: true,
+        }
+    }
 
     fn sample_editorial_post(id: &str) -> EditorialPostItem {
         EditorialPostItem {
             id: id.to_string(),
-            title: "问「现在呢？」时，带上刚改的那一步".to_string(),
-            body: "如果对方在帮你排查，把「现在呢？」换成「我重新发了链接，你现在能打开吗？」。".to_string(),
-            icon: "💬".to_string(),
-            category: "communication".to_string(),
+            title: "Rust 1.90 发布要点".to_string(),
+            body: "编译器增量构建提速并优化诊断信息。".to_string(),
+            icon: "🦀".to_string(),
+            category: "engineering".to_string(),
             why_shown: String::new(),
+            signal_kind: FeedSignalKind::DigestBriefing,
+            severity: FeedSeverity::Normal,
+            icon_kind: FeedIconKind::SparkleInsight,
+            attachment_cards: Vec::new(),
+            source_origin: None,
+            dismissed: false,
+            target_chat_hint: None,
             source_links: Vec::new(),
             preview_cards: Vec::new(),
             action_kind: EditorialActionKind::Discuss,
-            action_label: "试着改写".to_string(),
+            action_label: "讨论".to_string(),
             action_prompt: None,
             deadline_at_ms: None,
             is_read: false,
@@ -2946,7 +3350,7 @@ mod tests {
     }
 
     #[std::prelude::v1::test]
-    fn parses_inline_markdown_and_source_links_safely() {
+    fn parses_inline_markdown_http_and_fabushi_deep_links_safely() {
         let links = vec![
             EditorialSourceLink {
                 label: "GitHub 文档".to_string(),
@@ -2959,17 +3363,25 @@ mod tests {
                 domain: String::new(),
             },
             EditorialSourceLink {
+                label: "bad internal".to_string(),
+                url: "fabushi://evil/exec".to_string(),
+                domain: String::new(),
+            },
+            EditorialSourceLink {
                 label: "Oracle Limits".to_string(),
                 url: "https://site2us.com/oracle-free".to_string(),
                 domain: "site2us.com".to_string(),
             },
         ];
         let parsed = parse_editorial_body_links(
-            "GitHub 文档写明，[最新公告](https://example.com/news)确认额度变更。",
+            "GitHub 文档写明，[最新公告](https://example.com/news)确认额度变更。\n可在[模型设置](fabushi://settings/providers)查看。",
             &links,
         );
-        assert_eq!(parsed.plain_text, "GitHub 文档写明，最新公告确认额度变更。");
-        assert_eq!(parsed.inline_links.len(), 2);
+        assert_eq!(
+            parsed.plain_text,
+            "GitHub 文档写明，最新公告确认额度变更。\n可在模型设置查看。"
+        );
+        assert_eq!(parsed.inline_links.len(), 3);
         assert_eq!(
             &parsed.plain_text[parsed.inline_links[0].0.clone()],
             "GitHub 文档"
@@ -2983,9 +3395,50 @@ mod tests {
             "最新公告"
         );
         assert_eq!(parsed.inline_links[1].1, "https://example.com/news");
-        // Unsafe javascript: URL rejected; unmatched safe URL stays in extra_links.
+        assert_eq!(
+            &parsed.plain_text[parsed.inline_links[2].0.clone()],
+            "模型设置"
+        );
+        assert_eq!(parsed.inline_links[2].1, "fabushi://settings/providers");
+
+        // Paragraph splitting preserves `\n` and translates byte offsets per paragraph cleanly.
+        let paras = split_body_paragraphs(&parsed);
+        assert_eq!(paras.len(), 2);
+        assert_eq!(paras[0].1.len(), 2);
+        assert_eq!(paras[1].1.len(), 1);
+        assert_eq!(&paras[1].0[paras[1].1[0].0.clone()], "模型设置");
+
+        // Unsafe javascript: and unallowlisted fabushi://evil rejected; unmatched safe URL stays in extra_links.
         assert_eq!(parsed.extra_links.len(), 1);
         assert_eq!(parsed.extra_links[0].url, "https://site2us.com/oracle-free");
+    }
+
+    #[std::prelude::v1::test]
+    fn filters_deadlines_actionable_and_excludes_dismissed_posts() {
+        let mut p_deadline = sample_post("p1");
+        p_deadline.signal_kind = FeedSignalKind::Deadline;
+        p_deadline.deadline_at_ms = Some(1_765_086_400_000);
+
+        let mut p_dismissed = sample_post("p2");
+        p_dismissed.dismissed = true;
+        p_dismissed.deadline_at_ms = Some(1_765_086_400_000);
+
+        let mut p_alert = sample_post("p3");
+        p_alert.signal_kind = FeedSignalKind::WorkflowAlert;
+        p_alert.action_kind = EditorialActionKind::StartNow;
+
+        let posts = vec![p_deadline, p_dismissed, p_alert];
+        assert_eq!(
+            filtered_editorial_posts(&posts, EditorialFeedFilter::All).len(),
+            2
+        );
+        let dl = filtered_editorial_posts(&posts, EditorialFeedFilter::Deadlines);
+        assert_eq!(dl.len(), 1);
+        assert_eq!(dl[0].id, "p1");
+
+        let act = filtered_editorial_posts(&posts, EditorialFeedFilter::Actionable);
+        assert_eq!(act.len(), 1);
+        assert_eq!(act[0].id, "p3");
     }
 
     #[std::prelude::v1::test]

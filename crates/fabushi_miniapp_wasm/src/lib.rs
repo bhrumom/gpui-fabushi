@@ -15,14 +15,19 @@ use crate::bridge_v1::{
 };
 use crate::effects::{decode_http_payload, translate_effect, WasmEffect};
 use crate::globe::{compute_globe_2d_slices, compute_globe_slices, GLOBE_COLS, GLOBE_ROWS};
-use fabushi_miniapp::scene_math::{shortest_longitude_delta, CanvasDrawCmd};
+use fabushi_miniapp::scene_math::{
+    shortest_longitude_delta, CanvasDrawCmd, HomeFrameLite, ZenFrameLite,
+};
 use fabushi_miniapp::state::{
-    DispatchResult, FabushiClientState, FrameTickResult, HttpResponsePayload, LiveMetricsSnapshot,
-    UiCommand, ViewModelSnapshot,
+    AppTab, DispatchResult, FabushiClientState, FrameTickResult, HttpResponsePayload,
+    LiveMetricsSnapshot, RenderMode, UiCommand, ViewModelSnapshot,
 };
 use serde::Serialize;
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
+
+const TICK_FLAG_WANT_SCENE: u32 = 1 << 0;
+const TICK_FLAG_FORCE_SNAPSHOT: u32 = 1 << 1;
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -47,6 +52,10 @@ struct WasmDispatchEnvelope<'a> {
     snapshot: ViewModelSnapshot,
     live_metrics: LiveMetricsSnapshot,
     draw_commands: Vec<SerializedDrawCmd<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home_frame: Option<HomeFrameLite>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zen_frame: Option<ZenFrameLite>,
     effects: Vec<WasmEffect>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -59,6 +68,22 @@ struct WasmFrameEnvelope<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot: Option<ViewModelSnapshot>,
     draw_commands: Vec<SerializedDrawCmd<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    effects: Vec<WasmEffect>,
+}
+
+/// Ultra-compact tick envelope (~350-900 bytes JSON) omitting both static catalogs
+/// and verbose `CanvasDrawCmd` arrays; JS renders via cached sprites & precomputed LUT sphere.
+#[derive(Serialize)]
+struct WasmTickLiteEnvelope {
+    ui_revision: u64,
+    live_metrics: LiveMetricsSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<ViewModelSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home_frame: Option<HomeFrameLite>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zen_frame: Option<ZenFrameLite>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     effects: Vec<WasmEffect>,
 }
@@ -103,8 +128,10 @@ struct WasmRuntime {
     globe_slices: Vec<f32>,
     globe_cache: GlobeSliceCache,
     last_transferring: bool,
-    last_country: String,
     last_toast: Option<String>,
+    last_achievement_id: Option<String>,
+    last_in_session: bool,
+    last_reflection_open: bool,
 }
 
 impl WasmRuntime {
@@ -117,9 +144,35 @@ impl WasmRuntime {
             globe_slices: Vec::with_capacity(GLOBE_COLS * GLOBE_ROWS * 8),
             globe_cache: GlobeSliceCache::default(),
             last_transferring: false,
-            last_country: String::new(),
             last_toast: None,
+            last_achievement_id: None,
+            last_in_session: false,
+            last_reflection_open: false,
         }
+    }
+
+    fn sync_structural_hud_revision(&mut self, force_bump: bool) -> bool {
+        let cur_ach = self
+            .state
+            .recent_unlocked_achievement
+            .as_ref()
+            .map(|a| a.id.clone());
+        let changed = force_bump
+            || self.state.is_transferring != self.last_transferring
+            || self.state.toast_message != self.last_toast
+            || cur_ach != self.last_achievement_id
+            || self.state.is_in_session != self.last_in_session
+            || self.state.is_reflection_open != self.last_reflection_open;
+
+        if changed {
+            self.ui_revision = self.ui_revision.wrapping_add(1);
+        }
+        self.last_transferring = self.state.is_transferring;
+        self.last_toast = self.state.toast_message.clone();
+        self.last_achievement_id = cur_ach;
+        self.last_in_session = self.state.is_in_session;
+        self.last_reflection_open = self.state.is_reflection_open;
+        changed
     }
 }
 
@@ -291,29 +344,24 @@ fn serialize_result(
     bump_revision: bool,
     error: Option<String>,
 ) -> *mut u8 {
-    let should_bump = bump_revision
-        || !res.effects.is_empty()
-        || res.snapshot.is_transferring != rt.last_transferring
-        || (res.snapshot.is_transferring
-            && res.snapshot.current_sending_country != rt.last_country)
-        || res.snapshot.toast_message != rt.last_toast;
-
-    if should_bump {
-        rt.ui_revision = rt.ui_revision.wrapping_add(1);
-    }
-    rt.last_transferring = res.snapshot.is_transferring;
-    rt.last_country = res.snapshot.current_sending_country.clone();
-    rt.last_toast = res.snapshot.toast_message.clone();
+    // Only bump `ui_revision` on genuine structural HUD changes — NEVER on 1.6s country hops,
+    // which previously triggered `hud.innerHTML = ''` + `inp.focus()` focus steals.
+    let _ = rt.sync_structural_hud_revision(bump_revision);
 
     let live_metrics = rt.state.live_metrics();
     let draw_commands_owned = res.draw_commands;
     let draw_commands = prepare_draw_commands(rt, &draw_commands_owned);
+    let (w, h) = (rt.state.last_viewport_w, rt.state.last_viewport_h);
+    let home_frame = rt.state.render_home_frame_lite(w, h);
+    let zen_frame = rt.state.render_zen_frame_lite(w, h);
     let effects: Vec<WasmEffect> = res.effects.into_iter().map(translate_effect).collect();
     let envelope = WasmDispatchEnvelope {
         ui_revision: rt.ui_revision,
         snapshot: res.snapshot,
         live_metrics,
         draw_commands,
+        home_frame,
+        zen_frame,
         effects,
         error,
     };
@@ -324,19 +372,7 @@ fn serialize_result(
 }
 
 fn serialize_frame_result(rt: &mut WasmRuntime, res: FrameTickResult) -> *mut u8 {
-    let should_bump = !res.effects.is_empty()
-        || res.live_metrics.is_transferring != rt.last_transferring
-        || (res.live_metrics.is_transferring
-            && res.live_metrics.current_sending_country != rt.last_country)
-        || res.toast_message != rt.last_toast;
-
-    if should_bump {
-        rt.ui_revision = rt.ui_revision.wrapping_add(1);
-    }
-    rt.last_transferring = res.live_metrics.is_transferring;
-    rt.last_country = res.live_metrics.current_sending_country.clone();
-    rt.last_toast = res.toast_message;
-
+    let should_bump = rt.sync_structural_hud_revision(false);
     let snapshot = if should_bump {
         Some(rt.state.snapshot())
     } else {
@@ -353,6 +389,41 @@ fn serialize_frame_result(rt: &mut WasmRuntime, res: FrameTickResult) -> *mut u8
         effects,
     };
 
+    let json = serde_json::to_string(&envelope)
+        .unwrap_or_else(|e| format!(r#"{{"ui_revision":0,"error":"serialize error: {e}"}}"#));
+    alloc_result_string(rt, &json)
+}
+
+fn serialize_tick_lite(
+    rt: &mut WasmRuntime,
+    effects_raw: Vec<fabushi_miniapp::state::HttpActionEffect>,
+    want_scene: bool,
+    force_snapshot: bool,
+) -> *mut u8 {
+    let structural_changed = rt.sync_structural_hud_revision(false);
+    let snapshot = if structural_changed || force_snapshot {
+        Some(rt.state.snapshot())
+    } else {
+        None
+    };
+    let (w, h) = (rt.state.last_viewport_w, rt.state.last_viewport_h);
+    let (home_frame, zen_frame) = if want_scene {
+        (
+            rt.state.render_home_frame_lite(w, h),
+            rt.state.render_zen_frame_lite(w, h),
+        )
+    } else {
+        (None, None)
+    };
+    let effects: Vec<WasmEffect> = effects_raw.into_iter().map(translate_effect).collect();
+    let envelope = WasmTickLiteEnvelope {
+        ui_revision: rt.ui_revision,
+        live_metrics: rt.state.live_metrics(),
+        snapshot,
+        home_frame,
+        zen_frame,
+        effects,
+    };
     let json = serde_json::to_string(&envelope)
         .unwrap_or_else(|e| format!(r#"{{"ui_revision":0,"error":"serialize error: {e}"}}"#));
     alloc_result_string(rt, &json)
@@ -386,6 +457,11 @@ pub extern "C" fn fabushi_wasm_init(
         rt.last_now_ms = safe_now;
         rt.globe_cache.valid = false;
         rt.globe_slices.clear();
+        rt.last_transferring = false;
+        rt.last_toast = None;
+        rt.last_achievement_id = None;
+        rt.last_in_session = false;
+        rt.last_reflection_open = false;
         let res = rt.state.dispatch(UiCommand::InitBootstrap);
         serialize_result(&mut rt, res, true, None)
     })
@@ -451,6 +527,88 @@ pub extern "C" fn fabushi_wasm_tick_frame(
     })
 }
 
+/// Ultra-low-overhead tick fast path (~350-900 B JSON, zero draw_commands, zero globe slices).
+/// `flags`: bit 0 = `TICK_FLAG_WANT_SCENE` (advance visual animation + emit compact lite frame),
+/// bit 1 = `TICK_FLAG_FORCE_SNAPSHOT` (include full `ViewModelSnapshot`).
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_wasm_tick_lite(
+    dt_ms: f64,
+    now_ms: f64,
+    width: f64,
+    height: f64,
+    flags: u32,
+) -> *mut u8 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let safe_now = sanitize_nonneg(now_ms, rt.last_now_ms + 100.0);
+        let safe_dt = if dt_ms.is_finite() && dt_ms >= 0.0 {
+            dt_ms.min(2000.0)
+        } else {
+            (safe_now - rt.last_now_ms).clamp(0.0, 2000.0)
+        };
+        rt.last_now_ms = safe_now;
+        let safe_w = sanitize_pos(width, rt.state.last_viewport_w);
+        let safe_h = sanitize_pos(height, rt.state.last_viewport_h);
+        let want_scene = (flags & TICK_FLAG_WANT_SCENE) != 0;
+        let force_snapshot = (flags & TICK_FLAG_FORCE_SNAPSHOT) != 0;
+        let effects = rt
+            .state
+            .tick_logic_only(safe_dt, safe_now, safe_w, safe_h, want_scene);
+        serialize_tick_lite(&mut rt, effects, want_scene, force_snapshot)
+    })
+}
+
+/// Zero-serialization fast path for updating composer text on every keystroke without
+/// cloning full snapshots, recomputing globe slices, or triggering canvas redraws.
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_wasm_set_composer_text(ptr: *const u8, len: usize) -> u32 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        if ptr.is_null() || len == 0 {
+            rt.state.composer_text.clear();
+            return 1;
+        }
+        match read_utf8(ptr, len) {
+            Ok(text) => {
+                rt.state.composer_text = text.to_string();
+                1
+            }
+            Err(_) => 0,
+        }
+    })
+}
+
+/// Zero-snapshot fast path for interactive globe/Buddha dragging (~350-800 B JSON vs ~75 KB).
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_wasm_drag_scene(
+    dx: f64,
+    dy: f64,
+    width: f64,
+    height: f64,
+) -> *mut u8 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let safe_w = sanitize_pos(width, rt.state.last_viewport_w);
+        let safe_h = sanitize_pos(height, rt.state.last_viewport_h);
+        rt.state.last_viewport_w = safe_w;
+        rt.state.last_viewport_h = safe_h;
+        if dx.is_finite() && dy.is_finite() {
+            match rt.state.active_tab {
+                AppTab::Home => {
+                    let is_3d =
+                        rt.state.home_render_mode == RenderMode::ThreeD && rt.state.can_use_3d();
+                    rt.state.globe_scene.drag(dx, dy, is_3d);
+                }
+                AppTab::ZenRoom => {
+                    rt.state.zen_scene.drag(dx, dy);
+                }
+                AppTab::Profile => {}
+            }
+        }
+        serialize_tick_lite(&mut rt, Vec::new(), true, false)
+    })
+}
+
 /// Returns a full `WasmDispatchEnvelope` snapshot on demand without advancing simulation time.
 #[unsafe(no_mangle)]
 pub extern "C" fn fabushi_wasm_snapshot() -> *mut u8 {
@@ -468,7 +626,10 @@ pub extern "C" fn fabushi_wasm_dispatch(ptr: *const u8, len: usize) -> *mut u8 {
         match read_utf8(ptr, len) {
             Ok(raw) => match serde_json::from_str::<UiCommand>(raw) {
                 Ok(cmd) => {
-                    let bump = !matches!(cmd, UiCommand::SetComposerText { .. });
+                    let bump = !matches!(
+                        cmd,
+                        UiCommand::SetComposerText { .. } | UiCommand::DragScene { .. }
+                    );
                     let res = rt.state.dispatch(cmd);
                     serialize_result(&mut rt, res, bump, None)
                 }
@@ -806,5 +967,102 @@ mod tests {
         let hydrated = call_str(fabushi_wasm_hydrate_storage_state, &exported);
         assert_eq!(hydrated["error"], serde_json::Value::Null);
         assert_eq!(hydrated["snapshot"]["country_list"][0], "JP");
+    }
+
+    #[test]
+    fn tick_lite_slashes_payload_over_50x_and_never_bumps_ui_revision_on_country_hops() {
+        let init_ptr = fabushi_wasm_init(10_000.0, 480, 420.0, 780.0);
+        let _ = unsafe { take_result(init_ptr) };
+
+        call_str(fabushi_wasm_dispatch, r#"{"type":"activate_dharma_mode"}"#);
+        call_str(fabushi_wasm_dispatch, r#"{"type":"toggle_looping"}"#);
+        call_str(
+            fabushi_wasm_dispatch,
+            r#"{"type":"select_dharma_sutra","title":"心经"}"#,
+        );
+        let started = call_str(fabushi_wasm_dispatch, r#"{"type":"submit_composer"}"#);
+        let rev0 = started["ui_revision"].as_u64().unwrap();
+        let country0 = started["snapshot"]["current_sending_country"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Compare legacy full tick vs v2.11.2 4-arg tick_frame vs ultra-lean 5-arg tick_lite.
+        let legacy_json = unsafe { take_result(fabushi_wasm_tick(33.0, 10_033.0, 420.0, 780.0)) };
+        let frame_json =
+            unsafe { take_result(fabushi_wasm_tick_frame(33.0, 10_066.0, 420.0, 780.0)) };
+        let lite_visual_json = unsafe {
+            take_result(fabushi_wasm_tick_lite(
+                100.0,
+                10_166.0,
+                420.0,
+                780.0,
+                TICK_FLAG_WANT_SCENE,
+            ))
+        };
+        let lite_bg_json = unsafe {
+            take_result(fabushi_wasm_tick_lite(1650.0, 11_816.0, 420.0, 780.0, 0))
+        };
+
+        assert!(
+            legacy_json.len() > 40_000,
+            "baseline legacy tick should be heavy (>40 KB), got {} B",
+            legacy_json.len()
+        );
+        assert!(
+            lite_visual_json.len() * 5 < frame_json.len(),
+            "lite visual tick ({} B) should be >5x smaller than draw_commands tick_frame ({} B)",
+            lite_visual_json.len(),
+            frame_json.len()
+        );
+        assert!(
+            lite_visual_json.len() * 45 < legacy_json.len(),
+            "visual lite tick should be >45x smaller: lite={} B vs legacy={} B",
+            lite_visual_json.len(),
+            legacy_json.len()
+        );
+        assert!(
+            lite_bg_json.len() * 75 < legacy_json.len(),
+            "background logic-only tick should be >75x smaller: bg={} B vs legacy={} B",
+            lite_bg_json.len(),
+            legacy_json.len()
+        );
+
+        let bg_val: serde_json::Value = serde_json::from_str(&lite_bg_json).unwrap();
+        assert_eq!(bg_val["live_metrics"]["global_sent_count"], 1);
+        assert_ne!(
+            bg_val["live_metrics"]["current_sending_country"]
+                .as_str()
+                .unwrap(),
+            country0,
+            "country hop should have advanced"
+        );
+        assert_eq!(
+            bg_val["ui_revision"].as_u64().unwrap(),
+            rev0,
+            "country hop MUST NOT bump ui_revision (avoids periodic HUD rebuild & focus steal)"
+        );
+        assert!(bg_val.get("snapshot").is_none());
+        assert!(bg_val.get("home_frame").is_none());
+
+        // Also confirm 4-arg tick_frame does not bump ui_revision on a country hop.
+        let hop_frame_json =
+            unsafe { take_result(fabushi_wasm_tick_frame(1650.0, 13_466.0, 420.0, 780.0)) };
+        let hop_frame_val: serde_json::Value = serde_json::from_str(&hop_frame_json).unwrap();
+        assert_eq!(hop_frame_val["ui_revision"].as_u64().unwrap(), rev0);
+
+        // Fast-path composer text update & drag must never bump ui_revision.
+        let txt = "《僧伽吒经》如是我闻";
+        let p = wasm_alloc(txt.len());
+        unsafe { std::ptr::copy_nonoverlapping(txt.as_ptr(), p, txt.len()) };
+        assert_eq!(fabushi_wasm_set_composer_text(p, txt.len()), 1);
+        wasm_dealloc(p, txt.len());
+
+        let drag_json =
+            unsafe { take_result(fabushi_wasm_drag_scene(18.0, -6.0, 420.0, 780.0)) };
+        assert!(drag_json.len() * 40 < legacy_json.len());
+        let drag_val: serde_json::Value = serde_json::from_str(&drag_json).unwrap();
+        assert_eq!(drag_val["ui_revision"].as_u64().unwrap(), rev0);
+        assert!(drag_val["home_frame"].is_object());
     }
 }

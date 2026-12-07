@@ -12,7 +12,7 @@ use std::os::raw::c_char;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -185,21 +185,23 @@ pub const TELEGRAM_WEBVIEW_PROXY_BOOT_JS: &str = r#"
         }
       } catch (e) {}
     });
+    window.__FABUSHI_HOST_STATE__ = window.__FABUSHI_HOST_STATE__ || {
+      visible: true,
+      focused: false,
+      windowActive: true,
+      occluded: false,
+      powerMode: 'active'
+    };
     var visualDirtyTimer = null;
-    var lastVisualDirtyAt = 0;
     var notifyVisualDirty = function() {
       if (visualDirtyTimer !== null) return;
-      var now = Date.now();
-      var delay = Math.max(1500, 1500 - (now - lastVisualDirtyAt));
       visualDirtyTimer = setTimeout(function() {
         visualDirtyTimer = null;
-        lastVisualDirtyAt = Date.now();
         postBridgeEvent('__gpui_visual_dirty', {});
-      }, delay);
+      }, 10000);
     };
     window.addEventListener('hashchange', notifyVisualDirty, { passive: true });
     window.addEventListener('popstate', notifyVisualDirty, { passive: true });
-    window.addEventListener('blur', notifyVisualDirty, { passive: true });
   }
 })();
 "#;
@@ -480,18 +482,22 @@ pub const WK_DOM_RECORDER_JS: &str = r#"
   }
 
   document.addEventListener('click', function(ev) {
+    if (!window.__gpuiDomRecorderEnabled) return;
     var t = findInteractiveTarget(ev.target);
     if (t) emit('click', t);
   }, true);
   document.addEventListener('input', function(ev) {
+    if (!window.__gpuiDomRecorderEnabled) return;
     var t = ev.target && ev.target.nodeType === 1 ? ev.target : null;
     if (t) emit('input', t);
   }, true);
   document.addEventListener('change', function(ev) {
+    if (!window.__gpuiDomRecorderEnabled) return;
     var t = ev.target && ev.target.nodeType === 1 ? ev.target : null;
     if (t) emit('change', t);
   }, true);
   document.addEventListener('submit', function(ev) {
+    if (!window.__gpuiDomRecorderEnabled) return;
     var t = ev.target && ev.target.nodeType === 1 ? ev.target : null;
     if (t) emit('submit', t);
   }, true);
@@ -1013,6 +1019,10 @@ pub struct SharedWebViewState {
     pub allow_file_urls: AtomicBool,
     pub load_popups_in_same_tab: AtomicBool,
     pub allow_first_responder: AtomicBool,
+    pub keyboard_focus_granted: AtomicBool,
+    pub require_user_click_for_focus: AtomicBool,
+    pub in_user_mouse_down: AtomicBool,
+    pub last_yielded_mouse_event_number: AtomicI64,
     pub ignore_hit_test: AtomicBool,
     pub drag_passthrough: AtomicBool,
     pub popover_passthrough: AtomicBool,
@@ -1043,6 +1053,12 @@ impl SharedWebViewState {
             allow_file_urls: AtomicBool::new(config.allow_file_urls),
             load_popups_in_same_tab: AtomicBool::new(config.load_popups_in_same_tab),
             allow_first_responder: AtomicBool::new(false),
+            keyboard_focus_granted: AtomicBool::new(false),
+            require_user_click_for_focus: AtomicBool::new(
+                config.inject_telegram_proxy || config.require_isolated_data_store,
+            ),
+            in_user_mouse_down: AtomicBool::new(false),
+            last_yielded_mouse_event_number: AtomicI64::new(i64::MIN),
             ignore_hit_test: AtomicBool::new(true),
             drag_passthrough: AtomicBool::new(false),
             popover_passthrough: AtomicBool::new(false),
@@ -1499,7 +1515,10 @@ extern "C" fn did_receive_script_message(
         if !state.shared.alive.load(Ordering::Acquire) {
             return;
         }
-        if !state.shared.allow_first_responder.load(Ordering::Acquire) {
+        if !state.shared.allow_first_responder.load(Ordering::Acquire)
+            || (state.shared.require_user_click_for_focus.load(Ordering::Acquire)
+                && !state.shared.keyboard_focus_granted.load(Ordering::Acquire))
+        {
             let msg_webview: *mut Object = msg_send![message, webView];
             restore_superview_first_responder_for_webview(msg_webview);
         }
@@ -1881,10 +1900,125 @@ unsafe fn restore_superview_first_responder_for_webview(webview: *mut Object) {
     }
 }
 
+unsafe fn is_webview_or_descendant_first_responder(
+    parent_ns_view: *mut Object,
+    webview: *mut Object,
+) -> bool {
+    if parent_ns_view.is_null() || webview.is_null() {
+        return false;
+    }
+    unsafe {
+        let ns_window: *mut Object = msg_send![parent_ns_view, window];
+        if ns_window.is_null() {
+            return false;
+        }
+        let current_fr: *mut Object = msg_send![ns_window, firstResponder];
+        if current_fr == webview {
+            return true;
+        }
+        if current_fr.is_null() {
+            return false;
+        }
+        let is_ns_view: BOOL = msg_send![current_fr, isKindOfClass: class!(NSView)];
+        if is_ns_view != NO {
+            let is_desc: BOOL = msg_send![current_fr, isDescendantOf: webview];
+            is_desc != NO
+        } else {
+            false
+        }
+    }
+}
+
+unsafe fn current_app_mouse_down_event_number() -> Option<i64> {
+    unsafe {
+        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return None;
+        }
+        let cur_ev: *mut Object = msg_send![app, currentEvent];
+        if cur_ev.is_null() {
+            return None;
+        }
+        let ev_type: usize = msg_send![cur_ev, type];
+        // NSEventTypeLeftMouseDown (1), NSEventTypeRightMouseDown (3), NSEventTypeOtherMouseDown (25)
+        if ev_type != 1 && ev_type != 3 && ev_type != 25 {
+            return None;
+        }
+        let ev_num: isize = msg_send![cur_ev, eventNumber];
+        Some(ev_num as i64)
+    }
+}
+
+unsafe fn is_fresh_user_mouse_down_inside_view(
+    this: &Object,
+    shared: &SharedWebViewState,
+) -> bool {
+    if shared.in_user_mouse_down.load(Ordering::Acquire) {
+        return true;
+    }
+    unsafe {
+        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return false;
+        }
+        let cur_ev: *mut Object = msg_send![app, currentEvent];
+        if cur_ev.is_null() {
+            return false;
+        }
+        let ev_type: usize = msg_send![cur_ev, type];
+        if ev_type != 1 && ev_type != 3 && ev_type != 25 {
+            return false;
+        }
+        let my_win: *mut Object = msg_send![this, window];
+        let ev_win: *mut Object = msg_send![cur_ev, window];
+        if my_win.is_null() || ev_win != my_win {
+            return false;
+        }
+        let ev_num: isize = msg_send![cur_ev, eventNumber];
+        if ev_num as i64 == shared.last_yielded_mouse_event_number.load(Ordering::Acquire) {
+            return false;
+        }
+        let win_pt: CgPoint = msg_send![cur_ev, locationInWindow];
+        let local_pt: CgPoint =
+            msg_send![this, convertPoint: win_pt fromView: ptr::null_mut::<Object>()];
+        let bounds: CgRect = msg_send![this, bounds];
+        local_pt.x >= bounds.origin.x
+            && local_pt.x <= bounds.origin.x + bounds.size.width
+            && local_pt.y >= bounds.origin.y
+            && local_pt.y <= bounds.origin.y + bounds.size.height
+    }
+}
+
+unsafe fn can_wkwebview_claim_first_responder(
+    this: &Object,
+    shared: &SharedWebViewState,
+) -> bool {
+    let passthrough_blocked = shared.ignore_hit_test.load(Ordering::Acquire)
+        || shared.drag_passthrough.load(Ordering::Acquire)
+        || shared.popover_passthrough.load(Ordering::Acquire);
+    let require_click = shared.require_user_click_for_focus.load(Ordering::Acquire);
+    let granted = shared.keyboard_focus_granted.load(Ordering::Acquire);
+    let in_md = shared.in_user_mouse_down.load(Ordering::Acquire);
+    let fresh_inside = if require_click && !granted && !in_md {
+        unsafe { is_fresh_user_mouse_down_inside_view(this, shared) }
+    } else {
+        false
+    };
+    super::bot_attach_web_view::should_accept_wkwebview_first_responder(
+        shared.alive.load(Ordering::Acquire),
+        shared.allow_first_responder.load(Ordering::Acquire),
+        passthrough_blocked,
+        require_click,
+        granted,
+        in_md,
+        fresh_inside,
+    )
+}
+
 extern "C" fn gpui_wkwebview_accepts_first_responder(this: &Object, _cmd: Sel) -> BOOL {
     unsafe {
         if let Some(shared) = get_shared_from_ivar(this) {
-            if !shared.allow_first_responder.load(Ordering::Acquire) {
+            if !can_wkwebview_claim_first_responder(this, shared) {
                 return NO;
             }
         }
@@ -1899,7 +2033,7 @@ extern "C" fn gpui_wkwebview_accepts_first_responder(this: &Object, _cmd: Sel) -
 extern "C" fn gpui_wkwebview_become_first_responder(this: &Object, _cmd: Sel) -> BOOL {
     unsafe {
         if let Some(shared) = get_shared_from_ivar(this) {
-            if !shared.allow_first_responder.load(Ordering::Acquire) {
+            if !can_wkwebview_claim_first_responder(this, shared) {
                 return NO;
             }
         }
@@ -1911,12 +2045,31 @@ extern "C" fn gpui_wkwebview_become_first_responder(this: &Object, _cmd: Sel) ->
         if accepted != NO {
             if let Some(shared) = get_shared_from_ivar(this) {
                 if shared.alive.load(Ordering::Acquire) {
+                    shared.keyboard_focus_granted.store(true, Ordering::Release);
                     shared.became_first_responder.store(true, Ordering::Release);
                     shared.push_event(WkWebViewEvent::BecameFirstResponder);
                 }
             }
         }
         accepted
+    }
+}
+
+extern "C" fn gpui_wkwebview_resign_first_responder(this: &Object, _cmd: Sel) -> BOOL {
+    unsafe {
+        let resigned: BOOL = if let Some(wk_cls) = Class::get("WKWebView") {
+            msg_send![super(this, wk_cls), resignFirstResponder]
+        } else {
+            YES
+        };
+        if resigned != NO {
+            if let Some(shared) = get_shared_from_ivar(this) {
+                if shared.require_user_click_for_focus.load(Ordering::Acquire) {
+                    shared.keyboard_focus_granted.store(false, Ordering::Release);
+                }
+            }
+        }
+        resigned
     }
 }
 
@@ -1942,10 +2095,46 @@ extern "C" fn gpui_wkwebview_mouse_down(this: &Object, _cmd: Sel, event: *mut Ob
     unsafe {
         let shared = get_shared_from_ivar(this);
         let allow_fr = shared
-            .map(|s| s.allow_first_responder.load(Ordering::Acquire))
+            .map(|s| {
+                s.alive.load(Ordering::Acquire)
+                    && s.allow_first_responder.load(Ordering::Acquire)
+                    && !s.ignore_hit_test.load(Ordering::Acquire)
+                    && !s.drag_passthrough.load(Ordering::Acquire)
+                    && !s.popover_passthrough.load(Ordering::Acquire)
+            })
             .unwrap_or(true);
+        if allow_fr {
+            if let Some(s) = shared {
+                s.in_user_mouse_down.store(true, Ordering::Release);
+                s.keyboard_focus_granted.store(true, Ordering::Release);
+            }
+            let this_ptr = this as *const Object as *mut Object;
+            let win: *mut Object = msg_send![this, window];
+            if !win.is_null() {
+                let fr: *mut Object = msg_send![win, firstResponder];
+                let already_owns = if fr == this_ptr {
+                    true
+                } else if !fr.is_null() {
+                    let is_view: BOOL = msg_send![fr, isKindOfClass: class!(NSView)];
+                    if is_view != NO {
+                        let is_desc: BOOL = msg_send![fr, isDescendantOf: this_ptr];
+                        is_desc != NO
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !already_owns {
+                    let _: BOOL = msg_send![win, makeFirstResponder: this_ptr];
+                }
+            }
+        }
         if let Some(wk_cls) = Class::get("WKWebView") {
             let _: () = msg_send![super(this, wk_cls), mouseDown: event];
+        }
+        if let Some(s) = shared {
+            s.in_user_mouse_down.store(false, Ordering::Release);
         }
         if !allow_fr {
             restore_superview_first_responder_for_webview(this as *const Object as *mut Object);
@@ -2067,6 +2256,10 @@ fn get_or_register_wkwebview_class() -> Option<&'static Class> {
             decl.add_method(
                 sel!(becomeFirstResponder),
                 gpui_wkwebview_become_first_responder as extern "C" fn(&Object, Sel) -> BOOL,
+            );
+            decl.add_method(
+                sel!(resignFirstResponder),
+                gpui_wkwebview_resign_first_responder as extern "C" fn(&Object, Sel) -> BOOL,
             );
             decl.add_method(
                 sel!(hitTest:),
@@ -2698,7 +2891,10 @@ extern "C" fn nav_did_finish(
             if !shared.alive.load(Ordering::Acquire) {
                 return;
             }
-            if !shared.allow_first_responder.load(Ordering::Acquire) {
+            if !shared.allow_first_responder.load(Ordering::Acquire)
+                || (shared.require_user_click_for_focus.load(Ordering::Acquire)
+                    && !shared.keyboard_focus_granted.load(Ordering::Acquire))
+            {
                 restore_superview_first_responder_for_webview(webview);
             }
             *shared.last_nav_error.write() = None;
@@ -4154,6 +4350,8 @@ pub struct EmbeddedWkWebView {
     last_frame: Option<(f64, f64, f64, f64)>,
     last_alpha: Option<f64>,
     last_zoom: Option<f64>,
+    media_suspended: bool,
+    last_host_focused_notified: Option<bool>,
 }
 
 impl EmbeddedWkWebView {
@@ -4640,6 +4838,8 @@ impl EmbeddedWkWebView {
                     last_frame: None,
                     last_alpha: Some(1.0),
                     last_zoom: None,
+                    media_suspended: false,
+                    last_host_focused_notified: None,
                 },
                 notify_rx,
             ))
@@ -4909,9 +5109,12 @@ impl EmbeddedWkWebView {
     }
 
     pub fn blur_active_dom_element(&self) {
-        self.evaluate_js(
-            "(function(){try{if(document.activeElement&&typeof document.activeElement.blur==='function'){document.activeElement.blur();}}catch(_){}})();",
-        );
+        if self.is_miniapp {
+            let js = super::fapp_host::build_fabushi_host_focus_js(false, "host_blur");
+            self.evaluate_js(&js);
+        } else {
+            self.evaluate_js(super::fapp_host::build_dom_only_blur_js());
+        }
     }
 
     pub fn set_allow_first_responder(&mut self, allow: bool) {
@@ -4920,11 +5123,14 @@ impl EmbeddedWkWebView {
             .allow_first_responder
             .swap(allow, Ordering::AcqRel);
         if !allow {
-            self.shared
-                .became_first_responder
-                .store(false, Ordering::Release);
-            if prev {
+            let was_granted = self
+                .shared
+                .keyboard_focus_granted
+                .swap(false, Ordering::AcqRel);
+            self.clear_became_first_responder();
+            if prev || was_granted {
                 self.blur_active_dom_element();
+                self.last_host_focused_notified = Some(false);
             }
             self.restore_parent_first_responder();
         }
@@ -4944,32 +5150,126 @@ impl EmbeddedWkWebView {
         self.shared
             .became_first_responder
             .store(false, Ordering::Release);
+        if let Ok(mut q) = self.shared.event_queue.lock() {
+            q.retain(|ev| !matches!(ev, WkWebViewEvent::BecameFirstResponder));
+        }
     }
 
-    fn apply_host_visibility_state(&self, visible: bool) {
-        if self.webview.is_null() {
+    /// Yields keyboard focus from this `WKWebView` back to host GPUI:
+    /// revokes `keyboard_focus_granted`, purges queued `BecameFirstResponder` events,
+    /// deep-blurs active DOM/shadow/iframe inputs (without injecting bridge globals into
+    /// isolated third-party `hostedUrl` pages), notifies `host.focusChanged(false)` on Mini Apps,
+    /// and restores `NSWindow.firstResponder` to `parent_ns_view`.
+    pub fn yield_keyboard_focus_to_host(&mut self, reason: &str) -> bool {
+        if let Some(ev_num) = unsafe { current_app_mouse_down_event_number() } {
+            self.shared
+                .last_yielded_mouse_event_number
+                .store(ev_num, Ordering::Release);
+        }
+        let was_granted = self
+            .shared
+            .keyboard_focus_granted
+            .swap(false, Ordering::AcqRel);
+        let was_pending = self
+            .shared
+            .became_first_responder
+            .swap(false, Ordering::AcqRel);
+        if let Ok(mut q) = self.shared.event_queue.lock() {
+            q.retain(|ev| !matches!(ev, WkWebViewEvent::BecameFirstResponder));
+        }
+        let owns_fr =
+            unsafe { is_webview_or_descendant_first_responder(self.parent_ns_view, self.webview) };
+        if !self.webview.is_null()
+            && !self.is_hidden
+            && (was_granted
+                || was_pending
+                || owns_fr
+                || self.last_host_focused_notified != Some(false))
+        {
+            if self.is_miniapp {
+                let js = super::fapp_host::build_fabushi_host_focus_js(false, reason);
+                self.evaluate_js(&js);
+            } else {
+                self.evaluate_js(super::fapp_host::build_dom_only_blur_js());
+            }
+            self.last_host_focused_notified = Some(false);
+        }
+        self.restore_parent_first_responder();
+        was_granted || was_pending || owns_fr
+    }
+
+    /// Notifies the loaded Mini App when keyboard focus transitions on this WebView (dirty-checked).
+    pub fn notify_host_focus_changed(&mut self, focused: bool, reason: &str) {
+        if !self.is_miniapp
+            || self.webview.is_null()
+            || self.last_host_focused_notified == Some(focused)
+        {
+            return;
+        }
+        self.last_host_focused_notified = Some(focused);
+        let js = super::fapp_host::build_fabushi_host_focus_js(focused, reason);
+        self.evaluate_js(&js);
+    }
+
+    /// Dispatches the canonical `host.visibilityChanged` + `fabushi:hostVisibility` +
+    /// legacy `fabushi:host-visibility` lifecycle event to bridge-enabled Mini Apps.
+    pub fn dispatch_host_visibility_state(
+        &self,
+        visible: bool,
+        focused: bool,
+        window_active: bool,
+        occluded: bool,
+        power_mode: &str,
+    ) {
+        if !self.is_miniapp || self.webview.is_null() {
+            return;
+        }
+        let js = super::fapp_host::build_fabushi_host_visibility_js(
+            visible,
+            focused,
+            window_active,
+            occluded,
+            power_mode,
+        );
+        self.evaluate_js(&js);
+    }
+
+    /// Suspends or resumes WebKit media playback (`setAllMediaPlaybackSuspended:completionHandler:`,
+    /// macOS 12+) so hidden/idle WebViews release CoreAudio / VideoToolbox hardware immediately.
+    pub fn set_media_playback_suspended(&mut self, suspended: bool) {
+        if self.webview.is_null() || self.media_suspended == suspended {
             return;
         }
         unsafe {
-            let responds_suspend: BOOL = msg_send![
+            let responds: BOOL = msg_send![
                 self.webview,
                 respondsToSelector: sel!(setAllMediaPlaybackSuspended:completionHandler:)
             ];
-            if responds_suspend != NO {
-                let suspend: BOOL = if visible { NO } else { YES };
+            if responds != NO {
+                let flag: BOOL = if suspended { YES } else { NO };
                 let _: () = msg_send![
                     self.webview,
-                    setAllMediaPlaybackSuspended: suspend
+                    setAllMediaPlaybackSuspended: flag
                     completionHandler: ptr::null_mut::<c_void>()
                 ];
             }
         }
-        let vis_js = if visible {
-            "(function(){try{window.dispatchEvent(new CustomEvent('fabushi:host-visibility',{detail:{visible:true}}));}catch(_){}})();"
-        } else {
-            "(function(){try{window.dispatchEvent(new CustomEvent('fabushi:host-visibility',{detail:{visible:false}}));}catch(_){}})();"
-        };
-        self.evaluate_js(vis_js);
+        self.media_suspended = suspended;
+    }
+
+    fn apply_host_visibility_state(&mut self, visible: bool) {
+        if self.webview.is_null() {
+            return;
+        }
+        self.set_media_playback_suspended(!visible);
+        if self.is_miniapp {
+            let vis_js = if visible {
+                "(function(){try{window.dispatchEvent(new CustomEvent('fabushi:host-visibility',{detail:{visible:true}}));}catch(_){}})();"
+            } else {
+                "(function(){try{window.dispatchEvent(new CustomEvent('fabushi:host-visibility',{detail:{visible:false}}));}catch(_){}})();"
+            };
+            self.evaluate_js(vis_js);
+        }
     }
 
     pub fn set_hidden(&mut self, hidden: bool) {
@@ -4981,12 +5281,15 @@ impl EmbeddedWkWebView {
                 .shared
                 .allow_first_responder
                 .swap(false, Ordering::AcqRel);
+            let was_granted = self
+                .shared
+                .keyboard_focus_granted
+                .swap(false, Ordering::AcqRel);
             self.shared.ignore_hit_test.store(true, Ordering::Release);
-            self.shared
-                .became_first_responder
-                .store(false, Ordering::Release);
-            if was_allowed {
+            self.clear_became_first_responder();
+            if was_allowed || was_granted {
                 self.blur_active_dom_element();
+                self.last_host_focused_notified = Some(false);
             }
             self.restore_parent_first_responder();
             if self.is_hidden {
@@ -5278,10 +5581,14 @@ impl EmbeddedWkWebView {
         self.shared
             .allow_first_responder
             .store(false, Ordering::Release);
-        self.shared.ignore_hit_test.store(true, Ordering::Release);
         self.shared
-            .became_first_responder
+            .keyboard_focus_granted
             .store(false, Ordering::Release);
+        self.shared
+            .in_user_mouse_down
+            .store(false, Ordering::Release);
+        self.shared.ignore_hit_test.store(true, Ordering::Release);
+        self.clear_became_first_responder();
         self.shared.nav_notify.notify_waiters();
         if self.webview.is_null() {
             return;
@@ -5380,7 +5687,10 @@ impl EmbeddedWkWebView {
         self.parent_ns_view = ptr::null_mut();
         self.loaded_url.clear();
         self.last_frame = None;
+        self.last_alpha = Some(1.0);
         self.last_zoom = None;
+        self.media_suspended = false;
+        self.last_host_focused_notified = None;
     }
 }
 
@@ -5493,12 +5803,42 @@ impl MacOsWkWebView {
         self.inner.clear_became_first_responder();
     }
 
+    pub fn yield_keyboard_focus_to_host(&mut self, reason: &str) -> bool {
+        self.inner.yield_keyboard_focus_to_host(reason)
+    }
+
+    pub fn notify_host_focus_changed(&mut self, focused: bool, reason: &str) {
+        self.inner.notify_host_focus_changed(focused, reason);
+    }
+
+    pub fn dispatch_host_visibility_state(
+        &self,
+        visible: bool,
+        focused: bool,
+        window_active: bool,
+        occluded: bool,
+        power_mode: &str,
+    ) {
+        self.inner.dispatch_host_visibility_state(
+            visible,
+            focused,
+            window_active,
+            occluded,
+            power_mode,
+        );
+    }
+
+    pub fn set_media_playback_suspended(&mut self, suspended: bool) {
+        self.inner.set_media_playback_suspended(suspended);
+    }
+
     pub fn restore_parent_first_responder(&self) {
         self.inner.restore_parent_first_responder();
     }
 
-    /// Parks the WebView at a 1x1 near-transparent live frame during Floating PiP mode so
-    /// macOS does not throttle JS timers/WASM while hidden from the main full-screen overlay.
+    /// Parks the WebView cleanly hidden and media-suspended during Floating PiP mode so
+    /// macOS WebKit throttles idle timers/rAF to 0% CPU/GPU while keeping `evaluateJavaScript:`
+    /// available for on-demand WebMCP calls.
     pub fn park_for_pip(&mut self) {
         self.inner.park_for_pip();
     }

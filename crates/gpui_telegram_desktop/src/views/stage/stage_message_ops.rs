@@ -460,11 +460,18 @@ impl ConversationStage {
             return;
         }
 
-        // Keep local sending messages (id not yet confirmed by server) and strictly local bot cards
+        // Keep local sending messages (id not yet confirmed by server), pending unarchived
+        // local bot bubbles (preserving exact relative order against pending user messages),
+        // and strictly local bot cards.
+        let is_provisional_tail = |m: &MessageItemModel| -> bool {
+            !m.is_local_only()
+                && (m.delivery_status == DeliveryStatus::Sending
+                    || self.pending_local_bot_nonces.contains(&m.id))
+        };
         let sending_messages: Vec<MessageItemModel> = self
             .messages
             .iter()
-            .filter(|m| !m.is_local_only() && m.delivery_status == DeliveryStatus::Sending)
+            .filter(|m| is_provisional_tail(m))
             .cloned()
             .collect();
         let local_only_messages =
@@ -476,7 +483,7 @@ impl ConversationStage {
         let existing_remote: Vec<MessageItemModel> = self
             .messages
             .iter()
-            .filter(|m| !m.is_local_only() && m.delivery_status != DeliveryStatus::Sending)
+            .filter(|m| !m.is_local_only() && !is_provisional_tail(m))
             .cloned()
             .collect();
         let mut existing_ids: std::collections::HashSet<u64> =
@@ -498,6 +505,7 @@ impl ConversationStage {
                 }
             }
         }
+        merged_remote.sort_by_key(|m| m.id);
 
         self.messages = crate::views::app_shell::shell_truth::reconcile_remote_and_local_messages(
             merged_remote,
@@ -511,6 +519,7 @@ impl ConversationStage {
     /// Remaps active hover, picker, context-menu, and selection IDs when an optimistic
     /// `local_id` (`client_nonce`) is promoted to an authoritative `server_id`.
     pub fn remap_message_id(&mut self, local_id: u64, server_id: u64) {
+        self.pending_local_bot_nonces.remove(&local_id);
         if server_id == 0 || local_id == server_id {
             return;
         }
@@ -1126,6 +1135,7 @@ impl ConversationStage {
                 row_heights.remove(id);
                 self.row_height_cache.measured_heights.remove(id);
                 self.local_message_anchors.remove(id);
+                self.pending_local_bot_nonces.remove(id);
             }
         }
         self.row_height_cache.mark_dirty();

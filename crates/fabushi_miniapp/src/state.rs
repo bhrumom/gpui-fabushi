@@ -1,7 +1,8 @@
 use crate::achievements::{Achievement, AchievementSystem};
 use crate::countries::{all_countries, country_by_code, country_name_zh, search_countries, CountryNode};
 use crate::scene_math::{
-    render_home_scene, render_zen_scene, CanvasDrawCmd, GlobeSceneState, ZenSceneState,
+    render_home_frame_lite, render_home_scene, render_zen_frame_lite, render_zen_scene,
+    CanvasDrawCmd, GlobeSceneState, HomeFrameLite, ZenFrameLite, ZenSceneState,
 };
 use crate::sutras::{
     all_dharma_packages, all_sutras, dharma_package_by_key, format_duration_zh, format_file_size,
@@ -632,11 +633,14 @@ pub struct DispatchResult {
     pub effects: Vec<HttpActionEffect>,
 }
 
-/// Compact per-frame live metrics (~350 bytes JSON) avoiding cloning/serializing
+/// Compact per-frame live metrics (~350-500 bytes JSON) avoiding cloning/serializing
 /// 245 countries, 8 full sutra texts, R2 packages, and achievements on animation ticks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveMetricsSnapshot {
     pub active_tab: AppTab,
+    pub home_render_mode: RenderMode,
+    pub zen_render_mode: RenderMode,
+    pub can_use_3d: bool,
     pub online_global_sending_count: u64,
     pub online_zen_room_count: u64,
     pub is_transferring: bool,
@@ -660,6 +664,8 @@ pub struct LiveMetricsSnapshot {
     pub is_circumambulating: bool,
     pub incense_progress: f64,
     pub globe_rot_lon_deg: f64,
+    pub total_transfer_bytes: u64,
+    pub total_transfer_count: u64,
     pub has_active_animation: bool,
 }
 
@@ -1513,12 +1519,16 @@ impl FabushiClientState {
         self.render_result(effects)
     }
 
-    fn tick_advance(
+    /// Advances transfer & meditation logic without building a full `ViewModelSnapshot`
+    /// or `Vec<CanvasDrawCmd>`. When `advance_visual` is `false` (hidden/occluded/Profile),
+    /// skips visual globe/zen motion entirely for near-zero CPU/energy cost.
+    pub fn tick_logic_only(
         &mut self,
         dt_ms: f64,
         now_ms: f64,
         viewport_w: f64,
         viewport_h: f64,
+        advance_visual: bool,
     ) -> Vec<HttpActionEffect> {
         self.now_ms = now_ms;
         if viewport_w > 0.0 && viewport_h > 0.0 {
@@ -1528,17 +1538,21 @@ impl FabushiClientState {
         let mut effects = Vec::new();
 
         // Always advance active Dharma transfers regardless of active tab so switching
-        // to ZenRoom or Profile never pauses an ongoing or looping broadcast.
+        // to ZenRoom or Profile or backgrounding never pauses an ongoing or looping broadcast.
         self.advance_dharma_transfer(dt_ms, now_ms, &mut effects);
 
         match self.active_tab {
             AppTab::Home => {
-                self.globe_scene.advance(dt_ms, now_ms);
+                if advance_visual {
+                    self.globe_scene.advance(dt_ms, now_ms);
+                }
             }
             AppTab::ZenRoom => {
-                self.zen_scene.advance(dt_ms);
+                if advance_visual {
+                    self.zen_scene.advance(dt_ms);
+                }
                 if self.is_in_session && !self.is_paused {
-                    self.session_elapsed_secs += (dt_ms / 1000.0).clamp(0.0, 1.0);
+                    self.session_elapsed_secs += (dt_ms / 1000.0).clamp(0.0, 2.0);
                     self.zen_scene.is_burning = true;
                     // Burn over 2 hours matching `MeditationRoomScreen`
                     self.zen_scene.incense_progress =
@@ -1549,6 +1563,16 @@ impl FabushiClientState {
         }
 
         effects
+    }
+
+    fn tick_advance(
+        &mut self,
+        dt_ms: f64,
+        now_ms: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+    ) -> Vec<HttpActionEffect> {
+        self.tick_logic_only(dt_ms, now_ms, viewport_w, viewport_h, true)
     }
 
     pub fn has_active_scene_animation(&self) -> bool {
@@ -1578,13 +1602,16 @@ impl FabushiClientState {
         let secs = total_secs % 60;
         LiveMetricsSnapshot {
             active_tab: self.active_tab,
+            home_render_mode: self.home_render_mode,
+            zen_render_mode: self.zen_render_mode,
+            can_use_3d: self.can_use_3d(),
             online_global_sending_count: self.online_global_sending_count,
             online_zen_room_count: self.online_zen_room_count,
             is_transferring: self.is_transferring,
             is_current_material_completed: self.is_current_material_completed,
             current_sending_scripture: self.current_sending_scripture.clone(),
             current_sending_country: self.current_sending_country.clone(),
-            current_country_progress: self.current_country_progress,
+            current_country_progress: (self.current_country_progress * 1000.0).round() * 0.001,
             global_sent_count: self.global_sent_count,
             global_data_sent_formatted: format_leaderboard_bytes(self.global_data_sent_bytes),
             is_looping: self.is_looping,
@@ -1599,10 +1626,16 @@ impl FabushiClientState {
             session_duration_formatted: format!("{mins:02}:{secs:02}"),
             chant_count: self.chant_count,
             is_circumambulating: self.is_circumambulating,
-            incense_progress: self.zen_scene.incense_progress,
-            globe_rot_lon_deg: self.globe_scene.rotation_lon_deg,
+            incense_progress: (self.zen_scene.incense_progress * 1000.0).round() * 0.001,
+            globe_rot_lon_deg: (self.globe_scene.rotation_lon_deg * 1000.0).round() * 0.001,
+            total_transfer_bytes: self.profile.total_transfer_bytes,
+            total_transfer_count: self.profile.total_transfer_count,
             has_active_animation: self.has_active_scene_animation(),
         }
+    }
+
+    pub fn live_metrics_snapshot(&self) -> LiveMetricsSnapshot {
+        self.live_metrics()
     }
 
     pub fn tick(
@@ -1775,23 +1808,64 @@ impl FabushiClientState {
         self.render_result(effects)
     }
 
+    fn extract_custom_dharma_title(text: &str) -> String {
+        let head: String = text.chars().take(120).collect();
+        if let Some(start) = head.find('《') {
+            let rest = &head[start + '《'.len_utf8()..];
+            if let Some(end) = rest.find('》') {
+                let inner = rest[..end].trim();
+                if !inner.is_empty() && inner.chars().count() <= 32 {
+                    return inner.to_string();
+                }
+            }
+        }
+        let first_line = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or(text);
+        let mut chars = first_line.chars();
+        let snippet: String = chars.by_ref().take(24).collect();
+        let trimmed = snippet
+            .trim_matches(|c: char| matches!(c, '《' | '》' | '「' | '」' | '【' | '】' | '"' | '\''))
+            .trim();
+        if trimmed.is_empty() {
+            "法布施".to_string()
+        } else if chars.next().is_some() {
+            format!("{trimmed}…")
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn cap_preview_text(text: &str, max_chars: usize) -> String {
+        let mut chars = text.chars();
+        let head: String = chars.by_ref().take(max_chars).collect();
+        if chars.next().is_some() {
+            format!("{head}…")
+        } else {
+            head
+        }
+    }
+
     fn start_dharma_transfer(&mut self, effects: &mut Vec<HttpActionEffect>) {
         let text = self.composer_text.trim().to_string();
         if !text.is_empty() {
             let is_url = text.starts_with("http://") || text.starts_with("https://");
             let kind = if is_url { "链接" } else { "文本" };
             let title = if is_url {
-                text.clone()
+                Self::cap_preview_text(&text, 60)
             } else {
-                "法布施".to_string()
+                Self::extract_custom_dharma_title(&text)
             };
             let text_bytes = text.len().max(256) as u64;
             let text_chars = text.chars().count();
+            let preview_text = Self::cap_preview_text(&text, 4096);
             self.selected_content = Some(SelectedDharmaContent {
                 kind: kind.to_string(),
                 title,
                 subtitle: format!("{text_chars} 字 · {}", format_file_size(text.len() as u64)),
-                preview_text: text.clone(),
+                preview_text,
                 source_url: if is_url { Some(text) } else { None },
                 size_bytes: text_bytes,
             });
@@ -2128,6 +2202,33 @@ impl FabushiClientState {
             ),
             AppTab::Profile => Vec::new(),
         }
+    }
+
+    pub fn render_home_frame_lite(&self, width: f64, height: f64) -> Option<HomeFrameLite> {
+        if self.active_tab != AppTab::Home {
+            return None;
+        }
+        render_home_frame_lite(
+            &self.globe_scene,
+            width,
+            height,
+            self.now_ms,
+            self.home_render_mode == RenderMode::ThreeD && self.can_use_3d(),
+        )
+    }
+
+    pub fn render_zen_frame_lite(&self, width: f64, height: f64) -> Option<ZenFrameLite> {
+        if self.active_tab != AppTab::ZenRoom {
+            return None;
+        }
+        render_zen_frame_lite(
+            &self.zen_scene,
+            width,
+            height,
+            self.zen_render_mode == RenderMode::ThreeD && self.can_use_3d(),
+            !self.zen_scene.is_burning,
+            self.locked_practice.as_ref().map(|p| p.title.as_str()),
+        )
     }
 
     pub fn snapshot(&self) -> ViewModelSnapshot {
@@ -2607,5 +2708,50 @@ mod tests {
                 ..
             } if content_title == "僧伽吒经"
         )));
+    }
+
+    #[test]
+    fn composer_custom_text_extracts_book_title_and_caps_preview() {
+        let mut st = FabushiClientState::new(10_000.0);
+        st.dispatch(UiCommand::ActivateDharmaMode);
+        let long_sutra = format!("《僧伽吒经》卷第一\n如是我闻：{}", "南无佛".repeat(2500));
+        let expected_bytes = long_sutra.len() as u64;
+        st.dispatch(UiCommand::SetComposerText { text: long_sutra });
+        let started = st.dispatch(UiCommand::SubmitComposer);
+        assert!(started.snapshot.is_transferring);
+        assert_eq!(started.snapshot.current_sending_scripture, "僧伽吒经");
+        let sel = started.snapshot.selected_content.expect("selected_content");
+        assert_eq!(sel.title, "僧伽吒经");
+        assert_eq!(sel.size_bytes, expected_bytes);
+        assert!(sel.preview_text.chars().count() <= 4097);
+    }
+
+    #[test]
+    fn tick_logic_only_and_live_metrics_snapshot_are_compact_and_skip_visual_work() {
+        let mut st = FabushiClientState::new(10_000.0);
+        st.dispatch(UiCommand::ActivateDharmaMode);
+        st.dispatch(UiCommand::ToggleLooping);
+        st.dispatch(UiCommand::SelectDharmaSutra {
+            title: "心经".into(),
+        });
+        st.dispatch(UiCommand::SubmitComposer);
+
+        let rot_before = st.globe_scene.rotation_lon_deg;
+        let effects = st.tick_logic_only(1700.0, 11_700.0, 420.0, 780.0, false);
+        assert!(effects.is_empty());
+        assert_eq!(st.global_sent_count, 1);
+        assert!(
+            (st.globe_scene.rotation_lon_deg - rot_before).abs() < 1e-9,
+            "logic-only hidden tick must skip visual globe rotation advance"
+        );
+
+        let full_json = serde_json::to_string(&st.snapshot()).unwrap();
+        let live_json = serde_json::to_string(&st.live_metrics_snapshot()).unwrap();
+        assert!(
+            live_json.len() * 40 < full_json.len(),
+            "live_metrics_snapshot should be >40x smaller than full snapshot: live={}B vs full={}B",
+            live_json.len(),
+            full_json.len()
+        );
     }
 }

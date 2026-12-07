@@ -140,6 +140,71 @@ pub fn build_fabushi_host_event_js(event: &str, payload: &Value) -> String {
     build_fabushi_host_receive_js(&payload_json)
 }
 
+/// Builds an XSS-safe JS snippet that synchronizes Desktop host visibility & power-save state
+/// (`window.__FABUSHI_HOST_STATE__`), emits the `fabushi.host.v1` `host.visibilityChanged` event,
+/// and dispatches both `CustomEvent('fabushi:hostVisibility')` and legacy `CustomEvent('fabushi:host-visibility')`
+/// for standard web Mini Apps.
+pub fn build_fabushi_host_visibility_js(
+    visible: bool,
+    focused: bool,
+    window_active: bool,
+    occluded: bool,
+    power_mode: &str,
+) -> String {
+    let payload = json!({
+        "visible": visible,
+        "focused": focused,
+        "windowActive": window_active,
+        "occluded": occluded,
+        "powerMode": power_mode,
+    });
+    let envelope = json!({
+        "protocol": FABUSHI_HOST_PROTOCOL_V1,
+        "event": "host.visibilityChanged",
+        "payload": payload,
+    });
+    let envelope_lit =
+        encode_js_string_literal(&serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()));
+    format!(
+        "(function(){{try{{var msg=JSON.parse({envelope_lit});var st=msg.payload||{{}};window.__FABUSHI_HOST_STATE__=Object.assign(window.__FABUSHI_HOST_STATE__||{{}},st);var handled=false;if(typeof window.__fabushiHostReceive==='function'){{window.__fabushiHostReceive(msg);handled=true;}}if(typeof window.__FABUSHI_HOST_ON_MESSAGE__==='function'){{window.__FABUSHI_HOST_ON_MESSAGE__(msg);handled=true;}}if(!handled&&typeof window.dispatchEvent==='function'){{try{{window.dispatchEvent(new CustomEvent('fabushi:hostMessage',{{detail:msg}}));}}catch(_e){{}}}}if(typeof window.dispatchEvent==='function'){{try{{window.dispatchEvent(new CustomEvent('fabushi:hostVisibility',{{detail:st}}));}}catch(_e2){{}}try{{window.dispatchEvent(new CustomEvent('fabushi:host-visibility',{{detail:st}}));}}catch(_e3){{}}}}}}catch(_){{}}}})();"
+    )
+}
+
+/// Zero-bridge deep DOM blur snippet (blurs `document.activeElement`, open shadow DOM roots,
+/// and same-origin iframes without touching any host bridge globals — safe for isolated
+/// `hostedUrl` third-party websites and general browser tabs).
+pub const fn build_dom_only_blur_js() -> &'static str {
+    "(function(){try{var blurDoc=function(doc){try{var el=doc&&doc.activeElement;var depth=0;while(el&&depth<8){depth++;if(el.shadowRoot&&el.shadowRoot.activeElement){el=el.shadowRoot.activeElement;continue;}if(el.tagName==='IFRAME'&&el.contentDocument){blurDoc(el.contentDocument);}break;}if(el&&el!==doc.body&&el!==doc.documentElement&&typeof el.blur==='function'){el.blur();}}catch(_b){}};blurDoc(document);}catch(_){}})();"
+}
+
+/// Builds an XSS-safe JS snippet that notifies a Mini App of host keyboard focus changes
+/// (`host.focusChanged` + `CustomEvent('fabushi:hostFocus')` + `window.__FABUSHI_HOST_STATE__.focused`).
+///
+/// When `focused == false`, synchronously blurs `document.activeElement` (including open shadow DOM
+/// roots and same-origin iframes) so in-page input fields never retain stale DOM focus or trigger
+/// programmatic `.focus()` steals while the user types in the Desktop chat composer.
+pub fn build_fabushi_host_focus_js(focused: bool, reason: &str) -> String {
+    let payload = json!({
+        "focused": focused,
+        "reason": reason,
+    });
+    let envelope = json!({
+        "protocol": FABUSHI_HOST_PROTOCOL_V1,
+        "event": "host.focusChanged",
+        "payload": payload,
+    });
+    let envelope_lit =
+        encode_js_string_literal(&serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()));
+    let blur_snippet = if focused {
+        ""
+    } else {
+        "var blurDoc=function(doc){try{var el=doc&&doc.activeElement;var depth=0;while(el&&depth<8){depth++;if(el.shadowRoot&&el.shadowRoot.activeElement){el=el.shadowRoot.activeElement;continue;}if(el.tagName==='IFRAME'&&el.contentDocument){blurDoc(el.contentDocument);}break;}if(el&&el!==doc.body&&el!==doc.documentElement&&typeof el.blur==='function'){el.blur();}}catch(_b){}};blurDoc(document);"
+    };
+    format!(
+        "(function(){{try{{var msg=JSON.parse({envelope_lit});var st=msg.payload||{{}};window.__FABUSHI_HOST_STATE__=Object.assign(window.__FABUSHI_HOST_STATE__||{{}},{{focused:!!st.focused}});{blur_snippet}var handled=false;if(typeof window.__fabushiHostReceive==='function'){{window.__fabushiHostReceive(msg);handled=true;}}if(typeof window.__FABUSHI_HOST_ON_MESSAGE__==='function'){{window.__FABUSHI_HOST_ON_MESSAGE__(msg);handled=true;}}if(!handled&&typeof window.dispatchEvent==='function'){{try{{window.dispatchEvent(new CustomEvent('fabushi:hostMessage',{{detail:msg}}));}}catch(_e){{}}}}if(typeof window.dispatchEvent==='function'){{try{{window.dispatchEvent(new CustomEvent('fabushi:hostFocus',{{detail:st}}));}}catch(_e2){{}}}}}}catch(_){{}}}})();"
+    )
+}
+
 /// NavRail projection item derived from an installed `.fapp`'s `contributions.navRail`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectedNavRailApp {

@@ -2787,27 +2787,33 @@ impl AppShell {
                             let comm_nonce =
                                 (fence.client.next_client_nonce() & (i64::MAX as u64)).max(1);
                             let txt_ui = clean_update.clone();
-                            let _ = weak.update(app, |shell, cx| {
-                                if !fence.is_valid(shell) {
-                                    return;
-                                }
-                                upsert_group_bot_stage_message(
-                                    shell,
-                                    chat_id,
-                                    comm_nonce,
-                                    &bot,
-                                    txt_ui,
-                                    reply_to_ref,
-                                    DeliveryStatus::Read,
-                                    cx,
-                                );
-                            });
+                            let commit_ticket_opt = weak
+                                .update(app, |shell, cx| {
+                                    if !fence.is_valid(shell) {
+                                        return None;
+                                    }
+                                    upsert_group_bot_stage_message(
+                                        shell,
+                                        chat_id,
+                                        comm_nonce,
+                                        &bot,
+                                        txt_ui,
+                                        reply_to_ref,
+                                        DeliveryStatus::Read,
+                                        cx,
+                                    );
+                                    Some(shell.session_sync.enqueue_chat_commit(chat_id))
+                                })
+                                .ok()
+                                .flatten();
                             let runtime_arch = runtime.clone();
                             let fence_arch = fence.clone();
                             let weak_arch = weak.clone();
                             let bot_uid = bot.bot_user_id;
                             app.spawn(async move |app_arch| {
+                                let mut commit_ticket = commit_ticket_opt;
                                 if !fence_arch.preflight_ui(&weak_arch, app_arch).await {
+                                    drop(commit_ticket);
                                     return;
                                 }
                                 let req = ArchiveLocalBotReplyRequest {
@@ -2820,14 +2826,20 @@ impl AppShell {
                                     .spawn({
                                         let f = fence_arch.clone();
                                         async move {
-                                            f.client
+                                            if let Some(ref mut ticket) = commit_ticket {
+                                                ticket.wait_turn().await;
+                                            }
+                                            let res = f
+                                                .client
                                                 .archive_local_bot_reply_with_token(
                                                     &f.token,
                                                     f.client_epoch,
                                                     chat_id as i64,
                                                     &req,
                                                 )
-                                                .await
+                                                .await;
+                                            drop(commit_ticket);
+                                            res
                                         }
                                     })
                                     .await
@@ -3016,15 +3028,34 @@ impl AppShell {
 
                             // Archive each chunk to cloud server in background so history persists & syncs.
                             if !chunk_pairs.is_empty() {
+                                let commit_chain_opt = weak
+                                    .read_with(app, |shell, _| {
+                                        Arc::clone(&shell.session_sync.chat_commit_chain)
+                                    })
+                                    .ok();
+                                let ticketed_chunks: Vec<(
+                                    u64,
+                                    String,
+                                    Option<crate::views::app_shell::shell_state::ChatCommitTicket>,
+                                )> = chunk_pairs
+                                    .into_iter()
+                                    .map(|(nonce, chunk_txt)| {
+                                        let ticket = commit_chain_opt
+                                            .as_ref()
+                                            .map(|c| c.enqueue(chat_id));
+                                        (nonce, chunk_txt, ticket)
+                                    })
+                                    .collect();
                                 let runtime_arch = runtime.clone();
                                 let fence_arch = fence.clone();
                                 let weak_arch = weak.clone();
                                 let bot_uid = bot.bot_user_id;
                                 app.spawn(async move |app_arch| {
-                                    for (idx, (nonce, chunk_txt)) in
-                                        chunk_pairs.into_iter().enumerate()
+                                    for (idx, (nonce, chunk_txt, mut commit_ticket)) in
+                                        ticketed_chunks.into_iter().enumerate()
                                     {
                                         if !fence_arch.preflight_ui(&weak_arch, app_arch).await {
+                                            drop(commit_ticket);
                                             return;
                                         }
                                         let req = ArchiveLocalBotReplyRequest {
@@ -3041,14 +3072,20 @@ impl AppShell {
                                             .spawn({
                                                 let f = fence_arch.clone();
                                                 async move {
-                                                    f.client
+                                                    if let Some(ref mut ticket) = commit_ticket {
+                                                        ticket.wait_turn().await;
+                                                    }
+                                                    let res = f
+                                                        .client
                                                         .archive_local_bot_reply_with_token(
                                                             &f.token,
                                                             f.client_epoch,
                                                             chat_id as i64,
                                                             &req,
                                                         )
-                                                        .await
+                                                        .await;
+                                                    drop(commit_ticket);
+                                                    res
                                                 }
                                             })
                                             .await

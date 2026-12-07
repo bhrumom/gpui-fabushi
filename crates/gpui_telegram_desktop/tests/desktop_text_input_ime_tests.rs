@@ -600,9 +600,19 @@ fn body_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp(cx
         );
     });
 
-    // 4. Clicking back on Composer clears stale claims and restores Composer focus + caret.
+    // 4. Clicking back on Composer yields MiniApp keyboard focus (`native_keyboard_focused = false`),
+    //    clears stale claims, restores Composer focus + caret, and keeps typing in Composer even
+    //    when the SidePanel MiniApp stays open & live.
     shell.update(cx, |s, cx| {
-        s.clear_embedded_miniapp_focus_claims(cx);
+        s.yield_embedded_miniapp_focus_to_host("host_mouse_down", cx);
+        assert!(
+            !side_wv.read(cx).native_keyboard_focused,
+            "Yielding focus back to host must clear native_keyboard_focused on SidePanel MiniApp"
+        );
+        assert!(
+            !s.should_native_webview_own_keyboard(cx),
+            "Unfocused SidePanel MiniApp must NOT own keyboard even before Composer sets is_input_focused"
+        );
         s.composer.update(cx, |c, ccx| {
             c.is_input_focused = true;
             ccx.notify();
@@ -610,6 +620,27 @@ fn body_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp(cx
         s.sync_compose_state_to_composer(false, cx);
         assert!(s.composer.read(cx).is_input_focused);
         assert!(!s.should_native_webview_own_keyboard(cx));
+
+        // Typing & CJK IME into Composer after returning from MiniApp stays strictly in Composer.
+        s.update_ime_marked_text("fabushi", cx);
+        assert_eq!(s.composer.read(cx).ime_machine.preedit_text(), Some("fabushi"));
+        s.insert_committed_text("法布施", cx);
+        assert!(s.composer.read(cx).text().contains("法布施"));
+        assert!(s.composer.read(cx).is_input_focused);
+        assert!(!side_wv.read(cx).native_keyboard_focused);
+        assert!(!s.should_native_webview_own_keyboard(cx));
+
+        // Window deactivation transitions idle SidePanel MiniApp to Suspended & reactivates cleanly.
+        s.sync_miniapps_window_active(false, cx);
+        assert_eq!(
+            side_wv.read(cx).host_power_mode,
+            gpui_telegram_desktop::components::bots::bot_attach_web_view::MiniAppHostPowerMode::Suspended
+        );
+        s.sync_miniapps_window_active(true, cx);
+        assert_eq!(
+            side_wv.read(cx).host_power_mode,
+            gpui_telegram_desktop::components::bots::bot_attach_web_view::MiniAppHostPowerMode::Active
+        );
     });
 
     // 5. FloatingWindow MiniApp bound to active chat must likewise allow Composer focus & two-way handoff.
@@ -655,7 +686,13 @@ fn body_composer_focus_and_caret_with_embedded_sidepanel_and_floating_miniapp(cx
     });
     shell.update(cx, |s, cx| {
         assert!(!s.composer.read(cx).is_input_focused);
+        assert!(float_wv.read(cx).native_keyboard_focused);
         assert!(s.should_native_webview_own_keyboard(cx));
+
+        // Returning focus to Composer yields FloatingWindow MiniApp immediately.
+        s.yield_embedded_miniapp_focus_to_host("host_mouse_down", cx);
+        assert!(!float_wv.read(cx).native_keyboard_focused);
+        assert!(!s.should_native_webview_own_keyboard(cx));
     });
 
     // 6. Legacy fullscreen ModalSheet MiniApp MUST still block Composer focus.

@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.12.1",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.12.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复内嵌小程序输入框抢占聊天输入框焦点的问题：在 macOS 原生 WKWebView 层实施显式点击授权门控（`GPUIWKWebView` 拦截后台 JS `.focus()`、异步 WebKit IPC 与 Tab 循环抢焦点并支持深度失焦 Shadow DOM / 同源 iframe），同时在小程序侧消除 1.6 秒国家跳变触发的 `ui_revision` 重建与 `inp.focus()`，确保激活小程序输入框后点回聊天输入框打字绝不跳回小程序。",
+            "彻底修复 AI 流式对话消息错位及最后一句内容与最终回复不一致的问题：修复服务端流式阶段说明（Commentary）与最终回答槽位倒挂、为 1:1 对话新增并发轮次围栏（`DmBotTurnFence`）与空刷新防自旋保护；桌面端新增按对话 FIFO 异步提交链（`ChatCommitChain`）、双向已确认消息 ID 排序与 `pending_local_bot_nonces` 历史重载保序，并修复 Codex SSE 多项阶段串扰与侧边栏折叠步骤预览显示。",
+            "修复全球法布施小程序手动输入自定义经文时状态栏误显示通用「正在发送《法布施》」的问题：自动提取《经名》或首行标题并上限裁剪预览文本，同时新增旗舰 `.fapp` 同版本 `integrity.sha256` 变更自动热刷新机制，现有用户升级后无需重装即可立享最新优化包。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面完成小程序 ~100 倍级性能与能耗深度优化：推出超轻量 `fabushi_wasm_tick_lite` 快速通道（非聚焦活跃状态 WASM JSON 吞吐较旧版 30fps 降低 669 倍、较 v2.11.2 再降 25.8 倍，空闲/隐藏/切窗即降至 0 Hz / 0 唤醒）；以零三角函数预计算 LUT 球面渲染与预烘焙精灵图彻底替代每帧上千次 `drawImage` 切片及软件模糊，移除全部 `backdrop-filter` / `ctx.filter` / `requestAnimationFrame` / `setInterval`，并打通桌面端与小程序 `host.visibilityChanged` / `host.focusChanged` 零轮询电源状态联动与 12 秒被动截图节流。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed embedded Mini-App inputs stealing keyboard focus back from the chat composer: enforced explicit click-gated `NSWindow.firstResponder` authorization and `resignFirstResponder` handling on macOS `GPUIWKWebView` (blocking programmatic JS `.focus()`, async WebKit IPC, and Tab steals while deep-blurring shadow DOM and same-origin iframes on host click), and eliminated the 1.6s country-hop `ui_revision` HUD rebuild + `inp.focus()` trigger inside the Mini-App.",
+            "Fixed misordered chat messages and stale/inverted final message content: fixed server streaming commentary vs. final-answer slot inversion in `flush_streamed_bot_message`, added 1:1 `DmBotTurnFence` preemption & empty-flush spin prevention, wired per-chat FIFO `ChatCommitChain` submission ordering, bidirectional confirmed `server_id` reconciliation, and `pending_local_bot_nonces` history preservation on Desktop, and fixed Codex SSE item-phase bleed and folded-step sidebar previews.",
+            "Fixed custom manual scripture inputs in the Global Dharma Mini-App displaying generic `法布施` titles (now extracts `《Title》`/first line with bounded preview) and added automatic same-version flagship `.fapp` refresh on `integrity.sha256` changes so existing installations upgrade seamlessly."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Delivered a ~100x+ Mini-App performance and energy overhaul: introduced the ultra-lean `fabushi_wasm_tick_lite` fast path (cutting unfocused active WASM JSON by 669x vs. legacy 30fps and 25.8x vs. v2.11.2, dropping to 0 Hz / 0 wakeups when idle, hidden, or unfocused), replaced per-frame multi-slice globe `drawImage` + software blurs with a zero-trig precomputed LUT sphere renderer and pre-baked sprites, removed all `backdrop-filter`, `ctx.filter`, `requestAnimationFrame`, and `setInterval` loops, and synchronized Desktop<->Mini-App transition-only `host.visibilityChanged` / `host.focusChanged` power states with 12s passive snapshot throttling."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.12.0",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.12.0",

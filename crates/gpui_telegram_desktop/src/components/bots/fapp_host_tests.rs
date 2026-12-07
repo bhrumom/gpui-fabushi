@@ -2279,3 +2279,78 @@ fn fapp_miniapp_publish_studio_modal_state_and_scanner() {
         );
     }
 }
+
+#[test]
+fn ensure_flagship_installed_refreshes_same_version_when_integrity_sha256_changes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open");
+
+    // 1. Simulate a pre-v2.11.3 user who already has flagship v1.4.0 installed with an older
+    //    `ui/web/app.js` payload (valid signed v1.4.0, external app.js present, different integrity.sha256).
+    let (sk, vk) = generate_ed25519_keypair().expect("generate keypair");
+    host.add_trusted_public_key("test-stale-flagship-key", &bytes_to_hex(vk.as_bytes()))
+        .expect("add trusted key");
+
+    let mut stale_manifest: fabushi_harness::apps::FabushiAppManifestV1 =
+        serde_json::from_str(fabushi_miniapp::flagship_fapp::flagship_manifest_json())
+            .expect("parse flagship manifest");
+    stale_manifest.author.public_key_id = Some("test-stale-flagship-key".to_string());
+    let mut builder = FappPackageBuilder::new(stale_manifest).expect("new builder");
+    for (path, bytes) in fabushi_miniapp::flagship_fapp::flagship_payload_files() {
+        if path == "manifest.json" {
+            continue;
+        }
+        if path == "ui/web/app.js" {
+            builder
+                .add_file(&path, b"/* stale v1.4.0 app.js before optimization */".to_vec())
+                .expect("add stale app.js");
+        } else {
+            builder.add_file(&path, bytes).expect("add payload file");
+        }
+    }
+    let stale_bytes = builder
+        .build_signed(&sk, "test-stale-flagship-key")
+        .expect("sign stale flagship");
+    let DesktopFappInstallResult::Installed(stale_outcome) = host
+        .install_package_with_gate(&stale_bytes, true)
+        .expect("install stale flagship")
+    else {
+        panic!("expected Installed outcome for initial stale flagship");
+    };
+    let expected_bundled_integrity = DesktopFappHost::bundled_flagship_integrity_sha256();
+    assert_eq!(
+        stale_outcome.record.version,
+        fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION
+    );
+    assert_ne!(
+        stale_outcome.record.integrity_sha256, expected_bundled_integrity,
+        "stale v1.4.0 package must have a distinct integrity_sha256 digest"
+    );
+    assert!(
+        host.resolve_fabushi_app_uri("fabushi-app://com.fabushi.global-dharma/ui/web/app.js")
+            .is_ok(),
+        "stale v1.4.0 already has ui/web/app.js so refresh must trigger via integrity_sha256 mismatch"
+    );
+
+    // 2. Startup ensure_flagship_installed() must detect the integrity_sha256 delta and
+    //    transparently refresh to the bundled flagship package.
+    let refreshed = host
+        .ensure_flagship_installed()
+        .expect("ensure_flagship_installed should refresh stale v1.4.0");
+    assert_eq!(refreshed.integrity_sha256, expected_bundled_integrity);
+    let refreshed_js = host
+        .resolve_fabushi_app_uri("fabushi-app://com.fabushi.global-dharma/ui/web/app.js")
+        .expect("resolve refreshed app.js");
+    assert_ne!(
+        refreshed_js.bytes,
+        b"/* stale v1.4.0 app.js before optimization */"
+    );
+
+    // 3. Subsequent ensure_flagship_installed() is an idempotent fast-path no-op (no reinstall).
+    let second = host
+        .ensure_flagship_installed()
+        .expect("second ensure_flagship_installed");
+    assert_eq!(second.integrity_sha256, expected_bundled_integrity);
+    assert_eq!(second.active_slot, refreshed.active_slot);
+    assert_eq!(second.installed_at_ms, refreshed.installed_at_ms);
+}

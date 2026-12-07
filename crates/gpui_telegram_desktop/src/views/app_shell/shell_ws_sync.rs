@@ -298,9 +298,11 @@ impl AppShell {
                 ..Default::default()
             };
             let sent_msg_id = msg_id;
+            let mut commit_ticket = self.session_sync.enqueue_chat_commit(active_chat_id);
 
             cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
                 if !fence.preflight_ui(&weak_shell, app).await {
+                    drop(commit_ticket);
                     return;
                 }
                 if !floating_live_backends.is_empty() {
@@ -334,10 +336,20 @@ impl AppShell {
                         http_req.floating_tabs_context = Some(merged);
                     }
                 }
+                let commit_ticket = fence
+                    .client
+                    .runtime()
+                    .spawn(async move {
+                        commit_ticket.wait_turn().await;
+                        commit_ticket
+                    })
+                    .await
+                    .ok();
                 let res = fence
                     .client
                     .send_message_durable_with_token(&fence.token, fence.client_epoch, http_req)
                     .await;
+                drop(commit_ticket);
                 let is_e2ee_chat = weak_shell
                     .read_with(app, |shell, _| shell.is_e2ee_chat(active_chat_id))
                     .unwrap_or(false);
@@ -785,36 +797,45 @@ impl AppShell {
         self.client
             .local_store
             .remap_local_message_anchor(chat_id, local_id, server_id);
-        self.sidebar.update(cx, |sb, sb_cx| {
-            if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id) {
-                d.delivery_status = match min_status {
-                    DeliveryStatus::Read => DialogDeliveryStatus::Read,
-                    DeliveryStatus::Failed => DialogDeliveryStatus::Failed,
-                    DeliveryStatus::Sending => DialogDeliveryStatus::Sending,
-                    DeliveryStatus::Sent => DialogDeliveryStatus::Sent,
-                };
+        let confirmed_meta = {
+            let st = self.stage.read(cx);
+            let target_id = if server_id > 0 { server_id } else { local_id };
+            let found = if st.active_chat_id == Some(chat_id) {
+                st.messages.iter().find(|m| m.id == target_id)
+            } else {
+                None
             }
-            sb_cx.notify();
-        });
-        if server_id > 0 {
-            let confirmed_text_and_sender = {
-                let st = self.stage.read(cx);
-                let found = if st.active_chat_id == Some(chat_id) {
-                    st.messages.iter().find(|m| m.id == server_id)
-                } else {
-                    None
-                }
-                .or_else(|| {
-                    st.chat_histories
-                        .get(&chat_id)
-                        .and_then(|h| h.iter().find(|m| m.id == server_id))
-                });
-                found.and_then(|m| match &m.content {
-                    MessageContent::Text { text, .. } => Some((m.sender_id, text.clone())),
+            .or_else(|| {
+                st.chat_histories
+                    .get(&chat_id)
+                    .and_then(|h| h.iter().find(|m| m.id == target_id))
+            });
+            let is_latest = st.is_latest_message_in_chat(chat_id, target_id);
+            found.map(|m| {
+                let text_opt = match &m.content {
+                    MessageContent::Text { text, .. } => Some(text.clone()),
                     _ => None,
-                })
-            };
-            if let Some((sender_id, text)) = confirmed_text_and_sender {
+                };
+                (m.sender_id, m.is_outgoing(), is_latest, text_opt)
+            })
+        };
+        let msg_is_outgoing = confirmed_meta.as_ref().map_or(true, |(_, out, _, _)| *out);
+        let msg_is_latest = confirmed_meta.as_ref().map_or(true, |(_, _, lat, _)| *lat);
+        if msg_is_outgoing && msg_is_latest {
+            self.sidebar.update(cx, |sb, sb_cx| {
+                if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                    d.delivery_status = match min_status {
+                        DeliveryStatus::Read => DialogDeliveryStatus::Read,
+                        DeliveryStatus::Failed => DialogDeliveryStatus::Failed,
+                        DeliveryStatus::Sending => DialogDeliveryStatus::Sending,
+                        DeliveryStatus::Sent => DialogDeliveryStatus::Sent,
+                    };
+                }
+                sb_cx.notify();
+            });
+        }
+        if server_id > 0 {
+            if let Some((sender_id, is_out, is_latest, Some(text))) = confirmed_meta {
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 self.client.local_store.upsert_cached_historical_message(
                     chat_id,
@@ -825,7 +846,7 @@ impl AppShell {
                         content: None,
                         date: Some(now_ms),
                         reply_to: None,
-                        is_outgoing: Some(true),
+                        is_outgoing: Some(is_out),
                         reply_to_info: None,
                         reactions: Vec::new(),
                         ttl_seconds: None,
@@ -835,12 +856,14 @@ impl AppShell {
                         ..Default::default()
                     },
                 );
-                self.client.local_store.update_cached_dialog_preview(
-                    chat_id,
-                    super::shell_pts_updates::format_sidebar_preview(&text),
-                    now_ms,
-                    None,
-                );
+                if is_latest {
+                    self.client.local_store.update_cached_dialog_preview(
+                        chat_id,
+                        super::shell_pts_updates::format_sidebar_preview(&text),
+                        now_ms,
+                        None,
+                    );
+                }
             }
             if let Some(queued) = self.session_sync.pending_nonce_reactions.remove(&local_id) {
                 for (emoji, is_added) in queued {

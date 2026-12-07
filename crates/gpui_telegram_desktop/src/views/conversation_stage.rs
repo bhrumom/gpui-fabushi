@@ -1063,6 +1063,11 @@ pub struct ConversationStage {
     /// browser takeover / QR / captcha / vault / connector assist cards, plan cards,
     /// compaction markers, local dividers): `local_msg_id -> (anchor_remote_msg_id, created_at_ms)`.
     pub local_message_anchors: std::collections::HashMap<u64, (u64, i64)>,
+    /// Client-nonce IDs of in-flight local Fabushi bot messages (streaming or finalized locally,
+    /// not yet promoted to an authoritative server `message_id`). Preserved alongside
+    /// `DeliveryStatus::Sending` outgoing drafts during history reconciliation so mid-turn
+    /// history fetches never drop or reorder them relative to pending user messages.
+    pub pending_local_bot_nonces: std::collections::HashSet<u64>,
     /// `BrowserLivePreview` card IDs hydrated from SQLite from a previous app session.
     /// Kept visually intact, but never reused/overwritten by new live browser sessions
     /// that happen to share the deterministic `local_chat_{chat}_bot_{bot}` `session_id`.
@@ -1344,6 +1349,7 @@ impl ConversationStage {
             ttl_submenu_open: false,
             chat_histories: std::collections::HashMap::new(),
             local_message_anchors: std::collections::HashMap::new(),
+            pending_local_bot_nonces: std::collections::HashSet::new(),
             hydrated_stale_browser_card_ids: std::collections::HashSet::new(),
             chat_pinned_messages: std::collections::HashMap::new(),
             chat_pinned_entries: std::collections::HashMap::new(),
@@ -1658,6 +1664,25 @@ impl ConversationStage {
         self.chat_histories
             .get(&chat_id)
             .is_some_and(|hist| hist.iter().any(|m| m.id == msg_id))
+    }
+
+    /// Returns `true` if `msg_id` is currently the last non-local message in `chat_id`
+    /// (ensuring finalized bot answers never overwrite an earlier slot above newer bubbles).
+    pub fn is_latest_message_in_chat(&self, chat_id: u64, msg_id: u64) -> bool {
+        let last_non_local = |list: &[MessageItemModel]| -> Option<u64> {
+            list.iter()
+                .rev()
+                .find(|m| !m.is_local_only())
+                .map(|m| m.id)
+        };
+        if self.active_chat_id == Some(chat_id) {
+            last_non_local(&self.messages) == Some(msg_id)
+        } else {
+            self.chat_histories
+                .get(&chat_id)
+                .and_then(|h| last_non_local(h))
+                == Some(msg_id)
+        }
     }
 
     /// Ensures a lightweight ~60fps GPUI timer is running while [`LineReveal`] has unrevealed
@@ -2948,6 +2973,9 @@ impl ConversationStage {
         text: String,
         is_streaming: bool,
     ) {
+        if msg_id >= 1_000_000_000_000 {
+            self.pending_local_bot_nonces.insert(msg_id);
+        }
         let msg_key = format!("chat:{chat_id}:msg:{msg_id}");
         if is_streaming {
             if self.active_chat_id == Some(chat_id) && !self.reduced_motion {
@@ -3854,6 +3882,7 @@ impl ConversationStage {
         self.active_fabushi_bot = None;
         self.chat_histories.clear();
         self.local_message_anchors.clear();
+        self.pending_local_bot_nonces.clear();
         self.hydrated_stale_browser_card_ids.clear();
         self.chat_pinned_messages.clear();
         self.chat_pinned_entries.clear();

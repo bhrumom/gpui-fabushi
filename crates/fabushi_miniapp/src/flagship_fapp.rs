@@ -521,4 +521,62 @@ mod tests {
         bad_abs.insert("/etc/passwd".to_string(), b"nope".to_vec());
         assert!(pack_deterministic_zip(&bad_abs).is_err());
     }
+
+    #[test]
+    fn flagship_web_bundle_enforces_low_power_and_focus_hygiene_invariants() {
+        let files = flagship_payload_files();
+        let index_html = std::str::from_utf8(&files["ui/web/index.html"]).expect("utf8 index");
+        let app_js = std::str::from_utf8(&files["ui/web/app.js"]).expect("utf8 app.js");
+        let wasm_bytes = &files["logic/plugin.wasm"];
+
+        assert!(
+            wasm_bytes.starts_with(b"\0asm\x01\0\0\0"),
+            "logic/plugin.wasm must have valid WASM magic header"
+        );
+        for export_name in [
+            "fabushi_wasm_tick_frame",
+            "fabushi_wasm_tick_lite",
+            "fabushi_wasm_snapshot",
+            "fabushi_wasm_set_composer_text",
+            "fabushi_wasm_drag_scene",
+        ] {
+            assert!(
+                wasm_bytes
+                    .windows(export_name.len())
+                    .any(|w| w == export_name.as_bytes()),
+                "logic/plugin.wasm must export {export_name}"
+            );
+        }
+
+        for forbidden in ["backdrop-filter", "ctx.filter", "requestAnimationFrame", "setInterval"] {
+            assert!(
+                !index_html.contains(forbidden) && !app_js.contains(forbidden),
+                "flagship web bundle must not regress power-hungry primitive `{forbidden}`"
+            );
+        }
+
+        for required in [
+            "host.visibilityChanged",
+            "host.focusChanged",
+            "fabushi:hostVisibility",
+            "fabushi:host-visibility",
+            "fabushi:hostFocus",
+            "__FABUSHI_HOST_STATE__",
+            "__FABUSHI_HOST_LIFECYCLE__",
+            "canRestoreMiniAppFocus",
+            "blurActiveMiniAppInput",
+            "withFocusRestoreSuppressed",
+            "fabushi_wasm_tick_lite",
+            "fabushi_wasm_set_composer_text",
+            "fabushi_wasm_drag_scene",
+            "ensureGlobeLut",
+            "getPerfStats",
+            "getSchedulerState",
+        ] {
+            assert!(
+                app_js.contains(required),
+                "flagship ui/web/app.js missing required perf/focus hook `{required}`"
+            );
+        }
+    }
 }

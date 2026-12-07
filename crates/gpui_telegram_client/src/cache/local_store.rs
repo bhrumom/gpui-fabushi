@@ -1717,7 +1717,12 @@ impl LocalStore {
             {
                 *existing = msg;
             } else {
-                entry.messages.push(msg);
+                let insert_pos = entry
+                    .messages
+                    .iter()
+                    .position(|m| m.message_id > msg.message_id)
+                    .unwrap_or(entry.messages.len());
+                entry.messages.insert(insert_pos, msg);
                 if entry.messages.len() > MAX_CACHED_HISTORY_MESSAGES_PER_CHAT {
                     let drop_n = entry.messages.len() - MAX_CACHED_HISTORY_MESSAGES_PER_CHAT;
                     entry.messages.drain(0..drop_n);
@@ -2688,5 +2693,24 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(101, "Alpha"), (102, "宝典"), (103, "Gamma")]
         );
+    }
+
+    #[test]
+    fn upsert_cached_historical_message_maintains_ascending_message_id_order() {
+        let store = LocalStore::new();
+        for (mid, txt) in [(102u64, "final"), (100u64, "user"), (101u64, "commentary")] {
+            store.upsert_cached_historical_message(
+                42,
+                crate::net::HistoricalMessage {
+                    message_id: mid,
+                    sender_id: 1,
+                    text: txt.to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        let snap = store.get_cached_chat_history(42).expect("cached history");
+        let ids: Vec<u64> = snap.messages.iter().map(|m| m.message_id).collect();
+        assert_eq!(ids, vec![100, 101, 102]);
     }
 }

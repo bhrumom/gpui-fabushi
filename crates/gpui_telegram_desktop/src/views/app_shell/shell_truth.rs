@@ -2287,7 +2287,8 @@ pub fn apply_authoritative_chat_history_with_locals(
     let mut seen_sending_ids: HashSet<u64> = HashSet::new();
     for prev in active_snapshot.iter().chain(hist_snapshot.iter()) {
         if !prev.is_local_only()
-            && prev.delivery_status == DeliveryStatus::Sending
+            && (prev.delivery_status == DeliveryStatus::Sending
+                || stage.pending_local_bot_nonces.contains(&prev.id))
             && seen_sending_ids.insert(prev.id)
         {
             sending_messages.push(prev.clone());
@@ -2861,6 +2862,58 @@ mod reconcile_perf_tests {
             "expected >=100x algorithmic speedup for indexed reconcile, got {speedup:.1}x (legacy={}us vs indexed={}us)",
             legacy_ns / 1_000,
             indexed_ns / 1_000
+        );
+    }
+
+    #[test]
+    fn apply_authoritative_chat_history_preserves_pending_local_bot_nonces_after_sending_user_msg() {
+        let mut stage = ConversationStage::new();
+        stage.active_chat_id = Some(42);
+        let nonce_user = 1_733_555_000_010u64;
+        let nonce_comm = 1_733_555_000_011u64;
+        let nonce_final = 1_733_555_000_012u64;
+
+        stage.messages = vec![
+            make_server_msg(1),
+            make_sending_msg(nonce_user),
+        ];
+        stage.upsert_streaming_bot_message(
+            42,
+            nonce_comm,
+            9001,
+            "Fabushi",
+            "FA",
+            0x10B981,
+            "12:01",
+            "正在检查状态...".to_string(),
+        );
+        stage.finalize_streaming_bot_message(
+            42,
+            nonce_final,
+            9001,
+            "Fabushi",
+            "FA",
+            0x10B981,
+            "12:01",
+            "最终回复内容".to_string(),
+        );
+        assert!(stage.pending_local_bot_nonces.contains(&nonce_comm));
+        assert!(stage.pending_local_bot_nonces.contains(&nonce_final));
+
+        // Mid-turn authoritative history fetch returns older server messages [1, 2]
+        apply_authoritative_chat_history_with_locals(
+            &mut stage,
+            42,
+            vec![make_server_msg(1), make_server_msg(2)],
+            &HashSet::new(),
+            &[],
+        );
+
+        let ids: Vec<u64> = stage.messages.iter().map(|m| m.id).collect();
+        assert_eq!(
+            ids,
+            vec![1, 2, nonce_user, nonce_comm, nonce_final],
+            "history reload must keep [sending user, pending bot commentary, pending bot final] in exact order"
         );
     }
 }

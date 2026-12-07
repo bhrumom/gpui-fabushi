@@ -4951,7 +4951,7 @@ impl AppShell {
                             && matches!(
                                 &fw.content,
                                 FloatingTabContent::MiniApp(tab)
-                                    if tab.webview.read(cx).allows_native_webview_keyboard_focus()
+                                    if tab.webview.read(cx).has_native_keyboard_focus()
                             )
                     });
                 if floating_miniapp_owns {
@@ -4976,7 +4976,7 @@ impl AppShell {
                     .bot_fusion
                     .side_panel
                     .active_miniapp_tab()
-                    .is_some_and(|tab| tab.webview.read(cx).allows_native_webview_keyboard_focus())
+                    .is_some_and(|tab| tab.webview.read(cx).has_native_keyboard_focus())
             {
                 return true;
             }
@@ -5040,18 +5040,32 @@ impl AppShell {
                 }
             }
         }
-        let mut claimed = false;
+        let mut claimed_entity_id: Option<EntityId> = None;
         for wv in candidates {
             let eligible = {
                 let r = wv.read(cx);
                 r.allows_native_webview_keyboard_focus() && r.has_pending_native_focus_claim()
             };
-            if eligible && wv.update(cx, |w, _| w.take_native_focus_claim()) {
-                claimed = true;
+            if eligible && wv.update(cx, |w, _| w.grant_native_focus_from_claim()) {
+                claimed_entity_id = Some(wv.entity_id());
             }
         }
-        if !claimed {
+        let Some(winner_id) = claimed_entity_id else {
             return false;
+        };
+        // Yield any sibling embedded Mini App so at most one WebView holds keyboard focus at a time.
+        for ov in self.all_miniapp_entities() {
+            if ov.entity_id() != winner_id {
+                let needs_yield = {
+                    let r = ov.read(cx);
+                    r.native_keyboard_focused || r.has_pending_native_focus_claim()
+                };
+                if needs_yield {
+                    ov.update(cx, |w, _| {
+                        let _ = w.yield_native_focus_to_host("peer_miniapp_focused");
+                    });
+                }
+            }
         }
         self.clear_all_ime_preedits(cx);
         self.blur_composer_and_cancel_ime(cx);
@@ -5105,12 +5119,41 @@ impl AppShell {
         true
     }
 
-    /// Clears any stale native focus claim flags on embedded SidePanel/Floating Mini App WebViews
-    /// whenever the user clicks back into GPUI UI so GPUI inputs never get spuriously blurred.
-    pub fn clear_embedded_miniapp_focus_claims(&mut self, cx: &mut Context<Self>) {
+    /// Yields keyboard focus from all embedded SidePanel/Floating Mini App WebViews back to host
+    /// GPUI (blurring DOM `activeElement`, purging queued `BecameFirstResponder` events, revoking
+    /// WebView keyboard focus authorization, and notifying `host.focusChanged { focused: false }`).
+    pub fn yield_embedded_miniapp_focus_to_host(&mut self, reason: &str, cx: &mut Context<Self>) {
         for ov in self.all_miniapp_entities() {
-            if ov.read(cx).has_pending_native_focus_claim() {
-                ov.update(cx, |w, _| w.clear_native_focus_claim());
+            let needs_yield = {
+                let r = ov.read(cx);
+                r.presentation_mode
+                    != crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet
+                    || r.native_keyboard_focused
+                    || r.has_pending_native_focus_claim()
+            };
+            if needs_yield {
+                ov.update(cx, |w, _| {
+                    let _ = w.yield_native_focus_to_host(reason);
+                });
+            }
+        }
+    }
+
+    /// Clears any stale native focus claim flags and yields keyboard focus on embedded
+    /// SidePanel/Floating Mini App WebViews whenever GPUI UI regains focus so GPUI inputs
+    /// (composer/search) never lose focus back to a Mini App.
+    pub fn clear_embedded_miniapp_focus_claims(&mut self, cx: &mut Context<Self>) {
+        self.yield_embedded_miniapp_focus_to_host("host_input_focused", cx);
+    }
+
+    /// Propagates host desktop window activation state (`Window::is_window_active()`) to all live
+    /// Mini App entities so backgrounded/unfocused windows immediately enter power-save mode.
+    pub fn sync_miniapps_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        for ov in self.all_miniapp_entities() {
+            if ov.read(cx).host_window_active != active {
+                ov.update(cx, |w, _| {
+                    let _ = w.set_host_window_active(active);
+                });
             }
         }
     }
@@ -5130,7 +5173,9 @@ impl Render for AppShell {
         if !self.window_activation_observed {
             self.window_activation_observed = true;
             cx.observe_window_activation(window, |this, win, cx| {
-                if win.is_window_active() {
+                let is_active = win.is_window_active();
+                this.sync_miniapps_window_active(is_active, cx);
+                if is_active {
                     crate::components::ui::notify_caret_activity();
                     if this.composer.read(cx).is_input_focused {
                         this.composer.update(cx, |_, ccx| ccx.notify());
@@ -5473,8 +5518,19 @@ impl Render for AppShell {
         {
             self.focus_handle.focus(window);
         }
-        if window.is_window_active() && !self.should_native_webview_own_keyboard(cx) {
-            self.restore_native_host_focus(window);
+        let win_active = window.is_window_active();
+        self.sync_miniapps_window_active(win_active, cx);
+        if !self.should_native_webview_own_keyboard(cx) {
+            let any_stale_embedded_focus = self
+                .all_miniapp_entities()
+                .into_iter()
+                .any(|ov| ov.read(cx).native_keyboard_focused);
+            if any_stale_embedded_focus {
+                self.yield_embedded_miniapp_focus_to_host("host_input_focused", cx);
+            }
+            if win_active {
+                self.restore_native_host_focus(window);
+            }
         }
         self.bot_browser.last_rendered_cdp_surface_focused = cdp_surface_focused;
 
@@ -6461,7 +6517,7 @@ impl Render for AppShell {
             .id("app-shell-authenticated-root")
             .track_focus(&self.focus_handle)
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                this.clear_embedded_miniapp_focus_claims(cx);
+                this.yield_embedded_miniapp_focus_to_host("host_mouse_down", cx);
                 this.restore_native_host_focus(window);
             }))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {

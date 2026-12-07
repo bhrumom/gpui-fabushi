@@ -713,10 +713,17 @@ impl MessageQueueManager {
     }
 
     pub fn register_active_turn(&self, session_id: &str, cancel: Arc<AtomicBool>) {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .active_cancellations
-            .insert(session_id.to_string(), cancel);
+        let prev = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .active_cancellations
+                .insert(session_id.to_string(), cancel)
+        };
+        if let Some(old_flag) = prev {
+            old_flag.store(true, Ordering::SeqCst);
+            self.cancel_notify.notify_waiters();
+            broadcast_cancel_signal();
+        }
     }
 
     pub fn clear_active_turn(&self, session_id: &str) {
@@ -725,6 +732,26 @@ impl MessageQueueManager {
         drop(state);
         self.cancel_notify.notify_waiters();
         broadcast_cancel_signal();
+    }
+
+    pub fn clear_active_turn_if_same(&self, session_id: &str, cancel: &Arc<AtomicBool>) {
+        let removed = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let matches = state
+                .active_cancellations
+                .get(session_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, cancel));
+            if matches {
+                state.active_cancellations.remove(session_id);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.cancel_notify.notify_waiters();
+            broadcast_cancel_signal();
+        }
     }
 
     pub fn cancel_session(&self, session_id: &str) -> bool {
@@ -6673,7 +6700,10 @@ impl HermesEngine {
         impl Drop for ActiveTurnClearGuard {
             fn drop(&mut self) {
                 self.cancel_flag.store(true, Ordering::SeqCst);
-                self.engine.inner.queues.clear_active_turn(&self.session_id);
+                self.engine
+                    .inner
+                    .queues
+                    .clear_active_turn_if_same(&self.session_id, &self.cancel_flag);
             }
         }
 
@@ -6952,7 +6982,10 @@ impl HermesEngine {
                 .await;
             }
 
-            engine.inner.queues.clear_active_turn(&initial_session_id);
+            engine
+                .inner
+                .queues
+                .clear_active_turn_if_same(&initial_session_id, &cancel_flag);
             engine.record_turn_events(&turn_id, recorded_events);
         });
 
@@ -7818,6 +7851,7 @@ impl HermesEngine {
                 let mut stream_events = Vec::new();
                 let mut acc = String::new();
                 let mut commentary_acc: HashMap<String, String> = HashMap::new();
+                let mut streamed_commentary_ids: HashSet<String> = HashSet::new();
                 let mut emitted_commentaries: Vec<String> = Vec::new();
                 loop {
                     let sev_opt = tokio::select! {
@@ -7848,6 +7882,9 @@ impl HermesEngine {
                         ProviderStreamEvent::CommentaryDelta { item_id, delta } => {
                             let buf = commentary_acc.entry(item_id.clone()).or_default();
                             buf.push_str(&delta);
+                            if !buf.trim().is_empty() {
+                                streamed_commentary_ids.insert(item_id.clone());
+                            }
                             let ev = HermesEvent::CommentaryDelta {
                                 item_id,
                                 text: delta,
@@ -7859,8 +7896,12 @@ impl HermesEngine {
                         }
                         ProviderStreamEvent::CommentaryDone { item_id, text } => {
                             commentary_acc.remove(&item_id);
+                            let was_streamed = streamed_commentary_ids.remove(&item_id);
                             let trimmed = text.trim().to_string();
-                            if is_meaningful_narration(&trimmed, &mut seen_in_iter) {
+                            if !trimmed.is_empty()
+                                && (is_meaningful_narration(&trimmed, &mut seen_in_iter)
+                                    || was_streamed)
+                            {
                                 emitted_commentaries.push(trimmed.clone());
                                 let ev = HermesEvent::Commentary {
                                     item_id,

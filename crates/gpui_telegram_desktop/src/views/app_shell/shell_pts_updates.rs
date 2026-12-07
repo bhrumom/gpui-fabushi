@@ -161,7 +161,14 @@ fn is_steps_header(trimmed: &str) -> bool {
 }
 
 fn is_step_list_line(raw_line: &str, trimmed: &str) -> bool {
-    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("• ") {
+    if trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("• ")
+        || trimmed.starts_with("…已折叠")
+        || trimmed.starts_with("...已折叠")
+        || trimmed.starts_with("…collapsed")
+        || trimmed.starts_with("...collapsed")
+    {
         return true;
     }
     let bytes = trimmed.as_bytes();
@@ -3331,6 +3338,24 @@ impl AppShell {
                     }
                 } else {
                     st.add_message(model.clone());
+                    if server_id > 0 {
+                        if reconcile_stage_message_list(
+                            &mut st.messages,
+                            server_id,
+                            server_id,
+                            outgoing_delivery_status,
+                        ) {
+                            st.row_height_cache.rebuild_prefix_sums(&st.messages);
+                        }
+                        if let Some(hist) = st.chat_histories.get_mut(&chat_u64) {
+                            let _ = reconcile_stage_message_list(
+                                hist,
+                                server_id,
+                                server_id,
+                                outgoing_delivery_status,
+                            );
+                        }
+                    }
                 }
                 st_cx.notify();
             });
@@ -3371,6 +3396,14 @@ impl AppShell {
                     )
                 {
                     hist.push(model);
+                    if server_id > 0 {
+                        let _ = reconcile_stage_message_list(
+                            hist,
+                            server_id,
+                            server_id,
+                            outgoing_delivery_status,
+                        );
+                    }
                 }
             });
         }
@@ -3427,6 +3460,11 @@ impl AppShell {
             }
         }
 
+        let is_latest_in_chat = server_id == 0
+            || self
+                .stage
+                .read(cx)
+                .is_latest_message_in_chat(chat_u64, server_id);
         let sb_preview_for_dialog = sidebar_preview.clone();
         self.sidebar.update(cx, |sb, sb_cx| {
             if !is_outgoing && !group_run_still_active {
@@ -3439,12 +3477,14 @@ impl AppShell {
                 }
             }
             if let Some(dialog) = sb.dialogs.iter_mut().find(|d| d.id == chat_u64) {
-                dialog.last_message = sb_preview_for_dialog;
-                dialog.timestamp = msg
-                    .date
-                    .with_timezone(&chrono::Local)
-                    .format("%H:%M")
-                    .to_string();
+                if is_latest_in_chat {
+                    dialog.last_message = sb_preview_for_dialog;
+                    dialog.timestamp = msg
+                        .date
+                        .with_timezone(&chrono::Local)
+                        .format("%H:%M")
+                        .to_string();
+                }
                 if !is_current_chat && !is_outgoing {
                     dialog.unread_count += 1;
                 }
@@ -3481,16 +3521,18 @@ impl AppShell {
                     ..Default::default()
                 },
             );
-            self.client.local_store.update_cached_dialog_preview(
-                chat_u64,
-                sidebar_preview.clone(),
-                ts_ms,
-                if !is_current_chat && !is_outgoing {
-                    Some(1)
-                } else {
-                    None
-                },
-            );
+            if is_latest_in_chat {
+                self.client.local_store.update_cached_dialog_preview(
+                    chat_u64,
+                    sidebar_preview.clone(),
+                    ts_ms,
+                    if !is_current_chat && !is_outgoing {
+                        Some(1)
+                    } else {
+                        None
+                    },
+                );
+            }
         }
 
         let dialog_info = self
@@ -3998,5 +4040,16 @@ impl AppShell {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod preview_format_tests {
+    use super::format_sidebar_preview;
+
+    #[test]
+    fn format_sidebar_preview_skips_folded_tool_steps_header() {
+        let raw = "🔧 **执行步骤 (10/10)**\n…已折叠前 2 步\n1. ✅ `tool_search` · 120ms\n2. ✅ `tool_read` · 80ms\n\n这是真正的最终回答。";
+        assert_eq!(format_sidebar_preview(raw), "这是真正的最终回答。");
     }
 }

@@ -1635,6 +1635,9 @@ impl AppShell {
                 }
             }
             ShellInputTarget::Composer => {
+                if !clean.is_empty() && !self.composer.read(cx).is_input_focused {
+                    self.yield_embedded_miniapp_focus_to_host("host_input_focused", cx);
+                }
                 self.composer.update(cx, |c, ccx| {
                     if !clean.is_empty() {
                         c.is_input_focused = true;
@@ -3797,6 +3800,9 @@ impl AppShell {
                 self.clear_all_ime_preedits(cx);
             }
             ShellInputTarget::Composer => {
+                if !self.composer.read(cx).is_input_focused {
+                    self.yield_embedded_miniapp_focus_to_host("host_input_focused", cx);
+                }
                 self.ime.clear_commit_fence();
                 crate::components::ui::clear_active_shell_ime_preedit();
                 self.composer.update(cx, |c, ccx| {

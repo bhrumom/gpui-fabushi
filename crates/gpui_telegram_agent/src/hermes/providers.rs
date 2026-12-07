@@ -9186,6 +9186,9 @@ struct CodexSseParserState {
     commentary_buffers: HashMap<String, String>,
     emitted_commentary_ids: Vec<String>,
     commentary_texts: Vec<String>,
+    delta_seen_item_ids: std::collections::HashSet<String>,
+    non_commentary_item_order: Vec<String>,
+    non_commentary_item_texts: HashMap<String, String>,
     has_final_answer_text: bool,
     end_turn: Option<bool>,
     incomplete_reason: Option<String>,
@@ -9214,10 +9217,55 @@ impl CodexSseParserState {
     }
 
     fn is_commentary_item(&self, item_id: &str) -> bool {
-        self.message_phases
-            .get(item_id)
-            .or(self.active_message_phase.as_ref())
-            .is_some_and(|p| is_interim_codex_phase(p))
+        if let Some(phase) = self.message_phases.get(item_id) {
+            return is_interim_codex_phase(phase);
+        }
+        if self.active_message_id.is_none()
+            || self.active_message_id.as_deref() == Some(item_id)
+        {
+            return self
+                .active_message_phase
+                .as_deref()
+                .is_some_and(is_interim_codex_phase);
+        }
+        false
+    }
+
+    fn record_non_commentary_text(&mut self, item_id: &str, text: &str, is_delta: bool) {
+        if text.is_empty() {
+            return;
+        }
+        if is_delta {
+            self.saw_output_text_delta = true;
+            self.delta_seen_item_ids.insert(item_id.to_string());
+        }
+        if !self.non_commentary_item_texts.contains_key(item_id) {
+            self.non_commentary_item_order.push(item_id.to_string());
+        }
+        self.non_commentary_item_texts
+            .entry(item_id.to_string())
+            .or_default()
+            .push_str(text);
+        self.has_final_answer_text = true;
+        self.acc_content.push_str(text);
+    }
+
+    fn has_recorded_non_commentary_item(&self, item_id: &str) -> bool {
+        self.delta_seen_item_ids.contains(item_id)
+            || self.non_commentary_item_texts.contains_key(item_id)
+    }
+
+    fn promote_item_to_commentary(&mut self, item_id: &str) -> Option<String> {
+        let removed = self.non_commentary_item_texts.remove(item_id)?;
+        self.non_commentary_item_order.retain(|id| id != item_id);
+        self.acc_content.clear();
+        for id in &self.non_commentary_item_order {
+            if let Some(t) = self.non_commentary_item_texts.get(id) {
+                self.acc_content.push_str(t);
+            }
+        }
+        self.has_final_answer_text = !self.acc_content.is_empty();
+        Some(removed)
     }
 
     fn into_provider_response(
@@ -9429,9 +9477,7 @@ fn process_codex_responses_sse_line(
                             delta: delta.to_string(),
                         });
                     } else {
-                        state.saw_output_text_delta = true;
-                        state.has_final_answer_text = true;
-                        state.acc_content.push_str(delta);
+                        state.record_non_commentary_text(&item_id, delta, true);
                         events.push(ProviderStreamEvent::TextDelta(delta.to_string()));
                     }
                 }
@@ -9450,9 +9496,8 @@ fn process_codex_responses_sse_line(
                                 delta: text.to_string(),
                             });
                         }
-                    } else if !state.saw_output_text_delta && state.acc_content.is_empty() {
-                        state.has_final_answer_text = true;
-                        state.acc_content.push_str(text);
+                    } else if !state.has_recorded_non_commentary_item(&item_id) {
+                        state.record_non_commentary_text(&item_id, text, false);
                         events.push(ProviderStreamEvent::TextDelta(text.to_string()));
                     }
                 }
@@ -9648,13 +9693,18 @@ fn process_codex_responses_sse_line(
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
+                        if let Some(p) = item_phase {
+                            state.message_phases.insert(item_id.clone(), p.to_string());
+                        }
                         let is_commentary = item_phase.is_some_and(is_interim_codex_phase)
                             || state.is_commentary_item(&item_id);
                         if is_commentary {
+                            let promoted = state.promote_item_to_commentary(&item_id);
                             let text = state
                                 .commentary_buffers
                                 .remove(&item_id)
                                 .filter(|s| !s.is_empty())
+                                .or(promoted.filter(|s| !s.is_empty()))
                                 .unwrap_or_else(|| extract_codex_message_item_text(item));
                             if !text.trim().is_empty()
                                 && !state.emitted_commentary_ids.contains(&item_id)
@@ -9666,11 +9716,10 @@ fn process_codex_responses_sse_line(
                                     text,
                                 });
                             }
-                        } else if !state.saw_output_text_delta && state.acc_content.is_empty() {
+                        } else if !state.has_recorded_non_commentary_item(&item_id) {
                             let text = extract_codex_message_item_text(item);
                             if !text.is_empty() {
-                                state.has_final_answer_text = true;
-                                state.acc_content.push_str(&text);
+                                state.record_non_commentary_text(&item_id, &text, false);
                                 events.push(ProviderStreamEvent::TextDelta(text));
                             }
                         }
@@ -9745,17 +9794,24 @@ fn process_codex_responses_sse_line(
                                 .filter(|s| !s.is_empty())
                                 .map(ToString::to_string)
                                 .unwrap_or_else(|| format!("msg_idx_{out_idx}"));
-                            let is_commentary = item
+                            let item_phase = item
                                 .get("phase")
                                 .and_then(Value::as_str)
-                                .is_some_and(is_interim_codex_phase)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let Some(p) = item_phase {
+                                state.message_phases.insert(item_id.clone(), p.to_string());
+                            }
+                            let is_commentary = item_phase.is_some_and(is_interim_codex_phase)
                                 || state.is_commentary_item(&item_id);
                             if is_commentary {
+                                let promoted = state.promote_item_to_commentary(&item_id);
                                 if !state.emitted_commentary_ids.contains(&item_id) {
                                     let text = state
                                         .commentary_buffers
                                         .remove(&item_id)
                                         .filter(|s| !s.is_empty())
+                                        .or(promoted.filter(|s| !s.is_empty()))
                                         .unwrap_or_else(|| extract_codex_message_item_text(item));
                                     if !text.trim().is_empty() {
                                         state.emitted_commentary_ids.push(item_id.clone());
@@ -9766,11 +9822,10 @@ fn process_codex_responses_sse_line(
                                         });
                                     }
                                 }
-                            } else if !state.saw_output_text_delta && state.acc_content.is_empty() {
+                            } else if !state.has_recorded_non_commentary_item(&item_id) {
                                 let text = extract_codex_message_item_text(item);
                                 if !text.is_empty() {
-                                    state.has_final_answer_text = true;
-                                    state.acc_content.push_str(&text);
+                                    state.record_non_commentary_text(&item_id, &text, false);
                                     events.push(ProviderStreamEvent::TextDelta(text));
                                 }
                             }
@@ -11873,5 +11928,47 @@ mod tests {
         );
         assert!(fenced.contains("<<<<"));
         assert!(fenced.ends_with(">>>>"));
+    }
+
+    #[test]
+    fn codex_sse_phase_does_not_bleed_and_late_commentary_promotes_cleanly() {
+        // 1. Late-tagged commentary (phase absent on output_item.added, present on output_item.done)
+        // must be promoted out of acc_content so final_answer stays clean.
+        let mut st = CodexSseParserState::default();
+        let lines = [
+            r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_c1"}}"#,
+            r#"data: {"type":"response.output_text.delta","item_id":"msg_c1","delta":"Checking status..."}"#,
+            r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_c1","phase":"commentary","content":[{"type":"output_text","text":"Checking status..."}]}}"#,
+            r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_f1","phase":"final_answer"}}"#,
+            r#"data: {"type":"response.output_text.delta","item_id":"msg_f1","delta":"All done!"}"#,
+            r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_f1","phase":"final_answer","content":[{"type":"output_text","text":"All done!"}]}}"#,
+        ];
+        let mut saw_commentary_done = false;
+        for line in lines {
+            let evs = process_codex_responses_sse_line(line, &mut st).unwrap();
+            if evs.iter().any(|e| matches!(e, ProviderStreamEvent::CommentaryDone { item_id, text } if item_id == "msg_c1" && text == "Checking status...")) {
+                saw_commentary_done = true;
+            }
+        }
+        assert!(saw_commentary_done);
+        let resp = st.into_provider_response("openai", "gpt-6.2-sol").unwrap();
+        assert_eq!(resp.content, "All done!");
+        assert!(!resp.commentary_only);
+
+        // 2. An active commentary item must not bleed its phase onto a different item_id,
+        // and a second non-commentary item delivered via output_text.done must not be dropped.
+        let mut st2 = CodexSseParserState::default();
+        let lines2 = [
+            r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_c2","phase":"commentary"}}"#,
+            r#"data: {"type":"response.output_text.delta","item_id":"msg_c2","delta":"Working..."}"#,
+            r#"data: {"type":"response.output_text.delta","item_id":"msg_f2","delta":"Part 1"}"#,
+            r#"data: {"type":"response.output_text.done","item_id":"msg_f3","text":" + Part 2"}"#,
+        ];
+        for line in lines2 {
+            let _ = process_codex_responses_sse_line(line, &mut st2).unwrap();
+        }
+        let resp2 = st2.into_provider_response("openai", "gpt-6.2-sol").unwrap();
+        assert_eq!(resp2.content, "Part 1 + Part 2");
+        assert!(!resp2.commentary_only);
     }
 }

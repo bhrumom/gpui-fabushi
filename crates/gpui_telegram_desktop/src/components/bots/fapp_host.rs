@@ -37,7 +37,8 @@ mod projections;
 pub use projections::{
     DesktopFappContributionsSnapshot, ProjectedAiTool, ProjectedContextInspectorSection,
     ProjectedNavRailApp, ProjectedSlashCommand, SlashCommandDispatchResult,
-    build_fabushi_host_event_js, build_fabushi_host_receive_js, encode_js_string_literal,
+    build_dom_only_blur_js, build_fabushi_host_event_js, build_fabushi_host_focus_js,
+    build_fabushi_host_receive_js, build_fabushi_host_visibility_js, encode_js_string_literal,
     fabushi_app_entry_uri, is_fabushi_app_uri, parse_desktop_fapp_uri,
     validate_fapp_bridge_frame_origin, validate_fapp_scheme_pinning,
 };
@@ -417,19 +418,42 @@ impl DesktopFappHost {
             .unwrap_or(false)
     }
 
+    /// Returns the cached SHA-256 hex digest of the bundled flagship `.fapp`'s canonical
+    /// `integrity.sha256` manifest so existing installs auto-upgrade whenever any bundled asset
+    /// (WASM, JS, manifest, schema, skill, workflow) changes within the same `FLAGSHIP_APP_VERSION`.
+    pub fn bundled_flagship_integrity_sha256() -> &'static str {
+        static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        DIGEST
+            .get_or_init(|| {
+                use sha2::Digest as _;
+                let files = fabushi_miniapp::flagship_fapp::flagship_payload_files();
+                let raw = fabushi_miniapp::flagship_fapp::compute_integrity_manifest(&files);
+                let hash = sha2::Sha256::digest(raw.as_bytes());
+                let mut hex = String::with_capacity(64);
+                for byte in hash {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{byte:02x}");
+                }
+                hex
+            })
+            .as_str()
+    }
+
     /// Installs the bundled official flagship `.fapp` (`com.fabushi.global-dharma` v1.4.0) via
     /// `fabushi_miniapp::build_flagship_fapp_bytes()` if not already installed, and transparently
-    /// refreshes stale bundled installs when `ui/web/app.js` is missing or any bundled runtime
-    /// asset (`ui/web/index.html`, `ui/web/app.js`, `logic/plugin.wasm`) digest differs.
+    /// refreshes stale bundled installs when `ui/web/app.js` is missing, `integrity.sha256` differs,
+    /// or any bundled runtime asset (`ui/web/index.html`, `ui/web/app.js`, `logic/plugin.wasm`) digest differs.
     pub fn ensure_flagship_installed(&self) -> Result<InstalledAppRecord, String> {
         let app_id = fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID;
         if let Some(rec) = self.installer.get_installed(app_id) {
+            let bundled_integrity = Self::bundled_flagship_integrity_sha256();
             let needs_bundle_refresh = rec.version
                 == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION
-                && (self
-                    .installer
-                    .resolve_verified_asset(app_id, "ui/web/app.js")
-                    .is_err()
+                && (rec.integrity_sha256 != bundled_integrity
+                    || self
+                        .installer
+                        .resolve_verified_asset(app_id, "ui/web/app.js")
+                        .is_err()
                     || fabushi_miniapp::flagship_fapp::flagship_runtime_asset_digests()
                         .iter()
                         .any(|(path, expected_sha)| {

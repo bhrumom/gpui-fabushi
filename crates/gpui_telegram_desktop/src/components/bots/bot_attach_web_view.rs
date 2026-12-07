@@ -343,6 +343,86 @@ pub enum MiniAppPresentationMode {
     FloatingWindow,
 }
 
+/// Host power/visibility mode communicated to embedded Mini Apps (`host.visibilityChanged`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MiniAppHostPowerMode {
+    /// Visible, unoccluded, and host window is active.
+    Active,
+    /// Hidden/occluded/window-inactive while a background workflow (AI control, PiP, transfer)
+    /// is running: Mini App must pause all canvas/rAF rendering and keep only low-freq logic.
+    BackgroundActive,
+    /// Hidden/occluded/inactive tab/window-inactive and idle: pause all rAF, timers, and media.
+    #[default]
+    Suspended,
+}
+
+impl MiniAppHostPowerMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::BackgroundActive => "background_active",
+            Self::Suspended => "suspended",
+        }
+    }
+}
+
+/// Deduplicated host lifecycle snapshot emitted to Mini Apps strictly on state transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MiniAppHostLifecycleState {
+    pub visible: bool,
+    pub focused: bool,
+    pub window_active: bool,
+    pub occluded: bool,
+    pub power_mode: MiniAppHostPowerMode,
+}
+
+/// Minimum interval between passive (non-forced) GPU IOSurface freeze-frame snapshots so steady-state
+/// Mini App animations/interactions never trigger continuous `takeSnapshotWithConfiguration:` readbacks.
+pub const MINIAPP_PASSIVE_SNAPSHOT_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_secs(12);
+
+/// Single settled post-load delay before capturing an initial freeze-frame warmup snapshot.
+pub const MINIAPP_POST_LOAD_SNAPSHOT_DELAY_MS: u64 = 750;
+
+/// Pure deterministic gate for whether a macOS `GPUIWKWebView` may accept or become
+/// `NSWindow.firstResponder`.
+///
+/// When `require_user_click` is `true` (all embedded Mini Apps), programmatic JS `.focus()`,
+/// async WebKit IPC focus re-claims, and AppKit `Tab` key-view loops are rejected whenever the
+/// host GPUI surface owns keyboard focus (`keyboard_focus_granted == false`). Only an explicit
+/// user mouse-down inside the WebView bounds (`in_user_mouse_down || is_fresh_user_mouse_down_inside`)
+/// may re-grant keyboard focus to the Mini App.
+#[inline]
+pub const fn should_accept_wkwebview_first_responder(
+    alive: bool,
+    allow_first_responder: bool,
+    passthrough_blocked: bool,
+    require_user_click: bool,
+    keyboard_focus_granted: bool,
+    in_user_mouse_down: bool,
+    is_fresh_user_mouse_down_inside: bool,
+) -> bool {
+    if !alive || !allow_first_responder || passthrough_blocked {
+        return false;
+    }
+    if !require_user_click || keyboard_focus_granted {
+        return true;
+    }
+    in_user_mouse_down || is_fresh_user_mouse_down_inside
+}
+
+/// Returns `true` only when a native `WKWebView` surface is requested visible, has no load error,
+/// and has non-degenerate canvas bounds (`>= 2.0px` in both axes, matching `sync_bounds`).
+#[inline]
+pub const fn is_native_surface_effectively_visible(
+    visible: bool,
+    has_load_error: bool,
+    width_px: f32,
+    height_px: f32,
+) -> bool {
+    visible && !has_load_error && width_px >= 2.0 && height_px >= 2.0
+}
+
 /// Canonical alias for [`BotWebViewPendingAction`].
 pub type BotAttachWebViewAction = BotWebViewPendingAction;
 
@@ -463,6 +543,18 @@ pub struct BotAttachWebView {
     pub hosted_attribution_expanded: bool,
     /// Optional direct report callback invoked alongside `FappShellAction("host.reportHostedApp")`.
     pub on_report_hosted_app: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
+    /// `true` only while this embedded Mini App (`SidePanel` / `FloatingWindow`) actively owns
+    /// keyboard focus after an explicit user click inside its surface. Cleared immediately when the
+    /// user clicks back into GPUI (e.g. chat composer) or when occluded/hidden/minimized.
+    pub native_keyboard_focused: bool,
+    /// Mirrors whether the native surface is currently hidden/parked offscreen (`true` when hidden).
+    pub native_surface_hidden: bool,
+    /// Mirrors whether the host desktop window is currently active/key (`Window::is_window_active()`).
+    pub host_window_active: bool,
+    /// Most recent host power mode computed for this Mini App (`Active`, `BackgroundActive`, `Suspended`).
+    pub host_power_mode: MiniAppHostPowerMode,
+    /// Last lifecycle state dispatched to the Mini App (`host.visibilityChanged`) for zero-churn dedup.
+    pub last_emitted_host_lifecycle: Option<MiniAppHostLifecycleState>,
     #[cfg(target_os = "macos")]
     pub(crate) macos_webview: Option<MacOsWkWebView>,
     #[cfg(target_os = "macos")]
@@ -471,6 +563,12 @@ pub struct BotAttachWebView {
     pub(crate) last_snapshot_requested_at: Option<std::time::Instant>,
     #[cfg(target_os = "macos")]
     pub(crate) snapshot_refresh_gen: u64,
+    #[cfg(target_os = "macos")]
+    pub(crate) last_synced_allow_focus: Option<bool>,
+    #[cfg(target_os = "macos")]
+    pub(crate) last_synced_drag_passthrough: Option<bool>,
+    #[cfg(target_os = "macos")]
+    pub(crate) last_synced_popover_passthrough: Option<bool>,
 }
 
 impl Drop for BotAttachWebView {
@@ -573,6 +671,11 @@ impl BotAttachWebView {
             hosted_host_facts: None,
             hosted_attribution_expanded: false,
             on_report_hosted_app: None,
+            native_keyboard_focused: false,
+            native_surface_hidden: false,
+            host_window_active: true,
+            host_power_mode: MiniAppHostPowerMode::Suspended,
+            last_emitted_host_lifecycle: None,
             #[cfg(target_os = "macos")]
             macos_webview: None,
             #[cfg(target_os = "macos")]
@@ -581,6 +684,12 @@ impl BotAttachWebView {
             last_snapshot_requested_at: None,
             #[cfg(target_os = "macos")]
             snapshot_refresh_gen: 0,
+            #[cfg(target_os = "macos")]
+            last_synced_allow_focus: None,
+            #[cfg(target_os = "macos")]
+            last_synced_drag_passthrough: None,
+            #[cfg(target_os = "macos")]
+            last_synced_popover_passthrough: None,
         }
     }
 
@@ -1320,6 +1429,10 @@ impl BotAttachWebView {
         self.cached_page_title = None;
         self.cached_page_url = None;
         self.pending_native_focus_claim = false;
+        self.native_keyboard_focused = false;
+        self.native_surface_hidden = true;
+        self.host_power_mode = MiniAppHostPowerMode::Suspended;
+        self.last_emitted_host_lifecycle = None;
     }
 
     /// Clears previous Mini App runtime/WebMCP/native WebView state before starting a new `/launch`
@@ -1394,6 +1507,10 @@ impl BotAttachWebView {
         self.cached_page_title = None;
         self.cached_page_url = None;
         self.pending_native_focus_claim = false;
+        self.native_keyboard_focused = false;
+        self.native_surface_hidden = false;
+        self.host_power_mode = MiniAppHostPowerMode::Suspended;
+        self.last_emitted_host_lifecycle = None;
     }
 
     pub fn minimize(&mut self) {
@@ -1404,6 +1521,7 @@ impl BotAttachWebView {
         self.custom_popup = None;
         self.focused_input = None;
         self.pending_native_focus_claim = false;
+        self.native_keyboard_focused = false;
         self.hide_native_webview();
     }
 
@@ -1741,20 +1859,32 @@ impl BotAttachWebView {
         }
     }
 
-    /// Hides the native child `WKWebView` without destroying its DOM/JS session (used on minimize/modal).
+    /// Hides the native child `WKWebView` without destroying its DOM/JS session (used on minimize/modal),
+    /// yields keyboard focus back to host GPUI, and transitions the Mini App into power-save mode.
     pub fn hide_native_webview(&mut self) {
+        self.native_surface_hidden = true;
+        self.native_keyboard_focused = false;
+        self.pending_native_focus_claim = false;
         #[cfg(target_os = "macos")]
         if let Some(ref mut wv) = self.macos_webview {
             wv.set_hidden(true);
+            self.last_synced_allow_focus = Some(false);
         }
+        self.sync_host_lifecycle_state();
     }
 
-    /// Parks the native child `WKWebView` hidden & media-suspended during Floating PiP so background tabs consume 0% CPU/GPU.
+    /// Parks the native child `WKWebView` hidden & media-suspended during Floating PiP so background
+    /// tabs consume 0% CPU/GPU while yielding focus and signaling `background_active` to Mini Apps.
     pub fn park_native_webview_for_pip(&mut self) {
+        self.native_surface_hidden = true;
+        self.native_keyboard_focused = false;
+        self.pending_native_focus_claim = false;
         #[cfg(target_os = "macos")]
         if let Some(ref mut wv) = self.macos_webview {
             wv.park_for_pip();
+            self.last_synced_allow_focus = Some(false);
         }
+        self.sync_host_lifecycle_state();
     }
 
     /// Returns `true` only when the Mini App host sheet/pane/floating window is open and unoccluded
@@ -1777,6 +1907,125 @@ impl BotAttachWebView {
             && self.focused_input.is_none()
     }
 
+    /// Returns `true` when this Mini App should currently retain native macOS `NSWindow.firstResponder`
+    /// keyboard focus.
+    ///
+    /// - Fullscreen `ModalSheet` Mini Apps own keyboard whenever open & unoccluded.
+    /// - Embedded `SidePanel` and `FloatingWindow` Mini Apps coexist with the chat composer and ONLY
+    ///   own keyboard focus while `native_keyboard_focused` is actively granted (or a fresh click
+    ///   claim is pending), preventing programmatic JS `.focus()` or idle renders from stealing input.
+    pub fn has_native_keyboard_focus(&self) -> bool {
+        if !self.allows_native_webview_keyboard_focus() {
+            return false;
+        }
+        match self.presentation_mode {
+            MiniAppPresentationMode::ModalSheet => true,
+            MiniAppPresentationMode::SidePanel | MiniAppPresentationMode::FloatingWindow => {
+                self.native_keyboard_focused || self.has_pending_native_focus_claim()
+            }
+        }
+    }
+
+    /// Returns `true` when this Mini App has an active background workflow (AI control, PiP, active
+    /// global transfer, or active zen session) that should enter `BackgroundActive` instead of full
+    /// `Suspended` when hidden/occluded/window-inactive.
+    pub fn has_active_background_work(&self) -> bool {
+        if self.control_mode == MiniAppControlMode::AiControlling || self.is_floating_pip {
+            return true;
+        }
+        self.last_webmcp_state_summary.as_ref().is_some_and(|v| {
+            v.get("is_transferring")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false)
+                || v.get("is_in_session")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false)
+        })
+    }
+
+    /// Computes the authoritative host visibility & power-save lifecycle snapshot for this Mini App.
+    pub fn compute_host_lifecycle_state(&self) -> MiniAppHostLifecycleState {
+        let surface_open = self.is_open || (self.is_floating_pip && self.pip_live_preview);
+        let base_visible = surface_open
+            && self.disclaimer_accepted
+            && !self.is_loading
+            && self.last_load_error.is_none()
+            && !self.external_modal_occluding
+            && !self.native_surface_hidden;
+        #[cfg(target_os = "macos")]
+        let visible = base_visible
+            && self
+                .macos_webview
+                .as_ref()
+                .map_or(true, |wv| !wv.is_hidden());
+        #[cfg(not(target_os = "macos"))]
+        let visible = base_visible;
+        let window_active = self.host_window_active;
+        let occluded = self.external_modal_occluding || !visible;
+        let focused = visible && window_active && self.has_native_keyboard_focus();
+        let power_mode = if visible && window_active && !self.external_modal_occluding {
+            MiniAppHostPowerMode::Active
+        } else if self.has_active_background_work() {
+            MiniAppHostPowerMode::BackgroundActive
+        } else {
+            MiniAppHostPowerMode::Suspended
+        };
+        MiniAppHostLifecycleState {
+            visible,
+            focused,
+            window_active,
+            occluded,
+            power_mode,
+        }
+    }
+
+    /// Emits `host.visibilityChanged` (when bridge injection is permitted) and suspends/resumes
+    /// native macOS WebKit media playback strictly on state transitions — zero polling/IPC churn.
+    pub fn sync_host_lifecycle_state(&mut self) -> bool {
+        let next = self.compute_host_lifecycle_state();
+        if self.last_emitted_host_lifecycle == Some(next) {
+            return false;
+        }
+        self.host_power_mode = next.power_mode;
+        self.last_emitted_host_lifecycle = Some(next);
+        #[cfg(target_os = "macos")]
+        {
+            let allow_bridge_js = self.should_inject_webview_bridge() || self.fapp_offline_mode;
+            if let Some(ref mut wv) = self.macos_webview {
+                wv.set_media_playback_suspended(next.power_mode == MiniAppHostPowerMode::Suspended);
+                if allow_bridge_js {
+                    wv.dispatch_host_visibility_state(
+                        next.visible,
+                        next.focused,
+                        next.window_active,
+                        next.occluded,
+                        next.power_mode.as_str(),
+                    );
+                }
+            }
+        }
+        true
+    }
+
+    /// Synchronizes host window activation state (`Window::is_window_active()`), transitioning
+    /// idle/background Mini Apps into `Suspended` / `BackgroundActive` when the app loses focus.
+    pub fn set_host_window_active(&mut self, active: bool) -> bool {
+        if self.host_window_active == active {
+            return false;
+        }
+        self.host_window_active = active;
+        if !active {
+            self.native_keyboard_focused = false;
+            self.pending_native_focus_claim = false;
+            #[cfg(target_os = "macos")]
+            if let Some(ref mut wv) = self.macos_webview {
+                wv.yield_keyboard_focus_to_host("window_inactive");
+            }
+        }
+        self.sync_host_lifecycle_state();
+        true
+    }
+
     /// Applies a spatial occlusion decision from [`ShellNativeOcclusionContext`].
     ///
     /// When transitioning into `popover_dismiss_passthrough` (e.g. bottom-left Account Popover
@@ -1789,11 +2038,14 @@ impl BotAttachWebView {
         self.external_modal_occluding = decision.visually_occluded;
         self.set_popover_dismiss_passthrough(decision.popover_dismiss_passthrough);
         if decision.popover_dismiss_passthrough || decision.visually_occluded {
+            self.native_keyboard_focused = false;
+            self.pending_native_focus_claim = false;
             self.set_native_webview_allow_focus(false);
         }
         if entering_popover_passthrough && !decision.visually_occluded {
             self.request_native_occlusion_snapshot(true);
         }
+        self.sync_host_lifecycle_state();
     }
 
     /// Updates click-to-dismiss hit-test passthrough on the attached `WKWebView` while keeping
@@ -1801,8 +2053,11 @@ impl BotAttachWebView {
     pub fn set_popover_dismiss_passthrough(&mut self, passthrough: bool) {
         self.popover_dismiss_passthrough = passthrough;
         #[cfg(target_os = "macos")]
-        if let Some(ref wv) = self.macos_webview {
-            wv.set_popover_passthrough(passthrough);
+        if self.last_synced_popover_passthrough != Some(passthrough) {
+            if let Some(ref wv) = self.macos_webview {
+                wv.set_popover_passthrough(passthrough);
+                self.last_synced_popover_passthrough = Some(passthrough);
+            }
         }
     }
 
@@ -1830,7 +2085,8 @@ impl BotAttachWebView {
     }
 
     /// Requests a fast asynchronous GPU IOSurface BGRA8 freeze-frame capture from the live macOS
-    /// `WKWebView` (throttled to prevent redundant captures unless `force == true`).
+    /// `WKWebView` (heavily throttled to [`MINIAPP_PASSIVE_SNAPSHOT_COOLDOWN`] unless `force == true`
+    /// so steady-state Mini App execution incurs zero continuous GPU readbacks).
     pub fn request_native_occlusion_snapshot(&mut self, force: bool) -> bool {
         #[cfg(target_os = "macos")]
         {
@@ -1843,14 +2099,11 @@ impl BotAttachWebView {
                 return false;
             }
             if !force {
-                let min_interval = if self.cached_occlusion_snapshot.is_none() && !self.snapshot_dirty
-                {
-                    std::time::Duration::from_secs(3)
-                } else {
-                    std::time::Duration::from_millis(1500)
-                };
+                if !self.host_window_active {
+                    return false;
+                }
                 if let Some(last) = self.last_snapshot_requested_at {
-                    if last.elapsed() < min_interval {
+                    if last.elapsed() < MINIAPP_PASSIVE_SNAPSHOT_COOLDOWN {
                         return false;
                     }
                 }
@@ -1875,8 +2128,8 @@ impl BotAttachWebView {
         }
     }
 
-    /// Schedules lightweight post-load follow-up BGRA8 captures (+200ms and +950ms) so SPA/React
-    /// Mini Apps always warm their freeze-frame snapshot after asynchronous UI hydration finishes.
+    /// Schedules a single lightweight post-load BGRA8 warmup capture (+750ms) so SPA/WASM
+    /// Mini Apps have a crisp freeze-frame ready after initial hydration without redundant readbacks.
     pub fn schedule_post_load_snapshot_refreshes(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         {
@@ -1886,24 +2139,22 @@ impl BotAttachWebView {
             self.snapshot_refresh_gen = self.snapshot_refresh_gen.wrapping_add(1);
             let expected_gen = self.snapshot_refresh_gen;
             cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                for delay_ms in [200_u64, 750_u64] {
-                    app.background_executor()
-                        .timer(std::time::Duration::from_millis(delay_ms))
-                        .await;
-                    let keep_going = weak
-                        .update(app, |this, _| {
-                            if this.snapshot_refresh_gen != expected_gen || !this.is_open {
-                                return false;
-                            }
-                            this.snapshot_dirty = true;
-                            this.request_native_occlusion_snapshot(true);
-                            true
-                        })
-                        .unwrap_or(false);
-                    if !keep_going {
-                        break;
+                app.background_executor()
+                    .timer(std::time::Duration::from_millis(
+                        MINIAPP_POST_LOAD_SNAPSHOT_DELAY_MS,
+                    ))
+                    .await;
+                let _ = weak.update(app, |this, _| {
+                    if this.snapshot_refresh_gen != expected_gen
+                        || !this.is_open
+                        || !this.host_window_active
+                        || this.external_modal_occluding
+                    {
+                        return;
                     }
-                }
+                    this.snapshot_dirty = true;
+                    this.request_native_occlusion_snapshot(true);
+                });
             })
             .detach();
         }
@@ -1967,9 +2218,16 @@ impl BotAttachWebView {
 
     /// Updates whether the attached native `WKWebView` may claim macOS `firstResponder`.
     pub fn set_native_webview_allow_focus(&mut self, allow: bool) {
+        if !allow {
+            self.native_keyboard_focused = false;
+            self.pending_native_focus_claim = false;
+        }
         #[cfg(target_os = "macos")]
-        if let Some(ref mut wv) = self.macos_webview {
-            wv.set_allow_first_responder(allow);
+        if self.last_synced_allow_focus != Some(allow) {
+            if let Some(ref mut wv) = self.macos_webview {
+                wv.set_allow_first_responder(allow);
+                self.last_synced_allow_focus = Some(allow);
+            }
         }
         #[cfg(not(target_os = "macos"))]
         let _ = allow;
@@ -1979,8 +2237,11 @@ impl BotAttachWebView {
     pub fn set_drag_passthrough(&mut self, passthrough: bool) {
         self.drag_passthrough = passthrough;
         #[cfg(target_os = "macos")]
-        if let Some(ref wv) = self.macos_webview {
-            wv.set_drag_passthrough(passthrough);
+        if self.last_synced_drag_passthrough != Some(passthrough) {
+            if let Some(ref wv) = self.macos_webview {
+                wv.set_drag_passthrough(passthrough);
+                self.last_synced_drag_passthrough = Some(passthrough);
+            }
         }
     }
 
@@ -2331,6 +2592,11 @@ impl BotAttachWebView {
         self.clear_occlusion_snapshot();
         self.last_canvas_bounds = None;
         self.popover_dismiss_passthrough = false;
+        self.native_keyboard_focused = false;
+        self.pending_native_focus_claim = false;
+        self.native_surface_hidden = true;
+        self.host_power_mode = MiniAppHostPowerMode::Suspended;
+        self.last_emitted_host_lifecycle = None;
         #[cfg(target_os = "macos")]
         {
             if let Some(mut wv) = self.macos_webview.take() {
@@ -2339,6 +2605,9 @@ impl BotAttachWebView {
             self.bridge_listener_started = false;
             self.last_snapshot_requested_at = None;
             self.snapshot_refresh_gen = self.snapshot_refresh_gen.wrapping_add(1);
+            self.last_synced_allow_focus = None;
+            self.last_synced_drag_passthrough = None;
+            self.last_synced_popover_passthrough = None;
         }
     }
 
@@ -2351,6 +2620,7 @@ impl BotAttachWebView {
         self.webmcp_ready_probe_sent = false;
         self.webmcp_discovered_tools.clear();
         self.snapshot_dirty = true;
+        self.last_emitted_host_lifecycle = None;
         self.webmcp_discovered_resources.clear();
         self.observed_origin = None;
         self.iframe_origin = None;
@@ -2418,13 +2688,118 @@ impl BotAttachWebView {
         }
     }
 
-    /// Clears any stale pending native `WKWebView` focus claim (e.g. when the user clicks back into GPUI).
-    pub fn clear_native_focus_claim(&mut self) {
+    /// Consumes a pending user-initiated focus claim and grants active keyboard focus to this
+    /// embedded Mini App, notifying its JS bridge (`host.focusChanged { focused: true }`) when permitted.
+    pub fn grant_native_focus_from_claim(&mut self) -> bool {
+        if !self.allows_native_webview_keyboard_focus() {
+            self.clear_native_focus_claim();
+            return false;
+        }
+        if !self.take_native_focus_claim() {
+            return false;
+        }
+        self.native_keyboard_focused = true;
+        #[cfg(target_os = "macos")]
+        {
+            let allow_bridge_js = self.should_inject_webview_bridge() || self.fapp_offline_mode;
+            if allow_bridge_js {
+                if let Some(ref mut wv) = self.macos_webview {
+                    wv.notify_host_focus_changed(true, "user_click");
+                }
+            }
+        }
+        self.sync_host_lifecycle_state();
+        true
+    }
+
+    /// Yields keyboard focus from this embedded Mini App back to host GPUI:
+    /// clears pending focus claims & queued `BecameFirstResponder` events, revokes WebView
+    /// keyboard focus authorization (blocking programmatic JS `.focus()` steals), blurs any
+    /// active DOM/shadow/iframe input element, emits `host.focusChanged { focused: false }`
+    /// (when bridge injection is enabled), and restores macOS `NSWindow.firstResponder` to `GPUIView`.
+    pub fn yield_native_focus_to_host(&mut self, reason: &str) -> bool {
+        let had_focus = self.native_keyboard_focused || self.pending_native_focus_claim;
+        self.native_keyboard_focused = false;
         self.pending_native_focus_claim = false;
         #[cfg(target_os = "macos")]
-        if let Some(ref wv) = self.macos_webview {
-            wv.clear_became_first_responder();
+        let native_yielded = if let Some(ref mut wv) = self.macos_webview {
+            wv.yield_keyboard_focus_to_host(reason)
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let native_yielded = {
+            let _ = reason;
+            false
+        };
+        self.sync_host_lifecycle_state();
+        had_focus || native_yielded
+    }
+
+    /// Clears any stale pending native `WKWebView` focus claim and yields focus back to host GPUI.
+    pub fn clear_native_focus_claim(&mut self) {
+        let _ = self.yield_native_focus_to_host("host_input_focused");
+    }
+
+    /// Compact fingerprint of GPUI-visible chrome & pending shell actions used to suppress
+    /// redundant `cx.notify()` full redraws on silent background Mini App RPC / state messages.
+    pub fn chrome_notify_fingerprint(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.pending_actions.len().hash(&mut h);
+        self.pending_native_focus_claim.hash(&mut h);
+        self.is_open.hash(&mut h);
+        self.is_loading.hash(&mut h);
+        self.last_load_error.hash(&mut h);
+        self.status_toast.hash(&mut h);
+        self.header_color_override.hash(&mut h);
+        self.background_color_override.hash(&mut h);
+        self.ui_schema.title.hash(&mut h);
+        self.ui_schema.back_button_visible.hash(&mut h);
+        self.ui_schema.settings_button_visible.hash(&mut h);
+        if let Some(ref b) = self.ui_schema.main_button {
+            (
+                b.is_visible,
+                b.is_active,
+                b.is_progress_visible,
+                &b.text,
+                &b.color,
+                &b.text_color,
+            )
+                .hash(&mut h);
         }
+        if let Some(ref b) = self.ui_schema.secondary_button {
+            (
+                b.is_visible,
+                b.is_active,
+                b.is_progress_visible,
+                &b.text,
+                &b.color,
+                &b.text_color,
+            )
+                .hash(&mut h);
+        }
+        self.write_access_prompt_open.hash(&mut h);
+        self.confirm_close_open.hash(&mut h);
+        self.closing_confirmation.hash(&mut h);
+        if let Some(ref p) = self.custom_popup {
+            (&p.title, &p.message, p.buttons.len()).hash(&mut h);
+        }
+        let ctrl_tag: u8 = match self.control_mode {
+            MiniAppControlMode::Idle => 0,
+            MiniAppControlMode::AiControlling => 1,
+            MiniAppControlMode::WaitingForTakeover => 2,
+            MiniAppControlMode::UserTakeover => 3,
+        };
+        ctrl_tag.hash(&mut h);
+        self.control_status_text.hash(&mut h);
+        self.active_webmcp_tool.hash(&mut h);
+        if self.is_floating_pip || self.control_mode != MiniAppControlMode::Idle {
+            if let Some(ref s) = self.last_webmcp_state_summary {
+                s.to_string().hash(&mut h);
+            }
+        }
+        h.finish()
     }
 
     /// Drains queued JS->Rust bridge & lifecycle events and completed BGRA8 freeze-frame snapshots
@@ -2471,21 +2846,34 @@ impl BotAttachWebView {
                         if event_type == "__gpui_visual_dirty" {
                             self.snapshot_dirty = true;
                         } else if self.should_inject_webview_bridge() {
+                            let before_fp = self.chrome_notify_fingerprint();
+                            let was_ready = self.webmcp_page_ready;
                             self.handle_bridge_event(&event_type, &event_data);
-                            changed = true;
+                            if !was_ready && self.webmcp_page_ready {
+                                self.last_emitted_host_lifecycle = None;
+                                self.sync_host_lifecycle_state();
+                            }
+                            if self.chrome_notify_fingerprint() != before_fp {
+                                changed = true;
+                            }
                         }
                     }
                     WkWebViewEvent::NavigationFailed { url, error } => {
                         self.handle_native_navigation_failed(&url, &error);
+                        self.sync_host_lifecycle_state();
                         changed = true;
                     }
                     WkWebViewEvent::LoadingChanged { is_loading } => {
                         if !is_loading {
                             self.snapshot_dirty = true;
+                            self.last_emitted_host_lifecycle = None;
+                            self.sync_host_lifecycle_state();
                         }
                     }
                     WkWebViewEvent::NavigationChanged { url, .. } => {
                         self.snapshot_dirty = true;
+                        self.last_emitted_host_lifecycle = None;
+                        self.sync_host_lifecycle_state();
                         if self.hosted_url_mode && browser_policy::is_public_http_url(&url) {
                             self.update_authoritative_hosted_navigation(&url, None);
                             changed = true;
@@ -2501,8 +2889,11 @@ impl BotAttachWebView {
                     }
                     WkWebViewEvent::FabushiHostRpc { request_json } => {
                         if self.fapp_offline_mode && !self.hosted_url_mode {
+                            let before_fp = self.chrome_notify_fingerprint();
                             let _ = self.handle_fabushi_host_rpc_json(&request_json);
-                            changed = true;
+                            if self.chrome_notify_fingerprint() != before_fp {
+                                changed = true;
+                            }
                         }
                     }
                     WkWebViewEvent::FabushiAppCrashed { reason, .. } => {
@@ -2572,9 +2963,14 @@ impl BotAttachWebView {
             }
             self.last_canvas_bounds = Some(bounds);
         }
+        let has_load_error = self.last_load_error.is_some();
+        let effective_visible =
+            is_native_surface_effectively_visible(visible, has_load_error, bw, bh);
+        self.native_surface_hidden = !effective_visible;
         #[cfg(target_os = "macos")]
         {
             if MacOsWkWebView::is_headless_or_offline_test_env() {
+                self.sync_host_lifecycle_state();
                 return false;
             }
             if let Some(ref wv) = self.macos_webview {
@@ -2611,6 +3007,10 @@ impl BotAttachWebView {
                 };
                 if let Some((wv, mut rx)) = attached {
                     self.macos_webview = Some(wv);
+                    self.last_synced_allow_focus = None;
+                    self.last_synced_drag_passthrough = None;
+                    self.last_synced_popover_passthrough = None;
+                    self.last_emitted_host_lifecycle = None;
                     if !self.bridge_listener_started {
                         self.bridge_listener_started = true;
                         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -2622,7 +3022,14 @@ impl BotAttachWebView {
                                         if !was_ready && this.webmcp_page_ready {
                                             this.schedule_post_load_snapshot_refreshes(cx);
                                         }
-                                        if this.snapshot_dirty && !this.external_modal_occluding {
+                                        if this.snapshot_dirty
+                                            && !this.external_modal_occluding
+                                            && this.host_window_active
+                                            && (this.cached_occlusion_snapshot.is_none()
+                                                || this.last_snapshot_requested_at.is_none_or(|t| {
+                                                    t.elapsed() >= MINIAPP_PASSIVE_SNAPSHOT_COOLDOWN
+                                                }))
+                                        {
                                             this.request_native_occlusion_snapshot(false);
                                         }
                                         if had_change {
@@ -2640,44 +3047,48 @@ impl BotAttachWebView {
                 }
             }
             let had_events = self.drain_native_bridge_events();
-            let resolved_url = self.resolved_webview_url();
             let can_load = self.should_load_native_webview_url();
-            let has_load_error = self.last_load_error.is_some();
-            let effective_visible = visible && !has_load_error;
+            let resolved_url_opt = can_load.then(|| self.resolved_webview_url());
+            let allow_bridge_js = self.should_inject_webview_bridge();
             let allow_focus = self.allows_native_webview_keyboard_focus() && effective_visible;
             let mut loaded_new_url = false;
             if let Some(ref mut wv) = self.macos_webview {
-                wv.set_drag_passthrough(self.drag_passthrough);
-                wv.set_popover_passthrough(self.popover_dismiss_passthrough);
-                wv.set_allow_first_responder(allow_focus);
-                if can_load
-                    && (resolved_url.starts_with("http://")
+                if self.last_synced_drag_passthrough != Some(self.drag_passthrough) {
+                    wv.set_drag_passthrough(self.drag_passthrough);
+                    self.last_synced_drag_passthrough = Some(self.drag_passthrough);
+                }
+                if self.last_synced_popover_passthrough != Some(self.popover_dismiss_passthrough) {
+                    wv.set_popover_passthrough(self.popover_dismiss_passthrough);
+                    self.last_synced_popover_passthrough = Some(self.popover_dismiss_passthrough);
+                }
+                if let Some(ref resolved_url) = resolved_url_opt {
+                    if resolved_url.starts_with("http://")
                         || resolved_url.starts_with("https://")
-                        || is_fabushi_app_uri(&resolved_url))
-                {
-                    if is_fabushi_app_uri(&resolved_url) {
-                        if let Some(ref host) = self.fapp_host {
-                            set_active_desktop_fapp_host(Some(Arc::clone(host)));
-                        }
-                    }
-                    let same_url = wv.loaded_url() == resolved_url;
-                    if !same_url {
-                        self.webmcp_ready_probe_sent = false;
-                        self.last_load_error = None;
-                        self.snapshot_dirty = true;
-                        loaded_new_url = true;
-                    }
-                    wv.load_url(&resolved_url);
-                    if self.should_inject_webview_bridge()
-                        && same_url
-                        && !has_load_error
-                        && !self.webmcp_page_ready
-                        && !self.webmcp_ready_probe_sent
+                        || is_fabushi_app_uri(resolved_url)
                     {
-                        self.webmcp_ready_probe_sent = true;
-                        wv.evaluate_js(
-                            "try{window.__GPUI_WEBMCP__&&typeof window.__GPUI_WEBMCP__.checkReady==='function'&&window.__GPUI_WEBMCP__.checkReady();}catch(_){}",
-                        );
+                        let same_url = wv.loaded_url() == resolved_url.as_str();
+                        if !same_url {
+                            if is_fabushi_app_uri(resolved_url) {
+                                if let Some(ref host) = self.fapp_host {
+                                    set_active_desktop_fapp_host(Some(Arc::clone(host)));
+                                }
+                            }
+                            self.webmcp_ready_probe_sent = false;
+                            self.last_load_error = None;
+                            self.snapshot_dirty = true;
+                            self.last_emitted_host_lifecycle = None;
+                            loaded_new_url = true;
+                            wv.load_url(resolved_url);
+                        } else if allow_bridge_js
+                            && !has_load_error
+                            && !self.webmcp_page_ready
+                            && !self.webmcp_ready_probe_sent
+                        {
+                            self.webmcp_ready_probe_sent = true;
+                            wv.evaluate_js(
+                                "try{window.__GPUI_WEBMCP__&&typeof window.__GPUI_WEBMCP__.checkReady==='function'&&window.__GPUI_WEBMCP__.checkReady();}catch(_){}",
+                            );
+                        }
                     }
                 }
                 if effective_visible {
@@ -2690,26 +3101,39 @@ impl BotAttachWebView {
                     wv.sync_bounds(bounds, true);
                 } else if self.is_floating_pip && !has_load_error {
                     wv.park_for_pip();
+                    self.last_synced_allow_focus = Some(false);
                 } else {
                     wv.sync_bounds(bounds, false);
+                    self.last_synced_allow_focus = Some(false);
+                }
+                // Sync allow_first_responder AFTER sync_bounds/park_for_pip so a transient
+                // <2px or hidden frame can never leave last_synced_allow_focus out of sync with
+                // WKWebView's internal `allow_first_responder` flag.
+                let effective_allow_focus = allow_focus && !wv.is_hidden();
+                if self.last_synced_allow_focus != Some(effective_allow_focus) {
+                    wv.set_allow_first_responder(effective_allow_focus);
+                    self.last_synced_allow_focus = Some(effective_allow_focus);
                 }
             }
+            self.sync_host_lifecycle_state();
             if loaded_new_url {
                 self.schedule_post_load_snapshot_refreshes(cx);
             } else if effective_visible
                 && !self.is_loading
+                && self.host_window_active
                 && (self.cached_occlusion_snapshot.is_none() || self.snapshot_dirty)
             {
                 self.request_native_occlusion_snapshot(false);
             }
-            if self.should_inject_webview_bridge() {
+            if allow_bridge_js {
                 self.flush_pending_webmcp_queue();
             }
             had_events
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (window, visible, cx);
+            let _ = (window, cx);
+            self.sync_host_lifecycle_state();
             false
         }
     }
@@ -3061,18 +3485,31 @@ impl BotAttachWebView {
                 self.flush_pending_webmcp_queue();
             }
             "webmcp_state_update" | "gpui_webmcp_state_update" => {
+                let prev_bg = self.has_active_background_work();
                 self.apply_bridge_origin_and_ready(&parsed);
                 let summary = parsed
                     .get("state_summary")
                     .or_else(|| parsed.get("payload"))
                     .cloned()
                     .unwrap_or(parsed);
-                if summary.is_object() {
-                    self.last_webmcp_state_summary = Some(summary);
-                } else if let Some(s) = summary.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    self.last_webmcp_state_summary = Some(serde_json::json!({ "status_text": s }));
+                let next_summary = if summary.is_object() {
+                    Some(summary)
+                } else {
+                    summary
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| serde_json::json!({ "status_text": s }))
+                };
+                if let Some(next_val) = next_summary {
+                    if self.last_webmcp_state_summary.as_ref() != Some(&next_val) {
+                        self.last_webmcp_state_summary = Some(next_val);
+                        self.maybe_queue_capabilities_sync();
+                        if self.has_active_background_work() != prev_bg {
+                            self.sync_host_lifecycle_state();
+                        }
+                    }
                 }
-                self.maybe_queue_capabilities_sync();
             }
             "web_app_cloud_storage_set" => {
                 if let Some(key) = parsed
@@ -3414,5 +3851,212 @@ mod tests {
         assert_eq!(resp.iframe_origin.as_deref(), Some("https://fabushi.app"));
         assert!(resp.app_ready);
         assert_eq!(resp.resources.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn test_should_accept_wkwebview_first_responder_blocks_programmatic_steal_and_allows_user_click()
+    {
+        // Dead, disallowed, or passthrough-blocked surfaces ALWAYS reject firstResponder.
+        assert!(!should_accept_wkwebview_first_responder(
+            false, true, false, true, true, true, true
+        ));
+        assert!(!should_accept_wkwebview_first_responder(
+            true, false, false, true, true, true, true
+        ));
+        assert!(!should_accept_wkwebview_first_responder(
+            true, true, true, true, true, true, true
+        ));
+
+        // Embedded Mini App (`require_user_click == true`) whose focus was yielded to host GPUI
+        // MUST reject programmatic JS `.focus()`, async WebKit IPC, and Tab key-view steals.
+        assert!(!should_accept_wkwebview_first_responder(
+            true, true, false, true, false, false, false
+        ));
+
+        // Explicit user click inside the Mini App (`in_user_mouse_down` or fresh inside-bounds
+        // mouseDown NSEvent) MUST be allowed to reclaim firstResponder.
+        assert!(should_accept_wkwebview_first_responder(
+            true, true, false, true, false, true, false
+        ));
+        assert!(should_accept_wkwebview_first_responder(
+            true, true, false, true, false, false, true
+        ));
+
+        // Once explicitly granted, typing & IME inside the Mini App stays accepted until yielded.
+        assert!(should_accept_wkwebview_first_responder(
+            true, true, false, true, true, false, false
+        ));
+
+        // Non-MiniApp general browser WebViews (`require_user_click == false`) keep legacy policy.
+        assert!(should_accept_wkwebview_first_responder(
+            true, true, false, false, false, false, false
+        ));
+    }
+
+    #[test]
+    fn test_miniapp_host_power_lifecycle_transitions_and_background_work() {
+        let mut wv = BotAttachWebView::new();
+        wv.presentation_mode = MiniAppPresentationMode::SidePanel;
+        wv.is_open = true;
+        wv.disclaimer_accepted = true;
+        wv.is_loading = false;
+        wv.native_surface_hidden = false;
+        wv.host_window_active = true;
+
+        // Visible + active window -> Active power mode, unfocused until user explicitly clicks.
+        let s1 = wv.compute_host_lifecycle_state();
+        assert!(s1.visible);
+        assert!(!s1.focused);
+        assert!(s1.window_active);
+        assert!(!s1.occluded);
+        assert_eq!(s1.power_mode, MiniAppHostPowerMode::Active);
+        assert!(wv.sync_host_lifecycle_state());
+        assert!(
+            !wv.sync_host_lifecycle_state(),
+            "repeated sync with unchanged state must be a zero-IPC no-op"
+        );
+
+        // User claims focus -> focused becomes true.
+        wv.pending_native_focus_claim = true;
+        assert!(wv.grant_native_focus_from_claim());
+        assert!(wv.has_native_keyboard_focus());
+        assert!(wv.compute_host_lifecycle_state().focused);
+
+        // Window loses activation while idle -> yields focus and enters Suspended.
+        assert!(wv.set_host_window_active(false));
+        assert!(!wv.native_keyboard_focused);
+        assert!(!wv.has_native_keyboard_focus());
+        let s2 = wv.compute_host_lifecycle_state();
+        assert!(!s2.window_active);
+        assert!(!s2.focused);
+        assert_eq!(s2.power_mode, MiniAppHostPowerMode::Suspended);
+
+        // If a global transfer is running while window is inactive/hidden -> BackgroundActive.
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"active_tab":"home","is_transferring":true}}"#,
+        );
+        assert!(wv.has_active_background_work());
+        assert_eq!(
+            wv.compute_host_lifecycle_state().power_mode,
+            MiniAppHostPowerMode::BackgroundActive
+        );
+        assert_eq!(wv.host_power_mode, MiniAppHostPowerMode::BackgroundActive);
+
+        // Transfer finishes while still inactive -> drops cleanly back to Suspended.
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"active_tab":"home","is_transferring":false}}"#,
+        );
+        assert!(!wv.has_active_background_work());
+        assert_eq!(
+            wv.compute_host_lifecycle_state().power_mode,
+            MiniAppHostPowerMode::Suspended
+        );
+
+        // Window reactivates -> returns to Active, still unfocused until clicked.
+        assert!(wv.set_host_window_active(true));
+        let s3 = wv.compute_host_lifecycle_state();
+        assert_eq!(s3.power_mode, MiniAppHostPowerMode::Active);
+        assert!(!s3.focused);
+
+        // Hiding the Mini App tab (switched side-panel tab) -> Suspended immediately.
+        wv.hide_native_webview();
+        let s4 = wv.compute_host_lifecycle_state();
+        assert!(!s4.visible);
+        assert!(s4.occluded);
+        assert_eq!(s4.power_mode, MiniAppHostPowerMode::Suspended);
+    }
+
+    #[test]
+    fn test_chrome_notify_fingerprint_suppresses_silent_state_redraws() {
+        let mut wv = BotAttachWebView::new();
+        wv.bot_username = "fabushi_bot".to_string();
+        wv.launching_short_name = "fabushi".to_string();
+        wv.is_open = true;
+        wv.disclaimer_accepted = true;
+
+        // First page text snapshot updates hidden bot-awareness cache without changing GPUI chrome.
+        let fp0 = wv.chrome_notify_fingerprint();
+        wv.handle_bridge_event(
+            "gpui_page_text_snapshot",
+            r#"{"title":"全球法布施","url":"fabushi-app://com.fabushi.global-dharma/ui/web/index.html","text":"正在运行"}"#,
+        );
+        assert_eq!(
+            wv.chrome_notify_fingerprint(),
+            fp0,
+            "non-visual page text snapshot must not trigger GPUI redraws"
+        );
+
+        // Duplicate webmcp_state_update must not enqueue a second CapabilitiesSynced or dirty chrome.
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"active_tab":"home","is_transferring":false}}"#,
+        );
+        let _ = wv.take_pending_actions();
+        let fp1 = wv.chrome_notify_fingerprint();
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            r#"{"payload":{"active_tab":"home","is_transferring":false}}"#,
+        );
+        assert!(wv.take_pending_actions().is_empty());
+        assert_eq!(wv.chrome_notify_fingerprint(), fp1);
+
+        // Visible chrome change (header color) MUST change fingerprint so GPUI repaints.
+        wv.handle_bridge_event("web_app_set_header_color", r##"{"color":"#112233"}"##);
+        assert_ne!(wv.chrome_notify_fingerprint(), fp1);
+    }
+
+    #[test]
+    fn test_host_visibility_and_focus_js_builders_escape_and_deep_blur() {
+        let vis_js = super::super::fapp_host::build_fabushi_host_visibility_js(
+            false,
+            false,
+            false,
+            true,
+            "suspended",
+        );
+        assert!(vis_js.contains("host.visibilityChanged"));
+        assert!(vis_js.contains("fabushi:hostVisibility"));
+        assert!(vis_js.contains("fabushi:host-visibility"));
+        assert!(vis_js.contains("__FABUSHI_HOST_STATE__"));
+        assert!(vis_js.contains("suspended"));
+
+        let blur_js = super::super::fapp_host::build_fabushi_host_focus_js(
+            false,
+            "host_mouse_down</script>",
+        );
+        assert!(blur_js.contains("host.focusChanged"));
+        assert!(blur_js.contains("fabushi:hostFocus"));
+        assert!(blur_js.contains("shadowRoot"));
+        assert!(blur_js.contains("IFRAME"));
+        assert!(blur_js.contains("el.blur()"));
+        assert!(
+            !blur_js.contains("</script>"),
+            "JS string literal must strictly escape HTML script tags"
+        );
+
+        let dom_only_blur = super::super::fapp_host::build_dom_only_blur_js();
+        assert!(dom_only_blur.contains("shadowRoot"));
+        assert!(dom_only_blur.contains("el.blur()"));
+        assert!(
+            !dom_only_blur.contains("__FABUSHI_HOST_STATE__"),
+            "zero-bridge DOM blur must never inject host globals into third-party hostedUrl sites"
+        );
+
+        let focus_js = super::super::fapp_host::build_fabushi_host_focus_js(true, "user_click");
+        assert!(focus_js.contains("host.focusChanged"));
+        assert!(!focus_js.contains("el.blur()"));
+    }
+
+    #[test]
+    fn test_native_surface_effective_visibility_rejects_degenerate_bounds() {
+        assert!(!is_native_surface_effectively_visible(true, false, 0.0, 0.0));
+        assert!(!is_native_surface_effectively_visible(true, false, 1.9, 600.0));
+        assert!(!is_native_surface_effectively_visible(true, false, 400.0, 1.5));
+        assert!(!is_native_surface_effectively_visible(false, false, 400.0, 600.0));
+        assert!(!is_native_surface_effectively_visible(true, true, 400.0, 600.0));
+        assert!(is_native_surface_effectively_visible(true, false, 2.0, 2.0));
+        assert!(is_native_surface_effectively_visible(true, false, 420.0, 780.0));
     }
 }

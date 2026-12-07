@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 pub const IDLE_ROTATION_DEG_PER_SEC: f64 = 4.5;
 pub const SENDING_ROTATION_DEG_PER_SEC: f64 = 1.15;
@@ -1429,106 +1430,120 @@ fn push_lathe_rings(
     }
 }
 
-/// Projects the 3D golden lotus-throne Buddha mesh matching `buddha_3d.html` aesthetics.
-pub fn project_3d_buddha_mesh(
-    cmds: &mut Vec<CanvasDrawCmd>,
+static BUDDHA_3D_MESH_CACHE: OnceLock<Vec<MeshQuad>> = OnceLock::new();
+
+fn static_3d_buddha_quads() -> &'static [MeshQuad] {
+    BUDDHA_3D_MESH_CACHE
+        .get_or_init(|| {
+            let mut quads: Vec<MeshQuad> = Vec::with_capacity(240);
+            let gold = [255.0, 215.0, 48.0];
+            let deep_gold = [212.0, 165.0, 38.0];
+            let pink_lotus = [238.0, 145.0, 180.0];
+
+            // 1. Lotus Throne Pedestal
+            push_lathe_rings(
+                &mut quads,
+                &[
+                    (-1.26, 0.96, 0.72),
+                    (-1.12, 1.04, 0.78),
+                    (-0.96, 0.74, 0.56),
+                    (-0.78, 0.92, 0.68),
+                    (-0.62, 0.88, 0.64),
+                ],
+                14,
+                deep_gold,
+                0.75,
+            );
+
+            // 2. Sculpted 12-petal Lotus Throne ring
+            for i in 0..12 {
+                let a = (i as f64 / 12.0) * 2.0 * PI;
+                let da = 0.22;
+                let r_in = 0.72;
+                let r_mid = 1.08;
+                let r_tip = 0.96;
+                let z_scale = 0.75;
+                let v0 = Vec3 {
+                    x: r_in * (a - da).cos(),
+                    y: -0.90,
+                    z: r_in * z_scale * (a - da).sin(),
+                };
+                let v1 = Vec3 {
+                    x: r_in * (a + da).cos(),
+                    y: -0.90,
+                    z: r_in * z_scale * (a + da).sin(),
+                };
+                let v2 = Vec3 {
+                    x: r_mid * (a + da * 0.55).cos(),
+                    y: -0.70,
+                    z: r_mid * z_scale * (a + da * 0.55).sin(),
+                };
+                let v3 = Vec3 {
+                    x: r_tip * a.cos(),
+                    y: -0.60,
+                    z: r_tip * z_scale * a.sin(),
+                };
+                quads.push(MeshQuad {
+                    verts: [v0, v1, v2, v3],
+                    base_rgb: pink_lotus,
+                    metallic: 0.35,
+                });
+            }
+
+            // 3. Crossed Padmasana legs + robe torso + neck
+            push_lathe_rings(
+                &mut quads,
+                &[
+                    (-0.62, 0.84, 0.54),
+                    (-0.42, 0.78, 0.48),
+                    (-0.22, 0.52, 0.36),
+                    (0.06, 0.44, 0.30),
+                    (0.32, 0.50, 0.30),
+                    (0.46, 0.22, 0.20),
+                    (0.56, 0.16, 0.16),
+                ],
+                12,
+                gold,
+                0.9,
+            );
+
+            // 4. Head sphere + Ushnisha crown
+            push_lathe_rings(
+                &mut quads,
+                &[
+                    (0.56, 0.18, 0.18),
+                    (0.68, 0.29, 0.28),
+                    (0.84, 0.31, 0.30),
+                    (0.98, 0.24, 0.24),
+                    (1.06, 0.12, 0.12),
+                    (1.16, 0.14, 0.14),
+                    (1.24, 0.04, 0.04),
+                ],
+                12,
+                gold,
+                0.92,
+            );
+            quads
+        })
+        .as_slice()
+}
+
+/// Compact projected polygon for low-allocation 3D Zen Buddha rendering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZenPolyLite {
+    pub pts: [[f64; 2]; 4],
+    pub fill: String,
+}
+
+fn project_3d_buddha_polys(
     cx: f64,
     cy: f64,
     scale_px: f64,
     rot_y: f64,
     rot_x: f64,
     breath_scale: f64,
-) {
-    let mut quads: Vec<MeshQuad> = Vec::with_capacity(240);
-    let gold = [255.0, 215.0, 48.0];
-    let deep_gold = [212.0, 165.0, 38.0];
-    let pink_lotus = [238.0, 145.0, 180.0];
-
-    // 1. Lotus Throne Pedestal
-    push_lathe_rings(
-        &mut quads,
-        &[
-            (-1.26, 0.96, 0.72),
-            (-1.12, 1.04, 0.78),
-            (-0.96, 0.74, 0.56),
-            (-0.78, 0.92, 0.68),
-            (-0.62, 0.88, 0.64),
-        ],
-        14,
-        deep_gold,
-        0.75,
-    );
-
-    // 2. Sculpted 12-petal Lotus Throne ring
-    for i in 0..12 {
-        let a = (i as f64 / 12.0) * 2.0 * PI;
-        let da = 0.22;
-        let r_in = 0.72;
-        let r_mid = 1.08;
-        let r_tip = 0.96;
-        let z_scale = 0.75;
-        let v0 = Vec3 {
-            x: r_in * (a - da).cos(),
-            y: -0.90,
-            z: r_in * z_scale * (a - da).sin(),
-        };
-        let v1 = Vec3 {
-            x: r_in * (a + da).cos(),
-            y: -0.90,
-            z: r_in * z_scale * (a + da).sin(),
-        };
-        let v2 = Vec3 {
-            x: r_mid * (a + da * 0.55).cos(),
-            y: -0.70,
-            z: r_mid * z_scale * (a + da * 0.55).sin(),
-        };
-        let v3 = Vec3 {
-            x: r_tip * a.cos(),
-            y: -0.60,
-            z: r_tip * z_scale * a.sin(),
-        };
-        quads.push(MeshQuad {
-            verts: [v0, v1, v2, v3],
-            base_rgb: pink_lotus,
-            metallic: 0.35,
-        });
-    }
-
-    // 3. Crossed Padmasana legs + robe torso + neck
-    push_lathe_rings(
-        &mut quads,
-        &[
-            (-0.62, 0.84, 0.54),
-            (-0.42, 0.78, 0.48),
-            (-0.22, 0.52, 0.36),
-            (0.06, 0.44, 0.30),
-            (0.32, 0.50, 0.30),
-            (0.46, 0.22, 0.20),
-            (0.56, 0.16, 0.16),
-        ],
-        12,
-        gold,
-        0.9,
-    );
-
-    // 4. Head sphere + Ushnisha crown
-    push_lathe_rings(
-        &mut quads,
-        &[
-            (0.56, 0.18, 0.18),
-            (0.68, 0.29, 0.28),
-            (0.84, 0.31, 0.30),
-            (0.98, 0.24, 0.24),
-            (1.06, 0.12, 0.12),
-            (1.16, 0.14, 0.14),
-            (1.24, 0.04, 0.04),
-        ],
-        12,
-        gold,
-        0.92,
-    );
-
-    // Transform & project
+) -> Vec<ZenPolyLite> {
+    let quads = static_3d_buddha_quads();
     let cy_rot = rot_y.cos();
     let sy_rot = rot_y.sin();
     let cx_rot = rot_x.cos();
@@ -1540,10 +1555,8 @@ pub fn project_3d_buddha_mesh(
         let sx = v.x * breath_scale;
         let sy = v.y * breath_scale;
         let sz = v.z * breath_scale;
-        // Rotate around Y
         let x1 = sx * cy_rot + sz * sy_rot;
         let z1 = -sx * sy_rot + sz * cy_rot;
-        // Rotate around X
         let y2 = sy * cx_rot - z1 * sx_rot;
         let z2 = sy * sx_rot + z1 * cx_rot;
         Vec3 { x: x1, y: y2, z: z2 }
@@ -1560,14 +1573,14 @@ pub fn project_3d_buddha_mesh(
         y: 0.0,
         z: 1.0,
     };
-
-    struct ProjectedPoly {
-        z_avg: f64,
-        pts: Vec<[f64; 2]>,
-        fill: String,
+    let half_v = Vec3 {
+        x: light_dir.x + view_dir.x,
+        y: light_dir.y + view_dir.y,
+        z: light_dir.z + view_dir.z,
     }
+    .norm();
 
-    let mut projected: Vec<ProjectedPoly> = Vec::with_capacity(quads.len());
+    let mut projected: Vec<(f64, ZenPolyLite)> = Vec::with_capacity(quads.len());
     for q in quads {
         let tv = [
             transform(q.verts[0]),
@@ -1578,7 +1591,6 @@ pub fn project_3d_buddha_mesh(
         let e1 = tv[1].sub(tv[0]);
         let e2 = tv[2].sub(tv[0]);
         let mut n = e1.cross(e2).norm();
-        // Ensure outward winding check works cleanly against camera view vector
         let center_v = Vec3 {
             x: (tv[0].x + tv[1].x + tv[2].x + tv[3].x) * 0.25,
             y: (tv[0].y + tv[1].y + tv[2].y + tv[3].y) * 0.25,
@@ -1596,41 +1608,49 @@ pub fn project_3d_buddha_mesh(
         }
 
         let lambert = n.dot(light_dir).max(0.0);
-        let half_v = Vec3 {
-            x: light_dir.x + view_dir.x,
-            y: light_dir.y + view_dir.y,
-            z: light_dir.z + view_dir.z,
-        }
-        .norm();
-        let spec = n.dot(half_v).max(0.0).powf(16.0) * q.metallic;
+        let spec = n.dot(half_v).max(0.0).powi(16) * q.metallic;
         let intensity = 0.28 + lambert * 0.68;
 
         let r = (q.base_rgb[0] * intensity + 255.0 * spec * 0.55).clamp(0.0, 255.0) as u8;
         let g = (q.base_rgb[1] * intensity + 240.0 * spec * 0.55).clamp(0.0, 255.0) as u8;
         let b = (q.base_rgb[2] * intensity + 185.0 * spec * 0.45).clamp(0.0, 255.0) as u8;
 
-        let pts: Vec<[f64; 2]> = tv
-            .iter()
-            .map(|p| {
-                let denom = (cam_dist - p.z).max(0.5);
-                let persp = focal / denom;
-                [cx + p.x * persp, cy - p.y * persp]
-            })
-            .collect();
+        let proj = |p: Vec3| -> [f64; 2] {
+            let denom = (cam_dist - p.z).max(0.5);
+            let persp = focal / denom;
+            [
+                ((cx + p.x * persp) * 10.0).round() * 0.1,
+                ((cy - p.y * persp) * 10.0).round() * 0.1,
+            ]
+        };
+        let pts = [proj(tv[0]), proj(tv[1]), proj(tv[2]), proj(tv[3])];
 
-        projected.push(ProjectedPoly {
-            z_avg: center_v.z,
-            pts,
-            fill: format!("rgb({r}, {g}, {b})"),
-        });
+        projected.push((
+            center_v.z,
+            ZenPolyLite {
+                pts,
+                fill: format!("rgb({r},{g},{b})"),
+            },
+        ));
     }
 
-    // Painter's sort back-to-front (smaller z is farther from camera)
-    projected.sort_by(|a, b| a.z_avg.total_cmp(&b.z_avg));
+    projected.sort_by(|a, b| a.0.total_cmp(&b.0));
+    projected.into_iter().map(|(_, p)| p).collect()
+}
 
-    for poly in projected {
+/// Projects the 3D golden lotus-throne Buddha mesh matching `buddha_3d.html` aesthetics.
+pub fn project_3d_buddha_mesh(
+    cmds: &mut Vec<CanvasDrawCmd>,
+    cx: f64,
+    cy: f64,
+    scale_px: f64,
+    rot_y: f64,
+    rot_x: f64,
+    breath_scale: f64,
+) {
+    for poly in project_3d_buddha_polys(cx, cy, scale_px, rot_y, rot_x, breath_scale) {
         cmds.push(CanvasDrawCmd::DrawPolygon {
-            points: poly.pts,
+            points: poly.pts.to_vec(),
             fill: poly.fill,
             stroke: Some("rgba(122, 75, 11, 0.22)".to_string()),
             line_width: 0.6,
@@ -2408,6 +2428,229 @@ pub fn render_zen_scene(
     cmds
 }
 
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() * 0.1
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() * 0.001
+}
+
+/// Compact projected lotus marker on the Home globe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HomeLotusPoint {
+    pub x: f64,
+    pub y: f64,
+    pub r: f64,
+}
+
+/// Compact projected golden Dharma beam arc on the Home globe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HomeBeamVisual {
+    pub sx: f64,
+    pub sy: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub ex: f64,
+    pub ey: f64,
+    pub hx: f64,
+    pub hy: f64,
+    pub tx: f64,
+    pub ty: f64,
+    pub progress: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Ultra-compact Home scene descriptor (~250-500 bytes JSON) replacing ~15-40 KB full draw lists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HomeFrameLite {
+    pub w: f64,
+    pub h: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub radius: f64,
+    pub rot_lon_deg: f64,
+    pub tilt_lat_deg: f64,
+    pub is_3d: bool,
+    pub time_s: f64,
+    pub lotuses: Vec<HomeLotusPoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beams: Vec<HomeBeamVisual>,
+}
+
+/// Ultra-compact Zen Room scene descriptor (~180 bytes in 2D, compact polygons in 3D).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZenFrameLite {
+    pub w: f64,
+    pub h: f64,
+    pub time_s: f64,
+    pub is_3d: bool,
+    pub is_burning: bool,
+    pub auto_rotate: bool,
+    pub incense_progress: f64,
+    pub show_book: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub book_title: Option<String>,
+    pub breath: f64,
+    pub float_y: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buddha_polys: Vec<ZenPolyLite>,
+}
+
+/// Projects only the dynamic per-frame Home globe state (cached layers & LUT sphere draw on JS side).
+pub fn render_home_frame_lite(
+    state: &GlobeSceneState,
+    width: f64,
+    height: f64,
+    now_ms: f64,
+    is_3d: bool,
+) -> Option<HomeFrameLite> {
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let t = state.time_seconds;
+    let cx = width / 2.0;
+    let cy = height * 0.34;
+    let radius = (width.min(height) * 0.34).clamp(122.0, 260.0);
+    let tilt = if is_3d { state.tilt_lat_deg } else { 0.0 };
+
+    let mut lotuses = Vec::with_capacity(GLOBE_LOTUS_NODES.len());
+    for (i, &(lat, lng)) in GLOBE_LOTUS_NODES.iter().enumerate() {
+        if let Some(pos) =
+            project_lat_lng_3d(lat, lng, cx, cy, radius, state.rotation_lon_deg, tilt, -0.16)
+        {
+            let node_pulse = 0.5 + (t * 1.5 + i as f64).sin() * 0.5;
+            lotuses.push(HomeLotusPoint {
+                x: round1(pos.x),
+                y: round1(pos.y),
+                r: round1(8.0 + node_pulse * 2.4),
+            });
+        }
+    }
+
+    let mut beams = Vec::with_capacity(state.beams.len());
+    for beam in &state.beams {
+        let age_ms = (now_ms - beam.started_at_ms).max(0.0);
+        let progress = (age_ms / beam.duration_ms).clamp(0.0, 1.0);
+        if progress <= 0.0 {
+            continue;
+        }
+        let Some(start) = project_lat_lng_3d(
+            beam.from_lat,
+            beam.from_lng,
+            cx,
+            cy,
+            radius,
+            state.rotation_lon_deg,
+            tilt,
+            -0.16,
+        ) else {
+            continue;
+        };
+        let Some(end) = project_lat_lng_3d(
+            beam.to_lat,
+            beam.to_lng,
+            cx,
+            cy,
+            radius,
+            state.rotation_lon_deg,
+            tilt,
+            -0.16,
+        ) else {
+            continue;
+        };
+        let ctrl_x = (start.x + end.x) / 2.0;
+        let ctrl_y = start.y.min(end.y) - radius * (0.24 + progress * 0.10);
+        let (hx, hy) = quadratic_point(start.x, start.y, ctrl_x, ctrl_y, end.x, end.y, progress);
+        let tail_t = (progress - 0.18).clamp(0.0, 1.0);
+        let (tx, ty) = quadratic_point(start.x, start.y, ctrl_x, ctrl_y, end.x, end.y, tail_t);
+        beams.push(HomeBeamVisual {
+            sx: round1(start.x),
+            sy: round1(start.y),
+            cx: round1(ctrl_x),
+            cy: round1(ctrl_y),
+            ex: round1(end.x),
+            ey: round1(end.y),
+            hx: round1(hx),
+            hy: round1(hy),
+            tx: round1(tx),
+            ty: round1(ty),
+            progress: round3(progress),
+            label: if progress > 0.82 {
+                beam.to_label.clone()
+            } else {
+                None
+            },
+        });
+    }
+
+    Some(HomeFrameLite {
+        w: round1(width),
+        h: round1(height),
+        cx: round1(cx),
+        cy: round1(cy),
+        radius: round1(radius),
+        rot_lon_deg: round3(state.rotation_lon_deg),
+        tilt_lat_deg: round3(tilt),
+        is_3d,
+        time_s: round3(t),
+        lotuses,
+        beams,
+    })
+}
+
+/// Projects only the dynamic per-frame Zen Room state (cached 2D backdrop/Buddha/offerings on JS side).
+pub fn render_zen_frame_lite(
+    state: &ZenSceneState,
+    width: f64,
+    height: f64,
+    is_3d: bool,
+    show_book: bool,
+    book_title: Option<&str>,
+) -> Option<ZenFrameLite> {
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let t = state.time_seconds;
+    let breath = 1.0 + zen_breathing_offset(t);
+    let float_y = zen_float_offset(t);
+    let buddha_polys = if is_3d {
+        let cx = width / 2.0;
+        let buddha_cy = height * 0.36 + float_y;
+        let scale_px = (width.min(height) * 0.25).clamp(90.0, 180.0);
+        project_3d_buddha_polys(
+            cx,
+            buddha_cy,
+            scale_px,
+            state.buddha_rot_y,
+            state.buddha_rot_x,
+            breath,
+        )
+    } else {
+        Vec::new()
+    };
+
+    Some(ZenFrameLite {
+        w: round1(width),
+        h: round1(height),
+        time_s: round3(t),
+        is_3d,
+        is_burning: state.is_burning,
+        auto_rotate: state.auto_rotate,
+        incense_progress: round3(state.incense_progress),
+        show_book,
+        book_title: if show_book {
+            Some(book_title.unwrap_or("选择功课").to_string())
+        } else {
+            None
+        },
+        breath: round3(breath),
+        float_y: round1(float_y),
+        buddha_polys,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2462,5 +2705,44 @@ mod tests {
             .filter(|c| matches!(c, CanvasDrawCmd::DrawPolygon { .. }))
             .count();
         assert!(polygon_count > 40, "3D Buddha mesh should emit polygons, got {polygon_count}");
+    }
+
+    #[test]
+    fn lite_scene_frames_slash_serialization_size_dramatically() {
+        let mut globe = GlobeSceneState::default();
+        globe.add_beam(39.9, 116.4, 35.6, 139.7, Some("日本".into()), 1000.0, 1600.0);
+        globe.advance(500.0, 1500.0);
+
+        let full_home = render_home_scene(&globe, 420.0, 780.0, 1500.0, false);
+        let full_home_json = serde_json::to_string(&full_home).unwrap();
+        let lite_home = render_home_frame_lite(&globe, 420.0, 780.0, 1500.0, false).unwrap();
+        let lite_home_json = serde_json::to_string(&lite_home).unwrap();
+        assert!(
+            lite_home_json.len() * 20 < full_home_json.len(),
+            "expected >20x Home scene payload reduction: lite={}B vs full={}B",
+            lite_home_json.len(),
+            full_home_json.len()
+        );
+        assert!(!lite_home.lotuses.is_empty());
+        assert_eq!(lite_home.beams.len(), 1);
+
+        let mut zen = ZenSceneState::default();
+        zen.is_burning = true;
+        zen.advance(500.0);
+        let full_zen = render_zen_scene(&zen, 420.0, 780.0, false, false, Some("心经"));
+        let full_zen_json = serde_json::to_string(&full_zen).unwrap();
+        let lite_zen = render_zen_frame_lite(&zen, 420.0, 780.0, false, false, Some("心经")).unwrap();
+        let lite_zen_json = serde_json::to_string(&lite_zen).unwrap();
+        assert!(
+            lite_zen_json.len() * 80 < full_zen_json.len(),
+            "expected >80x Zen 2D scene payload reduction: lite={}B vs full={}B",
+            lite_zen_json.len(),
+            full_zen_json.len()
+        );
+        assert!(lite_zen.buddha_polys.is_empty());
+
+        let lite_zen_3d =
+            render_zen_frame_lite(&zen, 420.0, 780.0, true, false, Some("心经")).unwrap();
+        assert!(lite_zen_3d.buddha_polys.len() > 40);
     }
 }

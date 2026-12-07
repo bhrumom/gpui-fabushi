@@ -1924,6 +1924,7 @@ struct StreamConsumerState {
     last_edit_at: Option<Instant>,
     dirty: bool,
     pending_staged_commentaries: Vec<String>,
+    last_committed_commentary: Option<(MsgId, String)>,
     plan_status_md: Option<String>,
 }
 
@@ -1947,6 +1948,7 @@ impl StreamConsumerState {
             last_edit_at: None,
             dirty: false,
             pending_staged_commentaries: Vec::new(),
+            last_committed_commentary: None,
             plan_status_md: None,
         }
     }
@@ -1967,6 +1969,7 @@ impl StreamConsumerState {
                 if !trimmed.is_empty() {
                     self.pending_staged_commentaries.push(trimmed.to_string());
                     self.round_answer_buf.clear();
+                    self.thinking_buf.clear();
                     true
                 } else {
                     false
@@ -2123,10 +2126,10 @@ impl StreamConsumerState {
                 true
             }
             HermesEvent::TextDelta { text, accumulated } => {
-                if !text.is_empty() {
-                    self.round_answer_buf.push_str(&text);
-                } else if self.round_answer_buf.is_empty() && !accumulated.is_empty() {
+                if !accumulated.is_empty() {
                     self.round_answer_buf = accumulated;
+                } else if !text.is_empty() {
+                    self.round_answer_buf.push_str(&text);
                 }
                 self.bot_msg_id.is_none()
                     && !strip_state_patches_for_display(&self.round_answer_buf)
@@ -2627,10 +2630,71 @@ fn should_suppress_group_outbound_reply(
     }
 }
 
+#[derive(Clone)]
+struct DmBotTurnFence {
+    db_key: usize,
+    chat_id: i64,
+    bot_user_id: u64,
+    generation: u64,
+}
+
+fn dm_bot_turn_generations()
+-> &'static parking_lot::Mutex<HashMap<(usize, i64, u64), u64>> {
+    static MAP: std::sync::OnceLock<parking_lot::Mutex<HashMap<(usize, i64, u64), u64>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+impl DmBotTurnFence {
+    fn acquire(state: &Arc<AppState>, chat_id: ChatId, bot_user_id: UserId) -> Self {
+        let db_key = Arc::as_ptr(&state.db) as usize;
+        let mut guard = dm_bot_turn_generations().lock();
+        let entry = guard
+            .entry((db_key, chat_id.0, bot_user_id.0))
+            .or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        let generation = *entry;
+        Self {
+            db_key,
+            chat_id: chat_id.0,
+            bot_user_id: bot_user_id.0,
+            generation,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        dm_bot_turn_generations()
+            .lock()
+            .get(&(self.db_key, self.chat_id, self.bot_user_id))
+            .copied()
+            == Some(self.generation)
+    }
+}
+
+fn attach_inline_kb_to_pts_update(
+    pts_update: &mut gpui_telegram_proto::sync::PtsUpdate,
+    kb_rows_opt: Option<Vec<Vec<InlineKeyboardButton>>>,
+) {
+    let Some(rows) = kb_rows_opt else {
+        return;
+    };
+    if let UpdateEvent::NewMessage(ref mut item) | UpdateEvent::EditMessage(ref mut item) =
+        pts_update.event
+    {
+        item.inline_keyboard = (!rows.is_empty()).then(|| rows.clone());
+        item.reply_markup = Some(gpui_telegram_proto::message::ReplyMarkup::InlineKeyboard(
+            gpui_telegram_proto::message::InlineKeyboardMarkup {
+                inline_keyboard: rows,
+            },
+        ));
+    }
+}
+
 fn flush_streamed_bot_message(
     state: &Arc<AppState>,
     params: &BotStreamTurnParams,
     consumer: &mut StreamConsumerState,
+    dm_fence: Option<&DmBotTurnFence>,
     is_final: bool,
     is_group_chat: bool,
     allow_stay_silent: bool,
@@ -2643,6 +2707,16 @@ fn flush_streamed_bot_message(
                 agent_id = %fence.agent_id,
                 nonce = %fence.nonce,
                 "Suppressing bot reply commit: floor turn nonce is no longer active"
+            );
+            return;
+        }
+    }
+    if let Some(fence) = dm_fence {
+        if !fence.is_active() {
+            tracing::info!(
+                chat_id = params.chat_id.0,
+                bot_user_id = params.bot_user_id.0,
+                "Suppressing bot reply commit: newer 1:1 user turn preempted this turn"
             );
             return;
         }
@@ -2692,25 +2766,78 @@ fn flush_streamed_bot_message(
     }
 
     if !consumer.pending_staged_commentaries.is_empty() {
-        let staged_items: Vec<String> = consumer.pending_staged_commentaries.drain(..).collect();
-        for staged_text in staged_items {
-            if staged_text.trim().is_empty() {
-                continue;
+        let staged_items: Vec<String> = consumer
+            .pending_staged_commentaries
+            .drain(..)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if !staged_items.is_empty() {
+            let mut staged_iter = staged_items.into_iter();
+            if let Some(live_id) = consumer.bot_msg_id.take() {
+                let had_kb = consumer.last_kb_json.take().is_some();
+                consumer.last_rendered.clear();
+                let latest_chat_msg_id = state
+                    .db
+                    .get_chat(params.chat_id)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.last_message_id.0)
+                    .unwrap_or(0);
+                if latest_chat_msg_id <= live_id.0 {
+                    // Promote the ephemeral thinking/progress bubble in place into the first staged
+                    // commentary, then keep `bot_msg_id = None` so subsequent progress & final answer
+                    // ALWAYS receive a strictly higher message_id below every commentary bubble.
+                    if let Some(first_staged) = staged_iter.next() {
+                        if had_kb {
+                            let _ = state.db.save_message_extras(
+                                params.chat_id,
+                                live_id,
+                                None,
+                                None,
+                            );
+                        }
+                        if let Ok(mut pts_update) = state.message_pipeline.edit_message(
+                            params.chat_id,
+                            live_id,
+                            MessageContent::plain_text(&first_staged),
+                        ) {
+                            if had_kb {
+                                attach_inline_kb_to_pts_update(&mut pts_update, Some(Vec::new()));
+                            }
+                            broadcast_chat_pts(state, params.chat_id, pts_update);
+                            consumer.last_committed_commentary = Some((live_id, first_staged));
+                        }
+                    }
+                } else {
+                    // Newer messages already exist after `live_id`: delete the stale ephemeral
+                    // placeholder so staged commentary lands cleanly at the bottom in order.
+                    if let Ok(del_pts) = state.message_pipeline.delete_messages(
+                        params.chat_id,
+                        vec![live_id],
+                        true,
+                    ) {
+                        broadcast_chat_pts(state, params.chat_id, del_pts);
+                    }
+                }
             }
-            let mut staged_msg = MessageItem::new(
-                MsgId(0),
-                params.chat_id,
-                params.bot_user_id,
-                PeerId::Chat(params.chat_id),
-                MessageContent::plain_text(&staged_text),
-            );
-            staged_msg.flags.is_out = false;
-            if let Ok(pts_update) = state.message_pipeline.process_incoming_message(staged_msg) {
-                broadcast_chat_pts(state, params.chat_id, pts_update);
+            for staged_text in staged_iter {
+                let mut staged_msg = MessageItem::new(
+                    MsgId(0),
+                    params.chat_id,
+                    params.bot_user_id,
+                    PeerId::Chat(params.chat_id),
+                    MessageContent::plain_text(&staged_text),
+                );
+                staged_msg.flags.is_out = false;
+                if let Ok(pts_update) = state.message_pipeline.process_incoming_message(staged_msg)
+                {
+                    if let UpdateEvent::NewMessage(ref saved) = pts_update.event {
+                        consumer.last_committed_commentary = Some((saved.id, staged_text));
+                    }
+                    broadcast_chat_pts(state, params.chat_id, pts_update);
+                }
             }
         }
-        // If no live progress message was started yet, keep bot_msg_id None so the final answer
-        // lands below the staged commentary bubbles cleanly.
     }
 
     let rendered = consumer.render_with_apps(
@@ -2719,6 +2846,8 @@ fn flush_streamed_bot_message(
         &params.companion_apps,
     );
     if rendered.trim().is_empty() {
+        consumer.last_edit_at = Some(Instant::now());
+        consumer.dirty = false;
         return;
     }
 
@@ -2733,17 +2862,89 @@ fn flush_streamed_bot_message(
         } else {
             Vec::new()
         };
-    attach_companion_webapp_button(
-        &mut kb_rows,
-        &params.companion_apps,
-        consumer.executed_miniapp_tool(),
-    );
+    if is_final {
+        attach_companion_webapp_button(
+            &mut kb_rows,
+            &params.companion_apps,
+            consumer.executed_miniapp_tool(),
+        );
+    }
 
     let kb_json_opt = if kb_rows.is_empty() {
         None
     } else {
         serde_json::to_string(&kb_rows).ok()
     };
+
+    // Commentary-only finalization: if the final rendered answer is identical to the latest
+    // staged commentary bubble already at the tail of the chat, reuse it instead of duplicating.
+    if is_final && consumer.bot_msg_id.is_none() {
+        if let Some((comm_id, ref comm_text)) = consumer.last_committed_commentary {
+            let latest_chat_msg_id = state
+                .db
+                .get_chat(params.chat_id)
+                .ok()
+                .flatten()
+                .map(|c| c.last_message_id.0)
+                .unwrap_or(0);
+            if rendered.trim() == comm_text.trim() && latest_chat_msg_id <= comm_id.0 {
+                let kb_changed = kb_json_opt.is_some() && kb_json_opt != consumer.last_kb_json;
+                if kb_changed {
+                    if let Some(ref kb_json) = kb_json_opt {
+                        let _ = state.db.save_message_extras(
+                            params.chat_id,
+                            comm_id,
+                            Some(kb_json),
+                            None,
+                        );
+                    }
+                    if let Ok(mut pts_update) = state.message_pipeline.edit_message(
+                        params.chat_id,
+                        comm_id,
+                        MessageContent::plain_text(&rendered),
+                    ) {
+                        attach_inline_kb_to_pts_update(&mut pts_update, Some(kb_rows));
+                        broadcast_chat_pts(state, params.chat_id, pts_update);
+                    }
+                    consumer.last_kb_json = kb_json_opt;
+                }
+                consumer.bot_msg_id = Some(comm_id);
+                consumer.last_rendered = rendered;
+                consumer.last_edit_at = Some(Instant::now());
+                consumer.dirty = false;
+                if is_group_chat {
+                    crate::server::record_group_bot_reply(state, params.chat_id, params.bot_user_id);
+                }
+                return;
+            }
+        }
+    }
+
+    // Never allow a final answer to overwrite an older ephemeral progress slot above newer
+    // messages (such as staged commentaries or tool-emitted messages). Relocate cleanly to tail.
+    if is_final {
+        if let Some(live_id) = consumer.bot_msg_id {
+            let latest_chat_msg_id = state
+                .db
+                .get_chat(params.chat_id)
+                .ok()
+                .flatten()
+                .map(|c| c.last_message_id.0)
+                .unwrap_or(0);
+            if latest_chat_msg_id > live_id.0 {
+                if let Ok(del_pts) = state.message_pipeline.delete_messages(
+                    params.chat_id,
+                    vec![live_id],
+                    true,
+                ) {
+                    broadcast_chat_pts(state, params.chat_id, del_pts);
+                }
+                consumer.bot_msg_id = None;
+                consumer.last_rendered.clear();
+                consumer.last_kb_json = None;
+            }
+        }
+    }
 
     if let Some(msg_id) = consumer.bot_msg_id {
         let kb_changed = kb_json_opt.is_some() && kb_json_opt != consumer.last_kb_json;
@@ -2757,14 +2958,20 @@ fn flush_streamed_bot_message(
                 }
                 consumer.last_kb_json = kb_json_opt;
             }
-            if let Ok(pts_update) = state.message_pipeline.edit_message(
+            if let Ok(mut pts_update) = state.message_pipeline.edit_message(
                 params.chat_id,
                 msg_id,
                 MessageContent::plain_text(&rendered),
             ) {
+                if !kb_rows.is_empty() {
+                    attach_inline_kb_to_pts_update(&mut pts_update, Some(kb_rows));
+                }
                 broadcast_chat_pts(state, params.chat_id, pts_update);
                 consumer.last_rendered = rendered;
             }
+        }
+        if is_group_chat && is_final {
+            crate::server::record_group_bot_reply(state, params.chat_id, params.bot_user_id);
         }
     } else {
         let mut bot_msg = MessageItem::new(
@@ -2775,7 +2982,7 @@ fn flush_streamed_bot_message(
             MessageContent::plain_text(&rendered),
         );
         bot_msg.flags.is_out = false;
-        if let Ok(pts_update) = state.message_pipeline.process_incoming_message(bot_msg) {
+        if let Ok(mut pts_update) = state.message_pipeline.process_incoming_message(bot_msg) {
             if let UpdateEvent::NewMessage(saved) = &pts_update.event {
                 consumer.bot_msg_id = Some(saved.id);
                 if let Some(ref kb_json) = kb_json_opt {
@@ -2785,6 +2992,9 @@ fn flush_streamed_bot_message(
                             .save_message_extras(params.chat_id, saved.id, Some(kb_json), None);
                     consumer.last_kb_json = kb_json_opt;
                 }
+            }
+            if !kb_rows.is_empty() {
+                attach_inline_kb_to_pts_update(&mut pts_update, Some(kb_rows));
             }
             broadcast_chat_pts(state, params.chat_id, pts_update);
             consumer.last_rendered = rendered;
@@ -2904,6 +3114,14 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
     )
     .ok()
     .map(|(sid, _)| sid);
+
+    let dm_fence = (!is_group_chat && params.floor_fence.is_none()).then(|| {
+        let fence = DmBotTurnFence::acquire(state, params.chat_id, params.bot_user_id);
+        if let Some(ref sid) = session_id_opt {
+            let _ = target_engine.cancel_session(sid);
+        }
+        fence
+    });
 
     let room_name = chat_rec
         .as_ref()
@@ -3250,6 +3468,7 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
             state,
             &params,
             &mut err_consumer,
+            dm_fence.as_ref(),
             true,
             is_group_chat,
             allow_stay_silent,
@@ -3284,6 +3503,7 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
                 state,
                 &params,
                 &mut err_consumer,
+                dm_fence.as_ref(),
                 true,
                 is_group_chat,
                 allow_stay_silent,
@@ -3357,7 +3577,9 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
     lease_renew_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        if params.floor_fence.as_ref().is_some_and(|f| !f.is_active()) {
+        if params.floor_fence.as_ref().is_some_and(|f| !f.is_active())
+            || dm_fence.as_ref().is_some_and(|f| !f.is_active())
+        {
             preempted = true;
             break;
         }
@@ -3373,7 +3595,9 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
             _ = lease_renew_interval.tick() => LoopWake::LeaseRenew,
             ev = rx.recv() => LoopWake::Event(ev),
         };
-        if params.floor_fence.as_ref().is_some_and(|f| !f.is_active()) {
+        if params.floor_fence.as_ref().is_some_and(|f| !f.is_active())
+            || dm_fence.as_ref().is_some_and(|f| !f.is_active())
+        {
             preempted = true;
             break;
         }
@@ -3391,6 +3615,7 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
                     state,
                     &params,
                     &mut consumer,
+                    dm_fence.as_ref(),
                     false,
                     is_group_chat,
                     allow_stay_silent,
@@ -3432,6 +3657,7 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
                         state,
                         &params,
                         &mut consumer,
+                        dm_fence.as_ref(),
                         true,
                         is_group_chat,
                         allow_stay_silent,
@@ -3447,6 +3673,7 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
                         state,
                         &params,
                         &mut consumer,
+                        dm_fence.as_ref(),
                         false,
                         is_group_chat,
                         allow_stay_silent,
@@ -3457,7 +3684,19 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
         }
     }
 
-    if !preempted && !consumer.saw_terminal_event {
+    if preempted && !consumer.saw_terminal_event {
+        if let Some(live_id) = consumer.bot_msg_id.take() {
+            if consumer.raw_answer_text().trim().is_empty() {
+                if let Ok(del_pts) = state.message_pipeline.delete_messages(
+                    params.chat_id,
+                    vec![live_id],
+                    true,
+                ) {
+                    broadcast_chat_pts(state, params.chat_id, del_pts);
+                }
+            }
+        }
+    } else if !preempted && !consumer.saw_terminal_event {
         if consumer.needs_provider_button
             && target_engine
                 .providers_for_user(&params.sender_id.0.to_string())
@@ -3478,6 +3717,7 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
             state,
             &params,
             &mut consumer,
+            dm_fence.as_ref(),
             true,
             is_group_chat,
             allow_stay_silent,
@@ -9604,5 +9844,370 @@ mod tests {
 
         gw_srv.abort();
         mock_srv.abort();
+    }
+
+    fn make_test_stream_params(
+        chat_id: ChatId,
+        sender_id: UserId,
+        bot_user_id: UserId,
+        prompt: &str,
+    ) -> BotStreamTurnParams {
+        BotStreamTurnParams {
+            chat_id,
+            sender_id,
+            bot_user_id,
+            prompt: prompt.to_string(),
+            base_system_prompt: None,
+            bot_display_name: Some("全球法布施".to_string()),
+            explicit_model: None,
+            bot_model: None,
+            extra_context_sections: Vec::new(),
+            bound_miniapps: Vec::new(),
+            structured_context_sections: Vec::new(),
+            companion_apps: Vec::new(),
+            help_bot_commands_suffix: None,
+            floor_fence: None,
+            is_explicitly_addressed: true,
+            inbound_msg_id: None,
+            inbound_content: None,
+        }
+    }
+
+    fn create_test_dm_chat(
+        state: &Arc<AppState>,
+        chat_id: ChatId,
+        title: &str,
+        owner: UserId,
+        bot_uid: UserId,
+    ) {
+        let now_ms = Utc::now().timestamp_millis();
+        let _ = state.db.create_user(&crate::db::schema::UserRecord {
+            user_id: owner,
+            username: Some(format!("user_{}", owner.0)),
+            phone: None,
+            first_name: "TestUser".to_string(),
+            last_name: None,
+            bio: None,
+            password_hash: None,
+            is_bot: false,
+            is_verified: false,
+            is_support: false,
+            is_scam: false,
+            is_fake: false,
+            profile_photo_file_id: None,
+            account_generation: 1,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        });
+        state
+            .db
+            .create_chat(&crate::db::ChatRecord {
+                chat_id,
+                chat_type: 0,
+                peer_type: 1,
+                title: title.to_string(),
+                username: None,
+                about: None,
+                creator_id: owner,
+                is_forum: false,
+                flags: 0,
+                photo_file_id: None,
+                slowmode_seconds: 0,
+                linked_chat_id: None,
+                pinned_message_id: None,
+                pts: 0,
+                last_message_id: MsgId(0),
+                last_message_date_ms: 0,
+                unread_count: 0,
+                account_generation: 1,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            })
+            .unwrap();
+        for (uid, role) in [(owner, "owner"), (bot_uid, "member")] {
+            state
+                .db
+                .add_chat_member(&crate::db::ChatMemberRecord {
+                    chat_id,
+                    user_id: uid,
+                    role: role.to_string(),
+                    permissions_bitmask: 0xFFFF,
+                    admin_title: None,
+                    admin_rights: 0,
+                    banned_rights: 0,
+                    until_date_ms: None,
+                    joined_at_ms: now_ms,
+                    invited_by: Some(owner),
+                    updated_at_ms: now_ms,
+                })
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_streamed_bot_message_keeps_final_answer_strictly_after_staged_commentary() {
+        let (_dir, state) = test_state("stream_commentary_order");
+        let (user, _, _) = state
+            .session_manager
+            .register("order_user", "Pass123456!", "OrderUser", None, "CLI")
+            .unwrap();
+        let bot_uid = ensure_default_ai_bot(&state.db);
+        let chat_id = ChatId(9101);
+        create_test_dm_chat(&state, chat_id, "全球法布施", user.user_id, bot_uid);
+
+        // 1. User message lands first (msg_id = 1)
+        let mut user_msg = MessageItem::new(
+            MsgId(0),
+            chat_id,
+            user.user_id,
+            PeerId::Chat(chat_id),
+            MessageContent::plain_text("请循环发送《僧伽吒经》"),
+        );
+        user_msg.flags.is_out = true;
+        let _ = state
+            .message_pipeline
+            .process_incoming_message(user_msg)
+            .unwrap();
+
+        let params = make_test_stream_params(
+            chat_id,
+            user.user_id,
+            bot_uid,
+            "请循环发送《僧伽吒经》",
+        );
+        let dm_fence = DmBotTurnFence::acquire(&state, chat_id, bot_uid);
+        let mut consumer = StreamConsumerState::new();
+
+        // 2. ThinkingDelta allocates ephemeral live bubble (msg_id = 2)
+        consumer.apply_event(HermesEvent::ThinkingDelta {
+            text: "先检查小程序状态".to_string(),
+        });
+        flush_streamed_bot_message(
+            &state,
+            &params,
+            &mut consumer,
+            Some(&dm_fence),
+            false,
+            false,
+            false,
+            "fabushi",
+        );
+        assert!(consumer.bot_msg_id.is_some());
+
+        // 3. Staged Commentary promotes msg_id = 2 and resets bot_msg_id = None
+        let commentary = "我先检查一下 🪷【全球法布施】小程序当前的传输与循环状态，确保《僧伽吒经》持续循环发送。";
+        consumer.apply_event(HermesEvent::Commentary {
+            item_id: "msg_c1".to_string(),
+            text: commentary.to_string(),
+        });
+        consumer.dirty = true;
+        flush_streamed_bot_message(
+            &state,
+            &params,
+            &mut consumer,
+            Some(&dm_fence),
+            false,
+            false,
+            false,
+            "fabushi",
+        );
+        assert!(
+            consumer.bot_msg_id.is_none(),
+            "bot_msg_id must reset after committing staged commentary so final answer lands below it"
+        );
+        assert!(
+            !consumer.dirty,
+            "consumer.dirty must be cleared after empty post-commentary flush to avoid FlushTimer busy-spin"
+        );
+
+        // 4. Final answer allocates a strictly higher message_id AFTER commentary
+        let final_answer = "已确认《僧伽吒经》正在持续循环发送。";
+        consumer.apply_event(HermesEvent::Done {
+            session_id: "s1".to_string(),
+            turn_id: "t1".to_string(),
+            response_text: final_answer.to_string(),
+            reasoning: None,
+            iterations: 2,
+            tool_calls_count: 1,
+            usage: TokenUsage::default(),
+            buttons: Vec::new(),
+        });
+        flush_streamed_bot_message(
+            &state,
+            &params,
+            &mut consumer,
+            Some(&dm_fence),
+            true,
+            false,
+            false,
+            "fabushi",
+        );
+
+        let mut msgs = state
+            .db
+            .list_messages_with_topic(chat_id, None, None, 20)
+            .unwrap();
+        msgs.sort_by_key(|r| r.message_id.0);
+        let texts: Vec<String> = msgs
+            .iter()
+            .map(|r| {
+                let item = crate::messaging::pipeline::MessagePipeline::record_to_item(r).unwrap();
+                crate::server::extract_message_content_text(&item.content)
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "请循环发送《僧伽吒经》".to_string(),
+                commentary.to_string(),
+                final_answer.to_string(),
+            ],
+            "Final answer must always sit strictly after staged commentary, never inverted above it"
+        );
+        let chat = state.db.get_chat(chat_id).unwrap().unwrap();
+        assert_eq!(
+            chat.last_message_id,
+            msgs.last().unwrap().message_id,
+            "chats.last_message_id must point to the final answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_streamed_bot_message_relocates_final_answer_after_newer_message_and_enforces_dm_fence() {
+        let (_dir, state) = test_state("stream_relocate_and_fence");
+        let (user, _, _) = state
+            .session_manager
+            .register("reloc_user", "Pass123456!", "RelocUser", None, "CLI")
+            .unwrap();
+        let bot_uid = ensure_default_ai_bot(&state.db);
+        let chat_id = ChatId(9102);
+        create_test_dm_chat(&state, chat_id, "TestBot", user.user_id, bot_uid);
+
+        let params = make_test_stream_params(chat_id, user.user_id, bot_uid, "hello");
+        let fence_turn1 = DmBotTurnFence::acquire(&state, chat_id, bot_uid);
+        let mut consumer = StreamConsumerState::new();
+
+        // Ephemeral thinking bubble allocated at msg_id = 1
+        consumer.apply_event(HermesEvent::ThinkingDelta {
+            text: "analyzing".to_string(),
+        });
+        flush_streamed_bot_message(
+            &state,
+            &params,
+            &mut consumer,
+            Some(&fence_turn1),
+            false,
+            false,
+            false,
+            "fabushi",
+        );
+        let old_live_id = consumer.bot_msg_id.expect("live id");
+
+        // Another message (e.g. tool send_message) lands at msg_id = 2
+        let mut mid_msg = MessageItem::new(
+            MsgId(0),
+            chat_id,
+            bot_uid,
+            PeerId::Chat(chat_id),
+            MessageContent::plain_text("中间进度消息"),
+        );
+        mid_msg.flags.is_out = false;
+        let _ = state
+            .message_pipeline
+            .process_incoming_message(mid_msg)
+            .unwrap();
+
+        // Final answer must relocate after msg_id = 2 (deleting stale ephemeral msg_id = 1)
+        consumer.apply_event(HermesEvent::Done {
+            session_id: "s1".to_string(),
+            turn_id: "t1".to_string(),
+            response_text: "真正的最终回复".to_string(),
+            reasoning: None,
+            iterations: 1,
+            tool_calls_count: 1,
+            usage: TokenUsage::default(),
+            buttons: Vec::new(),
+        });
+        flush_streamed_bot_message(
+            &state,
+            &params,
+            &mut consumer,
+            Some(&fence_turn1),
+            true,
+            false,
+            false,
+            "fabushi",
+        );
+
+        let mut msgs = state
+            .db
+            .list_messages_with_topic(chat_id, None, None, 20)
+            .unwrap();
+        msgs.sort_by_key(|r| r.message_id.0);
+        assert!(
+            !msgs.iter().any(|r| r.message_id == old_live_id),
+            "stale ephemeral progress bubble above newer message must be removed"
+        );
+        let texts: Vec<String> = msgs
+            .iter()
+            .map(|r| {
+                let item = crate::messaging::pipeline::MessagePipeline::record_to_item(r).unwrap();
+                crate::server::extract_message_content_text(&item.content)
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["中间进度消息".to_string(), "真正的最终回复".to_string()]
+        );
+
+        // Turn 2 fence preempts Turn 1 fence immediately
+        let fence_turn2 = DmBotTurnFence::acquire(&state, chat_id, bot_uid);
+        assert!(!fence_turn1.is_active());
+        assert!(fence_turn2.is_active());
+        let mut stale_consumer = StreamConsumerState::new();
+        stale_consumer.apply_event(HermesEvent::Done {
+            session_id: "s1".to_string(),
+            turn_id: "t_stale".to_string(),
+            response_text: "不应该被写入的过期消息".to_string(),
+            reasoning: None,
+            iterations: 1,
+            tool_calls_count: 0,
+            usage: TokenUsage::default(),
+            buttons: Vec::new(),
+        });
+        flush_streamed_bot_message(
+            &state,
+            &params,
+            &mut stale_consumer,
+            Some(&fence_turn1),
+            true,
+            false,
+            false,
+            "fabushi",
+        );
+        let msgs_after = state
+            .db
+            .list_messages_with_topic(chat_id, None, None, 20)
+            .unwrap();
+        assert_eq!(msgs_after.len(), 2, "preempted turn must not write any message");
+    }
+
+    #[test]
+    fn stream_consumer_text_delta_prefers_authoritative_accumulated_across_continuations() {
+        let mut consumer = StreamConsumerState::new();
+        consumer.apply_event(HermesEvent::TextDelta {
+            text: "草稿一".to_string(),
+            accumulated: "草稿一".to_string(),
+        });
+        assert_eq!(consumer.raw_answer_text(), "草稿一");
+        consumer.apply_event(HermesEvent::TextDelta {
+            text: "最终答案".to_string(),
+            accumulated: "最终答案".to_string(),
+        });
+        assert_eq!(
+            consumer.raw_answer_text(),
+            "最终答案",
+            "continuation iteration must replace round_answer_buf rather than concatenating stale draft"
+        );
     }
 }

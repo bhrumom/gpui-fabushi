@@ -475,6 +475,9 @@ pub struct ShellBotBrowserState {
     /// and wake-up coalescing.
     pub active_local_turns:
         Arc<parking_lot::Mutex<HashMap<u64, (u64, tokio::task::JoinHandle<()>)>>>,
+    /// Latest synchronously-assigned local turn sequence per `chat_id` so superseded turn
+    /// event consumers stop immediately without posting stale bubbles or clearing UI busy state.
+    pub latest_turn_seq_by_chat: Arc<parking_lot::Mutex<HashMap<u64, u64>>>,
     pub local_turn_seq: u64,
     /// Live snapshots of background watched tasks rendered in the Antigravity-style bottom
     /// `"N tasks running"` bar/popover and right-side `Background Task Output` viewer.
@@ -591,6 +594,7 @@ impl ShellBotBrowserState {
             group_orchestrator:
                 super::shell_group_orchestrator::ShellGroupOrchestratorState::default(),
             active_local_turns: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            latest_turn_seq_by_chat: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             local_turn_seq: 0,
             background_watch_tasks: Vec::new(),
             pending_watch_wakeups: HashMap::new(),
@@ -626,6 +630,7 @@ impl ShellBotBrowserState {
     }
 
     pub fn reset_on_logout(&mut self) {
+        self.latest_turn_seq_by_chat.lock().clear();
         for (_, (_, handle)) in self.active_local_turns.lock().drain() {
             handle.abort();
         }
@@ -3016,6 +3021,12 @@ impl AppShell {
     pub fn stop_active_local_turn(&mut self, chat_id: u64, _cx: &mut Context<Self>) -> bool {
         self.bot_browser.pending_watch_wakeups.remove(&chat_id);
         self.bot_browser.pending_takeover_resumes.remove(&chat_id);
+        self.bot_browser.local_turn_seq = self.bot_browser.local_turn_seq.wrapping_add(1);
+        let cancel_seq = self.bot_browser.local_turn_seq;
+        self.bot_browser
+            .latest_turn_seq_by_chat
+            .lock()
+            .insert(chat_id, cancel_seq);
         if let Some((_, handle)) = self.bot_browser.active_local_turns.lock().remove(&chat_id) {
             handle.abort();
             return true;
@@ -5804,7 +5815,17 @@ impl AppShell {
         }
         self.bot_browser.local_turn_seq = self.bot_browser.local_turn_seq.wrapping_add(1);
         let turn_seq = self.bot_browser.local_turn_seq;
+        self.bot_browser
+            .latest_turn_seq_by_chat
+            .lock()
+            .insert(chat_id, turn_seq);
+        if let Some((_, prev_handle)) = self.bot_browser.active_local_turns.lock().remove(&chat_id)
+        {
+            prev_handle.abort();
+        }
         let active_turns_arc = Arc::clone(&self.bot_browser.active_local_turns);
+        let latest_turn_seq_arc = Arc::clone(&self.bot_browser.latest_turn_seq_by_chat);
+        let chat_commit_chain = Arc::clone(&self.session_sync.chat_commit_chain);
         let (stage_thread_id, stage_draft_side_chat, stage_is_group) = {
             let st = self.stage.read(cx);
             if st.active_chat_id == Some(chat_id) {
@@ -6146,6 +6167,9 @@ impl AppShell {
                     None => prompt_with_files,
                 };
 
+                if latest_turn_seq_arc.lock().get(&chat_id).copied() != Some(turn_seq) {
+                    return;
+                }
                 let prev_handle = {
                     let mut guard = active_turns_bg.lock();
                     guard.remove(&chat_id).map(|(_, h)| h)
@@ -6176,6 +6200,10 @@ impl AppShell {
                     Ok((mut rx, handle)) => {
                         {
                             let mut guard = active_turns_bg.lock();
+                            if latest_turn_seq_arc.lock().get(&chat_id).copied() != Some(turn_seq) {
+                                handle.abort();
+                                return;
+                            }
                             if let Some((_, prev)) = guard.insert(chat_id, (turn_seq, handle)) {
                                 prev.abort();
                             }
@@ -6198,8 +6226,15 @@ impl AppShell {
         }
         drop(ev_tx);
 
+        let latest_turn_seq_ui = Arc::clone(&self.bot_browser.latest_turn_seq_by_chat);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let is_current_turn = || {
+                latest_turn_seq_ui.lock().get(&chat_id).copied() == Some(turn_seq)
+            };
+            if !is_current_turn() {
                 return;
             }
 
@@ -6233,7 +6268,7 @@ impl AppShell {
             let mut open_tools: HashMap<String, (usize, usize, u64)> = HashMap::new();
 
             // Streaming bubbles state
-            let mut commentary_nonces: HashMap<String, (u64, u64)> = HashMap::new(); // item_id -> (nonce, start_ms)
+            let mut commentary_nonces: HashMap<String, (u64, u64, String)> = HashMap::new(); // item_id -> (nonce, start_ms, last_text)
             let mut last_commentary_nonce: Option<u64> = None;
             let mut last_commentary_text: Option<String> = None;
             let mut active_text_stream_nonce: Option<u64> = None;
@@ -6252,6 +6287,7 @@ impl AppShell {
 
             let spawn_archive_bubble = |nonce: u64,
                                         text: String,
+                                        mut commit_ticket: super::shell_state::ChatCommitTicket,
                                         weak_arc: WeakEntity<Self>,
                                         app_cx: &AsyncApp,
                                         fence_arc: ClientCallFence,
@@ -6260,8 +6296,10 @@ impl AppShell {
                 app_cx
                     .spawn(async move |app_bg| {
                         if !fence_arc.preflight_ui(&weak_arc, app_bg).await {
+                            drop(commit_ticket);
                             return;
                         }
+                        let text_for_cache = text.clone();
                         let req = ArchiveLocalBotReplyRequest {
                             bot_user_id,
                             text,
@@ -6272,7 +6310,8 @@ impl AppShell {
                             .spawn({
                                 let fence_net = fence_arc.clone();
                                 async move {
-                                    fence_net
+                                    commit_ticket.wait_turn().await;
+                                    let res = fence_net
                                         .client
                                         .archive_local_bot_reply_with_token(
                                             &fence_net.token,
@@ -6280,7 +6319,9 @@ impl AppShell {
                                             chat_id as i64,
                                             &req,
                                         )
-                                        .await
+                                        .await;
+                                    drop(commit_ticket);
+                                    res
                                 }
                             })
                             .await
@@ -6301,7 +6342,7 @@ impl AppShell {
                                         .set_pts(ChatId(chat_id as i64), pts);
                                 }
                                 if server_id > 0 {
-                                    shell.stage.update(cx, |st, st_cx| {
+                                    let is_latest = shell.stage.update(cx, |st, st_cx| {
                                         let mut changed = false;
                                         let mut remapped = false;
                                         if st.active_chat_id == Some(chat_id)
@@ -6328,14 +6369,46 @@ impl AppShell {
                                                 st.remap_message_id(nonce, server_id);
                                             }
                                         }
+                                        let latest = st.is_latest_message_in_chat(chat_id, server_id);
                                         if changed {
                                             st_cx.notify();
                                         }
+                                        latest
                                     });
+                                    let now_ms = chrono::Utc::now().timestamp_millis();
                                     shell
                                         .client
                                         .local_store
                                         .remap_local_message_anchor(chat_id, nonce, server_id);
+                                    shell.client.local_store.upsert_cached_historical_message(
+                                        chat_id,
+                                        gpui_telegram_client::HistoricalMessage {
+                                            message_id: server_id,
+                                            sender_id: sender_uid,
+                                            text: text_for_cache.clone(),
+                                            content: None,
+                                            date: Some(now_ms),
+                                            reply_to: None,
+                                            is_outgoing: Some(false),
+                                            reply_to_info: None,
+                                            reactions: Vec::new(),
+                                            ttl_seconds: None,
+                                            expires_at_ms: None,
+                                            send_as_peer_id: None,
+                                            reactions_authoritative: false,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if is_latest {
+                                        shell.client.local_store.update_cached_dialog_preview(
+                                            chat_id,
+                                            super::shell_pts_updates::format_sidebar_preview(
+                                                &text_for_cache,
+                                            ),
+                                            now_ms,
+                                            None,
+                                        );
+                                    }
                                 }
                                 cx.notify();
                             });
@@ -6367,8 +6440,14 @@ impl AppShell {
             };
 
             while let Some(item) = ev_rx.recv().await {
+                if !is_current_turn() {
+                    break;
+                }
                 if !fence.preflight_ui(&weak, app).await {
                     return;
+                }
+                if !is_current_turn() {
+                    break;
                 }
                 let now_ms = turn_started.elapsed().as_millis() as u64;
                 match item {
@@ -6581,22 +6660,27 @@ impl AppShell {
                         thought_buf.clear();
                         last_thought_heading.clear();
 
-                        let (nonce, _) = *commentary_nonces.entry(item_id).or_insert_with(|| {
+                        let entry = commentary_nonces.entry(item_id).or_insert_with(|| {
                             let n = (client.next_client_nonce() & (i64::MAX as u64)).max(1);
-                            (n, now_ms)
+                            (n, now_ms, String::new())
                         });
+                        let nonce = entry.0;
+                        let trimmed_acc = accumulated.trim();
+                        if !trimmed_acc.is_empty() {
+                            entry.2 = trimmed_acc.to_string();
+                        }
                         if last_stream_flush.elapsed() >= stream_flush_interval
-                            && !accumulated.trim().is_empty()
+                            && !trimmed_acc.is_empty()
                         {
                             last_stream_flush = std::time::Instant::now();
                             let ts = format_authoritative_timestamp(Some(
                                 chrono::Utc::now().timestamp_millis(),
                             ));
-                            let txt = accumulated.trim().to_string();
+                            let txt = trimmed_acc.to_string();
                             let name = bot_name_ui.clone();
                             let init = bot_initials.clone();
                             let _ = weak.update(app, |shell, cx| {
-                                if !fence.is_valid(shell) {
+                                if !fence.is_valid(shell) || !is_current_turn() {
                                     return;
                                 }
                                 shell.stage.update(cx, |st, st_cx| {
@@ -6629,13 +6713,21 @@ impl AppShell {
 
                         let trimmed = text.trim().to_string();
                         if trimmed.is_empty() {
+                            commentary_nonces.remove(&item_id);
                             continue;
                         }
                         // Reuse streaming bubble nonce for either phase-aware commentary or
                         // non-phase pre-tool TextDelta so there is zero duplicate bubble!
-                        let (nonce, start_ms) = if let Some(pair) = commentary_nonces.remove(&item_id)
+                        // When phase-aware commentary arrives, also detach any stale earlier
+                        // `active_text_stream_nonce` so a later `Done` never overwrites an older
+                        // bubble positioned above this commentary.
+                        let (nonce, start_ms) = if let Some((n, st_ms, _)) =
+                            commentary_nonces.remove(&item_id)
                         {
-                            pair
+                            active_text_stream_nonce = None;
+                            active_text_stream_start_ms = None;
+                            active_text_accumulated.clear();
+                            (n, st_ms)
                         } else if let Some(stream_nonce) = active_text_stream_nonce.take() {
                             let st_ms = active_text_stream_start_ms
                                 .take()
@@ -6677,7 +6769,7 @@ impl AppShell {
                         let name = bot_name_ui.clone();
                         let init = bot_initials.clone();
                         let _ = weak.update(app, |shell, cx| {
-                            if !fence.is_valid(shell) {
+                            if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
                             shell.sidebar.update(cx, |sb, sb_cx| {
@@ -6704,16 +6796,21 @@ impl AppShell {
                             });
                         });
 
-                        // Archive each staged update bubble in background so history stays intact.
-                        spawn_archive_bubble(
-                            nonce,
-                            trimmed,
-                            weak.clone(),
-                            app,
-                            fence.clone(),
-                            runtime.clone(),
-                            remapped_nonces.clone(),
-                        );
+                        // Archive each staged update bubble in strict FIFO chat commit order so
+                        // server message_ids always follow exact user -> commentary -> final order.
+                        if is_current_turn() {
+                            let commit_ticket = chat_commit_chain.enqueue(chat_id);
+                            spawn_archive_bubble(
+                                nonce,
+                                trimmed,
+                                commit_ticket,
+                                weak.clone(),
+                                app,
+                                fence.clone(),
+                                runtime.clone(),
+                                remapped_nonces.clone(),
+                            );
+                        }
                     }
                     Ok(HermesEvent::PlanUpdated { title, steps }) => {
                         if steps.len() < 2 {
@@ -6817,11 +6914,19 @@ impl AppShell {
                         last_thought_heading.clear();
 
                         // Detach any earlier streaming text bubble so post-tool text starts clean,
-                        // finalizing its full buffered text if it was already rendered on stage.
-                        let detached_stream_bubble = active_text_stream_nonce.take().and_then(|prev_nonce| {
+                        // finalizing & archiving its full buffered text if it was already rendered on stage.
+                        let mut detached_stage_bubbles: Vec<(u64, String)> = Vec::new();
+                        for (_, (c_nonce, _, c_txt)) in commentary_nonces.drain() {
+                            if !c_txt.trim().is_empty() {
+                                detached_stage_bubbles.push((c_nonce, c_txt));
+                            }
+                        }
+                        if let Some(prev_nonce) = active_text_stream_nonce.take() {
                             let trimmed = active_text_accumulated.trim().to_string();
-                            (!trimmed.is_empty()).then_some((prev_nonce, trimmed))
-                        });
+                            if !trimmed.is_empty() {
+                                detached_stage_bubbles.push((prev_nonce, trimmed));
+                            }
+                        }
                         active_text_stream_start_ms = None;
                         active_text_accumulated.clear();
 
@@ -6891,42 +6996,64 @@ impl AppShell {
                         let ts = format_authoritative_timestamp(Some(
                             chrono::Utc::now().timestamp_millis(),
                         ));
-                        let _ = weak.update(app, |shell, cx| {
-                            if !fence.is_valid(shell) {
-                                return;
-                            }
-                            shell.sidebar.update(cx, |sb, sb_cx| {
-                                sb.set_typing(chat_id, Some(typing_txt));
-                                sb_cx.notify();
-                            });
-                            shell.stage.update(cx, |st, st_cx| {
-                                let mut changed = false;
-                                if let Some((prev_nonce, prev_txt)) = detached_stream_bubble {
-                                    if st.has_message_in_chat(chat_id, prev_nonce) {
-                                        st.finalize_streaming_bot_message(
-                                            chat_id,
-                                            prev_nonce,
-                                            sender_uid,
-                                            &name,
-                                            &init,
-                                            bot_color,
-                                            &ts,
-                                            prev_txt,
-                                        );
+                        let finalized_for_archive = weak
+                            .update(app, |shell, cx| {
+                                if !fence.is_valid(shell) || !is_current_turn() {
+                                    return Vec::new();
+                                }
+                                shell.sidebar.update(cx, |sb, sb_cx| {
+                                    sb.set_typing(chat_id, Some(typing_txt));
+                                    sb_cx.notify();
+                                });
+                                shell.stage.update(cx, |st, st_cx| {
+                                    let mut changed = false;
+                                    let mut to_archive = Vec::new();
+                                    for (prev_nonce, prev_txt) in detached_stage_bubbles {
+                                        if st.has_message_in_chat(chat_id, prev_nonce) {
+                                            st.finalize_streaming_bot_message(
+                                                chat_id,
+                                                prev_nonce,
+                                                sender_uid,
+                                                &name,
+                                                &init,
+                                                bot_color,
+                                                &ts,
+                                                prev_txt.clone(),
+                                            );
+                                            to_archive.push((prev_nonce, prev_txt));
+                                            changed = true;
+                                        }
+                                    }
+                                    if st.active_chat_id == Some(chat_id) {
+                                        st.flush_streaming_reveal();
+                                        st.set_live_agent_steps(steps_snap);
+                                        st.set_bot_activity(activity_kind, Some(act_detail));
                                         changed = true;
                                     }
-                                }
-                                if st.active_chat_id == Some(chat_id) {
-                                    st.flush_streaming_reveal();
-                                    st.set_live_agent_steps(steps_snap);
-                                    st.set_bot_activity(activity_kind, Some(act_detail));
-                                    changed = true;
-                                }
-                                if changed {
-                                    st_cx.notify();
-                                }
-                            });
-                        });
+                                    if changed {
+                                        st_cx.notify();
+                                    }
+                                    to_archive
+                                })
+                            })
+                            .unwrap_or_default();
+                        if is_current_turn() {
+                            for (arch_nonce, arch_txt) in finalized_for_archive {
+                                last_commentary_nonce = Some(arch_nonce);
+                                last_commentary_text = Some(arch_txt.clone());
+                                let commit_ticket = chat_commit_chain.enqueue(chat_id);
+                                spawn_archive_bubble(
+                                    arch_nonce,
+                                    arch_txt,
+                                    commit_ticket,
+                                    weak.clone(),
+                                    app,
+                                    fence.clone(),
+                                    runtime.clone(),
+                                    remapped_nonces.clone(),
+                                );
+                            }
+                        }
                     }
                     Ok(HermesEvent::ToolResult {
                         tool_call_id,
@@ -6971,7 +7098,7 @@ impl AppShell {
                             };
                         let steps_snap = live_steps.clone();
                         let _ = weak.update(app, |shell, cx| {
-                            if !fence.is_valid(shell) {
+                            if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
                             shell.sidebar.update(cx, |sb, sb_cx| {
@@ -7017,7 +7144,7 @@ impl AppShell {
                             let name = bot_name_ui.clone();
                             let init = bot_initials.clone();
                             let _ = weak.update(app, |shell, cx| {
-                                if !fence.is_valid(shell) {
+                                if !fence.is_valid(shell) || !is_current_turn() {
                                     return;
                                 }
                                 shell.stage.update(cx, |st, st_cx| {
@@ -7117,6 +7244,9 @@ impl AppShell {
                                 guard.remove(&chat_id);
                             }
                         }
+                        if !is_current_turn() {
+                            break;
+                        }
                         close_open_thought(
                             now_ms,
                             &mut open_thought_span_idx,
@@ -7142,12 +7272,30 @@ impl AppShell {
                         };
                         let total_duration_ms = now_ms.max(1);
 
-                        // Check if this turn ended with commentary-only text already shown in a bubble
-                        let reuse_last_commentary = (reply_text.is_empty()
-                            || last_commentary_text
-                                .as_deref()
-                                .map(str::trim)
-                                .is_some_and(|c| c == reply_text.as_str()))
+                        let (can_reuse_last_commentary_slot, can_reuse_stream_slot) = weak
+                            .read_with(app, |shell, cx| {
+                                let st = shell.stage.read(cx);
+                                let comm_ok = last_commentary_nonce.is_some_and(|cn| {
+                                    let resolved =
+                                        remapped_nonces.lock().get(&cn).copied().unwrap_or(cn);
+                                    st.is_latest_message_in_chat(chat_id, resolved)
+                                });
+                                let stream_ok = active_text_stream_nonce.is_some_and(|sn| {
+                                    !st.has_message_in_chat(chat_id, sn)
+                                        || st.is_latest_message_in_chat(chat_id, sn)
+                                });
+                                (comm_ok, stream_ok)
+                            })
+                            .unwrap_or((true, true));
+
+                        // Check if this turn ended with commentary-only text already shown in the
+                        // latest bubble of this chat.
+                        let reuse_last_commentary = can_reuse_last_commentary_slot
+                            && (reply_text.is_empty()
+                                || last_commentary_text
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .is_some_and(|c| c == reply_text.as_str()))
                             && last_commentary_nonce.is_some();
 
                         if !reply_text.is_empty() && !reuse_last_commentary {
@@ -7186,9 +7334,14 @@ impl AppShell {
                             let chunks = split_text_chunks(&reply_text, 4096);
                             for (idx, chunk) in chunks.into_iter().enumerate() {
                                 let nonce = if idx == 0 {
-                                    active_text_stream_nonce.take().unwrap_or_else(|| {
+                                    let prev_opt = active_text_stream_nonce.take();
+                                    if can_reuse_stream_slot {
+                                        prev_opt.unwrap_or_else(|| {
+                                            (client.next_client_nonce() & (i64::MAX as u64)).max(1)
+                                        })
+                                    } else {
                                         (client.next_client_nonce() & (i64::MAX as u64)).max(1)
-                                    })
+                                    }
                                 } else {
                                     (client.next_client_nonce() & (i64::MAX as u64)).max(1)
                                 };
@@ -7282,7 +7435,7 @@ impl AppShell {
                             .flatten();
 
                         let _ = weak.update(app, |shell, cx| {
-                            if !fence.is_valid(shell) {
+                            if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
                             if let Some(feed_turn) = feed_turn_payload {
@@ -7427,18 +7580,22 @@ impl AppShell {
                             cx.notify();
                         });
 
-                        // Archive final answer chunks in background; remap_message_id carries
-                        // steps, trace waterfall, and turn duration over to the server ID.
-                        for (nonce, chunk_txt) in chunk_pairs {
-                            spawn_archive_bubble(
-                                nonce,
-                                chunk_txt,
-                                weak.clone(),
-                                app,
-                                fence.clone(),
-                                runtime.clone(),
-                                remapped_nonces.clone(),
-                            );
+                        // Archive final answer chunks in strict FIFO chat commit order;
+                        // remap_message_id carries steps, trace waterfall, and turn duration over.
+                        if is_current_turn() {
+                            for (nonce, chunk_txt) in chunk_pairs {
+                                let commit_ticket = chat_commit_chain.enqueue(chat_id);
+                                spawn_archive_bubble(
+                                    nonce,
+                                    chunk_txt,
+                                    commit_ticket,
+                                    weak.clone(),
+                                    app,
+                                    fence.clone(),
+                                    runtime.clone(),
+                                    remapped_nonces.clone(),
+                                );
+                            }
                         }
                         break;
                     }
@@ -7452,7 +7609,7 @@ impl AppShell {
                         screenshot_path,
                     }) => {
                         let _ = weak.update(app, |shell, cx| {
-                            if !fence.is_valid(shell) {
+                            if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
                             shell.handle_browser_subagent_step_event(
@@ -7478,7 +7635,7 @@ impl AppShell {
                         display_warning,
                     }) => {
                         let _ = weak.update(app, |shell, cx| {
-                            if !fence.is_valid(shell) {
+                            if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
                             shell.handle_browser_domain_approval_requested(
@@ -7500,7 +7657,7 @@ impl AppShell {
                         reason,
                     }) => {
                         let _ = weak.update(app, |shell, cx| {
-                            if !fence.is_valid(shell) {
+                            if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
                             shell.handle_browser_structured_takeover_requested(
@@ -7520,6 +7677,9 @@ impl AppShell {
                                 guard.remove(&chat_id);
                             }
                         }
+                        if !is_current_turn() {
+                            break;
+                        }
                         let partial_stream_bubble = active_text_stream_nonce.take().and_then(|prev_nonce| {
                             let trimmed = active_text_accumulated.trim().to_string();
                             (!trimmed.is_empty()).then_some((prev_nonce, trimmed))
@@ -7530,7 +7690,7 @@ impl AppShell {
                             chrono::Utc::now().timestamp_millis(),
                         ));
                         let _ = weak.update(app, |shell, cx| {
-                            if !fence.is_valid(shell) {
+                            if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
                             let collapsed_plan_ids = shell.stage.update(cx, |st, st_cx| {
@@ -7588,12 +7748,16 @@ impl AppShell {
             }
 
             // Defensive cleanup if the stream dropped without Done or Error.
+            // Skip UI resets if a newer turn already superseded this `turn_seq` on `chat_id`.
             if !turn_finished {
                 {
                     let mut guard = active_turns_arc.lock();
                     if guard.get(&chat_id).is_some_and(|(seq, _)| *seq == turn_seq) {
                         guard.remove(&chat_id);
                     }
+                }
+                if !is_current_turn() {
+                    return;
                 }
                 let partial_stream_bubble = active_text_stream_nonce.take().and_then(|prev_nonce| {
                     let trimmed = active_text_accumulated.trim().to_string();
@@ -7605,7 +7769,7 @@ impl AppShell {
                     chrono::Utc::now().timestamp_millis(),
                 ));
                 let _ = weak.update(app, |shell, cx| {
-                    if !fence.is_valid(shell) {
+                    if !fence.is_valid(shell) || !is_current_turn() {
                         return;
                     }
                     shell.sidebar.update(cx, |sb, sb_cx| {

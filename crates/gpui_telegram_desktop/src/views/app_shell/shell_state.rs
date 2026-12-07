@@ -37,6 +37,66 @@ use crate::views::iv::IvViewer;
 use crate::views::stage::cards::{DeliveryStatus, MessageItemModel, ReactionItem};
 use crate::views::{CallOverlay, ComputerWorkbench, MediaViewer};
 
+/// Strictly FIFO per-chat async commit ticket returned synchronously at UI emission time.
+/// Holding a ticket guarantees that all earlier enqueued commits (e.g. an outgoing user message
+/// or an earlier commentary bubble) finish or time out before this commit dispatches to the server.
+pub struct ChatCommitTicket {
+    prev: Option<tokio::sync::watch::Receiver<bool>>,
+    done_tx: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+impl ChatCommitTicket {
+    /// Waits for the immediately preceding commit in the same chat (bounded by 15s when running
+    /// on a Tokio reactor, and safely awaiting the watch channel directly on non-Tokio executors).
+    pub async fn wait_turn(&mut self) {
+        if let Some(mut prev) = self.prev.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    prev.wait_for(|&done| done),
+                )
+                .await;
+            } else {
+                let _ = prev.wait_for(|&done| done).await;
+            }
+        }
+    }
+}
+
+impl Drop for ChatCommitTicket {
+    fn drop(&mut self) {
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+/// Per-chat FIFO async commit chain preventing HTTP races between outgoing user messages
+/// and local bot reply archives (`archive_local_bot_reply`).
+#[derive(Default)]
+pub struct ChatCommitChain {
+    tails: parking_lot::Mutex<HashMap<u64, tokio::sync::watch::Receiver<bool>>>,
+}
+
+impl ChatCommitChain {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enqueue(&self, chat_id: u64) -> ChatCommitTicket {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let prev = self.tails.lock().insert(chat_id, rx);
+        ChatCommitTicket {
+            prev,
+            done_tx: Some(tx),
+        }
+    }
+
+    pub fn clear(&self) {
+        self.tails.lock().clear();
+    }
+}
+
 /// Session identity, generation fencing counters, contact/chat caches, and optimistic send/reaction maps.
 pub struct ShellSessionSyncState {
     pub session_token: Option<String>,
@@ -57,6 +117,7 @@ pub struct ShellSessionSyncState {
     pub channel_lead_by_chat: HashMap<u64, u64>,
     pub pending_outgoing_nonces: HashMap<u64, u64>,
     pub resolved_outgoing_nonces: HashMap<u64, u64>,
+    pub chat_commit_chain: Arc<ChatCommitChain>,
     pub pending_nonce_reactions: HashMap<u64, Vec<(String, bool)>>,
     pub in_flight_reactions: HashMap<(u64, u64), usize>,
     pub reaction_pts_by_msg: HashMap<(u64, u64), u64>,
@@ -115,6 +176,7 @@ impl ShellSessionSyncState {
             channel_lead_by_chat: HashMap::new(),
             pending_outgoing_nonces: HashMap::new(),
             resolved_outgoing_nonces: HashMap::new(),
+            chat_commit_chain: Arc::new(ChatCommitChain::new()),
             pending_nonce_reactions: HashMap::new(),
             in_flight_reactions: HashMap::new(),
             reaction_pts_by_msg: HashMap::new(),
@@ -144,6 +206,11 @@ impl ShellSessionSyncState {
             inline_query_debounce_gen: 0,
             bot_privacy_mode_by_id: HashMap::new(),
         }
+    }
+
+    /// Enqueues a FIFO server-commit ticket for `chat_id` synchronously at emission time.
+    pub fn enqueue_chat_commit(&self, chat_id: u64) -> ChatCommitTicket {
+        self.chat_commit_chain.enqueue(chat_id)
     }
 
     /// Advances auth, chat-list, and history request generation fences to invalidate stale async responses.
@@ -192,6 +259,7 @@ impl ShellSessionSyncState {
     pub fn clear_message_tracking(&mut self) {
         self.pending_outgoing_nonces.clear();
         self.resolved_outgoing_nonces.clear();
+        self.chat_commit_chain.clear();
         self.pending_nonce_reactions.clear();
         self.in_flight_reactions.clear();
         self.reaction_pts_by_msg.clear();
@@ -879,8 +947,49 @@ fn max_delivery_status(a: DeliveryStatus, b: DeliveryStatus) -> DeliveryStatus {
     }
 }
 
+/// Heuristic threshold distinguishing provisional client-nonce message IDs (seeded from epoch ms,
+/// `>= 1_000_000_000_000`) from authoritative monotonic server `message_id`s (`1, 2, 3, ...`).
+const PROVISIONAL_CLIENT_NONCE_MIN_ID: u64 = 1_000_000_000_000;
+
+fn is_confirmed_server_message(m: &MessageItemModel) -> bool {
+    m.id > 0
+        && !m.is_local_only()
+        && m.delivery_status != DeliveryStatus::Sending
+        && m.id < PROVISIONAL_CLIENT_NONCE_MIN_ID
+}
+
+fn ensure_confirmed_message_order(list: &mut Vec<MessageItemModel>, target_idx: usize) {
+    let Some(target) = list.get(target_idx) else {
+        return;
+    };
+    if !is_confirmed_server_message(target) {
+        return;
+    }
+    let target_id = target.id;
+    // 1. If a confirmed server message with a larger ID already precedes `target_idx`,
+    //    relocate `target` immediately before the earliest such message.
+    if let Some(first_larger_idx) = list[..target_idx]
+        .iter()
+        .position(|m| is_confirmed_server_message(m) && m.id > target_id)
+    {
+        let item = list.remove(target_idx);
+        list.insert(first_larger_idx, item);
+    } else if let Some(rel) = list[target_idx + 1..]
+        .iter()
+        .rposition(|m| is_confirmed_server_message(m) && m.id < target_id)
+    {
+        // 2. Conversely, if a confirmed server message with a smaller ID sits after `target_idx`
+        //    (e.g. a provisional bubble at an earlier slot was confirmed with a higher server_id
+        //    after an earlier-ID WS message landed below it), relocate `target` immediately after it.
+        let insert_idx = target_idx + 1 + rel;
+        let item = list.remove(target_idx);
+        list.insert(insert_idx, item);
+    }
+}
+
 /// Promotes an optimistic message (`local_id`) to authoritative `server_id` in place,
-/// preserving the highest delivery status and collapsing any duplicate with `server_id`.
+/// preserving the highest delivery status, collapsing any duplicate with `server_id` into
+/// its chronological slot, and maintaining monotonic `server_id` ordering among confirmed messages.
 pub fn reconcile_stage_message_list(
     list: &mut Vec<MessageItemModel>,
     local_id: u64,
@@ -896,14 +1005,23 @@ pub fn reconcile_stage_message_list(
         (Some(l_idx), Some(s_idx)) if l_idx != s_idx => {
             let local_status = list[l_idx].delivery_status;
             let local_reactions = list[l_idx].reactions.clone();
-            list[s_idx].delivery_status = max_delivery_status(
+            let merged_status = max_delivery_status(
                 max_delivery_status(list[s_idx].delivery_status, local_status),
                 min_status,
             );
+            list[s_idx].delivery_status = merged_status;
             if list[s_idx].reactions.is_empty() && !local_reactions.is_empty() {
                 list[s_idx].reactions = local_reactions;
             }
-            list.remove(l_idx);
+            let final_idx = if l_idx < s_idx {
+                let server_item = list.remove(s_idx);
+                list[l_idx] = server_item;
+                l_idx
+            } else {
+                list.remove(l_idx);
+                s_idx
+            };
+            ensure_confirmed_message_order(list, final_idx);
             true
         }
         (Some(l_idx), _) => {
@@ -912,13 +1030,150 @@ pub fn reconcile_stage_message_list(
             }
             list[l_idx].delivery_status =
                 max_delivery_status(list[l_idx].delivery_status, min_status);
+            ensure_confirmed_message_order(list, l_idx);
             true
         }
         (None, Some(s_idx)) => {
             list[s_idx].delivery_status =
                 max_delivery_status(list[s_idx].delivery_status, min_status);
+            ensure_confirmed_message_order(list, s_idx);
             true
         }
         (None, None) => false,
+    }
+}
+
+#[cfg(test)]
+mod commit_order_and_reconcile_tests {
+    use super::*;
+    use crate::views::stage::cards::{MessageContent, MessageDirection};
+
+    fn make_msg(id: u64, dir: MessageDirection, status: DeliveryStatus, text: &str) -> MessageItemModel {
+        MessageItemModel {
+            id,
+            sender_id: if dir == MessageDirection::Outgoing { 1 } else { 2 },
+            sender_name: "Test".to_string(),
+            avatar_initials: "T".to_string(),
+            avatar_color: 0x3B82F6,
+            direction: dir,
+            timestamp: "12:00".to_string(),
+            delivery_status: status,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::Text {
+                text: text.to_string(),
+                is_edited: false,
+            },
+            bot_keyboard: None,
+            is_pinned: false,
+        }
+    }
+
+    #[test]
+    fn reconcile_stage_message_list_preserves_chronological_slot_and_monotonic_server_order() {
+        // Case 1: duplicate (local_id before commentary, server_id pushed after commentary)
+        // must collapse into the earlier chronological slot BEFORE commentary.
+        let nonce_user = 1_733_555_000_001u64;
+        let nonce_comm = 1_733_555_000_002u64;
+        let mut list = vec![
+            make_msg(100, MessageDirection::Incoming, DeliveryStatus::Read, "prev"),
+            make_msg(nonce_user, MessageDirection::Outgoing, DeliveryStatus::Sending, "user q"),
+            make_msg(nonce_comm, MessageDirection::Incoming, DeliveryStatus::Read, "commentary"),
+            make_msg(101, MessageDirection::Outgoing, DeliveryStatus::Sent, "user q"),
+        ];
+        assert!(reconcile_stage_message_list(
+            &mut list,
+            nonce_user,
+            101,
+            DeliveryStatus::Sent
+        ));
+        let ids: Vec<u64> = list.iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![100, 101, nonce_comm]);
+
+        // Case 2: out-of-order confirmed ACK (101 confirmed after 102) relocates 101 before 102.
+        let mut list2 = vec![
+            make_msg(100, MessageDirection::Incoming, DeliveryStatus::Read, "prev"),
+            make_msg(102, MessageDirection::Incoming, DeliveryStatus::Read, "final"),
+            make_msg(nonce_comm, MessageDirection::Incoming, DeliveryStatus::Read, "commentary"),
+        ];
+        assert!(reconcile_stage_message_list(
+            &mut list2,
+            nonce_comm,
+            101,
+            DeliveryStatus::Read
+        ));
+        let ids2: Vec<u64> = list2.iter().map(|m| m.id).collect();
+        assert_eq!(ids2, vec![100, 101, 102]);
+
+        // Case 3: earlier provisional slot promoted to a higher server_id (102) while an
+        // earlier-ID confirmed message (101) sits after it -> relocates 102 after 101.
+        let mut list3 = vec![
+            make_msg(100, MessageDirection::Incoming, DeliveryStatus::Read, "prev"),
+            make_msg(nonce_user, MessageDirection::Outgoing, DeliveryStatus::Sending, "user q"),
+            make_msg(101, MessageDirection::Incoming, DeliveryStatus::Read, "earlier server"),
+        ];
+        assert!(reconcile_stage_message_list(
+            &mut list3,
+            nonce_user,
+            102,
+            DeliveryStatus::Sent
+        ));
+        let ids3: Vec<u64> = list3.iter().map(|m| m.id).collect();
+        assert_eq!(ids3, vec![100, 101, 102]);
+    }
+
+    #[test]
+    fn chat_commit_chain_enforces_strict_fifo_across_concurrent_commits() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let chain = Arc::new(ChatCommitChain::new());
+            let mut t1 = chain.enqueue(77);
+            let mut t2 = chain.enqueue(77);
+            let mut t3 = chain.enqueue(77);
+            let order = Arc::new(parking_lot::Mutex::new(Vec::<&'static str>::new()));
+
+            let o1 = Arc::clone(&order);
+            let h1 = tokio::spawn(async move {
+                t1.wait_turn().await;
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                o1.lock().push("user_msg");
+                drop(t1);
+            });
+            let o2 = Arc::clone(&order);
+            let h2 = tokio::spawn(async move {
+                t2.wait_turn().await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                o2.lock().push("commentary");
+                drop(t2);
+            });
+            let o3 = Arc::clone(&order);
+            let h3 = tokio::spawn(async move {
+                t3.wait_turn().await;
+                o3.lock().push("final_answer");
+                drop(t3);
+            });
+
+            let _ = tokio::join!(h1, h2, h3);
+            assert_eq!(*order.lock(), vec!["user_msg", "commentary", "final_answer"]);
+        });
+    }
+
+    #[test]
+    fn chat_commit_ticket_wait_turn_is_safe_outside_tokio_reactor() {
+        let chain = ChatCommitChain::new();
+        let t1 = chain.enqueue(88);
+        let mut t2 = chain.enqueue(88);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            drop(t1);
+        });
+        // Execute on a non-Tokio executor (no Tokio runtime entered on this thread).
+        futures::executor::block_on(async {
+            t2.wait_turn().await;
+        });
+        releaser.join().unwrap();
     }
 }

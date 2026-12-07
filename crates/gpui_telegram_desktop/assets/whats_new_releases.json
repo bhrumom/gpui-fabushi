@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.17.1",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.17.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "统一所有右侧栏标签页全屏模式的右下角悬浮 Bot 头像体验：进入全屏视图后，小程序、浏览器、动态、文件、任务、设置、终端、文稿、演示文稿及新建标签页均一致在右下角展示实时动态 Bot 头像（及活动状态胶囊），点击展开底部输入框，从展开对话按 `Esc` 或点击遮罩也统一收起回到右下角头像。",
+            "修复 macOS 下小程序与内置 WebKit 浏览器全屏模式中原生 `WKWebView` 遮挡右下角 Bot 头像的问题：新增置顶原生 AppKit 透明叠层（`MacOsFullViewBotDockOverlay`），实时同步 GPUI Plush/Flat/上传/群组头像与活动胶囊且仅对头像与胶囊命中点击（其余区域完全穿透给网页）；同时为小程序在输入栏模式自动预留底部 `76px` 空间，并在展开聊天抽屉时平滑冻结画面供对话浮层清晰绘制。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Unified the fullscreen bottom-right floating Bot avatar across every right-sidebar tab: Mini Apps, Built-in Browser, Feed, Files, Tasks, Settings, Terminal, Page, Presentation, and New Tab now all enter fullscreen mode with the live animated Bot avatar (and optional activity pill) in the bottom-right corner, expanding to the composer bar on click and collapsing back to the bottom-right avatar on `Esc` or backdrop click from expanded chat.",
+            "Fixed macOS native `WKWebView` covering the fullscreen Bot avatar on Mini App and WebKit Browser tabs: added a topmost transparent AppKit sibling overlay (`MacOsFullViewBotDockOverlay`) that mirrors live GPUI Plush/Flat/custom/group avatars and status pills above `WKWebView` with strict pointer hit-testing (passing all other clicks straight through to web content), reserves `76px` bottom clearance for Mini Apps in composer mode, and uses the BGRA8 freeze-frame snapshot when expanded chat opens over a Mini App."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.17.0",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.17.0",

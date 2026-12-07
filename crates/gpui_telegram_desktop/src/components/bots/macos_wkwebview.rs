@@ -4806,6 +4806,7 @@ impl EmbeddedWkWebView {
 
             let _: () = msg_send![webview, setHidden: YES];
             let _: () = msg_send![parent_ns_view, addSubview: webview];
+            super::macos_bot_dock_overlay::raise_bot_dock_overlay_above_subviews(parent_ns_view);
             restore_parent_first_responder_if_owned_by_webview(parent_ns_view, webview);
 
             WEBVIEW_REGISTRY.with(|reg| {
@@ -5384,6 +5385,9 @@ impl EmbeddedWkWebView {
                         positioned: above
                         relativeTo: ptr::null_mut::<Object>()
                     ];
+                    super::macos_bot_dock_overlay::raise_bot_dock_overlay_above_subviews(
+                        self.parent_ns_view,
+                    );
                 }
             }
             let parent_bounds: CgRect = msg_send![self.parent_ns_view, bounds];
@@ -5510,6 +5514,9 @@ impl EmbeddedWkWebView {
         }
         unsafe {
             let _: () = msg_send![self.parent_ns_view, addSubview: self.webview];
+            super::macos_bot_dock_overlay::raise_bot_dock_overlay_above_subviews(
+                self.parent_ns_view,
+            );
         }
     }
 

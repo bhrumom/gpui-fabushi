@@ -2343,6 +2343,22 @@ impl BotAttachWebView {
         }
     }
 
+    /// Returns `true` when this Mini App's native macOS `WKWebView` is currently expected to be
+    /// visible on screen (open, disclaimer accepted, past loading/error, and not covered by any
+    /// internal or external overlay), so fullscreen floating Bot dock overlays know to render via
+    /// the topmost native sibling `NSView`.
+    pub fn is_native_webview_actively_visible_for_overlay(&self) -> bool {
+        let overlay_covering = !self.disclaimer_accepted
+            || self.is_loading
+            || self.last_load_error.is_some()
+            || self.external_modal_occluding
+            || self.write_access_prompt_open
+            || self.menu_open
+            || self.confirm_close_open
+            || self.custom_popup.is_some();
+        self.is_open && !overlay_covering && !self.native_surface_hidden
+    }
+
     /// Returns `true` when the attached macOS `WKWebView` is visible above the window canvas.
     pub fn is_native_webview_visible(&self) -> bool {
         #[cfg(target_os = "macos")]

@@ -5597,6 +5597,7 @@ impl Render for AppShell {
         let update_banner = self.render_in_app_update_banner(cx);
 
         if !self.is_authenticated {
+            self.hide_native_full_view_bot_dock_overlay();
             return div()
                 .id("app-shell-login-root")
                 .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, _| {
@@ -6141,15 +6142,26 @@ impl Render for AppShell {
             } else {
                 Vec::new()
             };
+        let mount_side_panel_now = show_chat_sidebar
+            && show_side_panel_pane
+            && shell_frame.right_drawer.mount_unified_side_panel
+            && !full_view_showing_bot;
+        let native_bot_dock_occluded = occ_ctx_with_sheet.has_full_window_modal
+            || occ_ctx_with_sheet.side_panel_dropdown_open
+            || side_browser_decision.visually_occluded;
+        if !mount_side_panel_now || !unified_maximized {
+            self.hide_native_full_view_bot_dock_overlay();
+        }
         let unified_side_panel = (shell_frame.right_drawer.mount_unified_side_panel
             && !full_view_showing_bot)
             .then(|| {
-                self.render_unified_openbot_side_panel(
+                self.render_unified_openbot_side_panel_with_occlusion(
                     &pal,
                     workspace_avail_px,
                     active_side_panel_w,
                     unified_maximized,
                     panel_height_px,
+                    native_bot_dock_occluded || !mount_side_panel_now,
                     cx,
                 )
             });
@@ -6804,7 +6816,7 @@ impl Render for AppShell {
                                 == crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ExpandedChat
                         {
                             this.set_full_view_bot_dock_mode(
-                                crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ComposerBar,
+                                crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::MinimizedIcon,
                                 cx,
                             );
                             cx.stop_propagation();

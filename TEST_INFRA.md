@@ -3603,3 +3603,28 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).
+
+---
+
+### 2026-12-07 — Fabushi v2.17.1: Unified Bottom-Right Floating Bot Avatar Across MiniApp & Every Fullscreen Tab + Native macOS WKWebView Topmost Overlay (Append-Only)
+
+- **Scope & Key Changes (rebased cleanly atop `v2.17.0` `11b2efce`)**:
+  1. **Universal Fullscreen `MinimizedIcon` Bot Avatar Across Every Right-Sidebar Tab (`crates/gpui_telegram_desktop/src/views/app_shell/shell_bot_fusion.rs`, `shell.rs`)**:
+     - Unified `OpenBotRightSidePanelState::default()`, `reset_ui()`, `enter_full_view()`, `exit_full_view()`, and `close_unified_side_panel()` so **every** right-sidebar tab (MiniApp, Browser, Feed, Files, Tasks, Settings, Terminal, Page, Presentation, New Tab) enters fullscreen view in `FullViewBotDockMode::MinimizedIcon`, displaying the live animated Bot avatar (and optional activity pill) in the bottom-right corner.
+     - Unified `ExpandedChat` dismissal (`Escape` key handler in `shell.rs` and backdrop click in `shell_bot_fusion.rs`) to collapse cleanly back to `MinimizedIcon` across all tab kinds; restricted Terminal's `76px` bottom clearance spacer to `maximized && mode == ComposerBar`.
+  2. **Native macOS Topmost Bot Dock Overlay Above Live `WKWebView` & MiniApp Occlusion/Clearance Parity (`bot_dock_overlay.rs`, `macos_bot_dock_overlay.rs`, `macos_wkwebview.rs`, `bot_attach_web_view.rs`, `live_avatar.rs`, `shell_overlays_render.rs`)**:
+     - Added cross-platform policy, padded optical-overflow geometry, strict pointer hit-testing, straight-to-premultiplied BGRA8 conversion with circular anti-aliased clipping, live frame publication (`fullview-dock-fab-bot:*` for Plush/CustomImage/Flat), and group/peer/fallback rasterizers in `components/bots/bot_dock_overlay.rs`.
+     - Added topmost transparent AppKit sibling `NSView` (`GPUIBotDockOverlayView` / `MacOsFullViewBotDockOverlay`, `zPosition = 10_000`, `NSWindowAbove`) in `components/bots/macos_bot_dock_overlay.rs`, wired `raise_bot_dock_overlay_above_subviews` after every `WKWebView` `addSubview:` / `bring_to_front`, enforced strict hit-testing on avatar/pill only (passing all surrounding pointer events through to `WKWebView`), restored AppKit `firstResponder` to GPUI on overlay click, and synchronously hid the overlay on shell modals (incl. `v2.16.0` MiniApp auth/payment modals), dropdowns, unauthenticated screens, or fullscreen exit.
+     - Added `76px` bottom clearance for docked fullscreen MiniApp `WKWebView` in `ComposerBar` mode and marked fullscreen `ExpandedChat` over docked MiniApps as `visually_occluded` with proactive BGRA8 freeze-frame capture so live chat paints cleanly above the MiniApp.
+- **Automated Verification Results (`34 / 34 PASS`, `0` failures, serialized `CARGO_BUILD_JOBS=2 --offline --locked -- --test-threads=2`)**:
+  - `cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`0` new warnings in new/modified files).
+  - `gpui_telegram_desktop --lib components::bots::bot_dock_overlay`: **4 / 4 PASS** (visibility matrix, optical-overflow geometry & strict pass-through hit-testing, premultiplied BGRA8 + circular clip, peer/group/fallback rasterizers).
+  - `gpui_telegram_desktop --test muse_apple_ui_alignment_tests`: **15 / 15 PASS** (incl. updated all-tab fullscreen `MinimizedIcon` assertions, `fullview_minimized_bot_avatar_has_no_dark_circle_backdrop`, and `fullscreen_miniapp_and_browser_wkwebview_tabs_wire_native_bot_dock_overlay_and_occlusion`).
+  - `gpui_telegram_desktop --test floating_tabs_miniapp_tests`: **10 / 10 PASS** (MiniApp isolation, occlusion & freeze-frame snapshot invariants).
+  - `gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS** (post-bump `--offline --locked` at `v2.17.1`).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.17.1` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `security-framework-sys 2.17.0`, `wasmi 2.0.5`, `browser-policy`, `fabushi_miniapp*`, and `inherited/*` untouched), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (bilingual JSON validated).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 1,897 symbols, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).

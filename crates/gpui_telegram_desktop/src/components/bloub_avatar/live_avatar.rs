@@ -1141,8 +1141,26 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                         crate::ui::defer_drop_exclusive_images(window, to_drop);
                     }
 
+                    let publish_dock_mirror = spec_arc
+                        .instance_key
+                        .starts_with(crate::components::bots::bot_dock_overlay::FULLVIEW_DOCK_AVATAR_PREFIX);
+
                     match plan {
                         PaintPlan::CustomImage { image, disp, inset } => {
+                            if publish_dock_mirror {
+                                crate::components::bots::bot_dock_overlay::publish_dock_avatar_frame(
+                                    crate::components::bots::bot_dock_overlay::CapturedDockAvatarFrame {
+                                        instance_key: spec_arc.instance_key.clone(),
+                                        image_id: image.id.0 as u64,
+                                        image: image.clone(),
+                                        offset_x: inset,
+                                        offset_y: inset,
+                                        draw_size: disp,
+                                        base_size,
+                                        clip_circle: true,
+                                    },
+                                );
+                            }
                             let img_bounds = Bounds::new(
                                 point(bounds.origin.x + px(inset), bounds.origin.y + px(inset)),
                                 size(px(disp), px(disp)),
@@ -1163,6 +1181,27 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                         } => {
                             let box_left = (base_size - optical_box) * 0.5;
                             let box_top = (base_size - optical_box) * 0.5 + optical_offset_y;
+                            if publish_dock_mirror {
+                                let target_px = plush_pixels(optical_box, scale_factor);
+                                let (flat_img, sig) =
+                                    crate::components::bots::bot_dock_overlay::rasterize_flat_bloub_render_image(
+                                        &sample,
+                                        &ink_hex,
+                                        target_px,
+                                    );
+                                crate::components::bots::bot_dock_overlay::publish_dock_avatar_frame(
+                                    crate::components::bots::bot_dock_overlay::CapturedDockAvatarFrame {
+                                        instance_key: spec_arc.instance_key.clone(),
+                                        image_id: sig,
+                                        image: flat_img,
+                                        offset_x: box_left,
+                                        offset_y: box_top,
+                                        draw_size: optical_box,
+                                        base_size,
+                                        clip_circle: false,
+                                    },
+                                );
+                            }
                             let flat_bounds = Bounds::new(
                                 point(
                                     bounds.origin.x + px(box_left),
@@ -1189,6 +1228,20 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                             plush_top,
                             plush_px,
                         } => {
+                            if publish_dock_mirror {
+                                crate::components::bots::bot_dock_overlay::publish_dock_avatar_frame(
+                                    crate::components::bots::bot_dock_overlay::CapturedDockAvatarFrame {
+                                        instance_key: spec_arc.instance_key.clone(),
+                                        image_id: image.id.0 as u64,
+                                        image: image.clone(),
+                                        offset_x: plush_left,
+                                        offset_y: plush_top,
+                                        draw_size: plush_px,
+                                        base_size,
+                                        clip_circle: false,
+                                    },
+                                );
+                            }
                             let plush_bounds = Bounds::new(
                                 point(
                                     bounds.origin.x + px(plush_left),

@@ -530,7 +530,7 @@ impl Default for OpenBotRightSidePanelState {
             user_resized_width: false,
             custom_tab_editor_focused: false,
             custom_tab_seq: 0,
-            full_view_bot_dock_mode: FullViewBotDockMode::ComposerBar,
+            full_view_bot_dock_mode: FullViewBotDockMode::MinimizedIcon,
             full_view_btn_hovered: false,
             full_view_showing_bot: false,
         }
@@ -577,7 +577,7 @@ impl OpenBotRightSidePanelState {
         self.new_tab_selected_suggestion_idx = 0;
         self.user_resized_width = false;
         self.custom_tab_editor_focused = false;
-        self.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
+        self.full_view_bot_dock_mode = FullViewBotDockMode::MinimizedIcon;
         self.full_view_btn_hovered = false;
         self.full_view_showing_bot = false;
     }
@@ -897,16 +897,10 @@ impl OpenBotRightSidePanelState {
         self.state.open = true;
         self.state.maximized = true;
         self.full_view_showing_bot = false;
-        // In native Full-View Browser mode (Figure 3), keep the floating chat dock collapsed to
-        // its compact bottom-right icon so the webpage fills 100% of the canvas unobstructed.
-        self.full_view_bot_dock_mode = if self.active_custom_tab_id.is_none()
-            && self.active_miniapp_tab_id.is_none()
-            && self.active_top_tab == Some(SidePanelPaneKind::Browser)
-        {
-            FullViewBotDockMode::MinimizedIcon
-        } else {
-            FullViewBotDockMode::ComposerBar
-        };
+        // Every fullscreen tab (MiniApp, Browser, Feed, Files, Tasks, Custom tabs, New Tab, etc.)
+        // starts with the compact bottom-right floating bot avatar (`MinimizedIcon`) so the canvas
+        // stays 100% unobstructed while keeping one-click floating Bot chat access.
+        self.full_view_bot_dock_mode = FullViewBotDockMode::MinimizedIcon;
         self.full_view_btn_hovered = false;
         self.add_menu_open = false;
         self.more_menu_open = false;
@@ -939,7 +933,7 @@ impl OpenBotRightSidePanelState {
         self.state.open = true;
         self.state.maximized = false;
         self.full_view_showing_bot = false;
-        self.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
+        self.full_view_bot_dock_mode = FullViewBotDockMode::MinimizedIcon;
         self.full_view_btn_hovered = false;
         self.browser_page_menu_open = false;
         self.resize_pull_overshoot_px = 0.0;
@@ -1527,6 +1521,13 @@ pub struct ShellBotFusionState {
     pub profile_card_motion: ProfileCardMotionState,
     /// Last structured error from local `FabushiBotFusionRuntime` open/read/write operations.
     pub last_runtime_error: Option<String>,
+    /// Native macOS topmost sibling `NSView` rendering the fullscreen bottom-right bot avatar
+    /// above live `WKWebView` tabs (MiniApps and Built-in WebKit Browser).
+    #[cfg(target_os = "macos")]
+    pub native_bot_dock_overlay:
+        Option<crate::components::bots::macos_bot_dock_overlay::MacOsFullViewBotDockOverlay>,
+    /// Active hover group key mirrored into the native macOS bot dock overlay for hover reactions.
+    pub native_bot_dock_hover_key: Option<String>,
 }
 
 /// Duration (ms) for avatar flying from chat header center to right-edge profile panel.
@@ -8645,10 +8646,11 @@ impl AppShell {
 
     pub fn close_unified_side_panel(&mut self, cx: &mut Context<Self>) {
         self.blur_side_terminals(cx);
+        self.hide_native_full_view_bot_dock_overlay();
         self.bot_fusion.side_panel.state.open = false;
         self.bot_fusion.side_panel.state.maximized = false;
         self.bot_fusion.side_panel.full_view_showing_bot = false;
-        self.bot_fusion.side_panel.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
+        self.bot_fusion.side_panel.full_view_bot_dock_mode = FullViewBotDockMode::MinimizedIcon;
         self.bot_fusion.side_panel.full_view_btn_hovered = false;
         self.bot_fusion.side_panel.add_menu_open = false;
         self.bot_fusion.side_panel.more_menu_open = false;
@@ -8777,6 +8779,7 @@ impl AppShell {
     /// Switches full-view main canvas to the full-width Bot chat while staying in Full View (`image_4.png`).
     pub fn switch_full_view_to_bot(&mut self, cx: &mut Context<Self>) {
         self.blur_side_terminals(cx);
+        self.hide_native_full_view_bot_dock_overlay();
         self.bot_fusion.side_panel.browser_address_focused = false;
         self.bot_fusion.side_panel.browser_page_menu_open = false;
         if let Some(ref bw) = self.browser_workspace {
@@ -8832,6 +8835,7 @@ impl AppShell {
 
     /// Exits Full View and restores Split View (Bot chat on left, right sidebar tabs preserved on right, `image_5.png`).
     pub fn exit_unified_side_panel_full_view(&mut self, cx: &mut Context<Self>) {
+        self.hide_native_full_view_bot_dock_overlay();
         self.bot_fusion.side_panel.exit_full_view();
         if self.is_side_panel_browser_visible() {
             if let Some(ref bw) = self.browser_workspace {
@@ -8851,6 +8855,7 @@ impl AppShell {
             self.bot_fusion.side_panel.enter_full_view();
             self.cancel_floating_profile_card_immediately(cx);
         } else if self.bot_fusion.side_panel.state.maximized {
+            self.hide_native_full_view_bot_dock_overlay();
             self.bot_fusion.side_panel.exit_full_view();
         } else {
             self.bot_fusion.side_panel.enter_full_view();
@@ -8873,6 +8878,16 @@ impl AppShell {
         mode: FullViewBotDockMode,
         cx: &mut Context<Self>,
     ) {
+        if mode == FullViewBotDockMode::ExpandedChat {
+            if let Some(mtab) = self.bot_fusion.side_panel.active_miniapp_tab().cloned() {
+                mtab.webview.update(cx, |w, _| {
+                    let _ = w.request_native_occlusion_snapshot(true);
+                });
+            }
+        }
+        if mode != FullViewBotDockMode::MinimizedIcon {
+            self.hide_native_full_view_bot_dock_overlay();
+        }
         self.bot_fusion.side_panel.set_full_view_bot_dock_mode(mode);
         if self.is_side_panel_browser_visible() {
             self.notify_browser_surface_view_transition(cx);
@@ -8900,6 +8915,206 @@ impl AppShell {
             });
         }
         cx.notify();
+    }
+
+    /// Immediately hides the native macOS topmost bot dock overlay (if mounted) and clears any
+    /// hovered state mirrored from it.
+    pub fn hide_native_full_view_bot_dock_overlay(&mut self) {
+        if let Some(ref key) = self.bot_fusion.native_bot_dock_hover_key {
+            let _ = crate::components::bloub_avatar::set_live_avatar_group_hover(key, false);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(ref mut overlay) = self.bot_fusion.native_bot_dock_overlay {
+            overlay.set_hidden(true);
+        }
+        crate::components::bots::bot_dock_overlay::clear_dock_avatar_frame();
+    }
+
+    /// Drains click and hover transitions posted by the native macOS floating bot dock overlay
+    /// layered above live `WKWebView` tabs.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn drain_native_full_view_bot_dock_events(&mut self, cx: &mut Context<Self>) {
+        let (clicked, hover_change) = match self.bot_fusion.native_bot_dock_overlay.as_ref() {
+            Some(ov) => (ov.take_clicked(), ov.take_hover_change()),
+            None => (false, None),
+        };
+        if let Some(hovered) = hover_change {
+            if let Some(ref key) = self.bot_fusion.native_bot_dock_hover_key {
+                if crate::components::bloub_avatar::set_live_avatar_group_hover(key, hovered) {
+                    cx.notify();
+                }
+            }
+        }
+        if clicked {
+            self.set_full_view_bot_dock_mode(FullViewBotDockMode::ComposerBar, cx);
+        }
+    }
+
+    /// Synchronizes the native macOS sibling `NSView` bot dock overlay to match GPUI's exact
+    /// bottom-right avatar + activity pill geometry and live animated avatar pixels over `WKWebView`.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    fn sync_native_full_view_bot_dock_overlay(
+        &mut self,
+        window: &Window,
+        cluster_bounds: Bounds<Pixels>,
+        avatar_slot_bounds: Bounds<Pixels>,
+        pill_bounds: Option<Bounds<Pixels>>,
+        instance_key: &str,
+        hover_key: &str,
+        fallback_seed: &str,
+        bot_initials: &str,
+        grad_top: u32,
+        grad_bot: u32,
+        is_bot_chat: bool,
+        is_group_chat: bool,
+        group_member_seeds: &[(
+            String,
+            Option<fabushi_ui_specs::contracts::avatar::AvatarHue>,
+            Option<String>,
+        )],
+        mood: fabushi_ui_specs::contracts::avatar::AvatarMood,
+        pill_style: Option<&crate::components::bots::bot_dock_overlay::BotDockPillStyle>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::components::bots::bot_dock_overlay::{
+            compute_bot_dock_overlay_geometry, latest_dock_avatar_frame, premultiply_bgra8_for_cg,
+            rasterize_fallback_plush_bgra, rasterize_group_plush_row_bgra,
+            rasterize_peer_gradient_circle_bgra,
+        };
+        use crate::components::bots::macos_bot_dock_overlay::MacOsFullViewBotDockOverlay;
+
+        if self.bot_fusion.native_bot_dock_hover_key.as_deref() != Some(hover_key) {
+            if let Some(ref prev_key) = self.bot_fusion.native_bot_dock_hover_key {
+                let _ = crate::components::bloub_avatar::set_live_avatar_group_hover(prev_key, false);
+            }
+            self.bot_fusion.native_bot_dock_hover_key = Some(hover_key.to_string());
+        }
+
+        let need_reattach = self
+            .bot_fusion
+            .native_bot_dock_overlay
+            .as_ref()
+            .is_none_or(|ov| !ov.matches_window(window));
+        if need_reattach {
+            self.bot_fusion.native_bot_dock_overlay = None;
+            if let Some((ov, mut rx)) = MacOsFullViewBotDockOverlay::attach_to_window(window) {
+                self.bot_fusion.native_bot_dock_overlay = Some(ov);
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    while rx.recv().await.is_some() {
+                        while rx.try_recv().is_ok() {}
+                        let alive = weak
+                            .update(app, |this, entity_cx| {
+                                this.drain_native_full_view_bot_dock_events(entity_cx);
+                            })
+                            .is_ok();
+                        if !alive {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+        }
+
+        let Some(ref mut overlay) = self.bot_fusion.native_bot_dock_overlay else {
+            return;
+        };
+
+        let scale = window.scale_factor().clamp(1.0, 3.0);
+        let mut premul_owned: Option<(Vec<u8>, u32, u32)> = None;
+        let mut image_sig: u64 = 0;
+        let mut sprite_ox: f32 = 0.0;
+        let mut sprite_oy: f32 = 0.0;
+        let mut sprite_dw: f32 = 44.0;
+        let mut sprite_dh: f32 = 44.0;
+        let mut base_size: f32 = 44.0;
+        let mut peer_initials_opt: Option<(&str, f32)> = None;
+
+        if is_group_chat {
+            let h_px = ((44.0 * scale).round() as u32).clamp(44, 160);
+            let fallback_row: Vec<(
+                String,
+                Option<fabushi_ui_specs::contracts::avatar::AvatarHue>,
+                Option<String>,
+            )>;
+            let seeds_slice = if group_member_seeds.is_empty() {
+                fallback_row = vec![(fallback_seed.to_string(), None, None)];
+                fallback_row.as_slice()
+            } else {
+                group_member_seeds
+            };
+            let (buf, pw, ph, sig) = rasterize_group_plush_row_bgra(seeds_slice, mood, h_px);
+            let aspect = if ph > 0 {
+                (pw as f32) / (ph as f32)
+            } else {
+                1.0
+            };
+            sprite_dh = 44.0;
+            sprite_dw = (44.0 * aspect).max(44.0);
+            sprite_ox = (44.0 - sprite_dw) * 0.5;
+            sprite_oy = 0.0;
+            image_sig = sig;
+            premul_owned = Some((buf, pw, ph));
+        } else if is_bot_chat {
+            if let Some(captured) = latest_dock_avatar_frame(instance_key) {
+                let sz = captured.image.size(0);
+                let pw = sz.width.0.max(0) as u32;
+                let ph = sz.height.0.max(0) as u32;
+                if let Some(raw_bgra) = captured.image.as_bytes(0) {
+                    let premul = premultiply_bgra8_for_cg(raw_bgra, pw, ph, captured.clip_circle);
+                    if !premul.is_empty() {
+                        sprite_ox = captured.offset_x;
+                        sprite_oy = captured.offset_y;
+                        sprite_dw = captured.draw_size;
+                        sprite_dh = captured.draw_size;
+                        base_size = captured.base_size;
+                        image_sig = captured.image_id;
+                        premul_owned = Some((premul, pw, ph));
+                    }
+                }
+            }
+            if premul_owned.is_none() {
+                let plush_px = 44.0 * 1.28 * 1.15;
+                let px_sz = ((plush_px * scale).round() as u32).clamp(64, 192);
+                let (buf, pw, ph, sig) =
+                    rasterize_fallback_plush_bgra(fallback_seed, None, None, mood, px_sz);
+                let off = (44.0 - plush_px) * 0.5;
+                sprite_ox = off;
+                sprite_oy = off;
+                sprite_dw = plush_px;
+                sprite_dh = plush_px;
+                image_sig = sig;
+                premul_owned = Some((buf, pw, ph));
+            }
+        } else {
+            let px_sz = ((44.0 * scale).round() as u32).clamp(44, 160);
+            let (buf, pw, ph, sig) =
+                rasterize_peer_gradient_circle_bgra(grad_top, grad_bot, px_sz);
+            image_sig = sig;
+            premul_owned = Some((buf, pw, ph));
+            if !bot_initials.trim().is_empty() {
+                peer_initials_opt = Some((bot_initials.trim(), (44.0 * 0.44).max(9.0)));
+            }
+        }
+
+        let Some(geom) = compute_bot_dock_overlay_geometry(
+            cluster_bounds,
+            avatar_slot_bounds,
+            pill_bounds,
+            sprite_ox,
+            sprite_oy,
+            sprite_dw,
+            sprite_dh,
+            base_size,
+        ) else {
+            overlay.set_hidden(true);
+            return;
+        };
+        let premul_ref = premul_owned
+            .as_ref()
+            .map(|(buf, pw, ph)| (buf.as_slice(), *pw, *ph));
+        overlay.sync(geom, image_sig, premul_ref, peer_initials_opt, pill_style);
     }
 
     pub fn close_unified_side_panel_popovers(&mut self) -> bool {
@@ -11129,6 +11344,31 @@ impl AppShell {
         panel_height_px: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.render_unified_openbot_side_panel_with_occlusion(
+            pal,
+            workspace_avail_px,
+            resolved_panel_width_px,
+            effective_maximized,
+            panel_height_px,
+            false,
+            cx,
+        )
+    }
+
+    /// Renders the single unified dockable OpenBot Right `SidePanel` while accounting for
+    /// shell-level occlusion so the native macOS fullscreen bot avatar overlay hides immediately
+    /// behind modals, dropdowns, or drags.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_unified_openbot_side_panel_with_occlusion(
+        &mut self,
+        pal: &TdesktopThemePalette,
+        workspace_avail_px: f32,
+        resolved_panel_width_px: f32,
+        effective_maximized: bool,
+        panel_height_px: f32,
+        native_bot_dock_occluded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let ob = pal.openbot_palette();
         let lang = self.active_lang_id().to_string();
         let is_zh = lang.starts_with("zh");
@@ -11253,8 +11493,78 @@ impl AppShell {
 
         let active_miniapp_tab = self.bot_fusion.side_panel.active_miniapp_tab().cloned();
         let active_custom_tab = self.bot_fusion.side_panel.active_custom_tab().cloned();
+        let is_macos_live = cfg!(target_os = "macos")
+            && !crate::views::browser::BrowserWorkspace::is_headless_or_offline_env();
+        let active_surface_is_live_wkwebview = if !is_macos_live {
+            false
+        } else if let Some(ref mtab) = active_miniapp_tab {
+            mtab.webview
+                .read(cx)
+                .is_native_webview_actively_visible_for_overlay()
+        } else if active_custom_tab.is_none()
+            && (active_top == Some(SidePanelPaneKind::Browser)
+                || bottom_pane == Some(SidePanelPaneKind::Browser))
+        {
+            let detached_browser_ids = self.floating_tabs.detached_browser_tab_ids();
+            let owned_browser_ids = &self.bot_fusion.side_panel.browser_tab_ids;
+            let has_owned_live_tab = self.browser_workspace.as_ref().is_some_and(|bw| {
+                let r = bw.read(cx);
+                let is_wk = r.active_engine == crate::views::browser::BrowserEngineKind::WkWebView;
+                let not_occluded = !r.is_side_panel_occluded();
+                let has_tab = owned_browser_ids.iter().any(|id| {
+                    !detached_browser_ids.contains(id) && r.session.tab_by_id(id).is_some()
+                });
+                is_wk && not_occluded && has_tab
+            });
+            has_owned_live_tab
+                && !self.bot_fusion.side_panel.browser_page_menu_open
+                && !self.bot_fusion.side_panel.add_menu_open
+                && !self.bot_fusion.side_panel.more_menu_open
+        } else {
+            false
+        };
+        let need_native_bot_dock_overlay =
+            crate::components::bots::bot_dock_overlay::should_show_native_bot_dock_overlay(
+                crate::components::bots::bot_dock_overlay::BotDockOverlayVisibilityInput {
+                    is_macos_live,
+                    is_authenticated: self.is_authenticated,
+                    in_chats_panel: self.active_panel == ActiveWorkspacePanel::Chats,
+                    side_panel_open: self.bot_fusion.side_panel.state.open,
+                    maximized,
+                    full_view_showing_bot: self.bot_fusion.side_panel.full_view_showing_bot,
+                    dock_mode: self.bot_fusion.side_panel.full_view_bot_dock_mode,
+                    active_surface_is_live_wkwebview,
+                    occluded_by_shell: native_bot_dock_occluded
+                        || self.bot_fusion.side_panel.add_menu_open
+                        || self.bot_fusion.side_panel.more_menu_open
+                        || self.bot_fusion.side_panel.browser_page_menu_open
+                        || cx.has_active_drag()
+                        || self.floating_tabs.resizing_window.is_some(),
+                },
+            );
+        if !need_native_bot_dock_overlay {
+            self.hide_native_full_view_bot_dock_overlay();
+        }
+        let reserve_miniapp_bottom_composer = maximized
+            && is_macos_live
+            && self.bot_fusion.side_panel.full_view_bot_dock_mode
+                == FullViewBotDockMode::ComposerBar;
         let content_area: AnyElement = if let Some(mtab) = active_miniapp_tab {
-            mtab.webview.clone().into_any_element()
+            if reserve_miniapp_bottom_composer {
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .h_full()
+                    .pb(px(76.0))
+                    .bg(ob.bg_canvas())
+                    .flex()
+                    .flex_col()
+                    .child(mtab.webview.clone())
+                    .into_any_element()
+            } else {
+                mtab.webview.clone().into_any_element()
+            }
         } else if let Some(ctab) = active_custom_tab {
             self.render_side_panel_custom_tab_body(
                 &ctab,
@@ -11425,8 +11735,9 @@ impl AppShell {
             split_col.into_any_element()
         };
 
-        let floating_bot_dock =
-            maximized.then(|| self.render_full_view_floating_bot_dock(pal, &lang, cx));
+        let floating_bot_dock = maximized.then(|| {
+            self.render_full_view_floating_bot_dock(pal, &lang, need_native_bot_dock_overlay, cx)
+        });
 
         let side_drop_border = rgb(pal.accent);
         let side_drop_tint = TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.08);
@@ -12240,7 +12551,9 @@ impl AppShell {
                 let tid_clear = tab_id.clone();
                 let tid_restart = tab_id.clone();
                 let tid_focus = tab_id.clone();
-                let maximized = self.bot_fusion.side_panel.state.maximized;
+                let reserve_term_composer_spacer = self.bot_fusion.side_panel.state.maximized
+                    && self.bot_fusion.side_panel.full_view_bot_dock_mode
+                        == FullViewBotDockMode::ComposerBar;
 
                 let term_toolbar = div()
                     .h(px(40.0))
@@ -12420,7 +12733,7 @@ impl AppShell {
                             }))
                             .when_some(term_view_opt, |el, tv| el.child(tv)),
                     )
-                    .when(maximized, |el| {
+                    .when(reserve_term_composer_spacer, |el| {
                         el.child(div().h(px(76.0)).w_full().flex_shrink_0().bg(rgb(0x0F172A)))
                     })
                     .into_any_element()
@@ -12661,6 +12974,7 @@ impl AppShell {
         &mut self,
         pal: &TdesktopThemePalette,
         lang: &str,
+        need_native_bot_dock_overlay: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ob = pal.openbot_palette();
@@ -12805,19 +13119,130 @@ impl AppShell {
                 let fab_avatar =
                     make_live_avatar("fullview-dock-fab-bot", 44.0, Some(&fab_hover_key), true);
                 let active_status_txt = activity_label.clone();
+                let dot_rgb = match mood {
+                    fabushi_ui_specs::contracts::avatar::AvatarMood::Waiting => 0xFF9F0A,
+                    fabushi_ui_specs::contracts::avatar::AvatarMood::Failed => 0xFF453A,
+                    _ => 0x0A84FF,
+                };
+                let pill_bounds_cell =
+                    std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+                let avatar_bounds_cell =
+                    std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+                let pill_bounds_writer = std::rc::Rc::clone(&pill_bounds_cell);
+                let avatar_bounds_writer = std::rc::Rc::clone(&avatar_bounds_cell);
+
+                #[cfg(target_os = "macos")]
+                let native_dock_sync_canvas = need_native_bot_dock_overlay.then(|| {
+                    let shell_entity = cx.entity().clone();
+                    let instance_key = format!("fullview-dock-fab-bot:{bot_chat_id}");
+                    let hover_key_sync = fab_hover_key.clone();
+                    let fallback_seed = format!("bot_{}_{}", bot_chat_id, bot_name);
+                    let initials_sync = bot_initials.clone();
+                    let (grad_top, grad_bot) = pal.peer_avatar_gradient(bot_chat_id as i64);
+                    let group_member_seeds: Vec<(
+                        String,
+                        Option<fabushi_ui_specs::contracts::avatar::AvatarHue>,
+                        Option<String>,
+                    )> = if is_group_chat {
+                        let tiles_opt = (!group_member_tiles.is_empty())
+                            .then_some(group_member_tiles.as_slice());
+                        let (_, agents) =
+                            crate::views::stage::openbot_stage_chrome::build_channel_avatar_inputs(
+                                bot_chat_id,
+                                tiles_opt,
+                                &group_member_briefs,
+                            );
+                        agents
+                            .into_iter()
+                            .take(3)
+                            .map(|a| {
+                                let seed = a
+                                    .avatar_seed
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(a.id);
+                                (seed, a.avatar_hue, a.avatar_color)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let pill_style_opt = active_status_txt.as_ref().map(|label| {
+                        let bg = ob.bg_surface();
+                        let bd = ob.border_strong_hairline();
+                        let txt = ob.text_primary();
+                        crate::components::bots::bot_dock_overlay::BotDockPillStyle {
+                            label: label.clone(),
+                            bg_rgba: [
+                                f64::from(bg.r),
+                                f64::from(bg.g),
+                                f64::from(bg.b),
+                                f64::from(bg.a),
+                            ],
+                            border_rgba: [
+                                f64::from(bd.r),
+                                f64::from(bd.g),
+                                f64::from(bd.b),
+                                f64::from(bd.a),
+                            ],
+                            text_rgba: [
+                                f64::from(txt.r),
+                                f64::from(txt.g),
+                                f64::from(txt.b),
+                                f64::from(txt.a),
+                            ],
+                            dot_rgb,
+                        }
+                    });
+                    let pill_reader = std::rc::Rc::clone(&pill_bounds_cell);
+                    let avatar_reader = std::rc::Rc::clone(&avatar_bounds_cell);
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |cluster_bounds, _, window, cx| {
+                            let avatar_slot = avatar_reader.get().unwrap_or(cluster_bounds);
+                            let pill_rect = pill_reader.get();
+                            let _ = shell_entity.update(cx, |this, entity_cx| {
+                                this.sync_native_full_view_bot_dock_overlay(
+                                    window,
+                                    cluster_bounds,
+                                    avatar_slot,
+                                    pill_rect,
+                                    &instance_key,
+                                    &hover_key_sync,
+                                    &fallback_seed,
+                                    &initials_sync,
+                                    grad_top,
+                                    grad_bot,
+                                    is_bot_chat,
+                                    is_group_chat,
+                                    &group_member_seeds,
+                                    mood,
+                                    pill_style_opt.as_ref(),
+                                    entity_cx,
+                                );
+                            });
+                        },
+                    )
+                    .absolute()
+                    .inset_0()
+                });
+                #[cfg(not(target_os = "macos"))]
+                let native_dock_sync_canvas: Option<AnyElement> = {
+                    let _ = need_native_bot_dock_overlay;
+                    let _ = (&pill_bounds_cell, &avatar_bounds_cell);
+                    None
+                };
+
                 let dock_cluster = div()
+                    .relative()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .when_some(active_status_txt, |row, status_txt| {
-                        let dot_rgb = match mood {
-                            fabushi_ui_specs::contracts::avatar::AvatarMood::Waiting => 0xFF9F0A,
-                            fabushi_ui_specs::contracts::avatar::AvatarMood::Failed => 0xFF453A,
-                            _ => 0x0A84FF,
-                        };
+                        let pill_writer = std::rc::Rc::clone(&pill_bounds_writer);
                         row.child(
                             div()
                                 .id("fullview-bot-dock-activity-pill")
+                                .relative()
                                 .cursor_pointer()
                                 .max_w(px(220.0))
                                 .px(px(11.0))
@@ -12858,12 +13283,25 @@ impl AppShell {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ob.text_primary())
                                         .child(status_txt),
-                                ),
+                                )
+                                .when(need_native_bot_dock_overlay, |pill| {
+                                    pill.child(
+                                        canvas(
+                                            |bounds, _, _| bounds,
+                                            move |bounds, _, _, _| {
+                                                pill_writer.set(Some(bounds));
+                                            },
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                }),
                         )
                     })
                     .child(
                         div()
                             .id("fullview-bot-dock-minimized-icon")
+                            .relative()
                             .cursor_pointer()
                             .min_w(px(52.0))
                             .h(px(52.0))
@@ -12890,8 +13328,23 @@ impl AppShell {
                                     );
                                 }),
                             )
-                            .child(fab_avatar),
-                    );
+                            .child(fab_avatar)
+                            .when(need_native_bot_dock_overlay, |slot| {
+                                slot.child(
+                                    canvas(
+                                        |bounds, _, _| bounds,
+                                        move |bounds, _, _, _| {
+                                            avatar_bounds_writer.set(Some(bounds));
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                            }),
+                    )
+                    .when_some(native_dock_sync_canvas, |cluster, sync_c| {
+                        cluster.child(sync_c)
+                    });
 
                 div()
                     .absolute()
@@ -13182,15 +13635,10 @@ impl AppShell {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            let next_mode = if this.bot_fusion.side_panel.active_top_tab
-                                == Some(SidePanelPaneKind::Browser)
-                                && this.bot_fusion.side_panel.active_custom_tab_id.is_none()
-                            {
-                                FullViewBotDockMode::MinimizedIcon
-                            } else {
-                                FullViewBotDockMode::ComposerBar
-                            };
-                            this.set_full_view_bot_dock_mode(next_mode, cx);
+                            this.set_full_view_bot_dock_mode(
+                                FullViewBotDockMode::MinimizedIcon,
+                                cx,
+                            );
                         }),
                     )
                     // Never wrap `chat_card` (which mounts `self.stage` and `self.composer`) inside

@@ -319,12 +319,14 @@ fn right_sidebar_new_tab_custom_tabs_and_fullscreen_three_state_bot_dock() {
     assert!(sp.is_on_new_tab());
     assert!(!sp.state.maximized);
 
-    // Entering full view directly from New Tab works & starts with ComposerBar
+    // Entering full view directly from New Tab works & starts with bottom-right bot avatar (MinimizedIcon)
     sp.enter_full_view();
     assert!(sp.state.maximized);
-    assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::ComposerBar);
+    assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::MinimizedIcon);
 
-    // 3-state Floating Bot Dock cycle: ComposerBar -> ExpandedChat -> MinimizedIcon -> ComposerBar
+    // 3-state Floating Bot Dock cycle: MinimizedIcon -> ComposerBar -> ExpandedChat -> MinimizedIcon
+    sp.set_full_view_bot_dock_mode(FullViewBotDockMode::ComposerBar);
+    assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::ComposerBar);
     sp.set_full_view_bot_dock_mode(FullViewBotDockMode::ExpandedChat);
     assert_eq!(
         sp.full_view_bot_dock_mode,
@@ -335,29 +337,61 @@ fn right_sidebar_new_tab_custom_tabs_and_fullscreen_three_state_bot_dock() {
         sp.full_view_bot_dock_mode,
         FullViewBotDockMode::MinimizedIcon
     );
-    sp.set_full_view_bot_dock_mode(FullViewBotDockMode::ComposerBar);
-    assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::ComposerBar);
 
-    // Launch custom Page, Terminal, and Presentation tabs
+    // Launch custom Page, Terminal, and Presentation tabs — entering full view on each starts with MinimizedIcon
     let page_id = sp.open_custom_tab(WorkspaceCustomTabKind::Page, true, "/tmp".into());
     assert!(!sp.is_on_new_tab());
     assert_eq!(sp.active_custom_tab_id.as_deref(), Some(page_id.as_str()));
+    sp.enter_full_view();
+    assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::MinimizedIcon);
 
     let term_id = sp.open_custom_tab(WorkspaceCustomTabKind::Terminal, true, "/tmp".into());
     assert_eq!(sp.active_custom_tab_id.as_deref(), Some(term_id.as_str()));
+    sp.enter_full_view();
+    assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::MinimizedIcon);
 
     let deck_id = sp.open_custom_tab(WorkspaceCustomTabKind::Presentation, true, "/tmp".into());
     assert_eq!(sp.active_custom_tab_id.as_deref(), Some(deck_id.as_str()));
     assert_eq!(sp.active_custom_tab().unwrap().slides.len(), 2);
+    sp.enter_full_view();
+    assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::MinimizedIcon);
 
-    // Opening a built-in pane (Browser) deactivates custom tab while preserving custom_tabs
+    // Opening built-in panes (Browser, Feed, Files, Tasks, MiniApps, Settings) and entering full view
+    // starts in MinimizedIcon across EVERY tab type.
+    for pane in [
+        SidePanelPaneKind::Browser,
+        SidePanelPaneKind::Feed,
+        SidePanelPaneKind::Files,
+        SidePanelPaneKind::Tasks,
+        SidePanelPaneKind::MiniApps,
+        SidePanelPaneKind::Settings,
+    ] {
+        sp.open_pane(pane);
+        sp.set_full_view_bot_dock_mode(FullViewBotDockMode::ComposerBar);
+        sp.enter_full_view();
+        assert_eq!(
+            sp.full_view_bot_dock_mode,
+            FullViewBotDockMode::MinimizedIcon,
+            "entering full view on {pane:?} must show bottom-right bot avatar"
+        );
+    }
+
+    // Re-select Browser and verify closing Browser falls back cleanly through remaining panes/custom tabs
     sp.open_pane(SidePanelPaneKind::Browser);
     assert_eq!(sp.active_top_tab, Some(SidePanelPaneKind::Browser));
     assert!(sp.active_custom_tab_id.is_none());
     assert_eq!(sp.custom_tabs.len(), 3);
 
-    // Closing Browser falls back to last custom tab; closing all custom tabs returns to New Tab
-    assert!(sp.close_tab(SidePanelPaneKind::Browser));
+    for pane in [
+        SidePanelPaneKind::Browser,
+        SidePanelPaneKind::Feed,
+        SidePanelPaneKind::Files,
+        SidePanelPaneKind::Tasks,
+        SidePanelPaneKind::MiniApps,
+        SidePanelPaneKind::Settings,
+    ] {
+        assert!(sp.close_tab(pane));
+    }
     assert_eq!(sp.active_custom_tab_id.as_deref(), Some(deck_id.as_str()));
     assert!(sp.close_custom_tab(&deck_id));
     assert!(sp.close_custom_tab(&term_id));
@@ -365,12 +399,12 @@ fn right_sidebar_new_tab_custom_tabs_and_fullscreen_three_state_bot_dock() {
     assert!(sp.is_on_new_tab());
 
     // Exiting full view resets maximized & dock mode cleanly while keeping Split View open
-    sp.set_full_view_bot_dock_mode(FullViewBotDockMode::MinimizedIcon);
+    sp.set_full_view_bot_dock_mode(FullViewBotDockMode::ExpandedChat);
     sp.exit_full_view();
     assert!(sp.state.open, "exiting full view must restore split view");
     assert!(!sp.state.maximized);
     assert!(!sp.full_view_showing_bot);
-    assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::ComposerBar);
+    assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::MinimizedIcon);
 }
 
 #[test]
@@ -403,6 +437,43 @@ fn fullview_minimized_bot_avatar_has_no_dark_circle_backdrop() {
     assert!(
         block.contains(".occlude()"),
         "minimized floating bot avatar must still occlude pointer events over the browser surface"
+    );
+}
+
+#[test]
+fn fullscreen_miniapp_and_browser_wkwebview_tabs_wire_native_bot_dock_overlay_and_occlusion() {
+    use gpui_telegram_desktop::components::bots::bot_dock_overlay::{
+        BotDockOverlayVisibilityInput, should_show_native_bot_dock_overlay,
+    };
+
+    // Policy guarantees native overlay activates for live macOS WKWebView tabs in fullscreen MinimizedIcon
+    let live_miniapp = BotDockOverlayVisibilityInput {
+        is_macos_live: true,
+        is_authenticated: true,
+        in_chats_panel: true,
+        side_panel_open: true,
+        maximized: true,
+        full_view_showing_bot: false,
+        dock_mode: FullViewBotDockMode::MinimizedIcon,
+        active_surface_is_live_wkwebview: true,
+        occluded_by_shell: false,
+    };
+    assert!(should_show_native_bot_dock_overlay(live_miniapp));
+
+    // Verify MiniApp tab occlusion for ExpandedChat and ComposerBar bottom clearance are wired
+    let overlays_src = include_str!("../src/views/app_shell/shell_overlays_render.rs");
+    assert!(
+        overlays_src.contains("full_view_expanded_chat"),
+        "docked side-panel MiniApp tabs must occlude behind fullscreen ExpandedChat"
+    );
+    let fusion_src = include_str!("../src/views/app_shell/shell_bot_fusion.rs");
+    assert!(
+        fusion_src.contains("reserve_miniapp_bottom_composer"),
+        "fullscreen MiniApp WKWebView must reserve bottom clearance when ComposerBar is open"
+    );
+    assert!(
+        fusion_src.contains("sync_native_full_view_bot_dock_overlay"),
+        "fullscreen MinimizedIcon must sync the topmost native macOS bot avatar overlay over live WKWebView tabs"
     );
 }
 

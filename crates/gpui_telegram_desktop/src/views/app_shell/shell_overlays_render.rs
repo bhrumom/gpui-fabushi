@@ -781,12 +781,16 @@ impl AppShell {
             && self.bot_fusion.side_panel.state.open
             && !(self.bot_fusion.side_panel.state.maximized
                 && self.bot_fusion.side_panel.full_view_showing_bot);
+        let full_view_expanded_chat = side_panel_visible
+            && self.bot_fusion.side_panel.state.maximized
+            && self.bot_fusion.side_panel.full_view_bot_dock_mode
+                == crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ExpandedChat;
 
         // 1. Sync docked right-sidebar MiniApp tabs with per-surface spatial occlusion:
         //    disjoint popovers (e.g. bottom-left Account Popover) keep the live WKWebView visible
         //    with click-to-dismiss passthrough instead of black-screening; full-window modals
-        //    (e.g. Settings) and active tab drags hide the native WKWebView while GPUI paints
-        //    its BGRA8 freeze-frame underneath drop-zone highlights and drag previews.
+        //    (e.g. Settings), active tab drags, and fullscreen ExpandedChat dock hide the native
+        //    WKWebView while GPUI paints its BGRA8 freeze-frame underneath.
         for tab in &self.bot_fusion.side_panel.miniapp_tabs {
             let (cur_occ, cur_pass, cur_vis, ai_ctrl, has_pending_webmcp, should_attach, disc_ok, last_bounds) = {
                 let r = tab.webview.read(cx);
@@ -805,7 +809,11 @@ impl AppShell {
                 .map(WindowRectPx::from_bounds)
                 .filter(WindowRectPx::is_valid)
                 .or(side_panel_rect);
-            let decision = occ_ctx_with_sheet.evaluate_for_surface(surface_rect, true, false);
+            let mut decision = occ_ctx_with_sheet.evaluate_for_surface(surface_rect, true, false);
+            if full_view_expanded_chat {
+                decision.visually_occluded = true;
+                decision.popover_dismiss_passthrough = false;
+            }
             let is_rendered_in_side_panel = side_panel_visible
                 && self
                     .bot_fusion

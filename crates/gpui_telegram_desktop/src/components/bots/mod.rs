@@ -10,6 +10,9 @@ pub use fapp_host::{
     ProjectedContextInspectorSection, ProjectedNavRailApp, ProjectedSlashCommand,
     SlashCommandDispatchResult,
 };
+pub mod bot_dock_overlay;
+#[cfg(target_os = "macos")]
+pub mod macos_bot_dock_overlay;
 #[cfg(target_os = "macos")]
 pub mod macos_wkwebview;
 #[cfg(target_os = "macos")]

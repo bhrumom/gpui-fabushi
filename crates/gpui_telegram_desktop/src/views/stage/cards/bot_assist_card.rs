@@ -1022,7 +1022,7 @@ pub fn should_suppress_legacy_card_in_subagent_session(
         )
 }
 
-/// Desktop-native browser subagent timeline cards.
+/// Desktop-native chat timeline cards (browser subagent + MiniApp official AI review).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BotAssistCard {
@@ -1030,6 +1030,8 @@ pub enum BotAssistCard {
     BrowserSubagentActivity(BrowserSubagentActivityCard),
     /// First-visit domain approval prompt card with IDN anti-spoofing and 500ms InputGuard.
     BrowserDomainApproval(BrowserDomainApprovalCard),
+    /// In-chat MiniApp / Hosted-Website Official AI Review & Auto-Publish authorization card.
+    MiniAppReviewAuth(super::miniapp_review_card::MiniAppReviewAuthCard),
 }
 
 impl BotAssistCard {
@@ -1037,6 +1039,7 @@ impl BotAssistCard {
         match self {
             Self::BrowserSubagentActivity(c) => &c.card_id,
             Self::BrowserDomainApproval(c) => &c.card_id,
+            Self::MiniAppReviewAuth(c) => &c.card_id,
         }
     }
 
@@ -1044,6 +1047,7 @@ impl BotAssistCard {
         match self {
             Self::BrowserSubagentActivity(c) => c.status,
             Self::BrowserDomainApproval(c) => c.status,
+            Self::MiniAppReviewAuth(c) => c.status(),
         }
     }
 
@@ -1051,6 +1055,7 @@ impl BotAssistCard {
         match self {
             Self::BrowserSubagentActivity(c) => &c.current_origin,
             Self::BrowserDomainApproval(c) => &c.origin,
+            Self::MiniAppReviewAuth(c) => &c.target_display,
         }
     }
 
@@ -1058,6 +1063,7 @@ impl BotAssistCard {
         match self {
             Self::BrowserSubagentActivity(c) => &c.browser_session_id,
             Self::BrowserDomainApproval(c) => &c.browser_session_id,
+            Self::MiniAppReviewAuth(_) => "",
         }
     }
 }
@@ -1187,6 +1193,14 @@ impl BotAssistCardModel {
                 "等待域名授权".to_string(),
                 c.created_at_ms,
             ),
+            BotAssistCard::MiniAppReviewAuth(c) => (
+                c.card_id.clone(),
+                c.draft_id.clone(),
+                c.target_display.clone(),
+                c.status(),
+                c.app_name.clone(),
+                c.created_at_ms,
+            ),
         };
         let payload = AssistCardPayload::BrowserLivePreview {
             card_id,
@@ -1271,6 +1285,11 @@ impl BotAssistCardModel {
                     apr.status = new_status;
                     if status_note.is_some() {
                         apr.status_note = status_note.clone();
+                    }
+                }
+                BotAssistCard::MiniAppReviewAuth(review) => {
+                    if let Some(ref note) = status_note {
+                        review.live_step_label = note.clone();
                     }
                 }
             }
@@ -1730,6 +1749,31 @@ pub enum BotAssistCardAction {
         session_id: String,
         origin: String,
     },
+    /// Direct user click on the in-chat MiniApp Official AI Review authorization card (`Approve` / `Cancel`).
+    MiniAppReviewConsent {
+        card_id: String,
+        draft_id: String,
+        approved: bool,
+    },
+    /// User clicked "Retry Review" or "Retry Publish" on the in-chat MiniApp review card.
+    MiniAppReviewRetry {
+        card_id: String,
+        draft_id: String,
+    },
+    /// User clicked "Auto-Fix with AI" on a NeedsFixes/Failed in-chat MiniApp review card.
+    MiniAppReviewAskBotFix {
+        card_id: String,
+        draft_id: String,
+    },
+    /// User clicked "Open Now" on a Published in-chat MiniApp review card.
+    MiniAppReviewOpenApp {
+        app_id: String,
+        slug: String,
+    },
+    /// User clicked "View App Store" on a Published in-chat MiniApp review card.
+    MiniAppReviewOpenStore,
+    /// User clicked "Configure AI Provider" when no usable local LLM is configured.
+    MiniAppReviewOpenSettings,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1759,6 +1803,11 @@ pub fn render_bot_assist_card<V: 'static>(
                 cx,
                 on_action,
             ),
+            BotAssistCard::MiniAppReviewAuth(review) => {
+                super::miniapp_review_card::render_miniapp_review_auth_card(
+                    review, palette, lang_id, cx, on_action,
+                )
+            }
         };
     }
     match &card.payload {

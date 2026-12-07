@@ -11,12 +11,15 @@
 //!   completion on the user's own real configured LLM provider (fail-closed; refuses `local_hermes` stub).
 //! - `miniapp_request_official_review` NEVER self-approves consent; explicit human confirmation must
 //!   record value-bound `ApproveOnce` in `SubmissionService::approvals()` using [`review_consent_session_id`].
-//! - `miniapp_publish_submission` reads ONLY the kernel-persisted signed attestation from
-//!   `SubmissionService::get_approved_submission_payload`, re-verifying SHA-256 and Ed25519 signature.
+//! - `miniapp_publish_submission` (and `auto_publish` inside `miniapp_request_official_review`) reads
+//!   ONLY the kernel-persisted signed attestation from `SubmissionService::get_approved_submission_payload`,
+//!   re-verifying SHA-256 and Ed25519 signature.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -31,11 +34,13 @@ use fabushi_harness::apps::{
     MiniAppFileDiff as HarnessMiniAppFileDiff, MiniAppRevisionTree, MiniAppScaffoldRequest,
     MiniAppTemplateKind, MiniAppUpgradeDiffReport, OFFICIAL_REVIEW_RUBRIC_VERSION,
     PermissionDiffReport, PreflightAnalysis, REVIEW_CONSENT_TOOL_NAME, ReviewDecision,
-    ReviewProgressEvent, ReviewTokenUsage, ReviewerError, SubmissionDraft, SubmissionService,
-    SubmissionStatus, WebInspectError, WebsiteDraftOverrides, WebsiteInspectionReport,
-    compute_tree_diff, default_miniapp_studio_root, inspect_website_url, normalize_public_https_url,
-    pack_miniapp_project_for_store, run_official_ai_review_with_diff, run_preflight_fapp,
-    run_preflight_hosted_url, scaffold_miniapp_project, sha256_hex, validate_manifest,
+    ReviewProgressEvent, ReviewTokenUsage, ReviewerError, SubmissionDraft, SubmissionError,
+    SubmissionService, SubmissionStatus, WebInspectError, WebsiteDraftOverrides,
+    WebsiteInspectionReport, compute_tree_diff, default_miniapp_studio_root,
+    format_review_error_message_friendly, format_reviewer_error_friendly, inspect_website_url,
+    normalize_public_https_url, pack_miniapp_project_for_store, run_official_ai_review_with_diff,
+    run_preflight_fapp, run_preflight_hosted_url, scaffold_miniapp_project, sha256_hex,
+    validate_manifest,
 };
 use fabushi_harness::brand::BrandConfigPaths;
 use fabushi_harness::security::approval::{
@@ -124,6 +129,18 @@ pub struct ReviewQuotaProviderInfo {
     pub message: Option<String>,
 }
 
+/// Originating chat and orchestration context attached to a human review-quota consent request
+/// so Desktop renders an inline authorization card inside the active conversation rather than
+/// popping up a modal dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewConsentContext {
+    pub chat_id: Option<i64>,
+    pub bot_id: Option<i64>,
+    pub session_id: String,
+    pub auto_publish: bool,
+}
+
 #[async_trait]
 pub trait MiniAppStudioHostBridge: Send + Sync {
     /// Local user ID (for OS Keyring developer signing key & draft ownership).
@@ -137,15 +154,39 @@ pub trait MiniAppStudioHostBridge: Send + Sync {
     /// Build an isolated zero-tool AppReviewAiDriver running on the user's own local AI quota!
     fn build_review_ai_driver(&self) -> Result<Arc<dyn AppReviewAiDriver>, String>;
     /// Request explicit human confirmation in Desktop UI before spending user AI quota for `draft_id`.
-    /// Must NOT auto-approve on LLM's behalf! Opens the Desktop Consent & Live Review Modal and awaits
+    /// Must NOT auto-approve on LLM's behalf! Surfaces the explicit consent prompt and awaits
     /// user approval (which calls `SubmissionService::confirm_review_consent`), or returns `Ok(false)` if declined/timed out.
     async fn request_user_review_consent(
         &self,
         draft: &SubmissionDraft,
         provider: &ReviewQuotaProviderInfo,
     ) -> Result<bool, String>;
+    /// Chat-routed variant of [`Self::request_user_review_consent`] carrying originating chat/bot/session
+    /// metadata and whether passing review will automatically publish to the Official App Store.
+    ///
+    /// Default implementation delegates to [`Self::request_user_review_consent`] for mock/headless compatibility.
+    fn request_user_review_consent_in_chat<'a>(
+        &'a self,
+        draft: &'a SubmissionDraft,
+        provider: &'a ReviewQuotaProviderInfo,
+        consent_ctx: &'a ReviewConsentContext,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        let _ = consent_ctx;
+        self.request_user_review_consent(draft, provider)
+    }
     /// Notify Desktop UI of live review progress / store refresh / draft status update.
     fn notify_review_progress(&self, draft_id: &str, event: &ReviewProgressEvent);
+    /// Chat-routed variant of [`Self::notify_review_progress`] so Desktop updates the inline
+    /// authorization/progress card inside the originating conversation.
+    fn notify_review_progress_in_chat(
+        &self,
+        chat_id: Option<i64>,
+        draft_id: &str,
+        event: &ReviewProgressEvent,
+    ) {
+        let _ = chat_id;
+        self.notify_review_progress(draft_id, event);
+    }
     /// Pack & install a local `.fapp` project into DesktopFappHost localDev preview slot and open it live!
     async fn preview_install_fapp_project(
         &self,
@@ -524,18 +565,18 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_prepare_submission",
             ToolsetId::Core,
-            "Prepare a dual-track Official Fabushi App Store submission draft (Track A 'hostedUrl' public HTTPS website OR Track B 'fappBundle' local project directory/.fapp archive), run Stage-1 deterministic Preflight & SAST (0 LLM tokens), optionally bind source_rev_id/channel and upgrade diff context, and return draft_id, content_sha256, preflight_report, estimated review tokens, and active local AI provider readiness.",
+            "Prepare a dual-track Official Fabushi App Store submission draft (auto-detecting Track A 'hostedUrl' public HTTPS website OR Track B 'fappBundle' local project directory/.fapp archive from target), run Stage-1 deterministic Preflight & SAST (0 LLM tokens), optionally bind source_rev_id/channel and upgrade diff context, and return draft_id, content_sha256, preflight_report, estimated review tokens, and active local AI provider readiness.",
             json!({
                 "type": "object",
                 "properties": {
                     "kind": {
                         "type": "string",
                         "enum": ["hostedUrl", "fappBundle"],
-                        "description": "Distribution track: 'hostedUrl' for a live public HTTPS website, or 'fappBundle' for a local .fapp project directory or archive."
+                        "description": "Optional distribution track override ('hostedUrl' for a live public HTTPS website, or 'fappBundle' for a local .fapp project directory or archive). Omit to auto-detect from 'target'."
                     },
                     "target": {
                         "type": "string",
-                        "description": "For hostedUrl: public HTTPS URL or domain (e.g. 'sarvakosa.com'). For fappBundle: path to local MiniApp project directory or .fapp file."
+                        "description": "Public HTTPS URL/domain (e.g. 'sarvakosa.com') OR path/slug to a local MiniApp project directory or .fapp file."
                     },
                     "name": { "type": "string", "description": "Optional display name override." },
                     "description": { "type": "string", "description": "Optional store description override." },
@@ -564,7 +605,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
                         "description": "Optional target release channel pointer ('stable' or 'beta', defaults to 'stable')."
                     }
                 },
-                "required": ["kind", "target"],
+                "required": ["target"],
                 "additionalProperties": false
             }),
             ToolRiskLevel::Low,
@@ -573,13 +614,17 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_request_official_review",
             ToolsetId::Core,
-            "Request explicit user confirmation in Desktop UI to spend their own local AI quota, then execute the isolated zero-tool Official Fabushi AI Reviewer Bot (automatically using diff-aware upgrade review when upgrading an existing app_id with a repo diff available), sign the Ed25519 attestation, and return the full 6-dimension verdict, scores, blockingIssues, warnings, fixHints, and tokenUsage.",
+            "Display an inline chat authorization card (zero modal popups) asking the user to confirm spending their own local AI quota, then execute the isolated zero-tool Official Fabushi AI Reviewer Bot against a prepared draft_id (automatically using diff-aware upgrade review when upgrading an existing app_id with a repo diff available), sign the Ed25519 attestation, and—when approved and auto_publish is enabled (default in chat)—immediately publish to the Official Fabushi App Store, returning the 6-dimension verdict, scores, blockingIssues, warnings, fixHints, tokenUsage, and publishResult.",
             json!({
                 "type": "object",
                 "properties": {
                     "draft_id": {
                         "type": "string",
                         "description": "Submission draft ID returned by miniapp_prepare_submission."
+                    },
+                    "auto_publish": {
+                        "type": "boolean",
+                        "description": "When true, automatically publishes to the Official Fabushi App Store immediately upon an approved signed Official AI Review verdict (still requires explicit user click on the inline chat authorization card and a passing attestation). Defaults to true inside an active chat conversation and false in headless contexts."
                     },
                     "source_rev_id": {
                         "type": "string",
@@ -600,7 +645,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_publish_submission",
             ToolsetId::Core,
-            "Publish an Official-AI-Review-approved draft_id to the Official Fabushi App Store Server using ONLY the kernel-persisted signed attestation from SQLite, optionally targeting a specific source_rev_id and release channel ('stable' or 'beta'), and return app_id, status, deep_link, review_score, and message.",
+            "Publish an Official-AI-Review-approved draft_id to the Official Fabushi App Store Server using ONLY the kernel-persisted signed attestation from SQLite (idempotent if already published via auto_publish), optionally targeting a specific source_rev_id and release channel ('stable' or 'beta'), and return app_id, status, deep_link, review_score, and message.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1455,23 +1500,25 @@ async fn tool_preview_install(args: Value, ctx: &HermesToolContext) -> HermesToo
 }
 
 async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let Some(raw_kind) = get_non_empty_str(&args, "kind") else {
-        return HermesToolResult::err(
-            "miniapp_prepare_submission",
-            "Missing required parameter 'kind' ('hostedUrl' or 'fappBundle')",
-        );
-    };
-    let Some(kind) = parse_distribution_kind(raw_kind) else {
-        return HermesToolResult::err(
-            "miniapp_prepare_submission",
-            format!("Unsupported submission kind '{raw_kind}'. Expected 'hostedUrl' or 'fappBundle'."),
-        );
-    };
     let Some(target) = get_non_empty_str(&args, "target") else {
         return HermesToolResult::err(
             "miniapp_prepare_submission",
             "Missing required parameter 'target'",
         );
+    };
+    let kind = match get_non_empty_str(&args, "kind") {
+        Some(raw_kind) => match parse_distribution_kind(raw_kind) {
+            Some(parsed) => parsed,
+            None => {
+                return HermesToolResult::err(
+                    "miniapp_prepare_submission",
+                    format!(
+                        "Unsupported submission kind '{raw_kind}'. Expected 'hostedUrl' or 'fappBundle'."
+                    ),
+                );
+            }
+        },
+        None => infer_distribution_kind_from_target(target, ctx),
     };
 
     let source_rev_id_ov = get_non_empty_str(&args, "source_rev_id").map(ToOwned::to_owned);
@@ -1697,7 +1744,8 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
         );
     }
 
-    bridge.notify_review_progress(
+    bridge.notify_review_progress_in_chat(
+        ctx.chat_id,
         &draft.draft_id,
         &ReviewProgressEvent::Stage1Completed {
             passed: draft.preflight_report.passed,
@@ -1708,12 +1756,23 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
 
     let next_step = if draft.preflight_report.passed {
         format!(
-            "Stage-1 preflight passed. Call miniapp_request_official_review(draft_id=\"{}\") to prompt the user to confirm local AI quota spend and run the Official Fabushi AI Reviewer Bot.",
+            "Stage-1 preflight passed. Call miniapp_request_official_review(draft_id=\"{}\", auto_publish=true) to display an inline chat authorization card for the user's local AI quota, run Official Review, and auto-publish upon approval.",
             draft.draft_id
         )
     } else {
-        "Stage-1 preflight found blocking issues; fix all blockers before calling miniapp_prepare_submission again. Zero AI tokens were spent."
-            .to_string()
+        let blocker_hints = draft
+            .preflight_report
+            .blockers
+            .iter()
+            .take(5)
+            .map(|b| format!("[{}] {}", b.code, b.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!(
+            "Stage-1 preflight found {} blocking issue(s): {}. Fix these automatically and call miniapp_prepare_submission again. Zero AI tokens were spent.",
+            draft.preflight_report.blockers.len(),
+            blocker_hints
+        )
     };
 
     let payload = json!({
@@ -1767,7 +1826,10 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         },
         None => None,
     };
-
+    let auto_publish = args
+        .get("auto_publish")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| ctx.chat_id.is_some());
     let bridge = match require_bridge("miniapp_request_official_review", ctx) {
         Ok(b) => b,
         Err(err_res) => return err_res,
@@ -1783,7 +1845,10 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
             );
         }
         Err(err) => {
-            return HermesToolResult::err("miniapp_request_official_review", err.to_string());
+            return HermesToolResult::err(
+                "miniapp_request_official_review",
+                format_submission_error_friendly(&err),
+            );
         }
     };
 
@@ -1793,7 +1858,8 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
             draft.draft_id,
             draft.preflight_report.blockers.len().max(1)
         );
-        bridge.notify_review_progress(
+        bridge.notify_review_progress_in_chat(
+            ctx.chat_id,
             &draft.draft_id,
             &ReviewProgressEvent::ReviewFailed {
                 reason: reason.clone(),
@@ -1804,31 +1870,36 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
 
     let provider = bridge.review_provider_info();
     if !provider.ready {
-        let reason = provider.message.clone().unwrap_or_else(|| {
+        let raw_reason = provider.message.clone().unwrap_or_else(|| {
             "No usable local LLM provider/quota is configured for Official Local AI Review. Configure a real AI provider in Settings first."
                 .to_string()
         });
-        bridge.notify_review_progress(
+        let friendly = format_review_error_message_friendly(&raw_reason);
+        bridge.notify_review_progress_in_chat(
+            ctx.chat_id,
             &draft.draft_id,
             &ReviewProgressEvent::ReviewFailed {
-                reason: reason.clone(),
+                reason: friendly.clone(),
             },
         );
-        return HermesToolResult::err("miniapp_request_official_review", reason);
+        return HermesToolResult::err("miniapp_request_official_review", friendly);
     }
 
     let consent_session_id = review_consent_session_id(&draft.draft_id);
     if let Err(err) = svc.issue_review_consent_request(&consent_session_id, &draft.draft_id) {
-        bridge.notify_review_progress(
+        let friendly = format_submission_error_friendly(&err);
+        bridge.notify_review_progress_in_chat(
+            ctx.chat_id,
             &draft.draft_id,
             &ReviewProgressEvent::ReviewFailed {
-                reason: err.to_string(),
+                reason: friendly.clone(),
             },
         );
-        return HermesToolResult::err("miniapp_request_official_review", err.to_string());
+        return HermesToolResult::err("miniapp_request_official_review", friendly);
     }
 
-    bridge.notify_review_progress(
+    bridge.notify_review_progress_in_chat(
+        ctx.chat_id,
         &draft.draft_id,
         &ReviewProgressEvent::AwaitingUserConsent {
             draft_id: draft.draft_id.clone(),
@@ -1838,11 +1909,21 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         },
     );
 
-    match bridge.request_user_review_consent(&draft, &provider).await {
+    let consent_ctx = ReviewConsentContext {
+        chat_id: ctx.chat_id,
+        bot_id: ctx.bot_id,
+        session_id: ctx.session_id.clone(),
+        auto_publish,
+    };
+    match bridge
+        .request_user_review_consent_in_chat(&draft, &provider, &consent_ctx)
+        .await
+    {
         Ok(true) => {}
         Ok(false) => {
             let reason = "User declined or timed out confirming local AI quota spend for Official Review. Zero AI tokens were spent.".to_string();
-            bridge.notify_review_progress(
+            bridge.notify_review_progress_in_chat(
+                ctx.chat_id,
                 &draft.draft_id,
                 &ReviewProgressEvent::ReviewFailed {
                     reason: reason.clone(),
@@ -1851,6 +1932,8 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
             let payload = json!({
                 "draftId": draft.draft_id,
                 "approvedByUser": false,
+                "autoPublished": false,
+                "published": false,
                 "status": "cancelled_by_user",
                 "message": reason,
             });
@@ -1861,42 +1944,47 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
             );
         }
         Err(err) => {
-            bridge.notify_review_progress(
+            let friendly = format_review_error_message_friendly(&err);
+            bridge.notify_review_progress_in_chat(
+                ctx.chat_id,
                 &draft.draft_id,
                 &ReviewProgressEvent::ReviewFailed {
-                    reason: err.clone(),
+                    reason: friendly.clone(),
                 },
             );
-            return HermesToolResult::err("miniapp_request_official_review", err);
+            return HermesToolResult::err("miniapp_request_official_review", friendly);
         }
     }
 
     let driver = match bridge.build_review_ai_driver() {
         Ok(d) => d,
         Err(err) => {
-            bridge.notify_review_progress(
+            let friendly = format_review_error_message_friendly(&err);
+            bridge.notify_review_progress_in_chat(
+                ctx.chat_id,
                 &draft.draft_id,
                 &ReviewProgressEvent::ReviewFailed {
-                    reason: err.clone(),
+                    reason: friendly.clone(),
                 },
             );
-            return HermesToolResult::err("miniapp_request_official_review", err);
+            return HermesToolResult::err("miniapp_request_official_review", friendly);
         }
     };
 
     let dev_key = match load_developer_signing_key(&bridge.current_user_id()) {
         Ok(k) => k,
         Err(err) => {
-            bridge.notify_review_progress(
+            let friendly = format_review_error_message_friendly(&format!(
+                "Developer signing key unavailable: {err}"
+            ));
+            bridge.notify_review_progress_in_chat(
+                ctx.chat_id,
                 &draft.draft_id,
                 &ReviewProgressEvent::ReviewFailed {
-                    reason: err.clone(),
+                    reason: friendly.clone(),
                 },
             );
-            return HermesToolResult::err(
-                "miniapp_request_official_review",
-                format!("Developer signing key unavailable: {err}"),
-            );
+            return HermesToolResult::err("miniapp_request_official_review", friendly);
         }
     };
 
@@ -1907,7 +1995,8 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
                     "fappBundle draft '{}' is missing its staged .fapp artifact path",
                     draft.draft_id
                 );
-                bridge.notify_review_progress(
+                bridge.notify_review_progress_in_chat(
+                    ctx.chat_id,
                     &draft.draft_id,
                     &ReviewProgressEvent::ReviewFailed {
                         reason: reason.clone(),
@@ -1918,13 +2007,15 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
             match read_bounded_fapp_bytes(path) {
                 Ok(b) => Some(b),
                 Err(err) => {
-                    bridge.notify_review_progress(
+                    let friendly = format_review_error_message_friendly(&err);
+                    bridge.notify_review_progress_in_chat(
+                        ctx.chat_id,
                         &draft.draft_id,
                         &ReviewProgressEvent::ReviewFailed {
-                            reason: err.clone(),
+                            reason: friendly.clone(),
                         },
                     );
-                    return HermesToolResult::err("miniapp_request_official_review", err);
+                    return HermesToolResult::err("miniapp_request_official_review", friendly);
                 }
             }
         }
@@ -1932,13 +2023,17 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
     };
 
     let live_inspection: Option<WebsiteInspectionReport> = match draft.distribution_kind {
-        AppDistributionKind::HostedUrl => match get_cached_website_inspection(&draft.draft_id) {
-            Some(cached) => Some(cached),
-            None => match draft.manifest.hosted_web.as_ref() {
-                Some(hw) => inspect_website_for_tool(&hw.launch_url).await.ok(),
-                None => None,
-            },
-        },
+        AppDistributionKind::HostedUrl => {
+            match get_cached_website_inspection(&draft.draft_id)
+                .or_else(|| draft.website_inspection.clone())
+            {
+                Some(cached) => Some(cached),
+                None => match draft.manifest.hosted_web.as_ref() {
+                    Some(hw) => inspect_website_for_tool(&hw.launch_url).await.ok(),
+                    None => None,
+                },
+            }
+        }
         AppDistributionKind::FappBundle => None,
     };
 
@@ -1971,7 +2066,8 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         cache_draft_release_context(&draft.draft_id, release_ctx.clone());
     }
 
-    bridge.notify_review_progress(
+    bridge.notify_review_progress_in_chat(
+        ctx.chat_id,
         &draft.draft_id,
         &ReviewProgressEvent::AiReviewStarted {
             rubric_version: OFFICIAL_REVIEW_RUBRIC_VERSION.to_string(),
@@ -1980,6 +2076,9 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
     );
 
     let policy = FappVerificationPolicy::default().allow_self_signed_community(true);
+    let progress_bridge = Arc::clone(&bridge);
+    let progress_draft_id = draft.draft_id.clone();
+    let progress_chat_id = ctx.chat_id;
     let (updated, review_mode) = if let Some(ref upgrade_diff) = release_ctx.upgrade_diff {
         match run_diff_aware_official_review_for_draft(
             &svc,
@@ -1997,18 +2096,20 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         {
             Ok(d) => (d, "diffAwareUpgrade"),
             Err(reason) => {
-                bridge.notify_review_progress(
+                let friendly = format_review_error_message_friendly(&reason);
+                bridge.notify_review_progress_in_chat(
+                    ctx.chat_id,
                     &draft.draft_id,
                     &ReviewProgressEvent::ReviewFailed {
-                        reason: reason.clone(),
+                        reason: friendly.clone(),
                     },
                 );
-                return HermesToolResult::err("miniapp_request_official_review", reason);
+                return HermesToolResult::err("miniapp_request_official_review", friendly);
             }
         }
     } else {
         match svc
-            .run_official_review_for_draft(
+            .run_official_review_for_draft_with_progress(
                 &consent_session_id,
                 &draft.draft_id,
                 driver.as_ref(),
@@ -2017,19 +2118,27 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
                 fapp_bytes.as_deref(),
                 Some(&policy),
                 live_inspection.as_ref(),
+                move |ev| {
+                    progress_bridge.notify_review_progress_in_chat(
+                        progress_chat_id,
+                        &progress_draft_id,
+                        &ev,
+                    );
+                },
             )
             .await
         {
             Ok(d) => (d, "full"),
             Err(err) => {
-                let reason = err.to_string();
-                bridge.notify_review_progress(
+                let friendly = format_submission_error_friendly(&err);
+                bridge.notify_review_progress_in_chat(
+                    ctx.chat_id,
                     &draft.draft_id,
                     &ReviewProgressEvent::ReviewFailed {
-                        reason: reason.clone(),
+                        reason: friendly.clone(),
                     },
                 );
-                return HermesToolResult::err("miniapp_request_official_review", reason);
+                return HermesToolResult::err("miniapp_request_official_review", friendly);
             }
         }
     };
@@ -2050,7 +2159,8 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         ("metadataStoreQuality", dims.metadata_store_quality),
         ("urlWebSafety", dims.url_web_safety),
     ] {
-        bridge.notify_review_progress(
+        bridge.notify_review_progress_in_chat(
+            ctx.chat_id,
             &updated.draft_id,
             &ReviewProgressEvent::DimensionEvaluated {
                 dimension: dim_name.to_string(),
@@ -2058,7 +2168,8 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
             },
         );
     }
-    bridge.notify_review_progress(
+    bridge.notify_review_progress_in_chat(
+        ctx.chat_id,
         &updated.draft_id,
         &ReviewProgressEvent::VerdictEnforced {
             decision: attestation.verdict.decision,
@@ -2066,7 +2177,8 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
             blocking_issues: attestation.verdict.blocking_issues.len(),
         },
     );
-    bridge.notify_review_progress(
+    bridge.notify_review_progress_in_chat(
+        ctx.chat_id,
         &updated.draft_id,
         &ReviewProgressEvent::AttestationSigned {
             publisher_public_key_hex: attestation.publisher_public_key_hex.clone(),
@@ -2075,11 +2187,49 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
     );
 
     let can_publish = attestation.verdict.decision == ReviewDecision::Approve;
-    let payload = json!({
+    let mut final_status = updated.status;
+    let mut published = false;
+    let mut auto_published = false;
+    let mut publish_result_json: Option<Value> = None;
+    let mut publish_error: Option<String> = None;
+    let mut publish_retryable = can_publish;
+
+    if can_publish && auto_publish {
+        match publish_approved_draft_internal(
+            &updated.draft_id,
+            ctx.chat_id,
+            release_ctx.source_rev_id.as_deref(),
+            release_ctx.channel,
+            &bridge,
+        )
+        .await
+        {
+            Ok((resp, effective_source_rev_id, effective_channel)) => {
+                final_status = map_server_status_to_local(&resp.status);
+                published = true;
+                auto_published = true;
+                publish_result_json = Some(build_publish_response_json(
+                    &updated.draft_id,
+                    &resp,
+                    effective_source_rev_id.as_deref(),
+                    effective_channel.as_deref(),
+                ));
+            }
+            Err(pub_err) => {
+                publish_retryable = pub_err.retryable;
+                if !pub_err.retryable {
+                    final_status = SubmissionStatus::ServerRejected;
+                }
+                publish_error = Some(pub_err.message);
+            }
+        }
+    }
+
+    let mut payload = json!({
         "draftId": updated.draft_id,
         "appId": updated.app_id,
         "slug": updated.slug,
-        "status": updated.status,
+        "status": final_status,
         "reviewMode": review_mode,
         "sourceRevId": release_ctx.source_rev_id,
         "channel": release_ctx.channel.map(MiniAppReleaseChannel::as_str),
@@ -2088,7 +2238,9 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         "providerName": attestation.provider_name,
         "modelId": attestation.model_id,
         "reviewedAt": attestation.reviewed_at,
-        "canPublish": can_publish,
+        "canPublish": can_publish && !published && publish_retryable,
+        "autoPublished": auto_published,
+        "published": published,
         "decision": attestation.verdict.decision,
         "overallScore": attestation.verdict.overall_score,
         "dimensions": attestation.verdict.dimensions,
@@ -2099,8 +2251,63 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         "tokenUsage": attestation.token_usage,
         "verdict": attestation.verdict,
     });
+    if let Some(ref pub_val) = publish_result_json {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("publishResult".to_string(), pub_val.clone());
+        }
+    }
+    if let Some(ref pub_err) = publish_error {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("publishError".to_string(), Value::String(pub_err.clone()));
+        }
+    }
 
-    let summary = if can_publish {
+    let summary = if auto_published {
+        let pub_val = publish_result_json.as_ref();
+        let store_status = pub_val
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("published");
+        let deep_link = pub_val
+            .and_then(|v| v.get("deepLink"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        format!(
+            "Official Local AI Review ({review_mode}) APPROVED draft '{}' (score={}/100, model={}/{}, tokens={}) and AUTOMATICALLY PUBLISHED '{}' (app_id={}, status={}, deep_link={}) to the Official Fabushi App Store. Do NOT call miniapp_publish_submission again; summarize the published result for the user.",
+            updated.draft_id,
+            attestation.verdict.overall_score,
+            attestation.provider_name,
+            attestation.model_id,
+            attestation.token_usage.total_tokens,
+            updated.slug,
+            updated.app_id,
+            store_status,
+            deep_link
+        )
+    } else if let Some(ref pub_err) = publish_error {
+        if publish_retryable {
+            format!(
+                "Official Local AI Review ({review_mode}) APPROVED draft '{}' (score={}/100, model={}/{}, tokens={}), but store upload failed transiently: {}. The signed attestation is preserved — retry with miniapp_publish_submission(draft_id=\"{}\") without spending extra AI review tokens.",
+                updated.draft_id,
+                attestation.verdict.overall_score,
+                attestation.provider_name,
+                attestation.model_id,
+                attestation.token_usage.total_tokens,
+                pub_err,
+                updated.draft_id
+            )
+        } else {
+            format!(
+                "Official Local AI Review ({review_mode}) APPROVED draft '{}' (score={}/100, model={}/{}, tokens={}), but the Official Fabushi App Store rejected the upload: {}. Fix the reported store issue and re-prepare before submitting again.",
+                updated.draft_id,
+                attestation.verdict.overall_score,
+                attestation.provider_name,
+                attestation.model_id,
+                attestation.token_usage.total_tokens,
+                pub_err
+            )
+        }
+    } else if can_publish {
         format!(
             "Official Local AI Review ({review_mode}) APPROVED draft '{}' (score={}/100, model={}/{}, tokens={}). Call miniapp_publish_submission(draft_id=\"{}\") to publish to the Official Fabushi App Store.",
             updated.draft_id,
@@ -2112,7 +2319,7 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         )
     } else {
         format!(
-            "Official Local AI Review ({review_mode}) returned '{}' for draft '{}' (score={}/100, blocking_issues={}, fix_hints={}). Address fixHints, re-prepare, and re-submit for review.",
+            "Official Local AI Review ({review_mode}) returned '{}' for draft '{}' (score={}/100, blocking_issues={}, fix_hints={}). Explain the issues in plain language, automatically fix what can be repaired in code/metadata, re-prepare, and re-submit for review.",
             attestation.verdict.decision.as_str(),
             updated.draft_id,
             attestation.verdict.overall_score,
@@ -2145,62 +2352,87 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
     };
     let svc = bridge.submission_service();
 
-    // Anti-spoofing invariant: read ONLY the kernel-persisted & re-verified approved payload from SQLite.
-    let approved = match svc.get_approved_submission_payload(draft_id) {
-        Ok(p) => p,
-        Err(err) => {
-            return HermesToolResult::err("miniapp_publish_submission", err.to_string());
-        }
-    };
-
-    let mut submit_req = match approved_payload_to_submit_request(&approved) {
-        Ok(req) => req,
-        Err(err) => return HermesToolResult::err("miniapp_publish_submission", err),
-    };
-
-    let cached_ctx = get_cached_draft_release_context(draft_id);
-    let effective_source_rev_id = source_rev_id_arg
-        .or_else(|| cached_ctx.as_ref().and_then(|c| c.source_rev_id.clone()));
-    let effective_channel = channel_arg
-        .or_else(|| cached_ctx.as_ref().and_then(|c| c.channel))
-        .map(|ch| ch.as_str().to_string());
-    let upgrade_diff_summary = cached_ctx.as_ref().and_then(|c| {
-        c.upgrade_diff
+    // Idempotency guard: if this approved draft was already published (e.g. via auto_publish),
+    // return the persisted published metadata cleanly without issuing a duplicate server upload.
+    if let Ok(Some(existing)) = svc.store().get(draft_id) {
+        if matches!(
+            existing.status,
+            SubmissionStatus::Published | SubmissionStatus::PendingAdminReview
+        ) && existing
+            .attestation
             .as_ref()
-            .map(|d| upgrade_report_to_summary_dto(d, c.previous_version.as_deref()))
-    });
-
-    submit_req.source_rev_id = effective_source_rev_id.clone();
-    submit_req.channel = effective_channel.clone();
-    submit_req.upgrade_diff_summary = upgrade_diff_summary;
-
-    match bridge.submit_to_official_store(&submit_req).await {
-        Ok(resp) => {
-            let outcome_status = map_server_status_to_local(&resp.status);
-            let _ = svc.mark_submission_outcome(
-                draft_id,
-                outcome_status,
-                Some(resp.audit_id.clone()),
-                None,
-            );
+            .is_some_and(|a| a.verdict.decision == ReviewDecision::Approve)
+        {
+            let cached_ctx = get_cached_draft_release_context(draft_id);
+            let effective_source_rev_id = source_rev_id_arg
+                .or_else(|| cached_ctx.as_ref().and_then(|c| c.source_rev_id.clone()));
+            let effective_channel = channel_arg
+                .or_else(|| cached_ctx.as_ref().and_then(|c| c.channel))
+                .map(|ch| ch.as_str().to_string());
+            let status_str = match existing.status {
+                SubmissionStatus::PendingAdminReview => "pending_admin_review",
+                _ => "published",
+            };
+            let deep_link = format!("fabushi://apps/{}", existing.slug);
+            let review_score = existing
+                .attestation
+                .as_ref()
+                .map(|a| a.verdict.overall_score)
+                .unwrap_or(0);
+            let rubric_version = existing
+                .attestation
+                .as_ref()
+                .map(|a| a.rubric_version.clone())
+                .unwrap_or_else(|| OFFICIAL_REVIEW_RUBRIC_VERSION.to_string());
             let payload = json!({
-                "draftId": draft_id,
-                "appId": resp.app_id,
-                "slug": resp.slug,
-                "version": resp.version,
-                "distributionKind": resp.distribution_kind,
+                "draftId": existing.draft_id,
+                "appId": existing.app_id,
+                "slug": existing.slug,
+                "version": existing.manifest.version,
+                "distributionKind": existing.distribution_kind,
                 "sourceRevId": effective_source_rev_id,
                 "channel": effective_channel,
-                "status": resp.status,
-                "trustTier": resp.trust_tier,
-                "contentSha256": resp.content_sha256,
-                "reviewScore": resp.review_score,
-                "rubricVersion": resp.rubric_version,
-                "deepLink": resp.deep_link,
-                "auditId": resp.audit_id,
-                "publishedAt": resp.published_at,
-                "message": resp.message,
+                "status": status_str,
+                "trustTier": existing.manifest.trust_tier,
+                "contentSha256": existing.content_sha256,
+                "reviewScore": review_score,
+                "rubricVersion": rubric_version,
+                "deepLink": deep_link,
+                "auditId": existing.server_submission_id,
+                "alreadyPublished": true,
+                "message": "Already published to Official Fabushi App Store",
             });
+            let summary = format!(
+                "Draft '{}' ('{}', app_id={}, version={}, channel={}) is already published to the Official Fabushi App Store (status={}, review_score={}/100, deep_link={}).",
+                existing.draft_id,
+                existing.slug,
+                existing.app_id,
+                existing.manifest.version,
+                effective_channel.as_deref().unwrap_or("stable"),
+                status_str,
+                review_score,
+                deep_link
+            );
+            return HermesToolResult::ok("miniapp_publish_submission", summary, Some(payload));
+        }
+    }
+
+    match publish_approved_draft_internal(
+        draft_id,
+        ctx.chat_id,
+        source_rev_id_arg.as_deref(),
+        channel_arg,
+        &bridge,
+    )
+    .await
+    {
+        Ok((resp, effective_source_rev_id, effective_channel)) => {
+            let payload = build_publish_response_json(
+                draft_id,
+                &resp,
+                effective_source_rev_id.as_deref(),
+                effective_channel.as_deref(),
+            );
             let summary = format!(
                 "Published '{}' (app_id={}, version={}, channel={}) to Official Fabushi App Store: status={}, review_score={}/100, deep_link={}. {}",
                 resp.slug,
@@ -2214,19 +2446,234 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
             );
             HermesToolResult::ok("miniapp_publish_submission", summary, Some(payload))
         }
-        Err(err) => {
+        Err(pub_err) => HermesToolResult::err("miniapp_publish_submission", pub_err.message),
+    }
+}
+
+struct PublishDraftError {
+    message: String,
+    retryable: bool,
+}
+
+fn build_publish_response_json(
+    draft_id: &str,
+    resp: &SubmitStoreAppResponse,
+    source_rev_id: Option<&str>,
+    channel: Option<&str>,
+) -> Value {
+    json!({
+        "draftId": draft_id,
+        "appId": resp.app_id,
+        "slug": resp.slug,
+        "version": resp.version,
+        "distributionKind": resp.distribution_kind,
+        "sourceRevId": source_rev_id,
+        "channel": channel,
+        "status": resp.status,
+        "trustTier": resp.trust_tier,
+        "contentSha256": resp.content_sha256,
+        "reviewScore": resp.review_score,
+        "rubricVersion": resp.rubric_version,
+        "deepLink": resp.deep_link,
+        "auditId": resp.audit_id,
+        "publishedAt": resp.published_at,
+        "alreadyPublished": false,
+        "message": resp.message,
+    })
+}
+
+fn format_submission_error_friendly(err: &SubmissionError) -> String {
+    match err {
+        SubmissionError::Reviewer(rev_err) => format_reviewer_error_friendly(rev_err),
+        other => format_review_error_message_friendly(&other.to_string()),
+    }
+}
+
+fn is_retryable_store_publish_error(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let non_retryable = [
+        "duplicate_hosted_origin",
+        "reserved_namespace",
+        "preflight_blocked",
+        "invalid_manifest",
+        "invalid_review_attestation",
+        "redirect_cloaking_blocked",
+        "unverified_domain_ownership",
+        "third_party_policy_violation",
+        "forbidden_trust_tier",
+        "invalid_trust_tier",
+        "400",
+        "403",
+        "409",
+        "422",
+    ];
+    if non_retryable.iter().any(|needle| lower.contains(needle)) {
+        return false;
+    }
+    let retryable = [
+        "timeout",
+        "timed out",
+        "connection",
+        "network",
+        "dns",
+        "reset",
+        "temporarily",
+        "unavailable",
+        "unauthorized",
+        "not signed in",
+        "token",
+        "401",
+        "429",
+        "500",
+        "502",
+        "503",
+        "504",
+    ];
+    retryable.iter().any(|needle| lower.contains(needle))
+}
+
+/// Fail-closed upload helper shared by `miniapp_publish_submission` and
+/// `miniapp_request_official_review(auto_publish=true)`.
+///
+/// Anti-spoofing invariant: reads ONLY the kernel-persisted & Ed25519-reverified approved payload
+/// from `SubmissionService::get_approved_submission_payload`, emits `PublishingStarted` and
+/// `Published` / `ReviewFailed` progress events routed to `chat_id`, preserves release context
+/// (`source_rev_id`, `channel`, `upgrade_diff_summary`), and preserves `ReviewApproved`
+/// state on transient transport errors so upload retry spends zero extra AI tokens.
+async fn publish_approved_draft_internal(
+    draft_id: &str,
+    chat_id: Option<i64>,
+    source_rev_id_override: Option<&str>,
+    channel_override: Option<MiniAppReleaseChannel>,
+    bridge: &Arc<dyn MiniAppStudioHostBridge>,
+) -> Result<(SubmitStoreAppResponse, Option<String>, Option<String>), PublishDraftError> {
+    let svc = bridge.submission_service();
+
+    let approved = svc
+        .get_approved_submission_payload(draft_id)
+        .map_err(|err| PublishDraftError {
+            message: format_submission_error_friendly(&err),
+            retryable: false,
+        })?;
+
+    let mut submit_req =
+        approved_payload_to_submit_request(&approved).map_err(|err| PublishDraftError {
+            message: format_review_error_message_friendly(&err),
+            retryable: false,
+        })?;
+
+    let cached_ctx = get_cached_draft_release_context(draft_id);
+    let effective_source_rev_id = source_rev_id_override
+        .map(ToOwned::to_owned)
+        .or_else(|| cached_ctx.as_ref().and_then(|c| c.source_rev_id.clone()));
+    let effective_channel = channel_override
+        .or_else(|| cached_ctx.as_ref().and_then(|c| c.channel))
+        .map(|ch| ch.as_str().to_string());
+    let upgrade_diff_summary = cached_ctx.as_ref().and_then(|c| {
+        c.upgrade_diff
+            .as_ref()
+            .map(|d| upgrade_report_to_summary_dto(d, c.previous_version.as_deref()))
+    });
+
+    submit_req.source_rev_id = effective_source_rev_id.clone();
+    submit_req.channel = effective_channel.clone();
+    submit_req.upgrade_diff_summary = upgrade_diff_summary;
+
+    bridge.notify_review_progress_in_chat(
+        chat_id,
+        draft_id,
+        &ReviewProgressEvent::PublishingStarted {
+            draft_id: draft_id.to_string(),
+        },
+    );
+
+    match bridge.submit_to_official_store(&submit_req).await {
+        Ok(resp) => {
+            let outcome_status = map_server_status_to_local(&resp.status);
             let _ = svc.mark_submission_outcome(
                 draft_id,
-                SubmissionStatus::ServerRejected,
+                outcome_status,
+                Some(resp.audit_id.clone()),
                 None,
-                Some(err.clone()),
             );
-            HermesToolResult::err(
-                "miniapp_publish_submission",
-                format!("Official Fabushi App Store rejected submission: {err}"),
-            )
+            let deep_link = (!resp.deep_link.trim().is_empty()).then(|| resp.deep_link.clone());
+            bridge.notify_review_progress_in_chat(
+                chat_id,
+                draft_id,
+                &ReviewProgressEvent::Published {
+                    app_id: resp.app_id.clone(),
+                    slug: resp.slug.clone(),
+                    status: resp.status.clone(),
+                    deep_link,
+                    review_score: Some(resp.review_score),
+                },
+            );
+            Ok((resp, effective_source_rev_id, effective_channel))
+        }
+        Err(err) => {
+            let retryable = is_retryable_store_publish_error(&err);
+            let friendly = format_review_error_message_friendly(&format!(
+                "Official Fabushi App Store rejected submission: {err}"
+            ));
+            let next_status = if retryable {
+                SubmissionStatus::ReviewApproved
+            } else {
+                SubmissionStatus::ServerRejected
+            };
+            let _ = svc.mark_submission_outcome(
+                draft_id,
+                next_status,
+                None,
+                Some(friendly.clone()),
+            );
+            bridge.notify_review_progress_in_chat(
+                chat_id,
+                draft_id,
+                &ReviewProgressEvent::ReviewFailed {
+                    reason: friendly.clone(),
+                },
+            );
+            Err(PublishDraftError {
+                message: friendly,
+                retryable,
+            })
         }
     }
+}
+
+/// Auto-infers Track A (`hostedUrl`) vs Track B (`fappBundle`) when `kind` is omitted in
+/// `miniapp_prepare_submission`, mirroring the CLI's target detection rules.
+fn infer_distribution_kind_from_target(
+    target: &str,
+    ctx: &HermesToolContext,
+) -> AppDistributionKind {
+    let trimmed = target.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("://")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("file:")
+    {
+        return AppDistributionKind::HostedUrl;
+    }
+
+    let looks_like_local_path = trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with('~')
+        || lower.ends_with(".fapp")
+        || trimmed.contains('\\');
+    if looks_like_local_path {
+        return AppDistributionKind::FappBundle;
+    }
+
+    if let Ok(resolved) = resolve_confined_studio_or_workspace_path(trimmed, ctx) {
+        if resolved.exists() {
+            return AppDistributionKind::FappBundle;
+        }
+    }
+
+    AppDistributionKind::HostedUrl
 }
 
 async fn tool_list_my_submissions(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
@@ -2711,8 +3158,11 @@ mod tests {
         provider_ready: AtomicBool,
         auto_confirm_consent: AtomicBool,
         consent_requests: Arc<AtomicUsize>,
+        consent_contexts: Arc<Mutex<Vec<ReviewConsentContext>>>,
         progress_events: Arc<Mutex<Vec<(String, ReviewProgressEvent)>>>,
+        chat_progress_events: Arc<Mutex<Vec<(Option<i64>, String, ReviewProgressEvent)>>>,
         submitted_requests: Arc<Mutex<Vec<SubmitStoreAppRequest>>>,
+        fail_submit_once: Arc<Mutex<Option<String>>>,
         managed_actions: Arc<Mutex<Vec<(String, String, Option<String>)>>>,
     }
 
@@ -2725,8 +3175,11 @@ mod tests {
                 provider_ready: AtomicBool::new(true),
                 auto_confirm_consent: AtomicBool::new(true),
                 consent_requests: Arc::new(AtomicUsize::new(0)),
+                consent_contexts: Arc::new(Mutex::new(Vec::new())),
                 progress_events: Arc::new(Mutex::new(Vec::new())),
+                chat_progress_events: Arc::new(Mutex::new(Vec::new())),
                 submitted_requests: Arc::new(Mutex::new(Vec::new())),
+                fail_submit_once: Arc::new(Mutex::new(None)),
                 managed_actions: Arc::new(Mutex::new(Vec::new())),
             }
         }
@@ -2784,10 +3237,34 @@ mod tests {
             Ok(true)
         }
 
+        fn request_user_review_consent_in_chat<'a>(
+            &'a self,
+            draft: &'a SubmissionDraft,
+            provider: &'a ReviewQuotaProviderInfo,
+            consent_ctx: &'a ReviewConsentContext,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+            if let Ok(mut guard) = self.consent_contexts.lock() {
+                guard.push(consent_ctx.clone());
+            }
+            self.request_user_review_consent(draft, provider)
+        }
+
         fn notify_review_progress(&self, draft_id: &str, event: &ReviewProgressEvent) {
             if let Ok(mut guard) = self.progress_events.lock() {
                 guard.push((draft_id.to_string(), event.clone()));
             }
+        }
+
+        fn notify_review_progress_in_chat(
+            &self,
+            chat_id: Option<i64>,
+            draft_id: &str,
+            event: &ReviewProgressEvent,
+        ) {
+            if let Ok(mut guard) = self.chat_progress_events.lock() {
+                guard.push((chat_id, draft_id.to_string(), event.clone()));
+            }
+            self.notify_review_progress(draft_id, event);
         }
 
         async fn preview_install_fapp_project(
@@ -2812,6 +3289,9 @@ mod tests {
             &self,
             req: &SubmitStoreAppRequest,
         ) -> Result<SubmitStoreAppResponse, String> {
+            if let Some(err_msg) = self.fail_submit_once.lock().ok().and_then(|mut g| g.take()) {
+                return Err(err_msg);
+            }
             if let Ok(mut guard) = self.submitted_requests.lock() {
                 guard.push(req.clone());
             }
@@ -3000,9 +3480,14 @@ mod tests {
             "帮我做个小程序上架",
             "开发小程序并提交到应用商店",
             "帮我发布应用并提审",
+            "帮我发布网站 sarvakosa.com",
+            "把网站上架并提交审核",
+            "查看我已发布的小程序列表和官方审核状态",
             "Please submit app sarvakosa.com to the Fabushi app store",
+            "Please publish website sarvakosa.com",
             "Build a .fapp mini-app and publish app",
             "Publish a hostedUrl to web app store",
+            "Run official review and submit miniapp",
         ] {
             let scenes = active_progressive_scenes(prompt, &ctx);
             assert!(
@@ -3030,7 +3515,7 @@ mod tests {
         let followup = active_progressive_scenes("好的，继续提交吧", &ctx);
         assert!(followup.contains(&"miniapp_studio"));
 
-        // 5. Tier-1 system prompt doctrine includes dual-track MiniApp Studio rules.
+        // 5. Tier-1 system prompt doctrine includes chat-native dual-track MiniApp Studio rules (zero modals).
         let assembled = PromptBuilder::new().build(PromptBuildInput::default());
         let t1 = &assembled.tier1_stable.content;
         assert!(t1.contains("miniapp_inspect_website"));
@@ -3040,6 +3525,12 @@ mod tests {
         assert!(t1.contains("miniapp_publish_submission"));
         assert!(t1.contains("hostedUrl") && t1.contains("fappBundle"));
         assert!(t1.contains("NEVER claim Desktop Bots cannot submit"));
+        assert!(t1.contains("inline chat authorization card"));
+        assert!(t1.contains("auto_publish=true"));
+        assert!(
+            !t1.contains("Desktop consent modal"),
+            "Tier-1 doctrine must not reference legacy Desktop consent modal"
+        );
     }
 
     #[test]
@@ -3620,5 +4111,459 @@ mod tests {
         host.set_miniapp_studio_bridge(Arc::clone(&bridge));
         assert!(host.miniapp_studio_bridge().is_some());
         assert!(host.core_engine().miniapp_studio_bridge().is_some());
+    }
+
+    #[tokio::test]
+    async fn miniapp_chat_auto_publish_infers_kind_routes_chat_id_and_is_idempotent() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Arc::new(FabushiStateDb::open(tmp.path().join("state.db")).expect("db"));
+        let approvals = Arc::new(ApprovalLedger::new());
+        let svc = Arc::new(SubmissionService::new(db, approvals));
+
+        let driver_calls = Arc::new(AtomicUsize::new(0));
+        let driver = Arc::new(MockReviewAiDriver {
+            verdict_fn: Arc::new(|_sys, user| {
+                let sha = extract_content_sha_from_prompt(user);
+                json!({
+                    "decision": "approve",
+                    "rubricVersion": OFFICIAL_REVIEW_RUBRIC_VERSION,
+                    "contentSha256": sha,
+                    "dimensions": {
+                        "securityMalware": 96,
+                        "privacyPermissions": 98,
+                        "contentLegalSafety": 95,
+                        "functionalityRenderability": 91,
+                        "metadataStoreQuality": 90,
+                        "urlWebSafety": 96
+                    },
+                    "overallScore": 94,
+                    "blockingIssues": [],
+                    "warnings": [],
+                    "summary": "Safe public HTTPS reference dictionary ready for instant chat publish.",
+                    "fixHints": []
+                })
+                .to_string()
+            }),
+            calls: Arc::clone(&driver_calls),
+        });
+
+        let bridge = Arc::new(MockMiniAppStudioBridge::new(Arc::clone(&svc), driver));
+        let ctx = HermesToolContext::new(tmp.path())
+            .with_session("sess-chat-auto", 1)
+            .with_chat_and_bot(Some(888), Some(777_000))
+            .with_miniapp_studio_bridge(bridge.clone());
+
+        let studio_root = tmp.path().join("miniapp-studio");
+        let keys_dir = tmp.path().join("keys");
+        let inspector: TestWebsiteInspectorFn = Arc::new(build_mock_sarvakosa_inspection);
+
+        TEST_STUDIO_ROOT_OVERRIDE
+            .scope(studio_root, async {
+                TEST_KEYS_DIR_OVERRIDE
+                    .scope(keys_dir, async {
+                        TEST_WEBSITE_INSPECTOR_OVERRIDE
+                            .scope(inspector, async {
+                                // 1. Omit `kind` -> auto-infers `hostedUrl` from bare domain.
+                                let prep = HermesToolExecutor::execute(
+                                    "miniapp_prepare_submission",
+                                    json!({ "target": "sarvakosa.com" }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(prep.success, "prepare failed: {}", prep.output);
+                                let prep_data = prep.structured.expect("prep data");
+                                assert_eq!(prep_data["distributionKind"], "hostedUrl");
+                                let draft_id = prep_data["draftId"].as_str().unwrap().to_string();
+
+                                // 2. Omit `auto_publish` in active chat -> defaults to true,
+                                // routes chat_id=888, runs review, and auto-publishes in 1 step.
+                                let rev = HermesToolExecutor::execute(
+                                    "miniapp_request_official_review",
+                                    json!({ "draft_id": &draft_id }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(rev.success, "review failed: {}", rev.output);
+                                let rev_data = rev.structured.expect("review data");
+                                assert_eq!(rev_data["autoPublished"], true);
+                                assert_eq!(rev_data["published"], true);
+                                assert_eq!(
+                                    rev_data["publishResult"]["appId"],
+                                    "web.thirdparty.com.sarvakosa"
+                                );
+                                assert_eq!(
+                                    rev_data["publishResult"]["deepLink"],
+                                    "fabushi://apps/sarvakosa-com"
+                                );
+                                assert_eq!(bridge.submitted_requests.lock().unwrap().len(), 1);
+                                assert_eq!(driver_calls.load(Ordering::SeqCst), 1);
+
+                                let consent_ctxs = bridge.consent_contexts.lock().unwrap();
+                                assert_eq!(consent_ctxs.len(), 1);
+                                assert_eq!(
+                                    consent_ctxs[0],
+                                    ReviewConsentContext {
+                                        chat_id: Some(888),
+                                        bot_id: Some(777_000),
+                                        session_id: "sess-chat-auto".to_string(),
+                                        auto_publish: true,
+                                    }
+                                );
+
+                                let chat_events = bridge.chat_progress_events.lock().unwrap();
+                                assert!(
+                                    chat_events.iter().all(|(cid, _, _)| *cid == Some(888)),
+                                    "all progress events must route to originating chat_id"
+                                );
+                                assert!(chat_events.iter().any(|(_, _, ev)| matches!(
+                                    ev,
+                                    ReviewProgressEvent::PublishingStarted { .. }
+                                )));
+                                assert!(chat_events.iter().any(|(_, _, ev)| matches!(
+                                    ev,
+                                    ReviewProgressEvent::Published {
+                                        review_score: Some(94),
+                                        ..
+                                    }
+                                )));
+
+                                // 3. Redundant miniapp_publish_submission is idempotent (0 extra uploads).
+                                let dup_pub = HermesToolExecutor::execute(
+                                    "miniapp_publish_submission",
+                                    json!({ "draft_id": &draft_id }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(dup_pub.success, "idempotent publish failed: {}", dup_pub.output);
+                                let dup_data = dup_pub.structured.expect("dup pub data");
+                                assert_eq!(dup_data["alreadyPublished"], true);
+                                assert_eq!(dup_data["deepLink"], "fabushi://apps/sarvakosa-com");
+                                assert_eq!(bridge.submitted_requests.lock().unwrap().len(), 1);
+                            })
+                            .await;
+                    })
+                    .await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn miniapp_auto_publish_infers_fapp_slug_and_fails_closed_on_decline_or_reject() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Arc::new(FabushiStateDb::open(tmp.path().join("state.db")).expect("db"));
+        let approvals = Arc::new(ApprovalLedger::new());
+        let svc = Arc::new(SubmissionService::new(db, approvals));
+
+        let driver_calls = Arc::new(AtomicUsize::new(0));
+        let driver = Arc::new(MockReviewAiDriver {
+            verdict_fn: Arc::new(|_sys, user| {
+                let sha = extract_content_sha_from_prompt(user);
+                json!({
+                    "decision": "changesRequested",
+                    "rubricVersion": OFFICIAL_REVIEW_RUBRIC_VERSION,
+                    "contentSha256": sha,
+                    "dimensions": {
+                        "securityMalware": 85,
+                        "privacyPermissions": 60,
+                        "contentLegalSafety": 90,
+                        "functionalityRenderability": 80,
+                        "metadataStoreQuality": 70,
+                        "urlWebSafety": 90
+                    },
+                    "overallScore": 79,
+                    "blockingIssues": [
+                        {
+                            "code": "privacy.disclosure_missing",
+                            "dimension": "privacyPermissions",
+                            "severity": "blocker",
+                            "path": "manifest.json",
+                            "message": "Missing privacy disclosure.",
+                            "fixHint": "Add privacyDisclosure to manifest.json."
+                        }
+                    ],
+                    "warnings": [],
+                    "summary": "Privacy disclosure must be completed before auto-publishing.",
+                    "fixHints": ["Add privacyDisclosure to manifest.json."]
+                })
+                .to_string()
+            }),
+            calls: Arc::clone(&driver_calls),
+        });
+
+        let bridge = Arc::new(MockMiniAppStudioBridge::new(Arc::clone(&svc), driver));
+        let ctx = HermesToolContext::new(tmp.path())
+            .with_session("sess-fapp-failclosed", 1)
+            .with_chat_and_bot(Some(901), Some(777_000))
+            .with_miniapp_studio_bridge(bridge.clone());
+
+        let studio_root = tmp.path().join("miniapp-studio");
+        let keys_dir = tmp.path().join("keys");
+
+        TEST_STUDIO_ROOT_OVERRIDE
+            .scope(studio_root, async {
+                TEST_KEYS_DIR_OVERRIDE
+                    .scope(keys_dir, async {
+                        let scaf = HermesToolExecutor::execute(
+                            "miniapp_scaffold_project",
+                            json!({
+                                "slug": "chat-timer",
+                                "name": "Chat Timer",
+                                "description": "Simple local meditation timer built inside chat.",
+                                "category": "productivity"
+                            }),
+                            &ctx,
+                        )
+                        .await;
+                        assert!(scaf.success, "scaffold failed: {}", scaf.output);
+
+                        // Omit `kind` and pass bare studio slug -> auto-infers `fappBundle`.
+                        let prep = HermesToolExecutor::execute(
+                            "miniapp_prepare_submission",
+                            json!({ "target": "chat-timer" }),
+                            &ctx,
+                        )
+                        .await;
+                        assert!(prep.success, "prepare failed: {}", prep.output);
+                        let prep_data = prep.structured.expect("prep data");
+                        assert_eq!(prep_data["distributionKind"], "fappBundle");
+                        let draft_id = prep_data["draftId"].as_str().unwrap().to_string();
+
+                        // 1. User declines consent -> auto_publish=true MUST NOT call AI or publish.
+                        bridge.auto_confirm_consent.store(false, Ordering::SeqCst);
+                        let declined = HermesToolExecutor::execute(
+                            "miniapp_request_official_review",
+                            json!({ "draft_id": &draft_id, "auto_publish": true }),
+                            &ctx,
+                        )
+                        .await;
+                        assert!(declined.success);
+                        let declined_data = declined.structured.expect("declined data");
+                        assert_eq!(declined_data["approvedByUser"], false);
+                        assert_eq!(declined_data["published"], false);
+                        assert_eq!(driver_calls.load(Ordering::SeqCst), 0);
+                        assert!(bridge.submitted_requests.lock().unwrap().is_empty());
+
+                        // 2. User consents, reviewer returns changesRequested -> MUST NOT publish.
+                        bridge.auto_confirm_consent.store(true, Ordering::SeqCst);
+                        let rejected = HermesToolExecutor::execute(
+                            "miniapp_request_official_review",
+                            json!({ "draft_id": &draft_id, "auto_publish": true }),
+                            &ctx,
+                        )
+                        .await;
+                        assert!(rejected.success, "review failed: {}", rejected.output);
+                        let rej_data = rejected.structured.expect("rejected data");
+                        assert_eq!(rej_data["decision"], "changesRequested");
+                        assert_eq!(rej_data["autoPublished"], false);
+                        assert_eq!(rej_data["published"], false);
+                        assert_eq!(rej_data["canPublish"], false);
+                        assert!(bridge.submitted_requests.lock().unwrap().is_empty());
+                    })
+                    .await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn miniapp_auto_publish_transient_upload_error_allows_zero_token_retry() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Arc::new(FabushiStateDb::open(tmp.path().join("state.db")).expect("db"));
+        let approvals = Arc::new(ApprovalLedger::new());
+        let svc = Arc::new(SubmissionService::new(db, approvals));
+
+        let driver_calls = Arc::new(AtomicUsize::new(0));
+        let driver = Arc::new(MockReviewAiDriver {
+            verdict_fn: Arc::new(|_sys, user| {
+                let sha = extract_content_sha_from_prompt(user);
+                json!({
+                    "decision": "approve",
+                    "rubricVersion": OFFICIAL_REVIEW_RUBRIC_VERSION,
+                    "contentSha256": sha,
+                    "dimensions": {
+                        "securityMalware": 95,
+                        "privacyPermissions": 96,
+                        "contentLegalSafety": 95,
+                        "functionalityRenderability": 90,
+                        "metadataStoreQuality": 90,
+                        "urlWebSafety": 95
+                    },
+                    "overallScore": 94,
+                    "blockingIssues": [],
+                    "warnings": [],
+                    "summary": "Approved dictionary site for transient retry verification.",
+                    "fixHints": []
+                })
+                .to_string()
+            }),
+            calls: Arc::clone(&driver_calls),
+        });
+
+        let bridge = Arc::new(MockMiniAppStudioBridge::new(Arc::clone(&svc), driver));
+        *bridge.fail_submit_once.lock().unwrap() =
+            Some("HTTP 503 service temporarily unavailable".to_string());
+        let ctx = HermesToolContext::new(tmp.path())
+            .with_session("sess-retry", 1)
+            .with_chat_and_bot(Some(902), Some(777_000))
+            .with_miniapp_studio_bridge(bridge.clone());
+
+        let studio_root = tmp.path().join("miniapp-studio");
+        let keys_dir = tmp.path().join("keys");
+        let inspector: TestWebsiteInspectorFn = Arc::new(build_mock_sarvakosa_inspection);
+
+        TEST_STUDIO_ROOT_OVERRIDE
+            .scope(studio_root, async {
+                TEST_KEYS_DIR_OVERRIDE
+                    .scope(keys_dir, async {
+                        TEST_WEBSITE_INSPECTOR_OVERRIDE
+                            .scope(inspector, async {
+                                let prep = HermesToolExecutor::execute(
+                                    "miniapp_prepare_submission",
+                                    json!({ "target": "sarvakosa.com" }),
+                                    &ctx,
+                                )
+                                .await;
+                                let draft_id = prep.structured.unwrap()["draftId"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_string();
+
+                                let rev = HermesToolExecutor::execute(
+                                    "miniapp_request_official_review",
+                                    json!({ "draft_id": &draft_id, "auto_publish": true }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(rev.success, "review call should succeed: {}", rev.output);
+                                let rev_data = rev.structured.expect("rev data");
+                                assert_eq!(rev_data["decision"], "approve");
+                                assert_eq!(rev_data["published"], false);
+                                assert_eq!(rev_data["canPublish"], true);
+                                assert!(rev_data["publishError"].as_str().is_some());
+                                assert_eq!(driver_calls.load(Ordering::SeqCst), 1);
+
+                                // Retry publish directly with 0 extra AI review calls.
+                                let retry = HermesToolExecutor::execute(
+                                    "miniapp_publish_submission",
+                                    json!({ "draft_id": &draft_id }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(retry.success, "retry publish failed: {}", retry.output);
+                                assert_eq!(retry.structured.unwrap()["status"], "published");
+                                assert_eq!(driver_calls.load(Ordering::SeqCst), 1);
+                                assert_eq!(bridge.submitted_requests.lock().unwrap().len(), 1);
+                            })
+                            .await;
+                    })
+                    .await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn miniapp_request_official_review_forwards_repair_retry_progress_to_chat() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Arc::new(FabushiStateDb::open(tmp.path().join("state.db")).expect("db"));
+        let approvals = Arc::new(ApprovalLedger::new());
+        let svc = Arc::new(SubmissionService::new(db, approvals));
+
+        let driver_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_fn = Arc::clone(&driver_calls);
+        let driver = Arc::new(MockReviewAiDriver {
+            verdict_fn: Arc::new(move |_sys, user| {
+                if calls_for_fn.load(Ordering::SeqCst) == 1 {
+                    return "malformed non-json reviewer response".to_string();
+                }
+                let sha = user
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Required contentSha256:")
+                            .or_else(|| line.strip_prefix("contentSha256:"))
+                    })
+                    .map(str::trim)
+                    .unwrap_or_default();
+                json!({
+                    "decision": "approve",
+                    "rubricVersion": OFFICIAL_REVIEW_RUBRIC_VERSION,
+                    "contentSha256": sha,
+                    "dimensions": {
+                        "securityMalware": 94,
+                        "privacyPermissions": 96,
+                        "contentLegalSafety": 95,
+                        "functionalityRenderability": 90,
+                        "metadataStoreQuality": 91,
+                        "urlWebSafety": 95
+                    },
+                    "overallScore": 94,
+                    "blockingIssues": [],
+                    "warnings": [],
+                    "summary": "Repaired valid JSON verdict approving public dictionary website.",
+                    "fixHints": []
+                })
+                .to_string()
+            }),
+            calls: Arc::clone(&driver_calls),
+        });
+
+        let bridge = Arc::new(MockMiniAppStudioBridge::new(Arc::clone(&svc), driver));
+        let ctx = HermesToolContext::new(tmp.path())
+            .with_session("sess-repair-progress", 1)
+            .with_chat_and_bot(Some(903), Some(777_000))
+            .with_miniapp_studio_bridge(bridge.clone());
+
+        let studio_root = tmp.path().join("miniapp-studio");
+        let keys_dir = tmp.path().join("keys");
+        let inspector: TestWebsiteInspectorFn = Arc::new(build_mock_sarvakosa_inspection);
+
+        TEST_STUDIO_ROOT_OVERRIDE
+            .scope(studio_root, async {
+                TEST_KEYS_DIR_OVERRIDE
+                    .scope(keys_dir, async {
+                        TEST_WEBSITE_INSPECTOR_OVERRIDE
+                            .scope(inspector, async {
+                                let prep = HermesToolExecutor::execute(
+                                    "miniapp_prepare_submission",
+                                    json!({ "target": "sarvakosa.com" }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(prep.success, "prep failed: {}", prep.output);
+                                let draft_id = prep.structured.unwrap()["draftId"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_string();
+
+                                let rev = HermesToolExecutor::execute(
+                                    "miniapp_request_official_review",
+                                    json!({ "draft_id": &draft_id }),
+                                    &ctx,
+                                )
+                                .await;
+                                assert!(rev.success, "review with repair failed: {}", rev.output);
+                                let rev_data = rev.structured.expect("rev data");
+                                assert_eq!(rev_data["published"], true);
+                                assert_eq!(driver_calls.load(Ordering::SeqCst), 2);
+
+                                let chat_events = bridge.chat_progress_events.lock().unwrap();
+                                assert!(
+                                    chat_events.iter().any(|(cid, did, ev)| {
+                                        *cid == Some(903)
+                                            && did == &draft_id
+                                            && matches!(
+                                                ev,
+                                                ReviewProgressEvent::RepairRetryStarted {
+                                                    attempt: 1,
+                                                    ..
+                                                }
+                                            )
+                                    }),
+                                    "RepairRetryStarted event must be forwarded to originating chat_id"
+                                );
+                            })
+                            .await;
+                    })
+                    .await;
+            })
+            .await;
     }
 }

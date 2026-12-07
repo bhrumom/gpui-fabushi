@@ -450,7 +450,12 @@ fn extract_stage_message_snippet(msg: &MessageItemModel) -> Option<String> {
         MessageContent::Poll { question, .. } => Some(question.clone()),
         MessageContent::Invoice { title, .. } => Some(title.clone()),
         MessageContent::Service { text, .. } => Some(text.clone()),
-        MessageContent::LocalBotAssistCard(_) => Some("[安全存储卡片]".to_string()),
+        MessageContent::LocalBotAssistCard(card) => match card.subagent_card.as_ref() {
+            Some(crate::views::stage::cards::BotAssistCard::MiniAppReviewAuth(review)) => {
+                Some(format!("[小程序审核 · {}]", review.app_name))
+            }
+            _ => Some("[安全存储卡片]".to_string()),
+        },
         MessageContent::AgentPlanCard(plan) => Some(plan.summary_text(true)),
         MessageContent::ContextCompactionMarker(marker) => Some(marker.summary_text(true)),
         MessageContent::Document {

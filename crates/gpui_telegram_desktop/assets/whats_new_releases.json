@@ -1,5 +1,62 @@
 [
   {
+    "version": "2.25.0",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.25.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面升级对话原生（Chat-Native）零弹窗小程序与网站发布体验：用户可直接与 Fabushi Bot 对话完成本地 `.fapp` 打包、静态预检、AI 安全复审与上架全流程，无需跳出聊天窗口填写冗长模态表单。",
+            "新增聊天内联 AI 审核配额授权卡片（Inline AI Quota Authorization Card）：展示精确审核费用估算、预检详情与一键授权按钮，用户单次点击确认后即可全自动完成 Stage-2 AI 安全复审并直接上架发布，且全程实时推送阶段进度。",
+            "升级应用商店（App Store）创作入口路由：点击应用商店内的发布/投稿入口将无缝跳转至 Fabushi Bot 对话工作流，统一由单一智能体内核引导完成小程序与 Web 应用上架。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "大幅增强 Stage-2 AI 安全审核结论引擎的容错性与可观测性：重构多策略 JSON 结论解析器，并在模型输出格式异常时自动触发单次隔离式 JSON 修复重试（1-Shot Isolated Repair Retry），同时向聊天卡片推送实时审核进度事件。",
+            "优化网站应用自动探测能力：精准区分现代单页应用（SPA，如 React/Vue/Next.js/Vite 挂载容器与脚本特征）与无效停放域名（Parked Domain），大幅降低正常 Web 应用被误拦截的概率。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "全面优化小程序预检、AI 审核及发布链路中的异常反馈文案，将底层技术报错转换为清晰、可执行的双语友好提示，避免向用户暴露原始堆栈或难以理解的协议错误码。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced chat-native, zero-modal MiniApp and Website publishing: developers can package `.fapp` bundles, run static preflight checks, authorize AI security review, and publish directly inside a Fabushi Bot conversation without leaving chat for multi-step modal forms.",
+            "Added an inline AI review quota authorization card in the conversation stage featuring transparent review cost estimation, preflight diagnostics, live stage-by-stage progress updates, and one-click authorization that automatically runs Stage-2 AI review and publishes upon approval.",
+            "Routed App Store submission and publishing entry points directly into Fabushi Bot chat so all MiniApp and Web App publishing flows converge on a single conversational workflow."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Hardened the Stage-2 AI verdict engine with resilient multi-strategy JSON verdict parsing and automatic 1-shot isolated JSON repair retry when an upstream model emits malformed output, accompanied by live review progress events.",
+            "Improved website inspection heuristics to accurately distinguish real Single-Page Applications (SPAs) from parked or placeholder domains, preventing false rejections of modern client-rendered web apps."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Replaced raw technical diagnostics across MiniApp preflight, AI review, and submission flows with clear, actionable, user-friendly error messages."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.24.0",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.24.0",

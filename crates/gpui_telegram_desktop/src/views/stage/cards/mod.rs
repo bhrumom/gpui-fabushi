@@ -8,6 +8,7 @@ pub mod generative_card;
 pub mod invoice_card;
 pub mod location_card;
 pub mod media_card;
+pub mod miniapp_review_card;
 pub mod models;
 pub mod poll_card;
 pub mod service_card;
@@ -34,6 +35,10 @@ pub use generative_card::render_generative_card;
 pub use invoice_card::InvoiceMessageView;
 pub use location_card::LocationMessageView;
 pub use media_card::MediaMessageView;
+pub use miniapp_review_card::{
+    MiniAppCardDistKind, MiniAppReviewAuthCard, MiniAppReviewCardIssue, MiniAppReviewCardPhase,
+    render_miniapp_review_auth_card,
+};
 pub use models::*;
 pub use poll_card::PollMessageView;
 pub use service_card::ServiceMessageView;

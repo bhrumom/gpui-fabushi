@@ -17,7 +17,10 @@ use super::package::{
 use super::preflight_scan::{
     push_finding, scan_fapp_text_artifact, scan_hosted_website_content, scan_manifest_metadata,
 };
-use super::web_inspect::{WebsiteInspectionReport, is_apex_www_counterpart};
+use super::web_inspect::{
+    WebsiteInspectionReport, WebsiteRenderArchitecture, analyze_website_render_signals,
+    is_apex_www_counterpart,
+};
 use crate::atomic_io::truncate_utf8_bytes;
 use crate::security::approval::canonical_args_sha256;
 
@@ -397,22 +400,65 @@ pub fn run_preflight_hosted_url(
                 &mut warnings,
             );
 
-            if insp.text_excerpt.trim().chars().count() < 16 {
-                push_finding(
-                    &mut blockers,
-                    &mut warnings,
-                    PreflightFinding {
-                        code: "hosted.sparse_visible_content".to_string(),
-                        severity: PreflightFindingSeverity::Warning,
-                        path: Some(insp.final_url.clone()),
-                        message: "fetched HTML contained very little visible text (possible SPA shell or empty page)"
-                            .to_string(),
-                        fix_hint: Some(
-                            "Ensure meta title/description accurately describe the web application."
+            let render_signals = analyze_website_render_signals(insp);
+            match render_signals.architecture {
+                WebsiteRenderArchitecture::ParkedOrPlaceholder => {
+                    push_finding(
+                        &mut blockers,
+                        &mut warnings,
+                        PreflightFinding {
+                            code: "hosted.parked_or_placeholder".to_string(),
+                            severity: PreflightFindingSeverity::Warning,
+                            path: Some(insp.final_url.clone()),
+                            message: format!(
+                                "fetched HTML contains parked-domain or placeholder markers ({})",
+                                render_signals.parked_indicators.join(", ")
+                            ),
+                            fix_hint: Some(
+                                "Verify the URL points to an active, working website rather than a parked or placeholder page."
+                                    .to_string(),
+                            ),
+                        },
+                    );
+                }
+                WebsiteRenderArchitecture::SparseUnbundled => {
+                    push_finding(
+                        &mut blockers,
+                        &mut warnings,
+                        PreflightFinding {
+                            code: "hosted.sparse_visible_content".to_string(),
+                            severity: PreflightFindingSeverity::Warning,
+                            path: Some(insp.final_url.clone()),
+                            message: "fetched HTML contained very little visible text and no client-side app bundle scripts (possible empty or broken page)"
                                 .to_string(),
-                        ),
-                    },
-                );
+                            fix_hint: Some(
+                                "Ensure the target URL returns a working web page and accurate meta title/description."
+                                    .to_string(),
+                            ),
+                        },
+                    );
+                }
+                WebsiteRenderArchitecture::SpaClientRendered
+                    if render_signals.visible_text_chars < 16 =>
+                {
+                    push_finding(
+                        &mut blockers,
+                        &mut warnings,
+                        PreflightFinding {
+                            code: "hosted.spa_client_shell".to_string(),
+                            severity: PreflightFindingSeverity::Info,
+                            path: Some(insp.final_url.clone()),
+                            message: "detected client-side rendered SPA shell (JavaScript app bundles present; static HTTP probe does not execute JS)"
+                                .to_string(),
+                            fix_hint: Some(
+                                "Ensure meta title and description clearly describe the SPA for App Store listing quality."
+                                    .to_string(),
+                            ),
+                        },
+                    );
+                }
+                WebsiteRenderArchitecture::SpaClientRendered
+                | WebsiteRenderArchitecture::StaticOrServerRendered => {}
             }
 
             push_bounded_excerpt(
@@ -613,15 +659,42 @@ fn build_hosted_host_facts(
         .as_ref()
         .map(|h| h.ownership_mode.as_str())
         .unwrap_or("thirdPartyDirectory");
+    let prefers_native_webview = manifest
+        .hosted_web
+        .as_ref()
+        .map(|h| h.embeddability.prefers_native_webview)
+        .unwrap_or(true);
+    let x_frame = manifest
+        .hosted_web
+        .as_ref()
+        .and_then(|h| h.embeddability.x_frame_options.as_deref())
+        .unwrap_or("none");
     let live_status = live
-        .map(|i| format!("http={} final_origin={}", i.http_status, i.final_origin))
+        .map(|i| {
+            let signals = analyze_website_render_signals(i);
+            let content_type = i
+                .content_type
+                .as_deref()
+                .map(|ct| ct.split(';').next().unwrap_or(ct).trim())
+                .filter(|ct| !ct.is_empty())
+                .unwrap_or("unknown");
+            format!(
+                "http={} final_origin={} content_type={} {}",
+                i.http_status,
+                i.final_origin,
+                content_type,
+                signals.host_facts_fragment(),
+            )
+        })
         .unwrap_or_else(|| "live_probe=absent".to_string());
     format!(
-        "distribution=hostedUrl app_id={} origin={} ownership={} bridge={} {} blockers={} warnings={}",
+        "distribution=hostedUrl app_id={} origin={} ownership={} bridge={} probe_mode=static_http_no_js prefers_native_webview={} x_frame_options={} {} blockers={} warnings={}",
         manifest.id,
         origin,
         ownership,
         bridge,
+        prefers_native_webview,
+        x_frame,
         live_status,
         report.blockers.len(),
         report.warnings.len(),

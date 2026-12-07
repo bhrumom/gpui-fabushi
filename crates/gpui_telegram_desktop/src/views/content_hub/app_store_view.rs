@@ -2724,8 +2724,8 @@ fn render_app_store_inner(
                             },
                             tr_str(
                                 &lang,
-                                "点击「+ 发布小程序」提交公开网站或 .fapp 包，或在聊天中直接与 Fabushi Bot 对话共创小程序。",
-                                "Click '+ Submit MiniApp' to publish a website or .fapp package, or co-create one directly with your Fabushi Bot.",
+                                "点击「+ 发布小程序」直接进入 Fabushi 助手对话，发个网址或想法即可由 AI 全程自动完成打包、官方审核与上架。",
+                                "Click '+ Submit MiniApp' to chat with your Fabushi Bot — send a URL or app idea and AI handles preflight, Official Review, and publishing.",
                             ),
                             cta,
                             pal,

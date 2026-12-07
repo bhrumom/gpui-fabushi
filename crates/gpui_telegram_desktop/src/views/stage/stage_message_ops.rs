@@ -1602,14 +1602,15 @@ impl ConversationStage {
             matches!(
                 &m.content,
                 MessageContent::LocalBotAssistCard(card)
-                    if matches!(
-                        &card.payload,
-                        bot_browser::AssistCardPayload::BrowserLivePreview {
-                            status: bot_browser::AssistCardStatus::AwaitingUser
-                                | bot_browser::AssistCardStatus::TimedOutResumable,
-                            ..
-                        }
-                    )
+                    if card.subagent_card.is_none()
+                        && matches!(
+                            &card.payload,
+                            bot_browser::AssistCardPayload::BrowserLivePreview {
+                                status: bot_browser::AssistCardStatus::AwaitingUser
+                                    | bot_browser::AssistCardStatus::TimedOutResumable,
+                                ..
+                            }
+                        )
             )
         })
     }
@@ -1952,6 +1953,9 @@ impl ConversationStage {
             }
             BotAssistCard::BrowserDomainApproval(_) => {
                 ("域名安全授权".to_string(), "🛡️".to_string(), 0x0284C7)
+            }
+            BotAssistCard::MiniAppReviewAuth(_) => {
+                ("Fabushi 官方审核".to_string(), "🛡️".to_string(), 0x10B981)
             }
         };
         let model = MessageItemModel {

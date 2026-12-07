@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! `AppShell` orchestration for the Fabushi Store Publishing & Official AI Review Studio modal
-//! (`MiniAppPublishModal`), connecting Desktop UI directly to the single Layer-1
-//! `SubmissionService`, `DesktopFappHost`, `DesktopMiniAppStudioBridge`, and authenticated
-//! `TelegramClient` `/api/v1/fabushi/apps/*` routes.
+//! `AppShell` orchestration for chat-native Fabushi MiniApp / Hosted-Website publishing and
+//! Official Local AI Review (`BotAssistCard::MiniAppReviewAuth`).
+//!
+//! Zero modal popups: Bot review consent requests, live review progress, auto-publish completion,
+//! headless retries, and 1-click AI auto-fix all execute directly inside the active chat stream.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,15 +16,12 @@ use fabushi_harness::apps::{
     MAX_FAPP_COMPRESSED_BYTES, OFFICIAL_REVIEW_RUBRIC_VERSION, ReviewDecision,
     ReviewProgressEvent, SubmissionDraft, SubmissionStatus, configure_and_push_github_remote,
     create_git_checkpoint, default_miniapp_studio_root, export_developer_key_for_vault,
-    generate_github_publish_workflow, import_developer_key_from_vault, init_miniapp_git_repo,
-    inspect_website_url, list_git_checkpoints, pack_miniapp_project_for_preview,
-    pack_miniapp_project_for_store, revert_git_to_checkpoint, sha256_hex,
-    validate_github_https_repo_url,
+    format_review_error_message_friendly, generate_github_publish_workflow,
+    import_developer_key_from_vault, init_miniapp_git_repo, list_git_checkpoints,
+    pack_miniapp_project_for_preview, pack_miniapp_project_for_store, revert_git_to_checkpoint,
+    sha256_hex, validate_github_https_repo_url,
 };
-use gpui::{
-    AnyElement, AsyncApp, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Styled, WeakEntity, div, px,
-};
+use gpui::{AsyncApp, ClipboardItem, Context, WeakEntity};
 use gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
 use gpui_telegram_agent::hermes::{
     HermesAppReviewAiDriver, MiniAppStudioHostBridge, ReviewQuotaProviderInfo,
@@ -41,21 +39,25 @@ use gpui_telegram_proto::miniapp_repo_contracts::{
 use gpui_telegram_proto::miniapp_submission_contracts::{
     ReportAppRequest, SubmitStoreAppResponse,
 };
+use parking_lot::Mutex;
+use tokio::sync::oneshot;
 
 use crate::i18n::tr_str;
 use crate::views::app_shell::desktop_miniapp_studio_bridge::{
-    pull_app_to_local_workspace_with_client, record_preview_git_checkpoint,
-    tag_published_git_release,
+    PendingMiniAppReviewConsent, pull_app_to_local_workspace_with_client,
+    record_preview_git_checkpoint, tag_published_git_release,
 };
-use crate::views::app_shell::modal_container::{macos_modal_backdrop_rgba, macos_modal_card};
+use crate::views::app_shell::shell_truth::format_authoritative_timestamp;
+use crate::views::apple_sidebar::AppleSidebarSection;
 use crate::views::content_hub::{
-    ContentHubSection, MiniAppStudioTab, build_bot_iterate_prompt, build_bot_remix_prompt,
-    default_bot_cocreate_prompt, derive_fork_slug, render_miniapp_publish_modal_body,
-    scan_local_miniapp_studio_projects,
+    ContentHubSection, MiniAppStudioTab, build_bot_fix_prompt_for_draft, build_bot_iterate_prompt,
+    build_bot_remix_prompt, default_bot_cocreate_prompt, default_bot_my_submissions_prompt,
+    default_bot_publish_prompt, derive_fork_slug, scan_local_miniapp_studio_projects,
 };
 use crate::views::nav_rail::NavDestination;
 use crate::views::settings::settings_type::SettingsSectionType;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
+use crate::views::stage::cards::{BotAssistCard, MiniAppReviewAuthCard, MiniAppReviewCardPhase};
 
 fn resolve_user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -138,19 +140,6 @@ pub(crate) fn write_staged_fapp_artifact(slug: &str, fapp_bytes: &[u8]) -> Resul
 }
 
 impl AppShell {
-    /// Returns `true` when the MiniApp Publishing & Official AI Review Studio modal is open.
-    pub fn is_miniapp_publish_modal_active(&self, cx: &gpui::App) -> bool {
-        self.content_hub.read(cx).is_miniapp_publish_modal_open()
-    }
-
-    /// Returns `true` when the MiniApp Publishing Studio modal is open with a focused input field.
-    pub fn is_miniapp_publish_modal_input_active(&self, cx: &gpui::App) -> bool {
-        self.content_hub
-            .read(cx)
-            .miniapp_publish_modal
-            .has_focused_field()
-    }
-
     /// Resolves the active user's local LLM provider readiness for Official Local AI Review.
     pub fn resolve_miniapp_review_provider_info(&mut self) -> ReviewQuotaProviderInfo {
         if let Some(ref bridge) = self.bot_browser.miniapp_studio_bridge {
@@ -167,343 +156,365 @@ impl AppShell {
             model_id: String::new(),
             ready: false,
             message: Some(
-                "No configured local LLM provider detected yet. Configure an AI provider in Settings -> AI Providers before starting Official Local AI Review."
+                "尚未配置可用本机 AI 模型，请先前往「设置 -> AI 模型服务商」配置后再启动官方审核。"
                     .to_string(),
             ),
         }
     }
 
-    /// Opens the 3-tab Fabushi Store Publishing & Official AI Review Studio modal.
-    pub fn open_miniapp_publish_modal(
-        &mut self,
-        initial_tab: MiniAppStudioTab,
-        cx: &mut Context<Self>,
-    ) {
-        if self.overlays.is_passcode_locked {
-            return;
-        }
-        if self.is_publish_review_modal_active(cx) {
-            self.close_publish_review_modal(cx);
-        }
-        self.dismiss_transient_popovers_for_hub(cx);
-        let projects = scan_local_miniapp_studio_projects();
-        let provider_info = self.resolve_miniapp_review_provider_info();
-        let local_drafts = self
-            .ensure_miniapp_submission_service()
-            .store()
-            .list(None)
-            .unwrap_or_default();
+    /// Resolves the user's primary Fabushi AI Bot 1:1 chat ID for chat-native publishing flows.
+    pub fn resolve_primary_fabushi_bot_chat_id(&self, cx: &gpui::App) -> Option<u64> {
+        let default_bot_uid = OFFICIAL_DEFAULT_BOT_USER_ID as u64;
+        let is_dm = |cid: u64| -> bool {
+            self.session_sync.rich_chats_by_id.get(&cid).is_none_or(|rc| {
+                !rc.is_group && !rc.is_channel && !matches!(rc.chat_type, 1 | 2 | 3)
+            })
+        };
 
-        self.content_hub.update(cx, |h, hcx| {
-            h.blur_input();
-            h.miniapp_publish_modal.studio_projects = projects;
-            h.miniapp_publish_modal.provider_info = Some(provider_info);
-            h.miniapp_publish_modal.local_drafts = local_drafts;
-            h.miniapp_publish_modal.open(initial_tab);
-            hcx.notify();
-        });
-        if initial_tab == MiniAppStudioTab::MySubmissions || self.bot_browser.miniapp_studio_submissions_dirty {
-            self.miniapp_studio_refresh_submissions(cx);
+        self.miniapps
+            .fabushi_bots
+            .iter()
+            .find(|b| b.bot_user_id == OFFICIAL_DEFAULT_BOT_USER_ID)
+            .and_then(|b| b.companion_chat_id.filter(|&c| c > 0).map(|c| c as u64))
+            .or_else(|| {
+                self.session_sync
+                    .chat_peer_user_ids
+                    .iter()
+                    .find(|(cid, pid)| **pid == default_bot_uid && is_dm(**cid))
+                    .map(|(cid, _)| *cid)
+            })
+            .or_else(|| {
+                self.session_sync
+                    .rich_chats_by_id
+                    .values()
+                    .find(|rc| {
+                        !rc.is_group
+                            && !rc.is_channel
+                            && !matches!(rc.chat_type, 1 | 2 | 3)
+                            && rc.peer_user_id == Some(default_bot_uid)
+                    })
+                    .filter(|rc| rc.chat_id > 0)
+                    .map(|rc| rc.chat_id as u64)
+            })
+            .or_else(|| {
+                self.miniapps
+                    .fabushi_bots
+                    .iter()
+                    .find_map(|b| b.companion_chat_id.filter(|&c| c > 0).map(|c| c as u64))
+            })
+            .or_else(|| {
+                self.sidebar
+                    .read(cx)
+                    .dialogs
+                    .iter()
+                    .find(|d| self.is_chat_bot(d.id, cx) && is_dm(d.id))
+                    .map(|d| d.id)
+            })
+    }
+
+    /// Resolves the exact target chat where an inline MiniApp review card should appear:
+    /// explicit `chat_id` -> running local turn chat -> active stage/sidebar chat -> primary Bot chat.
+    pub fn resolve_miniapp_review_target_chat_id(
+        &self,
+        explicit_chat_id: Option<u64>,
+        cx: &gpui::App,
+    ) -> Option<u64> {
+        if let Some(cid) = explicit_chat_id.filter(|&c| c > 0) {
+            return Some(cid);
         }
-        if self.composer.read(cx).is_compose_isolated
-            && !self.is_compose_or_creation_modal_active(cx)
+        let active_cid = self
+            .stage
+            .read(cx)
+            .active_chat_id
+            .or_else(|| self.sidebar.read(cx).active_chat_id);
         {
-            self.exit_compose_or_modal_isolation(true, cx);
-        }
-        cx.notify();
-    }
-
-    /// Opens the MiniApp Publishing Studio pre-filled for an explicit Bot `ConsentRequested` event.
-    pub fn open_miniapp_publish_modal_for_bot_consent(
-        &mut self,
-        draft: SubmissionDraft,
-        provider: ReviewQuotaProviderInfo,
-        cx: &mut Context<Self>,
-    ) {
-        if self.overlays.is_passcode_locked {
-            return;
-        }
-        if self.is_publish_review_modal_active(cx) {
-            self.close_publish_review_modal(cx);
-        }
-        self.dismiss_transient_popovers_for_hub(cx);
-        let projects = scan_local_miniapp_studio_projects();
-        let local_drafts = self
-            .ensure_miniapp_submission_service()
-            .store()
-            .list(None)
-            .unwrap_or_default();
-        self.content_hub.update(cx, |h, hcx| {
-            h.blur_input();
-            h.miniapp_publish_modal.studio_projects = projects;
-            h.miniapp_publish_modal.local_drafts = local_drafts;
-            h.miniapp_publish_modal.open_for_bot_consent(draft, provider);
-            hcx.notify();
-        });
-        cx.notify();
-    }
-
-    /// Closes the MiniApp Publishing Studio modal, gracefully declining any unresolved Bot consent.
-    pub fn close_miniapp_publish_modal(&mut self, cx: &mut Context<Self>) {
-        if self.bot_browser.miniapp_studio_pending_consent.is_some() {
-            let _ = self.resolve_pending_miniapp_review_consent(false, cx);
-        }
-        let was_open = self.content_hub.update(cx, |h, hcx| {
-            let open = h.miniapp_publish_modal.is_open;
-            if open {
-                h.miniapp_publish_modal.close();
-                hcx.notify();
+            let turns = self.bot_browser.active_local_turns.lock();
+            if let Some(cid) = active_cid {
+                if turns.contains_key(&cid) {
+                    return Some(cid);
+                }
             }
-            open
-        });
-        if was_open {
-            if self.overlays.computer_overlay.is_none() {
-                self.clear_all_ime_preedits(cx);
-            }
-            if self.active_panel == ActiveWorkspacePanel::Browser {
-                let occluded = self.has_browser_visual_occlusion_overlay(cx);
-                if let Some(ref bw) = self.browser_workspace {
-                    if bw.read(cx).is_externally_occluded() != occluded {
-                        bw.update(cx, |w, wcx| w.set_occluded(occluded, wcx));
+            if turns.len() == 1 {
+                if let Some(&cid) = turns.keys().next() {
+                    if cid > 0 {
+                        return Some(cid);
                     }
                 }
             }
-            cx.notify();
         }
+        if let Some(cid) = active_cid.filter(|&c| c > 0) {
+            if self.is_chat_bot(cid, cx) {
+                return Some(cid);
+            }
+        }
+        self.resolve_primary_fabushi_bot_chat_id(cx)
+            .or_else(|| active_cid.filter(|&c| c > 0))
     }
 
-    /// Renders the centered `MiniAppPublishModal` overlay using `macos_modal_card`.
-    pub fn render_miniapp_publish_modal_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
-        let pal = self.theme_state.palette;
-        let modal_w = pal.scaled_px(760.0).min(860.0);
-        let modal_h = pal.scaled_px(730.0).min(820.0);
-        div()
-            .id("miniapp-publish-studio-backdrop")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .p(px(16.0))
-            .occlude()
-            .bg(macos_modal_backdrop_rgba(pal))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close_miniapp_publish_modal(cx)),
-            )
-            .child(
-                macos_modal_card("miniapp-publish-studio-modal-box", pal)
-                    .w(px(modal_w))
-                    .h(px(modal_h))
-                    .max_w_full()
-                    .max_h_full()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(render_miniapp_publish_modal_body(
-                        self.content_hub.clone(),
-                        cx,
-                    )),
-            )
-            .into_any_element()
-    }
-
-    /// Streams a live [`ReviewProgressEvent`] from `DesktopMiniAppStudioBridge` into the modal
-    /// and refreshes the draft's 6-dimension scorecard upon verdict/attestation completion.
-    pub fn apply_miniapp_review_progress_to_modal(
+    /// Inserts or updates a single [`MiniAppReviewAuthCard`] inline in `chat_id` and persists
+    /// its latest snapshot locally to SQLite (strictly local, never synced to MTProto/cloud).
+    pub fn upsert_miniapp_review_auth_card(
         &mut self,
+        chat_id: u64,
+        card: MiniAppReviewAuthCard,
+        cx: &mut Context<Self>,
+    ) {
+        let card_id = card.card_id.clone();
+        let draft_id = card.draft_id.clone();
+        let ts = format_authoritative_timestamp(Some(card.created_at_ms));
+        self.bot_browser
+            .miniapp_review_cards
+            .insert(draft_id, (chat_id, card.clone()));
+        let local_msg_id = self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
+        self.stage.update(cx, |st, st_cx| {
+            st.upsert_subagent_card(
+                chat_id,
+                local_msg_id,
+                BotAssistCard::MiniAppReviewAuth(card),
+                ts,
+            );
+            st_cx.notify();
+        });
+        self.persist_bot_assist_card_by_id(Some(chat_id), &card_id, cx);
+        cx.notify();
+    }
+
+    /// Handles `DesktopMiniAppStudioEvent::ConsentRequested` by rendering an inline authorization
+    /// card directly inside the chat timeline (NEVER popping up a modal window).
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_miniapp_consent_requested_in_chat(
+        &mut self,
+        draft_id: String,
+        draft: SubmissionDraft,
+        provider: ReviewQuotaProviderInfo,
+        chat_id: Option<u64>,
+        auto_publish: bool,
+        reply: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
+        cx: &mut Context<Self>,
+    ) {
+        // Decline any stale superseded pending consent so its awaiting future never hangs.
+        if let Some(prev) = self.bot_browser.miniapp_studio_pending_consent.take() {
+            prev.resolve(false);
+        }
+        let target_chat_id = self.resolve_miniapp_review_target_chat_id(chat_id, cx);
+        let app_name = draft.manifest.name.clone();
+        let card = MiniAppReviewAuthCard::from_draft_for_consent(&draft, &provider, auto_publish);
+
+        self.bot_browser.miniapp_studio_pending_consent = Some(PendingMiniAppReviewConsent {
+            draft_id,
+            draft,
+            provider,
+            chat_id: target_chat_id,
+            auto_publish,
+            reply,
+        });
+
+        let is_zh = self.active_lang_id().starts_with("zh");
+        if let Some(cid) = target_chat_id {
+            self.upsert_miniapp_review_auth_card(cid, card, cx);
+            let viewing_target_chat = self.active_panel == ActiveWorkspacePanel::Chats
+                && self.stage.read(cx).active_chat_id == Some(cid);
+            if !viewing_target_chat {
+                let msg = if is_zh {
+                    format!("「{app_name}」审核授权卡片已发至对话，点击授权即可自动审核上架")
+                } else {
+                    format!(
+                        "Official Review card for '{app_name}' is ready in chat — tap Authorize to review & publish"
+                    )
+                };
+                self.show_non_chat_toast(msg, 4_200, cx);
+            }
+        } else {
+            let msg = if is_zh {
+                format!("「{app_name}」等待确认本机 AI 额度，请打开 Fabushi 助手对话查看授权卡片")
+            } else {
+                format!("Open your Fabushi Bot chat to authorize Official Review for '{app_name}'")
+            };
+            self.show_non_chat_toast(msg, 4_500, cx);
+        }
+        cx.notify();
+    }
+
+    /// Streams one live [`ReviewProgressEvent`] into the matching inline chat review card.
+    pub fn handle_miniapp_review_progress_in_chat(
+        &mut self,
+        chat_id_hint: Option<u64>,
         draft_id: &str,
         event: ReviewProgressEvent,
         cx: &mut Context<Self>,
     ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
         let should_reload_draft = matches!(
             event,
             ReviewProgressEvent::VerdictEnforced { .. }
                 | ReviewProgressEvent::AttestationSigned { .. }
+                | ReviewProgressEvent::Published { .. }
                 | ReviewProgressEvent::ReviewFailed { .. }
         );
-        let finished = matches!(
-            event,
-            ReviewProgressEvent::AttestationSigned { .. }
-                | ReviewProgressEvent::ReviewFailed { .. }
-        );
-        let updated_draft = if should_reload_draft {
-            self.ensure_miniapp_submission_service()
-                .store()
-                .get(draft_id)
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        let failure_note = match &event {
-            ReviewProgressEvent::ReviewFailed { reason } => Some(reason.clone()),
-            _ => None,
-        };
-        let local_drafts = if should_reload_draft {
-            self.ensure_miniapp_submission_service()
-                .store()
-                .list(None)
-                .ok()
-        } else {
-            None
-        };
-
-        self.content_hub.update(cx, |h, hcx| {
-            let m = &mut h.miniapp_publish_modal;
-            let matches_active = m
-                .active_draft
-                .as_ref()
-                .is_some_and(|d| d.draft_id == draft_id)
-                || m.pending_bot_consent_draft_id.as_deref() == Some(draft_id);
-            if matches_active {
-                if m.review_progress_log.len() >= 32 {
-                    m.review_progress_log.remove(0);
-                }
-                m.review_progress_log.push(event);
-                if let Some(d) = updated_draft {
-                    m.active_draft = Some(d);
-                }
-                if finished {
-                    m.is_reviewing = false;
-                    m.pending_bot_consent_draft_id = None;
-                }
-                if let Some(err) = failure_note {
-                    m.error_message = Some(err);
-                }
-            }
-            if let Some(drafts) = local_drafts {
-                m.local_drafts = drafts;
-            }
-            hcx.notify();
-        });
-    }
-
-    /// Reflects a successful `SubmitStoreAppResponse` in the modal (showing celebratory deep-link card).
-    pub fn apply_miniapp_store_published_to_modal(
-        &mut self,
-        response: SubmitStoreAppResponse,
-        cx: &mut Context<Self>,
-    ) {
-        let local_drafts = self
+        let loaded_draft = self
             .ensure_miniapp_submission_service()
             .store()
-            .list(None)
-            .unwrap_or_default();
-        self.content_hub.update(cx, |h, hcx| {
-            let m = &mut h.miniapp_publish_modal;
-            m.is_reviewing = false;
-            m.is_submitting_store = false;
-            m.pending_bot_consent_draft_id = None;
-            m.error_message = None;
-            m.last_published = Some(response);
-            m.local_drafts = local_drafts;
-            hcx.notify();
-        });
-        if self.is_miniapp_publish_modal_active(cx) {
-            self.miniapp_studio_refresh_submissions(cx);
-        }
-    }
+            .get(draft_id)
+            .ok()
+            .flatten();
 
-    /// Tab 1: Runs SSRF-checked public HTTPS website inspection (`inspect_website_url`) asynchronously.
-    pub fn miniapp_studio_inspect_website(&mut self, url: String, cx: &mut Context<Self>) {
-        let tokio_handle = self.client.runtime().handle().clone();
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let task_res = tokio_handle
-                .spawn(async move { inspect_website_url(&url).await.map_err(|e| e.to_string()) })
-                .await;
-            let outcome = match task_res {
-                Ok(inner) => inner,
-                Err(join_err) => Err(format!("Website inspection task failed: {join_err}")),
-            };
-            let _ = weak.update(app, |shell, cx| {
-                let provider_info = shell.resolve_miniapp_review_provider_info();
-                shell.content_hub.update(cx, |h, hcx| {
-                    let m = &mut h.miniapp_publish_modal;
-                    m.provider_info = Some(provider_info);
-                    match outcome {
-                        Ok(report) => m.apply_website_inspection(report),
-                        Err(err) => {
-                            m.is_inspecting_site = false;
-                            m.inspect_error = Some(err);
-                        }
-                    }
-                    hcx.notify();
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Tab 1: Prepares a Track A (`hostedUrl`) draft with user metadata edits and runs Stage-1 Preflight.
-    pub fn miniapp_studio_prepare_website_draft(&mut self, cx: &mut Context<Self>) {
-        let (mut report, overrides, icon_override, attr_override) = {
-            let m = &self.content_hub.read(cx).miniapp_publish_modal;
-            let Some(rep) = m.inspected_report.clone() else {
-                self.content_hub.update(cx, |h, hcx| {
-                    h.miniapp_publish_modal.is_preparing_draft = false;
-                    h.miniapp_publish_modal.error_message = Some(
-                        tr_str(
-                            &h.language_id,
-                            "请先输入网址并点击「自动识别网站」。",
-                            "Inspect a website URL first before running preflight.",
-                        )
-                        .to_string(),
-                    );
-                    hcx.notify();
-                });
-                return;
-            };
-            (
-                rep,
-                m.build_website_overrides(),
-                m.site_icon_url.text.trim().to_string(),
-                m.site_attribution.text.trim().to_string(),
-            )
+        let existing = self.bot_browser.miniapp_review_cards.get(draft_id).cloned();
+        let (target_chat_id, mut card) = match existing {
+            Some((cid, c)) => (cid, c),
+            None => {
+                // Only materialize a brand-new card on consent/active review/publish/failure events
+                // (never spam cards for intermediate Stage-1 preflight passes before consent).
+                let should_create = matches!(
+                    event,
+                    ReviewProgressEvent::AwaitingUserConsent { .. }
+                        | ReviewProgressEvent::AiReviewStarted { .. }
+                        | ReviewProgressEvent::PublishingStarted { .. }
+                        | ReviewProgressEvent::Published { .. }
+                        | ReviewProgressEvent::ReviewFailed { .. }
+                );
+                if !should_create {
+                    return;
+                }
+                let Some(ref draft) = loaded_draft else {
+                    return;
+                };
+                let Some(cid) = self.resolve_miniapp_review_target_chat_id(chat_id_hint, cx) else {
+                    return;
+                };
+                let provider = self.resolve_miniapp_review_provider_info();
+                let auto_publish = self
+                    .bot_browser
+                    .miniapp_studio_pending_consent
+                    .as_ref()
+                    .filter(|p| p.draft_id == draft_id)
+                    .map(|p| p.auto_publish)
+                    .unwrap_or(true);
+                (
+                    cid,
+                    MiniAppReviewAuthCard::from_draft_for_consent(draft, &provider, auto_publish),
+                )
+            }
         };
-        if let Some(ref mut hw) = report.suggested_manifest.hosted_web {
-            if !icon_override.is_empty() {
-                hw.icon_url = Some(icon_override);
-            }
-            if !attr_override.is_empty() {
-                hw.attribution_text = attr_override;
+
+        card.apply_progress(&event, is_zh);
+        if should_reload_draft {
+            if let Some(ref draft) = loaded_draft {
+                card.apply_draft_snapshot(draft);
             }
         }
-        let svc = self.ensure_miniapp_submission_service();
-        let res = svc.prepare_website_draft(&report, Some(overrides));
-        let provider_info = self.resolve_miniapp_review_provider_info();
-        let local_drafts = svc.store().list(None).unwrap_or_default();
-        self.content_hub.update(cx, |h, hcx| {
-            let m = &mut h.miniapp_publish_modal;
-            m.is_preparing_draft = false;
-            m.provider_info = Some(provider_info);
-            m.local_drafts = local_drafts;
-            m.last_published = None;
-            m.review_progress_log.clear();
-            match res {
-                Ok(draft) => {
-                    m.review_progress_log.push(ReviewProgressEvent::Stage1Completed {
-                        passed: draft.preflight_report.passed,
-                        blocker_count: draft.preflight_report.blockers.len(),
-                        warning_count: draft.preflight_report.warnings.len(),
-                    });
-                    m.active_draft = Some(draft);
-                    m.error_message = None;
+        self.upsert_miniapp_review_auth_card(target_chat_id, card, cx);
+    }
+
+    /// Updates the matching inline chat card to `Published` when Official App Store submission succeeds.
+    pub fn handle_miniapp_store_published_in_chat(
+        &mut self,
+        response: &SubmitStoreAppResponse,
+        cx: &mut Context<Self>,
+    ) {
+        let matched_key = self
+            .bot_browser
+            .miniapp_review_cards
+            .iter()
+            .filter(|(_, (_, c))| {
+                c.app_id == response.app_id
+                    || (!response.slug.is_empty() && c.slug == response.slug)
+            })
+            .max_by_key(|(_, (_, c))| {
+                (
+                    matches!(c.phase, MiniAppReviewCardPhase::Reviewing),
+                    c.created_at_ms,
+                )
+            })
+            .map(|(k, _)| k.clone());
+
+        if let Some(key) = matched_key {
+            if let Some((cid, mut card)) = self.bot_browser.miniapp_review_cards.get(&key).cloned()
+            {
+                card.apply_store_published(response);
+                self.upsert_miniapp_review_auth_card(cid, card, cx);
+            }
+        }
+    }
+
+    /// Resolves a direct GPUI click on the inline authorization card (`授权` or `取消`).
+    ///
+    /// Security boundary: ONLY invoked from direct user GPUI button click handlers, never from LLM
+    /// tool arguments. If the awaiting Bot oneshot is still live, records value-bound `ApproveOnce`
+    /// and unblocks the Bot turn; if the Bot turn timed out or app restarted, seamlessly runs the
+    /// headless review + auto-publish pipeline into the exact same inline card.
+    pub fn handle_miniapp_review_card_consent(
+        &mut self,
+        card_id: String,
+        draft_id: String,
+        approved: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let existing = self.find_miniapp_review_card(&draft_id, &card_id, cx);
+
+        let matches_pending_bot = self
+            .bot_browser
+            .miniapp_studio_pending_consent
+            .as_ref()
+            .is_some_and(|p| p.draft_id == draft_id);
+
+        if !approved {
+            if matches_pending_bot {
+                let _ = self.resolve_pending_miniapp_review_consent(false, cx);
+            }
+            if let Some((cid, mut card)) = existing {
+                card.mark_cancelled(is_zh);
+                self.upsert_miniapp_review_auth_card(cid, card, cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        // Prevent duplicate clicks while already actively reviewing/published.
+        if let Some((_, ref card)) = existing {
+            if matches!(
+                card.phase,
+                MiniAppReviewCardPhase::Reviewing | MiniAppReviewCardPhase::Published
+            ) {
+                return;
+            }
+        }
+
+        if matches_pending_bot {
+            if let Some((cid, mut card)) = existing.clone() {
+                card.mark_review_authorized(is_zh);
+                self.upsert_miniapp_review_auth_card(cid, card, cx);
+            }
+            match self.resolve_pending_miniapp_review_consent(true, cx) {
+                Ok(true) => {
+                    cx.notify();
+                    return;
+                }
+                Ok(false) => {
+                    // Bot tool's 300s wait expired right before the user clicked — gracefully run
+                    // headless review + auto-publish so the click still succeeds seamlessly!
+                    let chat_hint = existing.as_ref().map(|(cid, _)| *cid);
+                    self.run_headless_miniapp_review_and_publish(draft_id, chat_hint, cx);
+                    return;
                 }
                 Err(err) => {
-                    m.error_message = Some(err.to_string());
+                    if let Some((cid, mut card)) = existing {
+                        card.phase = MiniAppReviewCardPhase::Failed;
+                        card.error_message = Some(format_review_error_message_friendly(&err));
+                        self.upsert_miniapp_review_auth_card(cid, card, cx);
+                    }
+                    cx.notify();
+                    return;
                 }
             }
-            hcx.notify();
-        });
-        cx.notify();
+        }
+
+        // No active Bot oneshot (e.g., after timeout or restart) — run headless review + publish!
+        let chat_hint = existing.as_ref().map(|(cid, _)| *cid);
+        self.run_headless_miniapp_review_and_publish(draft_id, chat_hint, cx);
     }
 
-    /// Tab 2: Rescans `~/.fabushi/miniapp-studio/*` for local Bot-created or SDK projects.
+    /// Rescans `~/.fabushi/miniapp-studio/*` for local Bot-created or SDK projects.
     pub fn miniapp_studio_scan_local_projects(&mut self, cx: &mut Context<Self>) {
         let projects = scan_local_miniapp_studio_projects();
         self.content_hub.update(cx, |h, hcx| {
@@ -512,7 +523,7 @@ impl AppShell {
         });
     }
 
-    /// Tab 2: Packs/installs a local project or `.fapp` into `DesktopFappHost` preview slot and
+    /// Packs/installs a local project or `.fapp` into `DesktopFappHost` preview slot and
     /// opens it live in the right-sidebar MiniApp pane!
     pub fn miniapp_studio_preview_project(&mut self, path_raw: String, cx: &mut Context<Self>) {
         let target = expand_user_path(&path_raw);
@@ -563,12 +574,9 @@ impl AppShell {
                 });
                 if let Ok((app_id, name)) = outcome {
                     shell.sync_fapp_contributions(cx);
-                    // Close modal so native WKWebView preview is immediately visible in right sidebar
-                    // (draft & path state stay preserved for when the user re-opens Publish Studio).
-                    shell.close_miniapp_publish_modal(cx);
                     let _ = shell.launch_installed_fapp_offline_with_reload(&app_id, true, cx);
                     shell.show_toast(
-                        format!("已在右侧面板打开「{name}」本地预览，可随时回到应用商店继续提交审核"),
+                        format!("已在右侧面板打开「{name}」本地预览，可随时在聊天中继续提交审核"),
                         3_800,
                         cx,
                     );
@@ -579,7 +587,7 @@ impl AppShell {
         .detach();
     }
 
-    /// Tab 2: Packs (with persistent Ed25519 developer key) or loads a `.fapp` bundle and runs Stage-1 Preflight.
+    /// Packs (with persistent Ed25519 developer key) or loads a `.fapp` bundle and runs Stage-1 Preflight.
     pub fn miniapp_studio_prepare_fapp_draft(&mut self, path_raw: String, cx: &mut Context<Self>) {
         let target = expand_user_path(&path_raw);
         let svc = self.ensure_miniapp_submission_service();
@@ -664,92 +672,199 @@ impl AppShell {
         .detach();
     }
 
-    /// Explicit Human Consent CTA handler (`确认使用本人 AI 额度启动官方审核并上架`):
-    /// - If triggered by a Bot `ConsentRequested` event: records value-bound `ApproveOnce` and
-    ///   resolves the oneshot so the Bot's `miniapp_request_official_review` runs & streams live!
-    /// - If initiated directly in Store Studio UI: records value-bound `ApproveOnce`, runs isolated
-    ///   Official Local AI Review via `SubmissionService::run_official_review_for_draft`, and upon
-    ///   `Approve` automatically uploads to `/api/v1/fabushi/apps/submissions` & refreshes Store!
-    pub fn miniapp_studio_confirm_official_review(
+    /// Handles「重试审核」/「重试上架」/「重新审核上架」on an inline chat review card.
+    pub fn handle_miniapp_review_card_retry(
         &mut self,
+        card_id: String,
         draft_id: String,
         cx: &mut Context<Self>,
     ) {
-        // Path A: Pending Bot-triggered consent — unblock the awaiting Bot tool call!
+        let existing = self.find_miniapp_review_card(&draft_id, &card_id, cx);
+        // Prevent rapid double-click while already actively reviewing or published.
+        if let Some((_, ref card)) = existing {
+            if matches!(
+                card.phase,
+                MiniAppReviewCardPhase::Reviewing | MiniAppReviewCardPhase::Published
+            ) {
+                return;
+            }
+        }
         let matches_pending_bot = self
             .bot_browser
             .miniapp_studio_pending_consent
             .as_ref()
             .is_some_and(|p| p.draft_id == draft_id);
         if matches_pending_bot {
-            match self.resolve_pending_miniapp_review_consent(true, cx) {
-                Ok(true) => {
-                    self.content_hub.update(cx, |h, hcx| {
-                        let m = &mut h.miniapp_publish_modal;
-                        m.is_reviewing = true;
-                        m.pending_bot_consent_draft_id = None;
-                        m.status_notice = Some(
-                            tr_str(
-                                &h.language_id,
-                                "已确认使用本人 AI 额度，官方 AI 审核官正在独立审查…",
-                                "Local AI quota confirmed — Official AI Reviewer is running…",
-                            )
-                            .to_string(),
-                        );
-                        hcx.notify();
-                    });
-                }
-                Ok(false) => {
-                    self.content_hub.update(cx, |h, hcx| {
-                        h.miniapp_publish_modal.is_reviewing = false;
-                        h.miniapp_publish_modal.pending_bot_consent_draft_id = None;
-                        h.miniapp_publish_modal.error_message = Some(
-                            tr_str(
-                                &h.language_id,
-                                "审核确认请求已过期，请重新触发审核。",
-                                "Consent request expired; please start review again.",
-                            )
-                            .to_string(),
-                        );
-                        hcx.notify();
-                    });
-                }
-                Err(err) => {
-                    self.content_hub.update(cx, |h, hcx| {
-                        h.miniapp_publish_modal.is_reviewing = false;
-                        h.miniapp_publish_modal.error_message = Some(err);
-                        hcx.notify();
-                    });
-                }
-            }
-            cx.notify();
+            self.handle_miniapp_review_card_consent(card_id, draft_id, true, cx);
             return;
         }
+        let chat_hint = existing.map(|(cid, _)| cid);
+        self.run_headless_miniapp_review_and_publish(draft_id, chat_hint, cx);
+    }
 
-        // Path B: Direct Desktop Store Studio UI review & automatic publish!
+    /// Headless Official Local AI Review + Auto-Publish pipeline invoked strictly on direct GPUI
+    /// user click when no live Bot oneshot is awaiting (retry / post-timeout / post-restart).
+    /// Streams every step & final outcome directly into the inline chat card — zero modals!
+    pub fn run_headless_miniapp_review_and_publish(
+        &mut self,
+        draft_id: String,
+        chat_id_hint: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
         let svc = self.ensure_miniapp_submission_service();
-        let draft = match svc.store().get(&draft_id) {
+        let target_chat_id = self.resolve_miniapp_review_target_chat_id(chat_id_hint, cx);
+
+        // Recover stale AiReviewing status if a prior review task was interrupted.
+        let mut draft = match svc.store().get(&draft_id) {
             Ok(Some(d)) => d,
             Ok(None) => {
-                self.content_hub.update(cx, |h, hcx| {
-                    h.miniapp_publish_modal.is_reviewing = false;
-                    h.miniapp_publish_modal.error_message =
-                        Some(format!("Submission draft `{draft_id}` not found."));
-                    hcx.notify();
-                });
+                let err = if is_zh {
+                    "未找到对应的审核草稿，请重新让 AI 助手发起提交审核。".to_string()
+                } else {
+                    "Submission draft not found; ask the AI assistant to prepare it again."
+                        .to_string()
+                };
+                self.mark_miniapp_card_failed(&draft_id, target_chat_id, err, None, cx);
                 return;
             }
             Err(err) => {
-                self.content_hub.update(cx, |h, hcx| {
-                    h.miniapp_publish_modal.is_reviewing = false;
-                    h.miniapp_publish_modal.error_message = Some(err.to_string());
-                    hcx.notify();
-                });
+                self.mark_miniapp_card_failed(
+                    &draft_id,
+                    target_chat_id,
+                    format_review_error_message_friendly(&err.to_string()),
+                    None,
+                    cx,
+                );
                 return;
             }
         };
 
-        // 1. Build real fail-closed isolated AppReviewAiDriver on user's configured LLM provider.
+        let provider_info = self.resolve_miniapp_review_provider_info();
+        if matches!(
+            draft.status,
+            SubmissionStatus::Published | SubmissionStatus::PendingAdminReview
+        ) {
+            if let Some(cid) = target_chat_id {
+                let mut card = self
+                    .bot_browser
+                    .miniapp_review_cards
+                    .get(&draft_id)
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_else(|| {
+                        MiniAppReviewAuthCard::from_draft_for_consent(&draft, &provider_info, true)
+                    });
+                card.update_provider(&provider_info);
+                card.apply_draft_snapshot(&draft);
+                self.upsert_miniapp_review_auth_card(cid, card, cx);
+            }
+            return;
+        }
+
+        if draft.status == SubmissionStatus::AiReviewing {
+            if let Ok(recovered) = svc.recover_interrupted_review(&draft_id) {
+                draft = recovered;
+            }
+        }
+
+        let already_approved = draft.status == SubmissionStatus::ReviewApproved
+            && draft
+                .attestation
+                .as_ref()
+                .is_some_and(|a| a.verdict.decision == ReviewDecision::Approve);
+
+        // Ensure card exists in chat and reflects latest provider info.
+        if let Some(cid) = target_chat_id {
+            let mut card = self
+                .bot_browser
+                .miniapp_review_cards
+                .get(&draft_id)
+                .map(|(_, c)| c.clone())
+                .unwrap_or_else(|| {
+                    MiniAppReviewAuthCard::from_draft_for_consent(&draft, &provider_info, true)
+                });
+            card.update_provider(&provider_info);
+            card.auto_publish = true;
+            if already_approved {
+                card.apply_progress(
+                    &ReviewProgressEvent::PublishingStarted {
+                        draft_id: draft.draft_id.clone(),
+                    },
+                    is_zh,
+                );
+            } else {
+                card.mark_review_authorized(is_zh);
+            }
+            self.upsert_miniapp_review_auth_card(cid, card, cx);
+        }
+
+        let client = Arc::clone(&self.client);
+        let bridge_opt = self.bot_browser.miniapp_studio_bridge.clone();
+        let tokio_handle = self.client.runtime().handle().clone();
+
+        // Fast-path: already passed Official AI Review & signed attestation; only retry store upload
+        // with ZERO additional AI quota spent!
+        if already_approved {
+            let draft_id_sub = draft.draft_id.clone();
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                let submit_join = tokio_handle
+                    .spawn(async move {
+                        let payload = svc
+                            .get_approved_submission_payload(&draft_id_sub)
+                            .map_err(|e| format!("审核证明校验失败: {e}"))?;
+                        let req = approved_payload_to_submit_request(&payload)?;
+                        let resp = if let Some(ref bridge) = bridge_opt {
+                            MiniAppStudioHostBridge::submit_to_official_store(bridge.as_ref(), &req)
+                                .await?
+                        } else {
+                            client
+                                .submit_fapp_store_submission(&req)
+                                .await
+                                .map_err(|e| format!("提交官方应用商店失败: {e}"))?
+                        };
+                        let next_status = if resp.status.eq_ignore_ascii_case("published") {
+                            SubmissionStatus::Published
+                        } else {
+                            SubmissionStatus::PendingAdminReview
+                        };
+                        let _ = svc.mark_submission_outcome(
+                            &draft_id_sub,
+                            next_status,
+                            Some(resp.audit_id.clone()),
+                            None,
+                        );
+                        Ok::<SubmitStoreAppResponse, String>(resp)
+                    })
+                    .await;
+                let outcome = match submit_join {
+                    Ok(inner) => inner,
+                    Err(e) => Err(format!("上架任务异常中断: {e}")),
+                };
+                let _ = weak.update(app, |shell, cx| {
+                    match outcome {
+                        Ok(resp) => {
+                            shell.handle_miniapp_store_published_in_chat(&resp, cx);
+                            shell.sync_fapp_contributions(cx);
+                            shell.refresh_content_hub_catalog(ContentHubSection::AppStore, cx);
+                        }
+                        Err(err) => {
+                            shell.mark_miniapp_card_failed(
+                                &draft_id,
+                                target_chat_id,
+                                format_review_error_message_friendly(&err),
+                                Some(true),
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        // Full headless review + auto-publish path (requires real local AI provider).
         let driver_res: Result<Arc<dyn fabushi_harness::apps::AppReviewAiDriver>, String> =
             if let Some(ref bridge) = self.bot_browser.miniapp_studio_bridge {
                 bridge.set_current_user_id(self.session_sync.user_id);
@@ -760,41 +875,51 @@ impl AppShell {
                 let info = inspect_review_provider_info(&router);
                 if !info.ready {
                     Err(info.message.unwrap_or_else(|| {
-                        "No configured LLM provider available. Configure an AI provider in Settings first."
-                            .to_string()
+                        "尚未配置可用的本机 AI 模型，请先前往设置配置。".to_string()
                     }))
                 } else {
                     Ok(Arc::new(HermesAppReviewAiDriver::new(router)))
                 }
             } else {
-                Err(
-                    "Local AI assistant is not initialized yet. Configure an AI provider in Settings first."
-                        .to_string(),
-                )
+                Err("本机 AI 助手尚未初始化，请先在设置中配置 AI 模型。".to_string())
             };
 
         let driver = match driver_res {
             Ok(d) => d,
             Err(err) => {
-                self.content_hub.update(cx, |h, hcx| {
-                    h.miniapp_publish_modal.is_reviewing = false;
-                    h.miniapp_publish_modal.error_message = Some(err);
-                    hcx.notify();
-                });
+                self.mark_miniapp_card_failed(
+                    &draft_id,
+                    target_chat_id,
+                    format_review_error_message_friendly(&err),
+                    Some(false),
+                    cx,
+                );
                 return;
             }
         };
 
-        // 2. Record strict single-use value-bound `ApproveOnce` consent for this exact click.
+        // Record strict single-use value-bound `ApproveOnce` consent for this exact user click.
         let consent_session = review_consent_session_id(&draft.draft_id);
+        if let Err(err) = svc.issue_review_consent_request(&consent_session, &draft.draft_id) {
+            self.mark_miniapp_card_failed(
+                &draft_id,
+                target_chat_id,
+                format_review_error_message_friendly(&err.to_string()),
+                Some(false),
+                cx,
+            );
+            return;
+        }
         if let Err(err) =
             svc.confirm_review_consent(&consent_session, &draft.draft_id, &draft.content_sha256)
         {
-            self.content_hub.update(cx, |h, hcx| {
-                h.miniapp_publish_modal.is_reviewing = false;
-                h.miniapp_publish_modal.error_message = Some(err.to_string());
-                hcx.notify();
-            });
+            self.mark_miniapp_card_failed(
+                &draft_id,
+                target_chat_id,
+                format_review_error_message_friendly(&err.to_string()),
+                Some(false),
+                cx,
+            );
             return;
         }
 
@@ -812,39 +937,35 @@ impl AppShell {
             .filter(|&u| u > 0)
             .map(|u| u.to_string())
             .unwrap_or_else(|| "desktop-local".to_string());
-        let client = Arc::clone(&self.client);
-        let bridge_opt = self.bot_browser.miniapp_studio_bridge.clone();
-        let tokio_handle = self.client.runtime().handle().clone();
 
-        self.content_hub.update(cx, |h, hcx| {
-            let m = &mut h.miniapp_publish_modal;
-            m.is_reviewing = true;
-            m.is_submitting_store = false;
-            m.error_message = None;
-            m.last_published = None;
-            m.review_progress_log.push(ReviewProgressEvent::AiReviewStarted {
+        self.handle_miniapp_review_progress_in_chat(
+            target_chat_id,
+            &draft.draft_id,
+            ReviewProgressEvent::AiReviewStarted {
                 rubric_version: OFFICIAL_REVIEW_RUBRIC_VERSION.to_string(),
                 content_sha256: draft.content_sha256.clone(),
-            });
-            hcx.notify();
-        });
+            },
+            cx,
+        );
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let draft_id_inner = draft.draft_id.clone();
             let draft_for_review = draft.clone();
             let svc_review = Arc::clone(&svc);
+            let bridge_progress = bridge_opt.clone();
+            let progress_chat_id = target_chat_id.map(|c| c as i64);
             let review_join = tokio_handle
                 .spawn(async move {
                     let key_store = DeveloperSigningKeyStore::open_default()
-                        .map_err(|e| format!("Developer signing key store unavailable: {e}"))?;
+                        .map_err(|e| format!("开发者签名密钥库不可用: {e}"))?;
                     let dev_key = key_store
                         .load_or_create_signing_key(&uid)
-                        .map_err(|e| format!("Developer Ed25519 signing key unavailable: {e}"))?;
+                        .map_err(|e| format!("无法加载开发者 Ed25519 密钥: {e}"))?;
                     let fapp_bytes: Option<Vec<u8>> =
                         if draft_for_review.distribution_kind == HarnessDistributionKind::FappBundle
                         {
                             let path = draft_for_review.fapp_path.as_ref().ok_or_else(|| {
-                                "Packed .fapp file path missing from draft; re-run Pack & Preflight."
+                                "草稿缺少已打包的 .fapp 文件路径，请让 AI 重新打包预检。"
                                     .to_string()
                             })?;
                             Some(read_bounded_fapp_bytes(path)?)
@@ -852,8 +973,9 @@ impl AppShell {
                             None
                         };
                     let policy = FappVerificationPolicy::default().allow_self_signed_community(true);
+                    let progress_draft_id = draft_id_inner.clone();
                     svc_review
-                        .run_official_review_for_draft(
+                        .run_official_review_for_draft_with_progress(
                             &consent_session,
                             &draft_id_inner,
                             driver.as_ref(),
@@ -862,30 +984,45 @@ impl AppShell {
                             fapp_bytes.as_deref(),
                             Some(&policy),
                             live_inspection.as_ref(),
+                            move |ev| {
+                                if let Some(ref bridge) = bridge_progress {
+                                    MiniAppStudioHostBridge::notify_review_progress_in_chat(
+                                        bridge.as_ref(),
+                                        progress_chat_id,
+                                        &progress_draft_id,
+                                        &ev,
+                                    );
+                                }
+                            },
                         )
                         .await
                         .map_err(|e| e.to_string())
                 })
                 .await;
 
-            let reviewed_res = match review_join {
-                Ok(inner) => inner,
-                Err(e) => Err(format!("Official review task panicked/cancelled: {e}")),
-            };
-
-            let reviewed_draft = match reviewed_res {
-                Ok(d) => d,
-                Err(err) => {
+            let reviewed_draft = match review_join {
+                Ok(Ok(d)) => d,
+                Ok(Err(err)) => {
                     let _ = weak.update(app, |shell, cx| {
-                        shell.content_hub.update(cx, |h, hcx| {
-                            let m = &mut h.miniapp_publish_modal;
-                            m.is_reviewing = false;
-                            m.error_message = Some(err.clone());
-                            m.review_progress_log
-                                .push(ReviewProgressEvent::ReviewFailed { reason: err });
-                            hcx.notify();
-                        });
-                        cx.notify();
+                        shell.mark_miniapp_card_failed(
+                            &draft_id,
+                            target_chat_id,
+                            format_review_error_message_friendly(&err),
+                            Some(false),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                Err(e) => {
+                    let _ = weak.update(app, |shell, cx| {
+                        shell.mark_miniapp_card_failed(
+                            &draft_id,
+                            target_chat_id,
+                            format_review_error_message_friendly(&e.to_string()),
+                            Some(false),
+                            cx,
+                        );
                     });
                     return;
                 }
@@ -896,41 +1033,45 @@ impl AppShell {
                 .as_ref()
                 .is_some_and(|a| a.verdict.decision == ReviewDecision::Approve);
 
-            // Surface 6-Dimension Scorecard immediately on UI thread!
             let _ = weak.update(app, |shell, cx| {
-                let local_drafts = svc.store().list(None).unwrap_or_default();
-                shell.content_hub.update(cx, |h, hcx| {
-                    let m = &mut h.miniapp_publish_modal;
-                    if let Some(ref att) = reviewed_draft.attestation {
-                        m.review_progress_log.push(ReviewProgressEvent::VerdictEnforced {
+                if let Some(ref att) = reviewed_draft.attestation {
+                    shell.handle_miniapp_review_progress_in_chat(
+                        target_chat_id,
+                        &reviewed_draft.draft_id,
+                        ReviewProgressEvent::VerdictEnforced {
                             decision: att.verdict.decision,
                             overall_score: att.verdict.overall_score,
                             blocking_issues: att.verdict.blocking_issues.len(),
-                        });
-                        m.review_progress_log.push(ReviewProgressEvent::AttestationSigned {
+                        },
+                        cx,
+                    );
+                    shell.handle_miniapp_review_progress_in_chat(
+                        target_chat_id,
+                        &reviewed_draft.draft_id,
+                        ReviewProgressEvent::AttestationSigned {
                             publisher_public_key_hex: att.publisher_public_key_hex.clone(),
                             reviewed_at: att.reviewed_at.clone(),
-                        });
-                    }
-                    m.active_draft = Some(reviewed_draft.clone());
-                    m.local_drafts = local_drafts;
-                    if is_approved {
-                        m.is_reviewing = false;
-                        m.is_submitting_store = true;
-                    } else {
-                        m.is_reviewing = false;
-                        m.is_submitting_store = false;
-                    }
-                    hcx.notify();
-                });
-                cx.notify();
+                        },
+                        cx,
+                    );
+                }
+                if is_approved {
+                    shell.handle_miniapp_review_progress_in_chat(
+                        target_chat_id,
+                        &reviewed_draft.draft_id,
+                        ReviewProgressEvent::PublishingStarted {
+                            draft_id: reviewed_draft.draft_id.clone(),
+                        },
+                        cx,
+                    );
+                }
             });
 
             if !is_approved {
                 return;
             }
 
-            // 3. Auto-publish approved payload to Official Fabushi App Store Server!
+            // Auto-publish approved payload to Official Fabushi App Store Server.
             let svc_submit = Arc::clone(&svc);
             let draft_id_sub = reviewed_draft.draft_id.clone();
             let draft_project_dir = reviewed_draft.project_dir.clone();
@@ -938,7 +1079,7 @@ impl AppShell {
                 .spawn(async move {
                     let payload = svc_submit
                         .get_approved_submission_payload(&draft_id_sub)
-                        .map_err(|e| format!("Verification of approved draft failed: {e}"))?;
+                        .map_err(|e| format!("审核证明校验失败: {e}"))?;
                     let mut req = approved_payload_to_submit_request(&payload)?;
                     req.channel = Some(target_channel.as_str().to_string());
                     if req.source_rev_id.is_none() {
@@ -951,7 +1092,7 @@ impl AppShell {
                         let r = client
                             .submit_fapp_store_submission(&req)
                             .await
-                            .map_err(|e| format!("Official App Store submission failed: {e}"))?;
+                            .map_err(|e| format!("提交官方应用商店失败: {e}"))?;
                         if let Some(dir) = draft_project_dir {
                             let slug = r.slug.clone();
                             let ver = r.version.clone();
@@ -984,45 +1125,30 @@ impl AppShell {
 
             let submit_res = match submit_join {
                 Ok(inner) => inner,
-                Err(e) => Err(format!("Store submission task failed: {e}")),
+                Err(e) => Err(format!("上架任务异常中断: {e}")),
             };
 
             let _ = weak.update(app, |shell, cx| {
                 match submit_res {
                     Ok(resp) => {
-                        let is_zh = shell.active_lang_id().starts_with("zh");
-                        let msg = if is_zh {
-                            format!(
-                                "已上架 Fabushi 官方应用商店：{} ({})",
-                                resp.app_id, resp.status
-                            )
-                        } else {
-                            format!(
-                                "Published to Fabushi Official App Store: {} ({})",
-                                resp.app_id, resp.status
-                            )
-                        };
-                        shell.apply_miniapp_store_published_to_modal(resp, cx);
+                        shell.handle_miniapp_store_published_in_chat(&resp, cx);
                         shell.sync_fapp_contributions(cx);
                         shell.refresh_content_hub_catalog(ContentHubSection::AppStore, cx);
-                        shell.show_non_chat_toast(msg, 4_000, cx);
                     }
                     Err(err) => {
                         let _ = svc.mark_submission_outcome(
                             &reviewed_draft.draft_id,
-                            SubmissionStatus::ServerRejected,
+                            SubmissionStatus::ReviewApproved,
                             None,
                             Some(err.clone()),
                         );
-                        let local_drafts = svc.store().list(None).unwrap_or_default();
-                        shell.content_hub.update(cx, |h, hcx| {
-                            let m = &mut h.miniapp_publish_modal;
-                            m.is_reviewing = false;
-                            m.is_submitting_store = false;
-                            m.local_drafts = local_drafts;
-                            m.error_message = Some(err);
-                            hcx.notify();
-                        });
+                        shell.mark_miniapp_card_failed(
+                            &reviewed_draft.draft_id,
+                            target_chat_id,
+                            format_review_error_message_friendly(&err),
+                            Some(true),
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -1031,27 +1157,144 @@ impl AppShell {
         .detach();
     }
 
-    /// Declines a pending Bot-triggered Official AI Review consent request cleanly.
-    pub fn miniapp_studio_decline_bot_consent(&mut self, cx: &mut Context<Self>) {
-        let _ = self.resolve_pending_miniapp_review_consent(false, cx);
-        self.content_hub.update(cx, |h, hcx| {
-            let m = &mut h.miniapp_publish_modal;
-            m.pending_bot_consent_draft_id = None;
-            m.is_reviewing = false;
-            m.status_notice = Some(
-                tr_str(
-                    &h.language_id,
-                    "已取消本次本地 AI 审核，未消耗任何模型额度。",
-                    "Official AI Review declined — zero AI tokens spent.",
-                )
-                .to_string(),
-            );
-            hcx.notify();
+    /// Sends a structured 1-click auto-fix request directly into the card's chat so the Bot fixes
+    /// findings and re-submits without any manual copy/paste or form editing.
+    pub fn handle_miniapp_review_card_ask_bot_fix(
+        &mut self,
+        card_id: String,
+        draft_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let target_chat_id = self
+            .find_miniapp_review_card(&draft_id, &card_id, cx)
+            .map(|(cid, _)| cid)
+            .or_else(|| self.resolve_miniapp_review_target_chat_id(None, cx));
+
+        let prompt = if let Ok(Some(draft)) =
+            self.ensure_miniapp_submission_service().store().get(&draft_id)
+        {
+            build_bot_fix_prompt_for_draft(&draft, is_zh)
+        } else if is_zh {
+            format!("请帮我修复审核草稿 `{draft_id}` 遇到的问题，修复后重新发起官方 AI 审核并上架。")
+        } else {
+            format!(
+                "Please fix the review issues for draft `{draft_id}` and re-run Official AI Review + auto-publish."
+            )
+        };
+
+        self.leave_workspace_modal_panel_for_hub(cx);
+        self.dismiss_transient_popovers_for_hub(cx);
+        if let Some(cid) = target_chat_id {
+            if self.active_panel != ActiveWorkspacePanel::Chats
+                || self.stage.read(cx).active_chat_id != Some(cid)
+            {
+                self.open_or_select_chat(cid, None, true, cx);
+            }
+            self.sync_apple_sidebar_to_active_panel(cx);
+            self.send_rich_text_options(prompt, false, None, cx);
+        } else {
+            self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Routes App Store & Marketplace「+ 发布小程序」/「我的发布」buttons directly into
+    /// the Fabushi Bot chat (zero popup modals!).
+    pub fn miniapp_studio_open_chat_publish_flow(
+        &mut self,
+        initial_tab: MiniAppStudioTab,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlays.is_passcode_locked {
+            return;
+        }
+        let is_zh = self.active_lang_id().starts_with("zh");
+        match initial_tab {
+            MiniAppStudioTab::MySubmissions => {
+                let prompt = default_bot_my_submissions_prompt(is_zh);
+                self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), true, cx);
+            }
+            MiniAppStudioTab::FappPackage => {
+                let prompt = default_bot_cocreate_prompt(is_zh);
+                self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), false, cx);
+            }
+            MiniAppStudioTab::Website => {
+                let prompt = default_bot_publish_prompt(is_zh);
+                self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), false, cx);
+                let hint = if is_zh {
+                    "在聊天中输入网址或想法，AI 将全程帮你完成打包、审核与上架"
+                } else {
+                    "Send a website URL or app idea in chat — AI handles preflight, review & publishing"
+                };
+                self.show_non_chat_toast(hint.to_string(), 3_400, cx);
+            }
+        }
+    }
+
+    /// Switches to the primary Fabushi Bot chat and either sends `prompt` immediately (`auto_send`)
+    /// or pre-fills & focuses the composer for 1-step conversational publishing.
+    pub fn miniapp_studio_open_bot_chat_with_prompt(
+        &mut self,
+        prompt: Option<String>,
+        auto_send: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let text = prompt.unwrap_or_else(|| default_bot_publish_prompt(is_zh));
+        self.leave_workspace_modal_panel_for_hub(cx);
+        self.dismiss_transient_popovers_for_hub(cx);
+
+        let target_chat_id = self.resolve_primary_fabushi_bot_chat_id(cx);
+        if let Some(cid) = target_chat_id {
+            self.open_or_select_chat(cid, None, true, cx);
+            self.sync_apple_sidebar_to_active_panel(cx);
+            if auto_send {
+                self.send_rich_text_options(text, false, None, cx);
+                cx.notify();
+                return;
+            }
+        } else {
+            self.active_panel = ActiveWorkspacePanel::Chats;
+            self.sync_nav_rail_destination_silent(NavDestination::Chats, cx);
+            self.sync_apple_sidebar_to_active_panel(cx);
+        }
+
+        let focus_composer = self.can_focus_chat_composer(cx);
+        self.composer.update(cx, |c, ccx| {
+            c.set_text(text);
+            c.sync_autocomplete();
+            c.is_input_focused = focus_composer;
+            ccx.notify();
         });
         cx.notify();
     }
 
-    /// Tab 3: Refreshes both local SQLite drafts and remote `/api/v1/fabushi/apps/submissions/mine`.
+    /// Navigates straight to the App Store catalog and refreshes latest published MiniApps.
+    pub fn miniapp_studio_open_app_store(&mut self, cx: &mut Context<Self>) {
+        self.select_apple_sidebar_section(
+            AppleSidebarSection::from_content_hub_section(ContentHubSection::AppStore),
+            cx,
+        );
+        self.refresh_content_hub_catalog(ContentHubSection::AppStore, cx);
+    }
+
+    /// Navigates directly to Settings -> AI Providers so the user can configure a real model.
+    pub fn miniapp_studio_open_settings_providers(&mut self, cx: &mut Context<Self>) {
+        self.navigate_settings_to(SettingsSectionType::AiProviders, cx);
+    }
+
+    pub fn miniapp_studio_copy_text(&mut self, text: String, label: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let msg = if self.active_lang_id().starts_with("zh") {
+            "已复制到剪贴板".to_string()
+        } else {
+            format!("Copied {label}")
+        };
+        self.show_non_chat_toast(msg, 2_000, cx);
+    }
+
+    /// Refreshes local drafts and authenticated user's Official App Store submissions.
     pub fn miniapp_studio_refresh_submissions(&mut self, cx: &mut Context<Self>) {
         let local_drafts = self
             .ensure_miniapp_submission_service()
@@ -1108,7 +1351,7 @@ impl AppShell {
         .detach();
     }
 
-    /// Tab 3: Unpublishes or republishes an existing store submission owned by the user.
+    /// Unpublishes or republishes an existing store submission owned by the user.
     pub fn miniapp_studio_manage_submission(
         &mut self,
         app_id: String,
@@ -1173,6 +1416,74 @@ impl AppShell {
         .detach();
     }
 
+    /// Launches a newly published Store MiniApp directly into the right-sidebar `SidePanelMiniAppTab`
+    /// (fetches latest catalog item if not yet cached).
+    pub fn miniapp_studio_open_published_app(
+        &mut self,
+        app_id: String,
+        slug: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(item) = self
+            .content_hub
+            .read(cx)
+            .remote_fapp_catalog
+            .iter()
+            .find(|i| i.id == app_id || (!slug.is_empty() && i.slug == slug))
+            .cloned()
+        {
+            self.launch_store_miniapp_item(&item, cx);
+            return;
+        }
+        let host = self.ensure_fapp_host();
+        if host.get_installed(&app_id).is_some() || host.get_hosted_installed(&app_id).is_some() {
+            let _ = self.launch_installed_fapp_offline(&app_id, cx);
+            return;
+        }
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let query = FappCatalogQuery {
+                q: None,
+                category: None,
+                platform: Some(AppPlatform::Desktop),
+                trust_tier: None,
+            };
+            let res = tokio_handle
+                .spawn(async move {
+                    client
+                        .list_fapp_catalog(&query)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = weak.update(app, |shell, cx| {
+                if let Ok(Ok(catalog)) = res {
+                    let found = catalog
+                        .items
+                        .iter()
+                        .find(|i| i.id == app_id || (!slug.is_empty() && i.slug == slug))
+                        .cloned();
+                    shell.content_hub.update(cx, |h, hcx| {
+                        h.remote_fapp_catalog = catalog.items;
+                        hcx.notify();
+                    });
+                    if let Some(item) = found {
+                        shell.launch_store_miniapp_item(&item, cx);
+                    } else {
+                        shell.show_toast(
+                            format!("应用 {app_id} 尚未在公开商店目录中就绪"),
+                            3_500,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Reports a published Store MiniApp (`POST /api/v1/fabushi/apps/{app_id}/report`).
     pub fn miniapp_studio_report_app(
         &mut self,
@@ -1184,7 +1495,9 @@ impl AppShell {
         let tokio_handle = self.client.runtime().handle().clone();
         let req = ReportAppRequest {
             reason: "user_reported_from_app_store".to_string(),
-            detail: Some(format!("Reported `{name}` (`{app_id}`) from Desktop App Store")),
+            detail: Some(format!(
+                "Reported `{name}` (`{app_id}`) from Desktop App Store"
+            )),
         };
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let res = tokio_handle
@@ -1222,143 +1535,61 @@ impl AppShell {
         .detach();
     }
 
-    /// Closes the studio modal and switches to the user's Fabushi Bot chat with a pre-filled
-    /// composer prompt (for 1-click「和 Bot 共创小程序」or「发给 Bot 自动修复」).
-    pub fn miniapp_studio_open_bot_chat_with_prompt(
-        &mut self,
-        prompt: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let is_zh = self.active_lang_id().starts_with("zh");
-        let text = prompt.unwrap_or_else(|| default_bot_cocreate_prompt(is_zh));
-        self.close_miniapp_publish_modal(cx);
-        self.leave_workspace_modal_panel_for_hub(cx);
-        self.dismiss_transient_popovers_for_hub(cx);
-
-        // Locate primary Fabushi Bot DM chat (preferring OFFICIAL_DEFAULT_BOT_USER_ID or any owned Fabushi Bot).
-        let default_bot_uid = OFFICIAL_DEFAULT_BOT_USER_ID as u64;
-        let target_chat_id = self
-            .miniapps
-            .fabushi_bots
-            .iter()
-            .find(|b| b.bot_user_id == OFFICIAL_DEFAULT_BOT_USER_ID)
-            .and_then(|b| b.companion_chat_id.filter(|&c| c > 0).map(|c| c as u64))
-            .or_else(|| {
-                self.session_sync
-                    .rich_chats_by_id
-                    .values()
-                    .find(|rc| {
-                        !rc.is_group
-                            && !rc.is_channel
-                            && !matches!(rc.chat_type, 1 | 2 | 3)
-                            && rc.peer_user_id == Some(default_bot_uid)
-                    })
-                    .filter(|rc| rc.chat_id > 0)
-                    .map(|rc| rc.chat_id as u64)
-            })
-            .or_else(|| {
-                self.miniapps
-                    .fabushi_bots
-                    .iter()
-                    .find_map(|b| b.companion_chat_id.filter(|&c| c > 0).map(|c| c as u64))
-            });
-
-        if let Some(cid) = target_chat_id {
-            self.open_or_select_chat(cid, None, true, cx);
-        } else {
-            self.active_panel = ActiveWorkspacePanel::Chats;
-            self.sync_nav_rail_destination_silent(NavDestination::Chats, cx);
+    fn find_miniapp_review_card(
+        &self,
+        draft_id: &str,
+        card_id: &str,
+        cx: &gpui::App,
+    ) -> Option<(u64, MiniAppReviewAuthCard)> {
+        if let Some(entry) = self.bot_browser.miniapp_review_cards.get(draft_id) {
+            return Some(entry.clone());
         }
-        self.sync_apple_sidebar_to_active_panel(cx);
-        let focus_composer = self.can_focus_chat_composer(cx);
-        self.composer.update(cx, |c, ccx| {
-            c.set_text(text);
-            c.sync_autocomplete();
-            c.is_input_focused = focus_composer;
-            ccx.notify();
-        });
-        cx.notify();
-    }
-
-    /// Closes the studio modal and navigates directly to Settings -> AI Providers.
-    pub fn miniapp_studio_open_settings_providers(&mut self, cx: &mut Context<Self>) {
-        self.close_miniapp_publish_modal(cx);
-        self.navigate_settings_to(SettingsSectionType::AiProviders, cx);
-    }
-
-    /// Copies text (e.g. `fabushi://apps/<slug>` deep link) to clipboard with toast confirmation.
-    pub fn miniapp_studio_copy_text(&mut self, text: String, label: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        let msg = if self.active_lang_id().starts_with("zh") {
-            "已复制到剪贴板".to_string()
-        } else {
-            format!("Copied {label}")
-        };
-        self.show_non_chat_toast(msg, 2_000, cx);
-    }
-
-    /// Launches a newly published or My-Submissions Store MiniApp directly into the right-sidebar
-    /// `SidePanelMiniAppTab` (fetches latest catalog item if not yet cached).
-    pub fn miniapp_studio_open_published_app(
-        &mut self,
-        app_id: String,
-        slug: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_miniapp_publish_modal(cx);
-        if let Some(item) = self
-            .content_hub
-            .read(cx)
-            .remote_fapp_catalog
-            .iter()
-            .find(|i| i.id == app_id || (!slug.is_empty() && i.slug == slug))
-            .cloned()
+        let (cid, msg) = self.stage.read(cx).find_bot_assist_card_message(None, card_id)?;
+        if let crate::views::stage::cards::MessageContent::LocalBotAssistCard(ref model) =
+            msg.content
         {
-            self.launch_store_miniapp_item(&item, cx);
-            return;
+            if let Some(BotAssistCard::MiniAppReviewAuth(ref card)) = model.subagent_card {
+                return Some((cid, card.clone()));
+            }
         }
-        let host = self.ensure_fapp_host();
-        if host.get_installed(&app_id).is_some() || host.get_hosted_installed(&app_id).is_some() {
-            let _ = self.launch_installed_fapp_offline(&app_id, cx);
+        None
+    }
+
+    fn mark_miniapp_card_failed(
+        &mut self,
+        draft_id: &str,
+        chat_id_hint: Option<u64>,
+        friendly_error: String,
+        approved_awaiting_upload: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let provider_info = self.resolve_miniapp_review_provider_info();
+        let card_id = MiniAppReviewAuthCard::card_id_for_draft(draft_id);
+        let existing = self.find_miniapp_review_card(draft_id, &card_id, cx);
+        let Some((cid, mut card)) = existing.or_else(|| {
+            let cid = self.resolve_miniapp_review_target_chat_id(chat_id_hint, cx)?;
+            let draft = self
+                .ensure_miniapp_submission_service()
+                .store()
+                .get(draft_id)
+                .ok()
+                .flatten()?;
+            Some((
+                cid,
+                MiniAppReviewAuthCard::from_draft_for_consent(&draft, &provider_info, true),
+            ))
+        }) else {
+            self.show_non_chat_toast(friendly_error, 4_000, cx);
             return;
+        };
+        card.update_provider(&provider_info);
+        card.phase = MiniAppReviewCardPhase::Failed;
+        card.is_publishing_step = false;
+        card.error_message = Some(friendly_error);
+        if let Some(flag) = approved_awaiting_upload {
+            card.approved_awaiting_upload = flag;
         }
-        let client = Arc::clone(&self.client);
-        let tokio_handle = self.client.runtime().handle().clone();
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let query = FappCatalogQuery {
-                q: None,
-                category: None,
-                platform: Some(AppPlatform::Desktop),
-                trust_tier: None,
-            };
-            let res = tokio_handle
-                .spawn(async move { client.list_fapp_catalog(&query).await.map_err(|e| e.to_string()) })
-                .await;
-            let _ = weak.update(app, |shell, cx| {
-                if let Ok(Ok(catalog)) = res {
-                    let found = catalog
-                        .items
-                        .iter()
-                        .find(|i| i.id == app_id || (!slug.is_empty() && i.slug == slug))
-                        .cloned();
-                    shell.content_hub.update(cx, |h, hcx| {
-                        h.remote_fapp_catalog = catalog.items;
-                        hcx.notify();
-                    });
-                    if let Some(item) = found {
-                        shell.launch_store_miniapp_item(&item, cx);
-                    } else {
-                        shell.show_toast(
-                            format!("应用 {app_id} 尚未在公开商店目录中就绪"),
-                            3_500,
-                            cx,
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.upsert_miniapp_review_auth_card(cid, card, cx);
     }
 
     /// Tab 3:「继续和 Bot 修改」— verifies `~/.fabushi/miniapp-studio/<slug>`, auto-pulls from
@@ -1387,7 +1618,7 @@ impl AppShell {
                 false,
                 is_zh,
             );
-            self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), cx);
+            self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), false, cx);
             return;
         }
 
@@ -1404,7 +1635,7 @@ impl AppShell {
                 false,
                 is_zh,
             );
-            self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), cx);
+            self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), false, cx);
             return;
         }
 
@@ -1464,7 +1695,7 @@ impl AppShell {
                             true,
                             is_zh,
                         );
-                        shell.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), cx);
+                        shell.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), false, cx);
                     }
                     Err(err) => {
                         shell.content_hub.update(cx, |h, hcx| {
@@ -2368,7 +2599,7 @@ impl AppShell {
                             &dir_str,
                             is_zh,
                         );
-                        shell.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), cx);
+                        shell.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), false, cx);
                     }
                     Err(err) => {
                         shell.show_non_chat_toast(format!("Fork 改造失败: {err}"), 4_500, cx);

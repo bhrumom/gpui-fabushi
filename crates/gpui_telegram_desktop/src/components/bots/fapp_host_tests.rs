@@ -2531,12 +2531,18 @@ fn desktop_miniapp_studio_bridge_enforces_explicit_consent_and_live_preview_inst
                 draft_id,
                 draft,
                 provider,
+                chat_id,
+                auto_publish,
                 reply,
             } => {
+                assert_eq!(chat_id, None);
+                assert!(!auto_publish);
                 let pending = PendingMiniAppReviewConsent {
                     draft_id,
                     draft,
                     provider,
+                    chat_id,
+                    auto_publish,
                     reply,
                 };
                 assert!(pending.resolve(false));
@@ -2548,15 +2554,26 @@ fn desktop_miniapp_studio_bridge_enforces_explicit_consent_and_live_preview_inst
     assert!(!declined.0);
     let mut event_rx = declined.1;
 
-    // 2b. Approving consent records value-bound ApproveOnce under review_consent_session_id(&draft_id).
+    // 2b. Approving chat-routed consent propagates chat_id + auto_publish and records strictly ONE
+    //     value-bound ApproveOnce under review_consent_session_id(&draft_id).
     let bridge_approve = Arc::clone(&bridge);
     let bridge_ui = Arc::clone(&bridge);
     let draft_approve = draft.clone();
     let provider_approve = provider_info.clone();
     let (approved, mut event_rx) = rt.block_on(async move {
         let task = tokio::spawn(async move {
+            let consent_ctx = gpui_telegram_agent::hermes::ReviewConsentContext {
+                chat_id: Some(777),
+                bot_id: Some(42),
+                session_id: "sess-chat-777".to_string(),
+                auto_publish: true,
+            };
             bridge_approve
-                .request_user_review_consent(&draft_approve, &provider_approve)
+                .request_user_review_consent_in_chat(
+                    &draft_approve,
+                    &provider_approve,
+                    &consent_ctx,
+                )
                 .await
         });
         let ev = event_rx.recv().await.expect("ConsentRequested event");
@@ -2565,12 +2582,18 @@ fn desktop_miniapp_studio_bridge_enforces_explicit_consent_and_live_preview_inst
                 draft_id,
                 draft,
                 provider,
+                chat_id,
+                auto_publish,
                 reply,
             } => {
+                assert_eq!(chat_id, Some(777));
+                assert!(auto_publish);
                 let pending = PendingMiniAppReviewConsent {
                     draft_id,
                     draft,
                     provider,
+                    chat_id,
+                    auto_publish,
                     reply,
                 };
                 assert!(
@@ -2584,6 +2607,24 @@ fn desktop_miniapp_studio_bridge_enforces_explicit_consent_and_live_preview_inst
         (task.await.expect("join").expect("consent result"), event_rx)
     });
     assert!(approved);
+    bridge.notify_review_progress_in_chat(
+        Some(777),
+        &draft.draft_id,
+        &fabushi_harness::apps::ReviewProgressEvent::PublishingStarted {
+            draft_id: draft.draft_id.clone(),
+        },
+    );
+    let prog_ev = event_rx
+        .try_recv()
+        .expect("ReviewProgress event must be emitted");
+    assert!(matches!(
+        prog_ev,
+        DesktopMiniAppStudioEvent::ReviewProgress {
+            chat_id: Some(777),
+            ref draft_id,
+            event: fabushi_harness::apps::ReviewProgressEvent::PublishingStarted { .. },
+        } if draft_id == &draft.draft_id
+    ));
     let consent_args = json!({
         "draftId": draft.draft_id,
         "contentSha256": draft.content_sha256,
@@ -2608,6 +2649,34 @@ fn desktop_miniapp_studio_bridge_enforces_explicit_consent_and_live_preview_inst
     assert!(
         matches!(second_check, ApprovalCheckResult::RequiresApproval { .. }),
         "single human click must grant strictly ONE ApproveOnce token (never double-grant)"
+    );
+
+    // 2c. Expired/closed oneshot consent returns Ok(false) WITHOUT leaking any ApproveOnce entry.
+    let (expired_tx, expired_rx) = tokio::sync::oneshot::channel::<bool>();
+    drop(expired_rx);
+    let expired_pending = PendingMiniAppReviewConsent {
+        draft_id: draft.draft_id.clone(),
+        draft: draft.clone(),
+        provider: provider_info.clone(),
+        chat_id: Some(777),
+        auto_publish: true,
+        reply: Arc::new(parking_lot::Mutex::new(Some(expired_tx))),
+    };
+    assert!(
+        !bridge
+            .confirm_and_resolve_consent(&expired_pending, true)
+            .expect("closed oneshot must return Ok(false)"),
+        "expired/closed oneshot must return Ok(false)"
+    );
+    let expired_check = approvals.check_and_consume(
+        &review_consent_session_id(&draft.draft_id),
+        fabushi_harness::apps::REVIEW_CONSENT_TOOL_NAME,
+        &consent_args,
+        None,
+    );
+    assert!(
+        matches!(expired_check, ApprovalCheckResult::RequiresApproval { .. }),
+        "expired oneshot must NEVER record a stray ApproveOnce token"
     );
 
     // 3. `preview_install_fapp_project`: scaffold -> pack LocalDev -> install preview -> emit PreviewLaunched!
@@ -2652,13 +2721,21 @@ fn desktop_miniapp_studio_bridge_enforces_explicit_consent_and_live_preview_inst
 }
 
 #[test]
-fn fapp_miniapp_publish_studio_modal_state_and_scanner() {
+fn fapp_miniapp_chat_inline_review_card_and_studio_helpers() {
+    use crate::views::app_shell::shell_truth::decode_persisted_local_chat_messages;
     use crate::views::content_hub::miniapp_publish_modal::{
-        MiniAppPublishField, MiniAppPublishModalState, MiniAppStudioTab,
-        build_bot_fix_prompt_for_draft, scan_studio_projects_in_dir,
+        build_bot_fix_prompt_for_draft, default_bot_cocreate_prompt,
+        default_bot_my_submissions_prompt, default_bot_publish_prompt,
+        scan_studio_projects_in_dir,
+    };
+    use crate::views::stage::cards::{
+        BOT_ASSIST_LOCAL_MSG_ID_BASE, BotAssistCard, BotAssistCardModel, DeliveryStatus,
+        MessageContent, MessageDirection, MessageItemModel, MiniAppReviewAuthCard,
+        MiniAppReviewCardPhase,
     };
     use fabushi_harness::apps::{
-        MiniAppScaffoldRequest, MiniAppTemplateKind, SubmissionService, scaffold_miniapp_project,
+        MiniAppScaffoldRequest, MiniAppTemplateKind, ReviewDecision, ReviewProgressEvent,
+        SubmissionService, scaffold_miniapp_project,
     };
     use fabushi_harness::security::approval::ApprovalLedger;
     use fabushi_harness::storage::FabushiStateDb;
@@ -2683,31 +2760,17 @@ fn fapp_miniapp_publish_studio_modal_state_and_scanner() {
     )
     .expect("scaffold project");
 
-    // 1. Scanner discovers scaffolded project with manifest metadata.
+    // 1. Scanner discovers scaffolded project with manifest metadata & chat starter prompts work.
     let scanned = scan_studio_projects_in_dir(&studio_root);
     assert_eq!(scanned.len(), 1);
     assert_eq!(scanned[0].folder_name, "dharma-notes");
     assert_eq!(scanned[0].display_name, "Dharma Notes");
     assert_eq!(scanned[0].path, scaffolded.project_dir.to_string_lossy());
+    assert!(!default_bot_publish_prompt(true).is_empty());
+    assert!(!default_bot_my_submissions_prompt(true).is_empty());
+    assert!(!default_bot_cocreate_prompt(false).is_empty());
 
-    // 2. Modal IME/text/tab field navigation & website metadata overrides.
-    let mut modal = MiniAppPublishModalState::default();
-    modal.open(MiniAppStudioTab::Website);
-    assert!(modal.is_open);
-    assert_eq!(modal.focused_field, Some(MiniAppPublishField::WebsiteUrl));
-    assert!(modal.insert_text("https://sarvakosa.com"));
-    assert_eq!(modal.website_url.text, "https://sarvakosa.com");
-    modal.set_ime_preedit(Some("佛"));
-    assert!(modal.has_any_preedit());
-    modal.clear_all_preedits();
-    assert!(!modal.has_any_preedit());
-    assert!(modal.handle_non_char_key("tab", false, false));
-    assert_eq!(modal.focused_field, Some(MiniAppPublishField::SiteName));
-    assert!(modal.insert_text("Sarvakosa Dictionary"));
-    let overrides = modal.build_website_overrides();
-    assert_eq!(overrides.name.as_deref(), Some("Sarvakosa Dictionary"));
-
-    // 3. Bot consent modal opening pre-fills draft & provider info cleanly.
+    // 2. Inline chat MiniAppReviewAuthCard lifecycle: AwaitingConsent -> Reviewing -> Published.
     let (state_db, _) =
         FabushiStateDb::open_with_recovery(tmp.path().join("fabushi_state.db")).expect("state db");
     let approvals = Arc::new(ApprovalLedger::new());
@@ -2716,21 +2779,169 @@ fn fapp_miniapp_publish_studio_modal_state_and_scanner() {
     let draft = svc
         .prepare_website_draft(&report, None)
         .expect("prepare website draft");
-    modal.open_for_bot_consent(
-        draft.clone(),
-        ReviewQuotaProviderInfo {
-            provider_name: "openai".to_string(),
-            model_id: "gpt-4o-mini".to_string(),
-            ready: true,
-            message: None,
-        },
-    );
-    assert_eq!(modal.active_tab, MiniAppStudioTab::Website);
+    let provider = ReviewQuotaProviderInfo {
+        provider_name: "openai".to_string(),
+        model_id: "gpt-4o-mini".to_string(),
+        ready: true,
+        message: None,
+    };
+
+    let mut card = MiniAppReviewAuthCard::from_draft_for_consent(&draft, &provider, true);
+    assert_eq!(card.phase, MiniAppReviewCardPhase::AwaitingConsent);
     assert_eq!(
-        modal.pending_bot_consent_draft_id.as_deref(),
-        Some(draft.draft_id.as_str())
+        card.card_id,
+        MiniAppReviewAuthCard::card_id_for_draft(&draft.draft_id)
     );
-    assert!(modal.provider_info.as_ref().is_some_and(|p| p.ready));
+    assert!(card.preflight_passed);
+    assert!(card.provider_ready);
+    assert!(card.auto_publish);
+    assert!(card.estimated_height() >= 200.0);
+
+    card.mark_review_authorized(true);
+    assert_eq!(card.phase, MiniAppReviewCardPhase::Reviewing);
+
+    card.apply_progress(
+        &ReviewProgressEvent::RepairRetryStarted {
+            attempt: 1,
+            reason: "format normalization".to_string(),
+        },
+        true,
+    );
+    assert_eq!(card.phase, MiniAppReviewCardPhase::Reviewing);
+    assert!(card.live_step_label.contains("1"));
+
+    for dim in [
+        "securityMalware",
+        "privacyPermissions",
+        "contentLegalSafety",
+        "functionalityRenderability",
+        "metadataStoreQuality",
+        "urlWebSafety",
+    ] {
+        card.apply_progress(
+            &ReviewProgressEvent::DimensionEvaluated {
+                dimension: dim.to_string(),
+                score: 92,
+            },
+            true,
+        );
+    }
+    assert_eq!(card.dimensions_completed, 6);
+
+    card.apply_progress(
+        &ReviewProgressEvent::VerdictEnforced {
+            decision: ReviewDecision::Approve,
+            overall_score: 92,
+            blocking_issues: 0,
+        },
+        true,
+    );
+    assert_eq!(card.overall_score, Some(92));
+
+    card.apply_progress(
+        &ReviewProgressEvent::PublishingStarted {
+            draft_id: draft.draft_id.clone(),
+        },
+        true,
+    );
+    assert!(card.is_publishing_step);
+    assert!(card.approved_awaiting_upload);
+
+    // 2b. Restart recovery: persisting a mid-flight Reviewing card with approved_awaiting_upload
+    //     must reload as retryable Failed while preserving approved_awaiting_upload (0-token retry).
+    let inflight_msg = MessageItemModel {
+        id: BOT_ASSIST_LOCAL_MSG_ID_BASE + 42,
+        sender_id: 0,
+        sender_name: "Fabushi 官方审核".to_string(),
+        avatar_initials: "🛡️".to_string(),
+        avatar_color: 0x10B981,
+        direction: MessageDirection::Incoming,
+        timestamp: "12:00".to_string(),
+        delivery_status: DeliveryStatus::Read,
+        reply_to: None,
+        reactions: Vec::new(),
+        content: MessageContent::LocalBotAssistCard(BotAssistCardModel::from_subagent_card(
+            BotAssistCard::MiniAppReviewAuth(card.clone()),
+        )),
+        bot_keyboard: None,
+        is_pinned: false,
+    };
+    let persisted = gpui_telegram_client::cache::PersistedLocalChatMessage {
+        chat_id: 777,
+        local_msg_id: inflight_msg.id,
+        anchor_remote_msg_id: 100,
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_000,
+        payload_json: serde_json::to_string(&inflight_msg).expect("serialize inflight card"),
+    };
+    let (decoded_msgs, _) = decode_persisted_local_chat_messages(&[persisted]);
+    assert_eq!(decoded_msgs.len(), 1);
+    match &decoded_msgs[0].content {
+        MessageContent::LocalBotAssistCard(model) => match model.subagent_card.as_ref() {
+            Some(BotAssistCard::MiniAppReviewAuth(recovered)) => {
+                assert_eq!(recovered.phase, MiniAppReviewCardPhase::Failed);
+                assert!(!recovered.is_publishing_step);
+                assert!(recovered.approved_awaiting_upload);
+                assert_eq!(recovered.status(), bot_browser::AssistCardStatus::Denied);
+                assert!(recovered.error_message.as_deref().is_some_and(|s| s.contains("重启")));
+            }
+            other => panic!("expected recovered MiniAppReviewAuth card, got {other:?}"),
+        },
+        other => panic!("expected LocalBotAssistCard, got {other:?}"),
+    }
+
+    card.apply_progress(
+        &ReviewProgressEvent::Published {
+            app_id: draft.app_id.clone(),
+            slug: draft.slug.clone(),
+            status: "published".to_string(),
+            deep_link: Some(format!("fabushi://apps/{}", draft.slug)),
+            review_score: Some(92),
+        },
+        true,
+    );
+    assert_eq!(card.phase, MiniAppReviewCardPhase::Published);
+    assert!(!card.approved_awaiting_upload);
+    assert_eq!(card.store_status.as_deref(), Some("published"));
+    assert_eq!(
+        card.deep_link.as_deref(),
+        Some(format!("fabushi://apps/{}", draft.slug).as_str())
+    );
+
+    // BotAssistCardModel roundtrip keeps card_id and target display intact.
+    let wrapped = BotAssistCardModel::from_subagent_card(BotAssistCard::MiniAppReviewAuth(
+        card.clone(),
+    ));
+    assert_eq!(wrapped.card_id(), card.card_id);
+    assert_eq!(wrapped.status(), bot_browser::AssistCardStatus::Completed);
+
+    // 3. Raw serde ReviewFailed errors are humanized (never leak raw serde line/col details),
+    //    and declined consent transitions cleanly to Cancelled.
+    let mut err_card = MiniAppReviewAuthCard::from_draft_for_consent(&draft, &provider, true);
+    err_card.apply_progress(
+        &ReviewProgressEvent::ReviewFailed {
+            reason: "invalid type: string \"Stage-1 preflight passed\", expected struct ReviewIssue at line 1 column 42"
+                .to_string(),
+        },
+        true,
+    );
+    assert_eq!(err_card.phase, MiniAppReviewCardPhase::Failed);
+    assert_eq!(err_card.status(), bot_browser::AssistCardStatus::Denied);
+    let msg = err_card.error_message.as_deref().unwrap_or("");
+    assert!(!msg.is_empty());
+    assert!(
+        !msg.contains("expected struct ReviewIssue"),
+        "inline chat card must never surface raw serde error strings: {msg}"
+    );
+
+    let mut cancel_card = MiniAppReviewAuthCard::from_draft_for_consent(&draft, &provider, true);
+    cancel_card.apply_progress(
+        &ReviewProgressEvent::ReviewFailed {
+            reason: "User declined confirming local AI quota".to_string(),
+        },
+        true,
+    );
+    assert_eq!(cancel_card.phase, MiniAppReviewCardPhase::Cancelled);
 
     let fix_prompt = build_bot_fix_prompt_for_draft(&draft, true);
     assert!(fix_prompt.contains(&draft.app_id));

@@ -318,6 +318,7 @@ impl RowHeightCache {
                             }
                             _ => 118.0,
                         },
+                        BotAssistCard::MiniAppReviewAuth(card) => card.estimated_height(),
                     }
                 } else {
                     match &card.payload {
@@ -3438,6 +3439,9 @@ impl ConversationStage {
             let MessageContent::LocalBotAssistCard(card) = &m.content else {
                 return None;
             };
+            if card.subagent_card.is_some() {
+                return None;
+            }
             let bot_browser::AssistCardPayload::BrowserLivePreview {
                 card_id,
                 session_id: sid,

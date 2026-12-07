@@ -1856,7 +1856,12 @@ fn message_content_preview(content: &MessageContent) -> String {
         MessageContent::Invoice { title, .. } => title.clone(),
         MessageContent::BotKeyboard { .. } => "Keyboard".to_string(),
         MessageContent::GenerativeCard(card) => card.title.clone(),
-        MessageContent::LocalBotAssistCard(_) => "[安全存储卡片]".to_string(),
+        MessageContent::LocalBotAssistCard(card) => match card.subagent_card.as_ref() {
+            Some(crate::views::stage::cards::BotAssistCard::MiniAppReviewAuth(review)) => {
+                format!("[小程序审核 · {}]", review.app_name)
+            }
+            _ => "[安全存储卡片]".to_string(),
+        },
         MessageContent::AgentPlanCard(plan) => plan.summary_text(true),
         MessageContent::ContextCompactionMarker(marker) => marker.summary_text(true),
         MessageContent::Document {
@@ -1993,13 +1998,31 @@ pub fn decode_persisted_local_chat_messages(
     let mut models = Vec::with_capacity(entries.len());
     let mut anchors = Vec::with_capacity(entries.len());
     for entry in entries {
-        if let Ok(model) = serde_json::from_str::<MessageItemModel>(&entry.payload_json) {
+        if let Ok(mut model) = serde_json::from_str::<MessageItemModel>(&entry.payload_json) {
             if matches!(
                 &model.content,
                 MessageContent::ContextCompactionMarker(marker)
                     if marker.status == gpui_telegram_agent::ContextCompactionStatus::Running
             ) {
                 continue;
+            }
+            if let MessageContent::LocalBotAssistCard(ref mut card) = model.content {
+                if let Some(crate::views::stage::cards::BotAssistCard::MiniAppReviewAuth(
+                    ref mut review,
+                )) = card.subagent_card
+                {
+                    if review.phase
+                        == crate::views::stage::cards::MiniAppReviewCardPhase::Reviewing
+                    {
+                        review.phase = crate::views::stage::cards::MiniAppReviewCardPhase::Failed;
+                        review.is_publishing_step = false;
+                        let msg =
+                            "上次审核或上架任务因应用重启中断，请点击重试继续。".to_string();
+                        review.error_message = Some(msg.clone());
+                        card.payload
+                            .set_status(bot_browser::AssistCardStatus::Denied, Some(msg));
+                    }
+                }
             }
             if model.is_local_only() {
                 anchors.push((model.id, entry.anchor_remote_msg_id, entry.created_at_ms));

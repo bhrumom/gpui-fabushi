@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 
 use url::Url;
 
-use super::web_inspect::{WEB_INSPECT_MAX_RAW_SNIPPET_BYTES, contains_bidi_or_invisible_control};
+use super::web_inspect::{
+    WEB_INSPECT_MAX_RAW_SNIPPET_BYTES, WebsiteInspectionReport, WebsiteRenderArchitecture,
+    WebsiteRenderSignals, contains_bidi_or_invisible_control,
+};
 use crate::atomic_io::truncate_utf8_bytes;
 
 pub(super) fn resolve_safe_public_https_asset(base: &Url, raw: &str) -> Option<String> {
@@ -255,8 +258,70 @@ pub(super) fn extract_head_and_scripts_snippet(html: &str) -> (usize, Vec<String
         pos = close_end;
     }
 
+    append_spa_mount_and_noscript_markers(html, &lower, &mut snippet);
+
     let bounded = truncate_utf8_bytes(&snippet, WEB_INSPECT_MAX_RAW_SNIPPET_BYTES).to_string();
     (inline_count, external_srcs, bounded)
+}
+
+fn append_spa_mount_and_noscript_markers(html: &str, lower: &str, snippet: &mut String) {
+    const SPA_MOUNT_PATTERNS: &[&str] = &[
+        "id=\"root\"",
+        "id='root'",
+        "id=\"app\"",
+        "id='app'",
+        "id=\"__next\"",
+        "id='__next'",
+        "id=\"__nuxt\"",
+        "id='__nuxt'",
+        "id=\"svelte\"",
+        "id='svelte'",
+        "id=\"___gatsby\"",
+        "id='___gatsby'",
+        "data-reactroot",
+        "ng-version=",
+        "ng-app",
+    ];
+    let snippet_lower = snippet.to_ascii_lowercase();
+    let mut added_mounts = 0usize;
+    for pat in SPA_MOUNT_PATTERNS {
+        if added_mounts >= 4 || snippet.len() >= WEB_INSPECT_MAX_RAW_SNIPPET_BYTES {
+            break;
+        }
+        if snippet_lower.contains(pat) {
+            continue;
+        }
+        if let Some(hit) = lower.find(pat) {
+            if let Some(open_lt) = lower[..hit].rfind('<') {
+                if let Some(close_rel) = lower[hit..].find('>') {
+                    let tag_end = hit + close_rel + 1;
+                    let tag = &html[open_lt..tag_end];
+                    if tag.len() <= 512 && !snippet.contains(tag) {
+                        let remaining = WEB_INSPECT_MAX_RAW_SNIPPET_BYTES.saturating_sub(snippet.len());
+                        if remaining > 0 {
+                            snippet.push_str(truncate_utf8_bytes(tag, remaining));
+                            snippet.push('\n');
+                            added_mounts += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if snippet.len() < WEB_INSPECT_MAX_RAW_SNIPPET_BYTES && !snippet_lower.contains("<noscript") {
+        if let Some(ns_start) = lower.find("<noscript") {
+            if let Some(ns_close_rel) = lower[ns_start..].find("</noscript>") {
+                let ns_end = ns_start + ns_close_rel + "</noscript>".len();
+                let ns_chunk = truncate_utf8_bytes(&html[ns_start..ns_end], 512);
+                let remaining = WEB_INSPECT_MAX_RAW_SNIPPET_BYTES.saturating_sub(snippet.len());
+                if remaining > 0 {
+                    snippet.push_str(truncate_utf8_bytes(ns_chunk, remaining));
+                    snippet.push('\n');
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn extract_visible_text_excerpt(html: &str, max_bytes: usize) -> String {
@@ -365,3 +430,212 @@ pub(super) fn truncate_chars(input: &str, max_chars: usize) -> String {
         input.chars().take(max_chars).collect()
     }
 }
+
+pub(super) fn analyze_report_render_signals(
+    report: &WebsiteInspectionReport,
+) -> WebsiteRenderSignals {
+    let snippet = &report.raw_head_and_scripts_snippet;
+    let snippet_lower = snippet.to_ascii_lowercase();
+    let text_lower = report.text_excerpt.to_ascii_lowercase();
+    let title_lower = report.title.to_ascii_lowercase();
+    let visible_text_chars = report
+        .text_excerpt
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .count();
+
+    let mut external_script_count = 0usize;
+    let mut inline_script_count = 0usize;
+    let mut module_script_count = 0usize;
+    let mut has_hydration_data = false;
+
+    for tag in iter_opening_tags(snippet, "script") {
+        let script_type = extract_attr(&tag, "type")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let script_id = extract_attr(&tag, "id")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if script_type == "module" {
+            module_script_count += 1;
+        }
+        if matches!(
+            script_type.as_str(),
+            "application/ld+json" | "application/json"
+        ) || matches!(script_id.as_str(), "__next_data__" | "__nuxt_data__")
+        {
+            has_hydration_data = true;
+        }
+        if extract_attr(&tag, "src").is_some_and(|s| !s.is_empty()) {
+            external_script_count += 1;
+        } else if !matches!(
+            script_type.as_str(),
+            "application/ld+json" | "application/json"
+        ) {
+            inline_script_count += 1;
+        }
+    }
+
+    let mut stylesheet_count = 0usize;
+    for tag in iter_opening_tags(snippet, "link") {
+        let Some(rel) = extract_attr(&tag, "rel") else {
+            continue;
+        };
+        let rel_lower = rel.to_ascii_lowercase();
+        let tokens: Vec<&str> = rel_lower.split_whitespace().collect();
+        if tokens.contains(&"stylesheet") {
+            stylesheet_count += 1;
+        }
+        if tokens.contains(&"modulepreload") {
+            module_script_count += 1;
+        }
+    }
+
+    if !has_hydration_data {
+        has_hydration_data = [
+            "__next_data__",
+            "__nuxt__",
+            "__initial_state__",
+            "__remixcontext",
+            "window.__sveltekit",
+        ]
+        .iter()
+        .any(|m| snippet_lower.contains(m));
+    }
+
+    let has_app_mount_root = [
+        "id=\"root\"",
+        "id='root'",
+        "id=\"app\"",
+        "id='app'",
+        "id=\"__next\"",
+        "id='__next'",
+        "id=\"__nuxt\"",
+        "id='__nuxt'",
+        "id=\"svelte\"",
+        "id='svelte'",
+        "id=\"___gatsby\"",
+        "id='___gatsby'",
+        "data-reactroot",
+        "ng-version=",
+        "ng-app",
+        "/_next/static/",
+        "/_nuxt/",
+        "/assets/index-",
+        "/static/js/main.",
+        "/static/js/bundle.",
+    ]
+    .iter()
+    .any(|m| snippet_lower.contains(m));
+
+    let has_noscript_js_notice = snippet_lower.contains("<noscript")
+        && (snippet_lower.contains("javascript")
+            || snippet_lower.contains("enable js")
+            || snippet_lower.contains("启用"));
+
+    let has_loading_shell_text = visible_text_chars < 600
+        && [
+            "loading",
+            "加载中",
+            "正在加载",
+            "initializing",
+            "please wait",
+            "enable javascript",
+        ]
+        .iter()
+        .any(|m| text_lower.contains(m));
+
+    let combined_surface = format!("{title_lower} {text_lower}");
+    let mut parked_indicators = Vec::new();
+    // Explicit parking/marketplace vendor markers always indicate a parked page, even with JS landers.
+    for marker in [
+        "sedoparking",
+        "hugedomains",
+        "afternic",
+        "godaddy.com/domainsearch",
+        "dan.com/buy-domain",
+        "bodis.com",
+    ] {
+        if combined_surface.contains(marker) || snippet_lower.contains(marker) {
+            parked_indicators.push(marker.replace([' ', '/', '.'], "_"));
+        }
+    }
+    // Strong sale/parked/default-server phrases trigger even when JS landers are present,
+    // bounded by visible_text_chars < 600 so long articles mentioning domain sales don't false-positive.
+    if visible_text_chars < 600 {
+        for marker in [
+            "this domain is for sale",
+            "domain is for sale",
+            "buy this domain",
+            "this domain is parked",
+            "domain parked",
+            "welcome to nginx",
+            "apache2 ubuntu default page",
+            "apache2 debian default page",
+        ] {
+            if combined_surface.contains(marker) {
+                parked_indicators.push(marker.replace(' ', "_"));
+            }
+        }
+    }
+    if external_script_count == 0 && module_script_count == 0 && visible_text_chars < 200 {
+        for marker in [
+            "404 not found",
+            "page not found",
+            "under construction",
+            "coming soon",
+            "it works!",
+        ] {
+            if combined_surface.contains(marker) {
+                parked_indicators.push(marker.replace([' ', '!'], "_"));
+            }
+        }
+    }
+
+    let has_pwa_manifest = report.pwa_manifest_url.is_some();
+    let viewport_responsive = report.embeddability.viewport_responsive;
+    let desc_trimmed = report.description.trim();
+    let is_generic_fallback_desc = desc_trimmed.starts_with("Third-party web application hosted at ");
+    let has_og_meta = snippet_lower.contains("og:title")
+        || snippet_lower.contains("og:description")
+        || snippet_lower.contains("og:site_name");
+    let has_rich_metadata = !report.title.trim().is_empty()
+        && ((desc_trimmed.chars().count() >= 10 && !is_generic_fallback_desc)
+            || has_og_meta
+            || has_pwa_manifest);
+
+    let has_spa_bundle = has_app_mount_root
+        || module_script_count > 0
+        || has_hydration_data
+        || has_noscript_js_notice
+        || (external_script_count > 0
+            && (has_loading_shell_text || visible_text_chars < 240));
+
+    let architecture = if !parked_indicators.is_empty() {
+        WebsiteRenderArchitecture::ParkedOrPlaceholder
+    } else if has_spa_bundle {
+        WebsiteRenderArchitecture::SpaClientRendered
+    } else if visible_text_chars < 16 {
+        WebsiteRenderArchitecture::SparseUnbundled
+    } else {
+        WebsiteRenderArchitecture::StaticOrServerRendered
+    };
+
+    WebsiteRenderSignals {
+        architecture,
+        inline_script_count,
+        external_script_count,
+        module_script_count,
+        stylesheet_count,
+        visible_text_chars,
+        has_app_mount_root,
+        has_hydration_data,
+        has_noscript_js_notice,
+        has_loading_shell_text,
+        has_pwa_manifest,
+        viewport_responsive,
+        has_rich_metadata,
+        parked_indicators,
+    }
+}
+

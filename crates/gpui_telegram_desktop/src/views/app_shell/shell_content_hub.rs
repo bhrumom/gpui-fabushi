@@ -1437,22 +1437,39 @@ impl AppShell {
                 );
             }
             ContentHubEvent::OpenMiniAppPublishStudio { initial_tab } => {
-                self.open_miniapp_publish_modal(*initial_tab, cx);
+                self.miniapp_studio_open_chat_publish_flow(*initial_tab, cx);
             }
             ContentHubEvent::CloseMiniAppPublishStudio => {
-                self.close_miniapp_publish_modal(cx);
+                self.content_hub.update(cx, |h, hcx| {
+                    h.miniapp_publish_modal.is_open = false;
+                    h.miniapp_publish_modal.focused_field = None;
+                    h.miniapp_publish_modal.clear_all_preedits();
+                    hcx.notify();
+                });
             }
             ContentHubEvent::MiniAppStudioInspectWebsite { url } => {
-                self.miniapp_studio_inspect_website(url.clone(), cx);
+                let is_zh = self.active_lang_id().starts_with("zh");
+                let prompt = if is_zh {
+                    format!("帮我把网站 {url} 预检、官方 AI 审核并上架到 Fabushi 应用商店")
+                } else {
+                    format!("Inspect, run Official AI Review, and publish {url} to Fabushi App Store")
+                };
+                self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), true, cx);
             }
             ContentHubEvent::MiniAppStudioPrepareWebsiteDraft => {
-                self.miniapp_studio_prepare_website_draft(cx);
+                self.miniapp_studio_open_chat_publish_flow(
+                    crate::views::content_hub::MiniAppStudioTab::Website,
+                    cx,
+                );
             }
             ContentHubEvent::MiniAppStudioScanLocalProjects => {
                 self.miniapp_studio_scan_local_projects(cx);
             }
             ContentHubEvent::MiniAppStudioCoCreateWithBot => {
-                self.miniapp_studio_open_bot_chat_with_prompt(None, cx);
+                self.miniapp_studio_open_chat_publish_flow(
+                    crate::views::content_hub::MiniAppStudioTab::FappPackage,
+                    cx,
+                );
             }
             ContentHubEvent::MiniAppStudioPreviewProject { path } => {
                 self.miniapp_studio_preview_project(path.clone(), cx);
@@ -1461,10 +1478,12 @@ impl AppShell {
                 self.miniapp_studio_prepare_fapp_draft(path.clone(), cx);
             }
             ContentHubEvent::MiniAppStudioConfirmOfficialReview { draft_id } => {
-                self.miniapp_studio_confirm_official_review(draft_id.clone(), cx);
+                self.run_headless_miniapp_review_and_publish(draft_id.clone(), None, cx);
             }
             ContentHubEvent::MiniAppStudioDeclineBotConsent => {
-                self.miniapp_studio_decline_bot_consent(cx);
+                if let Some(pending) = self.bot_browser.miniapp_studio_pending_consent.take() {
+                    let _ = pending.resolve(false);
+                }
             }
             ContentHubEvent::MiniAppStudioRefreshSubmissions => {
                 self.miniapp_studio_refresh_submissions(cx);
@@ -1476,7 +1495,7 @@ impl AppShell {
                 self.miniapp_studio_open_settings_providers(cx);
             }
             ContentHubEvent::MiniAppStudioSendFixToBot { prompt } => {
-                self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt.clone()), cx);
+                self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt.clone()), false, cx);
             }
             ContentHubEvent::MiniAppStudioOpenPublishedApp { app_id, slug } => {
                 self.miniapp_studio_open_published_app(app_id.clone(), slug.clone(), cx);
@@ -1841,9 +1860,7 @@ impl AppShell {
                 self.switch_to_content_hub(*sec, cx);
             }
             ContentHubEvent::FocusInputTaken => {
-                let hub_focus_unoccluded = if self.is_publish_review_modal_active(cx)
-                    || self.is_miniapp_publish_modal_active(cx)
-                {
+                let hub_focus_unoccluded = if self.is_publish_review_modal_active(cx) {
                     self.overlays.computer_overlay.is_none()
                 } else if matches!(self.active_panel, ActiveWorkspacePanel::ContentHub(_)) {
                     self.is_content_hub_input_active(cx)
@@ -3270,9 +3287,8 @@ impl AppShell {
         if self.overlays.computer_overlay.is_some() {
             self.hide_remote_computer(cx);
         }
-        // Z #14: PublishReviewModal & MiniAppPublishModal
+        // Z #14: PublishReviewModal
         self.close_publish_review_modal(cx);
-        self.close_miniapp_publish_modal(cx);
         // Z #13: ModalContainer
         self.community_pending_share = None;
         self.modal_container.update(cx, |m, mcx| {

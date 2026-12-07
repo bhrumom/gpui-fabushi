@@ -36,12 +36,15 @@ pub mod repo_vault;
 pub mod reviewer;
 mod reviewer_diff;
 mod reviewer_keys;
+mod reviewer_parse;
+mod reviewer_prompt;
 pub mod runtime;
 mod runtime_auth_payments;
 mod runtime_handlers;
 mod runtime_types;
 pub mod submission;
 mod submission_scaffold;
+mod submission_store;
 pub mod sync_store;
 pub mod wasm_headless;
 pub mod wasm_host_imports;
@@ -59,6 +62,8 @@ mod tests_auth_payments;
 mod tests_ecosystem;
 #[cfg(test)]
 mod tests_repo;
+#[cfg(test)]
+mod tests_reviewer;
 #[cfg(test)]
 mod tests_security;
 #[cfg(test)]
@@ -129,9 +134,10 @@ pub use reviewer::{
     OFFICIAL_REVIEW_RUBRIC_VERSION, OFFICIAL_REVIEW_SYSTEM_PROMPT, ReviewDecision,
     ReviewDimensionScores, ReviewIssue, ReviewProgressEvent, ReviewTokenUsage, ReviewVerdict,
     ReviewerError, build_diff_aware_review_user_prompt, build_fenced_review_prompt,
-    canonical_attestation_signing_payload, key_id_for_verifying_key,
-    official_rubric_prompt_sha256, parse_and_enforce_verdict, run_official_ai_review_with_diff,
-    run_official_local_ai_review, sign_review_attestation, verify_review_attestation,
+    canonical_attestation_signing_payload, format_review_error_message_friendly,
+    format_reviewer_error_friendly, key_id_for_verifying_key, official_rubric_prompt_sha256,
+    parse_and_enforce_verdict, run_official_ai_review_with_diff, run_official_local_ai_review,
+    run_official_local_ai_review_with_progress, sign_review_attestation, verify_review_attestation,
 };
 pub use runtime::{
     AppActivationSummary, CANONICAL_AUTH_SCOPES, HIGH_RISK_AUTH_SCOPES, HostAuthPaymentDelegate,
@@ -183,8 +189,8 @@ pub use wasm_runtime::{
 pub use web_inspect::{
     NormalizedWebsiteUrl, ParsedHtmlMetadata, WEB_INSPECT_MAX_HTML_BYTES,
     WEB_INSPECT_MAX_MANIFEST_BYTES, WEB_INSPECT_MAX_REDIRECTS, WEB_INSPECT_MAX_TEXT_EXCERPT_BYTES,
-    WEB_INSPECT_TIMEOUT_SECS, WebInspectError, WebsiteInspectionReport,
-    build_hosted_web_manifest_from_metadata, contains_bidi_or_invisible_control,
-    derive_third_party_app_id, inspect_website_url, is_apex_www_counterpart,
-    normalize_public_https_url, parse_html_metadata,
+    WEB_INSPECT_TIMEOUT_SECS, WebInspectError, WebsiteInspectionReport, WebsiteRenderArchitecture,
+    WebsiteRenderSignals, analyze_website_render_signals, build_hosted_web_manifest_from_metadata,
+    contains_bidi_or_invisible_control, derive_third_party_app_id, inspect_website_url,
+    is_apex_www_counterpart, normalize_public_https_url, parse_html_metadata,
 };

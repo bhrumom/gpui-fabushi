@@ -368,8 +368,6 @@ impl AppShell {
         let target = self.resolve_input_target(cx);
         let publish_modal_ime_active = target == ShellInputTarget::PublishReviewModal
             && self.is_publish_review_modal_input_active(cx);
-        let miniapp_publish_modal_ime_active = target == ShellInputTarget::MiniAppPublishModal
-            && self.is_miniapp_publish_modal_input_active(cx);
         let content_hub_ime_active = target == ShellInputTarget::ContentHubInput;
         match key_lower.as_str() {
             "v" => {
@@ -395,11 +393,7 @@ impl AppShell {
                 }
                 return true;
             }
-            "c" if !is_shift
-                && (publish_modal_ime_active
-                    || miniapp_publish_modal_ime_active
-                    || content_hub_ime_active) =>
-            {
+            "c" if !is_shift && (publish_modal_ime_active || content_hub_ime_active) => {
                 let (committed, _) = self.active_text_and_preedit(cx);
                 if !committed.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(committed));
@@ -431,18 +425,10 @@ impl AppShell {
                     return true;
                 }
             }
-            "a" if publish_modal_ime_active
-                || miniapp_publish_modal_ime_active
-                || content_hub_ime_active =>
-            {
+            "a" if publish_modal_ime_active || content_hub_ime_active => {
                 if publish_modal_ime_active {
                     self.content_hub.update(cx, |h, hcx| {
                         let _ = h.publish_modal.select_all_active_field();
-                        hcx.notify();
-                    });
-                } else if miniapp_publish_modal_ime_active {
-                    self.content_hub.update(cx, |h, hcx| {
-                        let _ = h.miniapp_publish_modal.select_all_active_field();
                         hcx.notify();
                     });
                 } else {
@@ -457,7 +443,6 @@ impl AppShell {
             "a" if is_shift
                 && self.is_authenticated
                 && !publish_modal_ime_active
-                && !miniapp_publish_modal_ime_active
                 && !content_hub_ime_active =>
             {
                 self.toggle_auto_accept_shortcut(cx);

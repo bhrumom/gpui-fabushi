@@ -1,19 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Fabushi Official App Store Publishing & Local AI Review Studio Modal (`MiniAppPublishModal`).
+//! Chat-native Fabushi MiniApp Studio prompt builders and local `~/.fabushi/miniapp-studio/*`
+//! project scanner helpers.
 //!
-//! Unified 3-tab Desktop Studio driving dual-track publishing (`hostedUrl` websites and offline
-//! `.fapp` bundles) through the single Layer-1 `SubmissionService` + Official Local AI Reviewer:
-//! - Tab 1: **发布网站** (`Website`) — URL inspection (`inspect_website_url`), editable metadata,
-//!   embeddability & origin facts, Stage-1 Preflight.
-//! - Tab 2: **发布小程序包** (`FappPackage`) — `~/.fabushi/miniapp-studio/*` scanner chips,
-//!   1-click「和 Bot 共创小程序」, custom path input, Live Preview, Pack & Preflight.
-//! - Tab 3: **我的发布** (`MySubmissions`) — local SQLite drafts + remote Store submissions
-//!   (`list_my_fapp_submissions`) with Open / Resume / Unpublish / Republish controls.
-//! - Shared **Official Local AI Review & Consent Panel** — explicit single-use `ApproveOnce`
-//!   user-quota confirmation (`确认使用本人 AI 额度启动官方审核并上架`), live `ReviewProgressEvent`
-//!   feed, 6-Dimension Scorecard, Rejection Recovery (`发给 Bot 自动修复`), and Celebratory
-//!   Published card (`fabushi://apps/<slug>` deep link + 1-click Open).
+//! All MiniApp & hosted-website submission, Stage-1 security preflight, explicit local AI quota
+//! authorization (`BotAssistCard::MiniAppReviewAuth`), Official Local AI Review, and App Store
+//! publishing now execute seamlessly inline inside the chat conversation without popup modals.
 
 use std::fs;
 use std::path::PathBuf;
@@ -47,7 +39,8 @@ use crate::views::content_hub::miniapp_repo_panel::{
 };
 use crate::views::content_hub::{ContentHubEvent, ContentHubWorkspace};
 
-/// Active tab inside [`MiniAppPublishModalState`].
+/// Logical entry intent routed from App Store / Marketplace triggers into Fabushi Bot chat
+/// (and tab discriminator for [`MiniAppPublishModalState`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MiniAppStudioTab {
     #[default]
@@ -109,7 +102,6 @@ impl MiniAppPublishField {
         }
     }
 }
-
 /// One scanned local MiniApp project directory discovered under `~/.fabushi/miniapp-studio/*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalStudioProjectEntry {
@@ -198,29 +190,52 @@ pub fn scan_studio_projects_in_dir(root: &std::path::Path) -> Vec<LocalStudioPro
     found
 }
 
-/// Builds the default conversational prompt pre-filled when the user clicks「和 Bot 共创小程序」.
-pub fn default_bot_cocreate_prompt(is_zh: bool) -> String {
+/// Concise starter prompt pre-filled into the Fabushi Bot chat composer when clicking
+/// `+ 发布小程序` from App Store or Marketplace.
+pub fn default_bot_publish_prompt(is_zh: bool) -> String {
     if is_zh {
-        "帮我共创一个 Fabushi 独立离线小程序（.fapp），先用 miniapp_scaffold_project 在 ~/.fabushi/miniapp-studio/ 下创建项目，完善界面并调用 miniapp_preview_install 在右侧面板实时预览，满意后再执行官方 AI 审核并上架应用商店。我想做的主题是："
+        "帮我发布一个网站或小程序到 Fabushi 应用商店（你直接自动补全信息、完成预检并在聊天中弹出授权卡片审核上架）："
             .to_string()
     } else {
-        "Help me co-create a standalone Fabushi MiniApp (.fapp). Scaffold a project under ~/.fabushi/miniapp-studio/ with miniapp_scaffold_project, build a clean UI, call miniapp_preview_install so I can preview it live in the side panel, and once I approve it, run Official AI Review and publish to the App Store. The app idea is: "
+        "Help me publish a website or MiniApp to the Fabushi App Store (auto-fill metadata, run preflight, and show the inline authorization card right here in chat): "
             .to_string()
     }
 }
 
-/// Builds a structured remediation prompt pre-filled into Bot chat when a draft fails Stage-1
-/// preflight or receives `ChangesRequested` / `Reject` from Official Local AI Review.
+/// Auto-sent prompt when the user clicks「我的发布」from App Store to inspect and manage
+/// published MiniApps conversationally with Fabushi Bot.
+pub fn default_bot_my_submissions_prompt(is_zh: bool) -> String {
+    if is_zh {
+        "帮我查看我已发布的小程序列表和最新审核状态".to_string()
+    } else {
+        "Show my published MiniApps and latest review statuses".to_string()
+    }
+}
+
+/// Builds the default conversational prompt for co-creating a standalone `.fapp` MiniApp with Bot.
+pub fn default_bot_cocreate_prompt(is_zh: bool) -> String {
+    if is_zh {
+        "帮我共创一个 Fabushi 独立离线小程序（.fapp），创建并完善后直接预览、在聊天里发起官方 AI 审核并自动上架。我想做的主题是："
+            .to_string()
+    } else {
+        "Help me co-create a standalone Fabushi MiniApp (.fapp), preview it, run Official AI Review inline in chat, and auto-publish it. My app idea is: "
+            .to_string()
+    }
+}
+
+/// Builds a concise structured remediation prompt sent directly into Bot chat when a user clicks
+/// 「交给 AI 自动修复」 on an inline review card after Stage-1 preflight or Official AI Review
+/// returns `ChangesRequested` / `Reject`.
 pub fn build_bot_fix_prompt_for_draft(draft: &SubmissionDraft, is_zh: bool) -> String {
     let mut lines = Vec::new();
     if is_zh {
         lines.push(format!(
-            "请帮我自动修复小程序「{}」（app_id: `{}`, draft_id: `{}`）的审核问题，修复后重新打包预检并准备提交官方审核：",
+            "请帮我自动修复小程序「{}」（app_id: `{}`, draft_id: `{}`）的审核问题，修复完成后直接重新预检并在聊天里发起官方 AI 审核自动上架：",
             draft.manifest.name, draft.app_id, draft.draft_id
         ));
     } else {
         lines.push(format!(
-            "Please fix the review findings for MiniApp '{}' (app_id: `{}`, draft_id: `{}`), then re-pack and re-run preflight for Official Review:",
+            "Please auto-fix the review findings for MiniApp '{}' (app_id: `{}`, draft_id: `{}`), then re-prepare and run Official AI Review + auto-publish right in chat:",
             draft.manifest.name, draft.app_id, draft.draft_id
         ));
     }
@@ -232,7 +247,7 @@ pub fn build_bot_fix_prompt_for_draft(draft: &SubmissionDraft, is_zh: bool) -> S
     }
     if !draft.preflight_report.blockers.is_empty() {
         lines.push(if is_zh {
-            "\n[Stage-1 安全预检阻断项]".to_string()
+            "\n[安全预检阻断项]".to_string()
         } else {
             "\n[Stage-1 Preflight Blockers]".to_string()
         });
@@ -792,6 +807,14 @@ fn format_progress_event(ev: &ReviewProgressEvent, lang: &str) -> String {
                 "Official AI Reviewer started isolated review"
             )
         ),
+        ReviewProgressEvent::RepairRetryStarted { attempt, .. } => format!(
+            "● {} (#{attempt})",
+            tr_str(
+                lang,
+                "审核报告格式正在自动校准重试",
+                "Auto-normalizing review report format (retry)"
+            )
+        ),
         ReviewProgressEvent::DimensionEvaluated { dimension, score } => {
             format!("✓ {dimension}: {score}/100")
         }
@@ -813,6 +836,20 @@ fn format_progress_event(ev: &ReviewProgressEvent, lang: &str) -> String {
                 "已使用开发者 Ed25519 密钥签发审核证明",
                 "Signed Ed25519 review attestation"
             )
+        ),
+        ReviewProgressEvent::PublishingStarted { .. } => format!(
+            "● {}",
+            tr_str(
+                lang,
+                "正在自动提交上架至 Fabushi 官方应用商店",
+                "Publishing to Official Fabushi App Store"
+            )
+        ),
+        ReviewProgressEvent::Published {
+            app_id, status, ..
+        } => format!(
+            "✓ {} ({app_id}, {status})",
+            tr_str(lang, "已成功上架", "Published to App Store")
         ),
         ReviewProgressEvent::ReviewFailed { reason } => {
             format!("✕ {}: {reason}", tr_str(lang, "审核未完成", "Review failed"))

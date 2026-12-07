@@ -1809,7 +1809,13 @@ impl ConversationStage {
                     | BotAssistCardAction::RefreshOrReauthConnector { .. }
                     | BotAssistCardAction::ExportSubagentDownload { .. }
                     | BotAssistCardAction::ResolveDomainApproval { .. }
-                    | BotAssistCardAction::FillFromCredentialVault { .. } => {
+                    | BotAssistCardAction::FillFromCredentialVault { .. }
+                    | BotAssistCardAction::MiniAppReviewConsent { .. }
+                    | BotAssistCardAction::MiniAppReviewRetry { .. }
+                    | BotAssistCardAction::MiniAppReviewAskBotFix { .. }
+                    | BotAssistCardAction::MiniAppReviewOpenApp { .. }
+                    | BotAssistCardAction::MiniAppReviewOpenStore
+                    | BotAssistCardAction::MiniAppReviewOpenSettings => {
                         self.pending_bot_assist_action = Some(ba);
                     }
                 },

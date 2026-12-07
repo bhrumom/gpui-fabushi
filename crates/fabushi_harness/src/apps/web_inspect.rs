@@ -127,6 +127,86 @@ pub struct WebsiteInspectionReport {
     pub suggested_manifest: FabushiAppManifestV1,
 }
 
+/// Deterministic static-HTML rendering classification for a probed Track A `hostedUrl` website.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WebsiteRenderArchitecture {
+    /// Client-side rendered SPA shell (React/Vue/Next/Nuxt/Vite/Angular etc.) with JS bundles.
+    SpaClientRendered,
+    /// Server-rendered or static HTML with populated visible text.
+    StaticOrServerRendered,
+    /// Minimal visible text and no client-side app bundle scripts (likely empty/broken page).
+    SparseUnbundled,
+    /// Explicit domain-parking, for-sale, or default server placeholder markers detected.
+    ParkedOrPlaceholder,
+}
+
+impl WebsiteRenderArchitecture {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SpaClientRendered => "spa_client_rendered",
+            Self::StaticOrServerRendered => "static_or_ssr",
+            Self::SparseUnbundled => "sparse_unbundled",
+            Self::ParkedOrPlaceholder => "parked_or_placeholder",
+        }
+    }
+}
+
+/// Deterministic structural evidence extracted from a static HTTP [`WebsiteInspectionReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebsiteRenderSignals {
+    pub architecture: WebsiteRenderArchitecture,
+    pub inline_script_count: usize,
+    pub external_script_count: usize,
+    pub module_script_count: usize,
+    pub stylesheet_count: usize,
+    pub visible_text_chars: usize,
+    pub has_app_mount_root: bool,
+    pub has_hydration_data: bool,
+    pub has_noscript_js_notice: bool,
+    pub has_loading_shell_text: bool,
+    pub has_pwa_manifest: bool,
+    pub viewport_responsive: bool,
+    pub has_rich_metadata: bool,
+    #[serde(default)]
+    pub parked_indicators: Vec<String>,
+}
+
+impl WebsiteRenderSignals {
+    /// Formats a compact, deterministic key=value fragment for `[PREFLIGHT_HOST_FACTS]`.
+    pub fn host_facts_fragment(&self) -> String {
+        let parked = if self.parked_indicators.is_empty() {
+            "none".to_string()
+        } else {
+            self.parked_indicators.join(",")
+        };
+        format!(
+            "render_architecture={} viewport_responsive={} visible_text_chars={} external_scripts={} module_scripts={} inline_scripts={} stylesheets={} app_root={} hydration_data={} noscript_js={} loading_shell_text={} pwa_manifest={} rich_metadata={} parked_signals={}",
+            self.architecture.as_str(),
+            self.viewport_responsive,
+            self.visible_text_chars,
+            self.external_script_count,
+            self.module_script_count,
+            self.inline_script_count,
+            self.stylesheet_count,
+            self.has_app_mount_root,
+            self.has_hydration_data,
+            self.has_noscript_js_notice,
+            self.has_loading_shell_text,
+            self.has_pwa_manifest,
+            self.has_rich_metadata,
+            parked,
+        )
+    }
+}
+
+/// Deterministically classifies static-HTML SPA/CSR vs SSR/static vs sparse/parked signals
+/// from any [`WebsiteInspectionReport`] without modifying its wire/struct layout.
+pub fn analyze_website_render_signals(report: &WebsiteInspectionReport) -> WebsiteRenderSignals {
+    super::web_inspect_html::analyze_report_render_signals(report)
+}
+
 /// Returns `true` if `text` contains BiDi overrides, zero-width smuggling characters, or non-whitespace ASCII control chars.
 pub fn contains_bidi_or_invisible_control(text: &str) -> bool {
     text.chars().any(|c| {

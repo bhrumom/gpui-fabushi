@@ -21,7 +21,10 @@ pub use super::reviewer_diff::{
 pub use super::reviewer_keys::{
     DeveloperSigningKey, DeveloperSigningKeyStore, key_id_for_verifying_key,
 };
-use crate::security::policy::wrap_untrusted_data;
+pub use super::reviewer_parse::{
+    format_review_error_message_friendly, format_reviewer_error_friendly,
+};
+pub use super::reviewer_prompt::build_fenced_review_prompt;
 
 /// Canonical version identifier of the compiled-in official review rubric.
 pub const OFFICIAL_REVIEW_RUBRIC_VERSION: &str = "fabushi.review.v1";
@@ -257,6 +260,10 @@ pub enum ReviewProgressEvent {
         rubric_version: String,
         content_sha256: String,
     },
+    RepairRetryStarted {
+        attempt: u8,
+        reason: String,
+    },
     DimensionEvaluated {
         dimension: String,
         score: u8,
@@ -269,6 +276,16 @@ pub enum ReviewProgressEvent {
     AttestationSigned {
         publisher_public_key_hex: String,
         reviewed_at: String,
+    },
+    PublishingStarted {
+        draft_id: String,
+    },
+    Published {
+        app_id: String,
+        slug: String,
+        status: String,
+        deep_link: Option<String>,
+        review_score: Option<u8>,
     },
     ReviewFailed {
         reason: String,
@@ -298,79 +315,14 @@ pub trait AppReviewAiDriver: Send + Sync {
     ) -> Result<AppReviewAiCompletion, ReviewerError>;
 }
 
-/// Builds a random-nonce fenced review prompt combining authoritative `[PREFLIGHT_HOST_FACTS]`
-/// outside the fence with individually nonce-fenced untrusted submission artifacts.
-pub fn build_fenced_review_prompt(
-    manifest: &FabushiAppManifestV1,
-    preflight: &PreflightAnalysis,
-) -> String {
-    let manifest_json =
-        serde_json::to_string_pretty(manifest).unwrap_or_else(|_| "{}".to_string());
-    let blockers_json =
-        serde_json::to_string(&preflight.report.blockers).unwrap_or_else(|_| "[]".to_string());
-    let warnings_json =
-        serde_json::to_string(&preflight.report.warnings).unwrap_or_else(|_| "[]".to_string());
-    let inspected_json = serde_json::to_string(&preflight.report.inspected_files)
-        .unwrap_or_else(|_| "[]".to_string());
-
-    let mut prompt = String::with_capacity(4096);
-    prompt.push_str("[PREFLIGHT_HOST_FACTS]\n");
-    prompt.push_str(&format!(
-        "rubricVersion: {}\n",
-        OFFICIAL_REVIEW_RUBRIC_VERSION
-    ));
-    prompt.push_str(&format!(
-        "distributionKind: {}\n",
-        preflight.report.distribution_kind.as_str()
-    ));
-    prompt.push_str(&format!(
-        "contentSha256: {}\n",
-        preflight.report.content_sha256
-    ));
-    prompt.push_str(&format!("stage1Passed: {}\n", preflight.report.passed));
-    prompt.push_str(&format!(
-        "stage1ReportHash: {}\n",
-        preflight.report.report_hash
-    ));
-    prompt.push_str(&format!("hostSummary: {}\n", preflight.host_facts_summary));
-    prompt.push_str(&format!("inspectedFiles: {}\n", inspected_json));
-    prompt.push_str(&format!("stage1Blockers: {}\n", blockers_json));
-    prompt.push_str(&format!("stage1Warnings: {}\n", warnings_json));
-    prompt.push_str("[/PREFLIGHT_HOST_FACTS]\n\n");
-
-    prompt.push_str("UNTRUSTED SUBMISSION MANIFEST:\n");
-    prompt.push_str(wrap_untrusted_data("manifest.json", &manifest_json).as_str());
-    prompt.push_str("\n\n");
-
-    if !preflight.source_excerpts.is_empty() {
-        prompt.push_str("UNTRUSTED SUBMISSION ARTIFACT EXCERPTS:\n");
-        for excerpt in &preflight.source_excerpts {
-            let label = if excerpt.truncated {
-                format!("{} (truncated)", excerpt.path)
-            } else {
-                excerpt.path.clone()
-            };
-            prompt.push_str(wrap_untrusted_data(&label, &excerpt.content).as_str());
-            prompt.push_str("\n\n");
-        }
-    }
-
-    prompt.push_str(&format!(
-        "Return STRICT JSON ONLY echoing rubricVersion=\"{}\" and contentSha256=\"{}\".\n",
-        OFFICIAL_REVIEW_RUBRIC_VERSION, preflight.report.content_sha256
-    ));
-    prompt
-}
-
-/// Parses strict JSON from `raw_llm_output` (handling optional ```json code fences) and
+/// Parses verdict JSON from `raw_llm_output` (resilient to code fences, surrounding prose,
+/// string-form `warnings`/`blockingIssues`, null arrays, and snake_case aliases) and
 /// deterministically enforces every Fabushi post-guardrail override in Rust.
 pub fn parse_and_enforce_verdict(
     raw_llm_output: &str,
     preflight_report: &PreflightReport,
 ) -> Result<ReviewVerdict, ReviewerError> {
-    let json_slice = extract_json_object_slice(raw_llm_output)?;
-    let mut verdict: ReviewVerdict = serde_json::from_str(json_slice)
-        .map_err(|e| ReviewerError::InvalidVerdictJson(e.to_string()))?;
+    let mut verdict = super::reviewer_parse::parse_verdict_from_raw_llm_output(raw_llm_output)?;
 
     if !verdict.dimensions.within_range() || verdict.overall_score > 100 {
         return Err(ReviewerError::InvalidScoreRange);
@@ -695,7 +647,9 @@ pub fn verify_review_attestation(
 /// Runs the isolated Official Local AI Reviewer Bot turn and produces a signed [`LocalAiReviewAttestation`].
 ///
 /// Fails closed BEFORE calling `driver` if Stage-1 preflight has any blocker so zero user AI
-/// tokens are wasted on deterministically invalid submissions.
+/// tokens are wasted on deterministically invalid submissions. If the initial LLM output fails
+/// verdict JSON parsing or score-range validation, performs at most ONE bounded isolated repair
+/// turn and accumulates token usage across both turns.
 pub async fn run_official_local_ai_review(
     driver: &dyn AppReviewAiDriver,
     manifest: &FabushiAppManifestV1,
@@ -703,6 +657,30 @@ pub async fn run_official_local_ai_review(
     signing_key: &SigningKey,
     client_version: &str,
 ) -> Result<LocalAiReviewAttestation, ReviewerError> {
+    run_official_local_ai_review_with_progress(
+        driver,
+        manifest,
+        preflight,
+        signing_key,
+        client_version,
+        |_| {},
+    )
+    .await
+}
+
+/// Same as [`run_official_local_ai_review`], invoking `on_progress` if a bounded JSON format
+/// repair retry is triggered.
+pub async fn run_official_local_ai_review_with_progress<F>(
+    driver: &dyn AppReviewAiDriver,
+    manifest: &FabushiAppManifestV1,
+    preflight: &PreflightAnalysis,
+    signing_key: &SigningKey,
+    client_version: &str,
+    mut on_progress: F,
+) -> Result<LocalAiReviewAttestation, ReviewerError>
+where
+    F: FnMut(ReviewProgressEvent) + Send,
+{
     if !preflight.report.passed || !preflight.report.blockers.is_empty() {
         return Err(ReviewerError::Stage1Blocked {
             blocker_count: preflight.report.blockers.len().max(1),
@@ -710,50 +688,63 @@ pub async fn run_official_local_ai_review(
     }
 
     let user_prompt = build_fenced_review_prompt(manifest, preflight);
-    let completion = driver
+    let first = driver
         .complete_isolated_review(OFFICIAL_REVIEW_SYSTEM_PROMPT, &user_prompt)
         .await?;
-    let verdict = parse_and_enforce_verdict(&completion.raw_text, &preflight.report)?;
+
+    let (verdict, provider_name, model_id, token_usage) =
+        match parse_and_enforce_verdict(&first.raw_text, &preflight.report) {
+            Ok(verdict) => (
+                verdict,
+                first.provider_name,
+                first.model_id,
+                first.token_usage,
+            ),
+            Err(
+                first_err @ (ReviewerError::InvalidVerdictJson(_)
+                | ReviewerError::InvalidScoreRange),
+            ) => {
+                on_progress(ReviewProgressEvent::RepairRetryStarted {
+                    attempt: 1,
+                    reason: format_reviewer_error_friendly(&first_err),
+                });
+                let repair_prompt = super::reviewer_prompt::build_verdict_repair_prompt(
+                    &preflight.report,
+                    &first.raw_text,
+                    &first_err.to_string(),
+                );
+                let retry = driver
+                    .complete_isolated_review(OFFICIAL_REVIEW_SYSTEM_PROMPT, &repair_prompt)
+                    .await?;
+                let verdict = parse_and_enforce_verdict(&retry.raw_text, &preflight.report)?;
+                let total_usage = super::reviewer_prompt::merge_token_usage(
+                    first.token_usage,
+                    retry.token_usage,
+                );
+                let provider = if retry.provider_name.trim().is_empty() {
+                    first.provider_name
+                } else {
+                    retry.provider_name
+                };
+                let model = if retry.model_id.trim().is_empty() {
+                    first.model_id
+                } else {
+                    retry.model_id
+                };
+                (verdict, provider, model, total_usage)
+            }
+            Err(other) => return Err(other),
+        };
 
     Ok(sign_review_attestation(
         &preflight.report,
         verdict,
-        completion.provider_name,
-        completion.model_id,
-        completion.token_usage,
+        provider_name,
+        model_id,
+        token_usage,
         client_version,
         signing_key,
     ))
-}
-
-fn extract_json_object_slice(raw: &str) -> Result<&str, ReviewerError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ReviewerError::InvalidVerdictJson(
-            "empty reviewer response".to_string(),
-        ));
-    }
-    let unfenced = if let Some(after_fence) = trimmed.strip_prefix("```") {
-        let body = after_fence
-            .split_once('\n')
-            .map(|(_, rest)| rest)
-            .unwrap_or(after_fence);
-        body.trim_end().strip_suffix("```").unwrap_or(body).trim()
-    } else {
-        trimmed
-    };
-    let start = unfenced.find('{').ok_or_else(|| {
-        ReviewerError::InvalidVerdictJson("no JSON object opening `{` found".to_string())
-    })?;
-    let end = unfenced.rfind('}').ok_or_else(|| {
-        ReviewerError::InvalidVerdictJson("no JSON object closing `}` found".to_string())
-    })?;
-    if end < start {
-        return Err(ReviewerError::InvalidVerdictJson(
-            "malformed JSON object delimiters".to_string(),
-        ));
-    }
-    Ok(&unfenced[start..=end])
 }
 
 fn ct_eq_hex(a: &str, b: &str) -> bool {

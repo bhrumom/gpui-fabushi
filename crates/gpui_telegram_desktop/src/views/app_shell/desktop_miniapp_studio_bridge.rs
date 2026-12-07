@@ -6,7 +6,9 @@
 //! authenticated `TelegramClient`, and the user's own local `ProviderRouter` quota.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +22,7 @@ use fabushi_harness::apps::{
 use gpui_telegram_agent::fabushi_bot::FabushiBotHost;
 use gpui_telegram_agent::hermes::providers::ProviderRouter;
 use gpui_telegram_agent::hermes::{
-    HermesAppReviewAiDriver, MiniAppPreviewOutcome, MiniAppStudioHostBridge,
+    HermesAppReviewAiDriver, MiniAppPreviewOutcome, MiniAppStudioHostBridge, ReviewConsentContext,
     ReviewQuotaProviderInfo, inspect_review_provider_info, review_consent_session_id,
 };
 use gpui_telegram_client::TelegramClient;
@@ -177,14 +179,17 @@ pub(crate) fn tag_published_git_release(
 
 /// Pending human confirmation request emitted when a Bot calls `miniapp_request_official_review`.
 ///
-/// Stored on `AppShell.bot_browser.miniapp_studio_pending_consent` so Desktop's Publish Studio
-/// modal opens pre-filled for `draft_id`, lets the user click「确认使用本人额度开始官方审核」,
-/// records `ApproveOnce` via `SubmissionService::confirm_review_consent`, and resolves `reply`.
+/// Stored on `AppShell.bot_browser.miniapp_studio_pending_consent` so Desktop renders an inline
+/// chat authorization card directly in the active conversation (`BotAssistCard::MiniAppReviewAuth`),
+/// lets the user click「授权本机 AI 额度并自动审核上架」, records `ApproveOnce` via
+/// `SubmissionService::confirm_review_consent`, and resolves `reply`.
 #[derive(Clone)]
 pub struct PendingMiniAppReviewConsent {
     pub draft_id: String,
     pub draft: SubmissionDraft,
     pub provider: ReviewQuotaProviderInfo,
+    pub chat_id: Option<u64>,
+    pub auto_publish: bool,
     pub reply: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
 }
 
@@ -193,6 +198,8 @@ impl std::fmt::Debug for PendingMiniAppReviewConsent {
         f.debug_struct("PendingMiniAppReviewConsent")
             .field("draft_id", &self.draft_id)
             .field("app_id", &self.draft.app_id)
+            .field("chat_id", &self.chat_id)
+            .field("auto_publish", &self.auto_publish)
             .field("provider", &self.provider)
             .field("pending", &self.reply.lock().is_some())
             .finish()
@@ -218,10 +225,13 @@ pub enum DesktopMiniAppStudioEvent {
         draft_id: String,
         draft: SubmissionDraft,
         provider: ReviewQuotaProviderInfo,
+        chat_id: Option<u64>,
+        auto_publish: bool,
         reply: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
     },
-    /// Live Official Local AI Reviewer Bot progress event streamed into Desktop UI.
+    /// Live Official Local AI Reviewer Bot progress event streamed into Desktop chat card UI.
     ReviewProgress {
+        chat_id: Option<u64>,
         draft_id: String,
         event: ReviewProgressEvent,
     },
@@ -243,14 +253,25 @@ impl std::fmt::Debug for DesktopMiniAppStudioEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ConsentRequested {
-                draft_id, provider, ..
+                draft_id,
+                provider,
+                chat_id,
+                auto_publish,
+                ..
             } => f
                 .debug_struct("ConsentRequested")
                 .field("draft_id", draft_id)
+                .field("chat_id", chat_id)
+                .field("auto_publish", auto_publish)
                 .field("provider", provider)
                 .finish(),
-            Self::ReviewProgress { draft_id, event } => f
+            Self::ReviewProgress {
+                chat_id,
+                draft_id,
+                event,
+            } => f
                 .debug_struct("ReviewProgress")
+                .field("chat_id", chat_id)
                 .field("draft_id", draft_id)
                 .field("event", event)
                 .finish(),
@@ -434,12 +455,22 @@ impl DesktopMiniAppStudioBridge {
 
     /// Records value-bound `ApproveOnce` consent (when `approved == true`) and resolves a pending
     /// human consent prompt initiated by a Bot turn. Designed for 1-click UI confirmation in the
-    /// Desktop Publish Studio modal.
+    /// in-chat MiniApp Official AI Review authorization card (`BotAssistCard::MiniAppReviewAuth`).
+    ///
+    /// Atomically checks that the awaiting `oneshot::Receiver` is still open BEFORE recording
+    /// `ApproveOnce` or inserting into `confirmed_consent_keys`, so expired/cancelled 300s waits
+    /// never leak stray `ApproveOnce` entries.
     pub fn confirm_and_resolve_consent(
         &self,
         pending: &PendingMiniAppReviewConsent,
         approved: bool,
     ) -> Result<bool, String> {
+        let Some(tx) = pending.reply.lock().take() else {
+            return Ok(false);
+        };
+        if tx.is_closed() {
+            return Ok(false);
+        }
         if approved {
             let consent_session = review_consent_session_id(&pending.draft_id);
             self.submission_service
@@ -449,12 +480,69 @@ impl DesktopMiniAppStudioBridge {
                     &pending.draft.content_sha256,
                 )
                 .map_err(|e| e.to_string())?;
-            self.confirmed_consent_keys.lock().insert((
+            let key = (
                 pending.draft_id.clone(),
                 pending.draft.content_sha256.clone(),
-            ));
+            );
+            self.confirmed_consent_keys.lock().insert(key.clone());
+            if tx.send(true).is_err() {
+                self.confirmed_consent_keys.lock().remove(&key);
+                return Ok(false);
+            }
+            return Ok(true);
         }
-        Ok(pending.resolve(approved))
+        Ok(tx.send(false).is_ok())
+    }
+
+    fn request_consent_with_context<'a>(
+        &'a self,
+        draft: &'a SubmissionDraft,
+        provider: &'a ReviewQuotaProviderInfo,
+        chat_id: Option<u64>,
+        auto_publish: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        let draft_owned = draft.clone();
+        let provider_owned = provider.clone();
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel::<bool>();
+            let reply = Arc::new(Mutex::new(Some(tx)));
+            let send_res = self
+                .event_tx
+                .send(DesktopMiniAppStudioEvent::ConsentRequested {
+                    draft_id: draft_owned.draft_id.clone(),
+                    draft: draft_owned.clone(),
+                    provider: provider_owned,
+                    chat_id,
+                    auto_publish,
+                    reply,
+                });
+            if send_res.is_err() {
+                // Fail closed: never auto-approve if Desktop UI receiver is detached.
+                return Ok(false);
+            }
+            match tokio::time::timeout(self.consent_timeout, rx).await {
+                Ok(Ok(true)) => {
+                    // Record value-bound `ApproveOnce` strictly once even if a caller resolved
+                    // the oneshot directly without going through `confirm_and_resolve_consent`.
+                    let already_recorded = self.confirmed_consent_keys.lock().remove(&(
+                        draft_owned.draft_id.clone(),
+                        draft_owned.content_sha256.clone(),
+                    ));
+                    if !already_recorded {
+                        let consent_session = review_consent_session_id(&draft_owned.draft_id);
+                        self.submission_service
+                            .confirm_review_consent(
+                                &consent_session,
+                                &draft_owned.draft_id,
+                                &draft_owned.content_sha256,
+                            )
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(true)
+                }
+                Ok(Ok(false)) | Ok(Err(_)) | Err(_) => Ok(false),
+            }
+        })
     }
 }
 
@@ -498,48 +586,40 @@ impl MiniAppStudioHostBridge for DesktopMiniAppStudioBridge {
         draft: &SubmissionDraft,
         provider: &ReviewQuotaProviderInfo,
     ) -> Result<bool, String> {
-        let (tx, rx) = oneshot::channel::<bool>();
-        let reply = Arc::new(Mutex::new(Some(tx)));
-        let send_res = self
-            .event_tx
-            .send(DesktopMiniAppStudioEvent::ConsentRequested {
-                draft_id: draft.draft_id.clone(),
-                draft: draft.clone(),
-                provider: provider.clone(),
-                reply,
-            });
-        if send_res.is_err() {
-            // Fail closed: never auto-approve if Desktop UI receiver is detached.
-            return Ok(false);
-        }
-        match tokio::time::timeout(self.consent_timeout, rx).await {
-            Ok(Ok(true)) => {
-                // Record value-bound `ApproveOnce` strictly once even if the modal resolved
-                // the oneshot directly without going through `confirm_and_resolve_consent`.
-                let already_recorded = self.confirmed_consent_keys.lock().remove(&(
-                    draft.draft_id.clone(),
-                    draft.content_sha256.clone(),
-                ));
-                if !already_recorded {
-                    let consent_session = review_consent_session_id(&draft.draft_id);
-                    self.submission_service
-                        .confirm_review_consent(
-                            &consent_session,
-                            &draft.draft_id,
-                            &draft.content_sha256,
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok(true)
-            }
-            Ok(Ok(false)) | Ok(Err(_)) | Err(_) => Ok(false),
-        }
+        self.request_consent_with_context(draft, provider, None, false)
+            .await
+    }
+
+    fn request_user_review_consent_in_chat<'a>(
+        &'a self,
+        draft: &'a SubmissionDraft,
+        provider: &'a ReviewQuotaProviderInfo,
+        consent_ctx: &'a ReviewConsentContext,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        let chat_id = consent_ctx.chat_id.filter(|&c| c > 0).map(|c| c as u64);
+        self.request_consent_with_context(draft, provider, chat_id, consent_ctx.auto_publish)
     }
 
     fn notify_review_progress(&self, draft_id: &str, event: &ReviewProgressEvent) {
         let _ = self
             .event_tx
             .send(DesktopMiniAppStudioEvent::ReviewProgress {
+                chat_id: None,
+                draft_id: draft_id.to_string(),
+                event: event.clone(),
+            });
+    }
+
+    fn notify_review_progress_in_chat(
+        &self,
+        chat_id: Option<i64>,
+        draft_id: &str,
+        event: &ReviewProgressEvent,
+    ) {
+        let _ = self
+            .event_tx
+            .send(DesktopMiniAppStudioEvent::ReviewProgress {
+                chat_id: chat_id.filter(|&c| c > 0).map(|c| c as u64),
                 draft_id: draft_id.to_string(),
                 event: event.clone(),
             });

@@ -36,9 +36,9 @@ pub use miniapp_repo_tools::{
 };
 pub use miniapp_studio_tools::{
     HermesAppReviewAiDriver, MINIAPP_STUDIO_TOOL_NAMES, MiniAppPreviewOutcome,
-    MiniAppStudioHostBridge, ReviewQuotaProviderInfo, approved_payload_to_submit_request,
-    execute_miniapp_studio_tool, inspect_review_provider_info, is_miniapp_studio_tool,
-    miniapp_studio_tool_specs, review_consent_session_id,
+    MiniAppStudioHostBridge, ReviewConsentContext, ReviewQuotaProviderInfo,
+    approved_payload_to_submit_request, execute_miniapp_studio_tool, inspect_review_provider_info,
+    is_miniapp_studio_tool, miniapp_studio_tool_specs, review_consent_session_id,
 };
 pub use progress::{
     HermesPlanStep, HermesPlanStepStatus, extract_command_preview, extract_thought_title,

@@ -37,7 +37,6 @@ pub(crate) enum ShellInputTarget {
     ComputerTerminal(Entity<crate::views::ComputerWorkbench>),
     ComputerDesktop(Entity<crate::views::ComputerWorkbench>),
     PublishReviewModal,
-    MiniAppPublishModal,
     ModalContainer,
     StudioInput,
     SettingsInput,
@@ -141,12 +140,9 @@ impl AppShell {
             }
             return ShellInputTarget::Absorbed;
         }
-        // Z #14: PublishReviewModal & MiniAppPublishModal
+        // Z #14: PublishReviewModal
         if self.is_publish_review_modal_active(cx) {
             return ShellInputTarget::PublishReviewModal;
-        }
-        if self.is_miniapp_publish_modal_active(cx) {
-            return ShellInputTarget::MiniAppPublishModal;
         }
         // Z #13.5: Bot Identity & Avatar Edit Modal
         if self.is_bot_identity_edit_modal_active(cx) {
@@ -447,7 +443,6 @@ impl AppShell {
             || self.has_active_orca_security_modal(cx)
             || self.has_blocking_fullscreen_overlay(cx)
             || self.is_publish_review_modal_active(cx)
-            || self.is_miniapp_publish_modal_active(cx)
             || self.modal_container.read(cx).is_modal_active()
             || sb.is_contacts_modal_open
             || sb.active_creation_modal.is_some()
@@ -490,7 +485,6 @@ impl AppShell {
             || self.modal_container.read(cx).is_modal_active()
             || self.is_bot_identity_edit_modal_active(cx)
             || self.is_publish_review_modal_active(cx)
-            || self.is_miniapp_publish_modal_active(cx)
             || self.overlays.is_passcode_locked
             || self.overlays.whats_new.open
             || self.usage_dialog.is_some()
@@ -798,7 +792,6 @@ impl AppShell {
             }
             ShellInputTarget::ComputerDesktop(_) => ImeAnchorKey::Generic,
             ShellInputTarget::PublishReviewModal
-            | ShellInputTarget::MiniAppPublishModal
             | ShellInputTarget::ContentHubInput => ImeAnchorKey::ContentHubInput,
             ShellInputTarget::ModalContainer
             | ShellInputTarget::CreateBotBox(_)
@@ -954,7 +947,6 @@ impl AppShell {
         match target {
             ShellInputTarget::Absorbed | ShellInputTarget::OrcaSecurityModal => false,
             ShellInputTarget::PublishReviewModal => self.is_publish_review_modal_input_active(cx),
-            ShellInputTarget::MiniAppPublishModal => self.is_miniapp_publish_modal_input_active(cx),
             ShellInputTarget::ModalContainer => {
                 self.modal_container.read(cx).dialog.has_text_input()
             }
@@ -1006,11 +998,6 @@ impl AppShell {
                 .content_hub
                 .read(cx)
                 .publish_modal
-                .active_text_and_preedit(&self.ime),
-            ShellInputTarget::MiniAppPublishModal => self
-                .content_hub
-                .read(cx)
-                .miniapp_publish_modal
                 .active_text_and_preedit(&self.ime),
             ShellInputTarget::ModalContainer => {
                 let mc = self.modal_container.read(cx);
@@ -1183,12 +1170,6 @@ impl AppShell {
             ShellInputTarget::PublishReviewModal => {
                 self.content_hub.update(cx, |h, hcx| {
                     let _ = h.publish_modal.clear_active_field();
-                    hcx.notify();
-                });
-            }
-            ShellInputTarget::MiniAppPublishModal => {
-                self.content_hub.update(cx, |h, hcx| {
-                    let _ = h.miniapp_publish_modal.clear_active_field();
                     hcx.notify();
                 });
             }
@@ -1409,20 +1390,6 @@ impl AppShell {
                 if !txt.is_empty() {
                     self.content_hub.update(cx, |h, hcx| {
                         let _ = h.publish_modal.insert_text(txt);
-                        hcx.notify();
-                    });
-                }
-            }
-            ShellInputTarget::MiniAppPublishModal => {
-                let allow_nl = self
-                    .content_hub
-                    .read(cx)
-                    .miniapp_publish_modal
-                    .is_active_field_multiline();
-                let txt = if allow_nl { &clean_multiline } else { &clean };
-                if !txt.is_empty() {
-                    self.content_hub.update(cx, |h, hcx| {
-                        let _ = h.miniapp_publish_modal.insert_text(txt);
                         hcx.notify();
                     });
                 }
@@ -1758,13 +1725,9 @@ impl AppShell {
             self.hide_remote_computer(cx);
             return true;
         }
-        // Step 2 — Z #14: PublishReviewModal & MiniAppPublishModal
+        // Step 2 — Z #14: PublishReviewModal
         if self.is_publish_review_modal_active(cx) {
             self.close_publish_review_modal(cx);
-            return true;
-        }
-        if self.is_miniapp_publish_modal_active(cx) {
-            self.close_miniapp_publish_modal(cx);
             return true;
         }
         // Step 3 — Z #13: ModalContainer
@@ -2550,53 +2513,6 @@ impl AppShell {
                 }
                 self.content_hub.update(cx, |h, hcx| {
                     let _ = h.publish_modal.handle_non_char_key(key, is_shift, is_alt);
-                    hcx.notify();
-                });
-                cx.notify();
-                true
-            }
-            ShellInputTarget::MiniAppPublishModal => {
-                if key == "backspace" && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
-                {
-                    self.clear_all_ime_preedits(cx);
-                    cx.notify();
-                    return true;
-                }
-                if key == "enter"
-                    && (self.take_ime_preedit_commit(cx) || self.ime.take_just_committed())
-                {
-                    return true;
-                }
-                if key == "tab" {
-                    self.clear_all_ime_preedits(cx);
-                }
-                let trigger_inspect_url = if key == "enter" {
-                    let m = &self.content_hub.read(cx).miniapp_publish_modal;
-                    if m.focused_field
-                        == Some(crate::views::content_hub::MiniAppPublishField::WebsiteUrl)
-                        && !m.website_url.text.trim().is_empty()
-                        && !m.is_inspecting_site
-                    {
-                        Some(m.website_url.text.clone())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(url) = trigger_inspect_url {
-                    self.content_hub.update(cx, |h, hcx| {
-                        h.miniapp_publish_modal.is_inspecting_site = true;
-                        h.miniapp_publish_modal.inspect_error = None;
-                        hcx.notify();
-                    });
-                    self.miniapp_studio_inspect_website(url, cx);
-                    return true;
-                }
-                self.content_hub.update(cx, |h, hcx| {
-                    let _ = h
-                        .miniapp_publish_modal
-                        .handle_non_char_key(key, is_shift, is_alt);
                     hcx.notify();
                 });
                 cx.notify();
@@ -3883,19 +3799,6 @@ impl AppShell {
                     self.clear_all_ime_preedits(cx);
                 }
             }
-            ShellInputTarget::MiniAppPublishModal => {
-                if self.is_miniapp_publish_modal_input_active(cx) {
-                    self.ime.ime_preedit = Some(new_text.to_string());
-                    self.ime.clear_commit_fence();
-                    crate::components::ui::set_active_shell_ime_preedit(anchor_key, Some(new_text));
-                    self.content_hub.update(cx, |h, hcx| {
-                        h.miniapp_publish_modal.set_ime_preedit(Some(new_text));
-                        hcx.notify();
-                    });
-                } else {
-                    self.clear_all_ime_preedits(cx);
-                }
-            }
             ShellInputTarget::ModalContainer => {
                 let modal_snap = {
                     let mc = self.modal_container.read(cx);
@@ -4149,7 +4052,6 @@ impl EntityInputHandler for AppShell {
             | ShellInputTarget::ComputerTerminal(_)
             | ShellInputTarget::ComputerDesktop(_)
             | ShellInputTarget::PublishReviewModal
-            | ShellInputTarget::MiniAppPublishModal
             | ShellInputTarget::ModalContainer
             | ShellInputTarget::StudioInput
             | ShellInputTarget::SettingsInput

@@ -24,9 +24,10 @@ use fabushi_harness::apps::{
     OFFICIAL_REVIEW_RUBRIC_VERSION, PreflightAnalysis, PreflightFinding, PreflightReport,
     ReviewDecision, ReviewTokenUsage, ReviewVerdict, ReviewerError, SIGNATURE_PATH,
     SubmissionDraft, SubmissionError, SubmissionService, SubmissionStatus, WebInspectError,
-    WebsiteDraftOverrides, WebsiteInspectionReport, generate_ed25519_keypair,
-    inspect_and_verify_fapp, inspect_website_url, pack_miniapp_project_for_store,
-    run_preflight_fapp, run_preflight_hosted_url, signing_key_from_hex, validate_manifest,
+    WebsiteDraftOverrides, WebsiteInspectionReport, format_reviewer_error_friendly,
+    generate_ed25519_keypair, inspect_and_verify_fapp, inspect_website_url,
+    pack_miniapp_project_for_store, run_preflight_fapp, run_preflight_hosted_url,
+    signing_key_from_hex, validate_manifest,
 };
 use fabushi_harness::brand::{BrandConfigPaths, BrandEnvResolver};
 use fabushi_harness::gateway::{
@@ -1490,6 +1491,9 @@ fn map_submission_err(err: SubmissionError) -> CliError {
         }
         SubmissionError::Reviewer(ReviewerError::ProviderUnavailable(m)) => {
             CliError::Validation(m)
+        }
+        SubmissionError::Reviewer(ref rev_err) => {
+            CliError::Execution(format_reviewer_error_friendly(rev_err))
         }
         other => CliError::Execution(other.to_string()),
     }

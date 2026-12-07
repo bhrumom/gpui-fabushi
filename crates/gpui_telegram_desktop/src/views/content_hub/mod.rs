@@ -56,7 +56,8 @@ pub use marketplace_state::{
 };
 pub use miniapp_publish_modal::{
     LocalStudioProjectEntry, MiniAppPublishField, MiniAppPublishModalState, MiniAppStudioTab,
-    build_bot_fix_prompt_for_draft, default_bot_cocreate_prompt, render_miniapp_publish_modal_body,
+    build_bot_fix_prompt_for_draft, default_bot_cocreate_prompt, default_bot_my_submissions_prompt,
+    default_bot_publish_prompt, render_miniapp_publish_modal_body,
     scan_local_miniapp_studio_projects,
 };
 pub use miniapp_repo_panel::{
@@ -480,7 +481,7 @@ pub enum ContentHubEvent {
 /// Primary Apple Content Hub workspace entity holding synced cloud creations, vertical catalogs,
 /// unified OpenBot Marketplace state, embedded Apple Books reader, headless-safe
 /// `MusicTransportEngine`, interactive `ActiveGameSession`, Quick Creations Drawer state,
-/// `PublishReviewModalState`, and `MiniAppPublishModalState`.
+/// and `PublishReviewModalState`.
 pub struct ContentHubWorkspace {
     pub active_section: ContentHubSection,
     pub active_sub_tab: String,
@@ -693,10 +694,6 @@ impl ContentHubWorkspace {
 
     pub fn is_publish_review_modal_open(&self) -> bool {
         self.publish_modal.is_open
-    }
-
-    pub fn is_miniapp_publish_modal_open(&self) -> bool {
-        self.miniapp_publish_modal.is_open
     }
 
     pub fn has_focused_input(&self, in_content_hub: bool) -> bool {

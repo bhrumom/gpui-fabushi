@@ -70,6 +70,7 @@ pub mod shell_hermes_studio_sync;
 pub mod shell_input_ime;
 pub mod shell_magpie_sync;
 pub mod shell_marketplace;
+pub mod shell_marketplace_drivers;
 pub mod shell_miniapp_catalog;
 pub mod shell_miniapp_studio;
 pub mod shell_miniapps_bots;

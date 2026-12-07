@@ -1407,6 +1407,43 @@ fn render_app_detail_page(
                 .child(div().flex_shrink_0().child(header_actions)),
         );
 
+    if !connected {
+        if let Some(ref err_msg) = last_error {
+            if !err_msg.trim().is_empty() {
+                page = page.child(
+                    div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(rgba(0xF59E0B1A))
+                        .border_1()
+                        .border_color(rgba(0xF59E0B55))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ob.warning())
+                                .child(tr_str(
+                                    lang,
+                                    "连接状态异常 / 需要重新授权",
+                                    "Connection error / Re-authorization required",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(ob.text_secondary())
+                                .child(err_msg.clone()),
+                        ),
+                );
+            }
+        }
+    }
+
     // Setup / Connection Card tailored to Connector, Plugin, Published Connector, or Custom Server
     match &app {
         MarketplaceAppEntry::Connector(conn) => {

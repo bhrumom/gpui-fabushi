@@ -158,4 +158,74 @@ fn test_fabushi_marketplace_catalog_exact_266_connectors_29_agents_40_skills_and
     let synced =
         sync_openbot_marketplace_into_mcp_registry(&registry, None, &BTreeMap::new(), None, None);
     assert_eq!(synced, 0);
+
+    let mut conns = BTreeMap::new();
+    conns.insert(
+        "plugin:figma".to_string(),
+        gpui_telegram_proto::marketplace::MarketplaceConnectionDto {
+            app_id: "plugin:figma".to_string(),
+            kind: "plugin".to_string(),
+            name: "Figma".to_string(),
+            status: "connected".to_string(),
+            account_label: Some("http://127.0.0.1:3845/mcp".to_string()),
+            endpoint: Some("http://127.0.0.1:3845/mcp".to_string()),
+            transport: "local_http".to_string(),
+            mcp_server_id: Some("desktop_mkt_plugin_figma".to_string()),
+            discovered_tools: vec![gpui_telegram_proto::marketplace::MarketplaceToolSchemaDto {
+                name: "figma_get_node".to_string(),
+                description: "Inspect selected Figma node".to_string(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }],
+            last_error: None,
+            metadata: BTreeMap::from([("local_only".to_string(), "true".to_string())]),
+            connected_at_ms: 1_700_000_000_000,
+            verified_at_ms: Some(1_700_000_000_000),
+        },
+    );
+    conns.insert(
+        "connector:github".to_string(),
+        gpui_telegram_proto::marketplace::MarketplaceConnectionDto {
+            app_id: "connector:github".to_string(),
+            kind: "connector".to_string(),
+            name: "GitHub".to_string(),
+            status: "needs_reauth".to_string(),
+            account_label: Some("alice".to_string()),
+            endpoint: Some("https://api.github.com".to_string()),
+            transport: "http".to_string(),
+            mcp_server_id: Some("mkt_u1_connector_github".to_string()),
+            discovered_tools: vec![gpui_telegram_proto::marketplace::MarketplaceToolSchemaDto {
+                name: "github_list_repos".to_string(),
+                description: "List repos".to_string(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }],
+            last_error: Some("GitHub API HTTP 401: Bad credentials".to_string()),
+            metadata: BTreeMap::new(),
+            connected_at_ms: 1_700_000_000_000,
+            verified_at_ms: None,
+        },
+    );
+
+    let synced_live =
+        sync_openbot_marketplace_into_mcp_registry(&registry, None, &conns, None, None);
+    assert_eq!(synced_live, 1, "only healthy connected apps count as live");
+
+    let reg = registry.read();
+    assert!(
+        reg.get("figma_get_node").is_some(),
+        "healthy local_http Figma tool must be registered in McpRegistry"
+    );
+    assert!(
+        reg.get("github_list_repos").is_none(),
+        "unhealthy needs_reauth connector must not register active tools"
+    );
+    let gh = reg
+        .get_integration("connector:github")
+        .expect("unhealthy integration summary must be preserved for diagnostics");
+    assert!(gh.has_issue());
+    assert!(gh.requires_reauth);
+    let figma = reg
+        .get_integration("plugin:figma")
+        .expect("healthy Figma integration summary must be registered");
+    assert!(figma.is_healthy());
+    assert_eq!(figma.tool_names, vec!["figma_get_node".to_string()]);
 }

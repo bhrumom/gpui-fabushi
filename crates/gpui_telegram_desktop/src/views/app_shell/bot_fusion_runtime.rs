@@ -421,6 +421,12 @@ struct PersistedFusionState {
     queues: BTreeMap<String, FusionQueueList>,
     #[serde(default)]
     branches: Vec<StoredFusionThreadBranch>,
+    #[serde(default)]
+    mcp_server_access: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    local_marketplace_connections: Vec<gpui_telegram_proto::marketplace::MarketplaceConnectionDto>,
+    #[serde(default)]
+    local_connector_secrets: BTreeMap<String, String>,
 }
 
 static FUSION_ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -836,9 +842,135 @@ impl FabushiBotFusionRuntime {
         Ok(())
     }
 
-    // --- MCP ---
+    // --- MCP & Local Connectors ---
     pub fn list_servers(&self) -> Result<Vec<McpServerConfig>, String> {
         Ok(self.state.read().mcp_servers.clone())
+    }
+
+    pub fn save_server(&self, cfg: McpServerConfig) -> Result<(), String> {
+        {
+            let mut state = self.state.write();
+            if let Some(existing) = state.mcp_servers.iter_mut().find(|s| s.id == cfg.id) {
+                *existing = cfg;
+            } else {
+                state.mcp_servers.push(cfg);
+            }
+        }
+        self.persist()
+    }
+
+    pub fn remove_server(&self, server_id: &str) -> Result<bool, String> {
+        let removed = {
+            let mut state = self.state.write();
+            let before = state.mcp_servers.len();
+            state.mcp_servers.retain(|s| s.id != server_id);
+            state.mcp_server_access.remove(server_id);
+            state.mcp_servers.len() != before
+        };
+        if removed {
+            self.persist()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn list_server_access(&self) -> BTreeMap<String, Vec<String>> {
+        self.state.read().mcp_server_access.clone()
+    }
+
+    pub fn set_server_agent_access(
+        &self,
+        server_id: &str,
+        agent_id: &str,
+        enabled: bool,
+    ) -> Result<Vec<String>, String> {
+        let updated = {
+            let mut state = self.state.write();
+            let list = state
+                .mcp_server_access
+                .entry(server_id.to_string())
+                .or_default();
+            if enabled {
+                if !list.iter().any(|a| a == agent_id) {
+                    list.push(agent_id.to_string());
+                }
+            } else {
+                list.retain(|a| a != agent_id);
+            }
+            list.clone()
+        };
+        self.persist()?;
+        Ok(updated)
+    }
+
+    pub fn list_local_connections(
+        &self,
+    ) -> Vec<gpui_telegram_proto::marketplace::MarketplaceConnectionDto> {
+        self.state.read().local_marketplace_connections.clone()
+    }
+
+    pub fn upsert_local_connection(
+        &self,
+        conn: gpui_telegram_proto::marketplace::MarketplaceConnectionDto,
+    ) -> Result<(), String> {
+        {
+            let mut state = self.state.write();
+            if let Some(existing) = state
+                .local_marketplace_connections
+                .iter_mut()
+                .find(|c| c.app_id == conn.app_id)
+            {
+                *existing = conn;
+            } else {
+                state.local_marketplace_connections.push(conn);
+            }
+        }
+        self.persist()
+    }
+
+    pub fn remove_local_connection(&self, app_id: &str) -> Result<(), String> {
+        let removed = {
+            let mut state = self.state.write();
+            let before = state.local_marketplace_connections.len();
+            state
+                .local_marketplace_connections
+                .retain(|c| c.app_id != app_id);
+            state.local_marketplace_connections.len() != before
+        };
+        if removed {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    pub fn save_local_connector_secret(&self, key: &str, secret: &str) -> Result<(), String> {
+        {
+            let mut state = self.state.write();
+            if secret.trim().is_empty() {
+                state.local_connector_secrets.remove(key);
+            } else {
+                state
+                    .local_connector_secrets
+                    .insert(key.to_string(), secret.to_string());
+            }
+        }
+        self.persist()
+    }
+
+    pub fn get_local_connector_secret(&self, key: &str) -> Option<String> {
+        self.state.read().local_connector_secrets.get(key).cloned()
+    }
+
+    pub fn remove_local_connector_secret(&self, key: &str) -> Result<(), String> {
+        let removed = self
+            .state
+            .write()
+            .local_connector_secrets
+            .remove(key)
+            .is_some();
+        if removed {
+            self.persist()?;
+        }
+        Ok(())
     }
 
     // --- Routines ---

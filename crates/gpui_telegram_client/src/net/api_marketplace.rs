@@ -26,6 +26,26 @@ impl HttpClient {
         .await
     }
 
+    pub async fn list_marketplace_connections(
+        &self,
+        token: &str,
+    ) -> Result<Vec<MarketplaceConnectionDto>, HttpClientError> {
+        #[derive(serde::Deserialize)]
+        struct ConnectionsEnvelope {
+            #[serde(default)]
+            connections: Vec<MarketplaceConnectionDto>,
+        }
+        let env: ConnectionsEnvelope = self
+            .request_json(
+                Method::GET,
+                "/api/v1/marketplace/connections",
+                Some(token),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(env.connections)
+    }
+
     pub async fn connect_marketplace_app(
         &self,
         token: &str,
@@ -40,6 +60,33 @@ impl HttpClient {
         .await
     }
 
+    pub async fn probe_marketplace_connection(
+        &self,
+        token: &str,
+        app_id: &str,
+    ) -> Result<ConnectMarketplaceAppResponse, HttpClientError> {
+        let path = format!(
+            "/api/v1/marketplace/connections/{}/probe",
+            percent_encode_rfc3986(app_id)
+        );
+        self.request_json(Method::POST, &path, Some(token), Option::<&()>::None)
+            .await
+    }
+
+    pub async fn call_marketplace_connection_tool(
+        &self,
+        token: &str,
+        app_id: &str,
+        req: &CallMarketplaceToolRequest,
+    ) -> Result<CallMarketplaceToolResponse, HttpClientError> {
+        let path = format!(
+            "/api/v1/marketplace/connections/{}/call",
+            percent_encode_rfc3986(app_id)
+        );
+        self.request_json(Method::POST, &path, Some(token), Some(req))
+            .await
+    }
+
     pub async fn disconnect_marketplace_app(
         &self,
         token: &str,
@@ -50,6 +97,86 @@ impl HttpClient {
             percent_encode_rfc3986(app_id)
         );
         self.request_json(Method::DELETE, &path, Some(token), Option::<&()>::None)
+            .await
+    }
+
+    pub async fn publish_marketplace_app(
+        &self,
+        token: &str,
+        req: &PublishMarketplaceAppRequest,
+    ) -> Result<MarketplaceAppListingDto, HttpClientError> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/marketplace/apps",
+            Some(token),
+            Some(req),
+        )
+        .await
+    }
+
+    pub async fn install_marketplace_agent(
+        &self,
+        token: &str,
+        slug: &str,
+    ) -> Result<MarketplaceInstallResponse, HttpClientError> {
+        let path = format!(
+            "/api/v1/marketplace/agents/{}/install",
+            percent_encode_rfc3986(slug)
+        );
+        self.request_json(Method::POST, &path, Some(token), Option::<&()>::None)
+            .await
+    }
+
+    pub async fn install_marketplace_skill(
+        &self,
+        token: &str,
+        slug: &str,
+    ) -> Result<MarketplaceInstallResponse, HttpClientError> {
+        let path = format!(
+            "/api/v1/marketplace/skills/{}/install",
+            percent_encode_rfc3986(slug)
+        );
+        self.request_json(Method::POST, &path, Some(token), Option::<&()>::None)
+            .await
+    }
+
+    pub async fn get_marketplace_oauth_config(
+        &self,
+        token: &str,
+    ) -> Result<MarketplaceOAuthConfigResponse, HttpClientError> {
+        self.request_json(
+            Method::GET,
+            "/api/v1/marketplace/oauth/config",
+            Some(token),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    pub async fn start_connector_oauth(
+        &self,
+        token: &str,
+        connector: &str,
+        req: &StartConnectorOAuthRequest,
+    ) -> Result<StartConnectorOAuthResponse, HttpClientError> {
+        let path = format!(
+            "/api/v1/marketplace/oauth/{}/start",
+            percent_encode_rfc3986(connector)
+        );
+        self.request_json(Method::POST, &path, Some(token), Some(req))
+            .await
+    }
+
+    pub async fn get_connector_oauth_attempt_status(
+        &self,
+        token: &str,
+        attempt_id: &str,
+    ) -> Result<ConnectorOAuthAttemptStatusResponse, HttpClientError> {
+        let path = format!(
+            "/api/v1/marketplace/oauth/attempts/{}",
+            percent_encode_rfc3986(attempt_id)
+        );
+        self.request_json(Method::GET, &path, Some(token), Option::<&()>::None)
             .await
     }
 

@@ -1158,7 +1158,7 @@ pub async fn verify_native_connector(
                     status: "connected".into(),
                     verified_account: label,
                     endpoint: "https://x.com".into(),
-                    tools: native_connector_tools("x"),
+                    tools: Vec::new(),
                     metadata: out_meta,
                 });
             }

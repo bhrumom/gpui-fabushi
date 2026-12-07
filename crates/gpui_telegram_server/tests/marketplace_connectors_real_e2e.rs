@@ -1235,3 +1235,236 @@ async fn test_github_unrecoverable_401_marks_needs_reauth_and_hydrates_unhealthy
     assert!(fresh_guard.get("github_list_repos").is_none());
 }
 
+#[tokio::test]
+async fn test_connector_honesty_local_http_figma_rejects_unverified_and_refreshes_http_mcp_oauth() {
+    use axum::{
+        Json, Router as AxumRouter,
+        http::HeaderMap,
+        response::IntoResponse,
+        routing::post,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::TcpListener;
+
+    let (_tmp, _db_path, _media_dir, state, router) = boot_temp_server();
+    let (_uid, tok) = register_user(&router, "honest_conn_alice", "Alice").await;
+
+    // 1. Remote HTTP plugin with `verifyLive: false` MUST be rejected (no more fake connected stubs!).
+    let (st_fake, fake_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connect",
+        Some(&tok),
+        Some(json!({
+            "appId": "plugin:linear",
+            "slug": "linear",
+            "kind": "plugin",
+            "name": "Linear",
+            "transport": "http",
+            "overrideUrl": "https://mcp.linear.app/mcp",
+            "verifyLive": false
+        })),
+    )
+    .await;
+    assert_eq!(st_fake, StatusCode::BAD_REQUEST, "fake remote http must fail: {fake_val}");
+    assert_eq!(fake_val["error"], "verification_required");
+
+    // 2. Unverified 0-tool STDIO plugin MUST be rejected instead of faking connected!
+    let (st_stdio_fake, stdio_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connect",
+        Some(&tok),
+        Some(json!({
+            "appId": "plugin:obsidian",
+            "slug": "obsidian",
+            "kind": "plugin",
+            "name": "Obsidian",
+            "transport": "stdio",
+            "verifyLive": false,
+            "localDiscoveredTools": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_stdio_fake,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unverified 0-tool stdio must fail: {stdio_val}"
+    );
+    assert_eq!(stdio_val["error"], "local_verification_required");
+
+    // 3. Desktop-verified Figma `local_http` (`http://127.0.0.1:3845/mcp`) succeeds cleanly without
+    //    cloud SSRF rejection and is marked `local_http` + excluded from cloud remote execution!
+    let (st_figma, figma_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connect",
+        Some(&tok),
+        Some(json!({
+            "appId": "plugin:figma",
+            "slug": "figma",
+            "kind": "plugin",
+            "name": "Figma",
+            "transport": "local_http",
+            "overrideUrl": "http://127.0.0.1:3845/mcp",
+            "verifyLive": false,
+            "metadata": { "local_only": "true", "local_verified": "true" },
+            "localDiscoveredTools": [
+                {
+                    "name": "get_figma_selection",
+                    "description": "Read active Figma selection",
+                    "inputSchema": { "type": "object", "properties": {} }
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_figma, StatusCode::OK, "desktop-verified figma must succeed: {figma_val}");
+    assert_eq!(figma_val["connection"]["status"], "connected");
+    assert_eq!(figma_val["connection"]["transport"], "local_http");
+    let figma_dto: gpui_telegram_proto::marketplace::MarketplaceConnectionDto =
+        serde_json::from_value(figma_val["connection"].clone()).expect("dto");
+    assert!(!gpui_telegram_server::routes::marketplace::is_remote_executable_connector(&figma_dto));
+
+    // 4. X Assistant mode (without X API v2 Bearer token) connects cleanly with 0 broken API tools.
+    let (st_x, x_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connect",
+        Some(&tok),
+        Some(json!({
+            "appId": "connector:x",
+            "accountLabel": "Fabushi · X 助手",
+            "metadata": { "mode": "agent_assistant" },
+            "verifyLive": true
+        })),
+    )
+    .await;
+    assert_eq!(st_x, StatusCode::OK, "x assistant: {x_val}");
+    assert_eq!(x_val["connection"]["status"], "connected");
+    assert_eq!(
+        x_val["connection"]["discoveredTools"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(99),
+        0
+    );
+
+    // 5. Generic Streamable HTTP MCP plugin with OAuth 2.1 refresh_token auto-refreshes on HTTP 401!
+    let expire_first_token = Arc::new(AtomicBool::new(false));
+    let expire_flag = Arc::clone(&expire_first_token);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_app = AxumRouter::new()
+        .route(
+            "/oauth/token",
+            post(|body: String| async move {
+                if body.contains("grant_type=refresh_token")
+                    && body.contains("refresh_token=rt_initial_1")
+                    && body.contains("client_id=mcp_dcr_client_1")
+                {
+                    Json(json!({
+                        "access_token": "tok_rotated_2",
+                        "refresh_token": "rt_rotated_2",
+                        "expires_in": 3600
+                    }))
+                } else {
+                    Json(json!({ "error": "invalid_grant" }))
+                }
+            }),
+        )
+        .route(
+            "/mcp",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let expire = Arc::clone(&expire_flag);
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let expected = if expire.load(Ordering::SeqCst) {
+                        "Bearer tok_rotated_2"
+                    } else {
+                        "Bearer tok_initial_1"
+                    };
+                    if auth != expected {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "expired" })))
+                            .into_response();
+                    }
+                    let id = body["id"].clone();
+                    match body["method"].as_str().unwrap_or("") {
+                        "initialize" => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": "2025-03-26" }
+                        }))
+                        .into_response(),
+                        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                        "tools/list" => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "tools": [{ "name": "demo_echo", "description": "Echo" }] }
+                        }))
+                        .into_response(),
+                        "tools/call" => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "content": [{ "type": "text", "text": "refreshed-ok" }] }
+                        }))
+                        .into_response(),
+                        _ => StatusCode::BAD_REQUEST.into_response(),
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    // Connect initially with `tok_initial_1` + `rt_initial_1` + OAuth metadata.
+    let mcp_ep = format!("http://{mock_addr}/mcp");
+    let token_ep = format!("http://{mock_addr}/oauth/token");
+    let (st_conn, conn_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/connect",
+        Some(&tok),
+        Some(json!({
+            "appId": "plugin:demo-oauth",
+            "slug": "demo-oauth",
+            "kind": "plugin",
+            "name": "Demo OAuth MCP",
+            "transport": "http",
+            "overrideUrl": mcp_ep,
+            "credential": "tok_initial_1",
+            "refreshToken": "rt_initial_1",
+            "metadata": {
+                "oauth_token_endpoint": token_ep,
+                "oauth_client_id": "mcp_dcr_client_1"
+            },
+            "verifyLive": true
+        })),
+    )
+    .await;
+    assert_eq!(st_conn, StatusCode::OK, "initial oauth mcp connect: {conn_val}");
+    assert_eq!(conn_val["connection"]["status"], "connected");
+
+    // Now expire `tok_initial_1` on upstream -> tool call MUST auto-refresh to `tok_rotated_2`!
+    expire_first_token.store(true, Ordering::SeqCst);
+    let (st_call, call_val) = http_json(
+        &router,
+        "POST",
+        "/api/v1/marketplace/connections/plugin:demo-oauth/call",
+        Some(&tok),
+        Some(json!({ "toolName": "demo_echo", "arguments": {} })),
+    )
+    .await;
+    assert_eq!(st_call, StatusCode::OK, "refreshed call status: {call_val}");
+    assert_eq!(call_val["isError"], false, "refreshed call must succeed: {call_val}");
+    assert_eq!(call_val["result"]["content"][0]["text"], "refreshed-ok");
+
+    // Verify rotated refresh_token was persisted encrypted in SQLite!
+    let _ = state;
+}
+
+

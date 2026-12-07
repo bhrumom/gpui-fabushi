@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.15.0",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.15.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "在 Layer 1 统一内核 `fabushi_harness::mcp` 新增完整 Streamable HTTP MCP 客户端、MCP OAuth 2.1 客户端（RFC 9728 / RFC 8414 / OIDC 自动发现、RFC 7591 DCR 与 CIMD 回退、PKCE S256、可取消回环回调监听、手动粘贴回调 URL 与 401 自动 Refresh Token 轮换）以及本机密码库 CLI（1Password `op`、Bitwarden `bw`、Proton Pass `pass-cli`）与本地 STDIO MCP 进程池探测/执行驱动。",
+            "桌面端正式打通全量连接器的真实连接、持久化与 Bot MCP 工具注册表同步：涵盖 228 个 OAuth 2.1 远端 MCP 插件、20 个 Open/Key HTTP MCP 插件、Figma 本地回环 MCP（`http://127.0.0.1:3845/mcp`）、8 个本地 STDIO MCP 插件、9 个原生连接器（GitHub Web OAuth + RFC 8628 Device Flow / PAT、Slack / Discord / Telegram OAuth 轮询、WhatsApp、1Password / Bitwarden / Proton Pass CLI 与 X 助手模式）以及自定义/用户发布 MCP 服务器的真实探活、0600 账号级持久化与 Agent 访问控制。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "彻底清除连接器全链路的假连接、假探活与吞错假成功：桌面端全量启用 `verify_live: true` 并在详情页直接展示 `last_error` 诊断横幅；服务端硬性拒绝远端 `verifyLive: false` 与未实测 0 工具本地连接请求，修复 Discord 缺 `DISCORD_BOT_TOKEN` 假标 `connected` 以及 X 无 Token 助手模式误挂必败 API v2 工具导致 `needs_reauth` 的问题，并上线启动后台探活与聊天断连卡片一键重新授权。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added full Layer 1 `fabushi_harness::mcp` connectivity drivers: a Streamable HTTP MCP JSON-RPC/SSE client, a complete MCP OAuth 2.1 client (RFC 9728 / RFC 8414 / OIDC discovery, RFC 7591 DCR & CIMD fallback, PKCE S256, cancelable loopback callback listener, manual callback paste, and automatic 401 refresh-token rotation), plus local Vault CLI (`op`, `bw`, `pass-cli`) and STDIO MCP live probe/execution drivers with recursive secret redaction.",
+            "Wired live connection, atomic per-account (`0600`) persistence, and real Bot `shared_mcp_registry` tool registration across all 266 built-in catalog connectors (228 OAuth 2.1 HTTP MCP plugins, 20 Open/Key HTTP MCP plugins, Figma loopback `http://127.0.0.1:3845/mcp`, 8 local STDIO MCP plugins, and all 9 native connectors including GitHub Web OAuth / RFC 8628 Device Flow / PAT, Slack / Discord / Telegram OAuth polling, WhatsApp, Vault CLIs, and X) plus live-probed custom and user-published MCP servers."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Eliminated fake connected states, stub probes, and swallowed errors across server and desktop: enforced `verify_live: true` on desktop and displayed inline `last_error` diagnostics on app detail pages; hardened the server to reject unverified remote `verifyLive: false` and 0-tool unverified local connections, report `needs_key` honestly when Discord `DISCORD_BOT_TOKEN` is missing, stop advertising failing X API v2 tools in tokenless assistant mode, and enabled startup connector health probes plus one-click chat re-auth cards."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.14.0",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.14.0",

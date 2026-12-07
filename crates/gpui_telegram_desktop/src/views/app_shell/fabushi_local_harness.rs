@@ -16,6 +16,7 @@ use fabushi_harness::brand::{
     ResolvedEnvVar, ResolvedPath,
 };
 use fabushi_harness::feed::FabushiFeedService;
+use fabushi_harness::mcp::StdioMcpPool;
 use fabushi_harness::memory::{FabushiMemoryService, L1MemoryLimits};
 use fabushi_harness::scheduler::FabushiScheduler;
 use fabushi_harness::security::approval::ApprovalLedger;
@@ -167,6 +168,7 @@ pub struct FabushiLocalHarness {
     feed_service: Arc<FabushiFeedService>,
     feed_scheduler_started: AtomicBool,
     approvals: Arc<ApprovalLedger>,
+    stdio_mcp_pool: Arc<StdioMcpPool>,
     keyring_policy: KeyringServicePolicy,
     app_root_dir: PathBuf,
     storage_root: PathBuf,
@@ -346,6 +348,7 @@ impl FabushiLocalHarness {
             feed_service,
             feed_scheduler_started: AtomicBool::new(false),
             approvals: Arc::new(ApprovalLedger::new()),
+            stdio_mcp_pool: Arc::new(StdioMcpPool::new()),
             keyring_policy,
             app_root_dir,
             storage_root,
@@ -413,6 +416,11 @@ impl FabushiLocalHarness {
     /// and the background reactive scheduler.
     pub fn workflow_service(&self) -> Arc<FabushiWorkflowService> {
         Arc::clone(&self.workflow_service)
+    }
+
+    /// Returns the shared process-multiplexed [`StdioMcpPool`] used by local desktop STDIO MCP connectors.
+    pub fn stdio_mcp_pool(&self) -> Arc<StdioMcpPool> {
+        Arc::clone(&self.stdio_mcp_pool)
     }
 
     /// Managed internal workflow scripts & workdir root (`<storage_root>/workflows`).

@@ -3529,3 +3529,36 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict; all `fabushi_harness/src/feed/*.rs` `<= 769` lines).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).
+
+---
+
+### 2026-12-07 — Fabushi v2.15.0: Full Connectors Authenticity, MCP OAuth 2.1, Local Vault CLI / STDIO / Figma Bridge & Live Bot MCP Registry Sync (Append-Only)
+
+- **Scope & End-to-End Connector Remediation (rebased cleanly atop `v2.14.0` `e7a6e4b9`; all 266 built-in catalog apps + custom & user-published MCP servers)**:
+  1. **Layer 1 Unified MCP Connectivity Drivers (`crates/fabushi_harness/src/mcp/{http_client.rs, oauth_client.rs, vault_cli.rs, mod.rs}`)**:
+     - Added Streamable HTTP MCP JSON-RPC 2.0 + SSE (`text/event-stream`) client (`probe_http_mcp_server`, `call_http_mcp_tool`) with `Mcp-Session-Id` management, 404/410 expired-session retry, bounded response reads, and secret redaction.
+     - Added full MCP OAuth 2.1 client (`discover_mcp_oauth_metadata` via RFC 9728 Protected Resource Metadata + RFC 8414 / OIDC Authorization Server Metadata + `WWW-Authenticate` parsing, RFC 7591 DCR with `"none"`/`"client_secret_post"` retry + CIMD fallback, PKCE S256 authorize URL builder, authorization-code exchange, and `refresh_mcp_oauth_token` with Basic-auth fallback).
+     - Added process-group timeout-isolated local Vault CLI driver (`probe_local_vault_cli` for `op`/`bw`/`pass-cli`, `spawn_proton_pass_login`, recursive `redact_vault_json`, read-only `execute_local_vault_cli_tool`) and local STDIO MCP live handshake prober (`probe_stdio_mcp_tools`). All files strictly `<= 800` lines (H1).
+  2. **Client SDK Parity (`crates/gpui_telegram_client/src/net/api_marketplace.rs`)**:
+     - Implemented all 9 previously missing `HttpClient` marketplace endpoints (`list_marketplace_connections`, `probe_marketplace_connection`, `call_marketplace_connection_tool`, `publish_marketplace_app`, `install_marketplace_agent`, `install_marketplace_skill`, `get_marketplace_oauth_config`, `start_connector_oauth`, `get_connector_oauth_attempt_status`).
+  3. **Server Honest Verification & OAuth 2.1 Auto-Refresh (`crates/gpui_telegram_server/src/routes/{marketplace.rs, marketplace_support.rs}`, `tests/marketplace_connectors_real_e2e.rs`)**:
+     - Hardened `is_remote_executable_connector` & `effective_tools_for_connection` to exclude `local_http`, loopback endpoints, and tokenless X `agent_assistant` connections from cloud tool registration.
+     - Added SSRF-checked generic HTTP MCP OAuth 2.1 401 refresh rotation (`try_refresh_http_mcp_token_in_place`, `try_refresh_http_mcp_connection_and_persist`) with encrypted DCR `client_secret` persistence across registry sync, probe, and tool execution.
+     - Hardened `/connect` to accept desktop-verified `local_http` tool lists (e.g. Figma `http://127.0.0.1:3845/mcp`), reject unverified remote `verifyLive: false` (`400 verification_required`) and 0-tool unverified local STDIO/`local_http` (`422 local_verification_required`), and mark Discord OAuth callbacks missing/failing `DISCORD_BOT_TOKEN` honestly as `needs_key` with empty tools.
+  4. **Desktop Live Drivers, Persistence & Bot Registry Sync (`crates/gpui_telegram_desktop/src/views/app_shell/{fabushi_local_harness.rs, bot_fusion_runtime.rs, shell_marketplace_drivers.rs, shell_marketplace.rs}`, `marketplace_view.rs`, `tests/openbot_marketplace_alignment_tests.rs`)**:
+     - Exposed shared `StdioMcpPool` on `FabushiLocalHarness` and extended atomic per-account (`0700` dir / `0600` file) `PersistedFusionState` with custom MCP servers, per-agent access controls, local connector states, and local connector secrets.
+     - Implemented `run_mcp_oauth_browser_flow` (cancelable loopback callback `28417`/ephemeral fallback + manual callback paste), `test_custom_mcp_server_live`, and real `sync_marketplace_into_mcp_registry_mut` wiring cloud connectors, local loopback HTTP MCP, local STDIO MCP, local Vault CLIs, and custom MCP servers into `shared_mcp_registry` while preserving unhealthy diagnostic summaries.
+     - Replaced all stub handlers in `shell_marketplace.rs` with live `verify_live: true` connect/probe flows, GitHub Web OAuth + RFC 8628 Device Flow / PAT, Slack/Discord/Telegram OAuth polling, Vault CLI probe & Proton Pass login, startup health probes, one-click chat re-auth cards, and inline `last_error` detail-page diagnostics in `marketplace_view.rs`.
+- **Automated Verification Results (`36 / 36 PASS`, `0` failures, `--offline --locked` at `v2.15.0`)**:
+  - `fabushi_harness --lib mcp::`: **19 / 19 PASS** (zero warnings; incl. Streamable HTTP MCP JSON/SSE, OAuth 2.1 discovery/DCR/exchange/refresh, Vault CLI redaction/schemas, STDIO pool & relay security tests).
+  - `gpui_telegram_server --test marketplace_connectors_real_e2e`: **7 / 7 PASS** (incl. `test_connector_honesty_local_http_figma_rejects_unverified_and_refreshes_http_mcp_oauth`).
+  - `gpui_telegram_server --lib official_mcp_connectors`: **2 / 2 PASS**.
+  - `gpui_telegram_desktop --test openbot_marketplace_alignment_tests`: **3 / 3 PASS** (verifying live Figma local HTTP tool registration and unhealthy `connector:github` `needs_reauth` 0-tool preservation).
+  - `gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS** (at `v2.15.0`).
+  - Binary check (`cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop`, covering `gpui_telegram_cli` + `fabushi_app` at `v2.15.0`): **PASS** (0 errors).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.15.0` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy`, `fabushi_miniapp*`, and `inherited/*` untouched), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (bilingual JSON validated).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).

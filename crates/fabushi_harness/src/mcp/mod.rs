@@ -11,12 +11,15 @@
 //!   isolation, per-bot rate/concurrency admission, and [`crate::security::policy::SafeHttpPolicy`]
 //!   SSRF enforcement.
 
+pub mod http_client;
+pub mod oauth_client;
 pub mod registry;
 mod relay_handler;
 mod relay_http;
 pub mod stdio_pool;
 mod stdio_process;
 pub mod tool_relay;
+pub mod vault_cli;
 
 use std::sync::Arc;
 
@@ -67,6 +70,16 @@ pub(crate) async fn read_line_bounded_or_discard<R: AsyncBufRead + Unpin>(
     }
 }
 
+pub use http_client::{
+    HttpMcpCallError, HttpMcpProbeResult, call_http_mcp_jsonrpc, call_http_mcp_tool,
+    parse_discovered_mcp_tools, probe_http_mcp_server,
+};
+pub use oauth_client::{
+    MCP_OAUTH_PREFERRED_PORT, MCP_OAUTH_REDIRECT_PATH, McpOAuthClientCredentials,
+    McpOAuthDiscoveredConfig, McpOAuthTokenResponse, build_mcp_oauth_authorize_url,
+    discover_mcp_oauth_metadata, exchange_mcp_oauth_code, is_loopback_url, is_loopback_url_str,
+    parse_www_authenticate_params, refresh_mcp_oauth_token, register_or_resolve_mcp_oauth_client,
+};
 pub use registry::{
     McpAuthorizationOutcome, McpRegisteredTool, McpRegistry, McpServerDescriptor, McpServerHealth,
     McpToolRiskLevel, derive_server_health,
@@ -78,6 +91,10 @@ pub use stdio_pool::{
 pub use tool_relay::{
     BotRelayGrant, LoopbackToolRelay, LoopbackToolRelayConfig, RelayError, RelayToolAuth,
     RelayToolRegistration, read_line_bounded,
+};
+pub use vault_cli::{
+    execute_local_vault_cli_tool, expand_user_tilde, probe_local_vault_cli, probe_stdio_mcp_tools,
+    redact_vault_json, resolve_cli_binary, spawn_proton_pass_login, vault_cli_tool_schemas,
 };
 
 /// Errors produced by [`FabushiMcpHub`].

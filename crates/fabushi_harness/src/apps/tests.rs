@@ -122,6 +122,9 @@ pub(super) fn sample_manifest(id: &str, slug: &str, version: &str) -> FabushiApp
             ..AppContributions::default()
         },
         compat: None,
+        distribution_kind: AppDistributionKind::FappBundle,
+        hosted_web: None,
+        listing: None,
     }
 }
 
@@ -513,3 +516,83 @@ async fn host_bridge_webmcp_activation_and_mobile_ffi_end_to_end() {
     assert!(exported.contains("\"streak\""));
     assert!(mobile.uninstall_app("com.fabushi.demo".to_string(), true).unwrap());
 }
+
+#[test]
+fn fapp_directory_packaging_skips_preexisting_fapp_archives() {
+    let tmp = TempDir::new().unwrap();
+    let policy = FappVerificationPolicy::default().allow_local_dev(true);
+
+    // 1. Direct FappPackageBuilder::add_directory + build_unsigned skips *.fapp (any case, root or nested).
+    let raw_dir = tmp.path().join("raw-project");
+    fs::create_dir_all(raw_dir.join("ui/web")).unwrap();
+    fs::create_dir_all(raw_dir.join("dist")).unwrap();
+    fs::write(raw_dir.join("ui/web/index.html"), b"<html><body>Hello</body></html>").unwrap();
+    fs::write(raw_dir.join("previous.fapp"), b"stale-root-archive").unwrap();
+    fs::write(raw_dir.join("UPPER.FAPP"), b"stale-upper-archive").unwrap();
+    fs::write(raw_dir.join("dist/nested.Fapp"), b"stale-nested-archive").unwrap();
+
+    let mut manifest = sample_manifest("com.fabushi.skipfapp", "skip-fapp", "1.0.0");
+    manifest.trust_tier = AppTrustTier::LocalDev;
+    manifest.entry.logic_wasm = None;
+    manifest.entry.ui_schema = None;
+    manifest.icon = None;
+    manifest.contributions = AppContributions::default();
+
+    let mut builder = FappPackageBuilder::new(manifest).expect("valid manifest");
+    builder.add_directory(&raw_dir).expect("add directory");
+    let unsigned_bytes = builder.build_unsigned().expect("build unsigned fapp");
+    let verified_raw = inspect_and_verify_fapp(&unsigned_bytes, &policy).expect("verify unsigned");
+    assert!(verified_raw.files.contains_key("ui/web/index.html"));
+    assert!(
+        verified_raw
+            .files
+            .keys()
+            .all(|k| !k.to_ascii_lowercase().ends_with(".fapp")),
+        "archive must not embed any *.fapp files: {:?}",
+        verified_raw.files.keys().collect::<Vec<_>>()
+    );
+
+    // 2. pack_miniapp_project_for_preview skips pre-existing and re-emitted *.fapp archives cleanly.
+    let studio_root = tmp.path().join("studio");
+    let scaffolded = scaffold_miniapp_project(
+        &studio_root,
+        &MiniAppScaffoldRequest {
+            slug: "repack-guard".to_string(),
+            name: "Repack Guard".to_string(),
+            description: "Verifies re-packing never recursively embeds prior .fapp archives."
+                .to_string(),
+            category: "productivity".to_string(),
+            author_name: "Fabushi Test".to_string(),
+            template: MiniAppTemplateKind::WebCanvas,
+            capabilities: vec!["storage.local".to_string()],
+            allow_hosts: vec![],
+            app_id: None,
+            icon_emoji: Some("🪷".to_string()),
+        },
+    )
+    .expect("scaffold miniapp");
+
+    let (first_bytes, _) =
+        pack_miniapp_project_for_preview(&scaffolded.project_dir).expect("initial preview pack");
+
+    // Simulate a previous .fapp archive (plus uppercase/nested variants) inside the project dir.
+    fs::write(scaffolded.project_dir.join("repack-guard.fapp"), &first_bytes).unwrap();
+    fs::create_dir_all(scaffolded.project_dir.join("exports")).unwrap();
+    fs::write(scaffolded.project_dir.join("exports/BACKUP.FAPP"), &first_bytes).unwrap();
+
+    let (second_bytes, _) =
+        pack_miniapp_project_for_preview(&scaffolded.project_dir).expect("repack preview");
+    let verified_preview =
+        inspect_and_verify_fapp(&second_bytes, &policy).expect("verify repacked preview");
+    assert!(verified_preview.files.contains_key("ui/web/index.html"));
+    assert!(
+        verified_preview
+            .files
+            .keys()
+            .all(|k| !k.to_ascii_lowercase().ends_with(".fapp")),
+        "repacked preview archive must not embed *.fapp files: {:?}",
+        verified_preview.files.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(second_bytes, first_bytes);
+}
+

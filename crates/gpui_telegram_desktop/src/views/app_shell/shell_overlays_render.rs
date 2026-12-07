@@ -613,6 +613,7 @@ impl AppShell {
             || self.downloads_manager.read(cx).is_open
             || self.modal_container.read(cx).is_modal_active()
             || self.is_publish_review_modal_active(cx)
+            || self.is_miniapp_publish_modal_active(cx)
             || bot_identity_edit_modal_open
             || self.global_search_modal.is_some()
             || self.usage_dialog.is_some()

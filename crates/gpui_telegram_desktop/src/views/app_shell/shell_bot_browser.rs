@@ -528,6 +528,21 @@ pub struct ShellBotBrowserState {
     pub feed_event_listener_generation: u64,
     /// Whether the `FabushiFeedService` broadcast listener task is currently active for this session.
     pub feed_event_listener_running: bool,
+    /// Shared Desktop MiniApp Studio & Official Local AI Review host bridge attached to `local_fabushi`.
+    pub miniapp_studio_bridge:
+        Option<Arc<super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioBridge>>,
+    /// Generation guard for the `DesktopMiniAppStudioBridge` -> `AppShell` UI event listener.
+    pub miniapp_studio_event_listener_generation: u64,
+    /// Active human confirmation request awaiting explicit user click before local AI review quota spend.
+    pub miniapp_studio_pending_consent:
+        Option<super::desktop_miniapp_studio_bridge::PendingMiniAppReviewConsent>,
+    /// Bounded stream of recent Official Local AI Review progress events (`(draft_id, event)`).
+    pub miniapp_studio_recent_progress: Vec<(String, fabushi_harness::apps::ReviewProgressEvent)>,
+    /// Most recent successful Official App Store publish response (for UI confirmation/deep-link card).
+    pub miniapp_studio_last_published:
+        Option<gpui_telegram_proto::miniapp_submission_contracts::SubmitStoreAppResponse>,
+    /// Set to `true` whenever a Bot or modal mutates submissions so "我的发布" refreshes cleanly.
+    pub miniapp_studio_submissions_dirty: bool,
 }
 
 impl Default for ShellBotBrowserState {
@@ -601,6 +616,12 @@ impl ShellBotBrowserState {
             platform_im_event_listener_generation: 0,
             feed_event_listener_generation: 0,
             feed_event_listener_running: false,
+            miniapp_studio_bridge: None,
+            miniapp_studio_event_listener_generation: 0,
+            miniapp_studio_pending_consent: None,
+            miniapp_studio_recent_progress: Vec::new(),
+            miniapp_studio_last_published: None,
+            miniapp_studio_submissions_dirty: false,
         }
     }
 
@@ -621,6 +642,15 @@ impl ShellBotBrowserState {
         self.feed_event_listener_generation =
             self.feed_event_listener_generation.wrapping_add(1);
         self.feed_event_listener_running = false;
+        if let Some(pending) = self.miniapp_studio_pending_consent.take() {
+            pending.resolve(false);
+        }
+        self.miniapp_studio_bridge = None;
+        self.miniapp_studio_event_listener_generation =
+            self.miniapp_studio_event_listener_generation.wrapping_add(1);
+        self.miniapp_studio_recent_progress.clear();
+        self.miniapp_studio_last_published = None;
+        self.miniapp_studio_submissions_dirty = false;
         self.local_fabushi = None;
         *self.shared_local_fabushi.write() = None;
         if let Ok(mut reg) = self.shared_mcp_registry.write() {
@@ -2021,6 +2051,25 @@ impl AppShell {
             im_bridge,
             miniapp_bridge,
         )));
+        let fapp_host = self.ensure_fapp_host();
+        let submission_service = Arc::new(fabushi_harness::apps::SubmissionService::new(
+            Arc::clone(harness.state_db()),
+            Arc::clone(harness.approvals()),
+        ));
+        let (studio_tx, _studio_rx) = tokio::sync::mpsc::unbounded_channel();
+        let studio_bridge = Arc::new(
+            super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioBridge::new(
+                submission_service,
+                fapp_host,
+                Arc::clone(&self.client),
+                Arc::clone(&host),
+                self.session_sync.user_id,
+                studio_tx,
+            ),
+        );
+        host.set_miniapp_studio_bridge(Arc::clone(&studio_bridge)
+            as Arc<dyn gpui_telegram_agent::hermes::MiniAppStudioHostBridge>);
+        self.bot_browser.miniapp_studio_bridge = Some(studio_bridge);
         if let Some(ref orch) = self.bot_browser.orchestrator {
             harness.attach_browser_orchestrator(Arc::clone(orch));
             host.set_bot_browser(Arc::clone(orch));
@@ -2146,7 +2195,7 @@ impl AppShell {
     /// Attaches an in-process `FabushiBotHost` and immediately synchronizes it into any
     /// already-open `BrowserWorkspace` instance plus live Marketplace connectors, MCP tools,
     /// the unified background workflow scheduler, local autonomous Editorial Feed driver/listener,
-    /// and `DesktopPlatformImBridge`.
+    /// `DesktopPlatformImBridge`, and `DesktopMiniAppStudioBridge`.
     pub fn attach_local_fabushi_host_with_cx(
         &mut self,
         host: Arc<FabushiBotHost>,
@@ -2173,6 +2222,7 @@ impl AppShell {
                 }
             });
         }
+        self.attach_desktop_miniapp_studio_bridge_with_events(&host, cx);
         self.ensure_extension_bridge_started(cx);
         self.register_browser_origin_allow_always_persistence_hook(&host, cx);
         self.spawn_watch_runtime_listener(host, cx);
@@ -2400,6 +2450,203 @@ impl AppShell {
             }
         })
         .detach();
+    }
+
+    /// Returns the single shared Layer-1 [`fabushi_harness::apps::SubmissionService`] backed by
+    /// `FabushiLocalHarness` (`FabushiStateDb` + `ApprovalLedger`), reusing the active
+    /// `DesktopMiniAppStudioBridge`'s instance when attached so Chat Bots and Desktop UI share
+    /// identical SQLite drafts and single-use `ApproveOnce` quota consent records.
+    pub fn ensure_miniapp_submission_service(
+        &mut self,
+    ) -> Arc<fabushi_harness::apps::SubmissionService> {
+        if let Some(ref bridge) = self.bot_browser.miniapp_studio_bridge {
+            return gpui_telegram_agent::hermes::MiniAppStudioHostBridge::submission_service(
+                bridge.as_ref(),
+            );
+        }
+        let harness = self.ensure_fabushi_harness();
+        Arc::new(fabushi_harness::apps::SubmissionService::new(
+            Arc::clone(harness.state_db()),
+            Arc::clone(harness.approvals()),
+        ))
+    }
+
+    /// Returns the currently attached [`super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioBridge`], if any.
+    pub fn active_miniapp_studio_bridge(
+        &self,
+    ) -> Option<Arc<super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioBridge>> {
+        self.bot_browser.miniapp_studio_bridge.clone()
+    }
+
+    /// Resolves the active pending human AI-review quota confirmation prompt (if any), recording
+    /// value-bound `ApproveOnce` in `ApprovalLedger` when `approved == true`.
+    pub fn resolve_pending_miniapp_review_consent(
+        &mut self,
+        approved: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        let Some(pending) = self.bot_browser.miniapp_studio_pending_consent.take() else {
+            return Ok(false);
+        };
+        let res = if let Some(ref bridge) = self.bot_browser.miniapp_studio_bridge {
+            bridge.confirm_and_resolve_consent(&pending, approved)
+        } else {
+            if approved {
+                let svc = self.ensure_miniapp_submission_service();
+                let session =
+                    gpui_telegram_agent::hermes::review_consent_session_id(&pending.draft_id);
+                svc.confirm_review_consent(&session, &pending.draft_id, &pending.draft.content_sha256)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(pending.resolve(approved))
+        };
+        cx.notify();
+        res
+    }
+
+    /// Wires [`super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioBridge`] with a live
+    /// unbounded UI event channel onto `host` so Chat Bots can inspect websites, scaffold & live
+    /// preview `.fapp` apps, trigger explicit-consent local AI review, and publish directly to
+    /// the Official Fabushi App Store with instant Desktop UI synchronization.
+    pub fn attach_desktop_miniapp_studio_bridge_with_events(
+        &mut self,
+        host: &Arc<FabushiBotHost>,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_browser.miniapp_studio_event_listener_generation = self
+            .bot_browser
+            .miniapp_studio_event_listener_generation
+            .wrapping_add(1);
+        let expected_gen = self.bot_browser.miniapp_studio_event_listener_generation;
+        let submission_service = self.ensure_miniapp_submission_service();
+        let fapp_host = self.ensure_fapp_host();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
+            super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioEvent,
+        >();
+        let bridge = Arc::new(
+            super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioBridge::new(
+                submission_service,
+                fapp_host,
+                Arc::clone(&self.client),
+                Arc::clone(host),
+                self.session_sync.user_id,
+                tx,
+            ),
+        );
+        host.set_miniapp_studio_bridge(
+            Arc::clone(&bridge) as Arc<dyn gpui_telegram_agent::hermes::MiniAppStudioHostBridge>
+        );
+        self.bot_browser.miniapp_studio_bridge = Some(bridge);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            while let Some(ev) = rx.recv().await {
+                let keep_running = weak
+                    .update(app, |shell, cx| {
+                        if shell.bot_browser.miniapp_studio_event_listener_generation
+                            != expected_gen
+                        {
+                            return false;
+                        }
+                        shell.handle_miniapp_studio_event(ev, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Applies one live [`super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioEvent`] onto
+    /// `AppShell` (opens live previews, surfaces explicit consent prompts, streams review progress,
+    /// and refreshes the Official App Store catalog after publish/unpublish/republish).
+    pub fn handle_miniapp_studio_event(
+        &mut self,
+        event: super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioEvent,
+        cx: &mut Context<Self>,
+    ) {
+        use super::desktop_miniapp_studio_bridge::{
+            DesktopMiniAppStudioEvent, PendingMiniAppReviewConsent,
+        };
+        let is_zh = self.active_lang_id().starts_with("zh");
+        match event {
+            DesktopMiniAppStudioEvent::ConsentRequested {
+                draft_id,
+                draft,
+                provider,
+                reply,
+            } => {
+                // Decline any stale superseded pending consent so its awaiting future doesn't hang.
+                if let Some(prev) = self.bot_browser.miniapp_studio_pending_consent.take() {
+                    prev.resolve(false);
+                }
+                let app_name = draft.manifest.name.clone();
+                let draft_for_modal = draft.clone();
+                let provider_for_modal = provider.clone();
+                self.bot_browser.miniapp_studio_pending_consent =
+                    Some(PendingMiniAppReviewConsent {
+                        draft_id,
+                        draft,
+                        provider,
+                        reply,
+                    });
+                self.open_miniapp_publish_modal_for_bot_consent(
+                    draft_for_modal,
+                    provider_for_modal,
+                    cx,
+                );
+                let msg = if is_zh {
+                    format!("「{app_name}」等待您确认使用本地 AI 额度开始官方审核")
+                } else {
+                    format!(
+                        "Confirm local AI quota to run Official Review for '{app_name}'"
+                    )
+                };
+                self.show_non_chat_toast(msg, 4_500, cx);
+                cx.notify();
+            }
+            DesktopMiniAppStudioEvent::ReviewProgress { draft_id, event } => {
+                if self.bot_browser.miniapp_studio_recent_progress.len() >= 64 {
+                    self.bot_browser.miniapp_studio_recent_progress.remove(0);
+                }
+                self.bot_browser
+                    .miniapp_studio_recent_progress
+                    .push((draft_id.clone(), event.clone()));
+                self.apply_miniapp_review_progress_to_modal(&draft_id, event, cx);
+                cx.notify();
+            }
+            DesktopMiniAppStudioEvent::PreviewLaunched { app_id, .. } => {
+                self.sync_fapp_contributions(cx);
+                let _ = self.launch_installed_fapp_offline_with_reload(&app_id, true, cx);
+                cx.notify();
+            }
+            DesktopMiniAppStudioEvent::StorePublished { response } => {
+                let app_id = response.app_id.clone();
+                let status = response.status.clone();
+                let resp_for_modal = response.clone();
+                self.bot_browser.miniapp_studio_last_published = Some(response);
+                self.bot_browser.miniapp_studio_submissions_dirty = true;
+                self.apply_miniapp_store_published_to_modal(resp_for_modal, cx);
+                let msg = if is_zh {
+                    format!("已提交至 Fabushi 官方应用商店：{app_id}（{status}）")
+                } else {
+                    format!("Submitted to Fabushi Official App Store: {app_id} ({status})")
+                };
+                self.show_non_chat_toast(msg, 4_000, cx);
+                self.sync_fapp_contributions(cx);
+                self.refresh_content_hub_catalog(crate::views::ContentHubSection::AppStore, cx);
+                cx.notify();
+            }
+            DesktopMiniAppStudioEvent::SubmissionsChanged => {
+                self.bot_browser.miniapp_studio_submissions_dirty = true;
+                if self.is_miniapp_publish_modal_active(cx) {
+                    self.miniapp_studio_refresh_submissions(cx);
+                }
+                self.refresh_content_hub_catalog(crate::views::ContentHubSection::AppStore, cx);
+                cx.notify();
+            }
+        }
     }
 
     /// Synchronizes `BrowserPreferences` (subagent-only mode, domain allow/block/loopback policy,

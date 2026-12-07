@@ -5316,6 +5316,10 @@ pub fn render_marketplace_hub_view(
                 .child(tr_str(&lang, "小程序与内容", "Mini Apps & Media")),
         );
 
+    let miniapp_total_count = ws.remote_fapp_catalog.len()
+        + ws.installed_fapp_records.len()
+        + ws.installed_hosted_records.len();
+
     for tab in MarketplaceNavTab::MEDIA_STORE_TABS {
         let icon = match tab {
             MarketplaceNavTab::MiniApps => IconName::HubAppStore,
@@ -5324,13 +5328,18 @@ pub fn render_marketplace_hub_view(
             _ => IconName::HubAppStore,
         };
         let active = active_tab == tab;
+        let badge = if tab == MarketplaceNavTab::MiniApps && miniapp_total_count > 0 {
+            Some(miniapp_total_count.to_string())
+        } else {
+            None
+        };
         left_sidebar = left_sidebar.child(
             render_nav_row(
                 SharedString::from(format!("mkt-nav-{}", tab.slug())),
                 icon,
                 tab.localized_label(&lang),
                 active,
-                None,
+                badge,
                 pal,
             )
             .on_mouse_down(
@@ -5341,6 +5350,24 @@ pub fn render_marketplace_hub_view(
             ),
         );
     }
+    left_sidebar = left_sidebar.child(
+        render_nav_row(
+            "mkt-nav-submit-miniapp",
+            IconName::HubPublish,
+            tr_str(&lang, "发布小程序", "Submit MiniApp"),
+            false,
+            None,
+            pal,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _, _, cx| {
+                cx.emit(ContentHubEvent::OpenMiniAppPublishStudio {
+                    initial_tab: crate::views::content_hub::MiniAppStudioTab::Website,
+                });
+            }),
+        ),
+    );
 
     // 3. Dynamic `你的应用` (`Your apps`) section: connected Connector apps + installed `.fapp` & Mini Apps
     let installed_fapps_sidebar: Vec<_> = ws.installed_fapp_records.clone();

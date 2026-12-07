@@ -4,9 +4,10 @@
 use std::collections::BTreeSet;
 
 use super::manifest::{
-    AppPlatform, AppTrustTier, CANONICAL_APP_CAPABILITIES, FABUSHI_APP_SCHEMA_V1,
-    FabushiAppManifestV1, ManifestError, NegotiatedCapabilities, PermissionDiffReport, SemVer,
-    TrustTierChange,
+    AppDistributionKind, AppPlatform, AppStoreListingSpec, AppTrustTier,
+    CANONICAL_APP_CAPABILITIES, FABUSHI_APP_SCHEMA_V1, FabushiAppManifestV1, HostedWebAppSpec,
+    HostedWebBridgeMode, HostedWebOwnershipMode, ManifestError, NegotiatedCapabilities,
+    PermissionDiffReport, SemVer, TrustTierChange,
 };
 
 /// Returns `true` iff `id` matches reverse-DNS `^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$` (3..=96 chars).
@@ -302,6 +303,256 @@ pub fn validate_manifest(manifest: &FabushiAppManifestV1) -> Result<(), Manifest
             }
         })?;
     }
+
+    match manifest.distribution_kind {
+        AppDistributionKind::FappBundle => {
+            if manifest.hosted_web.is_some() {
+                return Err(ManifestError::UnexpectedHostedWebSpec);
+            }
+        }
+        AppDistributionKind::HostedUrl => {
+            let spec = manifest
+                .hosted_web
+                .as_ref()
+                .ok_or(ManifestError::MissingHostedWebSpec)?;
+            validate_hosted_web_spec(manifest, spec)?;
+        }
+    }
+
+    if let Some(listing) = &manifest.listing {
+        validate_store_listing(manifest.distribution_kind, listing)?;
+    }
+
+    Ok(())
+}
+
+fn contains_forbidden_invisible_or_control(input: &str) -> bool {
+    input.chars().any(|c| {
+        browser_policy::is_bidi_control(c)
+            || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{FEFF}')
+    })
+}
+
+fn validate_strict_public_https_url(field: &'static str, raw: &str) -> Result<String, ManifestError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ManifestError::InvalidHostedUrl {
+            field,
+            url: raw.to_string(),
+            reason: "URL cannot be empty".to_string(),
+        });
+    }
+    if contains_forbidden_invisible_or_control(trimmed) {
+        return Err(ManifestError::InvalidHostedUrl {
+            field,
+            url: raw.to_string(),
+            reason: "URL contains BiDi or control characters".to_string(),
+        });
+    }
+    if !trimmed.starts_with("https://") {
+        return Err(ManifestError::InvalidHostedUrl {
+            field,
+            url: raw.to_string(),
+            reason: "URL must use the `https://` scheme".to_string(),
+        });
+    }
+    if browser_policy::is_http_with_credentials(trimmed) {
+        return Err(ManifestError::InvalidHostedUrl {
+            field,
+            url: raw.to_string(),
+            reason: "embedded credentials in URL are forbidden".to_string(),
+        });
+    }
+    if !browser_policy::is_public_http_url(trimmed) {
+        return Err(ManifestError::InvalidHostedUrl {
+            field,
+            url: raw.to_string(),
+            reason: "URL rejected by browser_policy public network guard (SSRF/private/invalid)"
+                .to_string(),
+        });
+    }
+    url::Url::parse(trimmed).map_err(|e| ManifestError::InvalidHostedUrl {
+        field,
+        url: raw.to_string(),
+        reason: format!("invalid URL syntax: {e}"),
+    })?;
+    Ok(trimmed.to_string())
+}
+
+fn validate_strict_https_origin(field: &'static str, raw: &str) -> Result<String, ManifestError> {
+    let trimmed = raw.trim();
+    if trimmed.contains('*') {
+        return Err(ManifestError::InvalidHostedUrl {
+            field,
+            url: raw.to_string(),
+            reason: "wildcards are forbidden in origin allowlists".to_string(),
+        });
+    }
+    let validated = validate_strict_public_https_url(field, trimmed)?;
+    let origin = browser_policy::destination_origin(&validated).ok_or_else(|| {
+        ManifestError::InvalidHostedUrl {
+            field,
+            url: raw.to_string(),
+            reason: "could not derive canonical origin".to_string(),
+        }
+    })?;
+    if !validated.eq_ignore_ascii_case(&origin) {
+        return Err(ManifestError::InvalidHostedUrl {
+            field,
+            url: raw.to_string(),
+            reason: format!("must be an exact origin (`{origin}`) without path, query, or fragment"),
+        });
+    }
+    Ok(origin)
+}
+
+fn validate_hosted_web_spec(
+    manifest: &FabushiAppManifestV1,
+    spec: &HostedWebAppSpec,
+) -> Result<(), ManifestError> {
+    let launch_url = validate_strict_public_https_url("hostedWeb.launchUrl", &spec.launch_url)?;
+    let launch_origin = browser_policy::destination_origin(&launch_url).ok_or_else(|| {
+        ManifestError::InvalidHostedUrl {
+            field: "hostedWeb.launchUrl",
+            url: spec.launch_url.clone(),
+            reason: "could not derive origin from launchUrl".to_string(),
+        }
+    })?;
+    let canonical_origin =
+        validate_strict_https_origin("hostedWeb.canonicalOrigin", &spec.canonical_origin)?;
+    if !canonical_origin.eq_ignore_ascii_case(&launch_origin) {
+        return Err(ManifestError::InvalidHostedWebPolicy {
+            reason: format!(
+                "hostedWeb.canonicalOrigin `{canonical_origin}` must match launchUrl origin `{launch_origin}`"
+            ),
+        });
+    }
+
+    if spec.allowed_nav_origins.is_empty() {
+        return Err(ManifestError::InvalidHostedWebPolicy {
+            reason: "hostedWeb.allowedNavOrigins must include at least canonicalOrigin".to_string(),
+        });
+    }
+    let mut normalized_allowed = BTreeSet::new();
+    for raw_origin in &spec.allowed_nav_origins {
+        let origin = validate_strict_https_origin("hostedWeb.allowedNavOrigins", raw_origin)?;
+        normalized_allowed.insert(origin.to_ascii_lowercase());
+    }
+    if !normalized_allowed.contains(&canonical_origin.to_ascii_lowercase()) {
+        return Err(ManifestError::InvalidHostedWebPolicy {
+            reason: format!(
+                "hostedWeb.allowedNavOrigins must contain canonicalOrigin `{canonical_origin}`"
+            ),
+        });
+    }
+
+    for (field, opt_url) in [
+        ("hostedWeb.iconUrl", &spec.icon_url),
+        ("hostedWeb.coverImageUrl", &spec.cover_image_url),
+        ("hostedWeb.pwaManifestUrl", &spec.pwa_manifest_url),
+    ] {
+        if let Some(u) = opt_url {
+            if !u.trim().is_empty() {
+                validate_strict_public_https_url(field, u)?;
+            }
+        }
+    }
+
+    if contains_forbidden_invisible_or_control(&spec.attribution_text) {
+        return Err(ManifestError::InvalidHostedWebPolicy {
+            reason: "hostedWeb.attributionText contains BiDi or control characters".to_string(),
+        });
+    }
+
+    if spec.ownership_mode == HostedWebOwnershipMode::ThirdPartyDirectory {
+        if spec.attribution_text.trim().is_empty() {
+            return Err(ManifestError::InvalidHostedWebPolicy {
+                reason: "thirdPartyDirectory hosted apps require non-empty attributionText"
+                    .to_string(),
+            });
+        }
+        if spec.bridge_injection != HostedWebBridgeMode::None {
+            return Err(ManifestError::InvalidHostedWebPolicy {
+                reason: "thirdPartyDirectory hosted apps must set bridgeInjection to `none`"
+                    .to_string(),
+            });
+        }
+        if !manifest.capabilities.required.is_empty() || !manifest.capabilities.optional.is_empty() {
+            return Err(ManifestError::InvalidHostedWebPolicy {
+                reason: "thirdPartyDirectory hosted apps must declare zero privileged capabilities"
+                    .to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_store_listing(
+    distribution_kind: AppDistributionKind,
+    listing: &AppStoreListingSpec,
+) -> Result<(), ManifestError> {
+    if let Some(tagline) = &listing.tagline {
+        if contains_forbidden_invisible_or_control(tagline) {
+            return Err(ManifestError::InvalidListing {
+                field: "listing.tagline",
+                reason: "contains BiDi or control characters".to_string(),
+            });
+        }
+        if tagline.chars().count() > 120 {
+            return Err(ManifestError::InvalidListing {
+                field: "listing.tagline",
+                reason: "must be at most 120 characters".to_string(),
+            });
+        }
+    }
+    if listing.tags.len() > 12 {
+        return Err(ManifestError::InvalidListing {
+            field: "listing.tags",
+            reason: "must contain at most 12 tags".to_string(),
+        });
+    }
+    for tag in &listing.tags {
+        let t = tag.trim();
+        if t.is_empty() || t.chars().count() > 32 || contains_forbidden_invisible_or_control(t) {
+            return Err(ManifestError::InvalidListing {
+                field: "listing.tags",
+                reason: format!("invalid tag `{tag}`"),
+            });
+        }
+    }
+    if listing.screenshots.len() > 8 {
+        return Err(ManifestError::InvalidListing {
+            field: "listing.screenshots",
+            reason: "must contain at most 8 screenshots".to_string(),
+        });
+    }
+    for shot in &listing.screenshots {
+        let trimmed = shot.trim();
+        if trimmed.starts_with("https://") {
+            validate_strict_public_https_url("listing.screenshots", trimmed)?;
+        } else if distribution_kind == AppDistributionKind::FappBundle {
+            validate_safe_archive_rel_path(trimmed).map_err(|reason| {
+                ManifestError::InvalidListing {
+                    field: "listing.screenshots",
+                    reason,
+                }
+            })?;
+        } else {
+            return Err(ManifestError::InvalidListing {
+                field: "listing.screenshots",
+                reason: "hostedUrl screenshots must be public HTTPS URLs".to_string(),
+            });
+        }
+    }
+    if let Some(badge) = &listing.review_badge {
+        if badge.overall_score > 100 || badge.rubric_version.trim().is_empty() {
+            return Err(ManifestError::InvalidListing {
+                field: "listing.reviewBadge",
+                reason: "invalid review badge score or rubricVersion".to_string(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -469,6 +720,26 @@ pub fn compute_permission_diff(
     if localhost_widened {
         added_hosts_set.insert("localhost".to_string());
     }
+    let old_nav: BTreeSet<String> = previous
+        .hosted_web
+        .as_ref()
+        .map(|h| h.allowed_nav_origins.iter().map(|s| s.trim().to_ascii_lowercase()).collect())
+        .unwrap_or_default();
+    if let Some(next_hw) = &next.hosted_web {
+        for origin in &next_hw.allowed_nav_origins {
+            let norm = origin.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !old_nav.contains(&norm) {
+                added_hosts_set.insert(norm);
+            }
+        }
+    }
+    let bridge_widened = matches!(
+        (
+            previous.hosted_web.as_ref().map(|h| h.bridge_injection),
+            next.hosted_web.as_ref().map(|h| h.bridge_injection),
+        ),
+        (Some(HostedWebBridgeMode::None) | None, Some(HostedWebBridgeMode::CompatReadOnly))
+    );
     let added_hosts: Vec<String> = added_hosts_set.into_iter().collect();
     let trust_downgraded = trust_tier_changed.as_ref().is_some_and(|c| c.downgraded);
 
@@ -477,6 +748,7 @@ pub fn compute_permission_diff(
         || !added_hosts.is_empty()
         || subdomain_widened
         || localhost_widened
+        || bridge_widened
         || trust_downgraded;
 
     PermissionDiffReport {

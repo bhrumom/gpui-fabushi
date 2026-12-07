@@ -519,6 +519,10 @@ pub struct WkWebViewConfig {
     pub profile_id: Option<String>,
     pub ephemeral: bool,
     pub inject_telegram_proxy: bool,
+    pub enable_fabushi_host_bridge: bool,
+    pub inject_observer_scripts: bool,
+    pub require_isolated_data_store: bool,
+    pub allowed_nav_origins: Vec<String>,
     pub enable_dom_recorder: bool,
     pub load_popups_in_same_tab: bool,
     pub allow_file_urls: bool,
@@ -532,6 +536,10 @@ impl WkWebViewConfig {
             profile_id: None,
             ephemeral: false,
             inject_telegram_proxy: true,
+            enable_fabushi_host_bridge: true,
+            inject_observer_scripts: true,
+            require_isolated_data_store: false,
+            allowed_nav_origins: Vec::new(),
             enable_dom_recorder: false,
             load_popups_in_same_tab: false,
             allow_file_urls: false,
@@ -551,6 +559,48 @@ impl WkWebViewConfig {
             },
             ephemeral: false,
             inject_telegram_proxy: true,
+            enable_fabushi_host_bridge: true,
+            inject_observer_scripts: true,
+            require_isolated_data_store: false,
+            allowed_nav_origins: Vec::new(),
+            enable_dom_recorder: false,
+            load_popups_in_same_tab: false,
+            allow_file_urls: false,
+            is_dark_mode: true,
+            downloads_dir: None,
+        }
+    }
+
+    /// Standalone third-party website (`hostedUrl`) MiniApp configuration:
+    /// - Strictly partitioned per-`app_id` `WKWebsiteDataStore` (falls back to `nonPersistentDataStore`,
+    ///   NEVER shares `defaultDataStore` cookies/localStorage with Fabushi or other MiniApps)
+    /// - NEVER injects `TELEGRAM_WEBVIEW_PROXY_BOOT_JS` or `fabushiHost` privileged message handlers
+    ///   when `inject_compat_bridge == false` (`HostedWebBridgeMode::None`)
+    /// - Enforces `allowed_nav_origins` in `WKNavigationDelegate`
+    pub fn hosted_web_isolated(
+        app_id: impl Into<String>,
+        account_scope: Option<&str>,
+        allowed_nav_origins: Vec<String>,
+        inject_compat_bridge: bool,
+    ) -> Self {
+        let clean_app = app_id.into().trim().to_string();
+        let scope = account_scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let profile_id = if clean_app.is_empty() {
+            None
+        } else {
+            Some(format!("acct:{scope}:hosted-app:{clean_app}"))
+        };
+        Self {
+            profile_id,
+            ephemeral: false,
+            inject_telegram_proxy: inject_compat_bridge,
+            enable_fabushi_host_bridge: false,
+            inject_observer_scripts: inject_compat_bridge,
+            require_isolated_data_store: true,
+            allowed_nav_origins,
             enable_dom_recorder: false,
             load_popups_in_same_tab: false,
             allow_file_urls: false,
@@ -569,6 +619,10 @@ impl WkWebViewConfig {
             },
             ephemeral: false,
             inject_telegram_proxy: false,
+            enable_fabushi_host_bridge: true,
+            inject_observer_scripts: true,
+            require_isolated_data_store: false,
+            allowed_nav_origins: Vec::new(),
             enable_dom_recorder: true,
             load_popups_in_same_tab: false,
             allow_file_urls: false,
@@ -976,6 +1030,7 @@ pub struct SharedWebViewState {
     pub pending_bgra_snapshot: Mutex<Option<WkWebViewBgraSnapshot>>,
     pub downloads_dir: RwLock<Option<PathBuf>>,
     pub pinned_fapp_id: RwLock<Option<String>>,
+    pub allowed_nav_origins: RwLock<Vec<String>>,
     pub event_queue: Arc<Mutex<VecDeque<WkWebViewEvent>>>,
     pub wakeup_tx: UnboundedSender<()>,
 }
@@ -1005,6 +1060,7 @@ impl SharedWebViewState {
             pending_bgra_snapshot: Mutex::new(None),
             downloads_dir: RwLock::new(config.downloads_dir.clone()),
             pinned_fapp_id: RwLock::new(None),
+            allowed_nav_origins: RwLock::new(config.allowed_nav_origins.clone()),
             event_queue: Arc::new(Mutex::new(VecDeque::new())),
             wakeup_tx,
         }
@@ -2450,6 +2506,36 @@ extern "C" fn nav_decide_policy(
                             {
                                 policy = 0; // WKNavigationActionPolicyCancel
                             }
+                        } else {
+                            let allowed_origins = shared.allowed_nav_origins.read().clone();
+                            if !allowed_origins.is_empty() {
+                                let target_frame: *mut Object =
+                                    msg_send![navigation_action, targetFrame];
+                                let is_main_frame = if target_frame.is_null() {
+                                    true
+                                } else {
+                                    let mf: BOOL = msg_send![target_frame, isMainFrame];
+                                    mf != NO
+                                };
+                                match super::bot_attach_web_view::evaluate_hosted_navigation_policy(
+                                    &url_str,
+                                    is_main_frame,
+                                    &allowed_origins,
+                                ) {
+                                    super::bot_attach_web_view::HostedNavDecision::AllowInWebView => {}
+                                    super::bot_attach_web_view::HostedNavDecision::OpenExternally(
+                                        ext_url,
+                                    ) => {
+                                        policy = 0; // WKNavigationActionPolicyCancel
+                                        shared.push_event(WkWebViewEvent::OpenInNewTab {
+                                            url: ext_url,
+                                        });
+                                    }
+                                    super::bot_attach_web_view::HostedNavDecision::BlockUnsafe => {
+                                        policy = 0; // WKNavigationActionPolicyCancel
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3004,6 +3090,28 @@ extern "C" fn ui_create_webview_for_popup(
                     return ptr::null_mut();
                 }
                 if is_fapp_uri {
+                    return ptr::null_mut();
+                }
+
+                // Enforce strict origin allowlist on `target="_blank"` / `window.open` for `hostedUrl`
+                // third-party websites: out-of-origin public URLs open in the external system browser.
+                let allowed_origins = shared.allowed_nav_origins.read().clone();
+                if !allowed_origins.is_empty() {
+                    match super::bot_attach_web_view::evaluate_hosted_navigation_policy(
+                        &url_str,
+                        true,
+                        &allowed_origins,
+                    ) {
+                        super::bot_attach_web_view::HostedNavDecision::AllowInWebView => {
+                            if !webview.is_null() && !req.is_null() {
+                                let _: *mut Object = msg_send![webview, loadRequest: req];
+                            }
+                        }
+                        super::bot_attach_web_view::HostedNavDecision::OpenExternally(ext_url) => {
+                            shared.push_event(WkWebViewEvent::OpenInNewTab { url: ext_url });
+                        }
+                        super::bot_attach_web_view::HostedNavDecision::BlockUnsafe => {}
+                    }
                     return ptr::null_mut();
                 }
 
@@ -3999,6 +4107,7 @@ pub struct EmbeddedWkWebView {
     webview: *mut Object,
     loaded_url: String,
     is_miniapp: bool,
+    bring_to_front_on_show: bool,
     is_hidden: bool,
     last_frame: Option<(f64, f64, f64, f64)>,
     last_zoom: Option<f64>,
@@ -4108,7 +4217,17 @@ impl EmbeddedWkWebView {
             }
 
             // Configure profile-scoped or ephemeral WKWebsiteDataStore.
+            // When `require_isolated_data_store` is set (standalone `hostedUrl` websites), never fall
+            // back to `defaultDataStore` — use `nonPersistentDataStore` if `dataStoreForIdentifier:`
+            // is unavailable so cookies/localStorage never leak into Fabushi or other MiniApps.
             if let Some(ds_cls) = Class::get("WKWebsiteDataStore") {
+                let fallback_store = || -> *mut Object {
+                    if config.require_isolated_data_store {
+                        msg_send![ds_cls, nonPersistentDataStore]
+                    } else {
+                        msg_send![ds_cls, defaultDataStore]
+                    }
+                };
                 let data_store: *mut Object = if config.ephemeral {
                     msg_send![ds_cls, nonPersistentDataStore]
                 } else if let Some(ref pid) = config.profile_id {
@@ -4130,15 +4249,15 @@ impl EmbeddedWkWebView {
                             ptr::null_mut()
                         };
                         if store.is_null() {
-                            msg_send![ds_cls, defaultDataStore]
+                            fallback_store()
                         } else {
                             store
                         }
                     } else {
-                        msg_send![ds_cls, defaultDataStore]
+                        fallback_store()
                     }
                 } else {
-                    msg_send![ds_cls, defaultDataStore]
+                    fallback_store()
                 };
                 if !data_store.is_null() {
                     let _: () = msg_send![wk_config, setWebsiteDataStore: data_store];
@@ -4168,45 +4287,63 @@ impl EmbeddedWkWebView {
                 }
             }
 
-            let recorder_boot_source = if config.enable_dom_recorder {
-                format!("window.__gpuiDomRecorderEnabled = true;\n{WK_DOM_RECORDER_JS}")
+            if config.inject_observer_scripts {
+                let recorder_boot_source = if config.enable_dom_recorder {
+                    format!("window.__gpuiDomRecorderEnabled = true;\n{WK_DOM_RECORDER_JS}")
+                } else {
+                    format!("window.__gpuiDomRecorderEnabled = false;\n{WK_DOM_RECORDER_JS}")
+                };
+                let rec_js = alloc_nsstring(&recorder_boot_source);
+                let rec_script: *mut Object = msg_send![script_cls, alloc];
+                let rec_script: *mut Object = msg_send![
+                    rec_script,
+                    initWithSource: rec_js
+                    injectionTime: 0isize
+                    forMainFrameOnly: YES
+                ];
+                let _: () = msg_send![rec_js, release];
+                if !rec_script.is_null() {
+                    let _: () = msg_send![ucc, addUserScript: rec_script];
+                    let _: () = msg_send![rec_script, release];
+                }
+
+                let obs_js = alloc_nsstring(FABUSHI_OBSERVER_BOOT_JS);
+                let obs_script: *mut Object = msg_send![script_cls, alloc];
+                let obs_script: *mut Object = msg_send![
+                    obs_script,
+                    initWithSource: obs_js
+                    injectionTime: 0isize
+                    forMainFrameOnly: YES
+                ];
+                let _: () = msg_send![obs_js, release];
+                if !obs_script.is_null() {
+                    let _: () = msg_send![ucc, addUserScript: obs_script];
+                    let _: () = msg_send![obs_script, release];
+                }
+            }
+
+            let register_telegram_handler = config.inject_telegram_proxy;
+            let register_recorder_handler = config.inject_observer_scripts;
+            let register_fabushi_host_handler = config.enable_fabushi_host_bridge;
+
+            let script_handler: *mut Object = if register_telegram_handler {
+                msg_send![handler_cls, new]
             } else {
-                format!("window.__gpuiDomRecorderEnabled = false;\n{WK_DOM_RECORDER_JS}")
+                ptr::null_mut()
             };
-            let rec_js = alloc_nsstring(&recorder_boot_source);
-            let rec_script: *mut Object = msg_send![script_cls, alloc];
-            let rec_script: *mut Object = msg_send![
-                rec_script,
-                initWithSource: rec_js
-                injectionTime: 0isize
-                forMainFrameOnly: YES
-            ];
-            let _: () = msg_send![rec_js, release];
-            if !rec_script.is_null() {
-                let _: () = msg_send![ucc, addUserScript: rec_script];
-                let _: () = msg_send![rec_script, release];
-            }
-
-            let obs_js = alloc_nsstring(FABUSHI_OBSERVER_BOOT_JS);
-            let obs_script: *mut Object = msg_send![script_cls, alloc];
-            let obs_script: *mut Object = msg_send![
-                obs_script,
-                initWithSource: obs_js
-                injectionTime: 0isize
-                forMainFrameOnly: YES
-            ];
-            let _: () = msg_send![obs_js, release];
-            if !obs_script.is_null() {
-                let _: () = msg_send![ucc, addUserScript: obs_script];
-                let _: () = msg_send![obs_script, release];
-            }
-
-            let script_handler: *mut Object = msg_send![handler_cls, new];
-            let recorder_handler: *mut Object = msg_send![handler_cls, new];
-            let fabushi_host_handler: *mut Object = msg_send![handler_cls, new];
-            if script_handler.is_null()
-                || recorder_handler.is_null()
-                || fabushi_host_handler.is_null()
+            let recorder_handler: *mut Object = if register_recorder_handler {
+                msg_send![handler_cls, new]
+            } else {
+                ptr::null_mut()
+            };
+            let fabushi_host_handler: *mut Object = if register_fabushi_host_handler {
+                msg_send![handler_cls, new]
+            } else {
+                ptr::null_mut()
+            };
+            if (register_telegram_handler && script_handler.is_null())
+                || (register_recorder_handler && recorder_handler.is_null())
+                || (register_fabushi_host_handler && fabushi_host_handler.is_null())
             {
                 if !script_handler.is_null() {
                     let _: () = msg_send![script_handler, release];
@@ -4222,63 +4359,73 @@ impl EmbeddedWkWebView {
                 return None;
             }
 
-            let bridge_box = Box::into_raw(Box::new(BridgeState {
-                shared: Arc::clone(&shared),
-                mode: ScriptHandlerMode::TelegramBridge,
-            }));
-            (*script_handler).set_ivar(BRIDGE_IVAR_NAME, bridge_box as *mut c_void);
+            if !script_handler.is_null() {
+                let bridge_box = Box::into_raw(Box::new(BridgeState {
+                    shared: Arc::clone(&shared),
+                    mode: ScriptHandlerMode::TelegramBridge,
+                }));
+                (*script_handler).set_ivar(BRIDGE_IVAR_NAME, bridge_box as *mut c_void);
+                let handler_name = alloc_nsstring(SCRIPT_HANDLER_NAME);
+                let _: () =
+                    msg_send![ucc, addScriptMessageHandler: script_handler name: handler_name];
+                let _: () = msg_send![handler_name, release];
+            }
 
-            let recorder_box = Box::into_raw(Box::new(BridgeState {
-                shared: Arc::clone(&shared),
-                mode: ScriptHandlerMode::DomRecorder,
-            }));
-            (*recorder_handler).set_ivar(BRIDGE_IVAR_NAME, recorder_box as *mut c_void);
+            if !recorder_handler.is_null() {
+                let recorder_box = Box::into_raw(Box::new(BridgeState {
+                    shared: Arc::clone(&shared),
+                    mode: ScriptHandlerMode::DomRecorder,
+                }));
+                (*recorder_handler).set_ivar(BRIDGE_IVAR_NAME, recorder_box as *mut c_void);
+                let rec_name = alloc_nsstring(RECORDER_HANDLER_NAME);
+                let _: () =
+                    msg_send![ucc, addScriptMessageHandler: recorder_handler name: rec_name];
+                let _: () = msg_send![rec_name, release];
+            }
 
-            let fabushi_box = Box::into_raw(Box::new(BridgeState {
-                shared: Arc::clone(&shared),
-                mode: ScriptHandlerMode::FabushiHost,
-            }));
-            (*fabushi_host_handler).set_ivar(BRIDGE_IVAR_NAME, fabushi_box as *mut c_void);
-
-            let handler_name = alloc_nsstring(SCRIPT_HANDLER_NAME);
-            let _: () = msg_send![ucc, addScriptMessageHandler: script_handler name: handler_name];
-            let _: () = msg_send![handler_name, release];
-
-            let rec_name = alloc_nsstring(RECORDER_HANDLER_NAME);
-            let _: () = msg_send![ucc, addScriptMessageHandler: recorder_handler name: rec_name];
-            let _: () = msg_send![rec_name, release];
-
-            let fabushi_name = alloc_nsstring(FABUSHI_HOST_HANDLER_NAME);
-            let _: () =
-                msg_send![ucc, addScriptMessageHandler: fabushi_host_handler name: fabushi_name];
-            let _: () = msg_send![fabushi_name, release];
+            if !fabushi_host_handler.is_null() {
+                let fabushi_box = Box::into_raw(Box::new(BridgeState {
+                    shared: Arc::clone(&shared),
+                    mode: ScriptHandlerMode::FabushiHost,
+                }));
+                (*fabushi_host_handler).set_ivar(BRIDGE_IVAR_NAME, fabushi_box as *mut c_void);
+                let fabushi_name = alloc_nsstring(FABUSHI_HOST_HANDLER_NAME);
+                let _: () = msg_send![
+                    ucc,
+                    addScriptMessageHandler: fabushi_host_handler
+                    name: fabushi_name
+                ];
+                let _: () = msg_send![fabushi_name, release];
+            }
 
             let mut scheme_handler: *mut Object = ptr::null_mut();
-            let responds_scheme: BOOL = msg_send![
-                wk_config,
-                respondsToSelector: sel!(setURLSchemeHandler:forURLScheme:)
-            ];
-            if responds_scheme != NO {
-                if let Some(scheme_cls) = get_or_register_fabushi_scheme_handler_class() {
-                    let sh: *mut Object = msg_send![scheme_cls, new];
-                    if !sh.is_null() {
-                        (*sh).set_ivar(
-                            SHARED_IVAR_NAME,
-                            Arc::into_raw(Arc::clone(&shared)) as *mut c_void,
-                        );
-                        let ns_scheme = alloc_nsstring(FABUSHI_APP_SCHEME);
-                        let _: () = msg_send![
-                            wk_config,
-                            setURLSchemeHandler: sh
-                            forURLScheme: ns_scheme
-                        ];
-                        let _: () = msg_send![ns_scheme, release];
-                        scheme_handler = sh;
+            if config.enable_fabushi_host_bridge {
+                let responds_scheme: BOOL = msg_send![
+                    wk_config,
+                    respondsToSelector: sel!(setURLSchemeHandler:forURLScheme:)
+                ];
+                if responds_scheme != NO {
+                    if let Some(scheme_cls) = get_or_register_fabushi_scheme_handler_class() {
+                        let sh: *mut Object = msg_send![scheme_cls, new];
+                        if !sh.is_null() {
+                            (*sh).set_ivar(
+                                SHARED_IVAR_NAME,
+                                Arc::into_raw(Arc::clone(&shared)) as *mut c_void,
+                            );
+                            let ns_scheme = alloc_nsstring(FABUSHI_APP_SCHEME);
+                            let _: () = msg_send![
+                                wk_config,
+                                setURLSchemeHandler: sh
+                                forURLScheme: ns_scheme
+                            ];
+                            let _: () = msg_send![ns_scheme, release];
+                            scheme_handler = sh;
+                        }
                     }
                 }
             }
 
-            let (init_w, init_h) = if config.inject_telegram_proxy {
+            let (init_w, init_h) = if config.inject_telegram_proxy || config.require_isolated_data_store {
                 (480.0, 540.0)
             } else {
                 (1280.0, 800.0)
@@ -4295,18 +4442,24 @@ impl EmbeddedWkWebView {
                 msg_send![webview, initWithFrame: init_rect configuration: wk_config];
             let _: () = msg_send![wk_config, release];
             if webview.is_null() {
-                let n1 = alloc_nsstring(SCRIPT_HANDLER_NAME);
-                let _: () = msg_send![ucc, removeScriptMessageHandlerForName: n1];
-                let _: () = msg_send![n1, release];
-                let n2 = alloc_nsstring(RECORDER_HANDLER_NAME);
-                let _: () = msg_send![ucc, removeScriptMessageHandlerForName: n2];
-                let _: () = msg_send![n2, release];
-                let n3 = alloc_nsstring(FABUSHI_HOST_HANDLER_NAME);
-                let _: () = msg_send![ucc, removeScriptMessageHandlerForName: n3];
-                let _: () = msg_send![n3, release];
-                let _: () = msg_send![script_handler, release];
-                let _: () = msg_send![recorder_handler, release];
-                let _: () = msg_send![fabushi_host_handler, release];
+                if !script_handler.is_null() {
+                    let n1 = alloc_nsstring(SCRIPT_HANDLER_NAME);
+                    let _: () = msg_send![ucc, removeScriptMessageHandlerForName: n1];
+                    let _: () = msg_send![n1, release];
+                    let _: () = msg_send![script_handler, release];
+                }
+                if !recorder_handler.is_null() {
+                    let n2 = alloc_nsstring(RECORDER_HANDLER_NAME);
+                    let _: () = msg_send![ucc, removeScriptMessageHandlerForName: n2];
+                    let _: () = msg_send![n2, release];
+                    let _: () = msg_send![recorder_handler, release];
+                }
+                if !fabushi_host_handler.is_null() {
+                    let n3 = alloc_nsstring(FABUSHI_HOST_HANDLER_NAME);
+                    let _: () = msg_send![ucc, removeScriptMessageHandlerForName: n3];
+                    let _: () = msg_send![n3, release];
+                    let _: () = msg_send![fabushi_host_handler, release];
+                }
                 if !scheme_handler.is_null() {
                     let _: () = msg_send![scheme_handler, release];
                 }
@@ -4439,6 +4592,8 @@ impl EmbeddedWkWebView {
                     webview,
                     loaded_url: String::new(),
                     is_miniapp: config.inject_telegram_proxy,
+                    bring_to_front_on_show: config.inject_telegram_proxy
+                        || config.require_isolated_data_store,
                     is_hidden: true,
                     last_frame: None,
                     last_zoom: None,
@@ -4842,7 +4997,7 @@ impl EmbeddedWkWebView {
             || self.shared.ignore_hit_test.load(Ordering::Acquire);
         self.shared.ignore_hit_test.store(false, Ordering::Release);
         unsafe {
-            if self.is_miniapp && was_hidden_or_parked {
+            if self.bring_to_front_on_show && was_hidden_or_parked {
                 let subviews: *mut Object = msg_send![self.parent_ns_view, subviews];
                 let is_topmost = if !subviews.is_null() {
                     let last: *mut Object = msg_send![subviews, lastObject];
@@ -5112,18 +5267,30 @@ impl EmbeddedWkWebView {
                     let _: () = msg_send![handles.kvo_observer, release];
                 }
                 if !handles.user_content_controller.is_null() {
-                    let n1 = alloc_nsstring(SCRIPT_HANDLER_NAME);
-                    let _: () =
-                        msg_send![handles.user_content_controller, removeScriptMessageHandlerForName: n1];
-                    let _: () = msg_send![n1, release];
-                    let n2 = alloc_nsstring(RECORDER_HANDLER_NAME);
-                    let _: () =
-                        msg_send![handles.user_content_controller, removeScriptMessageHandlerForName: n2];
-                    let _: () = msg_send![n2, release];
-                    let n3 = alloc_nsstring(FABUSHI_HOST_HANDLER_NAME);
-                    let _: () =
-                        msg_send![handles.user_content_controller, removeScriptMessageHandlerForName: n3];
-                    let _: () = msg_send![n3, release];
+                    if !handles.script_handler.is_null() {
+                        let n1 = alloc_nsstring(SCRIPT_HANDLER_NAME);
+                        let _: () = msg_send![
+                            handles.user_content_controller,
+                            removeScriptMessageHandlerForName: n1
+                        ];
+                        let _: () = msg_send![n1, release];
+                    }
+                    if !handles.recorder_handler.is_null() {
+                        let n2 = alloc_nsstring(RECORDER_HANDLER_NAME);
+                        let _: () = msg_send![
+                            handles.user_content_controller,
+                            removeScriptMessageHandlerForName: n2
+                        ];
+                        let _: () = msg_send![n2, release];
+                    }
+                    if !handles.fabushi_host_handler.is_null() {
+                        let n3 = alloc_nsstring(FABUSHI_HOST_HANDLER_NAME);
+                        let _: () = msg_send![
+                            handles.user_content_controller,
+                            removeScriptMessageHandlerForName: n3
+                        ];
+                        let _: () = msg_send![n3, release];
+                    }
                     let _: () = msg_send![handles.user_content_controller, release];
                 }
                 let _: () = msg_send![handles.webview, stopLoading];
@@ -5206,6 +5373,15 @@ impl MacOsWkWebView {
             Some(pid) => WkWebViewConfig::miniapp_for_profile(pid),
             None => WkWebViewConfig::miniapp_default(),
         };
+        Self::attach_with_config(window, cfg)
+    }
+
+    /// Attaches a child `WKWebView` using an explicit [`WkWebViewConfig`] (used for isolated
+    /// standalone `hostedUrl` websites with zero JS bridge injection and origin allowlists).
+    pub fn attach_with_config(
+        window: &Window,
+        cfg: WkWebViewConfig,
+    ) -> Option<(Self, UnboundedReceiver<()>)> {
         let (inner, rx) = EmbeddedWkWebView::attach_with_config(window, cfg)?;
         Some((
             Self {

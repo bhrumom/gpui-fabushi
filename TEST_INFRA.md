@@ -3247,3 +3247,33 @@ Verified on **2026-12-07** after cleanly rebasing **FAMAP v1 (Fabushi AI-Native 
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, 3,280 files, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict, 173 files under `fabushi_harness/src`, max 799L).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source/CAP violations).
+
+---
+
+## Fabushi v2.11.0 Unified Dual-Track MiniApp Ecosystem & Local User-Quota Official AI Review Bot Verification (Append-Only)
+
+Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track MiniApp Ecosystem (`hostedUrl` Track A third-party HTTPS website packaging + `.fapp` Track B local packages & Bot co-creation) and Local User-Quota Official AI Review Bot (`fabushi.review.v1`) linearly atop `origin/main` (`e602be00`, `v2.10.1`), preserving 100% of upstream `v2.7.2`–`v2.10.1` capabilities (`WKWebView` spatial occlusion, offline `.fapp`, FAMAP v1 auto-hydration, focus handoff, Feed v4 schema, Remote Control Pro v58 schema, and zero-config web search/custom sutra loop-sending):
+
+- **Post-Merge Serialized Test Matrix at `v2.11.0` (`--offline`, 0 failed)**:
+  - `crates/fabushi_harness` (`cargo test --offline -p fabushi_harness -- --test-threads=2`): **185 / 185 PASS** (including new `v4_feed_database_upgrades_cleanly_to_v5_submission_drafts` verifying seamless `v4` Feed -> `v5` `fabushi_app_submission_drafts` upgrade, `apps` dual-track preflight/SSRF/SAST/Ed25519 review/recursive `*.fapp` exclusion, FAMAP v1, and Feed suites).
+  - `crates/gpui_telegram_agent`:
+    - `cargo test --offline -p gpui_telegram_agent miniapp -- --test-threads=2`: **12 / 12 PASS** (8 `miniapp_studio_tools` + 4 filtered `miniapp_famap_tests`).
+    - `cargo test --offline -p gpui_telegram_agent --test miniapp_famap_tests -- --test-threads=2`: **6 / 6 PASS** (full upstream FAMAP v1 suite preserved alongside 8 progressive `miniapp_*` Studio tools).
+  - `crates/gpui_telegram_server` (**18 / 18 PASS**):
+    - `--lib fapp`: **8 / 8 PASS** (SQLite migration `v59` `MIGRATION_V59_FAPP_STORE_SUBMISSIONS` cleanly ordered after `v57` FAMAP & `v58` Remote Control Pro, independent server Ed25519 attestation/rubric/freshness/SSRF/anti-cloaking re-verification, non-admin `com.fabushi.*` & `verifiedDomainOwner` rejection, quarantine non-admin lock, SemVer latest ordering, distinct-reporter abuse quarantine, and high-risk `pending_admin_review` gating).
+    - `--test fapp_apps_routes_tests`: **6 / 6 PASS**.
+    - `--test miniapp_famap_server_tests`: **4 / 4 PASS** (upstream FAMAP v1 server parity intact).
+  - `crates/gpui_telegram_cli` (`cargo test --offline -p gpui_telegram_cli -- --test-threads=2`): **43 / 43 PASS** (23 lib + 10 `cli_integration_tests` + 7 `fapp_cli_tests` + 3 `openbot_cli_tests`; `fabushi app inspect-url|preflight|publish|submissions|unpublish|republish`, Community SAST parity, and H5 zero-desktop dependency).
+  - `crates/gpui_telegram_desktop`:
+    - `--lib fapp`: **18 / 18 PASS** (post-rebase atop `v2.10.1`: includes upstream `installed_fapp_entries_hydrate_flagship_and_generic_famap_manifests`, flagship strict-CSP/dual-mode tests, and all community/`hostedUrl`/Publish Studio modal/staged `.fapp`/bounded non-symlink read tests).
+    - `--lib webview_occlusion`: **7 / 7 PASS** (BGRA8 freeze-frame & `is_miniapp_publish_modal_active` occlusion alignment).
+    - `--lib local_miniapp_bridge`: **PASS** (upstream FAMAP local bridge preserved).
+    - `--test desktop_autoupdate_e2e_tests`: **5 / 5 PASS** (`v2.11.0` version parity & `whats_new_releases.json`).
+    - `cargo check --offline -p gpui_telegram_desktop` & `cargo check --offline -p fabushi_app --bins`: **PASS** (0 errors; deep `#[cfg(target_os = "macos")]` audit across `macos_wkwebview.rs` & `bot_attach_web_view.rs` compile-clean with `HostedWebBridgeMode::None`, isolated `WKWebsiteDataStore`, `allowed_nav_origins`, and `bring_to_front_on_show`).
+  - `sdk/typescript` (`node --test sdk/typescript/tests/*.test.ts`): **22 / 22 PASS** (6 suites).
+- **Release Parity & Mandatory Guardrails**:
+  - Workspace version synchronized to `2.11.0` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `crates/browser-policy/Cargo.toml` `0.0.1` untouched per Redline #6; `fabushi_miniapp`/`fabushi_miniapp_wasm` `1.4.0` & `apps/browser-engine` `0.1.0` untouched; `inherited/*` untouched per Redline #1), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`2.11.0` bilingual `zh`+`en` entry prepended above `2.10.1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict; 183 files, max 799 lines <= 800; H5 zero CLI->Desktop dependency).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 CAP/wrapper source violations; macOS/Windows/Linux release packaging verified in GitHub Actions release pipeline).

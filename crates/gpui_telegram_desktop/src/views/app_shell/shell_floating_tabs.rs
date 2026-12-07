@@ -676,6 +676,152 @@ impl AppShell {
         None
     }
 
+    /// Finds the best matching live MiniApp entity for an authoritative `app_id` (works for BOTH
+    /// installed `.fapp` packages and standalone `hostedUrl` websites without requiring a companion bot).
+    pub fn find_miniapp_entity_for_app_id(
+        &self,
+        preferred_chat_id: Option<u64>,
+        app_id: &str,
+        cx: &App,
+    ) -> Option<Entity<BotAttachWebView>> {
+        let want = app_id.trim();
+        if want.is_empty() {
+            return None;
+        }
+        let matches_tab = |tab: &SidePanelMiniAppTab| -> bool {
+            if tab.app_id.as_deref().is_some_and(|id| id == want) {
+                return true;
+            }
+            let w = tab.webview.read(cx);
+            w.app_id.as_deref() == Some(want)
+                || w.active_fapp_id.as_deref() == Some(want)
+                || w.isolated_app_id.as_deref() == Some(want)
+        };
+
+        if let Some(cid) = preferred_chat_id {
+            for fw in self.floating_tabs.windows_for_chat(cid).into_iter().rev() {
+                if let FloatingTabContent::MiniApp(ref tab) = fw.content {
+                    if matches_tab(tab) {
+                        return Some(tab.webview.clone());
+                    }
+                }
+            }
+        }
+        for tab in &self.bot_fusion.side_panel.miniapp_tabs {
+            if matches_tab(tab) {
+                return Some(tab.webview.clone());
+            }
+        }
+        for fw in &self.floating_tabs.windows {
+            if let FloatingTabContent::MiniApp(ref tab) = fw.content {
+                if matches_tab(tab) {
+                    return Some(tab.webview.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Restores/focuses an already-running `.fapp` or `hostedUrl` MiniApp by authoritative `app_id`
+    /// whether floating in the active chat or docked as a right-sidebar `SidePanelMiniAppTab`.
+    pub fn try_restore_running_miniapp_by_app_id(
+        &mut self,
+        app_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let want = app_id.trim();
+        if want.is_empty() {
+            return false;
+        }
+        let active_chat_id = self.stage.read(cx).active_chat_id;
+        let matches_tab = |tab: &SidePanelMiniAppTab, cx: &App| -> bool {
+            let w = tab.webview.read(cx);
+            let is_live = w.hosted_url_mode
+                || w.fapp_offline_mode
+                || w.active_bot.is_some()
+                || w.launch_context.is_some();
+            if !is_live {
+                return false;
+            }
+            tab.app_id.as_deref() == Some(want)
+                || w.app_id.as_deref() == Some(want)
+                || w.active_fapp_id.as_deref() == Some(want)
+                || w.isolated_app_id.as_deref() == Some(want)
+        };
+
+        // 1. Check floating windows bound to the currently active chat.
+        if let Some(cid) = active_chat_id {
+            let matched_float = self
+                .floating_tabs
+                .windows_for_chat(cid)
+                .into_iter()
+                .rev()
+                .find_map(|fw| match &fw.content {
+                    FloatingTabContent::MiniApp(tab) if matches_tab(tab, cx) => {
+                        Some((fw.id.clone(), tab.webview.clone()))
+                    }
+                    _ => None,
+                });
+            if let Some((win_id, ov)) = matched_float {
+                if let Some(fw) = self
+                    .floating_tabs
+                    .windows
+                    .iter_mut()
+                    .find(|w| w.id == win_id)
+                {
+                    fw.collapsed = false;
+                }
+                self.floating_tabs.bring_to_front(&win_id);
+                self.miniapps.pending_miniapp_confirm = None;
+                self.miniapps.is_miniapp_minimized = false;
+                self.miniapps.miniapp_overlay = Some(ov.clone());
+                ov.update(cx, |w, w_cx| {
+                    w.is_open = true;
+                    w.is_floating_pip = false;
+                    w_cx.notify();
+                });
+                self.bring_floating_window_native_front(&win_id, cx);
+                cx.notify();
+                return true;
+            }
+        }
+
+        // 2. Check docked MiniApp tabs in the right sidebar.
+        let matched_side = self
+            .bot_fusion
+            .side_panel
+            .miniapp_tabs
+            .iter()
+            .find(|t| matches_tab(t, cx))
+            .map(|t| (t.instance_id.clone(), t.webview.clone()));
+        if let Some((inst_id, ov)) = matched_side {
+            if self.active_panel != crate::views::shell::ActiveWorkspacePanel::Chats {
+                self.clear_ime_and_blur_content_hub_for_transition(true, cx);
+                self.leave_browser_panel_if_active(cx);
+                self.leave_community_panel_if_active(cx);
+                self.active_panel = crate::views::shell::ActiveWorkspacePanel::Chats;
+                self.nav_rail.update(cx, |nr, ncx| {
+                    nr.select(crate::views::nav_rail::NavDestination::Chats);
+                    ncx.notify();
+                });
+                self.sync_apple_sidebar_to_active_panel(cx);
+            }
+            self.miniapps.pending_miniapp_confirm = None;
+            self.miniapps.is_miniapp_minimized = false;
+            self.miniapps.miniapp_overlay = Some(ov.clone());
+            ov.update(cx, |w, w_cx| {
+                w.is_open = true;
+                w.is_floating_pip = false;
+                w_cx.notify();
+            });
+            self.select_side_panel_miniapp_tab(inst_id, cx);
+            cx.notify();
+            return true;
+        }
+
+        false
+    }
+
     /// Resolves a human-friendly peer/bot title for `chat_id` for confirmation toasts.
     fn floating_target_chat_label(&self, chat_id: u64, cx: &App) -> String {
         self.sidebar

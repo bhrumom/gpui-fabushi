@@ -9,6 +9,10 @@ use gpui_telegram_proto::miniapp_package_contracts::{
     FABUSHI_FAPP_MIME_TYPE, InstalledAppsStateResponse, PublishAppPackageResponse,
     UpsertInstalledAppsRequest,
 };
+use gpui_telegram_proto::miniapp_submission_contracts::{
+    ManageSubmissionStatusRequest, ManageSubmissionStatusResponse, MyAppSubmissionsResponse,
+    ReportAppRequest, ReportAppResponse, SubmitStoreAppRequest, SubmitStoreAppResponse,
+};
 use reqwest::{Method, header};
 use sha2::{Digest, Sha256};
 
@@ -146,6 +150,17 @@ impl HttpClient {
         token: Option<&str>,
         query: &FappCatalogQuery,
     ) -> Result<AppCatalogResponse, HttpClientError> {
+        self.list_fapp_catalog_filtered(token, query, None).await
+    }
+
+    /// Lists installable `.fapp` and `hostedUrl` catalog entries via
+    /// `GET /api/v1/fabushi/apps/catalog`, optionally filtered by `distributionKind`.
+    pub async fn list_fapp_catalog_filtered(
+        &self,
+        token: Option<&str>,
+        query: &FappCatalogQuery,
+        distribution_kind: Option<&str>,
+    ) -> Result<AppCatalogResponse, HttpClientError> {
         let mut params = Vec::new();
         if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             params.push(format!("q={}", percent_encode_rfc3986(q)));
@@ -163,6 +178,9 @@ impl HttpClient {
         }
         if let Some(tier) = query.trust_tier {
             params.push(format!("trustTier={}", tier.as_str()));
+        }
+        if let Some(kind) = distribution_kind.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("distributionKind={}", percent_encode_rfc3986(kind)));
         }
         let path = if params.is_empty() {
             "/api/v1/fabushi/apps/catalog".to_string()
@@ -424,6 +442,111 @@ impl HttpClient {
         self.request_json(Method::POST, &path, Some(token), Some(batch))
             .await
     }
+
+    /// Submits a dual-track MiniApp (`.fapp` bundle or `hostedUrl` website) with its
+    /// deterministic Stage-1 preflight report and Ed25519-signed Stage-2 local official AI review
+    /// attestation via `POST /api/v1/fabushi/apps/submissions`.
+    pub async fn submit_fapp_store_submission(
+        &self,
+        token: &str,
+        req: &SubmitStoreAppRequest,
+    ) -> Result<SubmitStoreAppResponse, HttpClientError> {
+        const MAX_BASE64_FAPP_LEN: usize = (MAX_FAPP_PACKAGE_BYTES / 3 + 1) * 4;
+        if let Some(ref encoded) = req.fapp_package_base64 {
+            if encoded.len() > MAX_BASE64_FAPP_LEN {
+                return Err(HttpClientError::Api {
+                    status: 413,
+                    message: format!(
+                        "Encoded .fapp submission exceeds limit of {MAX_FAPP_PACKAGE_BYTES} raw bytes"
+                    ),
+                });
+            }
+        }
+        self.request_json(
+            Method::POST,
+            "/api/v1/fabushi/apps/submissions",
+            Some(token),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Lists the authenticated publisher's MiniApp store submissions via
+    /// `GET /api/v1/fabushi/apps/submissions/mine`.
+    pub async fn list_my_fapp_submissions(
+        &self,
+        token: &str,
+    ) -> Result<MyAppSubmissionsResponse, HttpClientError> {
+        self.request_json(
+            Method::GET,
+            "/api/v1/fabushi/apps/submissions/mine",
+            Some(token),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// Unpublishes a publisher-owned MiniApp via `POST /api/v1/fabushi/apps/{app_id}/unpublish`.
+    pub async fn unpublish_fapp_app(
+        &self,
+        token: &str,
+        app_id: &str,
+        reason: Option<&str>,
+    ) -> Result<ManageSubmissionStatusResponse, HttpClientError> {
+        let app_id = validate_fapp_app_id(app_id)?;
+        let path = format!(
+            "/api/v1/fabushi/apps/{}/unpublish",
+            percent_encode_rfc3986(app_id)
+        );
+        let body = ManageSubmissionStatusRequest {
+            reason: reason
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        };
+        self.request_json(Method::POST, &path, Some(token), Some(&body))
+            .await
+    }
+
+    /// Republishes a previously unpublished MiniApp via
+    /// `POST /api/v1/fabushi/apps/{app_id}/republish`.
+    pub async fn republish_fapp_app(
+        &self,
+        token: &str,
+        app_id: &str,
+    ) -> Result<ManageSubmissionStatusResponse, HttpClientError> {
+        let app_id = validate_fapp_app_id(app_id)?;
+        let path = format!(
+            "/api/v1/fabushi/apps/{}/republish",
+            percent_encode_rfc3986(app_id)
+        );
+        let body = ManageSubmissionStatusRequest::default();
+        self.request_json(Method::POST, &path, Some(token), Some(&body))
+            .await
+    }
+
+    /// Files an abuse or safety report against a published MiniApp via
+    /// `POST /api/v1/fabushi/apps/{app_id}/report`.
+    pub async fn report_fapp_app(
+        &self,
+        token: &str,
+        app_id: &str,
+        req: &ReportAppRequest,
+    ) -> Result<ReportAppResponse, HttpClientError> {
+        let app_id = validate_fapp_app_id(app_id)?;
+        if req.reason.trim().is_empty() {
+            return Err(HttpClientError::Api {
+                status: 400,
+                message: "Report reason cannot be empty".to_string(),
+            });
+        }
+        let path = format!(
+            "/api/v1/fabushi/apps/{}/report",
+            percent_encode_rfc3986(app_id)
+        );
+        self.request_json(Method::POST, &path, Some(token), Some(req))
+            .await
+    }
 }
 
 impl TelegramClient {
@@ -434,6 +557,17 @@ impl TelegramClient {
         let tok = self.token();
         self.http_client
             .list_fapp_catalog(tok.as_deref(), query)
+            .await
+    }
+
+    pub async fn list_fapp_catalog_filtered(
+        &self,
+        query: &FappCatalogQuery,
+        distribution_kind: Option<&str>,
+    ) -> Result<AppCatalogResponse, HttpClientError> {
+        let tok = self.token();
+        self.http_client
+            .list_fapp_catalog_filtered(tok.as_deref(), query, distribution_kind)
             .await
     }
 
@@ -515,6 +649,51 @@ impl TelegramClient {
         self.http_client
             .push_fapp_sync_deltas(&token, app_id, batch)
             .await
+    }
+
+    pub async fn submit_fapp_store_submission(
+        &self,
+        req: &SubmitStoreAppRequest,
+    ) -> Result<SubmitStoreAppResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .submit_fapp_store_submission(&token, req)
+            .await
+    }
+
+    pub async fn list_my_fapp_submissions(
+        &self,
+    ) -> Result<MyAppSubmissionsResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client.list_my_fapp_submissions(&token).await
+    }
+
+    pub async fn unpublish_fapp_app(
+        &self,
+        app_id: &str,
+        reason: Option<&str>,
+    ) -> Result<ManageSubmissionStatusResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .unpublish_fapp_app(&token, app_id, reason)
+            .await
+    }
+
+    pub async fn republish_fapp_app(
+        &self,
+        app_id: &str,
+    ) -> Result<ManageSubmissionStatusResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client.republish_fapp_app(&token, app_id).await
+    }
+
+    pub async fn report_fapp_app(
+        &self,
+        app_id: &str,
+        req: &ReportAppRequest,
+    ) -> Result<ReportAppResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client.report_fapp_app(&token, app_id, req).await
     }
 }
 
@@ -843,6 +1022,307 @@ mod tests {
                 );
             }
             other => panic!("expected 413 on chunked stream overflow, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_track_submission_and_management_routes_roundtrip() {
+        use axum::Json;
+        use axum::extract::Query;
+        use axum::http::HeaderMap;
+        use axum::routing::post;
+        use gpui_telegram_proto::miniapp_package_contracts::{
+            AppDistributionKind, AppSourceTrack, FabushiAppManifestV1, HostedWebAppSpec,
+            HostedWebBridgeMode, HostedWebEmbeddability, HostedWebOwnershipMode,
+        };
+        use gpui_telegram_proto::miniapp_submission_contracts::{
+            LocalAiReviewAttestationDto, MyAppSubmissionItemDto, PreflightReportDto,
+            ReviewDecisionDto, ReviewDimensionScoresDto, ReviewTokenUsageDto, ReviewVerdictDto,
+        };
+        use std::collections::HashMap;
+
+        let router = Router::new()
+            .route(
+                "/api/v1/fabushi/apps/catalog",
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    assert_eq!(
+                        params.get("distributionKind").map(String::as_str),
+                        Some("hostedUrl")
+                    );
+                    assert_eq!(params.get("q").map(String::as_str), Some("sarvakosa"));
+                    Json(AppCatalogResponse {
+                        schema_version: 1,
+                        etag: "\"etag-1\"".to_string(),
+                        items: vec![AppCatalogItemDto {
+                            id: "web.thirdparty.com.sarvakosa".to_string(),
+                            slug: "sarvakosa-com".to_string(),
+                            name: "Sarvakosa".to_string(),
+                            version: "1.0.0".to_string(),
+                            distribution_kind: AppDistributionKind::HostedUrl,
+                            status: "published".to_string(),
+                            ..AppCatalogItemDto::default()
+                        }],
+                    })
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/submissions",
+                post(
+                    |headers: HeaderMap, Json(body): Json<SubmitStoreAppRequest>| async move {
+                        assert_eq!(
+                            headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("Bearer tok-sub")
+                        );
+                        assert_eq!(body.distribution_kind, AppDistributionKind::HostedUrl);
+                        assert_eq!(body.source_track, AppSourceTrack::ThirdPartyUrl);
+                        assert_eq!(body.manifest.id, "web.thirdparty.com.sarvakosa");
+                        Json(SubmitStoreAppResponse {
+                            app_id: body.manifest.id,
+                            slug: body.manifest.slug,
+                            version: body.manifest.version,
+                            distribution_kind: body.distribution_kind,
+                            status: "published".to_string(),
+                            trust_tier: AppTrustTier::Community,
+                            content_sha256: body.preflight_report.content_sha256,
+                            review_score: body.review_attestation.verdict.overall_score,
+                            rubric_version: body.review_attestation.rubric_version,
+                            deep_link: "fabushi://apps/sarvakosa-com".to_string(),
+                            audit_id: "audit-42".to_string(),
+                            published_at: "2026-12-06T18:20:00Z".to_string(),
+                            message: "Published".to_string(),
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/fabushi/apps/submissions/mine",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("Bearer tok-sub")
+                    );
+                    Json(MyAppSubmissionsResponse {
+                        items: vec![MyAppSubmissionItemDto {
+                            app_id: "web.thirdparty.com.sarvakosa".to_string(),
+                            slug: "sarvakosa-com".to_string(),
+                            name: "Sarvakosa".to_string(),
+                            description: "Dictionary".to_string(),
+                            version: "1.0.0".to_string(),
+                            category: "reference".to_string(),
+                            distribution_kind: AppDistributionKind::HostedUrl,
+                            trust_tier: AppTrustTier::Community,
+                            status: "published".to_string(),
+                            launch_url: Some("https://sarvakosa.com/".to_string()),
+                            icon_url: None,
+                            review_score: Some(92),
+                            rubric_version: Some("fabushi.review.v1".to_string()),
+                            review_summary: Some("Passed".to_string()),
+                            install_count: 3,
+                            created_at: "2026-12-06T18:20:00Z".to_string(),
+                            updated_at: "2026-12-06T18:20:00Z".to_string(),
+                        }],
+                    })
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/web.thirdparty.com.sarvakosa/unpublish",
+                post(|Json(body): Json<ManageSubmissionStatusRequest>| async move {
+                    assert_eq!(body.reason.as_deref(), Some("maintenance"));
+                    Json(ManageSubmissionStatusResponse {
+                        app_id: "web.thirdparty.com.sarvakosa".to_string(),
+                        status: "unpublished".to_string(),
+                        message: "Unpublished".to_string(),
+                    })
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/web.thirdparty.com.sarvakosa/republish",
+                post(|Json(_body): Json<ManageSubmissionStatusRequest>| async move {
+                    Json(ManageSubmissionStatusResponse {
+                        app_id: "web.thirdparty.com.sarvakosa".to_string(),
+                        status: "published".to_string(),
+                        message: "Republished".to_string(),
+                    })
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/web.thirdparty.com.sarvakosa/report",
+                post(|Json(body): Json<ReportAppRequest>| async move {
+                    assert_eq!(body.reason, "phishing");
+                    Json(ReportAppResponse {
+                        app_id: "web.thirdparty.com.sarvakosa".to_string(),
+                        reported: true,
+                        quarantined: false,
+                        report_count: 1,
+                        message: "Reported".to_string(),
+                    })
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = HttpClient::new(format!("http://{addr}"));
+        let catalog = client
+            .list_fapp_catalog_filtered(
+                None,
+                &FappCatalogQuery {
+                    q: Some("sarvakosa".to_string()),
+                    ..FappCatalogQuery::default()
+                },
+                Some("hostedUrl"),
+            )
+            .await
+            .expect("filtered catalog");
+        assert_eq!(catalog.items.len(), 1);
+        assert_eq!(
+            catalog.items[0].distribution_kind,
+            AppDistributionKind::HostedUrl
+        );
+
+        let submit_req = SubmitStoreAppRequest {
+            distribution_kind: AppDistributionKind::HostedUrl,
+            manifest: FabushiAppManifestV1 {
+                id: "web.thirdparty.com.sarvakosa".to_string(),
+                slug: "sarvakosa-com".to_string(),
+                name: "Sarvakosa".to_string(),
+                version: "1.0.0".to_string(),
+                description: "Reference Buddhist dictionary".to_string(),
+                distribution_kind: AppDistributionKind::HostedUrl,
+                hosted_web: Some(HostedWebAppSpec {
+                    launch_url: "https://sarvakosa.com/".to_string(),
+                    canonical_origin: "https://sarvakosa.com".to_string(),
+                    allowed_nav_origins: vec!["https://sarvakosa.com".to_string()],
+                    ownership_mode: HostedWebOwnershipMode::ThirdPartyDirectory,
+                    attribution_text: "Third-party website hosted at sarvakosa.com".to_string(),
+                    icon_url: None,
+                    cover_image_url: None,
+                    theme_color: None,
+                    pwa_manifest_url: None,
+                    embeddability: HostedWebEmbeddability::default(),
+                    bridge_injection: HostedWebBridgeMode::None,
+                }),
+                ..FabushiAppManifestV1::default()
+            },
+            fapp_package_base64: None,
+            preflight_report: PreflightReportDto {
+                passed: true,
+                distribution_kind: AppDistributionKind::HostedUrl,
+                content_sha256: "a".repeat(64),
+                report_hash: "b".repeat(64),
+                blockers: Vec::new(),
+                warnings: Vec::new(),
+                inspected_files: vec!["https://sarvakosa.com/".to_string()],
+                estimated_input_tokens: 1200,
+                estimated_output_tokens: 300,
+                summary: "Passed".to_string(),
+            },
+            review_attestation: LocalAiReviewAttestationDto {
+                rubric_version: "fabushi.review.v1".to_string(),
+                rubric_prompt_sha256: "c".repeat(64),
+                content_sha256: "a".repeat(64),
+                provider_name: "anthropic".to_string(),
+                model_id: "claude-sonnet-4".to_string(),
+                token_usage: ReviewTokenUsageDto {
+                    input_tokens: 1100,
+                    output_tokens: 280,
+                    total_tokens: 1380,
+                },
+                stage1_report_hash: "b".repeat(64),
+                verdict: ReviewVerdictDto {
+                    decision: ReviewDecisionDto::Approve,
+                    rubric_version: "fabushi.review.v1".to_string(),
+                    content_sha256: "a".repeat(64),
+                    dimensions: ReviewDimensionScoresDto {
+                        security_malware: 95,
+                        privacy_permissions: 100,
+                        content_legal_safety: 94,
+                        functionality_renderability: 90,
+                        metadata_store_quality: 88,
+                        url_web_safety: 92,
+                    },
+                    overall_score: 92,
+                    blocking_issues: Vec::new(),
+                    warnings: Vec::new(),
+                    summary: "Clean reference website".to_string(),
+                    fix_hints: Vec::new(),
+                },
+                reviewed_at: "2026-12-06T18:19:00Z".to_string(),
+                client_version: "2.8.0".to_string(),
+                publisher_public_key_hex: "d".repeat(64),
+                attestation_signature_hex: "e".repeat(128),
+            },
+            source_track: AppSourceTrack::ThirdPartyUrl,
+        };
+
+        let sub_resp = client
+            .submit_fapp_store_submission("tok-sub", &submit_req)
+            .await
+            .expect("submit");
+        assert_eq!(sub_resp.status, "published");
+        assert_eq!(sub_resp.review_score, 92);
+
+        let mine = client
+            .list_my_fapp_submissions("tok-sub")
+            .await
+            .expect("mine");
+        assert_eq!(mine.items.len(), 1);
+        assert_eq!(mine.items[0].app_id, "web.thirdparty.com.sarvakosa");
+
+        let unpub = client
+            .unpublish_fapp_app("tok-sub", "web.thirdparty.com.sarvakosa", Some("maintenance"))
+            .await
+            .expect("unpublish");
+        assert_eq!(unpub.status, "unpublished");
+
+        let repub = client
+            .republish_fapp_app("tok-sub", "web.thirdparty.com.sarvakosa")
+            .await
+            .expect("republish");
+        assert_eq!(repub.status, "published");
+
+        let rep = client
+            .report_fapp_app(
+                "tok-sub",
+                "web.thirdparty.com.sarvakosa",
+                &ReportAppRequest {
+                    reason: "phishing".to_string(),
+                    detail: Some("redirect".to_string()),
+                },
+            )
+            .await
+            .expect("report");
+        assert!(rep.reported);
+        assert_eq!(rep.report_count, 1);
+
+        // Upfront client-side validation rejects empty report reason and invalid app_id.
+        match client
+            .report_fapp_app(
+                "tok-sub",
+                "web.thirdparty.com.sarvakosa",
+                &ReportAppRequest {
+                    reason: "   ".to_string(),
+                    detail: None,
+                },
+            )
+            .await
+        {
+            Err(HttpClientError::Api { status: 400, .. }) => {}
+            other => panic!("expected 400 on empty report reason, got {other:?}"),
+        }
+        match client
+            .unpublish_fapp_app("tok-sub", "Bad/AppId", None)
+            .await
+        {
+            Err(HttpClientError::Api { status: 400, .. }) => {}
+            other => panic!("expected 400 on malformed app_id, got {other:?}"),
         }
     }
 }

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Installable Mini-App (`.fapp`) CLI command execution (`fabushi app <subcommand>`),
-//! powered by `fabushi_harness::apps` and `fabushi_miniapp`.
+//! Installable Mini-App (`.fapp`) and Dual-Track Official App Store CLI command execution
+//! (`fabushi app <subcommand>`), powered by `fabushi_harness::apps` and `fabushi_miniapp`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use fabushi_harness::apps::manifest::FabushiAppManifestV1;
 use fabushi_harness::apps::{
-    AppAuthorSpec, AppCapabilitiesSpec, AppContributions, AppEntrypointsSpec, AppNetworkPolicy,
-    AppPlatform, AppTrustTier, FABUSHI_APP_SCHEMA_V1, FABUSHI_HOST_API_VERSION,
+    AppAuthorSpec, AppCapabilitiesSpec, AppContributions, AppDistributionKind, AppEntrypointsSpec,
+    AppNetworkPolicy, AppPlatform, AppTrustTier, FABUSHI_APP_SCHEMA_V1, FABUSHI_HOST_API_VERSION,
     FabushiAppInstaller, FappPackageBuilder, FappVerificationPolicy, INTEGRITY_PATH,
     InstallOptions, InstallerError, MANIFEST_PATH, MAX_FAPP_COMPRESSED_BYTES, MAX_FAPP_FILES,
     MAX_FAPP_SINGLE_FILE_BYTES, MAX_FAPP_UNCOMPRESSED_BYTES, PackageError, SIGNATURE_PATH,
@@ -31,6 +31,7 @@ pub use crate::app_parser::{FappCliOp, parse_app_command};
 use crate::cli_parser::{GlobalOptions, OutputFormat};
 use crate::envelope::{CliOutcome, format_json, ok_envelope};
 use crate::error::CliError;
+use crate::ipc_client::FabushiBackendClient;
 
 fn map_pkg_err(e: PackageError) -> CliError {
     CliError::Validation(e.to_string())
@@ -63,7 +64,7 @@ fn load_signing_key_hex(raw_or_path: &str) -> Result<String, CliError> {
     }
 }
 
-fn build_verification_policy(
+pub(crate) fn build_verification_policy(
     public_key: Option<&str>,
     key_id: Option<&str>,
     allow_local_dev: bool,
@@ -116,7 +117,7 @@ fn escape_html(raw: &str) -> String {
 /// Reads an unsigned or previously signed `.fapp` archive for signing, verifying ZIP bounds,
 /// symlink/zip-slip rules, `manifest.json`, and constant-time `integrity.sha256` against
 /// every archive file (signature checks are deferred to strict post-sign verification).
-fn read_and_check_archive_for_signing(
+pub(crate) fn read_and_check_archive_for_signing(
     raw_bytes: &[u8],
 ) -> Result<(FabushiAppManifestV1, BTreeMap<String, Vec<u8>>), CliError> {
     if raw_bytes.len() > MAX_FAPP_COMPRESSED_BYTES {
@@ -251,7 +252,11 @@ fn render(opts: &GlobalOptions, data: Value) -> Result<CliOutcome, CliError> {
     }
 }
 
-pub fn execute_fapp_op(opts: &GlobalOptions, op: FappCliOp) -> Result<CliOutcome, CliError> {
+pub async fn execute_fapp_op(
+    opts: &GlobalOptions,
+    backend: &FabushiBackendClient,
+    op: FappCliOp,
+) -> Result<CliOutcome, CliError> {
     match op {
         FappCliOp::Init {
             dir,
@@ -336,6 +341,9 @@ pub fn execute_fapp_op(opts: &GlobalOptions, op: FappCliOp) -> Result<CliOutcome
                     ..AppContributions::default()
                 },
                 compat: None,
+                distribution_kind: AppDistributionKind::FappBundle,
+                hosted_web: None,
+                listing: None,
             };
             validate_manifest(&manifest).map_err(|e| CliError::Validation(e.to_string()))?;
 
@@ -708,6 +716,14 @@ pub fn execute_fapp_op(opts: &GlobalOptions, op: FappCliOp) -> Result<CliOutcome
                     "verified": verified.is_some()
                 }),
             )
+        }
+        store_op @ (FappCliOp::InspectUrl { .. }
+        | FappCliOp::Preflight { .. }
+        | FappCliOp::Publish { .. }
+        | FappCliOp::Submissions
+        | FappCliOp::Unpublish { .. }
+        | FappCliOp::Republish { .. }) => {
+            crate::app_store_commands::execute_app_store_op(opts, backend, store_op).await
         }
     }
 }

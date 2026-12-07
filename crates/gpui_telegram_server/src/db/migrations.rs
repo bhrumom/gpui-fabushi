@@ -111,6 +111,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             58,
             crate::db::computer_store::MIGRATION_V58_REMOTE_CONTROL_PRO,
         ),
+        (
+            59,
+            crate::db::fapp_store::MIGRATION_V59_FAPP_STORE_SUBMISSIONS,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

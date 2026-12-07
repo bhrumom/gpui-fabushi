@@ -3,6 +3,10 @@
 pub mod account_isolation;
 pub mod bot_fusion_runtime;
 pub mod desktop_ipc_host;
+pub mod desktop_miniapp_studio_bridge;
+pub use desktop_miniapp_studio_bridge::{
+    DesktopMiniAppStudioBridge, DesktopMiniAppStudioEvent, PendingMiniAppReviewConsent,
+};
 pub mod desktop_platform_im_bridge;
 pub mod fabushi_local_harness;
 pub mod gift_resale_filter;
@@ -66,6 +70,7 @@ pub mod shell_input_ime;
 pub mod shell_magpie_sync;
 pub mod shell_marketplace;
 pub mod shell_miniapp_catalog;
+pub mod shell_miniapp_studio;
 pub mod shell_miniapps_bots;
 pub mod shell_modals;
 pub mod shell_observers;

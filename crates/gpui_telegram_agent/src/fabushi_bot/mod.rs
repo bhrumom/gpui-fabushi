@@ -25,7 +25,9 @@ use crate::hermes::security::ApprovalMode;
 use crate::hermes::toolsets::{
     AgenticStateBackend, FabushiTeammateHandler, PlatformImBridge, ToolsetId, ToolsetPreset,
 };
-use crate::hermes::{HermesEngine, HermesEngineConfig, WatchRuntime, WatchRuntimeEvent};
+use crate::hermes::{
+    HermesEngine, HermesEngineConfig, MiniAppStudioHostBridge, WatchRuntime, WatchRuntimeEvent,
+};
 use crate::mcp::{McpRegistry, ToolPermissionDock};
 use bot_browser::backend::BrowserSessionBackend;
 use bot_browser::script_app::{
@@ -376,6 +378,7 @@ pub struct FabushiBotHost {
     workflow_service: RwLock<Option<Arc<fabushi_harness::FabushiWorkflowService>>>,
     workflow_scheduler_started: std::sync::atomic::AtomicBool,
     feed_service: RwLock<Option<Arc<fabushi_harness::feed::FabushiFeedService>>>,
+    miniapp_studio_bridge: RwLock<Option<Arc<dyn MiniAppStudioHostBridge>>>,
     instances: RwLock<HashMap<i64, Arc<FabushiBotInstance>>>,
     agent_id_index: RwLock<HashMap<String, i64>>,
     username_index: RwLock<HashMap<String, i64>>,
@@ -431,6 +434,7 @@ impl FabushiBotHost {
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             feed_service: RwLock::new(None),
+            miniapp_studio_bridge: RwLock::new(None),
             instances: RwLock::new(HashMap::new()),
             agent_id_index: RwLock::new(HashMap::new()),
             username_index: RwLock::new(HashMap::new()),
@@ -479,6 +483,7 @@ impl FabushiBotHost {
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             feed_service: RwLock::new(None),
+            miniapp_studio_bridge: RwLock::new(None),
             instances: RwLock::new(HashMap::new()),
             agent_id_index: RwLock::new(HashMap::new()),
             username_index: RwLock::new(HashMap::new()),
@@ -516,6 +521,7 @@ impl FabushiBotHost {
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             feed_service: RwLock::new(None),
+            miniapp_studio_bridge: RwLock::new(None),
             instances: RwLock::new(HashMap::new()),
             agent_id_index: RwLock::new(HashMap::new()),
             username_index: RwLock::new(HashMap::new()),
@@ -916,6 +922,30 @@ impl FabushiBotHost {
             for inst in instances.values() {
                 if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
                     inst.hermes.set_platform_im_bridge(Arc::clone(&bridge));
+                }
+            }
+        }
+    }
+
+    pub fn miniapp_studio_bridge(&self) -> Option<Arc<dyn MiniAppStudioHostBridge>> {
+        if let Ok(guard) = self.miniapp_studio_bridge.read() {
+            if let Some(ref bridge) = *guard {
+                return Some(Arc::clone(bridge));
+            }
+        }
+        self.core_engine.miniapp_studio_bridge()
+    }
+
+    pub fn set_miniapp_studio_bridge(&self, bridge: Arc<dyn MiniAppStudioHostBridge>) {
+        if let Ok(mut guard) = self.miniapp_studio_bridge.write() {
+            *guard = Some(Arc::clone(&bridge));
+        }
+        self.core_engine
+            .set_miniapp_studio_bridge(Arc::clone(&bridge));
+        if let Ok(instances) = self.instances.read() {
+            for inst in instances.values() {
+                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
+                    inst.hermes.set_miniapp_studio_bridge(Arc::clone(&bridge));
                 }
             }
         }
@@ -1804,6 +1834,9 @@ impl FabushiBotHost {
                 engine.set_feed_service(feed);
             } else if let Some(feed) = self.core_engine.feed_service() {
                 engine.set_feed_service(feed);
+            }
+            if let Some(bridge) = self.miniapp_studio_bridge() {
+                engine.set_miniapp_studio_bridge(bridge);
             }
             let runner = Arc::new(
                 AcpRunner::new(&runner_default_model).with_hermes_engine(Arc::clone(&engine)),

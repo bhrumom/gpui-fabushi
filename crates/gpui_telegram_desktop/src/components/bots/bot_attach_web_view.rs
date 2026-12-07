@@ -4,9 +4,10 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use bot_browser::{BrowserHostFacts, HostFactsCollector};
 use fabushi_harness::apps::{
-    HostBridgeResponse, HostShellAction, InstallerError, RPC_ERR_INVALID_REQUEST,
-    RPC_ERR_OFFLINE_UNAVAILABLE,
+    HostBridgeResponse, HostShellAction, HostedWebBridgeMode, HostedWebOwnershipMode,
+    InstallerError, RPC_ERR_INVALID_REQUEST, RPC_ERR_OFFLINE_UNAVAILABLE,
 };
 use gpui::{Bounds, Context, Pixels, RenderImage, Window};
 use gpui_telegram_proto::miniapp_contracts::{
@@ -17,15 +18,61 @@ use gpui_telegram_proto::miniapp_contracts::{
 };
 
 use super::fapp_host::{
-    DesktopFappHost, DesktopFappLaunchSpec, is_fabushi_app_uri, parse_desktop_fapp_uri,
-    set_active_desktop_fapp_host,
+    DesktopFappHost, DesktopFappLaunchSpec, DesktopHostedLaunchPlan, is_fabushi_app_uri,
+    parse_desktop_fapp_uri, set_active_desktop_fapp_host,
 };
 #[cfg(target_os = "macos")]
 use gpui::{AsyncApp, WeakEntity};
 #[cfg(target_os = "macos")]
-use super::macos_wkwebview::{MacOsWkWebView, WkWebViewEvent};
+use super::macos_wkwebview::{MacOsWkWebView, WkWebViewConfig, WkWebViewEvent};
 use crate::theme::TdesktopThemePalette;
 use crate::views::app_shell::webview_occlusion::NativeWebViewOcclusionDecision;
+
+/// Navigation policy decision for origin-isolated standalone `hostedUrl` MiniApp WebViews.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostedNavDecision {
+    /// Target stays within the MiniApp's `allowed_nav_origins` (or `about:blank`).
+    AllowInWebView,
+    /// Target is a public HTTP(S) URL outside `allowed_nav_origins` -> open in the system browser.
+    OpenExternally(String),
+    /// Target uses a non-public, loopback, IMDS, file, javascript, or disallowed internal scheme -> cancel.
+    BlockUnsafe,
+}
+
+/// Evaluates whether a navigation inside a `hostedUrl` MiniApp pane stays inside
+/// `allowed_nav_origins`, opens externally in the system browser, or is blocked outright.
+pub fn evaluate_hosted_navigation_policy(
+    target_url: &str,
+    is_main_frame: bool,
+    allowed_nav_origins: &[String],
+) -> HostedNavDecision {
+    if allowed_nav_origins.is_empty() {
+        return HostedNavDecision::AllowInWebView;
+    }
+    let trimmed = target_url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return HostedNavDecision::AllowInWebView;
+    }
+    // Fail closed for non-public, private-LAN, loopback, IMDS, file:, javascript:, data:, or fabushi-app: URLs.
+    if !browser_policy::is_public_http_url(trimmed) {
+        return HostedNavDecision::BlockUnsafe;
+    }
+    if !is_main_frame {
+        return HostedNavDecision::AllowInWebView;
+    }
+    let Some(target_origin) = browser_policy::destination_origin(trimmed) else {
+        return HostedNavDecision::BlockUnsafe;
+    };
+    let in_allowlist = allowed_nav_origins.iter().any(|allowed| {
+        browser_policy::destination_origin(allowed.trim())
+            .is_some_and(|norm| norm.eq_ignore_ascii_case(&target_origin))
+    });
+    if in_allowlist {
+        HostedNavDecision::AllowInWebView
+    } else {
+        HostedNavDecision::OpenExternally(trimmed.to_string())
+    }
+}
 
 /// Returns `true` when `next_url` points to the same base document as `current_url` and only
 /// differs in its `#fragment` (e.g. `#tgWebAppData=` refreshing after `/launch`). WebKit treats
@@ -400,6 +447,22 @@ pub struct BotAttachWebView {
     /// Set when the embedded native `WKWebView` claims macOS `firstResponder` via click/focus so
     /// `AppShell` cleanly blurs GPUI inline text inputs (composer/search) without stealing focus back.
     pub pending_native_focus_claim: bool,
+    /// `true` when running a standalone `hostedUrl` (third-party website) MiniApp.
+    pub hosted_url_mode: bool,
+    /// Bridge injection posture (hard default `HostedWebBridgeMode::None` for third-party websites).
+    pub bridge_injection: HostedWebBridgeMode,
+    /// Human-readable third-party website attribution shown in the Host Origin Chrome Bar tooltip/pill.
+    pub hosted_attribution: Option<String>,
+    /// Exact allowed top-level navigation origins for `hostedUrl` MiniApps (out-of-origin opens externally).
+    pub allowed_nav_origins: Vec<String>,
+    /// Isolated per-app identifier used to partition WebView cookies/localStorage (`WKWebsiteDataStore`).
+    pub isolated_app_id: Option<String>,
+    /// Host-authoritative navigation/origin facts bound to native WebView navigation callbacks.
+    pub hosted_host_facts: Option<Arc<HostFactsCollector>>,
+    /// Whether the inline attribution tooltip popover on the Host Origin Chrome Bar is expanded.
+    pub hosted_attribution_expanded: bool,
+    /// Optional direct report callback invoked alongside `FappShellAction("host.reportHostedApp")`.
+    pub on_report_hosted_app: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
     #[cfg(target_os = "macos")]
     pub(crate) macos_webview: Option<MacOsWkWebView>,
     #[cfg(target_os = "macos")]
@@ -502,6 +565,14 @@ impl BotAttachWebView {
             fapp_host: None,
             last_fapp_rpc_response: None,
             pending_native_focus_claim: false,
+            hosted_url_mode: false,
+            bridge_injection: HostedWebBridgeMode::None,
+            hosted_attribution: None,
+            allowed_nav_origins: Vec::new(),
+            isolated_app_id: None,
+            hosted_host_facts: None,
+            hosted_attribution_expanded: false,
+            on_report_hosted_app: None,
             #[cfg(target_os = "macos")]
             macos_webview: None,
             #[cfg(target_os = "macos")]
@@ -535,10 +606,12 @@ impl BotAttachWebView {
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) {
         self.palette = palette;
         self.theme_params_json = Self::build_theme_params_json(&palette);
-        let theme_ev = format!("{{\"theme_params\":{}}}", self.theme_params_json);
-        self.dispatch_js_event("theme_changed", &theme_ev);
+        if self.should_inject_webview_bridge() {
+            let theme_ev = format!("{{\"theme_params\":{}}}", self.theme_params_json);
+            self.dispatch_js_event("theme_changed", &theme_ev);
+        }
         #[cfg(target_os = "macos")]
-        if self.fapp_offline_mode {
+        if self.fapp_offline_mode && !self.hosted_url_mode {
             if let Some(ref wv) = self.macos_webview {
                 let theme_val: serde_json::Value =
                     serde_json::from_str(&self.theme_params_json).unwrap_or_default();
@@ -558,6 +631,160 @@ impl BotAttachWebView {
     /// Returns `true` when the active Mini App URL targets the offline `fabushi-app://` scheme.
     pub fn is_fapp_offline_uri(&self) -> bool {
         is_fabushi_app_uri(&self.url)
+    }
+
+    /// Returns `true` iff this WebView container is permitted to inject host/Telegram JS bridges
+    /// or append `#tgWebAppData=...`. Third-party `hostedUrl` apps with `HostedWebBridgeMode::None`
+    /// ALWAYS return `false`.
+    pub fn should_inject_webview_bridge(&self) -> bool {
+        self.bridge_injection != HostedWebBridgeMode::None
+    }
+
+    /// Returns the deterministic per-`app_id` isolated WebView storage profile ID when isolation is active.
+    pub fn isolated_storage_profile_id(&self) -> Option<String> {
+        let app_id = self
+            .isolated_app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let scope = self
+            .account_scope_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        Some(format!("acct:{scope}:isolated-app:{app_id}"))
+    }
+
+    /// Returns the host-authoritative current origin for the Origin Chrome Bar (bound exclusively
+    /// to native host navigation callbacks / `HostFactsCollector`, never to page-controlled JS).
+    pub fn authoritative_hosted_origin(&self) -> Option<String> {
+        self.hosted_host_facts
+            .as_ref()
+            .and_then(|c| c.current_origin())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| browser_policy::destination_origin(&self.url))
+    }
+
+    /// Returns the host-authoritative current URL for opening in an external system browser.
+    pub fn authoritative_hosted_url(&self) -> String {
+        if let Some(ref collector) = self.hosted_host_facts {
+            let snap = collector.snapshot();
+            let cur = snap.current_url.trim();
+            if browser_policy::is_public_http_url(cur) {
+                return cur.to_string();
+            }
+        }
+        self.url.clone()
+    }
+
+    /// Returns a snapshot of the host-authoritative [`BrowserHostFacts`] for this `hostedUrl` WebView.
+    pub fn hosted_browser_host_facts(&self) -> Option<BrowserHostFacts> {
+        self.hosted_host_facts.as_ref().map(|c| c.snapshot())
+    }
+
+    /// Updates host-authoritative navigation state from native WebView navigation events.
+    pub fn update_authoritative_hosted_navigation(&mut self, url: &str, title: Option<&str>) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() || !browser_policy::is_public_http_url(trimmed) {
+            return;
+        }
+        let origin = browser_policy::destination_origin(trimmed).unwrap_or_default();
+        if let Some(ref collector) = self.hosted_host_facts {
+            collector.record_navigation_observation("navigation", origin, trimmed, title);
+        }
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            self.cached_page_title = Some(t.chars().take(240).collect());
+        }
+        self.cached_page_url = Some(trimmed.chars().take(1024).collect());
+    }
+
+    /// Records a blocked or externally-redirected out-of-origin navigation in [`HostFactsCollector`].
+    pub fn record_blocked_hosted_navigation(&mut self, attempted_url: &str, reason: &str) {
+        if let Some(ref collector) = self.hosted_host_facts {
+            let origin = browser_policy::destination_origin(attempted_url);
+            collector.record_blocked_origin(
+                attempted_url,
+                origin,
+                "HOSTED_NAV_OUT_OF_ORIGIN",
+                reason,
+            );
+        }
+    }
+
+    /// Invokes the configured report callback (if any) and emits a host shell action to report
+    /// the active `hostedUrl` MiniApp.
+    pub fn trigger_report_hosted_app(&mut self) {
+        let app_id = self
+            .isolated_app_id
+            .clone()
+            .or_else(|| self.app_id.clone())
+            .unwrap_or_default();
+        let origin = self
+            .authoritative_hosted_origin()
+            .unwrap_or_else(|| self.url.clone());
+        let url = self.authoritative_hosted_url();
+        let title = self.ui_schema.title.clone();
+        if let Some(ref cb) = self.on_report_hosted_app {
+            cb(&app_id, &origin);
+        }
+        self.pending_actions
+            .push_back(BotWebViewPendingAction::FappShellAction(HostShellAction {
+                app_id,
+                method: "host.reportHostedApp".to_string(),
+                payload: serde_json::json!({
+                    "origin": origin,
+                    "url": url,
+                    "title": title,
+                }),
+            }));
+    }
+
+    /// Loads a standalone `hostedUrl` (third-party website) MiniApp from a validated
+    /// [`DesktopHostedLaunchPlan`] with strict storage isolation, origin allowlisting,
+    /// non-spoofable `BrowserHostFacts` tracking, and zero bridge injection by default.
+    pub fn load_hosted_url_plan(&mut self, plan: &DesktopHostedLaunchPlan) {
+        let ts = now_unix_secs();
+        self.reset_for_new_launch();
+        self.hosted_url_mode = true;
+        // Defense-in-depth: third-party directory sites NEVER receive host JS bridge injection.
+        self.bridge_injection = if plan.ownership_mode == HostedWebOwnershipMode::ThirdPartyDirectory {
+            HostedWebBridgeMode::None
+        } else {
+            plan.bridge_injection
+        };
+        self.hosted_attribution = Some(plan.attribution_text.clone());
+        self.allowed_nav_origins = plan.allowed_nav_origins.clone();
+        self.isolated_app_id = Some(plan.app_id.clone());
+        self.app_id = Some(plan.app_id.clone());
+        self.launching_short_name = plan.slug.clone();
+        self.url = plan.launch_url.clone();
+        self.ui_schema = MiniAppUiSchema {
+            title: plan.title.clone(),
+            subtitle: plan.canonical_origin.clone(),
+            ..MiniAppUiSchema::default()
+        };
+        self.header_color_override = plan.theme_color.clone();
+        let collector = Arc::new(HostFactsCollector::new(
+            format!("hosted-miniapp:{}", plan.app_id),
+            format!("webview:{}", plan.app_id),
+        ));
+        collector.record_navigation_observation(
+            "launch",
+            &plan.canonical_origin,
+            &plan.launch_url,
+            Some(&plan.title),
+        );
+        self.hosted_host_facts = Some(collector);
+        self.cached_page_title = Some(plan.title.clone());
+        self.cached_page_url = Some(plan.launch_url.clone());
+        self.disclaimer_accepted = true;
+        self.is_open = true;
+        self.is_loading = false;
+        self.last_load_error = None;
+        self.status_toast = None;
+        self.last_active_ts = ts;
+        self.updated_at = ts;
     }
 
     /// Launches a verified installed `.fapp` offline via `fabushi-app://<app_id>/<web_index>`
@@ -586,11 +813,14 @@ impl BotAttachWebView {
         self.reset_for_new_launch();
         self.app_id = Some(spec.app_id.clone());
         self.active_fapp_id = Some(spec.app_id.clone());
+        self.isolated_app_id = Some(spec.app_id.clone());
         self.fapp_offline_mode = true;
         self.online_fallback_url = spec.fallback_web_url.clone();
         self.paired_fapp_app_id = Some(spec.app_id.clone());
         self.paired_fapp_version = Some(spec.version.clone());
         self.paired_fapp_installed = true;
+        self.hosted_url_mode = false;
+        self.bridge_injection = HostedWebBridgeMode::CompatReadOnly;
         self.fapp_host = Some(host);
         self.bot_username = spec.compat_bot_username.clone();
         self.launching_short_name = spec.compat_short_name.clone();
@@ -958,6 +1188,9 @@ impl BotAttachWebView {
         self.allow_write_access_checked = bot.request_write_access;
         if bot.bot_id > 0 {
             self.bot_id = bot.bot_id;
+            if !self.hosted_url_mode && !self.fapp_offline_mode {
+                self.bridge_injection = HostedWebBridgeMode::CompatReadOnly;
+            }
         }
         if self.bot_username.is_empty() {
             self.bot_username = bot.short_name.clone();
@@ -978,6 +1211,13 @@ impl BotAttachWebView {
         self.active_fapp_id = None;
         self.fapp_offline_mode = false;
         self.last_fapp_rpc_response = None;
+        self.hosted_url_mode = false;
+        self.bridge_injection = HostedWebBridgeMode::CompatReadOnly;
+        self.hosted_attribution = None;
+        self.allowed_nav_origins.clear();
+        self.isolated_app_id = None;
+        self.hosted_host_facts = None;
+        self.hosted_attribution_expanded = false;
         let tos_accepted = ctx.app.app_tos_accepted || ctx.app.is_installed;
         let entry = AttachBotEntry {
             bot_id: ctx.app.bot_user_id.max(0) as u64,
@@ -1062,6 +1302,13 @@ impl BotAttachWebView {
         self.paired_fapp_version = None;
         self.paired_fapp_installed = false;
         self.last_fapp_rpc_response = None;
+        self.hosted_url_mode = false;
+        self.bridge_injection = HostedWebBridgeMode::None;
+        self.hosted_attribution = None;
+        self.allowed_nav_origins.clear();
+        self.isolated_app_id = None;
+        self.hosted_host_facts = None;
+        self.hosted_attribution_expanded = false;
         self.launching_short_name.clear();
         self.last_load_error = None;
         self.menu_open = false;
@@ -1089,6 +1336,13 @@ impl BotAttachWebView {
         self.paired_fapp_version = None;
         self.paired_fapp_installed = false;
         self.last_fapp_rpc_response = None;
+        self.hosted_url_mode = false;
+        self.bridge_injection = HostedWebBridgeMode::None;
+        self.hosted_attribution = None;
+        self.allowed_nav_origins.clear();
+        self.isolated_app_id = None;
+        self.hosted_host_facts = None;
+        self.hosted_attribution_expanded = false;
         self.bot_id = 0;
         self.bot_username.clear();
         self.companion_chat_id = None;
@@ -1394,8 +1648,12 @@ impl BotAttachWebView {
         self.dispatch_js_event("popup_closed", &payload);
     }
 
-    /// Dispatches a Telegram WebApp event into the attached macOS `WKWebView` when active.
+    /// Dispatches a Telegram WebApp event into the attached macOS `WKWebView` when active
+    /// and host bridge injection is permitted (`bridge_injection != HostedWebBridgeMode::None`).
     pub fn dispatch_js_event(&self, event_type: &str, event_data_json: &str) {
+        if !self.should_inject_webview_bridge() {
+            return;
+        }
         #[cfg(target_os = "macos")]
         if let Some(ref wv) = self.macos_webview {
             wv.dispatch_telegram_event(event_type, event_data_json);
@@ -1404,11 +1662,17 @@ impl BotAttachWebView {
         let _ = (event_type, event_data_json);
     }
 
-    /// Builds the resolved `http(s)://...#tgWebAppData=...` or offline `fabushi-app://...` URL
+    /// Builds the resolved `http(s)://...#tgWebAppData=...`, standalone `https://...` (when
+    /// `bridge_injection == HostedWebBridgeMode::None`), or offline `fabushi-app://...` URL
     /// for loading in native `WKWebView`.
     pub fn resolved_webview_url(&self) -> String {
         let raw = self.url.trim();
         if is_fabushi_app_uri(raw) {
+            return raw.to_string();
+        }
+        // CRITICAL SECURITY: Third-party standalone `hostedUrl` websites (or any WebView with
+        // `bridge_injection == HostedWebBridgeMode::None`) MUST NEVER receive `#tgWebAppData=...`.
+        if self.bridge_injection == HostedWebBridgeMode::None {
             return raw.to_string();
         }
         let server_base = self.server_base_url.trim().trim_end_matches('/');
@@ -1648,7 +1912,8 @@ impl BotAttachWebView {
     /// parked at `1x1` during an in-flight `/launch` request.
     pub fn should_load_native_webview_url(&self) -> bool {
         !self.is_loading
-            && (self.launch_context.is_some()
+            && (self.hosted_url_mode
+                || self.launch_context.is_some()
                 || self.active_bot.is_some()
                 || self.fapp_host.is_some())
     }
@@ -1747,15 +2012,25 @@ impl BotAttachWebView {
             .unwrap_or("Mini App");
         let bot_un = self.bot_username.trim().trim_start_matches('@');
         let short_name = self.current_short_name();
-        let live_url = self
-            .cached_page_url
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| self.resolved_webview_url());
+        let live_url = if self.hosted_url_mode {
+            self.authoritative_hosted_url()
+        } else {
+            self.cached_page_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| self.resolved_webview_url())
+        };
 
         lines.push(format!("Title: {title}"));
-        if !bot_un.is_empty() {
+        if self.hosted_url_mode {
+            if let Some(origin) = self.authoritative_hosted_origin() {
+                lines.push(format!("Distribution: hostedUrl (Third-Party Web) | Origin: {origin}"));
+            }
+            if let Some(ref attr) = self.hosted_attribution {
+                lines.push(format!("Attribution: {attr}"));
+            }
+        } else if !bot_un.is_empty() {
             lines.push(format!("Bot: @{bot_un} | ShortName: {short_name}"));
         }
         if !live_url.trim().is_empty() {
@@ -2092,6 +2367,12 @@ impl BotAttachWebView {
             self.is_loading = false;
             return;
         }
+        // Standalone `hostedUrl` and offline `.fapp` containers do NOT use legacy
+        // `/api/v1/miniapps/{bot}/{short}/launch` reload RPCs.
+        if self.hosted_url_mode || self.fapp_offline_mode {
+            self.is_loading = false;
+            return;
+        }
         self.is_loading = true;
         self.pending_actions.push_back(BotWebViewPendingAction::Reload {
             bot_username: self.bot_username.clone(),
@@ -2183,7 +2464,7 @@ impl BotAttachWebView {
                     } => {
                         if event_type == "__gpui_visual_dirty" {
                             self.snapshot_dirty = true;
-                        } else {
+                        } else if self.should_inject_webview_bridge() {
                             self.handle_bridge_event(&event_type, &event_data);
                             changed = true;
                         }
@@ -2199,6 +2480,10 @@ impl BotAttachWebView {
                     }
                     WkWebViewEvent::NavigationChanged { url, .. } => {
                         self.snapshot_dirty = true;
+                        if self.hosted_url_mode && browser_policy::is_public_http_url(&url) {
+                            self.update_authoritative_hosted_navigation(&url, None);
+                            changed = true;
+                        }
                         if (url.starts_with("http://")
                             || url.starts_with("https://")
                             || is_fabushi_app_uri(&url))
@@ -2209,16 +2494,44 @@ impl BotAttachWebView {
                         }
                     }
                     WkWebViewEvent::FabushiHostRpc { request_json } => {
-                        self.handle_fabushi_host_rpc_json(&request_json);
-                        changed = true;
+                        if self.fapp_offline_mode && !self.hosted_url_mode {
+                            let _ = self.handle_fabushi_host_rpc_json(&request_json);
+                            changed = true;
+                        }
                     }
                     WkWebViewEvent::FabushiAppCrashed { reason, .. } => {
-                        self.handle_bridge_event("__fabushi_app_crashed", &reason);
-                        changed = true;
+                        if self.fapp_offline_mode && !self.hosted_url_mode {
+                            self.handle_fabushi_app_crash(&reason);
+                            changed = true;
+                        }
                     }
                     WkWebViewEvent::BecameFirstResponder => {
                         if self.allows_native_webview_keyboard_focus() {
                             self.pending_native_focus_claim = true;
+                            changed = true;
+                        }
+                    }
+                    WkWebViewEvent::TitleChanged { title } => {
+                        if self.hosted_url_mode && !title.trim().is_empty() {
+                            let cur_url = self.authoritative_hosted_url();
+                            let cur_origin = self.authoritative_hosted_origin();
+                            if let Some(ref collector) = self.hosted_host_facts {
+                                collector.update_current_page(&cur_url, cur_origin, &title);
+                            }
+                            self.cached_page_title = Some(title.trim().chars().take(240).collect());
+                            changed = true;
+                        }
+                    }
+                    WkWebViewEvent::OpenInNewTab { url }
+                    | WkWebViewEvent::PopupRequested { url } => {
+                        if self.hosted_url_mode && browser_policy::is_public_http_url(&url) {
+                            self.record_blocked_hosted_navigation(
+                                &url,
+                                "Out-of-origin navigation opened in external system browser",
+                            );
+                            self.pending_actions.push_back(
+                                BotWebViewPendingAction::OpenInBrowser { path: url },
+                            );
                             changed = true;
                         }
                     }
@@ -2264,17 +2577,33 @@ impl BotAttachWebView {
                 }
             }
             if self.macos_webview.is_none() {
-                let profile_id = self.account_scope_slug.as_deref().map(|slug| {
-                    let bot_key = if self.bot_username.trim().is_empty() {
-                        self.bot_id.to_string()
-                    } else {
-                        self.bot_username.trim().to_string()
-                    };
-                    format!("acct:{slug}:miniapp:{bot_key}")
-                });
-                if let Some((wv, mut rx)) =
+                let attached = if self.hosted_url_mode || !self.should_inject_webview_bridge() {
+                    let app_key = self
+                        .isolated_app_id
+                        .as_deref()
+                        .or(self.app_id.as_deref())
+                        .unwrap_or("hosted-web");
+                    let cfg = WkWebViewConfig::hosted_web_isolated(
+                        app_key,
+                        self.account_scope_slug.as_deref(),
+                        self.allowed_nav_origins.clone(),
+                        self.should_inject_webview_bridge(),
+                    );
+                    MacOsWkWebView::attach_with_config(window, cfg)
+                } else {
+                    let profile_id = self.isolated_storage_profile_id().or_else(|| {
+                        self.account_scope_slug.as_deref().map(|slug| {
+                            let bot_key = if self.bot_username.trim().is_empty() {
+                                self.bot_id.to_string()
+                            } else {
+                                self.bot_username.trim().to_string()
+                            };
+                            format!("acct:{slug}:miniapp:{bot_key}")
+                        })
+                    });
                     MacOsWkWebView::attach_for_profile(window, profile_id.as_deref())
-                {
+                };
+                if let Some((wv, mut rx)) = attached {
                     self.macos_webview = Some(wv);
                     if !self.bridge_listener_started {
                         self.bridge_listener_started = true;
@@ -2333,7 +2662,8 @@ impl BotAttachWebView {
                         loaded_new_url = true;
                     }
                     wv.load_url(&resolved_url);
-                    if same_url
+                    if self.should_inject_webview_bridge()
+                        && same_url
                         && !has_load_error
                         && !self.webmcp_page_ready
                         && !self.webmcp_ready_probe_sent
@@ -2366,7 +2696,9 @@ impl BotAttachWebView {
             {
                 self.request_native_occlusion_snapshot(false);
             }
-            self.flush_pending_webmcp_queue();
+            if self.should_inject_webview_bridge() {
+                self.flush_pending_webmcp_queue();
+            }
             had_events
         }
         #[cfg(not(target_os = "macos"))]
@@ -2379,6 +2711,9 @@ impl BotAttachWebView {
     /// Triggers a lightweight non-blocking JS probe on macOS to refresh cached visible DOM text
     /// (`cached_page_title`, `cached_page_url`, `cached_page_text_snapshot`) for bot awareness.
     pub fn request_page_text_snapshot(&self) {
+        if !self.should_inject_webview_bridge() {
+            return;
+        }
         #[cfg(target_os = "macos")]
         if let Some(ref wv) = self.macos_webview {
             wv.evaluate_js(
@@ -2391,12 +2726,19 @@ impl BotAttachWebView {
     /// a `fabushi.host.v1` JSON-RPC bridge message (`__fabushi_host_rpc`), or a native WebContent
     /// crash notification (`__fabushi_app_crashed`).
     pub fn handle_bridge_event(&mut self, event_type: &str, event_data: &str) {
+        if self.hosted_url_mode && !self.should_inject_webview_bridge() {
+            return;
+        }
         if event_type.trim() == "__fabushi_host_rpc" {
-            let _ = self.handle_fabushi_host_rpc_json(event_data);
+            if !self.hosted_url_mode {
+                let _ = self.handle_fabushi_host_rpc_json(event_data);
+            }
             return;
         }
         if event_type.trim() == "__fabushi_app_crashed" {
-            self.handle_fabushi_app_crash(event_data);
+            if !self.hosted_url_mode {
+                self.handle_fabushi_app_crash(event_data);
+            }
             return;
         }
         let parsed: serde_json::Value = serde_json::from_str(event_data).unwrap_or_default();

@@ -645,6 +645,7 @@ impl Render for BotAttachWebView {
                             .items_center()
                             .gap(px(5.0))
                             .when(!is_embedded_float, |row| {
+                                let is_hosted = self.hosted_url_mode;
                                 row.child(
                                     div()
                                         .truncate()
@@ -653,7 +654,16 @@ impl Render for BotAttachWebView {
                                         .text_color(rgb(pal.text_primary))
                                         .child(app_title.clone()),
                                 )
-                                .child(tg_icon(IconName::Verified, 12.5, pal.accent))
+                                .when(!is_hosted, |r| {
+                                    r.child(tg_icon(IconName::Verified, 12.5, pal.accent))
+                                })
+                                .when(is_hosted, |r| {
+                                    r.child(tg_icon(
+                                        IconName::CommunityGlobe,
+                                        12.5,
+                                        pal.text_secondary,
+                                    ))
+                                })
                             })
                             .when(self.fapp_offline_mode, |row| {
                                 row.child(
@@ -670,7 +680,7 @@ impl Render for BotAttachWebView {
                                         .child(tr_str(lang, "离线 .fapp", "Offline .fapp")),
                                 )
                             })
-                            .when(is_embedded, |row| {
+                            .when(is_embedded && !self.hosted_url_mode, |row| {
                                 row.child(
                                     div()
                                         .id("miniapp-inline-bot-link")
@@ -849,6 +859,200 @@ impl Render for BotAttachWebView {
                             ),
                     ),
             )
+            // 1b. Non-spoofable Host Origin Chrome Bar for standalone `hostedUrl` third-party websites
+            // (bound exclusively to native host navigation state / `BrowserHostFacts`).
+            .when(self.hosted_url_mode, |el| {
+                let auth_origin = self
+                    .authoritative_hosted_origin()
+                    .unwrap_or_else(|| self.url.clone());
+                let is_https = auth_origin.starts_with("https://");
+                let lock_color = if is_https { 0x22C55E } else { 0xF59E0B };
+                let ext_url = self.authoritative_hosted_url();
+                let attribution_text = self
+                    .hosted_attribution
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{} ({})",
+                            tr_str(
+                                lang,
+                                "第三方网站，与 Fabushi 无关联",
+                                "Third-party website — not affiliated with Fabushi",
+                            ),
+                            auth_origin
+                        )
+                    });
+                let attr_expanded = self.hosted_attribution_expanded;
+                el.child(
+                    div()
+                        .id("miniapp-hosted-origin-bar")
+                        .w_full()
+                        .bg(rgb(pal.card_bg))
+                        .border_b_1()
+                        .border_color(rgb(pal.border_fg))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(28.0))
+                                .px(px(8.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .overflow_hidden()
+                                        .child(tg_icon(IconName::Lock, 11.5, lock_color))
+                                        .child(
+                                            div()
+                                                .id("miniapp-hosted-origin-label")
+                                                .truncate()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(pal.text_primary))
+                                                .child(auth_origin),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("miniapp-hosted-attribution-badge")
+                                                .cursor_pointer()
+                                                .flex_shrink_0()
+                                                .px(px(5.5))
+                                                .py(px(1.0))
+                                                .rounded(px(999.0))
+                                                .bg(rgb(pal.composer_bg))
+                                                .border_1()
+                                                .border_color(rgb(pal.border_fg))
+                                                .hover(|s| s.bg(rgb(pal.hover_bg)))
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(pal.text_secondary))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.hosted_attribution_expanded =
+                                                            !this.hosted_attribution_expanded;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(tr_str(
+                                                    lang,
+                                                    "第三方网站",
+                                                    "Third-Party Web",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .id("miniapp-hosted-reload-btn")
+                                                .cursor_pointer()
+                                                .h(px(20.0))
+                                                .px(px(5.0))
+                                                .rounded(px(5.0))
+                                                .hover(|s| s.bg(rgb(pal.hover_bg)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(pal.icon_fg))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.reload_webview();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("↻"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("miniapp-hosted-open-external-btn")
+                                                .cursor_pointer()
+                                                .h(px(20.0))
+                                                .px(px(5.5))
+                                                .rounded(px(5.0))
+                                                .hover(|s| s.bg(rgb(pal.hover_bg)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(pal.text_secondary))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if browser_policy::is_public_http_url(
+                                                            &ext_url,
+                                                        ) {
+                                                            this.pending_actions.push_back(
+                                                                BotWebViewPendingAction::OpenInBrowser {
+                                                                    path: ext_url.clone(),
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "↗ 外部打开", "↗ Open")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("miniapp-hosted-report-btn")
+                                                .cursor_pointer()
+                                                .h(px(20.0))
+                                                .px(px(5.5))
+                                                .rounded(px(5.0))
+                                                .hover(|s| s.bg(rgb(pal.hover_bg)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(pal.text_secondary))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.trigger_report_hosted_app();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "举报", "Report")),
+                                        ),
+                                ),
+                        )
+                        .when(attr_expanded, |bar| {
+                            bar.child(
+                                div()
+                                    .id("miniapp-hosted-attribution-tooltip")
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .bg(rgb(pal.menu_bg))
+                                    .border_t_1()
+                                    .border_color(rgb(pal.border_fg))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(attribution_text),
+                            )
+                        }),
+                )
+            })
             .when(self.control_mode != MiniAppControlMode::Idle, |el| {
                 let is_user_takeover = self.control_mode == MiniAppControlMode::UserTakeover;
                 let badge = match self.control_mode {
@@ -1122,22 +1326,37 @@ impl Render for BotAttachWebView {
                                 cx,
                             ))
                         })
-                        .child(overflow_menu_btn(
-                            "miniapp-menu-open-bot",
-                            tr_str(lang, "查看机器人", "View Bot"),
-                            pal.accent,
-                            pal,
-                            move |this, _| {
-                                this.menu_open = false;
-                                this.minimize();
-                                this.pending_actions.push_back(
-                                    BotWebViewPendingAction::OpenBotProfile(
-                                        b_user_profile.clone(),
-                                    ),
-                                );
-                            },
-                            cx,
-                        ))
+                        .when(!self.hosted_url_mode, |menu| {
+                            menu.child(overflow_menu_btn(
+                                "miniapp-menu-open-bot",
+                                tr_str(lang, "查看机器人", "View Bot"),
+                                pal.accent,
+                                pal,
+                                move |this, _| {
+                                    this.menu_open = false;
+                                    this.minimize();
+                                    this.pending_actions.push_back(
+                                        BotWebViewPendingAction::OpenBotProfile(
+                                            b_user_profile.clone(),
+                                        ),
+                                    );
+                                },
+                                cx,
+                            ))
+                        })
+                        .when(self.hosted_url_mode, |menu| {
+                            menu.child(overflow_menu_btn(
+                                "miniapp-menu-report-hosted",
+                                tr_str(lang, "举报网站", "Report Website"),
+                                pal.danger,
+                                pal,
+                                |this, _| {
+                                    this.menu_open = false;
+                                    this.trigger_report_hosted_app();
+                                },
+                                cx,
+                            ))
+                        })
                         .child(overflow_menu_btn(
                             "miniapp-menu-fullscreen",
                             if is_full {
@@ -1181,27 +1400,29 @@ impl Render for BotAttachWebView {
                             },
                             cx,
                         ))
-                        .child(overflow_menu_btn(
-                            "miniapp-menu-remove",
-                            if self.fapp_offline_mode {
-                                tr_str(lang, "卸载离线应用", "Uninstall Offline App")
-                            } else {
-                                tr_str(lang, "移除小程序", "Remove App")
-                            },
-                            pal.danger,
-                            pal,
-                            move |this, _| {
-                                this.menu_open = false;
-                                this.close();
-                                this.pending_actions.push_back(
-                                    BotWebViewPendingAction::UninstallApp {
-                                        bot_username: b_user_rm.clone(),
-                                        short_name: s_name_rm.clone(),
-                                    },
-                                );
-                            },
-                            cx,
-                        )),
+                        .when(!self.hosted_url_mode, |menu| {
+                            menu.child(overflow_menu_btn(
+                                "miniapp-menu-remove",
+                                if self.fapp_offline_mode {
+                                    tr_str(lang, "卸载离线应用", "Uninstall Offline App")
+                                } else {
+                                    tr_str(lang, "移除小程序", "Remove App")
+                                },
+                                pal.danger,
+                                pal,
+                                move |this, _| {
+                                    this.menu_open = false;
+                                    this.close();
+                                    this.pending_actions.push_back(
+                                        BotWebViewPendingAction::UninstallApp {
+                                            bot_username: b_user_rm.clone(),
+                                            short_name: s_name_rm.clone(),
+                                        },
+                                    );
+                                },
+                                cx,
+                            ))
+                        }),
                 )
             })
             // 3. Closing Confirmation Banner
@@ -1433,7 +1654,7 @@ impl Render for BotAttachWebView {
                 )
             })
             // 6. Clean @bot_username Footer Bar (ModalSheet only; embedded modes show it in header)
-            .when(!is_embedded, |el| {
+            .when(!is_embedded && !self.hosted_url_mode, |el| {
                 el.child(
                     div()
                         .id("miniapp-bot-footer")

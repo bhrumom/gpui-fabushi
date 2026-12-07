@@ -1328,6 +1328,7 @@ pub struct HermesToolContext {
     /// Pre-projected first-class Mini-App tools (`miniapp__<short>__<tool>`) available on this turn.
     pub projected_miniapp_tools: Vec<ProjectedMiniAppTool>,
     pub feed_service: Option<Arc<fabushi_harness::feed::FabushiFeedService>>,
+    pub miniapp_studio_bridge: Option<Arc<dyn super::miniapp_studio_tools::MiniAppStudioHostBridge>>,
 }
 
 impl HermesToolContext {
@@ -1399,6 +1400,7 @@ impl HermesToolContext {
             bound_miniapps: Vec::new(),
             projected_miniapp_tools: Vec::new(),
             feed_service: None,
+            miniapp_studio_bridge: None,
         }
     }
 
@@ -1407,6 +1409,14 @@ impl HermesToolContext {
         service: Arc<fabushi_harness::FabushiWorkflowService>,
     ) -> Self {
         self.workflow_service = Some(service);
+        self
+    }
+
+    pub fn with_miniapp_studio_bridge(
+        mut self,
+        bridge: Arc<dyn super::miniapp_studio_tools::MiniAppStudioHostBridge>,
+    ) -> Self {
+        self.miniapp_studio_bridge = Some(bridge);
         self
     }
 
@@ -2663,6 +2673,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
     ];
     specs.extend(crate::community_tools::community_tool_specs());
     specs.extend(crate::feed_tools::personal_feed_tool_specs());
+    specs.extend(super::miniapp_studio_tools::miniapp_studio_tool_specs());
     specs
 }
 
@@ -3155,9 +3166,12 @@ impl HermesToolExecutor {
         ];
 
         // TIR pre-execution check (note: terminal & execute_code also run full ApprovalQueue inside tools_terminal;
-        // remote/cloud computer tools bypass local workspace path containment so remote paths like `/srv/app` work).
+        // remote/cloud computer tools bypass local workspace path containment so remote paths like `/srv/app` work;
+        // miniapp studio tools enforce their own public HTTPS SSRF and `~/.fabushi/miniapp-studio/` + workspace root confinement).
         if let Ok(sec) = ctx.security.read() {
-            if REMOTE_COMPUTER_TOOLS.contains(&effective_name) {
+            if REMOTE_COMPUTER_TOOLS.contains(&effective_name)
+                || super::miniapp_studio_tools::is_miniapp_studio_tool(effective_name)
+            {
                 let arg_len = serde_json::to_string(&args).map(|s| s.len()).unwrap_or(0);
                 if arg_len > sec.tir_policy.max_argument_bytes {
                     return HermesToolResult::err(
@@ -3369,6 +3383,9 @@ async fn execute_core_toolset_tool(
                 Err(e) => HermesToolResult::err(name, e),
             }
         }
+        _ if super::miniapp_studio_tools::is_miniapp_studio_tool(name) => {
+            super::miniapp_studio_tools::execute_miniapp_studio_tool(name, args, ctx).await
+        }
         _ => HermesToolResult::err(name, format!("Unsupported core tool '{name}'")),
     }
 }
@@ -3444,6 +3461,10 @@ const PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS: &[&str] = &[
 const PROGRESSIVE_PERSONAL_FEED_SCENE_TOOLS: &[&str] =
     crate::feed_tools::PERSONAL_FEED_TOOL_NAMES;
 
+/// Dual-track MiniApp Studio & Official App Store publishing tools promoted via the `"miniapp_studio"` scene.
+pub const PROGRESSIVE_MINIAPP_STUDIO_SCENE_TOOLS: &[&str] =
+    super::miniapp_studio_tools::MINIAPP_STUDIO_TOOL_NAMES;
+
 fn compact_tool_summary(description: &str) -> String {
     let trimmed = description.trim();
     if trimmed.is_empty() {
@@ -3468,6 +3489,11 @@ fn compact_tool_summary(description: &str) -> String {
 pub fn classify_tool_exposure_tier(spec: &HermesToolSpec) -> ToolExposureTier {
     if PROGRESSIVE_DIRECT_CORE_TOOLS.contains(&spec.name.as_str()) {
         return ToolExposureTier::DirectCore;
+    }
+    if PROGRESSIVE_MINIAPP_STUDIO_SCENE_TOOLS.contains(&spec.name.as_str()) {
+        return ToolExposureTier::DirectScene {
+            scene: "miniapp_studio".to_string(),
+        };
     }
     if PROGRESSIVE_BROWSER_SCENE_TOOLS.contains(&spec.name.as_str()) {
         return ToolExposureTier::DirectScene {
@@ -3601,6 +3627,37 @@ fn prompt_mentions_community(prompt: &str, lower: &str) -> bool {
     EN_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
+fn prompt_mentions_miniapp_studio(prompt: &str, lower: &str) -> bool {
+    const CN_KEYWORDS: &[&str] = &[
+        "小程序",
+        "上架",
+        "应用商店",
+        "发布应用",
+        "提审",
+        "审核",
+        "开发小程序",
+        "创建小程序",
+        "做个小程序",
+    ];
+    if CN_KEYWORDS.iter().any(|kw| prompt.contains(kw)) {
+        return true;
+    }
+    const EN_KEYWORDS: &[&str] = &[
+        "miniapp",
+        "mini-app",
+        "mini app",
+        "fapp",
+        ".fapp",
+        "app store",
+        "appstore",
+        "publish app",
+        "submit app",
+        "web app store",
+        "hostedurl",
+    ];
+    EN_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
 /// Determines which progressive tool scenes should be promoted to Tier 1 for the current turn.
 pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&'static str> {
     let mut scenes = Vec::new();
@@ -3614,6 +3671,17 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
         || !ctx.projected_miniapp_tools.is_empty()
         || intent_match.should_activate_miniapp_scene
         || mentions_miniapp;
+    let has_hydrated_miniapp_studio = ctx
+        .hydrated_tools
+        .read()
+        .ok()
+        .is_some_and(|h| {
+            h.iter()
+                .any(|t| super::miniapp_studio_tools::is_miniapp_studio_tool(t))
+        });
+    if has_hydrated_miniapp_studio || prompt_mentions_miniapp_studio(prompt, &lower) {
+        scenes.push("miniapp_studio");
+    }
     let has_active_browser_session = ctx
         .browser_sessions
         .as_ref()
@@ -3734,7 +3802,7 @@ pub fn build_progressive_tool_catalog(
             continue;
         }
         let short_summary = compact_tool_summary(&spec.description);
-        let tags = vec![
+        let mut tags = vec![
             spec.toolset.as_str().to_string(),
             if spec.read_only {
                 "read_only".to_string()
@@ -3742,6 +3810,25 @@ pub fn build_progressive_tool_catalog(
                 "mutating".to_string()
             },
         ];
+        if super::miniapp_studio_tools::is_miniapp_studio_tool(&spec.name) {
+            tags.extend(
+                [
+                    "miniapp",
+                    "miniapp_studio",
+                    "appstore",
+                    "publish",
+                    "website",
+                    "url",
+                    "fapp",
+                    "上架",
+                    "小程序",
+                    "商店",
+                    "审核",
+                ]
+                .into_iter()
+                .map(ToString::to_string),
+            );
+        }
         if spec.toolset == ToolsetId::Mcp && find_tool_spec(&spec.name).is_none() {
             let server_id = mcp_server_ids
                 .get(&spec.name)

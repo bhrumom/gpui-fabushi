@@ -19,11 +19,13 @@ path = "src/bin/gpui-telegram-cli.rs"
 [dependencies]
 gpui_telegram_core = { workspace = true }
 gpui_telegram_proto = { workspace = true }
+gpui_telegram_client = { workspace = true }
 fabushi_harness = { workspace = true }
 fabushi_miniapp = { workspace = true }
 fabushi_remote_engine = { workspace = true }
 fabushi_ui_specs = { workspace = true }
 tokio = { workspace = true }
+async-trait = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

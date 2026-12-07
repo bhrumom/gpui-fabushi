@@ -343,6 +343,14 @@ fn collect_dir_files(
             ) {
                 continue;
             }
+            // Defense-in-depth: never recursively bundle prior `.fapp` archives left in a project dir.
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("fapp"))
+            {
+                continue;
+            }
             let clean = validate_safe_archive_rel_path(&rel_str).map_err(|reason| {
                 PackageError::UnsafeArchiveEntry {
                     path: rel_str.clone(),

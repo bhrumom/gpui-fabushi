@@ -12,14 +12,24 @@
 
 use std::sync::Arc;
 
-use fabushi_harness::apps::{HostShellAction, InstalledAppRecord};
+use fabushi_harness::apps::{
+    AppAuthorSpec, AppDistributionKind as HarnessDistributionKind,
+    AppPlatform as HarnessPlatform, AppStoreListingSpec as HarnessListingSpec,
+    AppTrustTier as HarnessTrustTier, FABUSHI_APP_SCHEMA_V1, FabushiAppManifestV1,
+    HostShellAction, HostedWebAppSpec as HarnessHostedWebAppSpec, InstalledAppRecord,
+    InstalledAppStatus,
+};
 use gpui::{AsyncApp, Context, WeakEntity};
 use gpui_telegram_proto::miniapp_contracts::MiniAppLaunchMode;
+use gpui_telegram_proto::miniapp_package_contracts::{
+    AppCatalogItemDto, AppDistributionKind as ProtoDistributionKind,
+};
+use gpui_telegram_proto::miniapp_submission_contracts::ReportAppRequest;
 
 use crate::components::bots::bot_attach_web_view::MiniAppPresentationMode;
 use crate::components::bots::fapp_host::{
-    DesktopFappHost, DesktopFappInstallResult, fapp_matches_miniapp, is_fabushi_app_uri,
-    parse_desktop_fapp_uri, set_active_desktop_fapp_host,
+    DesktopFappHost, DesktopFappInstallResult, DesktopHostedLaunchPlan, fapp_matches_miniapp,
+    is_fabushi_app_uri, parse_desktop_fapp_uri, set_active_desktop_fapp_host,
 };
 use crate::components::bots::fapp_host_sync::DesktopFappSyncCoordinator;
 use crate::components::bots::fapp_host_ui::FappManageAction;
@@ -175,8 +185,10 @@ impl AppShell {
         });
 
         let hub_records = self.miniapps.fapp_installed_records.clone();
+        let hub_hosted_records = host.list_hosted_installed_records();
         self.content_hub.update(cx, |hub, hcx| {
             hub.installed_fapp_records = hub_records;
+            hub.installed_hosted_records = hub_hosted_records;
             hcx.notify();
         });
         self.sync_local_miniapps_to_content_hub(cx);
@@ -264,13 +276,7 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Launches a verified installed `.fapp` offline inside a right-sidebar `SidePanelMiniAppTab`
-    /// (`fabushi-app://`), reusing an already-open floating or docked tab for the same `app_id`.
-    pub fn launch_installed_fapp_offline(&mut self, app_id: &str, cx: &mut Context<Self>) -> bool {
-        let host = self.ensure_fapp_host();
-        self.miniapps.pending_launch_mode_choice = None;
-
-        // Ensure Chats workspace is active so right-sidebar / floating tabs are immediately visible.
+    fn prepare_side_panel_for_standalone_miniapp(&mut self, cx: &mut Context<Self>) {
         if self.active_panel != ActiveWorkspacePanel::Chats {
             self.clear_ime_and_blur_content_hub_for_transition(true, cx);
             self.leave_browser_panel_if_active(cx);
@@ -289,14 +295,52 @@ impl AppShell {
         }
         self.blur_side_terminals(cx);
         self.cancel_floating_profile_card_immediately(cx);
+        if !self.bot_fusion.side_panel.user_resized_width
+            && self.bot_fusion.side_panel.state.width_px < BROWSER_SIDE_PANEL_DEFAULT
+        {
+            self.bot_fusion.side_panel.state.width_px = BROWSER_SIDE_PANEL_DEFAULT;
+        }
+    }
 
-        let active_chat = resolve_active_target_chat_id(
+    /// Launches a verified installed `.fapp` (or installed `hostedUrl` app) cleanly into a
+    /// right-sidebar `SidePanelMiniAppTab` (draggable into any chat as a `ChatFloatingWindow`),
+    /// reusing an already-open offline floating or docked tab for the same `app_id`.
+    pub fn launch_installed_fapp_offline(&mut self, app_id: &str, cx: &mut Context<Self>) -> bool {
+        self.launch_installed_fapp_offline_with_reload(app_id, false, cx)
+    }
+
+    /// Launches or restores an installed `.fapp` (or `hostedUrl` app), optionally force-reloading
+    /// an already-open `BotAttachWebView` so iterative Bot/Studio localDev edits appear immediately.
+    pub fn launch_installed_fapp_offline_with_reload(
+        &mut self,
+        app_id: &str,
+        force_reload: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let host = self.ensure_fapp_host();
+        self.miniapps.pending_launch_mode_choice = None;
+        if host.get_installed(app_id).is_none() && host.get_hosted_installed(app_id).is_some() {
+            return self.launch_installed_hosted_url_app(app_id, cx);
+        }
+        // Fail closed before altering UI panels if the `.fapp` is missing, quarantined, or tampered.
+        if let Err(err) = host.prepare_offline_launch(app_id) {
+            let msg = format!("无法启动应用 {app_id}: {err}");
+            self.miniapps.fapp_status_notice = Some(msg.clone());
+            self.show_toast(msg, 4_000, cx);
+            cx.notify();
+            return false;
+        }
+
+        self.prepare_side_panel_for_standalone_miniapp(cx);
+        let active_chat_id = resolve_active_target_chat_id(
             self.stage.read(cx).active_chat_id,
             self.sidebar.read(cx).active_chat_id,
         );
 
+        let mut restored_overlay = None;
+
         // 1. Reuse floating window in active chat if already open in offline mode for this `app_id`.
-        if let Some(cid) = active_chat {
+        if let Some(cid) = active_chat_id {
             if let Some((win_id, ov)) = self
                 .floating_tabs
                 .windows_for_chat(cid)
@@ -323,30 +367,65 @@ impl AppShell {
                     fw.collapsed = false;
                 }
                 self.floating_tabs.bring_to_front(&win_id);
-                self.miniapps.miniapp_overlay = Some(ov);
+                self.miniapps.miniapp_overlay = Some(ov.clone());
                 self.miniapps.is_miniapp_minimized = false;
                 self.bring_floating_window_native_front(&win_id, cx);
-                cx.notify();
-                return true;
+                restored_overlay = Some(ov);
             }
         }
 
         // 2. Reuse existing docked right-sidebar tab if already running offline for this `app_id`.
-        if let Some((inst_id, ov)) = self
-            .bot_fusion
-            .side_panel
-            .miniapp_tabs
-            .iter()
-            .find(|t| {
-                t.webview.read(cx).fapp_offline_mode
-                    && (t.app_id.as_deref() == Some(app_id)
-                        || t.webview.read(cx).active_fapp_id.as_deref() == Some(app_id))
-            })
-            .map(|t| (t.instance_id.clone(), t.webview.clone()))
-        {
-            self.miniapps.miniapp_overlay = Some(ov);
-            self.miniapps.is_miniapp_minimized = false;
-            self.select_side_panel_miniapp_tab(inst_id, cx);
+        if restored_overlay.is_none() {
+            if let Some((inst_id, ov)) = self
+                .bot_fusion
+                .side_panel
+                .miniapp_tabs
+                .iter()
+                .find(|t| {
+                    t.webview.read(cx).fapp_offline_mode
+                        && (t.app_id.as_deref() == Some(app_id)
+                            || t.webview.read(cx).active_fapp_id.as_deref() == Some(app_id))
+                })
+                .map(|t| (t.instance_id.clone(), t.webview.clone()))
+            {
+                self.miniapps.miniapp_overlay = Some(ov.clone());
+                self.miniapps.is_miniapp_minimized = false;
+                self.select_side_panel_miniapp_tab(inst_id, cx);
+                restored_overlay = Some(ov);
+            }
+        }
+
+        if let Some(restored) = restored_overlay {
+            if force_reload {
+                let reload_res = restored.update(cx, |wv, wv_cx| {
+                    let res = wv.load_fapp_offline(Arc::clone(&host), app_id);
+                    if res.is_ok() {
+                        wv.reload_webview();
+                    }
+                    wv_cx.notify();
+                    res
+                });
+                if let Ok(spec) = reload_res {
+                    for tab in &mut self.bot_fusion.side_panel.miniapp_tabs {
+                        if tab.app_id.as_deref() == Some(app_id) {
+                            tab.app_title = spec.name.clone();
+                            tab.url = spec.entry_uri.clone();
+                        }
+                    }
+                    for fw in &mut self.floating_tabs.windows {
+                        if let FloatingTabContent::MiniApp(ref mut tab) = fw.content {
+                            if tab.app_id.as_deref() == Some(app_id) {
+                                tab.app_title = spec.name.clone();
+                                tab.url = spec.entry_uri.clone();
+                            }
+                        }
+                    }
+                    self.miniapps.fapp_status_notice = Some(format!(
+                        "已热重载本地预览 {} v{}",
+                        spec.name, spec.version
+                    ));
+                }
+            }
             cx.notify();
             return true;
         }
@@ -355,6 +434,8 @@ impl AppShell {
         let fresh = self.spawn_miniapp_webview_entity(MiniAppPresentationMode::SidePanel, cx);
         let launch_res = fresh.update(cx, |wv, wv_cx| {
             let res = wv.load_fapp_offline(Arc::clone(&host), app_id);
+            wv.presentation_mode = MiniAppPresentationMode::SidePanel;
+            wv.source_chat_id = active_chat_id.map(|id| id as i64);
             wv_cx.notify();
             res
         });
@@ -368,15 +449,11 @@ impl AppShell {
                     app_title: spec.name.clone(),
                     url: spec.entry_uri.clone(),
                     app_id: Some(spec.app_id.clone()),
-                    source_chat_id: active_chat,
+                    source_chat_id: active_chat_id,
                     webview: fresh.clone(),
                 };
-                if !self.bot_fusion.side_panel.user_resized_width
-                    && self.bot_fusion.side_panel.state.width_px < BROWSER_SIDE_PANEL_DEFAULT
-                {
-                    self.bot_fusion.side_panel.state.width_px = BROWSER_SIDE_PANEL_DEFAULT;
-                }
                 self.bot_fusion.side_panel.open_miniapp_tab(tab);
+                self.select_side_panel_miniapp_tab(instance_id, cx);
                 self.miniapps.miniapp_overlay = Some(fresh);
                 self.miniapps.is_miniapp_minimized = false;
                 self.miniapps.fapp_status_notice =
@@ -392,6 +469,147 @@ impl AppShell {
                 self.show_toast(msg, 4_000, cx);
                 cx.notify();
                 false
+            }
+        }
+    }
+
+    /// Opens a validated [`DesktopHostedLaunchPlan`] into a right-sidebar `SidePanelMiniAppTab`
+    /// with strict per-app storage isolation, zero host JS bridge injection (for third-party sites),
+    /// and a non-spoofable Host Origin Chrome Bar.
+    pub fn open_hosted_launch_plan_in_side_panel(
+        &mut self,
+        plan: &DesktopHostedLaunchPlan,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_restore_running_miniapp_by_app_id(&plan.app_id, cx) {
+            return;
+        }
+        self.prepare_side_panel_for_standalone_miniapp(cx);
+        let active_chat_id = resolve_active_target_chat_id(
+            self.stage.read(cx).active_chat_id,
+            self.sidebar.read(cx).active_chat_id,
+        );
+        let fresh = self.spawn_miniapp_webview_entity(MiniAppPresentationMode::SidePanel, cx);
+        fresh.update(cx, |wv, wv_cx| {
+            wv.load_hosted_url_plan(plan);
+            wv.presentation_mode = MiniAppPresentationMode::SidePanel;
+            wv.source_chat_id = active_chat_id.map(|id| id as i64);
+            wv_cx.notify();
+        });
+        let instance_id = self.bot_fusion.side_panel.alloc_miniapp_instance_id();
+        let tab = SidePanelMiniAppTab {
+            instance_id: instance_id.clone(),
+            bot_username: String::new(),
+            short_name: plan.slug.clone(),
+            app_title: plan.title.clone(),
+            url: plan.launch_url.clone(),
+            app_id: Some(plan.app_id.clone()),
+            source_chat_id: active_chat_id,
+            webview: fresh.clone(),
+        };
+        self.bot_fusion.side_panel.open_miniapp_tab(tab);
+        self.select_side_panel_miniapp_tab(instance_id, cx);
+        self.miniapps.miniapp_overlay = Some(fresh);
+        self.miniapps.is_miniapp_minimized = false;
+        self.miniapps.fapp_status_notice = Some(format!(
+            "已打开网页小程序 {} ({})",
+            plan.title, plan.canonical_origin
+        ));
+        self.sync_unified_side_panel_flags(cx);
+        self.reconcile_chat_scoped_toasts(cx);
+        cx.notify();
+    }
+
+    /// Launches an already-installed `hostedUrl` MiniApp by `app_id` into the right sidebar.
+    pub fn launch_installed_hosted_url_app(&mut self, app_id: &str, cx: &mut Context<Self>) -> bool {
+        let host = self.ensure_fapp_host();
+        match host.prepare_hosted_launch(app_id) {
+            Ok(plan) => {
+                self.open_hosted_launch_plan_in_side_panel(&plan, cx);
+                true
+            }
+            Err(err) => {
+                let msg = format!("无法打开网页小程序 {app_id}: {err}");
+                self.miniapps.fapp_status_notice = Some(msg.clone());
+                self.show_toast(msg, 4_000, cx);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// Validates, installs/updates locally, and launches a standalone `hostedUrl` MiniApp directly
+    /// into the right-sidebar `SidePanelMiniAppTab` without requiring a companion bot or legacy `/launch`.
+    pub fn launch_hosted_url_miniapp(
+        &mut self,
+        manifest: &FabushiAppManifestV1,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let plan = DesktopFappHost::build_hosted_launch_plan_from_manifest(manifest)?;
+        let host = self.ensure_fapp_host();
+        host.install_hosted_url_app(manifest)
+            .map_err(|e| e.to_string())?;
+        self.sync_fapp_contributions(cx);
+        self.open_hosted_launch_plan_in_side_panel(&plan, cx);
+        Ok(())
+    }
+
+    /// Launches a dual-track Official App Store item (`hostedUrl` OR `fappBundle`) directly into
+    /// the right-sidebar `SidePanelMiniAppTab` (which can be dragged into any chat as a floating window).
+    pub fn launch_store_miniapp_item(
+        &mut self,
+        item: &AppCatalogItemDto,
+        cx: &mut Context<Self>,
+    ) {
+        match item.distribution_kind {
+            ProtoDistributionKind::HostedUrl => match catalog_item_to_hosted_manifest(item) {
+                Ok(manifest) => {
+                    if let Err(err) = self.launch_hosted_url_miniapp(&manifest, cx) {
+                        self.show_toast(format!("打开网页小程序失败: {err}"), 4_000, cx);
+                        cx.notify();
+                    }
+                }
+                Err(err) => {
+                    self.show_toast(format!("无效的网页小程序配置: {err}"), 4_000, cx);
+                    cx.notify();
+                }
+            },
+            ProtoDistributionKind::FappBundle => {
+                let host = self.ensure_fapp_host();
+                let already_ready = host.get_installed(&item.id).is_some_and(|rec| {
+                    rec.status == InstalledAppStatus::Active
+                        && (item.version.trim().is_empty() || rec.version == item.version)
+                });
+                if already_ready {
+                    let _ = self.launch_installed_fapp_offline(&item.id, cx);
+                    return;
+                }
+                let app_id = item.id.clone();
+                let version = item.version.clone();
+                let client = Arc::clone(&self.client);
+                let coordinator = DesktopFappSyncCoordinator::new(host);
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    let res = coordinator
+                        .download_and_install_via_client(&client, &app_id, &version, false)
+                        .await;
+                    let _ = weak.update(app, |this, cx| {
+                        match res {
+                            Ok(DesktopFappInstallResult::Installed(outcome)) => {
+                                this.miniapps.pending_fapp_permission_diff = None;
+                                this.sync_fapp_contributions(cx);
+                                let _ = this.launch_installed_fapp_offline(&outcome.record.app_id, cx);
+                            }
+                            Ok(DesktopFappInstallResult::PendingPermissionDiff(gate)) => {
+                                this.miniapps.pending_fapp_permission_diff = Some(gate);
+                            }
+                            Err(err) => {
+                                this.show_toast(format!("下载并启动失败: {err}"), 4_000, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
         }
     }
@@ -568,7 +786,7 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Handles outbound `fabushi.host.v1` shell actions forwarded from `BotAttachWebView`.
+    /// Handles outbound `fabushi.host.v1` and hosted-app chrome shell actions forwarded from `BotAttachWebView`.
     pub fn handle_fapp_shell_action(&mut self, action: HostShellAction, cx: &mut Context<Self>) {
         match action.method.as_str() {
             "chat.sendCard" | "chat.sendData" => {
@@ -596,6 +814,55 @@ impl AppShell {
                 self.miniapps.fapp_status_notice = Some(msg.clone());
                 self.show_toast(msg, 4_500, cx);
                 self.sync_fapp_contributions(cx);
+            }
+            "host.reportHostedApp" => {
+                let app_id = action.app_id.trim().to_string();
+                let origin = action
+                    .payload
+                    .get("origin")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let url = action
+                    .payload
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if app_id.is_empty() {
+                    self.show_toast("无法举报：缺少应用 ID", 3_000, cx);
+                    return;
+                }
+                let client = Arc::clone(&self.client);
+                let req = ReportAppRequest {
+                    reason: "user_reported_from_webview".to_string(),
+                    detail: Some(format!(
+                        "Reported from Desktop Origin Chrome Bar (origin={origin}, url={url})"
+                    )),
+                };
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    let res = client.report_fapp_app(&app_id, &req).await;
+                    let _ = weak.update(app, |this, cx| {
+                        match res {
+                            Ok(resp) => {
+                                let msg = if resp.quarantined {
+                                    format!("已提交举报，{app_id} 已触发自动隔离审查")
+                                } else {
+                                    format!("已提交对 {app_id} 的举报，感谢反馈")
+                                };
+                                this.miniapps.fapp_status_notice = Some(msg.clone());
+                                this.show_toast(msg, 3_500, cx);
+                            }
+                            Err(err) => {
+                                this.show_toast(format!("提交举报失败: {err}"), 4_000, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             _ => {}
         }
@@ -723,4 +990,108 @@ impl AppShell {
         })
         .detach();
     }
+}
+
+/// Converts a store [`AppCatalogItemDto`] with `distribution_kind == HostedUrl` into a validated
+/// Layer-1 [`FabushiAppManifestV1`] via 1:1 serde wire roundtrip.
+pub fn catalog_item_to_hosted_manifest(
+    item: &AppCatalogItemDto,
+) -> Result<FabushiAppManifestV1, String> {
+    if item.distribution_kind != ProtoDistributionKind::HostedUrl {
+        return Err(format!(
+            "catalog item `{}` is not a hostedUrl app",
+            item.id
+        ));
+    }
+    if let Some(ref wire_manifest) = item.manifest {
+        let val = serde_json::to_value(wire_manifest)
+            .map_err(|e| format!("serialize wire manifest: {e}"))?;
+        let mut manifest: FabushiAppManifestV1 = serde_json::from_value(val)
+            .map_err(|e| format!("convert wire manifest to harness manifest: {e}"))?;
+        manifest.distribution_kind = HarnessDistributionKind::HostedUrl;
+        if manifest.hosted_web.is_none() {
+            if let Some(ref hw) = item.hosted_web {
+                let hw_val =
+                    serde_json::to_value(hw).map_err(|e| format!("serialize hostedWeb: {e}"))?;
+                manifest.hosted_web = Some(
+                    serde_json::from_value::<HarnessHostedWebAppSpec>(hw_val)
+                        .map_err(|e| format!("convert hostedWeb: {e}"))?,
+                );
+            }
+        }
+        return Ok(manifest);
+    }
+
+    let wire_hw = item
+        .hosted_web
+        .as_ref()
+        .ok_or_else(|| format!("catalog item `{}` missing hostedWeb metadata", item.id))?;
+    let hw_val =
+        serde_json::to_value(wire_hw).map_err(|e| format!("serialize hostedWeb: {e}"))?;
+    let hosted_web: HarnessHostedWebAppSpec =
+        serde_json::from_value(hw_val).map_err(|e| format!("convert hostedWeb: {e}"))?;
+    let listing = match item.listing.as_ref() {
+        Some(l) => {
+            let lv = serde_json::to_value(l).map_err(|e| format!("serialize listing: {e}"))?;
+            Some(
+                serde_json::from_value::<HarnessListingSpec>(lv)
+                    .map_err(|e| format!("convert listing: {e}"))?,
+            )
+        }
+        None => None,
+    };
+    let trust_val = serde_json::to_value(item.trust_tier)
+        .map_err(|e| format!("serialize trustTier: {e}"))?;
+    let trust_tier: HarnessTrustTier = serde_json::from_value(trust_val)
+        .unwrap_or(HarnessTrustTier::Community);
+    let platforms: Vec<HarnessPlatform> = if item.platforms.is_empty() {
+        vec![HarnessPlatform::Desktop]
+    } else {
+        item.platforms
+            .iter()
+            .filter_map(|p| {
+                serde_json::to_value(p)
+                    .ok()
+                    .and_then(|v| serde_json::from_value::<HarnessPlatform>(v).ok())
+            })
+            .collect()
+    };
+
+    Ok(FabushiAppManifestV1 {
+        schema: FABUSHI_APP_SCHEMA_V1.to_string(),
+        id: item.id.clone(),
+        slug: item.slug.clone(),
+        name: item.name.clone(),
+        version: if item.version.trim().is_empty() {
+            "1.0.0".to_string()
+        } else {
+            item.version.clone()
+        },
+        description: if item.description.trim().is_empty() {
+            item.name.clone()
+        } else {
+            item.description.clone()
+        },
+        author: AppAuthorSpec {
+            name: "Third-Party Website".to_string(),
+            url: Some(hosted_web.canonical_origin.clone()),
+            public_key_id: None,
+        },
+        icon_emoji: item.icon_emoji.clone().or_else(|| Some("🌐".to_string())),
+        category: if item.category.trim().is_empty() {
+            "utilities".to_string()
+        } else {
+            item.category.clone()
+        },
+        trust_tier,
+        platforms: if platforms.is_empty() {
+            vec![HarnessPlatform::Desktop]
+        } else {
+            platforms
+        },
+        distribution_kind: HarnessDistributionKind::HostedUrl,
+        hosted_web: Some(hosted_web),
+        listing,
+        ..FabushiAppManifestV1::default()
+    })
 }

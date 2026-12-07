@@ -140,6 +140,25 @@ const MIGRATIONS: &[SchemaMigration] = &[
     },
 ];
 
+const MIGRATION_V5_SUBMISSION_DRAFTS_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS fabushi_app_submission_drafts (
+        draft_id TEXT PRIMARY KEY,
+        app_id TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        distribution_kind TEXT NOT NULL,
+        source_track TEXT NOT NULL,
+        status TEXT NOT NULL,
+        content_sha256 TEXT,
+        payload_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_fabushi_submission_drafts_app
+        ON fabushi_app_submission_drafts(app_id, updated_at_ms DESC);
+    CREATE INDEX IF NOT EXISTS idx_fabushi_submission_drafts_status
+        ON fabushi_app_submission_drafts(status, updated_at_ms DESC);
+";
+
 pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -170,6 +189,12 @@ pub(crate) fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> 
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::feed::schema::migrate_v4(&tx)?;
         tx.pragma_update(None, "user_version", 4u32)?;
+        tx.commit()?;
+    }
+    if current < 5 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(MIGRATION_V5_SUBMISSION_DRAFTS_SQL)?;
+        tx.pragma_update(None, "user_version", 5u32)?;
         tx.commit()?;
     }
     Ok(())
@@ -463,5 +488,53 @@ mod tests {
             read(&conn, "preexisting"),
             ("\"v1_updated\"".to_string(), "2026-06-02T00:00:00Z".to_string())
         );
+    }
+
+    #[test]
+    fn v4_feed_database_upgrades_cleanly_to_v5_submission_drafts() {
+        let mut conn = Connection::open_in_memory().expect("in-memory sqlite");
+        for migration in MIGRATIONS {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .expect("tx");
+            tx.execute_batch(migration.sql).expect("migrate");
+            tx.pragma_update(None, "user_version", migration.version)
+                .expect("user_version");
+            tx.commit().expect("commit");
+        }
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .expect("tx v4");
+            crate::feed::schema::migrate_v4(&tx).expect("migrate_v4");
+            tx.pragma_update(None, "user_version", 4u32)
+                .expect("set v4");
+            tx.commit().expect("commit v4");
+        }
+
+        let has_drafts_before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'fabushi_app_submission_drafts'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query before");
+        assert_eq!(has_drafts_before, 0);
+
+        run_migrations(&mut conn).expect("upgrade v4 -> v5");
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("version");
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(version, 5);
+
+        let has_drafts_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'fabushi_app_submission_drafts'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query after");
+        assert_eq!(has_drafts_after, 1);
     }
 }

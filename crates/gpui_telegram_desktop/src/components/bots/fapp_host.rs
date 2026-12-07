@@ -15,13 +15,15 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use fabushi_harness::apps::{
-    AiToolContribution, AppPlatform, AppStorageStore, AppSyncDeltaBatch, AppTrustTier,
-    CrashDecision, FABUSHI_HOST_API_VERSION, FabushiAppInstaller, FappVerificationPolicy,
+    AiToolContribution, AppDistributionKind, AppPlatform, AppStorageStore, AppSyncDeltaBatch,
+    AppTrustTier, CrashDecision, FABUSHI_HOST_API_VERSION, FabushiAppInstaller,
+    FabushiAppManifestV1, FabushiHostedAppInstaller, FappVerificationPolicy,
     FloatingPipContribution, HostBridgeDispatcher, HostBridgeRequest, HostBridgeResponse,
-    HostShellAction, InstallOptions, InstallOutcome, InstalledAppDesiredState, InstalledAppRecord,
-    InstalledAppStatus, InstallerError, PackageInspectionReport, PermissionDiffReport,
-    RPC_ERR_INVALID_REQUEST, SyncMergeReport, SyncStoreError, VerifiedAsset,
-    verifying_key_from_hex,
+    HostShellAction, HostedInstalledAppRecord, HostedInstallerError, HostedWebBridgeMode,
+    HostedWebOwnershipMode, InstallOptions, InstallOutcome, InstalledAppDesiredState,
+    InstalledAppRecord, InstalledAppStatus, InstallerError, PackageInspectionReport,
+    PermissionDiffReport, RPC_ERR_INVALID_REQUEST, SyncMergeReport, SyncStoreError, VerifiedAsset,
+    validate_manifest, verifying_key_from_hex,
 };
 use fabushi_harness::brand::BrandConfigPaths;
 use fabushi_harness::tools::catalog::FabushiToolCatalog;
@@ -133,11 +135,31 @@ pub struct DesktopFappLaunchSpec {
     pub fallback_web_url: Option<String>,
 }
 
-/// Canonical Desktop `.fapp` host coordinating installation, offline asset serving,
-/// `fabushi.host.v1` RPC dispatch, Permission Diff Gate, Circuit Breaker, and contributions.
+/// Host-authoritative launch plan prepared for an isolated standalone `hostedUrl`
+/// (third-party website) MiniApp inside `BotAttachWebView`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopHostedLaunchPlan {
+    pub app_id: String,
+    pub slug: String,
+    pub title: String,
+    pub version: String,
+    pub launch_url: String,
+    pub canonical_origin: String,
+    pub allowed_nav_origins: Vec<String>,
+    pub ownership_mode: HostedWebOwnershipMode,
+    pub bridge_injection: HostedWebBridgeMode,
+    pub attribution_text: String,
+    pub icon_url: Option<String>,
+    pub theme_color: Option<String>,
+}
+
+/// Canonical Desktop `.fapp` & `hostedUrl` host coordinating installation, offline asset serving,
+/// `fabushi.host.v1` RPC dispatch, Permission Diff Gate, Circuit Breaker, hosted website apps,
+/// and Desktop extension contributions.
 pub struct DesktopFappHost {
     apps_root: PathBuf,
     installer: Arc<FabushiAppInstaller>,
+    hosted_installer: Arc<FabushiHostedAppInstaller>,
     storage: Arc<AppStorageStore>,
     dispatcher: Arc<HostBridgeDispatcher>,
     tool_catalog: Arc<Mutex<FabushiToolCatalog>>,
@@ -152,6 +174,10 @@ impl std::fmt::Debug for DesktopFappHost {
             .field("apps_root", &self.apps_root)
             .field("device_id", &self.device_id)
             .field("installed_count", &self.installer.list_installed().len())
+            .field(
+                "hosted_installed_count",
+                &self.hosted_installer.list_installed().len(),
+            )
             .finish()
     }
 }
@@ -192,6 +218,8 @@ impl DesktopFappHost {
         };
         let installer =
             Arc::new(FabushiAppInstaller::open(&apps_root).map_err(|e| e.to_string())?);
+        let hosted_installer =
+            Arc::new(FabushiHostedAppInstaller::open(&apps_root).map_err(|e| e.to_string())?);
         let storage_path = apps_root.join("app_storage.sqlite3");
         let storage =
             Arc::new(AppStorageStore::open(&storage_path, &dev_id).map_err(|e| e.to_string())?);
@@ -206,7 +234,10 @@ impl DesktopFappHost {
             .with_vault_backend(Arc::new(OsKeyringProvider::new())),
         );
 
-        let mut policy = FappVerificationPolicy::default();
+        // Allow self-signed Ed25519 community `.fapp` packages published to the Official App Store,
+        // while keeping `allow_unsigned_local_dev = false` for store installs (unsigned LocalDev is
+        // ONLY accepted through explicit `install_local_dev_preview_package`).
+        let mut policy = FappVerificationPolicy::default().allow_self_signed_community(true);
         let flagship_pub_hex = fabushi_miniapp::flagship_builtin_public_key_hex();
         if let Ok(vk) = verifying_key_from_hex(&flagship_pub_hex) {
             policy = policy.with_trusted_key(
@@ -218,6 +249,7 @@ impl DesktopFappHost {
         let host = Self {
             apps_root,
             installer,
+            hosted_installer,
             storage,
             dispatcher,
             tool_catalog,
@@ -239,6 +271,10 @@ impl DesktopFappHost {
 
     pub fn installer(&self) -> &Arc<FabushiAppInstaller> {
         &self.installer
+    }
+
+    pub fn hosted_installer(&self) -> &Arc<FabushiHostedAppInstaller> {
+        &self.hosted_installer
     }
 
     pub fn storage(&self) -> &Arc<AppStorageStore> {
@@ -469,11 +505,180 @@ impl DesktopFappHost {
         Ok(rec)
     }
 
-    /// Uninstalls an app and optionally purges its SQLite `storage.local` + `storage.sync` data.
+    /// Installs an explicit local-development preview `.fapp` bundle (created during Bot co-creation
+    /// in `~/.fabushi/miniapp-studio/<slug>/`) using a temporary preview-only verification policy
+    /// with `allow_unsigned_local_dev = true`, without mutating the store install policy.
+    pub fn install_local_dev_preview_package(
+        &self,
+        fapp_bytes: &[u8],
+        pin_nav_rail: bool,
+    ) -> Result<InstallOutcome, InstallerError> {
+        let mut preview_policy = self.verification_policy();
+        preview_policy.allow_unsigned_local_dev = true;
+        preview_policy.allow_self_signed_community = true;
+        let options = InstallOptions {
+            approved_permission_diff: true,
+            granted_capabilities: None,
+            platform: AppPlatform::Desktop,
+            host_api_version: FABUSHI_HOST_API_VERSION.to_string(),
+            pin_nav_rail,
+        };
+        let outcome = self
+            .installer
+            .install_from_bytes(fapp_bytes, &preview_policy, &options)?;
+        self.after_install_or_activate(&outcome.record);
+        Ok(outcome)
+    }
+
+    /// Validates and installs (or updates) a standalone `hostedUrl` (third-party website) MiniApp.
+    pub fn install_hosted_url_app(
+        &self,
+        manifest: &FabushiAppManifestV1,
+    ) -> Result<HostedInstalledAppRecord, HostedInstallerError> {
+        self.install_hosted_url_app_with_pin(manifest, false)
+    }
+
+    /// Validates and installs (or updates) a `hostedUrl` MiniApp with explicit NavRail pin state.
+    pub fn install_hosted_url_app_with_pin(
+        &self,
+        manifest: &FabushiAppManifestV1,
+        pin_nav_rail: bool,
+    ) -> Result<HostedInstalledAppRecord, HostedInstallerError> {
+        self.hosted_installer
+            .install_or_update(manifest, pin_nav_rail)
+    }
+
+    /// Lists all locally installed `hostedUrl` MiniApps sorted by `app_id`.
+    pub fn list_hosted_installed_records(&self) -> Vec<HostedInstalledAppRecord> {
+        self.hosted_installer.list_installed()
+    }
+
+    /// Looks up a single locally installed `hostedUrl` MiniApp by `app_id`.
+    pub fn get_hosted_installed(&self, app_id: &str) -> Option<HostedInstalledAppRecord> {
+        self.hosted_installer.get_installed(app_id)
+    }
+
+    /// Finds an installed `hostedUrl` MiniApp by canonical origin (case-insensitive).
+    pub fn find_hosted_by_origin(&self, canonical_origin: &str) -> Option<HostedInstalledAppRecord> {
+        self.hosted_installer.find_by_origin(canonical_origin)
+    }
+
+    /// Sets the NavRail pin state for an installed `hostedUrl` MiniApp.
+    pub fn set_hosted_pinned(
+        &self,
+        app_id: &str,
+        pinned: bool,
+    ) -> Result<HostedInstalledAppRecord, HostedInstallerError> {
+        self.hosted_installer.set_pinned(app_id, pinned)
+    }
+
+    /// Uninstalls a locally installed `hostedUrl` MiniApp.
+    pub fn uninstall_hosted_app(&self, app_id: &str) -> Result<bool, HostedInstallerError> {
+        self.hosted_installer.uninstall(app_id)
+    }
+
+    /// Builds a validated, host-authoritative [`DesktopHostedLaunchPlan`] from a `hostedUrl` manifest.
+    ///
+    /// Enforces public HTTPS SSRF checks (`browser_policy::is_public_http_url`) and guarantees that
+    /// `ThirdPartyDirectory` apps ALWAYS receive `HostedWebBridgeMode::None`.
+    pub fn build_hosted_launch_plan_from_manifest(
+        manifest: &FabushiAppManifestV1,
+    ) -> Result<DesktopHostedLaunchPlan, String> {
+        if manifest.distribution_kind != AppDistributionKind::HostedUrl {
+            return Err(format!(
+                "manifest `{}` is not a hostedUrl app (distributionKind={})",
+                manifest.id,
+                manifest.distribution_kind.as_str()
+            ));
+        }
+        validate_manifest(manifest).map_err(|e| e.to_string())?;
+        let hw = manifest
+            .hosted_web
+            .as_ref()
+            .ok_or_else(|| format!("hostedUrl manifest `{}` missing hostedWeb spec", manifest.id))?;
+        let launch_url = hw.launch_url.trim().to_string();
+        if !launch_url.starts_with("https://") || !browser_policy::is_public_http_url(&launch_url) {
+            return Err(format!(
+                "blocked non-public or non-HTTPS hosted launch URL `{launch_url}`"
+            ));
+        }
+        let canonical_origin = browser_policy::destination_origin(&launch_url)
+            .ok_or_else(|| format!("cannot determine canonical origin for `{launch_url}`"))?;
+        let mut allowed_nav_origins: Vec<String> = Vec::new();
+        allowed_nav_origins.push(canonical_origin.clone());
+        for raw_origin in &hw.allowed_nav_origins {
+            if let Some(norm) = browser_policy::destination_origin(raw_origin.trim()) {
+                if !allowed_nav_origins
+                    .iter()
+                    .any(|o| o.eq_ignore_ascii_case(&norm))
+                {
+                    allowed_nav_origins.push(norm);
+                }
+            }
+        }
+        // Hard security invariant: third-party directory websites NEVER receive host bridge JS
+        // or `#tgWebAppData` injection.
+        let bridge_injection = if hw.ownership_mode == HostedWebOwnershipMode::ThirdPartyDirectory {
+            HostedWebBridgeMode::None
+        } else {
+            hw.bridge_injection
+        };
+        let attribution_text = if hw.attribution_text.trim().is_empty() {
+            format!(
+                "Third-party website hosted at {canonical_origin} — not affiliated with Fabushi"
+            )
+        } else {
+            hw.attribution_text.trim().to_string()
+        };
+        let icon_url = hw
+            .icon_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://") && browser_policy::is_public_http_url(u))
+            .map(str::to_string);
+        let theme_color = hw
+            .theme_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        Ok(DesktopHostedLaunchPlan {
+            app_id: manifest.id.clone(),
+            slug: manifest.slug.clone(),
+            title: manifest.name.clone(),
+            version: manifest.version.clone(),
+            launch_url,
+            canonical_origin,
+            allowed_nav_origins,
+            ownership_mode: hw.ownership_mode,
+            bridge_injection,
+            attribution_text,
+            icon_url,
+            theme_color,
+        })
+    }
+
+    /// Prepares a validated, host-authoritative launch plan for an installed `hostedUrl` MiniApp.
+    pub fn prepare_hosted_launch(&self, app_id: &str) -> Result<DesktopHostedLaunchPlan, String> {
+        let rec = self
+            .hosted_installer
+            .get_installed(app_id)
+            .ok_or_else(|| format!("hosted website app `{app_id}` is not installed"))?;
+        if rec.status != InstalledAppStatus::Active {
+            return Err(format!(
+                "hosted website app `{app_id}` is not active (status={:?})",
+                rec.status
+            ));
+        }
+        Self::build_hosted_launch_plan_from_manifest(&rec.manifest)
+    }
+
+    /// Uninstalls an app (`.fapp` or `hostedUrl`) and optionally purges its SQLite `storage.local` + `storage.sync` data.
     pub fn uninstall_app(&self, app_id: &str, purge_data: bool) -> Result<bool, InstallerError> {
         let prev = self.installer.get_installed(app_id);
-        let removed = self.installer.uninstall(app_id, purge_data)?;
-        if removed {
+        let removed_fapp = self.installer.uninstall(app_id, purge_data)?;
+        if removed_fapp {
             self.tool_catalog
                 .lock()
                 .unregister_mcp_server(&format!("fapp:{app_id}"));
@@ -493,8 +698,10 @@ impl DesktopFappHost {
                 };
                 let _ = self.storage.upsert_desired_state(&tombstone);
             }
+            return Ok(true);
         }
-        Ok(removed)
+        let removed_hosted = self.hosted_installer.uninstall(app_id).unwrap_or(false);
+        Ok(removed_hosted)
     }
 
     /// Resolves and constant-time SHA-256 verifies an offline asset by `(app_id, rel_path)`.
@@ -778,6 +985,7 @@ pub fn builtin_flagship_catalog_item(
         install_count: 0,
         manifest,
         versions: Vec::new(),
+        ..Default::default()
     }
 }
 

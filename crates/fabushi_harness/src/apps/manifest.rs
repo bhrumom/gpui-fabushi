@@ -66,6 +66,10 @@ fn default_host_api_v1() -> String {
     FABUSHI_HOST_API_VERSION.to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Errors produced when validating manifests, versions, or capability negotiation.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ManifestError {
@@ -109,6 +113,20 @@ pub enum ManifestError {
     InvalidFallbackUrl { url: String, reason: String },
     #[error("invalid contribution in `{field}`: {reason}")]
     InvalidContribution { field: String, reason: String },
+    #[error("distributionKind `hostedUrl` requires a `hostedWeb` specification")]
+    MissingHostedWebSpec,
+    #[error("distributionKind `fappBundle` must not define `hostedWeb`")]
+    UnexpectedHostedWebSpec,
+    #[error("invalid hostedWeb URL `{url}` in field `{field}`: {reason}")]
+    InvalidHostedUrl {
+        field: &'static str,
+        url: String,
+        reason: String,
+    },
+    #[error("hostedWeb policy violation: {reason}")]
+    InvalidHostedWebPolicy { reason: String },
+    #[error("invalid store listing field `{field}`: {reason}")]
+    InvalidListing { field: &'static str, reason: String },
 }
 
 /// Parsed SemVer (`major.minor.patch[-prerelease][+build]`).
@@ -452,6 +470,162 @@ pub struct AppCompatSpec {
     pub peer_types: Vec<String>,
 }
 
+/// Distribution model for a Fabushi MiniApp (offline signed `.fapp` bundle vs hosted HTTPS web app).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppDistributionKind {
+    #[default]
+    FappBundle,
+    HostedUrl,
+}
+
+impl AppDistributionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FappBundle => "fappBundle",
+            Self::HostedUrl => "hostedUrl",
+        }
+    }
+}
+
+/// Ownership and trust posture for a `hostedUrl` MiniApp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum HostedWebOwnershipMode {
+    #[default]
+    ThirdPartyDirectory,
+    VerifiedDomainOwner,
+}
+
+impl HostedWebOwnershipMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThirdPartyDirectory => "thirdPartyDirectory",
+            Self::VerifiedDomainOwner => "verifiedDomainOwner",
+        }
+    }
+}
+
+/// Bridge injection posture for a `hostedUrl` MiniApp (strictly `None` for third-party websites).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum HostedWebBridgeMode {
+    #[default]
+    None,
+    CompatReadOnly,
+}
+
+impl HostedWebBridgeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::CompatReadOnly => "compatReadOnly",
+        }
+    }
+}
+
+/// Detected frame/WebView embeddability facts for a hosted website.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostedWebEmbeddability {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_frame_options: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csp_frame_ancestors: Option<String>,
+    #[serde(default = "default_true", alias = "prefersNativeWebView")]
+    pub prefers_native_webview: bool,
+    #[serde(default = "default_true")]
+    pub viewport_responsive: bool,
+}
+
+impl Default for HostedWebEmbeddability {
+    fn default() -> Self {
+        Self {
+            x_frame_options: None,
+            csp_frame_ancestors: None,
+            prefers_native_webview: true,
+            viewport_responsive: true,
+        }
+    }
+}
+
+/// Canonical specification for a `hostedUrl` MiniApp (Track A third-party or verified website).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HostedWebAppSpec {
+    pub launch_url: String,
+    pub canonical_origin: String,
+    #[serde(default)]
+    pub allowed_nav_origins: Vec<String>,
+    #[serde(default)]
+    pub ownership_mode: HostedWebOwnershipMode,
+    #[serde(default)]
+    pub attribution_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwa_manifest_url: Option<String>,
+    #[serde(default)]
+    pub embeddability: HostedWebEmbeddability,
+    #[serde(default)]
+    pub bridge_injection: HostedWebBridgeMode,
+}
+
+/// Provenance track indicating how the MiniApp was created or submitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppSourceTrack {
+    ThirdPartyUrl,
+    BotCoCreated,
+    #[default]
+    SdkUploaded,
+}
+
+impl AppSourceTrack {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThirdPartyUrl => "thirdPartyUrl",
+            Self::BotCoCreated => "botCoCreated",
+            Self::SdkUploaded => "sdkUploaded",
+        }
+    }
+}
+
+/// Publicly displayable badge summarizing an official AI review pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppReviewBadgeSpec {
+    pub rubric_version: String,
+    pub overall_score: u8,
+    pub reviewed_at: String,
+    #[serde(default)]
+    pub reviewer_model: String,
+}
+
+/// Optional store listing metadata shared across `.fapp` bundles and `hostedUrl` websites.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStoreListingSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagline: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_disclosure: Option<String>,
+    #[serde(default)]
+    pub source_track: AppSourceTrack,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_badge: Option<AppReviewBadgeSpec>,
+}
+
 /// Wire-identical `fabushi.app/v1` manifest parsed and validated by the Layer-1 kernel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -494,6 +668,12 @@ pub struct FabushiAppManifestV1 {
     pub contributions: AppContributions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<AppCompatSpec>,
+    #[serde(default)]
+    pub distribution_kind: AppDistributionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_web: Option<HostedWebAppSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<AppStoreListingSpec>,
 }
 
 impl Default for FabushiAppManifestV1 {
@@ -526,6 +706,9 @@ impl Default for FabushiAppManifestV1 {
             network: AppNetworkPolicy::default(),
             contributions: AppContributions::default(),
             compat: None,
+            distribution_kind: AppDistributionKind::FappBundle,
+            hosted_web: None,
+            listing: None,
         }
     }
 }

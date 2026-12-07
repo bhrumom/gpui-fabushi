@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Argument parsing for `fabushi app <subcommand>` covering Desktop (`open`, `permissions`)
-//! and `.fapp` lifecycle (`init`, `pack`, `sign`, `verify`, `install`, `list`, `info`,
-//! `rollback`, `uninstall`, `pack-flagship`).
+//! Argument parsing for `fabushi app <subcommand>` covering Desktop (`open`, `permissions`),
+//! `.fapp` lifecycle (`init`, `pack`, `sign`, `verify`, `install`, `list`, `info`,
+//! `rollback`, `uninstall`, `pack-flagship`), and Dual-Track Official App Store publishing
+//! (`inspect-url`, `preflight`, `publish`, `submissions`, `unpublish`, `republish`).
 
 use crate::cli_parser::{
     GlobalConsumeResult, GlobalOptions, split_flag_eq, take_flag_val, try_consume_global,
@@ -10,8 +11,7 @@ use crate::cli_parser::{
 use crate::error::CliError;
 use crate::unified_parser::{AppOp, UnifiedCommand, UnifiedParseOutcome};
 
-const ALL_APP_SUBS: &str =
-    "open|permissions|init|pack|sign|verify|install|list|info|rollback|uninstall|pack-flagship";
+const ALL_APP_SUBS: &str = "open|permissions|init|pack|sign|verify|install|list|info|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FappCliOp {
@@ -75,6 +75,38 @@ pub enum FappCliOp {
         key: Option<String>,
         key_id: Option<String>,
         unsigned: bool,
+    },
+    InspectUrl {
+        url: String,
+    },
+    Preflight {
+        target: String,
+        allow_local_dev: bool,
+        allow_community: bool,
+    },
+    Publish {
+        target: String,
+        name: Option<String>,
+        description: Option<String>,
+        category: Option<String>,
+        tags: Option<Vec<String>>,
+        tagline: Option<String>,
+        privacy_disclosure: Option<String>,
+        release_notes: Option<String>,
+        confirm_review_quota: bool,
+        provider: Option<String>,
+        model: Option<String>,
+        api_base_url: Option<String>,
+        api_key: Option<String>,
+        data_dir: Option<String>,
+    },
+    Submissions,
+    Unpublish {
+        app_id: String,
+        reason: Option<String>,
+    },
+    Republish {
+        app_id: String,
     },
 }
 
@@ -176,6 +208,12 @@ pub fn parse_app_command(
         "rollback" => parse_target_id_cmd("rollback", args, idx, opts, help),
         "uninstall" => parse_uninstall(args, idx, opts, help),
         "pack-flagship" => parse_pack_flagship(args, idx, opts, help),
+        "inspect-url" => parse_inspect_url(args, idx, opts, help),
+        "preflight" => parse_preflight(args, idx, opts, help),
+        "publish" => parse_publish(args, idx, opts, help),
+        "submissions" => parse_submissions(args, idx, opts, help),
+        "unpublish" => parse_unpublish(args, idx, opts, help),
+        "republish" => parse_republish(args, idx, opts, help),
         other => Err(CliError::UnknownCommand(format!(
             "Unknown app subcommand '{other}' (expected: {ALL_APP_SUBS}). Run 'fabushi app --help' for usage."
         ))),
@@ -698,5 +736,326 @@ fn parse_pack_flagship(
             key_id,
             unsigned,
         }),
+    }))
+}
+
+fn parse_inspect_url(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut url = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            return Err(CliError::Usage(format!(
+                "Unknown flag '{}' for 'app inspect-url'",
+                args[idx]
+            )));
+        } else if url.is_none() {
+            url = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app inspect-url'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let url = url.ok_or_else(|| CliError::Usage("'app inspect-url' requires <URL>".into()))?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::InspectUrl { url }),
+    }))
+}
+
+fn parse_preflight(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut target = None;
+    let mut allow_local_dev = true;
+    let mut allow_community = true;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            match flag {
+                "--allow-local-dev" if eq.is_none() => allow_local_dev = true,
+                "--strict" if eq.is_none() => allow_local_dev = false,
+                "--allow-community" if eq.is_none() => allow_community = true,
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app preflight'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if target.is_none() {
+            target = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app preflight'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let target = target.ok_or_else(|| {
+        CliError::Usage("'app preflight' requires <URL|DIR|PACKAGE.fapp>".into())
+    })?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Preflight {
+            target,
+            allow_local_dev,
+            allow_community,
+        }),
+    }))
+}
+
+fn parse_publish(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut target = None;
+    let mut name = None;
+    let mut description = None;
+    let mut category = None;
+    let mut tags: Vec<String> = Vec::new();
+    let mut has_tags = false;
+    let mut tagline = None;
+    let mut privacy_disclosure = None;
+    let mut release_notes = None;
+    let mut confirm_review_quota = false;
+    let mut provider = None;
+    let mut model = None;
+    let mut api_base_url = None;
+    let mut api_key = None;
+    let mut data_dir = None;
+
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            match flag {
+                "--name" => name = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--description" | "--desc" => {
+                    description = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                }
+                "--category" => category = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--tags" => {
+                    let raw = take_flag_val(args, &mut idx, flag, eq)?;
+                    has_tags = true;
+                    for piece in raw.split(',') {
+                        let cleaned = piece.trim().to_string();
+                        if !cleaned.is_empty() && !tags.iter().any(|t| t == &cleaned) {
+                            tags.push(cleaned);
+                        }
+                    }
+                }
+                "--tagline" => tagline = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--privacy-disclosure" => {
+                    privacy_disclosure = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                }
+                "--release-notes" => {
+                    release_notes = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                }
+                "--confirm-review-quota" if eq.is_none() => confirm_review_quota = true,
+                "--provider" => provider = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--model" => model = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--api-base-url" => api_base_url = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--api-key" => api_key = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--data-dir" => data_dir = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app publish'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if target.is_none() {
+            target = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app publish'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let target = target.ok_or_else(|| {
+        CliError::Usage("'app publish' requires <URL|DIR|PACKAGE.fapp>".into())
+    })?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Publish {
+            target,
+            name,
+            description,
+            category,
+            tags: has_tags.then_some(tags),
+            tagline,
+            privacy_disclosure,
+            release_notes,
+            confirm_review_quota,
+            provider,
+            model,
+            api_base_url,
+            api_key,
+            data_dir,
+        }),
+    }))
+}
+
+fn parse_submissions(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            return Err(CliError::Usage(format!(
+                "Unknown flag '{}' for 'app submissions'",
+                args[idx]
+            )));
+        }
+        return Err(CliError::Usage(format!(
+            "Unexpected argument '{}' for 'app submissions'",
+            args[idx]
+        )));
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Submissions),
+    }))
+}
+
+fn parse_unpublish(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut app_id = None;
+    let mut reason = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            match flag {
+                "--reason" => reason = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app unpublish'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if app_id.is_none() {
+            app_id = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app unpublish'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let app_id =
+        app_id.ok_or_else(|| CliError::Usage("'app unpublish' requires <APP_ID>".into()))?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Unpublish { app_id, reason }),
+    }))
+}
+
+fn parse_republish(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut app_id = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            return Err(CliError::Usage(format!(
+                "Unknown flag '{}' for 'app republish'",
+                args[idx]
+            )));
+        } else if app_id.is_none() {
+            app_id = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app republish'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let app_id =
+        app_id.ok_or_else(|| CliError::Usage("'app republish' requires <APP_ID>".into()))?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Republish { app_id }),
     }))
 }

@@ -1415,6 +1415,61 @@ impl AppShell {
                     cx,
                 );
             }
+            ContentHubEvent::LaunchStoreMiniAppItem(item) => {
+                self.clear_ime_and_blur_content_hub_for_transition(true, cx);
+                self.launch_store_miniapp_item(item, cx);
+            }
+            ContentHubEvent::ReportStoreMiniApp { app_id, name } => {
+                self.miniapp_studio_report_app(app_id.clone(), name.clone(), cx);
+            }
+            ContentHubEvent::OpenMiniAppPublishStudio { initial_tab } => {
+                self.open_miniapp_publish_modal(*initial_tab, cx);
+            }
+            ContentHubEvent::CloseMiniAppPublishStudio => {
+                self.close_miniapp_publish_modal(cx);
+            }
+            ContentHubEvent::MiniAppStudioInspectWebsite { url } => {
+                self.miniapp_studio_inspect_website(url.clone(), cx);
+            }
+            ContentHubEvent::MiniAppStudioPrepareWebsiteDraft => {
+                self.miniapp_studio_prepare_website_draft(cx);
+            }
+            ContentHubEvent::MiniAppStudioScanLocalProjects => {
+                self.miniapp_studio_scan_local_projects(cx);
+            }
+            ContentHubEvent::MiniAppStudioCoCreateWithBot => {
+                self.miniapp_studio_open_bot_chat_with_prompt(None, cx);
+            }
+            ContentHubEvent::MiniAppStudioPreviewProject { path } => {
+                self.miniapp_studio_preview_project(path.clone(), cx);
+            }
+            ContentHubEvent::MiniAppStudioPrepareFappDraft { path } => {
+                self.miniapp_studio_prepare_fapp_draft(path.clone(), cx);
+            }
+            ContentHubEvent::MiniAppStudioConfirmOfficialReview { draft_id } => {
+                self.miniapp_studio_confirm_official_review(draft_id.clone(), cx);
+            }
+            ContentHubEvent::MiniAppStudioDeclineBotConsent => {
+                self.miniapp_studio_decline_bot_consent(cx);
+            }
+            ContentHubEvent::MiniAppStudioRefreshSubmissions => {
+                self.miniapp_studio_refresh_submissions(cx);
+            }
+            ContentHubEvent::MiniAppStudioManageSubmission { app_id, action } => {
+                self.miniapp_studio_manage_submission(app_id.clone(), action.clone(), cx);
+            }
+            ContentHubEvent::MiniAppStudioOpenSettingsProviders => {
+                self.miniapp_studio_open_settings_providers(cx);
+            }
+            ContentHubEvent::MiniAppStudioSendFixToBot { prompt } => {
+                self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt.clone()), cx);
+            }
+            ContentHubEvent::MiniAppStudioOpenPublishedApp { app_id, slug } => {
+                self.miniapp_studio_open_published_app(app_id.clone(), slug.clone(), cx);
+            }
+            ContentHubEvent::MiniAppStudioCopyText { text, label } => {
+                self.miniapp_studio_copy_text(text.clone(), label.clone(), cx);
+            }
             ContentHubEvent::MarketplaceConnectPlugin {
                 slug,
                 auth_values,
@@ -1622,7 +1677,9 @@ impl AppShell {
                 self.switch_to_content_hub(*sec, cx);
             }
             ContentHubEvent::FocusInputTaken => {
-                let hub_focus_unoccluded = if self.is_publish_review_modal_active(cx) {
+                let hub_focus_unoccluded = if self.is_publish_review_modal_active(cx)
+                    || self.is_miniapp_publish_modal_active(cx)
+                {
                     self.overlays.computer_overlay.is_none()
                 } else if matches!(self.active_panel, ActiveWorkspacePanel::ContentHub(_)) {
                     self.is_content_hub_input_active(cx)
@@ -3049,8 +3106,9 @@ impl AppShell {
         if self.overlays.computer_overlay.is_some() {
             self.hide_remote_computer(cx);
         }
-        // Z #14: PublishReviewModal
+        // Z #14: PublishReviewModal & MiniAppPublishModal
         self.close_publish_review_modal(cx);
+        self.close_miniapp_publish_modal(cx);
         // Z #13: ModalContainer
         self.community_pending_share = None;
         self.modal_container.update(cx, |m, mcx| {

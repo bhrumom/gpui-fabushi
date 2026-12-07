@@ -19,6 +19,7 @@
 //!   and WebMCP `FabushiToolCatalog` + `DurableWorkflow` activation.
 //! - [`mobile_ffi`]: Thread-safe UniFFI-ready [`FabushiMobileAppCore`] for iOS & Android hosts.
 
+pub mod hosted_installer;
 pub mod installer;
 mod installer_assets;
 pub mod manifest;
@@ -26,18 +27,31 @@ mod manifest_validation;
 pub mod mobile_ffi;
 pub mod package;
 mod package_verify;
+pub mod preflight;
+mod preflight_scan;
+pub mod reviewer;
+mod reviewer_keys;
 pub mod runtime;
 mod runtime_handlers;
 mod runtime_types;
+pub mod submission;
+mod submission_scaffold;
 pub mod sync_store;
 mod wasm_interp;
 pub mod wasm_runtime;
+pub mod web_inspect;
+mod web_inspect_html;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_ecosystem;
+#[cfg(test)]
 mod tests_security;
 
+pub use hosted_installer::{
+    FabushiHostedAppInstaller, HostedInstalledAppRecord, HostedInstallerError,
+};
 pub use installer::{
     ActiveSlotPointer, AppSlot, CIRCUIT_BREAKER_THRESHOLD, CIRCUIT_BREAKER_WINDOW_MS,
     CrashDecision, FabushiAppInstaller, InstallOptions, InstallOutcome, InstalledAppRecord,
@@ -46,11 +60,13 @@ pub use installer::{
 };
 pub use manifest::{
     AiToolContribution, AppAuthorSpec, AppCapabilitiesSpec, AppCompatSpec, AppContributions,
-    AppEntrypointsSpec, AppLocalizedStrings, AppNetworkPolicy, AppPlatform, AppTrustTier,
+    AppDistributionKind, AppEntrypointsSpec, AppLocalizedStrings, AppNetworkPolicy, AppPlatform,
+    AppReviewBadgeSpec, AppSourceTrack, AppStoreListingSpec, AppTrustTier,
     CANONICAL_APP_CAPABILITIES, ContextInspectorContribution, FABUSHI_APP_SCHEMA_V1,
     FABUSHI_APP_URI_SCHEME, FABUSHI_FAPP_MIME_TYPE, FABUSHI_HOST_API_VERSION,
     FABUSHI_HOST_PROTOCOL_V1, FabushiAppManifestV1, FappSignatureEnvelope, FloatingPipContribution,
-    HIGH_RISK_CAPABILITIES, HookContribution, ManifestError, MessageCardContribution,
+    HIGH_RISK_CAPABILITIES, HookContribution, HostedWebAppSpec, HostedWebBridgeMode,
+    HostedWebEmbeddability, HostedWebOwnershipMode, ManifestError, MessageCardContribution,
     NavRailContribution, NegotiatedCapabilities, PermissionDiffReport, SemVer, SkillContribution,
     SlashCommandContribution, TrustTierChange, WorkflowContribution, check_host_api_compatibility,
     compute_permission_diff, default_host_capabilities, is_valid_app_id, is_valid_app_slug,
@@ -66,6 +82,23 @@ pub use package::{
     generate_ed25519_keypair, inspect_and_verify_fapp, is_host_allowed_by_policy, sha256_hex,
     sign_integrity_bytes, signing_key_from_hex, verify_bytes_sha256_ct, verifying_key_from_hex,
 };
+pub use preflight::{
+    MAX_FAPP_REVIEW_EXCERPT_BYTES, MAX_HOSTED_REVIEW_EXCERPT_BYTES, PreflightAnalysis,
+    PreflightError, PreflightFinding, PreflightFindingSeverity, PreflightReport,
+    ReviewSourceExcerpt, compute_hosted_url_content_sha256, compute_preflight_report_hash,
+    run_preflight_fapp, run_preflight_hosted_url,
+};
+pub use reviewer::{
+    AppReviewAiCompletion, AppReviewAiDriver, DeveloperSigningKey, DeveloperSigningKeyStore,
+    LocalAiReviewAttestation, OFFICIAL_REVIEW_MAX_ATTESTATION_AGE_SECS,
+    OFFICIAL_REVIEW_MIN_CONTENT_SCORE, OFFICIAL_REVIEW_MIN_OVERALL_SCORE,
+    OFFICIAL_REVIEW_MIN_PRIVACY_SCORE, OFFICIAL_REVIEW_MIN_SECURITY_SCORE,
+    OFFICIAL_REVIEW_RUBRIC_VERSION, OFFICIAL_REVIEW_SYSTEM_PROMPT, ReviewDecision,
+    ReviewDimensionScores, ReviewIssue, ReviewProgressEvent, ReviewTokenUsage, ReviewVerdict,
+    ReviewerError, build_fenced_review_prompt, canonical_attestation_signing_payload,
+    key_id_for_verifying_key, official_rubric_prompt_sha256, parse_and_enforce_verdict,
+    run_official_local_ai_review, sign_review_attestation, verify_review_attestation,
+};
 pub use runtime::{
     AppActivationSummary, HostBridgeDispatcher, HostBridgeError, HostBridgeRequest,
     HostBridgeResponse, HostCapabilitiesSnapshot, HostShellAction, RPC_ERR_APP_QUARANTINED,
@@ -73,6 +106,13 @@ pub use runtime::{
     RPC_ERR_INTERNAL_ERROR, RPC_ERR_INVALID_PARAMS, RPC_ERR_INVALID_REQUEST,
     RPC_ERR_METHOD_NOT_FOUND, RPC_ERR_NETWORK_BLOCKED, RPC_ERR_OFFLINE_UNAVAILABLE,
     RPC_ERR_PERMISSION_DENIED, RPC_ERR_QUOTA_EXCEEDED, RPC_ERR_TIMEOUT, parse_fabushi_app_uri,
+};
+pub use submission::{
+    ApprovedSubmissionPayload, MiniAppScaffoldRequest, MiniAppTemplateKind,
+    REVIEW_CONSENT_TOOL_NAME, ReviewConsentChallenge, ScaffoldedMiniAppProject, SubmissionDraft,
+    SubmissionDraftStore, SubmissionError, SubmissionService, SubmissionStatus,
+    WebsiteDraftOverrides, default_miniapp_studio_root, pack_miniapp_project_for_preview,
+    pack_miniapp_project_for_store, scaffold_miniapp_project,
 };
 pub use sync_store::{
     AppStorageStore, AppSyncDeltaBatch, AppSyncEntry, InstalledAppDesiredState,
@@ -87,4 +127,12 @@ pub use wasm_runtime::{
     DEFAULT_WASM_MAX_MODULE_BYTES, DeterministicWasmInterpreter, ValidatedWasmModule, WasmError,
     WasmExecutionResult, WasmExport, WasmFuncType, WasmImport, WasmLogicRuntime,
     WasmSandboxBackend, WasmSandboxLimits, WasmVal, WasmValType, validate_wasm_module,
+};
+pub use web_inspect::{
+    NormalizedWebsiteUrl, ParsedHtmlMetadata, WEB_INSPECT_MAX_HTML_BYTES,
+    WEB_INSPECT_MAX_MANIFEST_BYTES, WEB_INSPECT_MAX_REDIRECTS, WEB_INSPECT_MAX_TEXT_EXCERPT_BYTES,
+    WEB_INSPECT_TIMEOUT_SECS, WebInspectError, WebsiteInspectionReport,
+    build_hosted_web_manifest_from_metadata, contains_bidi_or_invisible_control,
+    derive_third_party_app_id, inspect_website_url, is_apex_www_counterpart,
+    normalize_public_https_url, parse_html_metadata,
 };

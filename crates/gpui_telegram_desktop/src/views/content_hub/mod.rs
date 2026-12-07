@@ -13,6 +13,7 @@ pub mod games_view;
 pub mod marketplace_state;
 pub mod marketplace_view;
 pub mod marketplace_wizard_modal;
+pub mod miniapp_publish_modal;
 pub mod music_player_bar;
 pub mod music_view;
 pub mod publish_review_modal;
@@ -51,6 +52,11 @@ pub use marketplace_state::{
     GitHubDevicePhase, MarketplaceAppEntry, MarketplaceBotSummary, MarketplaceHubState,
     MarketplaceNavTab, MarketplaceRoute, MarketplaceSkillSortMode, MarketplaceSourceChoice,
     McpOAuthPhase,
+};
+pub use miniapp_publish_modal::{
+    LocalStudioProjectEntry, MiniAppPublishField, MiniAppPublishModalState, MiniAppStudioTab,
+    build_bot_fix_prompt_for_draft, default_bot_cocreate_prompt, render_miniapp_publish_modal_body,
+    scan_local_miniapp_studio_projects,
 };
 pub use music_player_bar::{build_music_track_entries_from_creation, synthesize_entry_from_track};
 pub use publish_review_modal::{
@@ -235,6 +241,48 @@ pub enum ContentHubEvent {
         app_id: String,
         version: String,
     },
+    LaunchStoreMiniAppItem(gpui_telegram_proto::miniapp_package_contracts::AppCatalogItemDto),
+    ReportStoreMiniApp {
+        app_id: String,
+        name: String,
+    },
+    OpenMiniAppPublishStudio {
+        initial_tab: MiniAppStudioTab,
+    },
+    CloseMiniAppPublishStudio,
+    MiniAppStudioInspectWebsite {
+        url: String,
+    },
+    MiniAppStudioPrepareWebsiteDraft,
+    MiniAppStudioScanLocalProjects,
+    MiniAppStudioCoCreateWithBot,
+    MiniAppStudioPreviewProject {
+        path: String,
+    },
+    MiniAppStudioPrepareFappDraft {
+        path: String,
+    },
+    MiniAppStudioConfirmOfficialReview {
+        draft_id: String,
+    },
+    MiniAppStudioDeclineBotConsent,
+    MiniAppStudioRefreshSubmissions,
+    MiniAppStudioManageSubmission {
+        app_id: String,
+        action: String,
+    },
+    MiniAppStudioOpenSettingsProviders,
+    MiniAppStudioSendFixToBot {
+        prompt: String,
+    },
+    MiniAppStudioOpenPublishedApp {
+        app_id: String,
+        slug: String,
+    },
+    MiniAppStudioCopyText {
+        text: String,
+        label: String,
+    },
     MarketplaceConnectPlugin {
         slug: String,
         auth_values: BTreeMap<String, String>,
@@ -352,7 +400,7 @@ pub enum ContentHubEvent {
 /// Primary Apple Content Hub workspace entity holding synced cloud creations, vertical catalogs,
 /// unified OpenBot Marketplace state, embedded Apple Books reader, headless-safe
 /// `MusicTransportEngine`, interactive `ActiveGameSession`, Quick Creations Drawer state,
-/// and `PublishReviewModalState`.
+/// `PublishReviewModalState`, and `MiniAppPublishModalState`.
 pub struct ContentHubWorkspace {
     pub active_section: ContentHubSection,
     pub active_sub_tab: String,
@@ -377,8 +425,11 @@ pub struct ContentHubWorkspace {
     pub local_miniapps_fallback: Vec<AppStoreMiniAppEntry>,
     pub installed_miniapps: Vec<AppStoreMiniAppEntry>,
     pub installed_fapp_records: Vec<fabushi_harness::apps::InstalledAppRecord>,
+    pub installed_hosted_records: Vec<fabushi_harness::apps::HostedInstalledAppRecord>,
     pub remote_fapp_catalog: Vec<gpui_telegram_proto::miniapp_package_contracts::AppCatalogItemDto>,
     pub selected_your_miniapp_key: Option<String>,
+    pub appstore_distribution_filter:
+        Option<gpui_telegram_proto::miniapp_package_contracts::AppDistributionKind>,
     pub selected_creation_id: Option<String>,
     pub selected_catalog_item: Option<PublicCatalogItemDto>,
     pub selected_detail_creation: Option<UserCreationDto>,
@@ -402,6 +453,7 @@ pub struct ContentHubWorkspace {
     pub is_loading_catalog: bool,
     pub error_message: Option<String>,
     pub publish_modal: PublishReviewModalState,
+    pub miniapp_publish_modal: MiniAppPublishModalState,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
 }
@@ -413,6 +465,8 @@ impl ContentHubWorkspace {
         let language_id = language_id.into();
         let mut publish_modal = PublishReviewModalState::default();
         publish_modal.language_id = language_id.clone();
+        let mut miniapp_publish_modal = MiniAppPublishModalState::default();
+        miniapp_publish_modal.language_id = language_id.clone();
         Self {
             active_section: ContentHubSection::Marketplace,
             active_sub_tab: ContentHubSection::Marketplace.default_sub_tab().to_string(),
@@ -437,8 +491,10 @@ impl ContentHubWorkspace {
             local_miniapps_fallback: Vec::new(),
             installed_miniapps: Vec::new(),
             installed_fapp_records: Vec::new(),
+            installed_hosted_records: Vec::new(),
             remote_fapp_catalog: Vec::new(),
             selected_your_miniapp_key: None,
+            appstore_distribution_filter: None,
             selected_creation_id: None,
             selected_catalog_item: None,
             selected_detail_creation: None,
@@ -462,6 +518,7 @@ impl ContentHubWorkspace {
             is_loading_catalog: false,
             error_message: None,
             publish_modal,
+            miniapp_publish_modal,
             palette,
             language_id,
         }
@@ -482,6 +539,7 @@ impl ContentHubWorkspace {
     pub fn set_language(&mut self, lang_id: impl Into<String>) {
         self.language_id = lang_id.into();
         self.publish_modal.language_id = self.language_id.clone();
+        self.miniapp_publish_modal.language_id = self.language_id.clone();
         if self.publish_modal.is_open {
             self.publish_modal.recompute_validation();
         }
@@ -555,6 +613,10 @@ impl ContentHubWorkspace {
 
     pub fn is_publish_review_modal_open(&self) -> bool {
         self.publish_modal.is_open
+    }
+
+    pub fn is_miniapp_publish_modal_open(&self) -> bool {
+        self.miniapp_publish_modal.is_open
     }
 
     pub fn has_focused_input(&self, in_content_hub: bool) -> bool {
@@ -766,10 +828,12 @@ impl ContentHubWorkspace {
             || self.review_draft_title.ime_preedit.is_some()
             || self.review_draft_body.ime_preedit.is_some()
             || self.marketplace.has_any_preedit()
-            || self.publish_modal.has_any_preedit();
+            || self.publish_modal.has_any_preedit()
+            || self.miniapp_publish_modal.has_any_preedit();
         if had {
             self.set_active_input_ime_preedit(None);
             self.publish_modal.clear_all_preedits();
+            self.miniapp_publish_modal.clear_all_preedits();
         }
         had
     }
@@ -1334,6 +1398,9 @@ impl ContentHubWorkspace {
         self.games_catalog.clear();
         self.appstore_catalog = AppStoreCatalogResponse::default();
         self.local_miniapps_fallback.clear();
+        self.installed_hosted_records.clear();
+        self.remote_fapp_catalog.clear();
+        self.appstore_distribution_filter = None;
         self.selected_creation_id = None;
         self.selected_catalog_item = None;
         self.selected_detail_creation = None;
@@ -1357,6 +1424,7 @@ impl ContentHubWorkspace {
         self.is_loading_catalog = false;
         self.error_message = None;
         self.publish_modal.reset_for_logout_or_account_switch();
+        self.miniapp_publish_modal.reset_for_logout_or_account_switch();
     }
 }
 

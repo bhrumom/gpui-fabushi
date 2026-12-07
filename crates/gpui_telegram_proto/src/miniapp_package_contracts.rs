@@ -97,6 +97,175 @@ fn default_true() -> bool {
     true
 }
 
+fn default_catalog_status_published() -> String {
+    "published".to_string()
+}
+
+/// Distribution track for a `fabushi.app/v1` MiniApp (`fappBundle` vs `hostedUrl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppDistributionKind {
+    /// Packaged offline-first `.fapp` archive (`fappBundle`).
+    #[default]
+    FappBundle,
+    /// Third-party or first-party public HTTPS website (`hostedUrl`).
+    HostedUrl,
+}
+
+impl AppDistributionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FappBundle => "fappBundle",
+            Self::HostedUrl => "hostedUrl",
+        }
+    }
+}
+
+/// Ownership mode for a `hostedUrl` MiniApp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum HostedWebOwnershipMode {
+    /// Community-submitted third-party website directory listing (`thirdPartyDirectory`).
+    #[default]
+    ThirdPartyDirectory,
+    /// Verified domain owner with domain control attestation (`verifiedDomainOwner`).
+    VerifiedDomainOwner,
+}
+
+impl HostedWebOwnershipMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThirdPartyDirectory => "thirdPartyDirectory",
+            Self::VerifiedDomainOwner => "verifiedDomainOwner",
+        }
+    }
+}
+
+/// Host bridge injection policy for a `hostedUrl` MiniApp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum HostedWebBridgeMode {
+    /// Zero bridge injection (mandatory default for `thirdPartyDirectory`).
+    #[default]
+    None,
+    /// Read-only compatibility bridge for verified domain owners (`compatReadOnly`).
+    CompatReadOnly,
+}
+
+impl HostedWebBridgeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::CompatReadOnly => "compatReadOnly",
+        }
+    }
+}
+
+/// Observed embeddability and viewport headers for a `hostedUrl` website.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostedWebEmbeddability {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_frame_options: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csp_frame_ancestors: Option<String>,
+    #[serde(default = "default_true", alias = "prefersNativeWebView")]
+    pub prefers_native_webview: bool,
+    #[serde(default = "default_true")]
+    pub viewport_responsive: bool,
+}
+
+impl Default for HostedWebEmbeddability {
+    fn default() -> Self {
+        Self {
+            x_frame_options: None,
+            csp_frame_ancestors: None,
+            prefers_native_webview: true,
+            viewport_responsive: true,
+        }
+    }
+}
+
+/// Specification for a public HTTPS website distributed via `distributionKind = "hostedUrl"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HostedWebAppSpec {
+    pub launch_url: String,
+    pub canonical_origin: String,
+    #[serde(default)]
+    pub allowed_nav_origins: Vec<String>,
+    #[serde(default)]
+    pub ownership_mode: HostedWebOwnershipMode,
+    #[serde(default)]
+    pub attribution_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwa_manifest_url: Option<String>,
+    #[serde(default)]
+    pub embeddability: HostedWebEmbeddability,
+    #[serde(default)]
+    pub bridge_injection: HostedWebBridgeMode,
+}
+
+/// Creation / submission source track for store listings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppSourceTrack {
+    /// Submitted third-party public HTTPS website (`thirdPartyUrl`).
+    ThirdPartyUrl,
+    /// Co-created with a Fabushi Bot (`botCoCreated`).
+    BotCoCreated,
+    /// Built and uploaded via SDK/CLI (`sdkUploaded`).
+    #[default]
+    SdkUploaded,
+}
+
+impl AppSourceTrack {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThirdPartyUrl => "thirdPartyUrl",
+            Self::BotCoCreated => "botCoCreated",
+            Self::SdkUploaded => "sdkUploaded",
+        }
+    }
+}
+
+/// Summary badge of an official AI review attached to a published listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppReviewBadgeSpec {
+    pub rubric_version: String,
+    pub overall_score: u8,
+    pub reviewed_at: String,
+    #[serde(default)]
+    pub reviewer_model: String,
+}
+
+/// Storefront listing metadata shared by both `fappBundle` and `hostedUrl` tracks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStoreListingSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagline: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_disclosure: Option<String>,
+    #[serde(default)]
+    pub source_track: AppSourceTrack,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_badge: Option<AppReviewBadgeSpec>,
+}
+
 /// Trust tier declared and cryptographically verified for a `.fapp` package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -378,6 +547,12 @@ pub struct FabushiAppManifestV1 {
     pub contributions: AppContributions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<AppCompatSpec>,
+    #[serde(default)]
+    pub distribution_kind: AppDistributionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_web: Option<HostedWebAppSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<AppStoreListingSpec>,
 }
 
 impl Default for FabushiAppManifestV1 {
@@ -410,6 +585,9 @@ impl Default for FabushiAppManifestV1 {
             network: AppNetworkPolicy::default(),
             contributions: AppContributions::default(),
             compat: None,
+            distribution_kind: AppDistributionKind::FappBundle,
+            hosted_web: None,
+            listing: None,
         }
     }
 }
@@ -489,9 +667,12 @@ impl FabushiAppManifestV1 {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec!["users".to_string(), "groups".to_string()]);
         let web_url = self
-            .entry
-            .fallback_web_url
-            .clone()
+            .hosted_web
+            .as_ref()
+            .map(|hw| hw.launch_url.trim())
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.entry.fallback_web_url.clone())
             .unwrap_or_else(|| format!("{FABUSHI_APP_URI_SCHEME}://{}/", self.id));
 
         MiniAppManifestDto {
@@ -599,6 +780,9 @@ impl FabushiAppManifestV1 {
                 short_name: (!dto.short_name.trim().is_empty()).then(|| dto.short_name.clone()),
                 peer_types: dto.peer_types.clone(),
             }),
+            distribution_kind: AppDistributionKind::FappBundle,
+            hosted_web: None,
+            listing: None,
         }
     }
 
@@ -1031,7 +1215,7 @@ pub struct AppCatalogVersionSummary {
     pub min_host_api: String,
 }
 
-/// Single installable `.fapp` catalog listing returned by `/api/v1/fabushi/apps/catalog`.
+/// Single installable `.fapp` or `hostedUrl` catalog listing returned by `/api/v1/fabushi/apps/catalog`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppCatalogItemDto {
@@ -1057,6 +1241,45 @@ pub struct AppCatalogItemDto {
     pub manifest: Option<FabushiAppManifestV1>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub versions: Vec<AppCatalogVersionSummary>,
+    #[serde(default)]
+    pub distribution_kind: AppDistributionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_web: Option<HostedWebAppSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<AppStoreListingSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_badge: Option<AppReviewBadgeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_user_id: Option<i64>,
+    #[serde(default = "default_catalog_status_published")]
+    pub status: String,
+}
+
+impl Default for AppCatalogItemDto {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            slug: String::new(),
+            name: String::new(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            category: "productivity".to_string(),
+            icon_emoji: None,
+            trust_tier: AppTrustTier::Community,
+            platforms: Vec::new(),
+            sha256: String::new(),
+            download_url: String::new(),
+            install_count: 0,
+            manifest: None,
+            versions: Vec::new(),
+            distribution_kind: AppDistributionKind::FappBundle,
+            hosted_web: None,
+            listing: None,
+            review_badge: None,
+            publisher_user_id: None,
+            status: default_catalog_status_published(),
+        }
+    }
 }
 
 /// Response body for `GET /api/v1/fabushi/apps/catalog`.
@@ -1113,6 +1336,7 @@ mod tests {
         assert!(json.contains("\"schema\":\"fabushi.app/v1\""));
         assert!(json.contains("\"trustTier\":\"official\""));
         assert!(json.contains("\"minHostApi\":\"1.0.0\""));
+        assert!(json.contains("\"distributionKind\":\"fappBundle\""));
         let decoded: FabushiAppManifestV1 = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, manifest);
 
@@ -1128,6 +1352,112 @@ mod tests {
         let back = FabushiAppManifestV1::from_miniapp_manifest_dto(&legacy, AppTrustTier::Official);
         assert_eq!(back.id, FLAGSHIP_DHARMA_APP_ID);
         assert_eq!(back.version, FLAGSHIP_DHARMA_APP_VERSION);
+        assert_eq!(back.distribution_kind, AppDistributionKind::FappBundle);
+    }
+
+    #[test]
+    fn dual_track_hosted_url_manifest_and_legacy_catalog_deserialization() {
+        // Legacy manifest JSON lacking additive fields still deserializes with canonical defaults.
+        let legacy_manifest_json = r#"{
+            "schema": "fabushi.app/v1",
+            "id": "com.example.legacy",
+            "slug": "legacy",
+            "name": "Legacy App",
+            "version": "1.0.0"
+        }"#;
+        let parsed_legacy: FabushiAppManifestV1 =
+            serde_json::from_str(legacy_manifest_json).expect("legacy manifest");
+        assert_eq!(parsed_legacy.distribution_kind, AppDistributionKind::FappBundle);
+        assert!(parsed_legacy.hosted_web.is_none());
+        assert!(parsed_legacy.listing.is_none());
+
+        // HostedUrl manifest round-trips cleanly and projects launch_url into legacy DTO.
+        let hosted_manifest = FabushiAppManifestV1 {
+            id: "web.thirdparty.com.sarvakosa".to_string(),
+            slug: "sarvakosa-com".to_string(),
+            name: "Sarvakosa".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Buddhist dictionary and reference portal".to_string(),
+            category: "reference".to_string(),
+            trust_tier: AppTrustTier::Community,
+            distribution_kind: AppDistributionKind::HostedUrl,
+            hosted_web: Some(HostedWebAppSpec {
+                launch_url: "https://sarvakosa.com/".to_string(),
+                canonical_origin: "https://sarvakosa.com".to_string(),
+                allowed_nav_origins: vec!["https://sarvakosa.com".to_string()],
+                ownership_mode: HostedWebOwnershipMode::ThirdPartyDirectory,
+                attribution_text:
+                    "Third-party website hosted at sarvakosa.com — not affiliated with Fabushi"
+                        .to_string(),
+                icon_url: Some("https://sarvakosa.com/apple-touch-icon.png".to_string()),
+                cover_image_url: Some("https://sarvakosa.com/og.png".to_string()),
+                theme_color: Some("#111827".to_string()),
+                pwa_manifest_url: Some("https://sarvakosa.com/manifest.json".to_string()),
+                embeddability: HostedWebEmbeddability {
+                    x_frame_options: Some("SAMEORIGIN".to_string()),
+                    csp_frame_ancestors: None,
+                    prefers_native_webview: true,
+                    viewport_responsive: true,
+                },
+                bridge_injection: HostedWebBridgeMode::None,
+            }),
+            listing: Some(AppStoreListingSpec {
+                tagline: Some("Open Buddhist lexicon".to_string()),
+                tags: vec!["reference".to_string(), "dictionary".to_string()],
+                screenshots: Vec::new(),
+                release_notes: Some("Initial directory listing".to_string()),
+                privacy_disclosure: Some("No user data shared with host.".to_string()),
+                source_track: AppSourceTrack::ThirdPartyUrl,
+                review_badge: Some(AppReviewBadgeSpec {
+                    rubric_version: "fabushi.review.v1".to_string(),
+                    overall_score: 92,
+                    reviewed_at: "2026-12-06T18:00:00Z".to_string(),
+                    reviewer_model: "claude-sonnet-4".to_string(),
+                }),
+            }),
+            ..FabushiAppManifestV1::default()
+        };
+
+        let wire = serde_json::to_value(&hosted_manifest).expect("serialize hosted manifest");
+        assert_eq!(wire["distributionKind"], "hostedUrl");
+        assert_eq!(wire["hostedWeb"]["ownershipMode"], "thirdPartyDirectory");
+        assert_eq!(wire["hostedWeb"]["bridgeInjection"], "none");
+        assert_eq!(wire["hostedWeb"]["embeddability"]["prefersNativeWebview"], true);
+        assert_eq!(wire["hostedWeb"]["embeddability"]["viewportResponsive"], true);
+        assert_eq!(wire["listing"]["sourceTrack"], "thirdPartyUrl");
+        assert_eq!(wire["listing"]["reviewBadge"]["overallScore"], 92);
+
+        let decoded_hosted: FabushiAppManifestV1 =
+            serde_json::from_value(wire).expect("deserialize hosted manifest");
+        assert_eq!(decoded_hosted, hosted_manifest);
+        assert_eq!(
+            decoded_hosted.to_miniapp_manifest_dto(None).web_url,
+            "https://sarvakosa.com/"
+        );
+
+        // Legacy AppCatalogItemDto without additive fields deserializes with defaults.
+        let legacy_catalog_json = r#"{
+            "id": "com.fabushi.global-dharma",
+            "slug": "global-dharma",
+            "name": "Global Dharma",
+            "version": "1.4.0",
+            "sha256": "abc",
+            "downloadUrl": "/api/v1/fabushi/apps/packages/com.fabushi.global-dharma/1.4.0.fapp"
+        }"#;
+        let parsed_item: AppCatalogItemDto =
+            serde_json::from_str(legacy_catalog_json).expect("legacy catalog item");
+        assert_eq!(parsed_item.distribution_kind, AppDistributionKind::FappBundle);
+        assert_eq!(parsed_item.status, "published");
+        assert!(parsed_item.hosted_web.is_none());
+        assert!(parsed_item.listing.is_none());
+        assert!(parsed_item.review_badge.is_none());
+        assert!(parsed_item.publisher_user_id.is_none());
+
+        // HostedWebEmbeddability defaults to true/true when omitted in JSON.
+        let embed_default: HostedWebEmbeddability =
+            serde_json::from_str("{}").expect("default embeddability");
+        assert!(embed_default.prefers_native_webview);
+        assert!(embed_default.viewport_responsive);
     }
 
     #[test]

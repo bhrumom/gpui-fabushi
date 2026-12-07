@@ -108,7 +108,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     let _ = writeln!(out, "  daemon status|start|stop|install-service");
     let _ = writeln!(
         out,
-        "  app open|permissions|init|pack|sign|verify|install|list|info|rollback|uninstall|pack-flagship"
+        "  app open|permissions|init|pack|sign|verify|install|list|info|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "AUTH & ACCOUNT:");
@@ -374,8 +374,33 @@ pub fn format_topic_help(schema: &CliSchemaExport, topic: Option<&str>) -> Optio
             "Usage: {p} daemon <status|start [--foreground]|stop|install-service>\nManage the Fabushi remote background daemon/LaunchAgent.\n"
         )),
         "app" => Some(format!(
-            "Usage: {p} app <open|permissions|init|pack|sign|verify|install|list|info|rollback|uninstall|pack-flagship> [OPTIONS]\n\
-Launch Fabushi Desktop, inspect OS permissions, or build, sign, verify, install, roll back, and manage `.fapp` Mini-Apps.\n\
+            "Usage: {p} app <SUBCOMMAND> [OPTIONS]\n\
+Launch Fabushi Desktop, inspect OS permissions, manage local `.fapp` Mini-Apps, or publish\n\
+BOTH third-party HTTPS websites (`hostedUrl`) and local `.fapp` MiniApp bundles to the\n\
+Official Fabushi App Store (with Stage-1 preflight & local user-quota Official AI Review).\n\
+\n\
+DUAL-TRACK APP STORE PUBLISHING (Website URL & `.fapp`):\n\
+  inspect-url <URL> [--json]\n\
+      Normalize & safely inspect a public HTTPS website (metadata, icon, embeddability, attribution).\n\
+  preflight <URL|DIR|PKG.fapp> [--allow-local-dev] [--allow-community] [--json]\n\
+      Run deterministic Stage-1 preflight & SAST (0 AI tokens); exits non-zero if blockers exist.\n\
+  publish <URL|DIR|PKG.fapp> [--name NAME] [--description DESC] [--category CAT]\n\
+          [--tags a,b] [--tagline TEXT] [--privacy-disclosure TEXT] [--release-notes TEXT]\n\
+          [--confirm-review-quota] [--provider ID] [--model MODEL] [--api-base-url URL]\n\
+          [--api-key KEY] [--data-dir DIR] [--server-url URL] [--token TOKEN] [--json]\n\
+      Run Stage-1 preflight -> explicit user AI quota consent -> isolated local Official AI Review\n\
+      (using your own configured LLM provider) -> publish to Official Fabushi App Store.\n\
+      Supports third-party HTTPS websites (e.g. sarvakosa.com) and local `.fapp` projects/bundles\n\
+      (signed as Community via OS Keyring developer key).\n\
+  submissions [--server-url URL] [--token TOKEN] [--json]\n\
+      List your App Store submissions with status, distribution kind, review score, and installs.\n\
+  unpublish <APP_ID> [--reason TEXT] [--server-url URL] [--token TOKEN] [--json]\n\
+      Unpublish one of your App Store MiniApps.\n\
+  republish <APP_ID> [--server-url URL] [--token TOKEN] [--json]\n\
+      Republish a previously unpublished App Store MiniApp.\n\
+\n\
+DESKTOP & LOCAL `.fapp` LIFECYCLE:\n\
+  open | permissions\n\
   init <DIR> [--id ID] [--slug SLUG] [--name NAME] [--version VER] [--trust-tier TIER]\n\
   pack <DIR> [--out PATH] [--key HEX|FILE] [--key-id ID]\n\
   sign <PKG.fapp> [--out PATH] [--key HEX|FILE | --generate-key [--save-key PATH]] [--key-id ID]\n\

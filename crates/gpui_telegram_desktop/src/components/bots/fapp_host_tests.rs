@@ -86,6 +86,9 @@ fn make_demo_manifest(
             ..AppContributions::default()
         },
         compat: None,
+        distribution_kind: fabushi_harness::apps::AppDistributionKind::FappBundle,
+        hosted_web: None,
+        listing: None,
     }
 }
 
@@ -1589,5 +1592,690 @@ fn installed_fapp_entries_hydrate_flagship_and_generic_famap_manifests() {
     assert!(plain_entry.capability_manifest.is_none());
 }
 
+#[test]
+fn community_self_signed_fapp_installs_while_unsigned_local_dev_requires_explicit_preview_api() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open");
 
+    // 1. Self-signed Ed25519 community `.fapp` (NOT pre-pinned in trusted_public_keys) MUST install cleanly!
+    let (sk, _vk) = generate_ed25519_keypair().expect("generate community keypair");
+    let sk_hex = bytes_to_hex(&sk.to_bytes());
+    let community_manifest = make_demo_manifest(
+        "1.0.0",
+        vec!["storage.local"],
+        vec![],
+        vec![],
+        AppTrustTier::Community,
+    );
+    let community_pkg = build_signed_demo_fapp(&sk_hex, community_manifest);
+    let res = host
+        .install_package_with_gate(&community_pkg, false)
+        .expect("self-signed community .fapp must be accepted by DesktopFappHost default policy");
+    match res {
+        DesktopFappInstallResult::Installed(out) => {
+            assert_eq!(out.record.app_id, "com.example.desktop-demo");
+            assert_eq!(out.record.trust_tier, AppTrustTier::Community);
+        }
+        other => panic!("expected Installed, got {other:?}"),
+    }
 
+    // 2. Unsigned `LocalDev` package MUST be rejected by default store `install_package_with_gate`...
+    let mut local_manifest = make_demo_manifest(
+        "0.1.0",
+        vec!["storage.local"],
+        vec![],
+        vec![],
+        AppTrustTier::LocalDev,
+    );
+    local_manifest.id = "com.example.local-preview".to_string();
+    local_manifest.slug = "local-preview".to_string();
+    let local_pkg = FappPackageBuilder::new(local_manifest)
+        .expect("builder")
+        .add_file(
+            "ui/web/index.html",
+            b"<!doctype html><html><body>Preview</body></html>".to_vec(),
+        )
+        .expect("index")
+        .add_file(
+            "ui/schema.json",
+            serde_json::to_vec(&MiniAppUiSchema::default()).expect("schema"),
+        )
+        .expect("schema")
+        .build_unsigned()
+        .expect("unsigned localDev");
+    assert!(
+        host.install_package_with_gate(&local_pkg, false).is_err(),
+        "default store install policy must reject unsigned LocalDev packages"
+    );
+
+    // 3. ...and accepted ONLY via explicit `install_local_dev_preview_package`, leaving store policy strict!
+    let preview_out = host
+        .install_local_dev_preview_package(&local_pkg, false)
+        .expect("explicit preview install must succeed");
+    assert_eq!(preview_out.record.app_id, "com.example.local-preview");
+    assert!(
+        !host.verification_policy().allow_unsigned_local_dev,
+        "preview install must never relax DesktopFappHost store verification policy"
+    );
+}
+
+fn make_sarvakosa_hosted_manifest() -> fabushi_harness::apps::FabushiAppManifestV1 {
+    fabushi_harness::apps::FabushiAppManifestV1 {
+        schema: fabushi_harness::apps::FABUSHI_APP_SCHEMA_V1.to_string(),
+        id: "web.thirdparty.com.sarvakosa".to_string(),
+        slug: "sarvakosa".to_string(),
+        name: "Sarvakosa".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Buddhist dictionary and scriptures web app".to_string(),
+        author: fabushi_harness::apps::AppAuthorSpec {
+            name: "Sarvakosa".to_string(),
+            url: Some("https://sarvakosa.com".to_string()),
+            public_key_id: None,
+        },
+        icon_emoji: Some("🪷".to_string()),
+        category: "education".to_string(),
+        trust_tier: AppTrustTier::Community,
+        platforms: vec![AppPlatform::Desktop, AppPlatform::Web],
+        distribution_kind: fabushi_harness::apps::AppDistributionKind::HostedUrl,
+        hosted_web: Some(fabushi_harness::apps::HostedWebAppSpec {
+            launch_url: "https://sarvakosa.com/".to_string(),
+            canonical_origin: "https://sarvakosa.com".to_string(),
+            allowed_nav_origins: vec![
+                "https://sarvakosa.com".to_string(),
+                "https://www.sarvakosa.com".to_string(),
+            ],
+            ownership_mode: fabushi_harness::apps::HostedWebOwnershipMode::ThirdPartyDirectory,
+            attribution_text: "Third-party website hosted at sarvakosa.com — not affiliated with Fabushi".to_string(),
+            bridge_injection: fabushi_harness::apps::HostedWebBridgeMode::None,
+            icon_url: Some("https://sarvakosa.com/favicon.ico".to_string()),
+            theme_color: Some("#1E293B".to_string()),
+            embeddability: Default::default(),
+            ..Default::default()
+        }),
+        ..fabushi_harness::apps::FabushiAppManifestV1::default()
+    }
+}
+
+#[test]
+fn hosted_url_install_projection_launch_isolation_and_navigation_policy() {
+    use crate::components::bots::bot_attach_web_view::{
+        HostedNavDecision, evaluate_hosted_navigation_policy,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let host = DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open");
+    let manifest = make_sarvakosa_hosted_manifest();
+
+    // 1. Install, pin, list, and project hostedUrl app cleanly alongside `.fapp` apps.
+    let rec = host
+        .install_hosted_url_app_with_pin(&manifest, true)
+        .expect("install hostedUrl app");
+    assert_eq!(rec.app_id, "web.thirdparty.com.sarvakosa");
+    assert_eq!(rec.canonical_origin, "https://sarvakosa.com");
+    assert!(rec.pinned_nav_rail);
+
+    let snap = host.project_contributions();
+    assert!(
+        snap.nav_rail
+            .iter()
+            .any(|n| n.app_id == "web.thirdparty.com.sarvakosa" && !n.offline_ready),
+        "pinned hostedUrl app must project into NavRail"
+    );
+    let entries = host.installed_as_miniapp_entries();
+    let hosted_entry = entries
+        .iter()
+        .find(|e| e.app_id == "web.thirdparty.com.sarvakosa")
+        .expect("hostedUrl app must appear in installed_as_miniapp_entries");
+    assert_eq!(hosted_entry.web_url, "https://sarvakosa.com/");
+    assert!(hosted_entry.bot_username.is_empty());
+
+    // 2. Prepare launch plan & load into BotAttachWebView -> verify CRITICAL SECURITY invariants!
+    let plan = host
+        .prepare_hosted_launch("web.thirdparty.com.sarvakosa")
+        .expect("prepare hosted launch");
+    assert_eq!(
+        plan.bridge_injection,
+        fabushi_harness::apps::HostedWebBridgeMode::None
+    );
+
+    let mut wv = BotAttachWebView::new();
+    wv.set_account_scope_slug(Some("acct-42".to_string()));
+    wv.set_server_base_url("https://connect.ombhrum.com");
+    wv.load_hosted_url_plan(&plan);
+
+    assert!(wv.hosted_url_mode);
+    assert!(!wv.should_inject_webview_bridge());
+    assert!(wv.should_load_native_webview_url());
+    let resolved = wv.resolved_webview_url();
+    assert_eq!(
+        resolved, "https://sarvakosa.com/",
+        "CRITICAL SECURITY: hostedUrl WebView MUST NOT append #tgWebAppData=!"
+    );
+    assert!(
+        !resolved.contains("tgWebAppData"),
+        "resolved_webview_url must never leak tgWebAppData to third-party sites"
+    );
+    assert_eq!(
+        wv.isolated_storage_profile_id().as_deref(),
+        Some("acct:acct-42:isolated-app:web.thirdparty.com.sarvakosa")
+    );
+    assert_eq!(
+        wv.authoritative_hosted_origin().as_deref(),
+        Some("https://sarvakosa.com")
+    );
+
+    // 3. Authoritative HostFacts navigation tracking + Report button callback/action.
+    wv.update_authoritative_hosted_navigation(
+        "https://www.sarvakosa.com/sutra/heart",
+        Some("Heart Sutra — Sarvakosa"),
+    );
+    assert_eq!(
+        wv.authoritative_hosted_origin().as_deref(),
+        Some("https://www.sarvakosa.com")
+    );
+    let facts = wv
+        .hosted_browser_host_facts()
+        .expect("hosted_browser_host_facts present");
+    assert_eq!(
+        facts.current_origin.as_deref(),
+        Some("https://www.sarvakosa.com")
+    );
+
+    // Bridge events sent from a third-party website MUST be ignored when bridge_injection == None.
+    wv.handle_bridge_event("web_app_open_link", r#"{"url":"https://evil.example/phish"}"#);
+    assert!(
+        wv.take_pending_actions().is_empty(),
+        "third-party hostedUrl WebView with bridge_injection=None must drop bridge events"
+    );
+
+    let reported = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let reported_clone = Arc::clone(&reported);
+    wv.on_report_hosted_app = Some(Arc::new(move |app_id, origin| {
+        reported_clone
+            .lock()
+            .unwrap()
+            .push((app_id.to_string(), origin.to_string()));
+    }));
+    wv.trigger_report_hosted_app();
+    assert_eq!(
+        *reported.lock().unwrap(),
+        vec![(
+            "web.thirdparty.com.sarvakosa".to_string(),
+            "https://www.sarvakosa.com".to_string()
+        )]
+    );
+    let actions = wv.take_pending_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        BotWebViewPendingAction::FappShellAction(act)
+            if act.method == "host.reportHostedApp" && act.app_id == "web.thirdparty.com.sarvakosa"
+    )));
+
+    // 4. Navigation policy: in-origin allowed, external public -> OpenExternally, private/unsafe -> BlockUnsafe.
+    assert_eq!(
+        evaluate_hosted_navigation_policy(
+            "https://sarvakosa.com/search?q=dharma",
+            true,
+            &plan.allowed_nav_origins
+        ),
+        HostedNavDecision::AllowInWebView
+    );
+    assert_eq!(
+        evaluate_hosted_navigation_policy(
+            "https://www.sarvakosa.com/about",
+            true,
+            &plan.allowed_nav_origins
+        ),
+        HostedNavDecision::AllowInWebView
+    );
+    assert_eq!(
+        evaluate_hosted_navigation_policy(
+            "https://example.org/external-doc",
+            true,
+            &plan.allowed_nav_origins
+        ),
+        HostedNavDecision::OpenExternally("https://example.org/external-doc".to_string())
+    );
+    for unsafe_url in [
+        "http://127.0.0.1:8080/admin",
+        "http://169.254.169.254/latest/meta-data/",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "fabushi-app://com.fabushi.global-dharma/ui/web/index.html",
+    ] {
+        assert_eq!(
+            evaluate_hosted_navigation_policy(unsafe_url, true, &plan.allowed_nav_origins),
+            HostedNavDecision::BlockUnsafe,
+            "unsafe URL must be blocked: {unsafe_url}"
+        );
+    }
+
+    // 5. Store catalog DTO conversion roundtrip (`catalog_item_to_hosted_manifest`).
+    let dto = gpui_telegram_proto::miniapp_package_contracts::AppCatalogItemDto {
+        id: "web.thirdparty.com.sarvakosa".to_string(),
+        slug: "sarvakosa".to_string(),
+        name: "Sarvakosa".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Buddhist scriptures".to_string(),
+        category: "education".to_string(),
+        distribution_kind:
+            gpui_telegram_proto::miniapp_package_contracts::AppDistributionKind::HostedUrl,
+        hosted_web: Some(
+            gpui_telegram_proto::miniapp_package_contracts::HostedWebAppSpec {
+                launch_url: "https://sarvakosa.com/".to_string(),
+                canonical_origin: "https://sarvakosa.com".to_string(),
+                allowed_nav_origins: vec!["https://sarvakosa.com".to_string()],
+                ownership_mode: gpui_telegram_proto::miniapp_package_contracts::HostedWebOwnershipMode::ThirdPartyDirectory,
+                attribution_text: "Third-party website hosted at sarvakosa.com".to_string(),
+                bridge_injection: gpui_telegram_proto::miniapp_package_contracts::HostedWebBridgeMode::None,
+                icon_url: None,
+                theme_color: None,
+                embeddability: Default::default(),
+                ..Default::default()
+            },
+        ),
+        ..Default::default()
+    };
+    let converted =
+        crate::views::app_shell::shell_fapp_host::catalog_item_to_hosted_manifest(&dto)
+            .expect("convert hosted catalog item");
+    let converted_plan = DesktopFappHost::build_hosted_launch_plan_from_manifest(&converted)
+        .expect("build launch plan from converted catalog item");
+    assert_eq!(converted_plan.launch_url, "https://sarvakosa.com/");
+    assert_eq!(
+        converted_plan.bridge_injection,
+        fabushi_harness::apps::HostedWebBridgeMode::None
+    );
+
+    // 6. Uninstall hosted app via `uninstall_app` fallback works cleanly.
+    assert!(host.uninstall_app("web.thirdparty.com.sarvakosa", false).expect("uninstall"));
+    assert!(host.get_hosted_installed("web.thirdparty.com.sarvakosa").is_none());
+}
+
+fn make_sarvakosa_inspection_report() -> fabushi_harness::apps::WebsiteInspectionReport {
+    use fabushi_harness::apps::{
+        WebsiteInspectionReport, build_hosted_web_manifest_from_metadata, parse_html_metadata,
+    };
+    let html = r#"<!doctype html><html><head><title>Sarvakosa</title><meta name="description" content="Buddhist scriptures reference dictionary"></head><body><h1>Sarvakosa</h1><main>Lexicon search and scripture study</main></body></html>"#;
+    let headers = std::collections::BTreeMap::new();
+    let meta =
+        parse_html_metadata("https://sarvakosa.com/", html, &headers, None).expect("parse html");
+    let (suggested_app_id, suggested_slug, attribution_text, suggested_manifest) =
+        build_hosted_web_manifest_from_metadata(
+            "https://sarvakosa.com/",
+            "https://sarvakosa.com",
+            "sarvakosa.com",
+            vec!["https://sarvakosa.com".to_string()],
+            &meta,
+        )
+        .expect("build hosted manifest");
+    WebsiteInspectionReport {
+        requested_url: "https://sarvakosa.com".to_string(),
+        normalized_url: "https://sarvakosa.com/".to_string(),
+        final_url: "https://sarvakosa.com/".to_string(),
+        final_origin: "https://sarvakosa.com".to_string(),
+        allowed_nav_origins: vec!["https://sarvakosa.com".to_string()],
+        http_status: 200,
+        content_type: Some("text/html".to_string()),
+        title: meta.title,
+        description: meta.description,
+        icon_url: meta.icon_url,
+        cover_image_url: meta.cover_image_url,
+        theme_color: meta.theme_color,
+        pwa_manifest_url: meta.pwa_manifest_url,
+        embeddability: meta.embeddability,
+        text_excerpt: meta.text_excerpt,
+        raw_head_and_scripts_snippet: meta.raw_head_and_scripts_snippet,
+        html_excerpt_sha256: meta.html_excerpt_sha256,
+        suggested_app_id,
+        suggested_slug,
+        attribution_text,
+        suggested_manifest,
+    }
+}
+
+#[test]
+fn desktop_miniapp_studio_bridge_enforces_explicit_consent_and_live_preview_install() {
+    use std::time::Duration;
+
+    use fabushi_harness::apps::{
+        MiniAppScaffoldRequest, MiniAppTemplateKind, SubmissionService, scaffold_miniapp_project,
+    };
+    use fabushi_harness::security::approval::{ApprovalCheckResult, ApprovalLedger};
+    use fabushi_harness::storage::FabushiStateDb;
+    use gpui_telegram_agent::fabushi_bot::FabushiBotHost;
+    use gpui_telegram_agent::hermes::{
+        HermesEngineConfig, MiniAppStudioHostBridge, review_consent_session_id,
+    };
+    use gpui_telegram_client::{ClientConfig, TelegramClient};
+
+    use crate::views::app_shell::desktop_miniapp_studio_bridge::{
+        DesktopMiniAppStudioBridge, DesktopMiniAppStudioEvent, PendingMiniAppReviewConsent,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let apps_dir = tmp.path().join("apps");
+    let host = Arc::new(DesktopFappHost::open_at(&apps_dir, "test-desktop").expect("fapp host"));
+    let (state_db, _) =
+        FabushiStateDb::open_with_recovery(tmp.path().join("fabushi_state.db")).expect("state db");
+    let approvals = Arc::new(ApprovalLedger::new());
+    let submission_service = Arc::new(SubmissionService::new(
+        Arc::new(state_db),
+        Arc::clone(&approvals),
+    ));
+
+    let bot_dir = tmp.path().join("local_fabushi");
+    fs::create_dir_all(&bot_dir).expect("mkdir bot_dir");
+    let cfg = HermesEngineConfig {
+        workspace_root: tmp.path().join("workspace"),
+        ..Default::default()
+    };
+    let local_fabushi =
+        Arc::new(FabushiBotHost::new_unified(&bot_dir, cfg, None).expect("local fabushi host"));
+    let client = Arc::new(TelegramClient::new(ClientConfig::default()));
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let bridge = Arc::new(
+        DesktopMiniAppStudioBridge::new(
+            Arc::clone(&submission_service),
+            Arc::clone(&host),
+            client,
+            local_fabushi,
+            Some(999),
+            event_tx,
+        )
+        .with_consent_timeout(Duration::from_millis(120)),
+    );
+
+    // 1. Fail-closed review provider readiness when no real LLM provider is configured.
+    let provider_info = bridge.review_provider_info();
+    assert!(
+        !provider_info.ready,
+        "local_hermes stub must never be reported ready for Official AI Review"
+    );
+    assert!(
+        bridge.build_review_ai_driver().is_err(),
+        "build_review_ai_driver must fail closed without a real provider"
+    );
+
+    // 2. Prepare a hostedUrl draft so we can test explicit human consent flow.
+    let report = make_sarvakosa_inspection_report();
+    let draft = submission_service
+        .prepare_website_draft(&report, None)
+        .expect("prepare website draft");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    // 2a. Declining consent returns Ok(false) and NEVER grants ApproveOnce.
+    let bridge_decline = Arc::clone(&bridge);
+    let draft_decline = draft.clone();
+    let provider_decline = provider_info.clone();
+    let declined = rt.block_on(async move {
+        let task = tokio::spawn(async move {
+            bridge_decline
+                .request_user_review_consent(&draft_decline, &provider_decline)
+                .await
+        });
+        let ev = event_rx.recv().await.expect("ConsentRequested event");
+        match ev {
+            DesktopMiniAppStudioEvent::ConsentRequested {
+                draft_id,
+                draft,
+                provider,
+                reply,
+            } => {
+                let pending = PendingMiniAppReviewConsent {
+                    draft_id,
+                    draft,
+                    provider,
+                    reply,
+                };
+                assert!(pending.resolve(false));
+            }
+            other => panic!("expected ConsentRequested, got {other:?}"),
+        }
+        (task.await.expect("join").expect("consent result"), event_rx)
+    });
+    assert!(!declined.0);
+    let mut event_rx = declined.1;
+
+    // 2b. Approving consent records value-bound ApproveOnce under review_consent_session_id(&draft_id).
+    let bridge_approve = Arc::clone(&bridge);
+    let bridge_ui = Arc::clone(&bridge);
+    let draft_approve = draft.clone();
+    let provider_approve = provider_info.clone();
+    let (approved, mut event_rx) = rt.block_on(async move {
+        let task = tokio::spawn(async move {
+            bridge_approve
+                .request_user_review_consent(&draft_approve, &provider_approve)
+                .await
+        });
+        let ev = event_rx.recv().await.expect("ConsentRequested event");
+        match ev {
+            DesktopMiniAppStudioEvent::ConsentRequested {
+                draft_id,
+                draft,
+                provider,
+                reply,
+            } => {
+                let pending = PendingMiniAppReviewConsent {
+                    draft_id,
+                    draft,
+                    provider,
+                    reply,
+                };
+                assert!(
+                    bridge_ui
+                        .confirm_and_resolve_consent(&pending, true)
+                        .expect("confirm consent")
+                );
+            }
+            other => panic!("expected ConsentRequested, got {other:?}"),
+        }
+        (task.await.expect("join").expect("consent result"), event_rx)
+    });
+    assert!(approved);
+    let consent_args = json!({
+        "draftId": draft.draft_id,
+        "contentSha256": draft.content_sha256,
+        "rubricVersion": fabushi_harness::apps::OFFICIAL_REVIEW_RUBRIC_VERSION,
+    });
+    let check = approvals.check_and_consume(
+        &review_consent_session_id(&draft.draft_id),
+        fabushi_harness::apps::REVIEW_CONSENT_TOOL_NAME,
+        &consent_args,
+        None,
+    );
+    assert!(
+        matches!(check, ApprovalCheckResult::ApprovedOnceConsumed { .. }),
+        "confirmed human consent must be recorded as single-use value-bound ApproveOnce"
+    );
+    let second_check = approvals.check_and_consume(
+        &review_consent_session_id(&draft.draft_id),
+        fabushi_harness::apps::REVIEW_CONSENT_TOOL_NAME,
+        &consent_args,
+        None,
+    );
+    assert!(
+        matches!(second_check, ApprovalCheckResult::RequiresApproval { .. }),
+        "single human click must grant strictly ONE ApproveOnce token (never double-grant)"
+    );
+
+    // 3. `preview_install_fapp_project`: scaffold -> pack LocalDev -> install preview -> emit PreviewLaunched!
+    let studio_root = tmp.path().join("miniapp-studio");
+    let scaffolded = scaffold_miniapp_project(
+        &studio_root,
+        &MiniAppScaffoldRequest {
+            slug: "zen-timer".to_string(),
+            name: "Zen Timer".to_string(),
+            description: "Minimal meditation timer".to_string(),
+            category: "productivity".to_string(),
+            author_name: "Fabushi Dev".to_string(),
+            template: MiniAppTemplateKind::WebCanvas,
+            capabilities: vec!["storage.local".to_string()],
+            allow_hosts: Vec::new(),
+            app_id: None,
+            icon_emoji: Some("🧘".to_string()),
+        },
+    )
+    .expect("scaffold miniapp project");
+    let preview_outcome = rt
+        .block_on(
+            bridge.preview_install_fapp_project(
+                scaffolded.project_dir.to_string_lossy().as_ref(),
+            ),
+        )
+        .expect("preview install must succeed");
+    assert_eq!(preview_outcome.slug, "zen-timer");
+    assert!(preview_outcome.opened_in_desktop);
+    assert!(preview_outcome.launch_url.starts_with("fabushi-app://"));
+    assert!(
+        !host.verification_policy().allow_unsigned_local_dev,
+        "store verification policy must remain strict after local preview install"
+    );
+    let ev = event_rx
+        .try_recv()
+        .expect("PreviewLaunched event must be emitted");
+    assert!(matches!(
+        ev,
+        DesktopMiniAppStudioEvent::PreviewLaunched { slug, .. } if slug == "zen-timer"
+    ));
+}
+
+#[test]
+fn fapp_miniapp_publish_studio_modal_state_and_scanner() {
+    use crate::views::content_hub::miniapp_publish_modal::{
+        MiniAppPublishField, MiniAppPublishModalState, MiniAppStudioTab,
+        build_bot_fix_prompt_for_draft, scan_studio_projects_in_dir,
+    };
+    use fabushi_harness::apps::{
+        MiniAppScaffoldRequest, MiniAppTemplateKind, SubmissionService, scaffold_miniapp_project,
+    };
+    use fabushi_harness::security::approval::ApprovalLedger;
+    use fabushi_harness::storage::FabushiStateDb;
+    use gpui_telegram_agent::hermes::ReviewQuotaProviderInfo;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let studio_root = tmp.path().join("miniapp-studio");
+    let scaffolded = scaffold_miniapp_project(
+        &studio_root,
+        &MiniAppScaffoldRequest {
+            slug: "dharma-notes".to_string(),
+            name: "Dharma Notes".to_string(),
+            description: "Offline study notes mini app".to_string(),
+            category: "education".to_string(),
+            author_name: "Fabushi Dev".to_string(),
+            template: MiniAppTemplateKind::WebCanvas,
+            capabilities: vec!["storage.local".to_string()],
+            allow_hosts: Vec::new(),
+            app_id: None,
+            icon_emoji: Some("🪷".to_string()),
+        },
+    )
+    .expect("scaffold project");
+
+    // 1. Scanner discovers scaffolded project with manifest metadata.
+    let scanned = scan_studio_projects_in_dir(&studio_root);
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].folder_name, "dharma-notes");
+    assert_eq!(scanned[0].display_name, "Dharma Notes");
+    assert_eq!(scanned[0].path, scaffolded.project_dir.to_string_lossy());
+
+    // 2. Modal IME/text/tab field navigation & website metadata overrides.
+    let mut modal = MiniAppPublishModalState::default();
+    modal.open(MiniAppStudioTab::Website);
+    assert!(modal.is_open);
+    assert_eq!(modal.focused_field, Some(MiniAppPublishField::WebsiteUrl));
+    assert!(modal.insert_text("https://sarvakosa.com"));
+    assert_eq!(modal.website_url.text, "https://sarvakosa.com");
+    modal.set_ime_preedit(Some("佛"));
+    assert!(modal.has_any_preedit());
+    modal.clear_all_preedits();
+    assert!(!modal.has_any_preedit());
+    assert!(modal.handle_non_char_key("tab", false, false));
+    assert_eq!(modal.focused_field, Some(MiniAppPublishField::SiteName));
+    assert!(modal.insert_text("Sarvakosa Dictionary"));
+    let overrides = modal.build_website_overrides();
+    assert_eq!(overrides.name.as_deref(), Some("Sarvakosa Dictionary"));
+
+    // 3. Bot consent modal opening pre-fills draft & provider info cleanly.
+    let (state_db, _) =
+        FabushiStateDb::open_with_recovery(tmp.path().join("fabushi_state.db")).expect("state db");
+    let approvals = Arc::new(ApprovalLedger::new());
+    let svc = SubmissionService::new(Arc::new(state_db), approvals);
+    let report = make_sarvakosa_inspection_report();
+    let draft = svc
+        .prepare_website_draft(&report, None)
+        .expect("prepare website draft");
+    modal.open_for_bot_consent(
+        draft.clone(),
+        ReviewQuotaProviderInfo {
+            provider_name: "openai".to_string(),
+            model_id: "gpt-4o-mini".to_string(),
+            ready: true,
+            message: None,
+        },
+    );
+    assert_eq!(modal.active_tab, MiniAppStudioTab::Website);
+    assert_eq!(
+        modal.pending_bot_consent_draft_id.as_deref(),
+        Some(draft.draft_id.as_str())
+    );
+    assert!(modal.provider_info.as_ref().is_some_and(|p| p.ready));
+
+    let fix_prompt = build_bot_fix_prompt_for_draft(&draft, true);
+    assert!(fix_prompt.contains(&draft.app_id));
+    assert!(fix_prompt.contains("https://sarvakosa.com/"));
+
+    // 4. Staged `.fapp` artifact writes under `<studio_root>/.staged` (NEVER inside project_dir)
+    //    and bounded reader rejects symlinks and oversized files cleanly.
+    use crate::views::app_shell::shell_miniapp_studio::{
+        read_bounded_fapp_bytes, write_staged_fapp_artifact_in,
+    };
+    let staged_bytes = b"PK\x03\x04demo-fapp-archive";
+    let staged_path = write_staged_fapp_artifact_in(&studio_root, "dharma-notes", staged_bytes)
+        .expect("stage packed .fapp under .staged");
+    assert!(
+        staged_path.starts_with(studio_root.join(".staged")),
+        "staged .fapp must live under <studio_root>/.staged"
+    );
+    assert!(
+        !staged_path.starts_with(&scaffolded.project_dir),
+        "staged .fapp must NEVER be written inside the user project directory"
+    );
+    assert_eq!(
+        read_bounded_fapp_bytes(&staged_path).expect("read bounded regular file"),
+        staged_bytes
+    );
+
+    // Non-file directory rejected cleanly.
+    assert!(
+        read_bounded_fapp_bytes(&scaffolded.project_dir).is_err(),
+        "directory path must be rejected by read_bounded_fapp_bytes"
+    );
+
+    // Oversized sparse file (> MAX_FAPP_COMPRESSED_BYTES) rejected BEFORE reading into memory.
+    let huge_path = tmp.path().join("oversized.fapp");
+    {
+        let f = fs::File::create(&huge_path).expect("create sparse oversized file");
+        f.set_len(fabushi_harness::apps::MAX_FAPP_COMPRESSED_BYTES as u64 + 1)
+            .expect("set_len oversized");
+    }
+    assert!(
+        read_bounded_fapp_bytes(&huge_path).is_err(),
+        "oversized .fapp must be rejected before fs::read"
+    );
+
+    #[cfg(unix)]
+    {
+        let link_path = tmp.path().join("linked.fapp");
+        std::os::unix::fs::symlink(&staged_path, &link_path).expect("create symlink");
+        assert!(
+            read_bounded_fapp_bytes(&link_path).is_err(),
+            "symlink .fapp path must be rejected by read_bounded_fapp_bytes"
+        );
+    }
+}

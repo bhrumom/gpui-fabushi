@@ -74,3 +74,6 @@ pub use billing::*;
 pub mod miniapp_package_contracts;
 pub use miniapp_package_contracts::*;
 
+pub mod miniapp_submission_contracts;
+pub use miniapp_submission_contracts::*;
+

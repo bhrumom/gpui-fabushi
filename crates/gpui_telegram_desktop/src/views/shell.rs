@@ -3947,6 +3947,7 @@ impl AppShell {
                     | ActiveWorkspacePanel::ContentHub(_)
             )
             || self.is_publish_review_modal_active(cx)
+            || self.is_miniapp_publish_modal_active(cx)
     }
 
     /// Flushes the active chat's unsent draft and isolates `CanonicalComposer` for `+` / creation.
@@ -4016,9 +4017,11 @@ impl AppShell {
     }
 
     /// Returns `true` when no strictly higher-Z overlay (Z #17..#14: `AuthWizard`,
-    /// `PasscodeLock`, `ComputerWorkbench`, `PublishReviewModal`) occludes `ModalContainer` (Z #13).
+    /// `PasscodeLock`, `ComputerWorkbench`, `PublishReviewModal`, `MiniAppPublishModal`) occludes `ModalContainer` (Z #13).
     pub(crate) fn is_modal_container_unoccluded(&self, cx: &App) -> bool {
-        self.is_publish_review_modal_unoccluded(cx) && !self.is_publish_review_modal_active(cx)
+        self.is_publish_review_modal_unoccluded(cx)
+            && !self.is_publish_review_modal_active(cx)
+            && !self.is_miniapp_publish_modal_active(cx)
     }
 
     /// Returns `true` when no strictly higher-Z layer (Z #17..#13) occludes `AccountPopover` (Z #12).
@@ -4547,6 +4550,7 @@ impl AppShell {
             || self.global_search_modal.is_some()
             || self.channel_create_dialog.is_some()
             || self.is_publish_review_modal_active(cx)
+            || self.is_miniapp_publish_modal_active(cx)
             || self.has_active_modal_miniapp_overlay(cx)
     }
 
@@ -5588,11 +5592,13 @@ impl Render for AppShell {
             });
         }
         let publish_review_modal_open = self.is_publish_review_modal_active(cx);
+        let miniapp_publish_modal_open = self.is_miniapp_publish_modal_active(cx);
         let bot_identity_edit_modal_open = self.is_bot_identity_edit_modal_active(cx);
         let has_blocking_overlay = contacts_open
             || creation_modal.is_some()
             || self.modal_container.read(cx).is_modal_active()
             || publish_review_modal_open
+            || miniapp_publish_modal_open
             || bot_identity_edit_modal_open
             || self.global_search_modal.is_some()
             || self.channel_create_dialog.is_some()
@@ -7278,6 +7284,9 @@ impl Render for AppShell {
             .when(publish_review_modal_open, |el| {
                 el.child(self.render_publish_review_modal_overlay(cx))
             })
+            .when(miniapp_publish_modal_open, |el| {
+                el.child(self.render_miniapp_publish_modal_overlay(cx))
+            })
             .when_some(self.overlays.computer_overlay.clone(), |el, ov| el.child(self.render_remote_computer_overlay(ov)))
             .when_some(self.global_search_modal.clone(), |el, ov| el.child(ov))
             .when_some(self.usage_dialog.clone(), |el, ov| {
@@ -8130,6 +8139,7 @@ impl AppShell {
             || self.usage_dialog.is_some()
             || self.channel_create_dialog.is_some()
             || self.is_publish_review_modal_active(cx)
+            || self.is_miniapp_publish_modal_active(cx)
             || self.miniapps.pending_miniapp_confirm.is_some();
         let mut guard_state = crate::views::openbot::agent_studio::GlobalSearchState::new(false);
         if !guard_state.try_open_palette(modal_blocked) {

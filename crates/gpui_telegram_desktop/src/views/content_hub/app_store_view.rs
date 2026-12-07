@@ -2,13 +2,18 @@
 //! hero cards, Create / Work / Play / Develop / Categories / Installed tabs, 3-row shelves
 //! aggregating published `App` creations, `mini_apps`, and cross-vertical Books/Music/Games.
 
+use fabushi_harness::apps::HostedInstalledAppRecord;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::creations::{
     AppStoreListingPayload, AppStoreMiniAppEntry, CatalogSortMode, CreationKind, CreationPayload,
     CreationReviewStatus, PublicCatalogItemDto, UpsertCreationStateRequest, UserCreationDto,
 };
+use gpui_telegram_proto::miniapp_package_contracts::{
+    AppCatalogItemDto, AppDistributionKind,
+};
 
+use crate::components::bots::fapp_host_ui::FappManageAction;
 use crate::i18n::tr_str;
 use crate::theme::{IconName, TdesktopThemePalette};
 use crate::views::content_hub::apple_primitives::{
@@ -20,7 +25,7 @@ use crate::views::content_hub::apple_primitives::{
 };
 use crate::views::content_hub::{
     ContentHubEvent, ContentHubInputTarget, ContentHubSection, ContentHubWorkspace,
-    render_community_reviews_panel,
+    MiniAppStudioTab, render_community_reviews_panel,
 };
 
 pub const APPSTORE_ACCENT: u32 = 0x3A3A3E;
@@ -711,6 +716,498 @@ fn render_app_detail_card(
         .into_any_element()
 }
 
+fn render_distribution_filter_pills(
+    id_prefix: &'static str,
+    current: Option<AppDistributionKind>,
+    pal: TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<ContentHubWorkspace>,
+) -> Div {
+    let options: &[(Option<AppDistributionKind>, &'static str, &'static str, &'static str)] = &[
+        (None, "all", "全部", "All"),
+        (
+            Some(AppDistributionKind::FappBundle),
+            "fapp",
+            ".fapp 应用",
+            ".fapp Apps",
+        ),
+        (
+            Some(AppDistributionKind::HostedUrl),
+            "hosted",
+            "网站应用",
+            "Web Apps",
+        ),
+    ];
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .children(options.iter().map(|&(filter_opt, slug, zh, en)| {
+            filter_pill(
+                SharedString::from(format!("{id_prefix}-dist-{slug}")),
+                tr_str(lang, zh, en),
+                current == filter_opt,
+                pal,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.appstore_distribution_filter = filter_opt;
+                    cx.notify();
+                }),
+            )
+        }))
+}
+
+fn render_store_dual_track_card(
+    item: &AppCatalogItemDto,
+    installed_fapp_ver: Option<&str>,
+    is_hosted_installed: bool,
+    pal: TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<ContentHubWorkspace>,
+) -> Div {
+    let ob = pal.openbot_palette();
+    let succ = ob.success();
+    let is_hosted = item.distribution_kind == AppDistributionKind::HostedUrl;
+    let icon_glyph = item
+        .icon_emoji
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_hosted { "🌐" } else { "📦" })
+        .to_string();
+    let dist_label = if is_hosted {
+        tr_str(lang, "网站应用", "Web App")
+    } else {
+        ".fapp"
+    };
+    let primary_label = if is_hosted {
+        if is_hosted_installed {
+            tr_str(lang, "打开", "Open")
+        } else {
+            tr_str(lang, "打开网站应用", "Open")
+        }
+    } else {
+        match installed_fapp_ver {
+            Some(v) if v == item.version.as_str() => tr_str(lang, "打开", "Open"),
+            Some(_) => tr_str(lang, "升级", "Upgrade"),
+            None => tr_str(lang, "安装", "Install"),
+        }
+    };
+    let attribution_caption = if is_hosted {
+        item.hosted_web.as_ref().and_then(|hw| {
+            let attr = hw.attribution_text.trim();
+            if !attr.is_empty() {
+                Some(attr.to_string())
+            } else if !hw.canonical_origin.trim().is_empty() {
+                Some(format!(
+                    "{} · {}",
+                    tr_str(lang, "第三方网站", "Third-Party Web"),
+                    hw.canonical_origin
+                ))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let summary_text = item
+        .listing
+        .as_ref()
+        .and_then(|l| l.tagline.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| item.description.clone());
+
+    let item_launch = item.clone();
+    let report_app_id = item.id.clone();
+    let report_app_name = item.name.clone();
+    let hover_report = ob.bg_control_hover();
+
+    apple_grouped_card(pal)
+        .w(px(340.0))
+        .max_w_full()
+        .p(px(14.0))
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w(px(42.0))
+                                .h(px(42.0))
+                                .flex_shrink_0()
+                                .rounded(px(11.0))
+                                .bg(ob.bg_control_active())
+                                .border_1()
+                                .border_color(ob.border_hairline())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(20.0))
+                                .child(icon_glyph),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.text_primary())
+                                        .truncate()
+                                        .child(format!("{} v{}", item.name, item.version)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .px(px(6.5))
+                                                .py(px(1.5))
+                                                .rounded(px(999.0))
+                                                .bg(ob.bg_control_active())
+                                                .border_1()
+                                                .border_color(ob.border_hairline())
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ob.text_secondary())
+                                                .child(dist_label),
+                                        )
+                                        .when_some(item.review_badge.as_ref(), |row, badge| {
+                                            row.child(
+                                                div()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(Rgba { a: 0.14, ..succ })
+                                                    .border_1()
+                                                    .border_color(Rgba { a: 0.30, ..succ })
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(succ)
+                                                    .child(if lang.starts_with("zh") {
+                                                        format!("AI 审核 {}分", badge.overall_score)
+                                                    } else {
+                                                        format!("AI Review {}", badge.overall_score)
+                                                    }),
+                                            )
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    openbot_primary_cta_btn(
+                        SharedString::from(format!(
+                            "appstore-launch-store-{}-{}",
+                            item.id, item.version
+                        )),
+                        primary_label,
+                        pal,
+                    )
+                    .flex_shrink_0()
+                    .px(px(11.0))
+                    .py(px(5.0))
+                    .text_size(px(11.5))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_this, _, _, cx| {
+                            cx.emit(ContentHubEvent::LaunchStoreMiniAppItem(item_launch.clone()));
+                        }),
+                    ),
+                ),
+        )
+        .when(!summary_text.trim().is_empty(), |card| {
+            card.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(ob.text_secondary())
+                    .truncate()
+                    .child(summary_text),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(10.5))
+                        .text_color(ob.text_muted())
+                        .truncate()
+                        .child(attribution_caption.unwrap_or_else(|| {
+                            format!(
+                                "{} · {} {}",
+                                item.category,
+                                item.install_count,
+                                tr_str(lang, "次使用", "installs")
+                            )
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .when_some(
+                            (!is_hosted)
+                                .then(|| {
+                                    crate::components::bots::fapp_host::fapp_catalog_item_online_target(
+                                        item,
+                                    )
+                                })
+                                .flatten(),
+                            |row, (bot_un, short_nm, fallback_url)| {
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "appstore-fapp-online-{}",
+                                            item.id
+                                        )))
+                                        .cursor_pointer()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(6.0))
+                                        .hover(move |s| s.bg(hover_report))
+                                        .text_size(px(10.5))
+                                        .text_color(ob.text_secondary())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |_this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.emit(ContentHubEvent::LaunchMiniAppOnline {
+                                                    bot_username: bot_un.clone(),
+                                                    short_name: short_nm.clone(),
+                                                    web_url: fallback_url.clone(),
+                                                });
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "在线打开", "Open Online")),
+                                )
+                            },
+                        )
+                        .when(!is_hosted && installed_fapp_ver.is_some(), |row| {
+                            let aid_uninstall = item.id.clone();
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "appstore-uninstall-fapp-{}",
+                                        item.id
+                                    )))
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(6.0))
+                                    .hover(move |s| s.bg(hover_report))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(pal.danger))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |_this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.emit(ContentHubEvent::FappManage(
+                                                crate::components::bots::fapp_host_ui::FappManageAction::Uninstall {
+                                                    app_id: aid_uninstall.clone(),
+                                                    purge_data: false,
+                                                },
+                                            ));
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "卸载", "Uninstall")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("appstore-report-{}", item.id)))
+                                .cursor_pointer()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .hover(move |s| s.bg(hover_report))
+                                .text_size(px(10.5))
+                                .text_color(ob.text_dim())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(ContentHubEvent::ReportStoreMiniApp {
+                                            app_id: report_app_id.clone(),
+                                            name: report_app_name.clone(),
+                                        });
+                                    }),
+                                )
+                                .child(tr_str(lang, "举报", "Report")),
+                        ),
+                ),
+        )
+}
+
+fn render_installed_hosted_app_row(
+    rec: &HostedInstalledAppRecord,
+    pal: TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<ContentHubWorkspace>,
+) -> Div {
+    let ob = pal.openbot_palette();
+    let app_id_open = rec.app_id.clone();
+    let app_id_remove = rec.app_id.clone();
+
+    apple_grouped_card(pal)
+        .p(px(12.0))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(200.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w(px(34.0))
+                        .h(px(34.0))
+                        .flex_shrink_0()
+                        .rounded(px(9.0))
+                        .bg(ob.bg_control_active())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(17.0))
+                        .child(
+                            rec.manifest
+                                .icon_emoji
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("🌐")
+                                .to_string(),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.text_primary())
+                                        .child(format!("{} v{}", rec.name, rec.version)),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.5))
+                                        .py(px(1.5))
+                                        .rounded(px(999.0))
+                                        .bg(ob.bg_control_active())
+                                        .border_1()
+                                        .border_color(ob.border_hairline())
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ob.text_secondary())
+                                        .child(tr_str(lang, "网站应用", "Web App")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(ob.text_muted())
+                                .truncate()
+                                .child(if rec.attribution_text.trim().is_empty() {
+                                    rec.canonical_origin.clone()
+                                } else {
+                                    format!("{} · {}", rec.canonical_origin, rec.attribution_text)
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    openbot_primary_cta_btn(
+                        SharedString::from(format!("hosted-open-{}", rec.slug)),
+                        tr_str(lang, "打开", "Open"),
+                        pal,
+                    )
+                    .px(px(11.0))
+                    .py(px(4.5))
+                    .text_size(px(11.5))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_this, _, _, cx| {
+                            cx.emit(ContentHubEvent::FappManage(FappManageAction::LaunchOffline {
+                                app_id: app_id_open.clone(),
+                            }));
+                        }),
+                    ),
+                )
+                .child(
+                    openbot_secondary_btn(
+                        SharedString::from(format!("hosted-remove-{}", rec.slug)),
+                        tr_str(lang, "移除", "Remove"),
+                        pal,
+                    )
+                    .px(px(10.0))
+                    .py(px(4.5))
+                    .text_size(px(11.5))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_this, _, _, cx| {
+                            cx.emit(ContentHubEvent::FappManage(FappManageAction::Uninstall {
+                                app_id: app_id_remove.clone(),
+                                purge_data: false,
+                            }));
+                        }),
+                    ),
+                ),
+        )
+}
+
 /// Renders the Apple App Store unified storefront (`AppStoreHubView`).
 pub fn render_app_store_hub_view(
     ws: &mut ContentHubWorkspace,
@@ -830,6 +1327,11 @@ fn render_app_store_inner(
     ];
 
     let ob = pal.openbot_palette();
+    let dist_filter = ws.appstore_distribution_filter;
+    let total_installed_count = installed_items.len()
+        + ws.installed_fapp_records.len()
+        + ws.installed_hosted_records.len();
+
     let content_col = div()
         .w_full()
         .flex()
@@ -846,9 +1348,10 @@ fn render_app_store_inner(
                         div()
                             .w_full()
                             .flex()
+                            .flex_wrap()
                             .items_start()
                             .justify_between()
-                            .gap(px(16.0))
+                            .gap(px(12.0))
                             .child(
                                 div()
                                     .flex()
@@ -867,25 +1370,67 @@ fn render_app_store_inner(
                                             .text_color(ob.text_muted())
                                             .child(tr_str(
                                                 &lang,
-                                                "探索社区与机器人发布的独立小程序与互动应用（与连接器应用分开管理）",
-                                                "Explore published bot Mini Apps and community storefront apps (separate from Connector Apps).",
+                                                "探索社区与机器人发布的离线 .fapp 小程序与安全网站应用（与连接器应用分开管理）",
+                                                "Explore published offline .fapp Mini Apps and hosted Web Apps (separate from Connector Apps).",
                                             )),
                                     ),
                             )
                             .child(
-                                openbot_secondary_btn(
-                                    "appstore-refresh-btn",
-                                    tr_str(&lang, "刷新", "Refresh"),
-                                    pal,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|_this, _, _, cx| {
-                                        cx.emit(ContentHubEvent::RefreshCatalog(
-                                            ContentHubSection::AppStore,
-                                        ));
-                                    }),
-                                ),
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        openbot_primary_cta_btn(
+                                            "appstore-embedded-submit-miniapp-btn",
+                                            tr_str(&lang, "+ 发布小程序", "+ Submit MiniApp"),
+                                            pal,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|_this, _, _, cx| {
+                                                cx.emit(
+                                                    ContentHubEvent::OpenMiniAppPublishStudio {
+                                                        initial_tab: MiniAppStudioTab::Website,
+                                                    },
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        openbot_secondary_btn(
+                                            "appstore-embedded-my-submissions-btn",
+                                            tr_str(&lang, "我的发布", "My Submissions"),
+                                            pal,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|_this, _, _, cx| {
+                                                cx.emit(
+                                                    ContentHubEvent::OpenMiniAppPublishStudio {
+                                                        initial_tab:
+                                                            MiniAppStudioTab::MySubmissions,
+                                                    },
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        openbot_secondary_btn(
+                                            "appstore-refresh-btn",
+                                            tr_str(&lang, "刷新", "Refresh"),
+                                            pal,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|_this, _, _, cx| {
+                                                cx.emit(ContentHubEvent::RefreshCatalog(
+                                                    ContentHubSection::AppStore,
+                                                ));
+                                            }),
+                                        ),
+                                    ),
                             ),
                     )
                     .child(
@@ -916,6 +1461,13 @@ fn render_app_store_inner(
                                     ),
                                 ),
                             )
+                            .child(render_distribution_filter_pills(
+                                "appstore-embedded",
+                                dist_filter,
+                                pal,
+                                &lang,
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .flex()
@@ -960,12 +1512,11 @@ fn render_app_store_inner(
                                         })
                                     })
                                     .count();
-                                let total_installed = installed_items.len()
-                                    + ws.installed_fapp_records.len()
-                                    + installed_online_count;
+                                let total_installed =
+                                    total_installed_count + installed_online_count;
                                 let label = match slug {
                                     "installed" if total_installed > 0 => {
-                                        format!("{} ({})", tr_str(&lang, zh, en), total_installed)
+                                        format!("{} ({total_installed})", tr_str(&lang, zh, en))
                                     }
                                     _ => tr_str(&lang, zh, en).to_string(),
                                 };
@@ -1011,6 +1562,56 @@ fn render_app_store_inner(
                             || m.title.to_lowercase().contains(&q_lower)
                             || m.description.to_lowercase().contains(&q_lower)
                             || m.bot_username.to_lowercase().contains(&q_lower))
+                })
+                .cloned()
+                .collect();
+            let allow_fapp = dist_filter.is_none()
+                || dist_filter == Some(AppDistributionKind::FappBundle);
+            let allow_hosted = dist_filter.is_none()
+                || dist_filter == Some(AppDistributionKind::HostedUrl);
+            let fapp_recs: Vec<_> = if allow_fapp {
+                ws.installed_fapp_records
+                    .iter()
+                    .filter(|r| {
+                        q_lower.is_empty()
+                            || r.name.to_lowercase().contains(&q_lower)
+                            || r.app_id.to_lowercase().contains(&q_lower)
+                            || r.slug.to_lowercase().contains(&q_lower)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let hosted_recs: Vec<_> = if allow_hosted {
+                ws.installed_hosted_records
+                    .iter()
+                    .filter(|r| {
+                        q_lower.is_empty()
+                            || r.name.to_lowercase().contains(&q_lower)
+                            || r.app_id.to_lowercase().contains(&q_lower)
+                            || r.slug.to_lowercase().contains(&q_lower)
+                            || r.canonical_origin.to_lowercase().contains(&q_lower)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let remote_items: Vec<_> = available_fapps
+                .iter()
+                .filter(|item| {
+                    let kind_ok = dist_filter.is_none_or(|k| item.distribution_kind == k);
+                    let q_ok = q_lower.is_empty()
+                        || item.name.to_lowercase().contains(&q_lower)
+                        || item.id.to_lowercase().contains(&q_lower)
+                        || item.description.to_lowercase().contains(&q_lower)
+                        || item.category.to_lowercase().contains(&q_lower)
+                        || item
+                            .hosted_web
+                            .as_ref()
+                            .is_some_and(|hw| hw.canonical_origin.to_lowercase().contains(&q_lower));
+                    kind_ok && q_ok
                 })
                 .cloned()
                 .collect();
@@ -1076,50 +1677,45 @@ fn render_app_store_inner(
                         }),
                     ))
                 })
-                // Installed local `.fapp` management shelf (Launch Offline, Open Online, A/B Rollback, Re-enable, Uninstall/Purge)
+                // Installed Dual-Track Shelf (`.fapp` offline apps + `hostedUrl` website apps)
                 .when(
-                    !ws.installed_fapp_records.is_empty()
+                    (!fapp_recs.is_empty() || !hosted_recs.is_empty())
                         && (active_tab == "installed" || active_tab == "today"),
                     |inner| {
-                        let fapp_recs: Vec<_> = ws
-                            .installed_fapp_records
-                            .iter()
-                            .filter(|r| {
-                                q_lower.is_empty()
-                                    || r.name.to_lowercase().contains(&q_lower)
-                                    || r.app_id.to_lowercase().contains(&q_lower)
-                                    || r.slug.to_lowercase().contains(&q_lower)
-                            })
-                            .cloned()
-                            .collect();
-                        inner.when(!fapp_recs.is_empty(), |col| {
-                            col.child(apple_shelf_header(
+                        let installed_total = fapp_recs.len() + hosted_recs.len();
+                        inner
+                            .child(apple_shelf_header(
                                 tr_str(
                                     &lang,
-                                    "已安装离线应用 (.fapp)",
-                                    "Installed Offline Apps (.fapp)",
+                                    "已安装小程序（.fapp · 网站应用）",
+                                    "Installed Mini Apps (.fapp & Web Apps)",
                                 ),
                                 Some(format!(
-                                    "{} {}",
-                                    fapp_recs.len(),
+                                    "{installed_total} {}",
                                     tr_str(&lang, "个应用", "apps")
                                 )),
                                 pal,
                             ))
-                            .child(div().flex().flex_col().gap(px(8.0)).children(
-                                fapp_recs.iter().map(|rec| {
-                                    crate::components::bots::fapp_host_ui::render_installed_fapp_row(
-                                        rec,
-                                        pal,
-                                        &lang,
-                                        |_this, action, cx| {
-                                            cx.emit(ContentHubEvent::FappManage(action));
-                                        },
-                                        cx,
-                                    )
-                                }),
-                            ))
-                        })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .children(fapp_recs.iter().map(|rec| {
+                                        crate::components::bots::fapp_host_ui::render_installed_fapp_row(
+                                            rec,
+                                            pal,
+                                            &lang,
+                                            |_this, action, cx| {
+                                                cx.emit(ContentHubEvent::FappManage(action));
+                                            },
+                                            cx,
+                                        )
+                                    }))
+                                    .children(hosted_recs.iter().map(|rec| {
+                                        render_installed_hosted_app_row(rec, pal, &lang, cx)
+                                    })),
+                            )
                     },
                 )
                 // Installed online-only Mini Apps shelf on Installed tab
@@ -1273,246 +1869,44 @@ fn render_app_store_inner(
                             ))
                     },
                 )
-                // Installable `.fapp` shelf (always includes official bundled flagship + remote catalog)
-                .when(
-                    !available_fapps.is_empty() && active_tab != "installed",
-                    |inner| {
-                        let remote_items: Vec<_> = available_fapps
-                            .iter()
-                            .filter(|item| {
-                                q_lower.is_empty()
-                                    || item.name.to_lowercase().contains(&q_lower)
-                                    || item.id.to_lowercase().contains(&q_lower)
-                                    || item.description.to_lowercase().contains(&q_lower)
-                            })
-                            .cloned()
-                            .collect();
-                        inner.when(!remote_items.is_empty(), |col| {
-                            col.child(apple_shelf_header(
-                                tr_str(
+                // Remote + built-in flagship Official Dual-Track Store Shelf (`.fapp` + `hostedUrl`)
+                .when(!remote_items.is_empty() && active_tab != "installed", |inner| {
+                    inner
+                        .child(apple_shelf_header(
+                            tr_str(
+                                &lang,
+                                "Fabushi 官方小程序商店（.fapp · 网站应用）",
+                                "Official Fabushi App Store (.fapp & Web Apps)",
+                            ),
+                            Some(format!(
+                                "{} {}",
+                                remote_items.len(),
+                                tr_str(&lang, "个小程序", "apps")
+                            )),
+                            pal,
+                        ))
+                        .child(div().flex().flex_wrap().gap(px(12.0)).children(
+                            remote_items.iter().map(|item| {
+                                let installed_ver = ws
+                                    .installed_fapp_records
+                                    .iter()
+                                    .find(|r| r.app_id == item.id)
+                                    .map(|r| r.version.as_str());
+                                let hosted_installed = ws
+                                    .installed_hosted_records
+                                    .iter()
+                                    .any(|r| r.app_id == item.id);
+                                render_store_dual_track_card(
+                                    item,
+                                    installed_ver,
+                                    hosted_installed,
+                                    pal,
                                     &lang,
-                                    "Fabushi 离线应用包 (.fapp)",
-                                    "Fabushi Offline App Packages (.fapp)",
-                                ),
-                                Some(format!(
-                                    "{} {}",
-                                    remote_items.len(),
-                                    tr_str(&lang, "个应用包", "packages")
-                                )),
-                                pal,
-                            ))
-                            .child(div().flex().flex_wrap().gap(px(12.0)).children(
-                                remote_items.iter().map(|item| {
-                                    let aid = item.id.clone();
-                                    let aid_launch = item.id.clone();
-                                    let aid_uninstall = item.id.clone();
-                                    let ver = item.version.clone();
-                                    let installed_ver = ws
-                                        .installed_fapp_records
-                                        .iter()
-                                        .find(|r| r.app_id == item.id)
-                                        .map(|r| r.version.clone());
-                                    let is_installed = installed_ver.is_some();
-                                    let has_upgrade = installed_ver
-                                        .as_deref()
-                                        .is_some_and(|v| v != item.version.as_str());
-                                    let online_target =
-                                        crate::components::bots::fapp_host::fapp_catalog_item_online_target(
-                                            item,
-                                        );
-                                    apple_grouped_card(pal)
-                                        .w(px(340.0))
-                                        .max_w_full()
-                                        .p(px(12.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(2.0))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(13.5))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(ob.text_primary())
-                                                                .truncate()
-                                                                .child(format!(
-                                                                    "{} v{}",
-                                                                    item.name, item.version
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.0))
-                                                                .text_color(ob.text_muted())
-                                                                .truncate()
-                                                                .child(item.description.clone()),
-                                                        ),
-                                                )
-                                                .when(is_installed, |hdr| {
-                                                    hdr.child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .px(px(6.0))
-                                                            .py(px(2.0))
-                                                            .rounded(px(999.0))
-                                                            .bg(rgba(0x22C55E22))
-                                                            .text_size(px(10.0))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(rgb(0x22C55E))
-                                                            .child(tr_str(
-                                                                &lang,
-                                                                "已安装",
-                                                                "Installed",
-                                                            )),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .when(is_installed, |row| {
-                                                    row.child(
-                                                        openbot_primary_cta_btn(
-                                                            SharedString::from(format!(
-                                                                "appstore-open-fapp-{}",
-                                                                item.id
-                                                            )),
-                                                            tr_str(&lang, "离线打开", "Open Offline"),
-                                                            pal,
-                                                        )
-                                                        .px(px(10.0))
-                                                        .py(px(4.5))
-                                                        .text_size(px(11.5))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |_this, _, _, cx| {
-                                                                cx.emit(
-                                                                    ContentHubEvent::FappManage(
-                                                                        crate::components::bots::fapp_host_ui::FappManageAction::LaunchOffline {
-                                                                            app_id: aid_launch.clone(),
-                                                                        },
-                                                                    ),
-                                                                );
-                                                            }),
-                                                        ),
-                                                    )
-                                                })
-                                                .when(!is_installed || has_upgrade, |row| {
-                                                    let cta_label = if has_upgrade {
-                                                        tr_str(&lang, "升级离线版", "Upgrade")
-                                                    } else {
-                                                        tr_str(&lang, "安装离线版", "Install Offline")
-                                                    };
-                                                    row.child(
-                                                        openbot_primary_cta_btn(
-                                                            SharedString::from(format!(
-                                                                "appstore-install-fapp-{}-{}",
-                                                                item.id, item.version
-                                                            )),
-                                                            cta_label,
-                                                            pal,
-                                                        )
-                                                        .px(px(10.0))
-                                                        .py(px(4.5))
-                                                        .text_size(px(11.5))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |_this, _, _, cx| {
-                                                                cx.emit(
-                                                                    ContentHubEvent::InstallRemoteFapp {
-                                                                        app_id: aid.clone(),
-                                                                        version: ver.clone(),
-                                                                    },
-                                                                );
-                                                            }),
-                                                        ),
-                                                    )
-                                                })
-                                                .when_some(
-                                                    online_target,
-                                                    |row, (bot_un, short_nm, fallback_url)| {
-                                                        row.child(
-                                                            openbot_secondary_btn(
-                                                                SharedString::from(format!(
-                                                                    "appstore-fapp-online-{}",
-                                                                    item.id
-                                                                )),
-                                                                tr_str(
-                                                                    &lang,
-                                                                    "打开在线",
-                                                                    "Open Online",
-                                                                ),
-                                                                pal,
-                                                            )
-                                                            .px(px(10.0))
-                                                            .py(px(4.5))
-                                                            .text_size(px(11.5))
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(
-                                                                    move |_this, _, _, cx| {
-                                                                        cx.emit(
-                                                                            ContentHubEvent::LaunchMiniAppOnline {
-                                                                                bot_username: bot_un.clone(),
-                                                                                short_name: short_nm.clone(),
-                                                                                web_url: fallback_url.clone(),
-                                                                            },
-                                                                        );
-                                                                    },
-                                                                ),
-                                                            ),
-                                                        )
-                                                    },
-                                                )
-                                                .when(is_installed, |row| {
-                                                    row.child(
-                                                        openbot_secondary_btn(
-                                                            SharedString::from(format!(
-                                                                "appstore-uninstall-fapp-{}",
-                                                                item.id
-                                                            )),
-                                                            tr_str(&lang, "卸载", "Uninstall"),
-                                                            pal,
-                                                        )
-                                                        .px(px(10.0))
-                                                        .py(px(4.5))
-                                                        .text_size(px(11.5))
-                                                        .text_color(rgb(pal.danger))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |_this, _, _, cx| {
-                                                                cx.emit(
-                                                                    ContentHubEvent::FappManage(
-                                                                        crate::components::bots::fapp_host_ui::FappManageAction::Uninstall {
-                                                                            app_id: aid_uninstall.clone(),
-                                                                            purge_data: false,
-                                                                        },
-                                                                    ),
-                                                                );
-                                                            }),
-                                                        ),
-                                                    )
-                                                }),
-                                        )
-                                }),
-                            ))
-                        })
-                    },
-                )
+                                    cx,
+                                )
+                            }),
+                        ))
+                })
                 // Published Mini Apps shelf (with dual-mode Offline/Online & Uninstall controls)
                 .when(
                     !filtered_miniapps.is_empty() && active_tab != "installed",
@@ -1941,26 +2335,28 @@ fn render_app_store_inner(
                 .when(
                     if active_tab == "installed" {
                         tab_items.is_empty()
-                            && ws.installed_fapp_records.is_empty()
+                            && fapp_recs.is_empty()
+                            && hosted_recs.is_empty()
                             && installed_online_only.is_empty()
                     } else {
                         tab_items.is_empty()
                             && filtered_miniapps.is_empty()
-                            && ws.installed_fapp_records.is_empty()
-                            && available_fapps.is_empty()
+                            && fapp_recs.is_empty()
+                            && hosted_recs.is_empty()
+                            && remote_items.is_empty()
                     },
                     |inner| {
-                        let cta = openbot_secondary_btn(
-                            "appstore-empty-refresh-btn",
-                            tr_str(&lang, "刷新小程序商店", "Refresh Mini Apps"),
+                        let cta = openbot_primary_cta_btn(
+                            "appstore-empty-submit-btn",
+                            tr_str(&lang, "+ 发布小程序", "+ Submit MiniApp"),
                             pal,
                         )
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|_this, _, _, cx| {
-                                cx.emit(ContentHubEvent::RefreshCatalog(
-                                    ContentHubSection::AppStore,
-                                ));
+                                cx.emit(ContentHubEvent::OpenMiniAppPublishStudio {
+                                    initial_tab: MiniAppStudioTab::Website,
+                                });
                             }),
                         );
                         inner.child(empty_state_card_shell(
@@ -1968,12 +2364,12 @@ fn render_app_store_inner(
                             if active_tab == "installed" {
                                 tr_str(&lang, "暂未获取任何小程序或作品", "No Installed Items Yet")
                             } else {
-                                tr_str(&lang, "暂无上架小程序应用", "No Mini App Listings Yet")
+                                tr_str(&lang, "暂无匹配的小程序应用", "No Matching Mini App Listings")
                             },
                             tr_str(
                                 &lang,
-                                "在「消息」中直接与 @CreatorStudioBot 或 @BotFather 对话即可创作并上架小程序与应用。",
-                                "Chat with @CreatorStudioBot or @BotFather directly in Messages to create and publish Mini Apps.",
+                                "点击「+ 发布小程序」提交公开网站或 .fapp 包，或在聊天中直接与 Fabushi Bot 对话共创小程序。",
+                                "Click '+ Submit MiniApp' to publish a website or .fapp package, or co-create one directly with your Fabushi Bot.",
                             ),
                             cta,
                             pal,
@@ -2015,19 +2411,64 @@ fn render_app_store_inner(
             .child("App Store");
         openbot_page_header(detail.title.clone(), Some(parent_btn), None, pal)
     } else {
-        let refresh_btn = openbot_secondary_btn(
-            "appstore-refresh-btn",
-            tr_str(&lang, "刷新", "Refresh"),
-            pal,
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_this, _, _, cx| {
-                cx.emit(ContentHubEvent::RefreshCatalog(ContentHubSection::AppStore));
-            }),
-        )
-        .into_any_element();
-        openbot_page_header("App Store", None, Some(refresh_btn), pal)
+        let trailing_actions = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                openbot_primary_cta_btn(
+                    "appstore-header-submit-miniapp-btn",
+                    tr_str(&lang, "+ 发布小程序", "+ Submit MiniApp"),
+                    pal,
+                )
+                .px(px(11.0))
+                .py(px(4.5))
+                .text_size(px(11.5))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _, _, cx| {
+                        cx.emit(ContentHubEvent::OpenMiniAppPublishStudio {
+                            initial_tab: MiniAppStudioTab::Website,
+                        });
+                    }),
+                ),
+            )
+            .child(
+                openbot_secondary_btn(
+                    "appstore-header-my-submissions-btn",
+                    tr_str(&lang, "我的发布", "My Submissions"),
+                    pal,
+                )
+                .px(px(10.0))
+                .py(px(4.5))
+                .text_size(px(11.5))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _, _, cx| {
+                        cx.emit(ContentHubEvent::OpenMiniAppPublishStudio {
+                            initial_tab: MiniAppStudioTab::MySubmissions,
+                        });
+                    }),
+                ),
+            )
+            .child(
+                openbot_secondary_btn(
+                    "appstore-refresh-btn",
+                    tr_str(&lang, "刷新", "Refresh"),
+                    pal,
+                )
+                .px(px(10.0))
+                .py(px(4.5))
+                .text_size(px(11.5))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _, _, cx| {
+                        cx.emit(ContentHubEvent::RefreshCatalog(ContentHubSection::AppStore));
+                    }),
+                ),
+            )
+            .into_any_element();
+        openbot_page_header("App Store", None, Some(trailing_actions), pal)
     };
 
     let left_nav = div()
@@ -2081,12 +2522,13 @@ fn render_app_store_inner(
                         })
                         .count();
                     let count = match slug {
-                        "installed" => Some(
-                            installed_items.len()
+                        "installed" => Some(total_installed_count + installed_online_count),
+                        "today" => Some(
+                            all_items.len()
                                 + ws.installed_fapp_records.len()
-                                + installed_online_count,
+                                + ws.installed_hosted_records.len()
+                                + ws.available_fapp_catalog().len(),
                         ),
-                        "today" => Some(all_items.len() + ws.installed_fapp_records.len()),
                         _ => None,
                     };
                     openbot_marketplace_nav_item(
@@ -2107,6 +2549,27 @@ fn render_app_store_inner(
                         }),
                     )
                 })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_muted())
+                        .child(tr_str(&lang, "应用类型", "Distribution")),
+                )
+                .child(div().px(px(4.0)).child(render_distribution_filter_pills(
+                    "appstore-standalone",
+                    dist_filter,
+                    pal,
+                    &lang,
+                    cx,
+                ))),
         )
         .child(
             div()

@@ -12,6 +12,7 @@ pub mod commands;
 pub mod context;
 pub mod continuation;
 pub mod memory;
+pub mod miniapp_studio_tools;
 pub mod progress;
 pub mod providers;
 pub mod security;
@@ -28,6 +29,12 @@ pub mod user_providers;
 pub mod watch_runtime;
 pub mod workflow_tools;
 
+pub use miniapp_studio_tools::{
+    HermesAppReviewAiDriver, MINIAPP_STUDIO_TOOL_NAMES, MiniAppPreviewOutcome,
+    MiniAppStudioHostBridge, ReviewQuotaProviderInfo, approved_payload_to_submit_request,
+    execute_miniapp_studio_tool, inspect_review_provider_info, is_miniapp_studio_tool,
+    miniapp_studio_tool_specs, review_consent_session_id,
+};
 pub use progress::{
     HermesPlanStep, HermesPlanStepStatus, extract_command_preview, extract_thought_title,
     human_step_label, is_meaningful_narration, parse_plan_steps_from_tool_result,
@@ -3884,6 +3891,7 @@ pub(crate) struct HermesEngineInner {
     workflow_service: RwLock<Arc<fabushi_harness::FabushiWorkflowService>>,
     workflow_scheduler_started: AtomicBool,
     feed_service: RwLock<Option<Arc<fabushi_harness::feed::FabushiFeedService>>>,
+    miniapp_studio_bridge: RwLock<Option<Arc<dyn MiniAppStudioHostBridge>>>,
 }
 
 #[derive(Clone)]
@@ -4209,6 +4217,7 @@ impl HermesEngine {
             workflow_service: RwLock::new(workflow_service),
             workflow_scheduler_started: AtomicBool::new(false),
             feed_service: RwLock::new(None),
+            miniapp_studio_bridge: RwLock::new(None),
             config,
         });
         let local_transport = Arc::new(LocalBrowserSubagentTransport::new(
@@ -5249,6 +5258,20 @@ impl HermesEngine {
         }
     }
 
+    pub fn miniapp_studio_bridge(&self) -> Option<Arc<dyn MiniAppStudioHostBridge>> {
+        self.inner
+            .miniapp_studio_bridge
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub fn set_miniapp_studio_bridge(&self, bridge: Arc<dyn MiniAppStudioHostBridge>) {
+        if let Ok(mut guard) = self.inner.miniapp_studio_bridge.write() {
+            *guard = Some(bridge);
+        }
+    }
+
     pub fn attach_browser_orchestrator_to_workflows(
         &self,
         orchestrator: Arc<bot_browser::orchestrator::BotBrowserOrchestrator>,
@@ -5924,6 +5947,7 @@ impl HermesEngine {
         ctx.reverse_mcp_bridge = Some(Arc::clone(&self.inner.reverse_mcp_bridge));
         ctx.provider_router = Some(self.resolve_providers(user_id_for_providers.as_deref()));
         ctx.workflow_service = Some(self.workflow_service());
+        ctx.miniapp_studio_bridge = self.miniapp_studio_bridge();
         ctx
     }
 

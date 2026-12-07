@@ -617,7 +617,7 @@ async fn handle_app(
             };
             render_output(opts, data, render_default_text)
         }
-        AppOp::Fapp(fapp_op) => crate::app_commands::execute_fapp_op(opts, fapp_op),
+        AppOp::Fapp(fapp_op) => crate::app_commands::execute_fapp_op(opts, backend, fapp_op).await,
     }
 }
 

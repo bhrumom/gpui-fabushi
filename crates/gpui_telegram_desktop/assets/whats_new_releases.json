@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.11.0",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.11.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "推出统一双轨 Fabushi 官方小程序商店生态：同时支持 Track A「第三方 HTTPS 网站一键封装上架（`hostedUrl`，如 `sarvakosa.com`，自动完成 SSRF 安全巡检并提取标题、图标、OG 与规范来源）」与 Track B「本地 `.fapp` 包与对话式 Bot 共创开发」，并在桌面端 App Store 与 Marketplace 新增「+ 发布小程序」发布工作室弹窗与「我的发布」生命周期管理。",
+            "上线基于用户本地 AI 额度的官方 AI 审核机制（`fabushi.review.v1`）：发布前执行确定性预检与静态安全扫描（SAST），经显式值绑定额度授权（`ApproveOnce`）后调用用户本地已配置的 AI Provider 在零工具隔离环境中输出 6 维度评分卡与可操作修复建议，签发 Ed25519 审核证明，并由服务端独立复验签名、评审标准哈希、反伪装（anti-cloaking）、SSRF 与命名空间规则后自动上架。",
+            "开放 8 个渐进式 Bot 小程序工作室工具（`miniapp_inspect_website` 至 `miniapp_manage_submission`）与全套原生 CLI 命令（`fabushi app inspect-url` / `preflight` / `publish` / `submissions` / `unpublish` / `republish`）：在聊天中直接让 Bot 巡检网址、脚手架生成与热重载本地 `.fapp` 预览、触发本地 AI 审核并上架至官方商店；服务端同步落地 SQLite 迁移 v59（下架/重新上架与多用户举报自动隔离）与本地状态库 v5 草稿持久化。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面强化第三方 `hostedUrl` 与离线 `.fapp` 小程序运行时隔离：第三方目录网页强制 `bridgeInjection: none`（零桥接/零 `#tgWebAppData`/零 FAMAP 脚本注入）、按 `app_id` 隔离 WebView 数据存储与来源白名单导航约束，并提供宿主权威来源信息栏（Origin Chrome Bar）、第三方归属标识与一键举报；同时完整保留 FAMAP v1、空间遮挡快照、WKWebView 焦点交接、Feed 与远程控制等全部既有能力。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched the unified dual-track Fabushi Official App Store ecosystem: supports both Track A third-party HTTPS website packaging (`hostedUrl`, such as `sarvakosa.com`, with SSRF-protected live site inspection and metadata/favicon extraction) and Track B local `.fapp` packages / conversational Bot co-creation, paired with the new Desktop `+ Submit MiniApp` Publishing Studio modal and `My Submissions` lifecycle manager in App Store and Marketplace.",
+            "Introduced the Local User-Quota Official AI Review Bot (`fabushi.review.v1`): runs deterministic preflight and static security scanning (SAST), gates LLM usage behind an explicit value-bound `ApproveOnce` quota consent, executes an isolated zero-tool 6-dimension scorecard review with actionable fix hints on the user's own local AI provider, signs an Ed25519 attestation, and enables instant auto-publishing after independent deterministic server verification (signature, rubric freshness, anti-cloaking, SSRF, namespace, and trust-tier checks).",
+            "Added 8 progressive Bot MiniApp Studio tools (`miniapp_inspect_website` through `miniapp_manage_submission`) and native CLI publishing commands (`fabushi app inspect-url|preflight|publish|submissions|unpublish|republish`), plus server SQLite migration v59 (`/api/v1/fabushi/apps/submissions*`, unpublish/republish, and distinct-reporter abuse quarantine) and harness SQLite v5 submission draft storage."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Hardened standalone `hostedUrl` and offline `.fapp` WebView isolation across docked right-sidebar tabs and floating chat windows: enforces `bridgeInjection: none` (zero host proxy, `#tgWebAppData`, or FAMAP relay injection) for third-party directory websites, per-`app_id` isolated WebView storage, navigation origin allowlists, and a host-authoritative Origin Chrome Bar with third-party attribution and reporting, while preserving FAMAP v1, spatial occlusion freeze-frames, WKWebView focus handoff, Feed, and Remote Control Pro."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.10.1",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.10.1",

@@ -234,6 +234,121 @@ pub struct CompatConfig {
     pub peer_types: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppDistributionKind {
+    #[default]
+    FappBundle,
+    HostedUrl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum HostedWebOwnershipMode {
+    #[default]
+    ThirdPartyDirectory,
+    VerifiedDomainOwner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum HostedWebBridgeMode {
+    #[default]
+    None,
+    CompatReadOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostedWebEmbeddability {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_frame_options: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csp_frame_ancestors: Option<String>,
+    #[serde(default = "default_true", alias = "prefersNativeWebView")]
+    pub prefers_native_webview: bool,
+    #[serde(default = "default_true")]
+    pub viewport_responsive: bool,
+}
+
+impl Default for HostedWebEmbeddability {
+    fn default() -> Self {
+        Self {
+            x_frame_options: None,
+            csp_frame_ancestors: None,
+            prefers_native_webview: true,
+            viewport_responsive: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HostedWebAppSpec {
+    pub launch_url: String,
+    pub canonical_origin: String,
+    #[serde(default)]
+    pub allowed_nav_origins: Vec<String>,
+    #[serde(default)]
+    pub ownership_mode: HostedWebOwnershipMode,
+    #[serde(default)]
+    pub attribution_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwa_manifest_url: Option<String>,
+    #[serde(default)]
+    pub embeddability: HostedWebEmbeddability,
+    #[serde(default)]
+    pub bridge_injection: HostedWebBridgeMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppSourceTrack {
+    ThirdPartyUrl,
+    BotCoCreated,
+    #[default]
+    SdkUploaded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppReviewBadgeSpec {
+    pub rubric_version: String,
+    pub overall_score: u8,
+    pub reviewed_at: String,
+    #[serde(default)]
+    pub reviewer_model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStoreListingSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagline: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_disclosure: Option<String>,
+    #[serde(default)]
+    pub source_track: AppSourceTrack,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_badge: Option<AppReviewBadgeSpec>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FabushiAppManifest {
@@ -257,13 +372,22 @@ pub struct FabushiAppManifest {
     pub platforms: Vec<Platform>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub i18n: BTreeMap<String, AppLocalization>,
+    #[serde(default)]
     pub entry: AppEntry,
+    #[serde(default)]
     pub capabilities: AppCapabilities,
+    #[serde(default)]
     pub network: AppNetworkPolicy,
     #[serde(default)]
     pub contributions: AppContributions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<CompatConfig>,
+    #[serde(default)]
+    pub distribution_kind: AppDistributionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_web: Option<HostedWebAppSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<AppStoreListingSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -432,6 +556,68 @@ fn is_valid_allow_host(raw: &str, allow_localhost: bool) -> bool {
     })
 }
 
+fn has_control_or_bidi(raw: &str) -> bool {
+    raw.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    })
+}
+
+/// Extracts the canonical `https://<host>[:port]` origin from a public HTTPS URL without credentials.
+pub fn extract_public_https_origin(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 2048 || raw != raw.trim() || has_control_or_bidi(raw) {
+        return None;
+    }
+    let rest = raw.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('[')
+        || authority.contains(']')
+        || authority.bytes().any(|b| b <= 0x20 || !b.is_ascii())
+    {
+        return None;
+    }
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port: u16 = p.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (h, Some(port))
+        }
+        None => (authority, None),
+    };
+    if !is_valid_allow_host(host, false) {
+        return None;
+    }
+    let host_lower = host.to_ascii_lowercase();
+    match port_opt {
+        Some(port) if port != 443 => Some(format!("https://{host_lower}:{port}")),
+        _ => Some(format!("https://{host_lower}")),
+    }
+}
+
+pub fn is_public_https_url(raw: &str) -> bool {
+    extract_public_https_origin(raw).is_some()
+}
+
+pub fn is_valid_public_https_origin(raw: &str) -> bool {
+    let Some(canonical) = extract_public_https_origin(raw) else {
+        return false;
+    };
+    raw == canonical
+}
+
 /// Validates a `FabushiAppManifest` against the locked `fabushi.app/v1` schema rules.
 pub fn validate_manifest(m: &FabushiAppManifest) -> Result<(), Vec<String>> {
     let mut errs = Vec::new();
@@ -489,6 +675,99 @@ pub fn validate_manifest(m: &FabushiAppManifest) -> Result<(), Vec<String>> {
                 "invalid slashCommand '{}' (expected optional '/' followed by [a-z0-9_-])",
                 cmd.command
             ));
+        }
+    }
+    if m.distribution_kind == AppDistributionKind::HostedUrl {
+        match &m.hosted_web {
+            None => errs.push(
+                "hostedWeb is required when distributionKind is 'hostedUrl'".to_string(),
+            ),
+            Some(hw) => {
+                let launch_origin = extract_public_https_origin(&hw.launch_url);
+                if launch_origin.is_none() {
+                    errs.push(format!(
+                        "hostedWeb.launchUrl '{}' must be a public https:// URL without credentials",
+                        hw.launch_url
+                    ));
+                }
+                if !is_valid_public_https_origin(&hw.canonical_origin) {
+                    errs.push(format!(
+                        "hostedWeb.canonicalOrigin '{}' must be a canonical public https:// origin",
+                        hw.canonical_origin
+                    ));
+                } else if let Some(ref expected) = launch_origin {
+                    if expected != &hw.canonical_origin {
+                        errs.push(format!(
+                            "hostedWeb.canonicalOrigin '{}' does not match launchUrl origin '{}'",
+                            hw.canonical_origin, expected
+                        ));
+                    }
+                }
+                if hw.allowed_nav_origins.is_empty() {
+                    errs.push(
+                        "hostedWeb.allowedNavOrigins must include at least one public https:// origin"
+                            .to_string(),
+                    );
+                } else {
+                    for orig in &hw.allowed_nav_origins {
+                        if !is_valid_public_https_origin(orig) {
+                            errs.push(format!(
+                                "invalid hostedWeb.allowedNavOrigins entry '{orig}'"
+                            ));
+                        }
+                    }
+                }
+                for (field, opt_url) in [
+                    ("iconUrl", &hw.icon_url),
+                    ("coverImageUrl", &hw.cover_image_url),
+                    ("pwaManifestUrl", &hw.pwa_manifest_url),
+                ] {
+                    if let Some(u) = opt_url {
+                        if !is_public_https_url(u) {
+                            errs.push(format!(
+                                "hostedWeb.{field} '{u}' must be a public https:// URL"
+                            ));
+                        }
+                    }
+                }
+                if hw.ownership_mode == HostedWebOwnershipMode::ThirdPartyDirectory {
+                    if hw.bridge_injection != HostedWebBridgeMode::None {
+                        errs.push(
+                            "thirdPartyDirectory hostedUrl apps must set bridgeInjection to 'none'"
+                                .to_string(),
+                        );
+                    }
+                    if !m.capabilities.required.is_empty() || !m.capabilities.optional.is_empty() {
+                        errs.push(
+                            "thirdPartyDirectory hostedUrl apps cannot declare required or optional capabilities"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref listing) = m.listing {
+        if let Some(ref tagline) = listing.tagline {
+            if tagline.chars().count() > 160 {
+                errs.push("listing.tagline must be at most 160 characters".to_string());
+            }
+        }
+        if listing.tags.len() > 8 {
+            errs.push("listing.tags must contain at most 8 tags".to_string());
+        }
+        for tag in &listing.tags {
+            if tag.trim().is_empty() || tag.chars().count() > 40 {
+                errs.push(format!("invalid listing tag '{tag}'"));
+            }
+        }
+        if let Some(ref badge) = listing.review_badge {
+            if badge.rubric_version.trim().is_empty()
+                || badge.overall_score > 100
+                || badge.reviewed_at.trim().is_empty()
+            {
+                errs.push("invalid listing.reviewBadge metadata".to_string());
+            }
         }
     }
     if errs.is_empty() {
@@ -618,6 +897,9 @@ impl ManifestBuilder {
                 network: AppNetworkPolicy::default(),
                 contributions: AppContributions::default(),
                 compat: None,
+                distribution_kind: AppDistributionKind::FappBundle,
+                hosted_web: None,
+                listing: None,
             },
         }
     }
@@ -645,6 +927,22 @@ impl ManifestBuilder {
 
     pub fn trust_tier(mut self, tier: TrustTier) -> Self {
         self.inner.trust_tier = tier;
+        self
+    }
+
+    pub fn distribution_kind(mut self, kind: AppDistributionKind) -> Self {
+        self.inner.distribution_kind = kind;
+        self
+    }
+
+    pub fn hosted_web(mut self, hosted_web: HostedWebAppSpec) -> Self {
+        self.inner.distribution_kind = AppDistributionKind::HostedUrl;
+        self.inner.hosted_web = Some(hosted_web);
+        self
+    }
+
+    pub fn listing(mut self, listing: AppStoreListingSpec) -> Self {
+        self.inner.listing = Some(listing);
         self
     }
 
@@ -701,3 +999,77 @@ impl ManifestBuilder {
         Ok(self.inner)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_url_manifest_validates_and_enforces_third_party_isolation() {
+        let valid = ManifestBuilder::new(
+            "web.thirdparty.com.sarvakosa",
+            "sarvakosa-com",
+            "Sarvakosa",
+            "1.0.0",
+        )
+        .description("Buddhist reference dictionary")
+        .category("reference")
+        .trust_tier(TrustTier::Community)
+        .hosted_web(HostedWebAppSpec {
+            launch_url: "https://sarvakosa.com/".to_string(),
+            canonical_origin: "https://sarvakosa.com".to_string(),
+            allowed_nav_origins: vec!["https://sarvakosa.com".to_string()],
+            ownership_mode: HostedWebOwnershipMode::ThirdPartyDirectory,
+            attribution_text:
+                "Third-party website hosted at sarvakosa.com — not affiliated with Fabushi"
+                    .to_string(),
+            icon_url: Some("https://sarvakosa.com/apple-touch-icon.png".to_string()),
+            cover_image_url: None,
+            theme_color: Some("#111827".to_string()),
+            pwa_manifest_url: Some("https://sarvakosa.com/manifest.json".to_string()),
+            embeddability: HostedWebEmbeddability::default(),
+            bridge_injection: HostedWebBridgeMode::None,
+        })
+        .listing(AppStoreListingSpec {
+            tagline: Some("Open Buddhist lexicon".to_string()),
+            tags: vec!["reference".to_string(), "dictionary".to_string()],
+            screenshots: Vec::new(),
+            release_notes: None,
+            privacy_disclosure: Some("No user data shared.".to_string()),
+            source_track: AppSourceTrack::ThirdPartyUrl,
+            review_badge: Some(AppReviewBadgeSpec {
+                rubric_version: "fabushi.review.v1".to_string(),
+                overall_score: 92,
+                reviewed_at: "2026-12-06T18:00:00Z".to_string(),
+                reviewer_model: "claude-sonnet-4".to_string(),
+            }),
+        })
+        .build_validated()
+        .expect("valid hostedUrl manifest");
+
+        let wire = serde_json::to_value(&valid).expect("serialize");
+        assert_eq!(wire["distributionKind"], "hostedUrl");
+        assert_eq!(wire["hostedWeb"]["bridgeInjection"], "none");
+        assert_eq!(wire["hostedWeb"]["embeddability"]["prefersNativeWebview"], true);
+        let roundtrip: FabushiAppManifest = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(roundtrip, valid);
+
+        // ThirdPartyDirectory must reject bridgeInjection != none and any host capabilities.
+        let mut escalated = valid.clone();
+        escalated.hosted_web.as_mut().unwrap().bridge_injection =
+            HostedWebBridgeMode::CompatReadOnly;
+        escalated.capabilities.required.push("identity.read".to_string());
+        let errs = validate_manifest(&escalated).expect_err("must reject third-party escalation");
+        assert!(errs.iter().any(|e| e.contains("bridgeInjection")));
+        assert!(errs.iter().any(|e| e.contains("capabilities")));
+
+        // Must reject non-HTTPS, credentialed, or private/loopback URLs.
+        let mut bad_url = valid.clone();
+        bad_url.hosted_web.as_mut().unwrap().launch_url =
+            "https://user:pass@127.0.0.1/".to_string();
+        bad_url.hosted_web.as_mut().unwrap().canonical_origin =
+            "http://169.254.169.254".to_string();
+        assert!(validate_manifest(&bad_url).is_err());
+    }
+}
+

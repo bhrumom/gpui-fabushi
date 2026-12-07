@@ -1,0 +1,528 @@
+//! Canonical Wire Contracts for Fabushi Dual-Track App Store Submissions,
+//! Deterministic Stage-1 Preflight Reports, and Local User-Quota Official AI Review Attestations.
+//!
+//! All types use `#[serde(rename_all = "camelCase")]` and align 1:1 with
+//! `fabushi_harness::apps::{preflight, reviewer, submission}` and `/api/v1/fabushi/apps/*`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::miniapp_package_contracts::{
+    AppDistributionKind, AppSourceTrack, AppTrustTier, FabushiAppManifestV1,
+};
+
+// ---------------------------------------------------------------------------
+// Stage-1 Deterministic Preflight Wire DTOs
+// ---------------------------------------------------------------------------
+
+/// Severity level for a Stage-1 deterministic preflight finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreflightFindingSeverityDto {
+    Blocker,
+    Warning,
+    Info,
+}
+
+impl PreflightFindingSeverityDto {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocker => "blocker",
+            Self::Warning => "warning",
+            Self::Info => "info",
+        }
+    }
+}
+
+/// Individual static analysis or manifest check finding produced by Stage-1 preflight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightFindingDto {
+    pub code: String,
+    pub severity: PreflightFindingSeverityDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_hint: Option<String>,
+}
+
+/// Deterministic Stage-1 preflight report exchanged between Client/CLI and Server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightReportDto {
+    pub passed: bool,
+    #[serde(default)]
+    pub distribution_kind: AppDistributionKind,
+    pub content_sha256: String,
+    pub report_hash: String,
+    #[serde(default)]
+    pub blockers: Vec<PreflightFindingDto>,
+    #[serde(default)]
+    pub warnings: Vec<PreflightFindingDto>,
+    #[serde(default)]
+    pub inspected_files: Vec<String>,
+    #[serde(default)]
+    pub estimated_input_tokens: u32,
+    #[serde(default)]
+    pub estimated_output_tokens: u32,
+    #[serde(default)]
+    pub summary: String,
+}
+
+// ---------------------------------------------------------------------------
+// Stage-2 Local Official AI Review & Signed Attestation Wire DTOs
+// ---------------------------------------------------------------------------
+
+/// Decision rendered by the Official AI Reviewer Bot after deterministic guardrail checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReviewDecisionDto {
+    Approve,
+    #[serde(alias = "changes_requested")]
+    ChangesRequested,
+    Reject,
+}
+
+impl ReviewDecisionDto {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::ChangesRequested => "changesRequested",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+/// Six-dimension 0..=100 scores evaluated by the Official AI Reviewer rubric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDimensionScoresDto {
+    pub security_malware: u8,
+    pub privacy_permissions: u8,
+    pub content_legal_safety: u8,
+    pub functionality_renderability: u8,
+    pub metadata_store_quality: u8,
+    pub url_web_safety: u8,
+}
+
+/// Structured blocking issue or warning raised during Stage-2 AI review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewIssueDto {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub dimension: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_hint: Option<String>,
+}
+
+/// Full structured verdict produced by the isolated Official AI Reviewer turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewVerdictDto {
+    pub decision: ReviewDecisionDto,
+    pub rubric_version: String,
+    pub content_sha256: String,
+    pub dimensions: ReviewDimensionScoresDto,
+    pub overall_score: u8,
+    #[serde(default)]
+    pub blocking_issues: Vec<ReviewIssueDto>,
+    #[serde(default)]
+    pub warnings: Vec<ReviewIssueDto>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub fix_hints: Vec<String>,
+}
+
+/// Token usage recorded for the user-quota local AI review turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewTokenUsageDto {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+}
+
+/// Ed25519-signed attestation proving a submission passed the pinned local official AI review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalAiReviewAttestationDto {
+    pub rubric_version: String,
+    pub rubric_prompt_sha256: String,
+    pub content_sha256: String,
+    pub provider_name: String,
+    pub model_id: String,
+    #[serde(default)]
+    pub token_usage: ReviewTokenUsageDto,
+    pub stage1_report_hash: String,
+    pub verdict: ReviewVerdictDto,
+    pub reviewed_at: String,
+    pub client_version: String,
+    pub publisher_public_key_hex: String,
+    pub attestation_signature_hex: String,
+}
+
+// ---------------------------------------------------------------------------
+// Store Submission, Management & Abuse Governance HTTP DTOs
+// ---------------------------------------------------------------------------
+
+/// Request body for `POST /api/v1/fabushi/apps/submissions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitStoreAppRequest {
+    #[serde(default)]
+    pub distribution_kind: AppDistributionKind,
+    pub manifest: FabushiAppManifestV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fapp_package_base64: Option<String>,
+    pub preflight_report: PreflightReportDto,
+    pub review_attestation: LocalAiReviewAttestationDto,
+    #[serde(default)]
+    pub source_track: AppSourceTrack,
+}
+
+/// Response body for `POST /api/v1/fabushi/apps/submissions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitStoreAppResponse {
+    pub app_id: String,
+    pub slug: String,
+    pub version: String,
+    #[serde(default)]
+    pub distribution_kind: AppDistributionKind,
+    pub status: String,
+    #[serde(default)]
+    pub trust_tier: AppTrustTier,
+    pub content_sha256: String,
+    pub review_score: u8,
+    pub rubric_version: String,
+    pub deep_link: String,
+    pub audit_id: String,
+    pub published_at: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Single publisher submission entry returned by `GET /api/v1/fabushi/apps/submissions/mine`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyAppSubmissionItemDto {
+    pub app_id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub version: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub distribution_kind: AppDistributionKind,
+    #[serde(default)]
+    pub trust_tier: AppTrustTier,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rubric_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_summary: Option<String>,
+    #[serde(default)]
+    pub install_count: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Response body for `GET /api/v1/fabushi/apps/submissions/mine`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MyAppSubmissionsResponse {
+    #[serde(default)]
+    pub items: Vec<MyAppSubmissionItemDto>,
+}
+
+/// Request body for `POST /api/v1/fabushi/apps/{app_id}/unpublish` (and optional status changes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ManageSubmissionStatusRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Response body for `POST /api/v1/fabushi/apps/{app_id}/{unpublish,republish}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManageSubmissionStatusResponse {
+    pub app_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Request body for `POST /api/v1/fabushi/apps/{app_id}/report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportAppRequest {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Response body for `POST /api/v1/fabushi/apps/{app_id}/report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportAppResponse {
+    pub app_id: String,
+    pub reported: bool,
+    pub quarantined: bool,
+    pub report_count: u32,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::miniapp_package_contracts::{
+        HostedWebAppSpec, HostedWebBridgeMode, HostedWebEmbeddability, HostedWebOwnershipMode,
+    };
+
+    #[test]
+    fn submission_and_attestation_wire_dtos_roundtrip_camel_case() {
+        let preflight = PreflightReportDto {
+            passed: true,
+            distribution_kind: AppDistributionKind::HostedUrl,
+            content_sha256: "a".repeat(64),
+            report_hash: "b".repeat(64),
+            blockers: Vec::new(),
+            warnings: vec![PreflightFindingDto {
+                code: "X_FRAME_SAMEORIGIN".to_string(),
+                severity: PreflightFindingSeverityDto::Warning,
+                path: Some("hostedWeb.embeddability".to_string()),
+                message: "Site sets X-Frame-Options: SAMEORIGIN; native WebView preferred."
+                    .to_string(),
+                fix_hint: None,
+            }],
+            inspected_files: vec!["https://sarvakosa.com/".to_string()],
+            estimated_input_tokens: 1800,
+            estimated_output_tokens: 450,
+            summary: "Preflight passed with 0 blockers and 1 warning.".to_string(),
+        };
+
+        let verdict = ReviewVerdictDto {
+            decision: ReviewDecisionDto::Approve,
+            rubric_version: "fabushi.review.v1".to_string(),
+            content_sha256: "a".repeat(64),
+            dimensions: ReviewDimensionScoresDto {
+                security_malware: 95,
+                privacy_permissions: 100,
+                content_legal_safety: 94,
+                functionality_renderability: 90,
+                metadata_store_quality: 88,
+                url_web_safety: 96,
+            },
+            overall_score: 94,
+            blocking_issues: Vec::new(),
+            warnings: vec![ReviewIssueDto {
+                code: "EMBED_HEADER".to_string(),
+                dimension: "urlWebSafety".to_string(),
+                severity: "warning".to_string(),
+                path: None,
+                message: "Native WebView recommended for SAMEORIGIN.".to_string(),
+                fix_hint: None,
+            }],
+            summary: "Safe public HTTPS reference site with zero bridge injection.".to_string(),
+            fix_hints: Vec::new(),
+        };
+
+        let attestation = LocalAiReviewAttestationDto {
+            rubric_version: "fabushi.review.v1".to_string(),
+            rubric_prompt_sha256: "c".repeat(64),
+            content_sha256: "a".repeat(64),
+            provider_name: "anthropic".to_string(),
+            model_id: "claude-sonnet-4".to_string(),
+            token_usage: ReviewTokenUsageDto {
+                input_tokens: 1750,
+                output_tokens: 390,
+                total_tokens: 2140,
+            },
+            stage1_report_hash: "b".repeat(64),
+            verdict,
+            reviewed_at: "2026-12-06T18:10:00Z".to_string(),
+            client_version: "2.8.0".to_string(),
+            publisher_public_key_hex: "d".repeat(64),
+            attestation_signature_hex: "e".repeat(128),
+        };
+
+        let req = SubmitStoreAppRequest {
+            distribution_kind: AppDistributionKind::HostedUrl,
+            manifest: FabushiAppManifestV1 {
+                id: "web.thirdparty.com.sarvakosa".to_string(),
+                slug: "sarvakosa-com".to_string(),
+                name: "Sarvakosa".to_string(),
+                version: "1.0.0".to_string(),
+                description: "Reference Buddhist dictionary".to_string(),
+                distribution_kind: AppDistributionKind::HostedUrl,
+                hosted_web: Some(HostedWebAppSpec {
+                    launch_url: "https://sarvakosa.com/".to_string(),
+                    canonical_origin: "https://sarvakosa.com".to_string(),
+                    allowed_nav_origins: vec!["https://sarvakosa.com".to_string()],
+                    ownership_mode: HostedWebOwnershipMode::ThirdPartyDirectory,
+                    attribution_text: "Third-party website hosted at sarvakosa.com".to_string(),
+                    icon_url: Some("https://sarvakosa.com/icon.png".to_string()),
+                    cover_image_url: None,
+                    theme_color: Some("#111827".to_string()),
+                    pwa_manifest_url: None,
+                    embeddability: HostedWebEmbeddability::default(),
+                    bridge_injection: HostedWebBridgeMode::None,
+                }),
+                ..FabushiAppManifestV1::default()
+            },
+            fapp_package_base64: None,
+            preflight_report: preflight,
+            review_attestation: attestation,
+            source_track: AppSourceTrack::ThirdPartyUrl,
+        };
+
+        let wire = serde_json::to_value(&req).expect("serialize submit req");
+        assert_eq!(wire["distributionKind"], "hostedUrl");
+        assert_eq!(wire["sourceTrack"], "thirdPartyUrl");
+        assert!(wire.get("fappPackageBase64").is_none());
+        assert_eq!(wire["preflightReport"]["passed"], true);
+        assert_eq!(wire["preflightReport"]["warnings"][0]["severity"], "warning");
+        assert_eq!(wire["preflightReport"]["inspectedFiles"][0], "https://sarvakosa.com/");
+        assert_eq!(wire["reviewAttestation"]["verdict"]["decision"], "approve");
+        assert_eq!(
+            wire["reviewAttestation"]["verdict"]["dimensions"]["securityMalware"],
+            95
+        );
+        assert_eq!(wire["reviewAttestation"]["tokenUsage"]["totalTokens"], 2140);
+
+        let decoded: SubmitStoreAppRequest =
+            serde_json::from_value(wire).expect("deserialize submit req");
+        assert_eq!(decoded, req);
+
+        // Snake-case alias tolerance on ReviewDecisionDto::ChangesRequested.
+        let alias_dec: ReviewDecisionDto =
+            serde_json::from_str("\"changes_requested\"").expect("alias");
+        assert_eq!(alias_dec, ReviewDecisionDto::ChangesRequested);
+        assert_eq!(
+            serde_json::to_string(&ReviewDecisionDto::ChangesRequested).unwrap(),
+            "\"changesRequested\""
+        );
+    }
+
+    #[test]
+    fn submission_management_and_report_dtos_roundtrip() {
+        let submit_resp = SubmitStoreAppResponse {
+            app_id: "web.thirdparty.com.sarvakosa".to_string(),
+            slug: "sarvakosa-com".to_string(),
+            version: "1.0.0".to_string(),
+            distribution_kind: AppDistributionKind::HostedUrl,
+            status: "published".to_string(),
+            trust_tier: AppTrustTier::Community,
+            content_sha256: "a".repeat(64),
+            review_score: 94,
+            rubric_version: "fabushi.review.v1".to_string(),
+            deep_link: "fabushi://apps/sarvakosa-com".to_string(),
+            audit_id: "audit-1".to_string(),
+            published_at: "2026-12-06T18:12:00Z".to_string(),
+            message: "Published to Fabushi App Store".to_string(),
+        };
+        let encoded = serde_json::to_string(&submit_resp).unwrap();
+        assert!(encoded.contains("\"deepLink\":\"fabushi://apps/sarvakosa-com\""));
+        assert_eq!(
+            serde_json::from_str::<SubmitStoreAppResponse>(&encoded).unwrap(),
+            submit_resp
+        );
+
+        let mine = MyAppSubmissionsResponse {
+            items: vec![MyAppSubmissionItemDto {
+                app_id: "web.thirdparty.com.sarvakosa".to_string(),
+                slug: "sarvakosa-com".to_string(),
+                name: "Sarvakosa".to_string(),
+                description: "Dictionary".to_string(),
+                version: "1.0.0".to_string(),
+                category: "reference".to_string(),
+                distribution_kind: AppDistributionKind::HostedUrl,
+                trust_tier: AppTrustTier::Community,
+                status: "published".to_string(),
+                launch_url: Some("https://sarvakosa.com/".to_string()),
+                icon_url: None,
+                review_score: Some(94),
+                rubric_version: Some("fabushi.review.v1".to_string()),
+                review_summary: Some("Passed".to_string()),
+                install_count: 12,
+                created_at: "2026-12-06T18:12:00Z".to_string(),
+                updated_at: "2026-12-06T18:12:00Z".to_string(),
+            }],
+        };
+        let mine_json = serde_json::to_string(&mine).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MyAppSubmissionsResponse>(&mine_json).unwrap(),
+            mine
+        );
+
+        let manage_req = ManageSubmissionStatusRequest {
+            reason: Some("Maintainer pause".to_string()),
+        };
+        assert_eq!(
+            serde_json::from_str::<ManageSubmissionStatusRequest>(
+                &serde_json::to_string(&manage_req).unwrap()
+            )
+            .unwrap(),
+            manage_req
+        );
+
+        let manage_resp = ManageSubmissionStatusResponse {
+            app_id: "web.thirdparty.com.sarvakosa".to_string(),
+            status: "unpublished".to_string(),
+            message: "Unpublished".to_string(),
+        };
+        assert_eq!(
+            serde_json::from_str::<ManageSubmissionStatusResponse>(
+                &serde_json::to_string(&manage_resp).unwrap()
+            )
+            .unwrap(),
+            manage_resp
+        );
+
+        let report_req = ReportAppRequest {
+            reason: "phishing".to_string(),
+            detail: Some("Suspicious redirect".to_string()),
+        };
+        assert_eq!(
+            serde_json::from_str::<ReportAppRequest>(&serde_json::to_string(&report_req).unwrap())
+                .unwrap(),
+            report_req
+        );
+
+        let report_resp = ReportAppResponse {
+            app_id: "web.thirdparty.com.sarvakosa".to_string(),
+            reported: true,
+            quarantined: false,
+            report_count: 1,
+            message: "Report recorded".to_string(),
+        };
+        assert_eq!(
+            serde_json::from_str::<ReportAppResponse>(
+                &serde_json::to_string(&report_resp).unwrap()
+            )
+            .unwrap(),
+            report_resp
+        );
+    }
+}

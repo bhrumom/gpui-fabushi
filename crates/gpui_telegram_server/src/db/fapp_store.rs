@@ -4,6 +4,7 @@
 //! - `fapp_user_sync_kv` / `fapp_user_sync_meta`: per-user per-app `storage.sync` LWW KV
 //!   with 1:1 CloudStorage quotas (1024 active keys, 128B key, 4096B value, 5 MiB total)
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
@@ -17,11 +18,16 @@ use fabushi_miniapp::flagship_fapp::{
 };
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::miniapp_package_contracts::{
-    AppSyncDeltaBatch, AppSyncEntry, AppTrustTier, FabushiAppManifestV1,
-    InstalledAppDesiredState, InstalledAppsStateResponse, UpsertInstalledAppsRequest,
+    AppDistributionKind, AppSourceTrack, AppSyncDeltaBatch, AppSyncEntry, AppTrustTier,
+    FabushiAppManifestV1, InstalledAppDesiredState, InstalledAppsStateResponse,
+    UpsertInstalledAppsRequest,
+};
+use gpui_telegram_proto::miniapp_submission_contracts::{
+    LocalAiReviewAttestationDto, MyAppSubmissionItemDto,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::db::ServerDatabase;
 
@@ -33,6 +39,19 @@ pub const MAX_SYNC_ENTRIES_PER_BATCH: usize = 2048;
 pub const SYNC_STORAGE_MAX_TOTAL_ROWS: usize = SYNC_STORAGE_MAX_KEYS * 4;
 /// Deterministic RFC3339 seed timestamp (`2026-12-06T00:00:00Z`) for the built-in flagship `.fapp`.
 pub const FLAGSHIP_SEED_PUBLISHED_AT_MS: i64 = 1_796_515_200_000;
+
+/// Canonical app store listing status values stored in `fapp_packages.status`.
+pub const APP_STATUS_PUBLISHED: &str = "published";
+pub const APP_STATUS_PENDING_ADMIN_REVIEW: &str = "pending_admin_review";
+pub const APP_STATUS_UNPUBLISHED: &str = "unpublished";
+pub const APP_STATUS_QUARANTINED: &str = "quarantined";
+
+/// Daily per-user submission quotas (non-admins; admins are exempt).
+pub const MAX_DAILY_NEW_APP_SUBMISSIONS: u32 = 5;
+pub const MAX_DAILY_UPDATE_SUBMISSIONS: u32 = 20;
+
+/// Number of distinct reporters required to automatically quarantine an app.
+pub const AUTO_QUARANTINE_REPORT_THRESHOLD: u32 = 5;
 
 /// Additive SQLite migration v54 creating `.fapp` package, desired-state, and sync KV tables.
 pub const MIGRATION_V54_FAPP_APPS: &str = r#"
@@ -108,6 +127,67 @@ CREATE TABLE IF NOT EXISTS fapp_user_sync_meta (
 ) STRICT;
 "#;
 
+/// Additive SQLite migration v59 extending `fapp_packages` for dual-track (`hostedUrl` + `fappBundle`)
+/// submissions and adding immutable review audit and abuse report tables.
+pub const MIGRATION_V59_FAPP_STORE_SUBMISSIONS: &str = r#"
+ALTER TABLE fapp_packages ADD COLUMN distribution_kind TEXT NOT NULL DEFAULT 'fappBundle';
+ALTER TABLE fapp_packages ADD COLUMN launch_url TEXT;
+ALTER TABLE fapp_packages ADD COLUMN canonical_origin TEXT;
+ALTER TABLE fapp_packages ADD COLUMN status TEXT NOT NULL DEFAULT 'published';
+ALTER TABLE fapp_packages ADD COLUMN source_track TEXT NOT NULL DEFAULT 'sdkUploaded';
+ALTER TABLE fapp_packages ADD COLUMN review_attestation_json TEXT;
+ALTER TABLE fapp_packages ADD COLUMN review_score INTEGER;
+ALTER TABLE fapp_packages ADD COLUMN rubric_version TEXT;
+ALTER TABLE fapp_packages ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_fapp_packages_status_dist
+    ON fapp_packages(status, distribution_kind);
+CREATE INDEX IF NOT EXISTS idx_fapp_packages_canonical_origin
+    ON fapp_packages(canonical_origin);
+CREATE INDEX IF NOT EXISTS idx_fapp_packages_publisher_user
+    ON fapp_packages(publisher_user_id);
+
+CREATE TABLE IF NOT EXISTS fapp_review_audits (
+    audit_id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    publisher_user_id INTEGER NOT NULL,
+    distribution_kind TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    rubric_version TEXT NOT NULL,
+    rubric_prompt_sha256 TEXT NOT NULL,
+    provider_name TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    overall_score INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    verdict_json TEXT NOT NULL,
+    attestation_json TEXT NOT NULL,
+    server_outcome TEXT NOT NULL,
+    created_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_fapp_review_audits_app
+    ON fapp_review_audits(app_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_fapp_review_audits_publisher
+    ON fapp_review_audits(publisher_user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS fapp_abuse_reports (
+    report_id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL,
+    reporter_user_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    detail TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (app_id, reporter_user_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_fapp_abuse_reports_app
+    ON fapp_abuse_reports(app_id, created_at DESC);
+"#;
+
+const FAPP_PACKAGE_META_COLS: &str = "app_id, version, slug, title, description, category, trust_tier, \
+    sha256, size_bytes, manifest_json, publisher_user_id, published_at_ms, install_count, \
+    distribution_kind, launch_url, canonical_origin, status, source_track, \
+    review_attestation_json, review_score, rubric_version, updated_at";
+
 /// Structured storage error returned by `.fapp` persistence operations.
 #[derive(Debug, Error)]
 pub enum FappStoreError {
@@ -147,6 +227,15 @@ pub struct FappPackageMeta {
     pub publisher_user_id: i64,
     pub published_at_ms: i64,
     pub install_count: u64,
+    pub distribution_kind: AppDistributionKind,
+    pub launch_url: Option<String>,
+    pub canonical_origin: Option<String>,
+    pub status: String,
+    pub source_track: AppSourceTrack,
+    pub review_attestation_json: Option<String>,
+    pub review_score: Option<u8>,
+    pub rubric_version: Option<String>,
+    pub updated_at: String,
 }
 
 /// Package catalog metadata paired with the raw `.fapp` archive bytes.
@@ -156,7 +245,7 @@ pub struct FappPackageBlob {
     pub package_bytes: Vec<u8>,
 }
 
-/// Verified package payload ready to insert into `fapp_packages`.
+/// Verified package payload ready to insert into `fapp_packages` (legacy `/packages` route).
 pub struct NewFappPackage<'a> {
     pub app_id: &'a str,
     pub version: &'a str,
@@ -170,6 +259,66 @@ pub struct NewFappPackage<'a> {
     pub package_bytes: &'a [u8],
     pub publisher_user_id: i64,
     pub published_at_ms: i64,
+}
+
+/// Verified dual-track (`fappBundle` or `hostedUrl`) store submission payload ready to upsert.
+pub struct NewStoreSubmission<'a> {
+    pub app_id: &'a str,
+    pub version: &'a str,
+    pub slug: &'a str,
+    pub title: &'a str,
+    pub description: &'a str,
+    pub category: &'a str,
+    pub trust_tier: AppTrustTier,
+    pub sha256: &'a str,
+    pub manifest_json: &'a str,
+    pub package_bytes: &'a [u8],
+    pub publisher_user_id: i64,
+    pub published_at_ms: i64,
+    pub distribution_kind: AppDistributionKind,
+    pub launch_url: Option<&'a str>,
+    pub canonical_origin: Option<&'a str>,
+    pub status: &'a str,
+    pub source_track: AppSourceTrack,
+    pub review_attestation_json: &'a str,
+    pub review_score: u8,
+    pub rubric_version: &'a str,
+    pub updated_at: &'a str,
+}
+
+/// Immutable server-verified AI review audit row stored in `fapp_review_audits`.
+pub struct NewReviewAudit<'a> {
+    pub app_id: &'a str,
+    pub version: &'a str,
+    pub publisher_user_id: i64,
+    pub distribution_kind: AppDistributionKind,
+    pub content_sha256: &'a str,
+    pub rubric_version: &'a str,
+    pub rubric_prompt_sha256: &'a str,
+    pub provider_name: &'a str,
+    pub model_id: &'a str,
+    pub overall_score: u8,
+    pub decision: &'a str,
+    pub verdict_json: &'a str,
+    pub attestation_json: &'a str,
+    pub server_outcome: &'a str,
+    pub created_at: &'a str,
+}
+
+/// Rolling-window submission counts for daily per-user quota enforcement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UserSubmissionCounts {
+    pub new_apps: u32,
+    pub updates: u32,
+    pub total: u32,
+}
+
+/// Outcome of recording an abuse report in `fapp_abuse_reports`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbuseReportOutcome {
+    pub report_count: u32,
+    pub quarantined: bool,
+    pub already_reported: bool,
 }
 
 struct CachedFlagshipSeed {
@@ -215,14 +364,49 @@ pub(crate) fn parse_trust_tier(raw: &str) -> AppTrustTier {
     }
 }
 
+pub(crate) fn parse_distribution_kind(raw: &str) -> AppDistributionKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hostedurl" | "hosted_url" | "hosted-url" => AppDistributionKind::HostedUrl,
+        _ => AppDistributionKind::FappBundle,
+    }
+}
+
+pub(crate) fn parse_source_track(raw: &str) -> AppSourceTrack {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "thirdpartyurl" | "third_party_url" | "third-party-url" => AppSourceTrack::ThirdPartyUrl,
+        "botcocreated" | "bot_co_created" | "bot-co-created" => AppSourceTrack::BotCoCreated,
+        _ => AppSourceTrack::SdkUploaded,
+    }
+}
+
 pub(crate) fn ms_to_rfc3339(ts_ms: i64) -> String {
     DateTime::<Utc>::from_timestamp_millis(ts_ms)
         .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
         .to_rfc3339()
 }
 
+fn is_valid_app_status(status: &str) -> bool {
+    matches!(
+        status,
+        APP_STATUS_PUBLISHED
+            | APP_STATUS_PENDING_ADMIN_REVIEW
+            | APP_STATUS_UNPUBLISHED
+            | APP_STATUS_QUARANTINED
+    )
+}
+
 fn row_to_package_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<FappPackageMeta> {
     let tier_str: String = row.get(6)?;
+    let published_at_ms: i64 = row.get(11)?;
+    let dist_str: String = row.get(13)?;
+    let source_track_str: String = row.get(17)?;
+    let score_opt: Option<i64> = row.get(19)?;
+    let updated_raw: String = row.get(21)?;
+    let updated_at = if updated_raw.trim().is_empty() {
+        ms_to_rfc3339(published_at_ms)
+    } else {
+        updated_raw
+    };
     Ok(FappPackageMeta {
         app_id: row.get(0)?,
         version: row.get(1)?,
@@ -235,8 +419,17 @@ fn row_to_package_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<FappPackageM
         size_bytes: row.get::<_, i64>(8)?.max(0) as u64,
         manifest_json: row.get(9)?,
         publisher_user_id: row.get(10)?,
-        published_at_ms: row.get(11)?,
+        published_at_ms,
         install_count: row.get::<_, i64>(12)?.max(0) as u64,
+        distribution_kind: parse_distribution_kind(&dist_str),
+        launch_url: row.get(14)?,
+        canonical_origin: row.get(15)?,
+        status: row.get(16)?,
+        source_track: parse_source_track(&source_track_str),
+        review_attestation_json: row.get(18)?,
+        review_score: score_opt.map(|s| s.clamp(0, 100) as u8),
+        rubric_version: row.get(20)?,
+        updated_at,
     })
 }
 
@@ -441,6 +634,7 @@ impl ServerDatabase {
             return Ok(updated);
         }
 
+        let updated_at = ms_to_rfc3339(FLAGSHIP_SEED_PUBLISHED_AT_MS);
         let inserted = self
             .pool
             .with_conn(|conn| {
@@ -449,8 +643,9 @@ impl ServerDatabase {
                         "INSERT OR IGNORE INTO fapp_packages (
                             app_id, version, slug, title, description, category, trust_tier,
                             sha256, size_bytes, manifest_json, package_bytes,
-                            publisher_user_id, published_at_ms, install_count
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, 0)",
+                            publisher_user_id, published_at_ms, install_count,
+                            distribution_kind, status, source_track, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, 0, 'fappBundle', 'published', 'sdkUploaded', ?13)",
                         params![
                             &seed.manifest.id,
                             &seed.manifest.version,
@@ -464,6 +659,7 @@ impl ServerDatabase {
                             &seed.manifest_json,
                             seed.package_bytes.as_slice(),
                             FLAGSHIP_SEED_PUBLISHED_AT_MS,
+                            &updated_at,
                         ],
                     )
                     .map_err(|e| {
@@ -484,6 +680,7 @@ impl ServerDatabase {
     ) -> Result<FappPackageMeta, FappStoreError> {
         let mut outcome: Result<FappPackageMeta, FappStoreError> =
             Err(FappStoreError::Database("transaction did not run".into()));
+        let updated_at = ms_to_rfc3339(input.published_at_ms);
         let db_res = self.pool.with_conn(|conn| {
             let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
                 Ok(tx) => tx,
@@ -543,8 +740,9 @@ impl ServerDatabase {
                 "INSERT INTO fapp_packages (
                     app_id, version, slug, title, description, category, trust_tier,
                     sha256, size_bytes, manifest_json, package_bytes,
-                    publisher_user_id, published_at_ms, install_count
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0)",
+                    publisher_user_id, published_at_ms, install_count,
+                    distribution_kind, status, source_track, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, 'fappBundle', 'published', 'sdkUploaded', ?14)",
                 params![
                     input.app_id,
                     input.version,
@@ -559,6 +757,7 @@ impl ServerDatabase {
                     input.package_bytes,
                     input.publisher_user_id,
                     input.published_at_ms,
+                    &updated_at,
                 ],
             ) {
                 outcome = Err(FappStoreError::from(e));
@@ -583,6 +782,15 @@ impl ServerDatabase {
                 publisher_user_id: input.publisher_user_id,
                 published_at_ms: input.published_at_ms,
                 install_count: 0,
+                distribution_kind: AppDistributionKind::FappBundle,
+                launch_url: None,
+                canonical_origin: None,
+                status: APP_STATUS_PUBLISHED.to_string(),
+                source_track: AppSourceTrack::SdkUploaded,
+                review_attestation_json: None,
+                review_score: None,
+                rubric_version: None,
+                updated_at: updated_at.clone(),
             });
             Ok(())
         });
@@ -592,21 +800,271 @@ impl ServerDatabase {
         outcome
     }
 
-    /// Lists all stored `.fapp` package metadata rows (excluding binary blobs).
+    /// Atomically upserts a server-verified dual-track (`fappBundle` or `hostedUrl`) store
+    /// submission into `fapp_packages`, enforcing ownership, quarantine protection, immutable
+    /// published `.fapp` version safety, and Track A canonical-origin deduplication.
+    pub fn upsert_submission_package(
+        &self,
+        input: &NewStoreSubmission<'_>,
+        caller_is_admin: bool,
+    ) -> Result<FappPackageMeta, FappStoreError> {
+        if !is_valid_app_status(input.status) {
+            return Err(FappStoreError::InvalidArgument(format!(
+                "invalid app status `{}`",
+                input.status
+            )));
+        }
+        if input.distribution_kind == AppDistributionKind::FappBundle && input.package_bytes.is_empty()
+        {
+            return Err(FappStoreError::InvalidArgument(
+                "fappBundle submission must include non-empty package_bytes".to_string(),
+            ));
+        }
+        let normalized_origin = input
+            .canonical_origin
+            .map(|o| o.trim().to_ascii_lowercase())
+            .filter(|o| !o.is_empty());
+        if input.distribution_kind == AppDistributionKind::HostedUrl
+            && (input.launch_url.map(str::trim).unwrap_or("").is_empty()
+                || normalized_origin.is_none())
+        {
+            return Err(FappStoreError::InvalidArgument(
+                "hostedUrl submission must include launch_url and canonical_origin".to_string(),
+            ));
+        }
+
+        let mut outcome: Result<FappPackageMeta, FappStoreError> =
+            Err(FappStoreError::Database("transaction did not run".into()));
+        let db_res = self.pool.with_conn(|conn| {
+            let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    outcome = Err(FappStoreError::from(e));
+                    return Ok(());
+                }
+            };
+
+            // 1. Track A canonical-origin deduplication inside the write transaction.
+            if input.distribution_kind == AppDistributionKind::HostedUrl {
+                if let Some(ref origin) = normalized_origin {
+                    let origin_conflict: Option<(String, i64)> = match tx
+                        .query_row(
+                            "SELECT app_id, publisher_user_id FROM fapp_packages
+                             WHERE distribution_kind = 'hostedUrl'
+                               AND LOWER(canonical_origin) = LOWER(?1)
+                               AND status IN ('published', 'pending_admin_review')
+                             ORDER BY published_at_ms DESC
+                             LIMIT 1",
+                            params![origin],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            outcome = Err(FappStoreError::from(e));
+                            return Ok(());
+                        }
+                    };
+                    if let Some((existing_app_id, existing_owner)) = origin_conflict {
+                        if existing_app_id != input.app_id {
+                            outcome = Err(FappStoreError::Conflict(format!(
+                                "origin `{origin}` is already listed under app `{existing_app_id}`"
+                            )));
+                            return Ok(());
+                        }
+                        if existing_owner != input.publisher_user_id && !caller_is_admin {
+                            outcome = Err(FappStoreError::Conflict(format!(
+                                "origin `{origin}` is already listed by another publisher"
+                            )));
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+
+            // 2. Ownership & quarantine check for existing app_id rows.
+            let existing_owner: Option<i64> = match tx
+                .query_row(
+                    "SELECT publisher_user_id FROM fapp_packages
+                     WHERE app_id = ?1
+                     ORDER BY published_at_ms ASC, id ASC
+                     LIMIT 1",
+                    params![input.app_id],
+                    |row| row.get(0),
+                )
+                .optional()
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    outcome = Err(FappStoreError::from(e));
+                    return Ok(());
+                }
+            };
+            if let Some(owner_uid) = existing_owner {
+                if owner_uid != input.publisher_user_id && !caller_is_admin {
+                    outcome = Err(FappStoreError::Forbidden(format!(
+                        "app `{}` is already owned by another publisher",
+                        input.app_id
+                    )));
+                    return Ok(());
+                }
+                let is_quarantined: bool = match tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM fapp_packages WHERE app_id = ?1 AND status = 'quarantined')",
+                    params![input.app_id],
+                    |row| row.get::<_, i64>(0),
+                ) {
+                    Ok(v) => v != 0,
+                    Err(e) => {
+                        outcome = Err(FappStoreError::from(e));
+                        return Ok(());
+                    }
+                };
+                if is_quarantined && !caller_is_admin {
+                    outcome = Err(FappStoreError::Forbidden(format!(
+                        "app `{}` is quarantined and requires administrator review",
+                        input.app_id
+                    )));
+                    return Ok(());
+                }
+            }
+
+            // 3. Preserve immutability of already-published .fapp binary versions.
+            let existing_version: Option<(String, String, i64)> = match tx
+                .query_row(
+                    "SELECT status, sha256, install_count FROM fapp_packages
+                     WHERE app_id = ?1 AND version = ?2",
+                    params![input.app_id, input.version],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    outcome = Err(FappStoreError::from(e));
+                    return Ok(());
+                }
+            };
+            let preserved_installs = existing_version
+                .as_ref()
+                .map(|(_, _, cnt)| (*cnt).max(0) as u64)
+                .unwrap_or(0);
+            if let Some((cur_status, cur_sha, _)) = existing_version {
+                if input.distribution_kind == AppDistributionKind::FappBundle
+                    && cur_status == APP_STATUS_PUBLISHED
+                    && !cur_sha.eq_ignore_ascii_case(input.sha256)
+                {
+                    outcome = Err(FappStoreError::Conflict(format!(
+                        "published package `{}@{}` is immutable; bump the SemVer version to submit an update",
+                        input.app_id, input.version
+                    )));
+                    return Ok(());
+                }
+            }
+
+            let size_bytes = input.package_bytes.len() as u64;
+            if let Err(e) = tx.execute(
+                "INSERT INTO fapp_packages (
+                    app_id, version, slug, title, description, category, trust_tier,
+                    sha256, size_bytes, manifest_json, package_bytes,
+                    publisher_user_id, published_at_ms, install_count,
+                    distribution_kind, launch_url, canonical_origin, status, source_track,
+                    review_attestation_json, review_score, rubric_version, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                 ON CONFLICT(app_id, version) DO UPDATE SET
+                    slug = excluded.slug,
+                    title = excluded.title,
+                    description = excluded.description,
+                    category = excluded.category,
+                    trust_tier = excluded.trust_tier,
+                    sha256 = excluded.sha256,
+                    size_bytes = excluded.size_bytes,
+                    manifest_json = excluded.manifest_json,
+                    package_bytes = excluded.package_bytes,
+                    distribution_kind = excluded.distribution_kind,
+                    launch_url = excluded.launch_url,
+                    canonical_origin = excluded.canonical_origin,
+                    status = excluded.status,
+                    source_track = excluded.source_track,
+                    review_attestation_json = excluded.review_attestation_json,
+                    review_score = excluded.review_score,
+                    rubric_version = excluded.rubric_version,
+                    updated_at = excluded.updated_at",
+                params![
+                    input.app_id,
+                    input.version,
+                    input.slug,
+                    input.title,
+                    input.description,
+                    input.category,
+                    input.trust_tier.as_str(),
+                    input.sha256,
+                    size_bytes as i64,
+                    input.manifest_json,
+                    input.package_bytes,
+                    input.publisher_user_id,
+                    input.published_at_ms,
+                    input.distribution_kind.as_str(),
+                    input.launch_url,
+                    normalized_origin.as_deref(),
+                    input.status,
+                    input.source_track.as_str(),
+                    input.review_attestation_json,
+                    i64::from(input.review_score),
+                    input.rubric_version,
+                    input.updated_at,
+                ],
+            ) {
+                outcome = Err(FappStoreError::from(e));
+                return Ok(());
+            }
+
+            if let Err(e) = tx.commit() {
+                outcome = Err(FappStoreError::from(e));
+                return Ok(());
+            }
+            outcome = Ok(FappPackageMeta {
+                app_id: input.app_id.to_string(),
+                version: input.version.to_string(),
+                slug: input.slug.to_string(),
+                title: input.title.to_string(),
+                description: input.description.to_string(),
+                category: input.category.to_string(),
+                trust_tier: input.trust_tier,
+                sha256: input.sha256.to_string(),
+                size_bytes,
+                manifest_json: input.manifest_json.to_string(),
+                publisher_user_id: input.publisher_user_id,
+                published_at_ms: input.published_at_ms,
+                install_count: preserved_installs,
+                distribution_kind: input.distribution_kind,
+                launch_url: input.launch_url.map(str::to_string),
+                canonical_origin: normalized_origin.clone(),
+                status: input.status.to_string(),
+                source_track: input.source_track,
+                review_attestation_json: Some(input.review_attestation_json.to_string()),
+                review_score: Some(input.review_score),
+                rubric_version: Some(input.rubric_version.to_string()),
+                updated_at: input.updated_at.to_string(),
+            });
+            Ok(())
+        });
+        if let Err(e) = db_res {
+            return Err(FappStoreError::Database(e.to_string()));
+        }
+        outcome
+    }
+
+    /// Lists all stored `.fapp` / `hostedUrl` package metadata rows (excluding binary blobs).
     pub fn list_fapp_packages_meta(&self) -> Result<Vec<FappPackageMeta>, FappStoreError> {
+        let sql = format!(
+            "SELECT {FAPP_PACKAGE_META_COLS} FROM fapp_packages ORDER BY app_id ASC, published_at_ms DESC"
+        );
         self.pool
             .with_reader(|conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT app_id, version, slug, title, description, category, trust_tier,
-                                sha256, size_bytes, manifest_json, publisher_user_id,
-                                published_at_ms, install_count
-                         FROM fapp_packages
-                         ORDER BY app_id ASC, published_at_ms DESC",
-                    )
-                    .map_err(|e| {
-                        gpui_telegram_core::error::TelegramError::Database(e.to_string())
-                    })?;
+                let mut stmt = conn.prepare(&sql).map_err(|e| {
+                    gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                })?;
                 let rows = stmt
                     .query_map([], row_to_package_meta)
                     .map_err(|e| {
@@ -621,25 +1079,75 @@ impl ServerDatabase {
             .map_err(|e| FappStoreError::Database(e.to_string()))
     }
 
-    /// Lists all published versions' metadata for a single `app_id`.
+    /// Lists published catalog package metadata rows (`status = 'published'`),
+    /// optionally filtered by `distribution_kind`.
+    pub fn list_published_fapp_packages_meta(
+        &self,
+        distribution_kind: Option<AppDistributionKind>,
+    ) -> Result<Vec<FappPackageMeta>, FappStoreError> {
+        self.pool
+            .with_reader(|conn| {
+                let rows = match distribution_kind {
+                    Some(kind) => {
+                        let sql = format!(
+                            "SELECT {FAPP_PACKAGE_META_COLS} FROM fapp_packages \
+                             WHERE status = 'published' AND distribution_kind = ?1 \
+                             ORDER BY app_id ASC, published_at_ms DESC"
+                        );
+                        let mut stmt = conn.prepare(&sql).map_err(|e| {
+                            gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                        })?;
+                        let collected = stmt
+                            .query_map(params![kind.as_str()], row_to_package_meta)
+                            .map_err(|e| {
+                                gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                            })?
+                            .collect::<std::result::Result<Vec<_>, _>>()
+                            .map_err(|e| {
+                                gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                            })?;
+                        collected
+                    }
+                    None => {
+                        let sql = format!(
+                            "SELECT {FAPP_PACKAGE_META_COLS} FROM fapp_packages \
+                             WHERE status = 'published' \
+                             ORDER BY app_id ASC, published_at_ms DESC"
+                        );
+                        let mut stmt = conn.prepare(&sql).map_err(|e| {
+                            gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                        })?;
+                        let collected = stmt
+                            .query_map([], row_to_package_meta)
+                            .map_err(|e| {
+                                gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                            })?
+                            .collect::<std::result::Result<Vec<_>, _>>()
+                            .map_err(|e| {
+                                gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                            })?;
+                        collected
+                    }
+                };
+                Ok(rows)
+            })
+            .map_err(|e| FappStoreError::Database(e.to_string()))
+    }
+
+    /// Lists all versions' metadata for a single `app_id`.
     pub fn list_fapp_package_versions_meta(
         &self,
         app_id: &str,
     ) -> Result<Vec<FappPackageMeta>, FappStoreError> {
+        let sql = format!(
+            "SELECT {FAPP_PACKAGE_META_COLS} FROM fapp_packages \
+             WHERE app_id = ?1 ORDER BY published_at_ms DESC"
+        );
         self.pool
             .with_reader(|conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT app_id, version, slug, title, description, category, trust_tier,
-                                sha256, size_bytes, manifest_json, publisher_user_id,
-                                published_at_ms, install_count
-                         FROM fapp_packages
-                         WHERE app_id = ?1
-                         ORDER BY published_at_ms DESC",
-                    )
-                    .map_err(|e| {
-                        gpui_telegram_core::error::TelegramError::Database(e.to_string())
-                    })?;
+                let mut stmt = conn.prepare(&sql).map_err(|e| {
+                    gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                })?;
                 let rows = stmt
                     .query_map(params![app_id], row_to_package_meta)
                     .map_err(|e| {
@@ -654,28 +1162,596 @@ impl ServerDatabase {
             .map_err(|e| FappStoreError::Database(e.to_string()))
     }
 
+    /// Looks up an active (`published` or `pending_admin_review`) Track A `hostedUrl` app matching
+    /// `canonical_origin` (case-insensitive) for duplicate-origin prevention.
+    pub fn find_published_hosted_app_by_origin(
+        &self,
+        canonical_origin: &str,
+    ) -> Result<Option<FappPackageMeta>, FappStoreError> {
+        let origin = canonical_origin.trim();
+        if origin.is_empty() {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT {FAPP_PACKAGE_META_COLS} FROM fapp_packages \
+             WHERE distribution_kind = 'hostedUrl' \
+               AND LOWER(canonical_origin) = LOWER(?1) \
+               AND status IN ('published', 'pending_admin_review') \
+             ORDER BY published_at_ms DESC LIMIT 1"
+        );
+        self.pool
+            .with_reader(|conn| {
+                conn.query_row(&sql, params![origin], row_to_package_meta)
+                    .optional()
+                    .map_err(|e| {
+                        gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                    })
+            })
+            .map_err(|e| FappStoreError::Database(e.to_string()))
+    }
+
+    /// Returns `true` if any version row exists for `app_id`.
+    pub fn fapp_app_exists(&self, app_id: &str) -> Result<bool, FappStoreError> {
+        let exists = self
+            .pool
+            .with_reader(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM fapp_packages WHERE app_id = ?1)",
+                    params![app_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
+            })
+            .map_err(|e| FappStoreError::Database(e.to_string()))?;
+        Ok(exists != 0)
+    }
+
+    /// Counts accepted submissions by `user_id` since `since_rfc3339` for daily rate limiting
+    /// (`MAX_DAILY_NEW_APP_SUBMISSIONS` new apps/day, `MAX_DAILY_UPDATE_SUBMISSIONS` updates/day).
+    pub fn count_user_submissions_since(
+        &self,
+        user_id: i64,
+        since_rfc3339: &str,
+    ) -> Result<UserSubmissionCounts, FappStoreError> {
+        let since_ms = DateTime::parse_from_rfc3339(since_rfc3339)
+            .map(|dt| dt.timestamp_millis())
+            .map_err(|e| {
+                FappStoreError::InvalidArgument(format!("invalid since_rfc3339 timestamp: {e}"))
+            })?;
+        self.pool
+            .with_reader(|conn| {
+                let total: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM fapp_review_audits
+                         WHERE publisher_user_id = ?1
+                           AND created_at >= ?2
+                           AND server_outcome IN ('published', 'pending_admin_review')",
+                        params![user_id, since_rfc3339],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| {
+                        gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                    })?;
+                let new_apps: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM (
+                             SELECT app_id, MIN(published_at_ms) AS first_ms
+                             FROM fapp_packages
+                             WHERE publisher_user_id = ?1
+                             GROUP BY app_id
+                             HAVING first_ms >= ?2
+                         )",
+                        params![user_id, since_ms],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| {
+                        gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                    })?;
+                let total_u = total.max(0) as u32;
+                let new_u = new_apps.max(0) as u32;
+                let updates_u = total_u.saturating_sub(new_u);
+                Ok(UserSubmissionCounts {
+                    new_apps: new_u,
+                    updates: updates_u,
+                    total: total_u,
+                })
+            })
+            .map_err(|e| FappStoreError::Database(e.to_string()))
+    }
+
+    /// Lists all store submissions owned by `user_id` (grouped by `app_id`, latest version first).
+    pub fn list_submissions_by_publisher(
+        &self,
+        user_id: i64,
+    ) -> Result<Vec<MyAppSubmissionItemDto>, FappStoreError> {
+        let sql = format!(
+            "SELECT {FAPP_PACKAGE_META_COLS} FROM fapp_packages \
+             WHERE publisher_user_id = ?1 ORDER BY published_at_ms DESC, id DESC"
+        );
+        let rows = self
+            .pool
+            .with_reader(|conn| {
+                let mut stmt = conn.prepare(&sql).map_err(|e| {
+                    gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                })?;
+                let collected = stmt
+                    .query_map(params![user_id], row_to_package_meta)
+                    .map_err(|e| {
+                        gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| {
+                        gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                    })?;
+                Ok(collected)
+            })
+            .map_err(|e| FappStoreError::Database(e.to_string()))?;
+
+        let mut grouped: BTreeMap<String, Vec<FappPackageMeta>> = BTreeMap::new();
+        for row in rows {
+            grouped.entry(row.app_id.clone()).or_default().push(row);
+        }
+
+        let mut items = Vec::with_capacity(grouped.len());
+        for (_, mut versions) in grouped {
+            versions.sort_by(|a, b| {
+                let va = SemVer::parse(&a.version);
+                let vb = SemVer::parse(&b.version);
+                vb.cmp(&va)
+                    .then_with(|| b.published_at_ms.cmp(&a.published_at_ms))
+                    .then_with(|| b.version.cmp(&a.version))
+            });
+            let total_installs: u64 = versions
+                .iter()
+                .fold(0u64, |acc, v| acc.saturating_add(v.install_count));
+            let earliest_ms = versions
+                .iter()
+                .map(|v| v.published_at_ms)
+                .min()
+                .unwrap_or(0);
+            let latest = &versions[0];
+            let manifest_opt = serde_json::from_str::<FabushiAppManifestV1>(&latest.manifest_json).ok();
+            let icon_url = manifest_opt
+                .as_ref()
+                .and_then(|m| m.hosted_web.as_ref())
+                .and_then(|hw| hw.icon_url.clone());
+            let review_summary = latest
+                .review_attestation_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<LocalAiReviewAttestationDto>(raw).ok())
+                .map(|att| att.verdict.summary)
+                .filter(|s| !s.trim().is_empty());
+
+            items.push(MyAppSubmissionItemDto {
+                app_id: latest.app_id.clone(),
+                slug: latest.slug.clone(),
+                name: latest.title.clone(),
+                description: latest.description.clone(),
+                version: latest.version.clone(),
+                category: latest.category.clone(),
+                distribution_kind: latest.distribution_kind,
+                trust_tier: latest.trust_tier,
+                status: latest.status.clone(),
+                launch_url: latest.launch_url.clone(),
+                icon_url,
+                review_score: latest.review_score,
+                rubric_version: latest.rubric_version.clone(),
+                review_summary,
+                install_count: total_installs,
+                created_at: ms_to_rfc3339(earliest_ms),
+                updated_at: latest.updated_at.clone(),
+            });
+        }
+
+        items.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.app_id.cmp(&b.app_id))
+        });
+        Ok(items)
+    }
+
+    /// Updates the status of all versions of `app_id` (`unpublished`, `published`, `quarantined`,
+    /// or `pending_admin_review`), enforcing publisher ownership / admin authorization and
+    /// republish audit + non-quarantine + hosted-origin invariants.
+    pub fn set_app_status(
+        &self,
+        app_id: &str,
+        actor_user_id: i64,
+        is_admin: bool,
+        target_status: &str,
+    ) -> Result<FappPackageMeta, FappStoreError> {
+        if !is_valid_app_id(app_id) {
+            return Err(FappStoreError::InvalidArgument(format!(
+                "invalid appId `{app_id}`"
+            )));
+        }
+        if !is_valid_app_status(target_status) {
+            return Err(FappStoreError::InvalidArgument(format!(
+                "invalid status `{target_status}`"
+            )));
+        }
+
+        let now_rfc3339 = Utc::now().to_rfc3339();
+        let select_sql = format!(
+            "SELECT {FAPP_PACKAGE_META_COLS} FROM fapp_packages \
+             WHERE app_id = ?1 ORDER BY published_at_ms DESC, id DESC"
+        );
+        let mut outcome: Result<FappPackageMeta, FappStoreError> =
+            Err(FappStoreError::Database("transaction did not run".into()));
+        let db_res = self.pool.with_conn(|conn| {
+            let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    outcome = Err(FappStoreError::from(e));
+                    return Ok(());
+                }
+            };
+
+            let mut versions: Vec<FappPackageMeta> = {
+                let mut stmt = match tx.prepare(&select_sql) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        outcome = Err(FappStoreError::from(e));
+                        return Ok(());
+                    }
+                };
+                match stmt
+                    .query_map(params![app_id], row_to_package_meta)
+                    .and_then(|iter| iter.collect::<rusqlite::Result<Vec<_>>>())
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        outcome = Err(FappStoreError::from(e));
+                        return Ok(());
+                    }
+                }
+            };
+            if versions.is_empty() {
+                outcome = Err(FappStoreError::NotFound(format!(
+                    "app `{app_id}` was not found"
+                )));
+                return Ok(());
+            }
+            versions.sort_by(|a, b| {
+                let va = SemVer::parse(&a.version);
+                let vb = SemVer::parse(&b.version);
+                vb.cmp(&va)
+                    .then_with(|| b.published_at_ms.cmp(&a.published_at_ms))
+                    .then_with(|| b.version.cmp(&a.version))
+            });
+
+            let owner_uid = versions
+                .iter()
+                .min_by_key(|v| v.published_at_ms)
+                .map(|v| v.publisher_user_id)
+                .unwrap_or(0);
+            if owner_uid != actor_user_id && !is_admin {
+                outcome = Err(FappStoreError::Forbidden(format!(
+                    "only the publisher or an administrator may change status of `{app_id}`"
+                )));
+                return Ok(());
+            }
+
+            let any_quarantined = versions.iter().any(|v| v.status == APP_STATUS_QUARANTINED);
+            if any_quarantined && !is_admin {
+                outcome = Err(FappStoreError::Forbidden(format!(
+                    "app `{app_id}` is quarantined and requires administrator review"
+                )));
+                return Ok(());
+            }
+            let latest = &versions[0];
+            if target_status == APP_STATUS_PUBLISHED && !is_admin {
+                if latest.status == APP_STATUS_PENDING_ADMIN_REVIEW {
+                    outcome = Err(FappStoreError::Forbidden(format!(
+                        "app `{app_id}` is pending administrator review and cannot be self-published"
+                    )));
+                    return Ok(());
+                }
+                let has_approved_audit: bool = match tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM fapp_review_audits
+                         WHERE app_id = ?1
+                           AND version = ?2
+                           AND decision = 'approve'
+                           AND server_outcome = 'published'
+                     )",
+                    params![app_id, &latest.version],
+                    |row| row.get::<_, i64>(0),
+                ) {
+                    Ok(v) => v != 0,
+                    Err(e) => {
+                        outcome = Err(FappStoreError::from(e));
+                        return Ok(());
+                    }
+                };
+                if !has_approved_audit {
+                    outcome = Err(FappStoreError::Forbidden(format!(
+                        "app `{}@{}` has no prior approved publish audit and must be resubmitted for official review",
+                        app_id, latest.version
+                    )));
+                    return Ok(());
+                }
+            }
+
+            if target_status == APP_STATUS_PUBLISHED
+                && latest.distribution_kind == AppDistributionKind::HostedUrl
+            {
+                if let Some(ref origin) = latest.canonical_origin {
+                    let clash: Option<String> = match tx
+                        .query_row(
+                            "SELECT app_id FROM fapp_packages
+                             WHERE distribution_kind = 'hostedUrl'
+                               AND LOWER(canonical_origin) = LOWER(?1)
+                               AND status IN ('published', 'pending_admin_review')
+                               AND app_id != ?2
+                             LIMIT 1",
+                            params![origin, app_id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            outcome = Err(FappStoreError::from(e));
+                            return Ok(());
+                        }
+                    };
+                    if let Some(other_app) = clash {
+                        outcome = Err(FappStoreError::Conflict(format!(
+                            "origin `{origin}` is currently published under `{other_app}`"
+                        )));
+                        return Ok(());
+                    }
+                }
+            }
+
+            if target_status == APP_STATUS_PUBLISHED && !is_admin {
+                if let Err(e) = tx.execute(
+                    "UPDATE fapp_packages
+                     SET status = ?1, updated_at = ?2
+                     WHERE app_id = ?3
+                       AND EXISTS (
+                           SELECT 1 FROM fapp_review_audits a
+                           WHERE a.app_id = fapp_packages.app_id
+                             AND a.version = fapp_packages.version
+                             AND a.decision = 'approve'
+                             AND a.server_outcome = 'published'
+                       )",
+                    params![target_status, &now_rfc3339, app_id],
+                ) {
+                    outcome = Err(FappStoreError::from(e));
+                    return Ok(());
+                }
+            } else if let Err(e) = tx.execute(
+                "UPDATE fapp_packages SET status = ?1, updated_at = ?2 WHERE app_id = ?3",
+                params![target_status, &now_rfc3339, app_id],
+            ) {
+                outcome = Err(FappStoreError::from(e));
+                return Ok(());
+            }
+
+            if let Err(e) = tx.commit() {
+                outcome = Err(FappStoreError::from(e));
+                return Ok(());
+            }
+
+            let mut updated = latest.clone();
+            updated.status = target_status.to_string();
+            updated.updated_at = now_rfc3339.clone();
+            outcome = Ok(updated);
+            Ok(())
+        });
+        if let Err(e) = db_res {
+            return Err(FappStoreError::Database(e.to_string()));
+        }
+        outcome
+    }
+
+    /// Inserts an immutable server-verified review audit record into `fapp_review_audits`.
+    pub fn insert_review_audit(
+        &self,
+        audit: &NewReviewAudit<'_>,
+    ) -> Result<String, FappStoreError> {
+        let audit_id = Uuid::new_v4().to_string();
+        self.pool
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO fapp_review_audits (
+                        audit_id, app_id, version, publisher_user_id, distribution_kind,
+                        content_sha256, rubric_version, rubric_prompt_sha256,
+                        provider_name, model_id, overall_score, decision,
+                        verdict_json, attestation_json, server_outcome, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    params![
+                        &audit_id,
+                        audit.app_id,
+                        audit.version,
+                        audit.publisher_user_id,
+                        audit.distribution_kind.as_str(),
+                        audit.content_sha256,
+                        audit.rubric_version,
+                        audit.rubric_prompt_sha256,
+                        audit.provider_name,
+                        audit.model_id,
+                        i64::from(audit.overall_score),
+                        audit.decision,
+                        audit.verdict_json,
+                        audit.attestation_json,
+                        audit.server_outcome,
+                        audit.created_at,
+                    ],
+                )
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .map_err(|e| FappStoreError::Database(e.to_string()))?;
+        Ok(audit_id)
+    }
+
+    /// Records a unique per-user abuse report in `fapp_abuse_reports` and automatically
+    /// quarantines `app_id` once distinct reporters reach `AUTO_QUARANTINE_REPORT_THRESHOLD` (5).
+    pub fn insert_abuse_report(
+        &self,
+        app_id: &str,
+        reporter_user_id: i64,
+        reason: &str,
+        detail: Option<&str>,
+    ) -> Result<AbuseReportOutcome, FappStoreError> {
+        if !is_valid_app_id(app_id) {
+            return Err(FappStoreError::InvalidArgument(format!(
+                "invalid appId `{app_id}`"
+            )));
+        }
+        let reason_trimmed = reason.trim();
+        if reason_trimmed.is_empty()
+            || reason_trimmed.len() > 128
+            || reason_trimmed.chars().any(char::is_control)
+        {
+            return Err(FappStoreError::InvalidArgument(
+                "report reason must be 1..=128 non-control characters".to_string(),
+            ));
+        }
+        let clean_detail = detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(2000).collect::<String>());
+
+        let now_rfc3339 = Utc::now().to_rfc3339();
+        let report_id = Uuid::new_v4().to_string();
+        let mut outcome: Result<AbuseReportOutcome, FappStoreError> =
+            Err(FappStoreError::Database("transaction did not run".into()));
+        let db_res = self.pool.with_conn(|conn| {
+            let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    outcome = Err(FappStoreError::from(e));
+                    return Ok(());
+                }
+            };
+
+            let app_exists: bool = match tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fapp_packages WHERE app_id = ?1)",
+                params![app_id],
+                |row| row.get::<_, i64>(0),
+            ) {
+                Ok(v) => v != 0,
+                Err(e) => {
+                    outcome = Err(FappStoreError::from(e));
+                    return Ok(());
+                }
+            };
+            if !app_exists {
+                outcome = Err(FappStoreError::NotFound(format!(
+                    "app `{app_id}` was not found"
+                )));
+                return Ok(());
+            }
+
+            let already_reported: bool = match tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fapp_abuse_reports WHERE app_id = ?1 AND reporter_user_id = ?2)",
+                params![app_id, reporter_user_id],
+                |row| row.get::<_, i64>(0),
+            ) {
+                Ok(v) => v != 0,
+                Err(e) => {
+                    outcome = Err(FappStoreError::from(e));
+                    return Ok(());
+                }
+            };
+
+            if let Err(e) = tx.execute(
+                "INSERT INTO fapp_abuse_reports (
+                    report_id, app_id, reporter_user_id, reason, detail, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(app_id, reporter_user_id) DO UPDATE SET
+                    reason = excluded.reason,
+                    detail = excluded.detail,
+                    created_at = excluded.created_at",
+                params![
+                    &report_id,
+                    app_id,
+                    reporter_user_id,
+                    reason_trimmed,
+                    clean_detail.as_deref(),
+                    &now_rfc3339,
+                ],
+            ) {
+                outcome = Err(FappStoreError::from(e));
+                return Ok(());
+            }
+
+            let report_count: u32 = match tx.query_row(
+                "SELECT COUNT(DISTINCT reporter_user_id) FROM fapp_abuse_reports WHERE app_id = ?1",
+                params![app_id],
+                |row| row.get::<_, i64>(0),
+            ) {
+                Ok(v) => v.max(0) as u32,
+                Err(e) => {
+                    outcome = Err(FappStoreError::from(e));
+                    return Ok(());
+                }
+            };
+
+            let mut quarantined: bool = match tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fapp_packages WHERE app_id = ?1 AND status = 'quarantined')",
+                params![app_id],
+                |row| row.get::<_, i64>(0),
+            ) {
+                Ok(v) => v != 0,
+                Err(e) => {
+                    outcome = Err(FappStoreError::from(e));
+                    return Ok(());
+                }
+            };
+
+            if report_count >= AUTO_QUARANTINE_REPORT_THRESHOLD && !quarantined {
+                if let Err(e) = tx.execute(
+                    "UPDATE fapp_packages SET status = 'quarantined', updated_at = ?1 WHERE app_id = ?2",
+                    params![&now_rfc3339, app_id],
+                ) {
+                    outcome = Err(FappStoreError::from(e));
+                    return Ok(());
+                }
+                quarantined = true;
+            }
+
+            if let Err(e) = tx.commit() {
+                outcome = Err(FappStoreError::from(e));
+                return Ok(());
+            }
+
+            outcome = Ok(AbuseReportOutcome {
+                report_count,
+                quarantined,
+                already_reported,
+            });
+            Ok(())
+        });
+        if let Err(e) = db_res {
+            return Err(FappStoreError::Database(e.to_string()));
+        }
+        outcome
+    }
+
     /// Fetches a specific `(app_id, version)` `.fapp` archive blob and metadata.
     pub fn get_fapp_package_blob(
         &self,
         app_id: &str,
         version: &str,
     ) -> Result<Option<FappPackageBlob>, FappStoreError> {
+        let sql = format!(
+            "SELECT {FAPP_PACKAGE_META_COLS}, package_bytes FROM fapp_packages \
+             WHERE app_id = ?1 AND version = ?2"
+        );
         self.pool
             .with_reader(|conn| {
                 let row = conn
-                    .query_row(
-                        "SELECT app_id, version, slug, title, description, category, trust_tier,
-                                sha256, size_bytes, manifest_json, publisher_user_id,
-                                published_at_ms, install_count, package_bytes
-                         FROM fapp_packages
-                         WHERE app_id = ?1 AND version = ?2",
-                        params![app_id, version],
-                        |r| {
-                            let meta = row_to_package_meta(r)?;
-                            let package_bytes: Vec<u8> = r.get(13)?;
-                            Ok(FappPackageBlob { meta, package_bytes })
-                        },
-                    )
+                    .query_row(&sql, params![app_id, version], |r| {
+                        let meta = row_to_package_meta(r)?;
+                        let package_bytes: Vec<u8> = r.get(22)?;
+                        Ok(FappPackageBlob { meta, package_bytes })
+                    })
                     .optional()
                     .map_err(|e| {
                         gpui_telegram_core::error::TelegramError::Database(e.to_string())

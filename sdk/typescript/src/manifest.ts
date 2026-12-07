@@ -49,10 +49,26 @@ export const CANONICAL_CAPABILITIES = [
 
 export type FabushiCapability = (typeof CANONICAL_CAPABILITIES)[number];
 
+export const APP_DISTRIBUTION_KINDS = ['fappBundle', 'hostedUrl'] as const;
+export type AppDistributionKind = (typeof APP_DISTRIBUTION_KINDS)[number];
+
+export const HOSTED_WEB_OWNERSHIP_MODES = ['thirdPartyDirectory', 'verifiedDomainOwner'] as const;
+export type HostedWebOwnershipMode = (typeof HOSTED_WEB_OWNERSHIP_MODES)[number];
+
+export const HOSTED_WEB_BRIDGE_MODES = ['none', 'compatReadOnly'] as const;
+export type HostedWebBridgeMode = (typeof HOSTED_WEB_BRIDGE_MODES)[number];
+
+export const APP_SOURCE_TRACKS = ['thirdPartyUrl', 'botCoCreated', 'sdkUploaded'] as const;
+export type AppSourceTrack = (typeof APP_SOURCE_TRACKS)[number];
+
 const CAPABILITY_SET: ReadonlySet<string> = new Set(CANONICAL_CAPABILITIES);
 const PLATFORM_SET: ReadonlySet<string> = new Set(FABUSHI_PLATFORMS);
 const TRUST_TIER_SET: ReadonlySet<string> = new Set(TRUST_TIERS);
 const RISK_LEVEL_SET: ReadonlySet<string> = new Set(['low', 'medium', 'high', 'critical']);
+const DISTRIBUTION_KIND_SET: ReadonlySet<string> = new Set(APP_DISTRIBUTION_KINDS);
+const OWNERSHIP_MODE_SET: ReadonlySet<string> = new Set(HOSTED_WEB_OWNERSHIP_MODES);
+const BRIDGE_MODE_SET: ReadonlySet<string> = new Set(HOSTED_WEB_BRIDGE_MODES);
+const SOURCE_TRACK_SET: ReadonlySet<string> = new Set(APP_SOURCE_TRACKS);
 
 export const APP_ID_REGEX =
   /^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
@@ -165,6 +181,44 @@ export interface AppCompatSpec {
   peerTypes?: string[];
 }
 
+export interface HostedWebEmbeddability {
+  xFrameOptions?: string;
+  cspFrameAncestors?: string;
+  prefersNativeWebview?: boolean;
+  viewportResponsive?: boolean;
+}
+
+export interface HostedWebAppSpec {
+  launchUrl: string;
+  canonicalOrigin: string;
+  allowedNavOrigins: string[];
+  ownershipMode?: HostedWebOwnershipMode;
+  attributionText: string;
+  iconUrl?: string;
+  coverImageUrl?: string;
+  themeColor?: string;
+  pwaManifestUrl?: string;
+  embeddability?: HostedWebEmbeddability;
+  bridgeInjection?: HostedWebBridgeMode;
+}
+
+export interface AppReviewBadgeSpec {
+  rubricVersion: string;
+  overallScore: number;
+  reviewedAt: string;
+  reviewerModel?: string;
+}
+
+export interface AppStoreListingSpec {
+  tagline?: string;
+  tags?: string[];
+  screenshots?: string[];
+  releaseNotes?: string;
+  privacyDisclosure?: string;
+  sourceTrack?: AppSourceTrack;
+  reviewBadge?: AppReviewBadgeSpec;
+}
+
 export interface FabushiAppManifestV1 {
   schema: typeof FABUSHI_APP_SCHEMA_V1;
   id: string;
@@ -187,6 +241,9 @@ export interface FabushiAppManifestV1 {
   network: AppNetworkPolicy;
   contributions: AppContributions;
   compat?: AppCompatSpec;
+  distributionKind?: AppDistributionKind;
+  hostedWeb?: HostedWebAppSpec;
+  listing?: AppStoreListingSpec;
 }
 
 export interface TrustTierChange {
@@ -281,6 +338,12 @@ export interface AppCatalogItemDto {
   installCount: number;
   manifest?: FabushiAppManifestV1;
   versions?: AppCatalogVersionSummary[];
+  distributionKind?: AppDistributionKind;
+  hostedWeb?: HostedWebAppSpec;
+  listing?: AppStoreListingSpec;
+  reviewBadge?: AppReviewBadgeSpec;
+  publisherUserId?: number;
+  status?: string;
 }
 
 export interface AppCatalogResponse {
@@ -443,6 +506,29 @@ function isSafeFallbackUrl(rawUrl: string): boolean {
   }
 }
 
+export function isPublicHttpsUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    if (u.username !== '' || u.password !== '') return false;
+    if (u.hostname.startsWith('[')) return false;
+    return isValidAllowHost(u.hostname, false);
+  } catch {
+    return false;
+  }
+}
+
+export function isValidPublicHttpsOrigin(rawOrigin: string): boolean {
+  if (!isPublicHttpsUrl(rawOrigin)) return false;
+  try {
+    const u = new URL(rawOrigin);
+    return u.origin === rawOrigin;
+  } catch {
+    return false;
+  }
+}
+
 export function validateManifest(input: unknown): ManifestValidationResult {
   const errors: ManifestValidationIssue[] = [];
   const warnings: ManifestValidationIssue[] = [];
@@ -503,6 +589,15 @@ export function validateManifest(input: unknown): ManifestValidationResult {
     pushErr('trustTier', `trustTier must be one of: ${TRUST_TIERS.join(', ')}`);
   }
 
+  let distributionKind: AppDistributionKind = 'fappBundle';
+  if (input.distributionKind !== undefined) {
+    if (typeof input.distributionKind !== 'string' || !DISTRIBUTION_KIND_SET.has(input.distributionKind)) {
+      pushErr('distributionKind', `distributionKind must be one of: ${APP_DISTRIBUTION_KINDS.join(', ')}`);
+    } else {
+      distributionKind = input.distributionKind as AppDistributionKind;
+    }
+  }
+
   const validMin = typeof input.minHostApi === 'string' && parseSemVer(input.minHostApi) !== null;
   const validTarget = typeof input.targetHostApi === 'string' && parseSemVer(input.targetHostApi) !== null;
   if (!validMin) {
@@ -531,13 +626,15 @@ export function validateManifest(input: unknown): ManifestValidationResult {
     }
   }
 
-  // Entrypoints
-  if (!isPlainObject(input.entry)) {
+  // Entrypoints (required for fappBundle; optional/omittable for hostedUrl)
+  if (input.entry === undefined && distributionKind === 'hostedUrl') {
+    // Allowed: hostedUrl launches via hostedWeb.launchUrl without bundle entrypoints.
+  } else if (!isPlainObject(input.entry)) {
     pushErr('entry', 'entry must be an object');
   } else {
     const e = input.entry;
     const hasAnyEntry = Boolean(e.logicWasm || e.uiSchema || e.webDir || e.webIndex || e.fallbackWebUrl);
-    if (!hasAnyEntry) {
+    if (distributionKind === 'fappBundle' && !hasAnyEntry) {
       pushErr('entry', 'At least one entry point (logicWasm, uiSchema, webDir/webIndex, or fallbackWebUrl) is required');
     }
     for (const key of ['logicWasm', 'uiSchema', 'webDir', 'webIndex'] as const) {
@@ -755,6 +852,187 @@ export function validateManifest(input: unknown): ManifestValidationResult {
             pushErr(`contributions.hooks[${idx}]`, 'Hook entry requires non-empty event and handler');
           }
         });
+      }
+    }
+  }
+
+  // Hosted website specification (required for hostedUrl track)
+  if (distributionKind === 'hostedUrl') {
+    if (!isPlainObject(input.hostedWeb)) {
+      pushErr('hostedWeb', 'hostedWeb is required when distributionKind is "hostedUrl"');
+    } else {
+      const hw = input.hostedWeb;
+      const launchValid = typeof hw.launchUrl === 'string' && isPublicHttpsUrl(hw.launchUrl);
+      if (!launchValid) {
+        pushErr('hostedWeb.launchUrl', 'hostedWeb.launchUrl must be a public https:// URL without credentials');
+      }
+      const originValid = typeof hw.canonicalOrigin === 'string' && isValidPublicHttpsOrigin(hw.canonicalOrigin);
+      if (!originValid) {
+        pushErr(
+          'hostedWeb.canonicalOrigin',
+          'hostedWeb.canonicalOrigin must be a canonical public https:// origin (no path, query, or wildcard)',
+        );
+      } else if (launchValid && new URL(hw.launchUrl as string).origin !== hw.canonicalOrigin) {
+        pushErr('hostedWeb.canonicalOrigin', 'hostedWeb.canonicalOrigin must match the origin of hostedWeb.launchUrl');
+      }
+
+      if (!Array.isArray(hw.allowedNavOrigins) || hw.allowedNavOrigins.length === 0) {
+        pushErr('hostedWeb.allowedNavOrigins', 'hostedWeb.allowedNavOrigins must be a non-empty array of public https:// origins');
+      } else {
+        let includesCanonical = false;
+        for (let i = 0; i < hw.allowedNavOrigins.length; i++) {
+          const orig = hw.allowedNavOrigins[i];
+          if (typeof orig !== 'string' || !isValidPublicHttpsOrigin(orig)) {
+            pushErr(`hostedWeb.allowedNavOrigins[${i}]`, `Invalid or unsafe navigation origin "${String(orig)}"`);
+          } else if (originValid && orig === hw.canonicalOrigin) {
+            includesCanonical = true;
+          }
+        }
+        if (originValid && !includesCanonical) {
+          pushWarn('hostedWeb.allowedNavOrigins', 'allowedNavOrigins should include canonicalOrigin');
+        }
+      }
+
+      let ownershipMode: HostedWebOwnershipMode = 'thirdPartyDirectory';
+      if (hw.ownershipMode !== undefined) {
+        if (typeof hw.ownershipMode !== 'string' || !OWNERSHIP_MODE_SET.has(hw.ownershipMode)) {
+          pushErr(
+            'hostedWeb.ownershipMode',
+            `ownershipMode must be one of: ${HOSTED_WEB_OWNERSHIP_MODES.join(', ')}`,
+          );
+        } else {
+          ownershipMode = hw.ownershipMode as HostedWebOwnershipMode;
+        }
+      }
+
+      let bridgeInjection: HostedWebBridgeMode = 'none';
+      if (hw.bridgeInjection !== undefined) {
+        if (typeof hw.bridgeInjection !== 'string' || !BRIDGE_MODE_SET.has(hw.bridgeInjection)) {
+          pushErr(
+            'hostedWeb.bridgeInjection',
+            `bridgeInjection must be one of: ${HOSTED_WEB_BRIDGE_MODES.join(', ')}`,
+          );
+        } else {
+          bridgeInjection = hw.bridgeInjection as HostedWebBridgeMode;
+        }
+      }
+
+      if (hw.attributionText !== undefined && typeof hw.attributionText !== 'string') {
+        pushErr('hostedWeb.attributionText', 'attributionText must be a string');
+      }
+
+      for (const urlField of ['iconUrl', 'coverImageUrl', 'pwaManifestUrl'] as const) {
+        const val = hw[urlField];
+        if (val !== undefined && (typeof val !== 'string' || !isPublicHttpsUrl(val))) {
+          pushErr(`hostedWeb.${urlField}`, `hostedWeb.${urlField} must be a public https:// URL`);
+        }
+      }
+
+      if (hw.themeColor !== undefined && typeof hw.themeColor !== 'string') {
+        pushErr('hostedWeb.themeColor', 'hostedWeb.themeColor must be a string');
+      }
+
+      if (hw.embeddability !== undefined) {
+        if (!isPlainObject(hw.embeddability)) {
+          pushErr('hostedWeb.embeddability', 'hostedWeb.embeddability must be an object');
+        } else {
+          const em = hw.embeddability;
+          if (em.xFrameOptions !== undefined && typeof em.xFrameOptions !== 'string') {
+            pushErr('hostedWeb.embeddability.xFrameOptions', 'xFrameOptions must be a string');
+          }
+          if (em.cspFrameAncestors !== undefined && typeof em.cspFrameAncestors !== 'string') {
+            pushErr('hostedWeb.embeddability.cspFrameAncestors', 'cspFrameAncestors must be a string');
+          }
+          if (em.prefersNativeWebview !== undefined && typeof em.prefersNativeWebview !== 'boolean') {
+            pushErr('hostedWeb.embeddability.prefersNativeWebview', 'prefersNativeWebview must be a boolean');
+          }
+          if (em.viewportResponsive !== undefined && typeof em.viewportResponsive !== 'boolean') {
+            pushErr('hostedWeb.embeddability.viewportResponsive', 'viewportResponsive must be a boolean');
+          }
+        }
+      }
+
+      if (ownershipMode === 'thirdPartyDirectory') {
+        if (bridgeInjection !== 'none') {
+          pushErr(
+            'hostedWeb.bridgeInjection',
+            'thirdPartyDirectory hostedUrl apps must set bridgeInjection to "none"',
+          );
+        }
+        if (declaredCaps.size > 0) {
+          pushErr(
+            'capabilities',
+            'thirdPartyDirectory hostedUrl apps cannot request required or optional host capabilities',
+          );
+        }
+      }
+    }
+  } else if (input.hostedWeb !== undefined) {
+    pushWarn('hostedWeb', 'hostedWeb is ignored when distributionKind is "fappBundle"');
+  }
+
+  // Optional store listing metadata
+  if (input.listing !== undefined) {
+    if (!isPlainObject(input.listing)) {
+      pushErr('listing', 'listing must be an object');
+    } else {
+      const l = input.listing;
+      if (l.tagline !== undefined) {
+        if (typeof l.tagline !== 'string' || l.tagline.length > 160) {
+          pushErr('listing.tagline', 'listing.tagline must be a string (<= 160 chars)');
+        }
+      }
+      if (l.tags !== undefined) {
+        if (!Array.isArray(l.tags) || l.tags.length > 8) {
+          pushErr('listing.tags', 'listing.tags must be an array of at most 8 tags');
+        } else {
+          l.tags.forEach((tag, idx) => {
+            if (!isNonEmptyString(tag) || tag.length > 40) {
+              pushErr(`listing.tags[${idx}]`, 'Each listing tag must be a non-empty string (<= 40 chars)');
+            }
+          });
+        }
+      }
+      if (l.screenshots !== undefined) {
+        if (!Array.isArray(l.screenshots)) {
+          pushErr('listing.screenshots', 'listing.screenshots must be an array');
+        } else {
+          l.screenshots.forEach((shot, idx) => {
+            if (typeof shot !== 'string' || (!isSafeRelativeArchivePath(shot) && !isPublicHttpsUrl(shot))) {
+              pushErr(
+                `listing.screenshots[${idx}]`,
+                'Screenshot must be a safe relative archive path or public https:// URL',
+              );
+            }
+          });
+        }
+      }
+      if (l.releaseNotes !== undefined && typeof l.releaseNotes !== 'string') {
+        pushErr('listing.releaseNotes', 'listing.releaseNotes must be a string');
+      }
+      if (l.privacyDisclosure !== undefined && typeof l.privacyDisclosure !== 'string') {
+        pushErr('listing.privacyDisclosure', 'listing.privacyDisclosure must be a string');
+      }
+      if (l.sourceTrack !== undefined) {
+        if (typeof l.sourceTrack !== 'string' || !SOURCE_TRACK_SET.has(l.sourceTrack)) {
+          pushErr('listing.sourceTrack', `sourceTrack must be one of: ${APP_SOURCE_TRACKS.join(', ')}`);
+        }
+      }
+      if (l.reviewBadge !== undefined) {
+        if (
+          !isPlainObject(l.reviewBadge) ||
+          !isNonEmptyString(l.reviewBadge.rubricVersion) ||
+          typeof l.reviewBadge.overallScore !== 'number' ||
+          !Number.isInteger(l.reviewBadge.overallScore) ||
+          l.reviewBadge.overallScore < 0 ||
+          l.reviewBadge.overallScore > 100 ||
+          !isNonEmptyString(l.reviewBadge.reviewedAt)
+        ) {
+          pushErr(
+            'listing.reviewBadge',
+            'reviewBadge requires rubricVersion, integer overallScore (0..=100), and reviewedAt',
+          );
+        }
       }
     }
   }

@@ -338,16 +338,40 @@ impl DesktopFappHost {
             }
         }
 
+        for rec in self.hosted_installer().list_installed() {
+            if rec.pinned_nav_rail && !snap.nav_rail.iter().any(|n| n.app_id == rec.app_id) {
+                snap.nav_rail.push(ProjectedNavRailApp {
+                    app_id: rec.app_id.clone(),
+                    slug: rec.slug.clone(),
+                    item_id: format!("hosted-nav-{}", rec.slug),
+                    title: rec.name.clone(),
+                    icon: rec
+                        .manifest
+                        .icon_emoji
+                        .clone()
+                        .unwrap_or_else(|| "🌐".to_string()),
+                    order: 120,
+                    version: rec.version.clone(),
+                    trust_tier: rec.manifest.trust_tier,
+                    status: rec.status,
+                    pinned: rec.pinned_nav_rail,
+                    offline_ready: false,
+                });
+            }
+        }
+
         snap.nav_rail
             .sort_by(|a, b| (a.order, &a.title, &a.app_id).cmp(&(b.order, &b.title, &b.app_id)));
         snap
     }
 
-    /// Converts installed `.fapp` packages into catalog-compatible [`MiniAppEntry`] items
-    /// with `is_installed: true`, canonical `fabushi-app://` entry URIs, and pre-hydrated
-    /// FAMAP v1 `capability_manifest` metadata so offline `.fapp` tools project before WebView opens.
+    /// Converts installed `.fapp` packages (with canonical `fabushi-app://` entry URIs and
+    /// pre-hydrated FAMAP v1 `capability_manifest` metadata so offline `.fapp` tools project
+    /// before WebView opens) and installed `hostedUrl` MiniApps into catalog-compatible
+    /// [`MiniAppEntry`] items with `is_installed: true`.
     pub fn installed_as_miniapp_entries(&self) -> Vec<MiniAppEntry> {
-        self.installer()
+        let mut entries: Vec<MiniAppEntry> = self
+            .installer()
             .list_installed()
             .into_iter()
             .map(|rec| {
@@ -421,7 +445,53 @@ impl DesktopFappHost {
                     ..Default::default()
                 }
             })
-            .collect()
+            .collect();
+
+        for rec in self.hosted_installer().list_installed() {
+            if entries.iter().any(|e| e.app_id == rec.app_id) {
+                continue;
+            }
+            let theme_color = rec
+                .manifest
+                .hosted_web
+                .as_ref()
+                .and_then(|hw| hw.theme_color.clone());
+            entries.push(MiniAppEntry {
+                app_id: rec.app_id.clone(),
+                bot_user_id: stable_app_color_seed(&rec.app_id) as i64,
+                bot_username: String::new(),
+                bot_display_name: rec.canonical_origin.clone(),
+                short_name: rec.slug.clone(),
+                title: rec.name.clone(),
+                description: rec.manifest.description.clone(),
+                category: rec.manifest.category.clone(),
+                icon_emoji: rec
+                    .manifest
+                    .icon_emoji
+                    .clone()
+                    .unwrap_or_else(|| "🌐".to_string()),
+                web_url: rec.launch_url.clone(),
+                is_main_app: true,
+                is_installed: rec.status == InstalledAppStatus::Active,
+                has_write_access: false,
+                peer_types: Vec::new(),
+                ui_schema: synthesize_fallback_schema(&rec.manifest, None),
+                install_count: 1,
+                mau_count: 1,
+                created_by_nl: false,
+                updated_at: rec.updated_at_ms / 1000,
+                is_recent_used: false,
+                last_launched_at: 0,
+                privacy_policy_url: String::new(),
+                app_tos_accepted: true,
+                header_color: theme_color,
+                background_color: None,
+                direct_chat_id: None,
+                ..Default::default()
+            });
+        }
+
+        entries
     }
 
     /// Dispatches a `/slash` command from `CanonicalComposer` if it matches any active

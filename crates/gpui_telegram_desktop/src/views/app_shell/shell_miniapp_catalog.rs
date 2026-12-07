@@ -2340,12 +2340,23 @@ impl AppShell {
         }
         if custom_url
             .as_deref()
+            .is_some_and(|u| self.try_launch_fabushi_app_deep_link(u, cx))
+        {
+            return;
+        }
+        if custom_url
+            .as_deref()
             .is_some_and(|u| self.try_handle_or_swallow_apple_deep_link(u, false, cx))
         {
             return;
         }
         let bot_un = bot_username.trim().trim_start_matches('@').to_string();
         let short = short_name.trim().to_string();
+        if bot_un.is_empty() {
+            if self.try_launch_standalone_hosted_or_fapp(&short, custom_url.as_deref(), cx) {
+                return;
+            }
+        }
         if bot_un.is_empty() || short.is_empty() {
             return;
         }
@@ -2842,6 +2853,75 @@ impl AppShell {
         false
     }
 
+    /// Resolves a standalone (botless) `hostedUrl` or installed `.fapp` MiniApp by slug/app_id or
+    /// canonical origin and launches it directly into the right sidebar without legacy `/launch`.
+    pub fn try_launch_standalone_hosted_or_fapp(
+        &mut self,
+        slug_or_app_id: &str,
+        custom_url: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let host = self.ensure_fapp_host();
+        let needle = slug_or_app_id.trim();
+        if !needle.is_empty() {
+            if let Some(rec) = host
+                .list_installed()
+                .into_iter()
+                .find(|r| r.app_id == needle || r.slug.eq_ignore_ascii_case(needle))
+            {
+                return self.launch_installed_fapp_offline(&rec.app_id, cx);
+            }
+            if let Some(rec) = host
+                .list_hosted_installed_records()
+                .into_iter()
+                .find(|r| r.app_id == needle || r.slug.eq_ignore_ascii_case(needle))
+            {
+                return self.launch_installed_hosted_url_app(&rec.app_id, cx);
+            }
+        }
+        if let Some(url) = custom_url.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(origin) = browser_policy::destination_origin(url) {
+                if let Some(rec) = host.find_hosted_by_origin(&origin) {
+                    return self.launch_installed_hosted_url_app(&rec.app_id, cx);
+                }
+            }
+        }
+        let remote_match = if !needle.is_empty() {
+            self.content_hub
+                .read(cx)
+                .remote_fapp_catalog
+                .iter()
+                .find(|item| item.id == needle || item.slug.eq_ignore_ascii_case(needle))
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(item) = remote_match {
+            self.launch_store_miniapp_item(&item, cx);
+            return true;
+        }
+        false
+    }
+
+    /// Handles canonical `fabushi://apps/<slug-or-app-id>` store deep links for both `.fapp` and `hostedUrl` apps.
+    pub fn try_launch_fabushi_app_deep_link(
+        &mut self,
+        raw_uri: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let trimmed = raw_uri.trim();
+        let rest = trimmed
+            .strip_prefix("fabushi://apps/")
+            .or_else(|| trimmed.strip_prefix("FABUSHI://apps/"));
+        let Some(target) = rest
+            .map(|s| s.split(['?', '#', '/']).next().unwrap_or(s).trim())
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        self.try_launch_standalone_hosted_or_fapp(target, None, cx)
+    }
+
     /// Parses a Mini-App URI or resolves the active chat's associated Mini-App to launch it.
     pub fn launch_miniapp_from_uri(
         &mut self,
@@ -2851,6 +2931,9 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.try_launch_fapp_uri(raw_uri, cx) {
+            return true;
+        }
+        if self.try_launch_fabushi_app_deep_link(raw_uri, cx) {
             return true;
         }
         if self.try_handle_or_swallow_apple_deep_link(raw_uri, false, cx) {

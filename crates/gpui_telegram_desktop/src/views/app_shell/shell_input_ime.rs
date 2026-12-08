@@ -3244,21 +3244,28 @@ impl AppShell {
                 }
                 "enter" => {
                     if !(self.take_ime_preedit_commit(cx) || self.ime.take_just_committed()) {
-                        self.stage.update(cx, |st, stcx| {
+                        let selected = self.stage.update(cx, |st, stcx| {
                             let q = st.side_chats_search_query.trim().to_ascii_lowercase();
-                            if let Some((tid, _)) = st
+                            let found = st
                                 .thread_tabs
                                 .iter()
                                 .find(|(_, lbl)| {
                                     q.is_empty() || lbl.to_ascii_lowercase().contains(&q)
                                 })
-                                .cloned()
-                            {
-                                st.select_thread_with_messages(Some(tid));
+                                .cloned();
+                            if let Some((tid, _)) = found {
+                                st.select_thread_with_messages(Some(tid.clone()));
                                 st.dismiss_side_chats_popover();
+                                stcx.notify();
+                                st.active_chat_id.map(|cid| (cid, tid))
+                            } else {
+                                stcx.notify();
+                                None
                             }
-                            stcx.notify();
                         });
+                        if let Some((cid, tid)) = selected {
+                            self.on_stage_thread_changed(cid, Some(tid), cx);
+                        }
                     }
                     cx.notify();
                     true

@@ -116,6 +116,7 @@ pub struct ShellSessionSyncState {
         HashMap<u64, Vec<gpui_telegram_client::net::http_client::ChatMemberItem>>,
     pub channel_lead_by_chat: HashMap<u64, u64>,
     pub pending_outgoing_nonces: HashMap<u64, u64>,
+    pub pending_side_chat_nonces: HashMap<u64, (u64, String)>,
     pub resolved_outgoing_nonces: HashMap<u64, u64>,
     pub chat_commit_chain: Arc<ChatCommitChain>,
     pub pending_nonce_reactions: HashMap<u64, Vec<(String, bool)>>,
@@ -175,6 +176,7 @@ impl ShellSessionSyncState {
             chat_members_by_chat: HashMap::new(),
             channel_lead_by_chat: HashMap::new(),
             pending_outgoing_nonces: HashMap::new(),
+            pending_side_chat_nonces: HashMap::new(),
             resolved_outgoing_nonces: HashMap::new(),
             chat_commit_chain: Arc::new(ChatCommitChain::new()),
             pending_nonce_reactions: HashMap::new(),
@@ -258,6 +260,7 @@ impl ShellSessionSyncState {
     /// Clears per-message optimistic nonce and reaction tracking maps.
     pub fn clear_message_tracking(&mut self) {
         self.pending_outgoing_nonces.clear();
+        self.pending_side_chat_nonces.clear();
         self.resolved_outgoing_nonces.clear();
         self.chat_commit_chain.clear();
         self.pending_nonce_reactions.clear();

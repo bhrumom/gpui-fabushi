@@ -9494,6 +9494,7 @@ impl AppShell {
                 if let Some(cid) = active_chat {
                     self.clear_persisted_local_messages_for_chat(cid);
                     self.stage.update(cx, |st, scx| {
+                        st.clear_side_chats_for_chat(cid);
                         st.messages.clear();
                         st.chat_histories.insert(cid, Vec::new());
                         st.pinned_message = None;
@@ -15833,10 +15834,20 @@ impl AppShell {
                                             } else {
                                                 format!("Thread #{next_idx}")
                                             };
-                                            this.stage.update(cx, |st, scx| {
-                                                st.append_and_focus_thread_tab(lbl.clone());
-                                                scx.notify();
-                                            });
+                                            let (cid_opt, created_tid) =
+                                                this.stage.update(cx, |st, scx| {
+                                                    let tid = st
+                                                        .append_and_focus_thread_tab(lbl.clone());
+                                                    scx.notify();
+                                                    (st.active_chat_id, tid)
+                                                });
+                                            if let Some(cid) = cid_opt {
+                                                this.on_stage_thread_changed(
+                                                    cid,
+                                                    Some(created_tid),
+                                                    cx,
+                                                );
+                                            }
                                             this.bot_fusion_branch_from_active_message(
                                                 format!("m-{next_idx}"),
                                                 Some(lbl),
@@ -15870,11 +15881,15 @@ impl AppShell {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.stage.update(cx, |st, scx| {
-                                        st.active_thread_id = None;
+                                    let cid_opt = this.stage.update(cx, |st, scx| {
+                                        st.select_thread_with_messages(None);
                                         st.thread_tab_menu_id = None;
                                         scx.notify();
+                                        st.active_chat_id
                                     });
+                                    if let Some(cid) = cid_opt {
+                                        this.on_stage_thread_changed(cid, None, cx);
+                                    }
                                     cx.notify();
                                 }),
                             )
@@ -15942,11 +15957,19 @@ impl AppShell {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
-                                        this.stage.update(cx, |st, scx| {
-                                            st.active_thread_id = Some(tid_click.clone());
+                                        let cid_opt = this.stage.update(cx, |st, scx| {
+                                            st.select_thread_with_messages(Some(tid_click.clone()));
                                             st.thread_tab_menu_id = None;
                                             scx.notify();
+                                            st.active_chat_id
                                         });
+                                        if let Some(cid) = cid_opt {
+                                            this.on_stage_thread_changed(
+                                                cid,
+                                                Some(tid_click.clone()),
+                                                cx,
+                                            );
+                                        }
                                         cx.notify();
                                     }),
                                 )
@@ -15980,11 +16003,13 @@ impl AppShell {
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                let removed = this.stage.update(cx, |st, scx| {
-                                                    let res = st.remove_thread_tab(&tid_del);
-                                                    scx.notify();
-                                                    res
-                                                });
+                                                let (removed, next_tid) =
+                                                    this.stage.update(cx, |st, scx| {
+                                                        let res = st.remove_thread_tab(&tid_del);
+                                                        let next = st.active_thread_id.clone();
+                                                        scx.notify();
+                                                        (res, next)
+                                                    });
                                                 if removed.is_some() {
                                                     let msg = if is_zh {
                                                         format!("已删除对话：{lbl_del}")
@@ -15996,6 +16021,19 @@ impl AppShell {
                                                             || this.sidebar.read(cx).active_chat_id,
                                                         )
                                                     {
+                                                        this.stop_active_local_turn_in_thread(
+                                                            cid,
+                                                            Some(&tid_del),
+                                                            cx,
+                                                        );
+                                                        this.client
+                                                            .local_store
+                                                            .delete_side_chat_thread(cid, &tid_del);
+                                                        this.on_stage_thread_changed(
+                                                            cid,
+                                                            next_tid,
+                                                            cx,
+                                                        );
                                                         this.show_chat_toast(cid, msg, 1800, cx);
                                                     }
                                                 }

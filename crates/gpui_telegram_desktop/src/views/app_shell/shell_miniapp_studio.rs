@@ -230,16 +230,19 @@ impl AppShell {
         {
             let turns = self.bot_browser.active_local_turns.lock();
             if let Some(cid) = active_cid {
-                if turns.contains_key(&cid) {
+                if turns.keys().any(|(turn_cid, _)| *turn_cid == cid) {
                     return Some(cid);
                 }
             }
-            if turns.len() == 1 {
-                if let Some(&cid) = turns.keys().next() {
-                    if cid > 0 {
-                        return Some(cid);
-                    }
-                }
+            let distinct_cids: Vec<u64> = turns
+                .keys()
+                .map(|(turn_cid, _)| *turn_cid)
+                .filter(|&cid| cid > 0)
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect();
+            if distinct_cids.len() == 1 {
+                return Some(distinct_cids[0]);
             }
         }
         if let Some(cid) = active_cid.filter(|&c| c > 0) {

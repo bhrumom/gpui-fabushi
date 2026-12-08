@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.26.2",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.26.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复旁聊与主聊天会话错乱及消息串线问题：本地优先 Fabushi Bot 旁聊改用独立会话键、独立 SQLite 持久化表与按会话维度隔离的后台轮次/流式更新/错误卡片/上下文统计，不再向服务端主聊天时间线写入或覆盖；切出再重新进入该 Bot 时自动恢复上次停留的旁聊，点击旁聊或主聊天严格展示各自独立内容，彻底杜绝旁聊与主聊天内容拼接在一起。",
+            "修复侧边栏「对话」列表切换旁聊/主聊天时仅改写活动 ID 未同步切换消息列表，以及同会话刷新 `set_chat` 误用主聊天历史覆盖当前旁聊的缺陷。",
+            "修复头像下方 Bot 名称气泡悬停时旁聊下拉列表高频闪烁，以及鼠标向下移入列表后立即消失、必须先点击固定才能操作的交互问题：根据实际渲染的会话 HUD 与名称气泡边界精确对齐下拉悬浮层，并将 GPUI `.occlude()` 命中拦截移至外层悬停容器，鼠标悬停在名称上后可直接向下平滑移入列表点击切换。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Side Chat vs Main Chat session mixup and message bleeding: local-first Fabushi Bot Side Chats now use dedicated per-thread session IDs, isolated SQLite persistence tables, and thread-scoped turn execution, streaming, plan cards, error cards, and context usage without posting or archiving into the flat server Main Chat timeline. Re-entering a bot now restores its last active Side Chat cleanly, and switching between Main Chat and any Side Chat keeps timelines strictly isolated.",
+            "Fixed Side Panel Threads switching mutating `active_thread_id` without swapping message lists and prevented same-chat `set_chat` refreshes or background Main Chat history/PTS updates from overwriting an open Side Chat.",
+            "Fixed rapid flickering and premature mouse-down dismissal on the floating Side Chats dropdown beneath the centered avatar name pill: anchored the hover bridge directly to measured trigger pill / Session HUD bounds and moved GPUI `.occlude()` onto the outer hover zone so hovering the bot name lets you move smoothly down into the list and click items directly without clicking to pin first."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.26.1",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.26.1",

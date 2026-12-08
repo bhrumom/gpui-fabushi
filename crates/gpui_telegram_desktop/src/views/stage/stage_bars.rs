@@ -3457,13 +3457,70 @@ pub fn compute_muse_side_chats_popover_top_y(
     } else {
         46.0
     };
-    let pill_h = if is_thinking { 42.0 } else { 26.0 };
+    let pill_h = if is_thinking { 44.0 } else { 28.0 };
     let base = 8.0 + avatar_h - 6.0 + pill_h;
     if has_inline_header {
         base + 38.0
     } else {
         base
     }
+}
+
+/// Computes the fallback vertical anchor (in px from stage root top) for the topic-switcher
+/// hover bridge when both an optional inline header and the Session HUD strip sit above
+/// the scrolling transcript that hosts `render_muse_apple_stage_header`.
+pub fn compute_muse_side_chats_popover_top_y_with_hud(
+    is_bot: bool,
+    is_group: bool,
+    is_thinking: bool,
+    has_inline_header: bool,
+    has_session_hud: bool,
+) -> f32 {
+    let base =
+        compute_muse_side_chats_popover_top_y(is_bot, is_group, is_thinking, has_inline_header);
+    if has_session_hud {
+        base + 30.0
+    } else {
+        base
+    }
+}
+
+/// Resolves the exact vertical anchor (in px from stage root top) for the topic-switcher
+/// popover so its top edge touches the bottom edge of `#muse-name-topic-switcher` without
+/// ever overlapping the name pill (even when Session HUD is visible or wraps to two lines).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_muse_side_chats_popover_top_y(
+    stage_bounds: Option<Bounds<Pixels>>,
+    transcript_bounds: Option<Bounds<Pixels>>,
+    trigger_bounds: Option<Bounds<Pixels>>,
+    is_bot: bool,
+    is_group: bool,
+    is_thinking: bool,
+    has_inline_header: bool,
+    has_session_hud: bool,
+) -> f32 {
+    if let (Some(stage_b), Some(pill_b)) = (stage_bounds, trigger_bounds) {
+        if f32::from(pill_b.size.height) > 8.0 {
+            let measured = f32::from(pill_b.bottom() - stage_b.origin.y);
+            if measured.is_finite() && measured > 20.0 {
+                return measured;
+            }
+        }
+    }
+    if let (Some(stage_b), Some(tr_b)) = (stage_bounds, transcript_bounds) {
+        let tr_offset = f32::from(tr_b.origin.y - stage_b.origin.y);
+        if tr_offset.is_finite() && tr_offset >= 0.0 {
+            return tr_offset
+                + compute_muse_side_chats_popover_top_y(is_bot, is_group, is_thinking, false);
+        }
+    }
+    compute_muse_side_chats_popover_top_y_with_hud(
+        is_bot,
+        is_group,
+        is_thinking,
+        has_inline_header,
+        has_session_hud,
+    )
 }
 
 /// Props for the Muse / Apple Messages style centered floating avatar header inside `ConversationStage`.
@@ -3485,6 +3542,7 @@ pub struct MuseStageHeaderProps<'a> {
     pub side_chats_open: bool,
     pub profile_popover_open: bool,
     pub hide_center_avatar: bool,
+    pub trigger_bounds_probe: Option<std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>>,
 }
 
 /// Renders the Muse / Dot / Apple Messages style floating centered avatar header with:
@@ -3729,6 +3787,7 @@ pub fn render_muse_apple_stage_header<V: 'static>(
                     .child(
                         div()
                             .id("muse-name-topic-switcher")
+                            .relative()
                             .mt(px(-6.0))
                             .px(px(12.0))
                             .py(px(3.0))
@@ -3744,6 +3803,19 @@ pub fn render_muse_apple_stage_header<V: 'static>(
                             .flex()
                             .flex_col()
                             .items_center()
+                            .when_some(props.trigger_bounds_probe.clone(), |pill, probe| {
+                                pill.child(
+                                    canvas(
+                                        move |bounds, _window, _cx| {
+                                            probe.set(Some(bounds));
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full(),
+                                )
+                            })
                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                 a_side_chats_hover(
                                     this,
@@ -4073,7 +4145,6 @@ pub fn render_side_chats_popover<V: 'static>(
         .border_1()
         .border_color(ob.border_strong_hairline())
         .shadow(palette.popover_shadows())
-        .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .flex()
         .flex_col()
@@ -4193,10 +4264,15 @@ pub fn render_side_chats_popover<V: 'static>(
 
     // 8px transparent hover bridge above the card eliminates any dead hover gap
     // while moving the cursor down from the centered name pill into the popover.
+    // IMPORTANT (GPUI 0.2.2): Keep `.occlude()` on the SAME element as `.on_hover` (NOT on
+    // child `card`), because `HitboxBehavior::BlockMouse` stops reverse hit-testing before
+    // reaching ancestor hitboxes.
     let hover_zone = div()
         .id("muse-side-chats-popover-hover-zone")
         .pt(px(8.0))
         .max_w_full()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .flex()
         .flex_col()
         .items_center()

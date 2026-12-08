@@ -3991,3 +3991,26 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/Cargo.toml` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+### Fabushi v2.26.2 Side-Chat Isolation, SQLite Persistence & Non-Flickering Topic-Switcher Popover Verification (2026-12-08)
+
+- **Scope**:
+  - **SQLite Side-Chat Persistence & Isolation** (`crates/gpui_telegram_client/src/cache/{mod.rs, sqlite_cache.rs, local_store.rs}`):
+    - Added `side_chat_threads` and `side_chat_messages` tables/indexes plus typed `PersistedSideChatThread` / `PersistedSideChatMessage` records and CRUD/active-thread APIs on `SqliteCache` and `LocalStore` (`load_side_chat_threads`, `replace_side_chat_threads`, `set_active_side_chat_thread`, `load_side_chat_messages`, `replace_side_chat_messages`, `delete_side_chat_thread`, `clear_side_chats_for_chat`).
+  - **Side-Chat vs Main-Chat Full Runtime Isolation & Session Restoration** (`crates/gpui_telegram_desktop/src/views/conversation_stage.rs`, `stage/{stage_action_handlers.rs, stage_message_ops.rs}`, `app_shell/{shell_state.rs, shell_bot_browser.rs, shell_ws_sync.rs, shell_stage_actions.rs, shell_bot_fusion.rs, shell_input_ime.rs, shell_composer_actions.rs, shell_calls_rtc.rs, shell_modals.rs, shell_panels_sync.rs, shell_truth.rs, shell_dialogs_fetch.rs, shell_pts_updates.rs, shell_miniapp_studio.rs}`):
+    - Persisted and restored per-chat active Side Chat thread across dialog re-entry and restart (`chat_active_thread_ids`, `StageAction::SelectThread`, `hydrate_persisted_side_chats_for_chat`, `on_stage_thread_changed`), ensuring `set_chat` and Main Chat history/PTS/WS reconciliation never overwrite an open Side Chat or concatenate Side Chat turns into Main Chat.
+    - Keyed local Fabushi Bot turns and sequence guards by `LocalTurnKey = (u64, Option<String>)` with thread-scoped stage/message/plan/streaming/compaction operations (`*_in_thread`), local-first Side Chat sends isolated from `/api/v1/chats/{chat_id}/messages` & sidebar preview overwrites, and `pending_side_chat_nonces` / `side_chat_server_msg_owners` isolation for remote bot chats.
+  - **Topic-Switcher & Session HUD Popover Anti-Flicker and Hover-Down Hitbox Fix** (`crates/gpui_telegram_desktop/src/views/stage/{stage_bars.rs, session_hud.rs}`):
+    - Anchored `#muse-side-chats-popover` flush below `#muse-name-topic-switcher` using live `trigger_bounds_probe` and Session HUD-aware `compute_muse_side_chats_popover_top_y_with_hud` / `resolve_muse_side_chats_popover_top_y`, removing the hover gap below the bot name pill.
+    - Moved GPUI 0.2.2 `.occlude()` off inner popover cards onto the outer `.on_hover(...)` wrapper (`#muse-side-chats-popover-hover-zone` and `hud-execution-popover-hover-zone`) so entering the popover never triggers `HitboxBehavior::BlockMouse` false hover-out flicker or forces click-to-pin.
+- **Automated Verification Results (`--offline --locked` at `v2.26.2` atop `v2.26.1` `b795b529`, `102 / 102` tests PASS, `0` failures)**:
+  - `CARGO_BUILD_JOBS=4 cargo test --offline --locked -p gpui_telegram_client --lib`: **62 / 62 PASS** (including new SQLite reopen round-trip test `side_chat_threads_and_messages_persist_and_isolate_across_reopen`).
+  - `CARGO_BUILD_JOBS=4 cargo test --offline --locked -p gpui_telegram_desktop --test muse_apple_ui_alignment_tests`: **17 / 17 PASS** (including new regression tests `side_chats_popover_geometry_respects_hud_and_uses_non_occluding_card_inside_hover_zone` and `side_chat_restores_active_thread_on_reenter_and_strictly_isolates_from_main_chat`).
+  - `CARGO_BUILD_JOBS=4 cargo test --offline --locked -p gpui_telegram_desktop --test desktop_views_tests`: **18 / 18 PASS**.
+  - `CARGO_BUILD_JOBS=4 cargo test --offline --locked -p gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.26.2` across `Cargo.toml`, `Cargo.lock` (28/28 workspace crates only; zero third-party changes), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (118 releases, `2.26.2` at index `0`, `2.26.1` at index `1`, brand-pure `Fabushi`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

@@ -711,7 +711,6 @@ pub fn render_execution_location_popover<V: 'static>(
         .border_1()
         .border_color(border_strong)
         .shadow(palette.popover_shadows())
-        .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .flex()
         .flex_col()
@@ -1117,10 +1116,15 @@ pub fn render_execution_location_popover<V: 'static>(
         );
 
     // 6px transparent hover bridge eliminates any dead gap between the pill and popover card.
+    // IMPORTANT (GPUI 0.2.2): Keep `.occlude()` on the SAME element as `.on_hover` (NOT on
+    // child `card`), because `HitboxBehavior::BlockMouse` stops reverse hit-testing before
+    // reaching ancestor hitboxes.
     let hover_zone = div()
         .id("hud-execution-popover-hover-zone")
         .pt(px(6.0))
         .max_w_full()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .flex()
         .flex_col()
         .items_start()

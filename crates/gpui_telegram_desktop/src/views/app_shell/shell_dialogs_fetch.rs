@@ -1151,7 +1151,7 @@ impl AppShell {
         self.session_sync.history_in_flight_chat = Some((chat_id, std::time::Instant::now()));
 
         self.stage.update(cx, |st, st_cx| {
-            if st.active_chat_id == Some(chat_id)
+            if st.is_viewing_main_chat(chat_id)
                 && st.messages.is_empty()
                 && !st.loaded_history_chats.contains(&chat_id)
                 && !st.show_bot_start_bar
@@ -1281,24 +1281,29 @@ impl AppShell {
                                     &persisted_locals,
                                 );
                                 if res {
+                                    let viewing_main = st.is_viewing_main_chat(chat_id);
                                     for (mid, exp) in exp_pairs {
                                         st.message_expirations.insert(mid, exp);
                                     }
                                     if let Some(ref rich) = rich_msgs {
-                                        overlay_rich_message_metadata(&mut st.messages, rich);
-                                        st.row_height_cache.mark_dirty();
+                                        if viewing_main {
+                                            overlay_rich_message_metadata(&mut st.messages, rich);
+                                            st.row_height_cache.mark_dirty();
+                                        }
                                         if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
                                             overlay_rich_message_metadata(hist, rich);
                                         }
                                     }
                                     if let Some(max_read) = outbox_read_max {
-                                        for m in &mut st.messages {
-                                            if m.is_outgoing() && m.id > 0 {
-                                                m.delivery_status = if m.id <= max_read {
-                                                    crate::views::stage::cards::DeliveryStatus::Read
-                                                } else {
-                                                    crate::views::stage::cards::DeliveryStatus::Sent
-                                                };
+                                        if viewing_main {
+                                            for m in &mut st.messages {
+                                                if m.is_outgoing() && m.id > 0 {
+                                                    m.delivery_status = if m.id <= max_read {
+                                                        crate::views::stage::cards::DeliveryStatus::Read
+                                                    } else {
+                                                        crate::views::stage::cards::DeliveryStatus::Sent
+                                                    };
+                                                }
                                             }
                                         }
                                         if let Some(hist) = st.chat_histories.get_mut(&chat_id) {

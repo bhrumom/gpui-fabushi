@@ -439,6 +439,35 @@ pub fn format_prompt_with_staged_attachments(
     format!("{}{}", user_prompt.trim_end(), block)
 }
 
+/// Key isolating active 1:1 local Fabushi bot turns by `(chat_id, thread_id)`:
+/// `None` represents the chat's Main Chat; `Some(tid)` represents an isolated Side Chat (`旁聊`).
+pub type LocalTurnKey = (u64, Option<String>);
+
+/// Builds the canonical Hermes session ID for a 1:1 local Fabushi bot chat or Side Chat (`旁聊`).
+/// Main Chat retains `local_chat_{chat_id}_bot_{bot_user_id}` for 100% backward compatibility,
+/// while Side Chats receive a completely isolated `local_chat_{chat_id}_bot_{bot_user_id}_thread_{tid}` session.
+pub fn local_fabushi_session_id(
+    chat_id: u64,
+    bot_user_id: i64,
+    thread_id: Option<&str>,
+) -> String {
+    match thread_id.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tid) => format!("local_chat_{chat_id}_bot_{bot_user_id}_thread_{tid}"),
+        None => format!("local_chat_{chat_id}_bot_{bot_user_id}"),
+    }
+}
+
+/// Extracts the Side Chat `thread_id` from a canonical local Fabushi session ID, if present.
+pub fn extract_thread_id_from_local_session_id(session_id: &str) -> Option<String> {
+    let trimmed = session_id.trim();
+    if !trimmed.starts_with("local_chat_") {
+        return None;
+    }
+    let (_, suffix) = trimmed.rsplit_once("_thread_")?;
+    let tid = suffix.trim();
+    (!tid.is_empty()).then(|| tid.to_string())
+}
+
 /// AppShell-owned state tracking the local `BotBrowserOrchestrator`, in-process `FabushiBotHost`,
 /// client-side E2EE `UnlockedUserVaultKey`, Device Trust Ring state, and `card_id -> (chat_id, local_msg_id)`.
 pub struct ShellBotBrowserState {
@@ -477,13 +506,13 @@ pub struct ShellBotBrowserState {
     pub browser_settings_busy: Option<String>,
     pub browser_poll_generation: u64,
     pub group_orchestrator: super::shell_group_orchestrator::ShellGroupOrchestratorState,
-    /// Active 1:1 local Fabushi bot turn handles keyed by `chat_id` for immediate cancellation
-    /// and wake-up coalescing.
+    /// Active 1:1 local Fabushi bot turn handles keyed by `(chat_id, thread_id)` for immediate
+    /// cancellation and wake-up coalescing without Side Chats colliding with Main Chat.
     pub active_local_turns:
-        Arc<parking_lot::Mutex<HashMap<u64, (u64, tokio::task::JoinHandle<()>)>>>,
-    /// Latest synchronously-assigned local turn sequence per `chat_id` so superseded turn
-    /// event consumers stop immediately without posting stale bubbles or clearing UI busy state.
-    pub latest_turn_seq_by_chat: Arc<parking_lot::Mutex<HashMap<u64, u64>>>,
+        Arc<parking_lot::Mutex<HashMap<LocalTurnKey, (u64, tokio::task::JoinHandle<()>)>>>,
+    /// Latest synchronously-assigned local turn sequence per `(chat_id, thread_id)` so superseded
+    /// turn event consumers stop immediately without posting stale bubbles or clearing UI busy state.
+    pub latest_turn_seq_by_chat: Arc<parking_lot::Mutex<HashMap<LocalTurnKey, u64>>>,
     pub local_turn_seq: u64,
     /// Live snapshots of background watched tasks rendered in the Antigravity-style bottom
     /// `"N tasks running"` bar/popover and right-side `Background Task Output` viewer.
@@ -3159,11 +3188,7 @@ impl AppShell {
             return;
         };
 
-        let is_busy = self
-            .bot_browser
-            .active_local_turns
-            .lock()
-            .contains_key(&chat_id);
+        let is_busy = self.has_running_local_turn_in_thread(chat_id, None);
         if is_busy {
             let queue = self
                 .bot_browser
@@ -3242,38 +3267,117 @@ impl AppShell {
         self.show_toast(toast_msg, 2400, cx);
 
         let prompt = wakeup.build_wakeup_prompt();
-        self.spawn_local_fabushi_turn_with_images(chat_id, target, None, prompt, Vec::new(), cx);
+        self.spawn_local_fabushi_turn_in_thread(chat_id, None, target, None, prompt, cx);
     }
 
-    /// Returns `true` if `chat_id` currently has a live, unfinished local Fabushi bot turn,
-    /// pruning any stale already-finished `JoinHandle` entry automatically.
-    pub(crate) fn has_running_local_turn(&self, chat_id: u64) -> bool {
+    /// Returns `true` if `(chat_id, thread_id)` currently has a live, unfinished local Fabushi bot
+    /// turn, pruning any stale already-finished `JoinHandle` entry automatically.
+    pub(crate) fn has_running_local_turn_in_thread(
+        &self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+    ) -> bool {
+        let key: LocalTurnKey = (
+            chat_id,
+            thread_id
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string),
+        );
         let mut guard = self.bot_browser.active_local_turns.lock();
-        match guard.get(&chat_id) {
+        match guard.get(&key) {
             Some((_, handle)) if !handle.is_finished() => true,
             Some(_) => {
-                guard.remove(&chat_id);
+                guard.remove(&key);
                 false
             }
             None => false,
         }
     }
 
-    /// Cancels an active 1:1 local Fabushi bot turn for `chat_id` and clears any pending queued wakeups.
-    pub fn stop_active_local_turn(&mut self, chat_id: u64, _cx: &mut Context<Self>) -> bool {
-        self.bot_browser.pending_watch_wakeups.remove(&chat_id);
-        self.bot_browser.pending_takeover_resumes.remove(&chat_id);
+    /// Returns `true` if `chat_id` currently has any live, unfinished local Fabushi bot turn
+    /// (in Main Chat or any Side Chat), pruning finished `JoinHandle` entries automatically.
+    pub(crate) fn has_running_local_turn(&self, chat_id: u64) -> bool {
+        let mut guard = self.bot_browser.active_local_turns.lock();
+        let finished_keys: Vec<LocalTurnKey> = guard
+            .iter()
+            .filter(|((cid, _), (_, handle))| *cid == chat_id && handle.is_finished())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in finished_keys {
+            guard.remove(&key);
+        }
+        guard.keys().any(|(cid, _)| *cid == chat_id)
+    }
+
+    /// Cancels an active 1:1 local Fabushi bot turn for a specific `(chat_id, thread_id)` pair.
+    pub fn stop_active_local_turn_in_thread(
+        &mut self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        let normalized_tid = thread_id
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        if normalized_tid.is_none() {
+            self.bot_browser.pending_watch_wakeups.remove(&chat_id);
+            self.bot_browser.pending_takeover_resumes.remove(&chat_id);
+        }
+        let key: LocalTurnKey = (chat_id, normalized_tid);
         self.bot_browser.local_turn_seq = self.bot_browser.local_turn_seq.wrapping_add(1);
         let cancel_seq = self.bot_browser.local_turn_seq;
         self.bot_browser
             .latest_turn_seq_by_chat
             .lock()
-            .insert(chat_id, cancel_seq);
-        if let Some((_, handle)) = self.bot_browser.active_local_turns.lock().remove(&chat_id) {
+            .insert(key.clone(), cancel_seq);
+        if let Some((_, handle)) = self.bot_browser.active_local_turns.lock().remove(&key) {
             handle.abort();
             return true;
         }
         false
+    }
+
+    /// Cancels the active 1:1 local Fabushi bot turn for `chat_id`'s currently viewed thread
+    /// (Main Chat or active Side Chat).
+    pub fn stop_active_local_turn(&mut self, chat_id: u64, cx: &mut Context<Self>) -> bool {
+        let active_tid = {
+            let st = self.stage.read(cx);
+            if st.active_chat_id == Some(chat_id) && !st.draft_side_chat {
+                st.active_thread_id.clone()
+            } else {
+                None
+            }
+        };
+        self.stop_active_local_turn_in_thread(chat_id, active_tid.as_deref(), cx)
+    }
+
+    /// Cancels all active 1:1 local Fabushi bot turns (Main Chat + every Side Chat) for `chat_id`.
+    pub fn stop_all_local_turns_for_chat(&mut self, chat_id: u64) {
+        self.bot_browser.pending_watch_wakeups.remove(&chat_id);
+        self.bot_browser.pending_takeover_resumes.remove(&chat_id);
+        let keys: Vec<LocalTurnKey> = {
+            let mut active = self.bot_browser.active_local_turns.lock();
+            let ks: Vec<LocalTurnKey> = active
+                .keys()
+                .filter(|(cid, _)| *cid == chat_id)
+                .cloned()
+                .collect();
+            for k in &ks {
+                if let Some((_, handle)) = active.remove(k) {
+                    handle.abort();
+                }
+            }
+            ks
+        };
+        let mut seqs = self.bot_browser.latest_turn_seq_by_chat.lock();
+        for k in keys {
+            self.bot_browser.local_turn_seq = self.bot_browser.local_turn_seq.wrapping_add(1);
+            seqs.insert(k, self.bot_browser.local_turn_seq);
+        }
+        self.bot_browser.local_turn_seq = self.bot_browser.local_turn_seq.wrapping_add(1);
+        seqs.insert((chat_id, None), self.bot_browser.local_turn_seq);
     }
 
     /// Immediately wakes a sleeping background watch task on user request (`Wake Now`).
@@ -6399,11 +6503,39 @@ impl AppShell {
         prompt: String,
         cx: &mut Context<Self>,
     ) {
-        self.spawn_local_fabushi_turn_with_images(
+        let inferred_thread = explicit_session_id
+            .as_deref()
+            .and_then(extract_thread_id_from_local_session_id);
+        self.spawn_local_fabushi_turn_with_attachments_in_thread(
             chat_id,
+            inferred_thread,
             target,
             explicit_session_id,
             prompt,
+            Vec::new(),
+            Vec::new(),
+            cx,
+        );
+    }
+
+    /// Thread-scoped variant of [`Self::spawn_local_fabushi_turn`] that strictly isolates
+    /// Side Chat (`旁聊`) turns from Main Chat (`None`).
+    pub fn spawn_local_fabushi_turn_in_thread(
+        &mut self,
+        chat_id: u64,
+        target_thread_id: Option<String>,
+        target: LocalFabushiBotTarget,
+        explicit_session_id: Option<String>,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_local_fabushi_turn_with_attachments_in_thread(
+            chat_id,
+            target_thread_id,
+            target,
+            explicit_session_id,
+            prompt,
+            Vec::new(),
             Vec::new(),
             cx,
         );
@@ -6420,8 +6552,12 @@ impl AppShell {
         images: Vec<gpui_telegram_agent::hermes::HermesImageAttachment>,
         cx: &mut Context<Self>,
     ) {
-        self.spawn_local_fabushi_turn_with_attachments(
+        let inferred_thread = explicit_session_id
+            .as_deref()
+            .and_then(extract_thread_id_from_local_session_id);
+        self.spawn_local_fabushi_turn_with_attachments_in_thread(
             chat_id,
+            inferred_thread,
             target,
             explicit_session_id,
             prompt,
@@ -6432,12 +6568,41 @@ impl AppShell {
     }
 
     /// Full multimodal + file/voice attachment variant of [`Self::spawn_local_fabushi_turn`].
-    /// Copies every attached file/audio/voice into the target bot's workspace directory so tools
-    /// (`read_file`, `search_files`, `terminal`, `execute_code`, `speech_to_text`) can inspect
-    /// them directly within `SecurityEngine` workspace confinement.
     pub fn spawn_local_fabushi_turn_with_attachments(
         &mut self,
         chat_id: u64,
+        target: LocalFabushiBotTarget,
+        explicit_session_id: Option<String>,
+        prompt: String,
+        images: Vec<gpui_telegram_agent::hermes::HermesImageAttachment>,
+        attachments: Vec<LocalTurnAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        let inferred_thread = explicit_session_id
+            .as_deref()
+            .and_then(extract_thread_id_from_local_session_id);
+        self.spawn_local_fabushi_turn_with_attachments_in_thread(
+            chat_id,
+            inferred_thread,
+            target,
+            explicit_session_id,
+            prompt,
+            images,
+            attachments,
+            cx,
+        );
+    }
+
+    /// Thread-scoped full multimodal + file/voice attachment local Fabushi Bot turn runner.
+    /// Copies every attached file/audio/voice into the target bot's workspace directory so tools
+    /// (`read_file`, `search_files`, `terminal`, `execute_code`, `speech_to_text`) can inspect
+    /// them directly within `SecurityEngine` workspace confinement, while strictly isolating
+    /// Side Chat (`Some(tid)`) sessions, timelines, and persistence from Main Chat (`None`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_local_fabushi_turn_with_attachments_in_thread(
+        &mut self,
+        chat_id: u64,
+        target_thread_id: Option<String>,
         target: LocalFabushiBotTarget,
         explicit_session_id: Option<String>,
         prompt: String,
@@ -6456,8 +6621,20 @@ impl AppShell {
         }
         self.ensure_local_webmcp_bridge_listener(cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
+
+        let target_thread_id = target_thread_id
+            .or_else(|| {
+                explicit_session_id
+                    .as_deref()
+                    .and_then(extract_thread_id_from_local_session_id)
+            })
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let is_side_chat_turn = target_thread_id.is_some();
+        let turn_key: LocalTurnKey = (chat_id, target_thread_id.clone());
+
         let is_reactive_wakeup = prompt.trim_start().starts_with("[REACTIVE_WAKEUP]");
-        if !is_reactive_wakeup {
+        if !is_reactive_wakeup && !is_side_chat_turn {
             self.bot_browser.consecutive_auto_wakeups.insert(chat_id, 0);
         }
         self.bot_browser.local_turn_seq = self.bot_browser.local_turn_seq.wrapping_add(1);
@@ -6465,8 +6642,12 @@ impl AppShell {
         self.bot_browser
             .latest_turn_seq_by_chat
             .lock()
-            .insert(chat_id, turn_seq);
-        if let Some((_, prev_handle)) = self.bot_browser.active_local_turns.lock().remove(&chat_id)
+            .insert(turn_key.clone(), turn_seq);
+        if let Some((_, prev_handle)) = self
+            .bot_browser
+            .active_local_turns
+            .lock()
+            .remove(&turn_key)
         {
             prev_handle.abort();
         }
@@ -6490,8 +6671,9 @@ impl AppShell {
             let low = sid.to_ascii_lowercase();
             low.contains("thread") || low.contains("side") || low.starts_with("group:")
         });
-        let session_id = explicit_session_id
-            .unwrap_or_else(|| format!("local_chat_{chat_id}_bot_{}", target.bot_user_id));
+        let session_id = explicit_session_id.unwrap_or_else(|| {
+            local_fabushi_session_id(chat_id, target.bot_user_id, target_thread_id.as_deref())
+        });
         let is_group_room = stage_is_group
             || self
                 .session_sync
@@ -6500,6 +6682,7 @@ impl AppShell {
                 .is_some_and(|rc| rc.is_group || rc.is_channel)
             || gpui_telegram_agent::fabushi_bot::is_room_session_key(&session_id);
         let is_eligible_main_chat_turn = !is_reactive_wakeup
+            && !is_side_chat_turn
             && !explicit_session_is_side
             && stage_thread_id.is_none()
             && !stage_draft_side_chat
@@ -6513,24 +6696,31 @@ impl AppShell {
         let lang = self.active_lang_id().to_string();
         let is_zh = lang.starts_with("zh");
         let thinking_txt = tr_str(&lang, "正在思考…", "Thinking…").to_string();
-        self.sidebar.update(cx, |sb, sb_cx| {
-            sb.set_typing(chat_id, Some(thinking_txt.clone()));
-            sb.set_bot_execution_state(chat_id, "working");
-            sb_cx.notify();
-        });
-        self.stage.update(cx, |st, st_cx| {
-            if st.active_chat_id == Some(chat_id) {
+        if !is_side_chat_turn {
+            self.sidebar.update(cx, |sb, sb_cx| {
+                sb.set_typing(chat_id, Some(thinking_txt.clone()));
+                sb.set_bot_execution_state(chat_id, "working");
+                sb_cx.notify();
+            });
+        }
+        let viewing_target_thread = self.stage.update(cx, |st, st_cx| {
+            if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
                 st.is_bot_chat = true;
                 st.set_live_agent_steps(Vec::new());
                 st.set_bot_activity("thinking", Some(thinking_txt.clone()));
                 st.start_bot_activity_ticker(st_cx);
                 st_cx.notify();
+                true
+            } else {
+                false
             }
         });
-        self.composer.update(cx, |c, ccx| {
-            c.set_agent_busy(true);
-            ccx.notify();
-        });
+        if viewing_target_thread {
+            self.composer.update(cx, |c, ccx| {
+                c.set_agent_busy(true);
+                ccx.notify();
+            });
+        }
 
         let Some(fence) = self.capture_client_fence() else {
             return;
@@ -6786,6 +6976,7 @@ impl AppShell {
                 };
             let feed_service_bg = Arc::clone(self.ensure_fabushi_harness().feed_service());
             let moment_cb_bg = self.build_bot_moment_published_callback(feed_service_bg);
+            let turn_key_bg = turn_key.clone();
             runtime_bg.spawn(async move {
                 let uid_str = user_id.to_string();
                 let core = host.core_engine();
@@ -7032,12 +7223,12 @@ impl AppShell {
                     None => prompt_with_files,
                 };
 
-                if latest_turn_seq_arc.lock().get(&chat_id).copied() != Some(turn_seq) {
+                if latest_turn_seq_arc.lock().get(&turn_key_bg).copied() != Some(turn_seq) {
                     return;
                 }
                 let prev_handle = {
                     let mut guard = active_turns_bg.lock();
-                    guard.remove(&chat_id).map(|(_, h)| h)
+                    guard.remove(&turn_key_bg).map(|(_, h)| h)
                 };
                 if let Some(prev) = prev_handle {
                     let _ = engine.cancel_session(&session_id_for_run);
@@ -7066,11 +7257,15 @@ impl AppShell {
                     Ok((mut rx, handle)) => {
                         {
                             let mut guard = active_turns_bg.lock();
-                            if latest_turn_seq_arc.lock().get(&chat_id).copied() != Some(turn_seq) {
+                            if latest_turn_seq_arc.lock().get(&turn_key_bg).copied()
+                                != Some(turn_seq)
+                            {
                                 handle.abort();
                                 return;
                             }
-                            if let Some((_, prev)) = guard.insert(chat_id, (turn_seq, handle)) {
+                            if let Some((_, prev)) =
+                                guard.insert(turn_key_bg.clone(), (turn_seq, handle))
+                            {
                                 prev.abort();
                             }
                         }
@@ -7080,8 +7275,11 @@ impl AppShell {
                             }
                         }
                         let mut guard = active_turns_bg.lock();
-                        if guard.get(&chat_id).is_some_and(|(seq, _)| *seq == turn_seq) {
-                            guard.remove(&chat_id);
+                        if guard
+                            .get(&turn_key_bg)
+                            .is_some_and(|(seq, _)| *seq == turn_seq)
+                        {
+                            guard.remove(&turn_key_bg);
                         }
                     }
                     Err(err) => {
@@ -7098,7 +7296,7 @@ impl AppShell {
                 return;
             }
             let is_current_turn = || {
-                latest_turn_seq_ui.lock().get(&chat_id).copied() == Some(turn_seq)
+                latest_turn_seq_ui.lock().get(&turn_key).copied() == Some(turn_seq)
             };
             if !is_current_turn() {
                 return;
@@ -7212,7 +7410,7 @@ impl AppShell {
                                     let is_latest = shell.stage.update(cx, |st, st_cx| {
                                         let mut changed = false;
                                         let mut remapped = false;
-                                        if st.active_chat_id == Some(chat_id)
+                                        if st.is_viewing_main_chat(chat_id)
                                             && reconcile_stage_message_list(
                                                 &mut st.messages,
                                                 nonce,
@@ -7330,8 +7528,11 @@ impl AppShell {
                                 return;
                             }
                             let is_active = shell.stage.update(cx, |st, st_cx| {
-                                st.set_context_usage_for_chat(chat_id, Some(vm.clone()));
-                                if st.active_chat_id == Some(chat_id) {
+                                if !is_side_chat_turn {
+                                    st.context_usage_by_chat.insert(chat_id, vm.clone());
+                                }
+                                if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
+                                    st.context_usage = Some(vm.clone());
                                     st_cx.notify();
                                     true
                                 } else {
@@ -7372,16 +7573,29 @@ impl AppShell {
                                 return;
                             }
                             let (updated_vm, marker_local_id) = shell.stage.update(cx, |st, st_cx| {
-                                st.apply_compaction_snapshot_for_chat(chat_id, &compaction);
-                                let mid = st.upsert_context_compaction_marker(
+                                let viewing = st
+                                    .is_viewing_thread(chat_id, target_thread_id.as_deref());
+                                if !is_side_chat_turn {
+                                    let saved_active = st.context_usage.clone();
+                                    st.apply_compaction_snapshot_for_chat(chat_id, &compaction);
+                                    if !viewing {
+                                        st.context_usage = saved_active;
+                                    }
+                                } else if viewing {
+                                    if let Some(ref mut u) = st.context_usage {
+                                        u.apply_compaction_snapshot(&compaction);
+                                    }
+                                }
+                                let mid = st.upsert_context_compaction_marker_in_thread(
                                     chat_id,
+                                    target_thread_id.as_deref(),
                                     marker.clone(),
                                     &ts,
                                 );
-                                if is_running && st.active_chat_id == Some(chat_id) {
+                                if is_running && viewing {
                                     st.start_compaction_ticker(st_cx);
                                 }
-                                let vm = if st.active_chat_id == Some(chat_id) {
+                                let vm = if viewing {
                                     st_cx.notify();
                                     st.context_usage.clone()
                                 } else {
@@ -7390,11 +7604,15 @@ impl AppShell {
                                 (vm, mid)
                             });
                             if !is_running {
-                                shell.persist_local_chat_message_from_stage(
-                                    chat_id,
-                                    marker_local_id,
-                                    cx,
-                                );
+                                if let Some(ref tid) = target_thread_id {
+                                    shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                                } else {
+                                    shell.persist_local_chat_message_from_stage(
+                                        chat_id,
+                                        marker_local_id,
+                                        cx,
+                                    );
+                                }
                             }
                             if let Some(vm) = updated_vm {
                                 let pop_open = shell.stage.read(cx).context_popover_open;
@@ -7503,7 +7721,7 @@ impl AppShell {
                                     return;
                                 }
                                 shell.stage.update(cx, |st, st_cx| {
-                                    if st.active_chat_id == Some(chat_id) {
+                                    if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
                                         st.set_live_agent_steps(steps_snap);
                                         st.set_bot_activity("thinking", Some(detail_lbl));
                                         st_cx.notify();
@@ -7551,8 +7769,9 @@ impl AppShell {
                                     return;
                                 }
                                 shell.stage.update(cx, |st, st_cx| {
-                                    st.upsert_streaming_bot_message(
+                                    st.upsert_streaming_bot_message_in_thread(
                                         chat_id,
+                                        target_thread_id.as_deref(),
                                         nonce,
                                         sender_uid,
                                         &name,
@@ -7561,7 +7780,9 @@ impl AppShell {
                                         &ts,
                                         txt,
                                     );
-                                    st.ensure_streaming_reveal_ticker(st_cx);
+                                    if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
+                                        st.ensure_streaming_reveal_ticker(st_cx);
+                                    }
                                     st_cx.notify();
                                 });
                             });
@@ -7639,18 +7860,24 @@ impl AppShell {
                             if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
-                            shell.sidebar.update(cx, |sb, sb_cx| {
-                                if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id) {
-                                    d.last_message =
-                                        super::shell_pts_updates::format_sidebar_preview(&txt_ui);
-                                    d.timestamp = ts.clone();
-                                    d.delivery_status = DialogDeliveryStatus::Read;
-                                }
-                                sb_cx.notify();
-                            });
+                            if !is_side_chat_turn {
+                                shell.sidebar.update(cx, |sb, sb_cx| {
+                                    if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id)
+                                    {
+                                        d.last_message =
+                                            super::shell_pts_updates::format_sidebar_preview(
+                                                &txt_ui,
+                                            );
+                                        d.timestamp = ts.clone();
+                                        d.delivery_status = DialogDeliveryStatus::Read;
+                                    }
+                                    sb_cx.notify();
+                                });
+                            }
                             shell.stage.update(cx, |st, st_cx| {
-                                st.finalize_streaming_bot_message(
+                                st.finalize_streaming_bot_message_in_thread(
                                     chat_id,
+                                    target_thread_id.as_deref(),
                                     nonce,
                                     sender_uid,
                                     &name,
@@ -7661,11 +7888,14 @@ impl AppShell {
                                 );
                                 st_cx.notify();
                             });
+                            if let Some(ref tid) = target_thread_id {
+                                shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                            }
                         });
 
-                        // Archive each staged update bubble in strict FIFO chat commit order so
-                        // server message_ids always follow exact user -> commentary -> final order.
-                        if is_current_turn() {
+                        // Archive each staged Main Chat update bubble in strict FIFO chat commit
+                        // order; Side Chats are strictly locally isolated and persisted in SQLite.
+                        if !is_side_chat_turn && is_current_turn() {
                             let commit_ticket = chat_commit_chain.enqueue(chat_id);
                             spawn_archive_bubble(
                                 nonce,
@@ -7720,7 +7950,11 @@ impl AppShell {
                                     shell
                                         .stage
                                         .read(cx)
-                                        .find_recent_active_plan_card(chat_id, sender_uid)
+                                        .find_recent_active_plan_card_in_thread(
+                                            chat_id,
+                                            target_thread_id.as_deref(),
+                                            sender_uid,
+                                        )
                                 });
                                 let card_local_id = reused_id.unwrap_or_else(|| {
                                     shell
@@ -7729,15 +7963,17 @@ impl AppShell {
                                 });
                                 let collapsed_ids = shell.stage.update(cx, |st, st_cx| {
                                     let collapsed = if reused_id.is_none() {
-                                        st.collapse_agent_plan_cards_returning_ids(
+                                        st.collapse_agent_plan_cards_in_thread_returning_ids(
                                             chat_id,
+                                            target_thread_id.as_deref(),
                                             Some(card_local_id),
                                         )
                                     } else {
                                         Vec::new()
                                     };
-                                    st.upsert_agent_plan_card(
+                                    st.upsert_agent_plan_card_in_thread(
                                         chat_id,
+                                        target_thread_id.as_deref(),
                                         card_local_id,
                                         sender_uid,
                                         &name,
@@ -7749,14 +7985,20 @@ impl AppShell {
                                     st_cx.notify();
                                     collapsed
                                 });
-                                for old_id in collapsed_ids {
-                                    shell.persist_local_chat_message_from_stage(chat_id, old_id, cx);
+                                if let Some(ref tid) = target_thread_id {
+                                    shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                                } else {
+                                    for old_id in collapsed_ids {
+                                        shell.persist_local_chat_message_from_stage(
+                                            chat_id, old_id, cx,
+                                        );
+                                    }
+                                    shell.persist_local_chat_message_from_stage(
+                                        chat_id,
+                                        card_local_id,
+                                        cx,
+                                    );
                                 }
-                                shell.persist_local_chat_message_from_stage(
-                                    chat_id,
-                                    card_local_id,
-                                    cx,
-                                );
                                 Some(card_local_id)
                             })
                             .ok()
@@ -7868,17 +8110,24 @@ impl AppShell {
                                 if !fence.is_valid(shell) || !is_current_turn() {
                                     return Vec::new();
                                 }
-                                shell.sidebar.update(cx, |sb, sb_cx| {
-                                    sb.set_typing(chat_id, Some(typing_txt));
-                                    sb_cx.notify();
-                                });
-                                shell.stage.update(cx, |st, st_cx| {
+                                if !is_side_chat_turn {
+                                    shell.sidebar.update(cx, |sb, sb_cx| {
+                                        sb.set_typing(chat_id, Some(typing_txt));
+                                        sb_cx.notify();
+                                    });
+                                }
+                                let to_archive = shell.stage.update(cx, |st, st_cx| {
                                     let mut changed = false;
                                     let mut to_archive = Vec::new();
                                     for (prev_nonce, prev_txt) in detached_stage_bubbles {
-                                        if st.has_message_in_chat(chat_id, prev_nonce) {
-                                            st.finalize_streaming_bot_message(
+                                        if st.has_message_in_thread(
+                                            chat_id,
+                                            target_thread_id.as_deref(),
+                                            prev_nonce,
+                                        ) {
+                                            st.finalize_streaming_bot_message_in_thread(
                                                 chat_id,
+                                                target_thread_id.as_deref(),
                                                 prev_nonce,
                                                 sender_uid,
                                                 &name,
@@ -7891,7 +8140,7 @@ impl AppShell {
                                             changed = true;
                                         }
                                     }
-                                    if st.active_chat_id == Some(chat_id) {
+                                    if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
                                         st.flush_streaming_reveal();
                                         st.set_live_agent_steps(steps_snap);
                                         st.set_bot_activity(activity_kind, Some(act_detail));
@@ -7901,24 +8150,34 @@ impl AppShell {
                                         st_cx.notify();
                                     }
                                     to_archive
-                                })
+                                });
+                                if !to_archive.is_empty() {
+                                    if let Some(ref tid) = target_thread_id {
+                                        shell.persist_side_chat_messages_for_thread(
+                                            chat_id, tid, cx,
+                                        );
+                                    }
+                                }
+                                to_archive
                             })
                             .unwrap_or_default();
                         if is_current_turn() {
                             for (arch_nonce, arch_txt) in finalized_for_archive {
                                 last_commentary_nonce = Some(arch_nonce);
                                 last_commentary_text = Some(arch_txt.clone());
-                                let commit_ticket = chat_commit_chain.enqueue(chat_id);
-                                spawn_archive_bubble(
-                                    arch_nonce,
-                                    arch_txt,
-                                    commit_ticket,
-                                    weak.clone(),
-                                    app,
-                                    fence.clone(),
-                                    runtime.clone(),
-                                    remapped_nonces.clone(),
-                                );
+                                if !is_side_chat_turn {
+                                    let commit_ticket = chat_commit_chain.enqueue(chat_id);
+                                    spawn_archive_bubble(
+                                        arch_nonce,
+                                        arch_txt,
+                                        commit_ticket,
+                                        weak.clone(),
+                                        app,
+                                        fence.clone(),
+                                        runtime.clone(),
+                                        remapped_nonces.clone(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -7968,12 +8227,14 @@ impl AppShell {
                             if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
-                            shell.sidebar.update(cx, |sb, sb_cx| {
-                                sb.set_typing(chat_id, Some(review_lbl.clone()));
-                                sb_cx.notify();
-                            });
+                            if !is_side_chat_turn {
+                                shell.sidebar.update(cx, |sb, sb_cx| {
+                                    sb.set_typing(chat_id, Some(review_lbl.clone()));
+                                    sb_cx.notify();
+                                });
+                            }
                             shell.stage.update(cx, |st, st_cx| {
-                                if st.active_chat_id == Some(chat_id) {
+                                if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
                                     st.set_live_agent_steps(steps_snap);
                                     st.set_bot_activity("thinking", Some(review_lbl));
                                     st_cx.notify();
@@ -8015,8 +8276,9 @@ impl AppShell {
                                     return;
                                 }
                                 shell.stage.update(cx, |st, st_cx| {
-                                    st.upsert_streaming_bot_message(
+                                    st.upsert_streaming_bot_message_in_thread(
                                         chat_id,
+                                        target_thread_id.as_deref(),
                                         nonce,
                                         sender_uid,
                                         &name,
@@ -8025,7 +8287,9 @@ impl AppShell {
                                         &ts,
                                         txt,
                                     );
-                                    st.ensure_streaming_reveal_ticker(st_cx);
+                                    if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
+                                        st.ensure_streaming_reveal_ticker(st_cx);
+                                    }
                                     st_cx.notify();
                                 });
                             });
@@ -8078,22 +8342,29 @@ impl AppShell {
                             if !fence.is_valid(shell) {
                                 return;
                             }
-                            shell.sidebar.update(cx, |sb, sb_cx| {
-                                sb.set_typing(chat_id, None);
-                                sb.set_bot_execution_state(chat_id, "waiting");
-                                sb_cx.notify();
-                            });
-                            shell.stage.update(cx, |st, st_cx| {
-                                if st.active_chat_id == Some(chat_id) {
+                            if !is_side_chat_turn {
+                                shell.sidebar.update(cx, |sb, sb_cx| {
+                                    sb.set_typing(chat_id, None);
+                                    sb.set_bot_execution_state(chat_id, "waiting");
+                                    sb_cx.notify();
+                                });
+                            }
+                            let viewing = shell.stage.update(cx, |st, st_cx| {
+                                if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
                                     st.set_live_agent_steps(steps_snap);
                                     st.set_bot_activity("sleeping", Some(detail));
                                     st_cx.notify();
+                                    true
+                                } else {
+                                    false
                                 }
                             });
-                            shell.composer.update(cx, |c, ccx| {
-                                c.set_agent_busy(false);
-                                ccx.notify();
-                            });
+                            if viewing {
+                                shell.composer.update(cx, |c, ccx| {
+                                    c.set_agent_busy(false);
+                                    ccx.notify();
+                                });
+                            }
                             cx.notify();
                         });
                     }
@@ -8107,8 +8378,11 @@ impl AppShell {
                         turn_finished = true;
                         {
                             let mut guard = active_turns_arc.lock();
-                            if guard.get(&chat_id).is_some_and(|(seq, _)| *seq == turn_seq) {
-                                guard.remove(&chat_id);
+                            if guard
+                                .get(&turn_key)
+                                .is_some_and(|(seq, _)| *seq == turn_seq)
+                            {
+                                guard.remove(&turn_key);
                             }
                         }
                         if !is_current_turn() {
@@ -8145,18 +8419,29 @@ impl AppShell {
                                 let comm_ok = last_commentary_nonce.is_some_and(|cn| {
                                     let resolved =
                                         remapped_nonces.lock().get(&cn).copied().unwrap_or(cn);
-                                    st.is_latest_message_in_chat(chat_id, resolved)
+                                    st.is_latest_message_in_thread(
+                                        chat_id,
+                                        target_thread_id.as_deref(),
+                                        resolved,
+                                    )
                                 });
                                 let stream_ok = active_text_stream_nonce.is_some_and(|sn| {
-                                    !st.has_message_in_chat(chat_id, sn)
-                                        || st.is_latest_message_in_chat(chat_id, sn)
+                                    !st.has_message_in_thread(
+                                        chat_id,
+                                        target_thread_id.as_deref(),
+                                        sn,
+                                    ) || st.is_latest_message_in_thread(
+                                        chat_id,
+                                        target_thread_id.as_deref(),
+                                        sn,
+                                    )
                                 });
                                 (comm_ok, stream_ok)
                             })
                             .unwrap_or((true, true));
 
                         // Check if this turn ended with commentary-only text already shown in the
-                        // latest bubble of this chat.
+                        // latest bubble of this thread.
                         let reuse_last_commentary = can_reuse_last_commentary_slot
                             && (reply_text.is_empty()
                                 || last_commentary_text
@@ -8317,80 +8602,102 @@ impl AppShell {
                             let ts = format_authoritative_timestamp(Some(
                                 chrono::Utc::now().timestamp_millis(),
                             ));
-                            shell.sidebar.update(cx, |sb, sb_cx| {
-                                sb.set_typing(chat_id, None);
-                                sb.set_bot_execution_state(
-                                    chat_id,
-                                    if is_sleeping_done { "waiting" } else { "responded" },
-                                );
-                                if let Some(ref last_txt) = last_preview_text {
-                                    if let Some(d) =
-                                        sb.dialogs.iter_mut().find(|d| d.id == chat_id)
-                                    {
-                                        d.last_message =
-                                            super::shell_pts_updates::format_sidebar_preview(
-                                                last_txt,
-                                            );
-                                        d.timestamp = ts.clone();
-                                        d.delivery_status = DialogDeliveryStatus::Read;
-                                    }
-                                }
-                                sb_cx.notify();
-                            });
-                            let collapsed_plan_ids = shell.stage.update(cx, |st, st_cx| {
-                                let collapsed = if !is_sleeping_done {
-                                    st.collapse_agent_plan_cards_returning_ids(chat_id, None)
-                                } else {
-                                    Vec::new()
-                                };
-                                if st.active_chat_id == Some(chat_id) {
-                                    st.set_live_agent_steps(Vec::new());
-                                    if is_sleeping_done {
-                                        st.set_bot_activity("sleeping", sleep_detail_done);
-                                    } else {
-                                        st.set_bot_activity("idle", None);
-                                    }
-                                    st.flush_streaming_reveal();
-                                }
-                                for (nonce, chunk_txt) in &pairs_for_ui {
-                                    st.finalize_streaming_bot_message(
+                            if !is_side_chat_turn {
+                                shell.sidebar.update(cx, |sb, sb_cx| {
+                                    sb.set_typing(chat_id, None);
+                                    sb.set_bot_execution_state(
                                         chat_id,
-                                        *nonce,
-                                        sender_uid,
-                                        &name,
-                                        &init,
-                                        bot_color,
-                                        &ts,
-                                        chunk_txt.clone(),
+                                        if is_sleeping_done {
+                                            "waiting"
+                                        } else {
+                                            "responded"
+                                        },
                                     );
-                                }
-                                if let Some(target_id) = attach_target_nonce {
-                                    if !final_steps.is_empty() {
-                                        st.attach_steps_to_message(target_id, final_steps);
+                                    if let Some(ref last_txt) = last_preview_text {
+                                        if let Some(d) =
+                                            sb.dialogs.iter_mut().find(|d| d.id == chat_id)
+                                        {
+                                            d.last_message =
+                                                super::shell_pts_updates::format_sidebar_preview(
+                                                    last_txt,
+                                                );
+                                            d.timestamp = ts.clone();
+                                            d.delivery_status = DialogDeliveryStatus::Read;
+                                        }
                                     }
-                                    if let Some(trace) = trace_state {
-                                        st.attach_trace_to_message(
-                                            target_id,
-                                            trace,
-                                            total_duration_ms,
+                                    sb_cx.notify();
+                                });
+                            }
+                            let (collapsed_plan_ids, viewing_target) =
+                                shell.stage.update(cx, |st, st_cx| {
+                                    let collapsed = if !is_sleeping_done {
+                                        st.collapse_agent_plan_cards_in_thread_returning_ids(
+                                            chat_id,
+                                            target_thread_id.as_deref(),
+                                            None,
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let viewing = st
+                                        .is_viewing_thread(chat_id, target_thread_id.as_deref());
+                                    if viewing {
+                                        st.set_live_agent_steps(Vec::new());
+                                        if is_sleeping_done {
+                                            st.set_bot_activity("sleeping", sleep_detail_done);
+                                        } else {
+                                            st.set_bot_activity("idle", None);
+                                        }
+                                        st.flush_streaming_reveal();
+                                    }
+                                    for (nonce, chunk_txt) in &pairs_for_ui {
+                                        st.finalize_streaming_bot_message_in_thread(
+                                            chat_id,
+                                            target_thread_id.as_deref(),
+                                            *nonce,
+                                            sender_uid,
+                                            &name,
+                                            &init,
+                                            bot_color,
+                                            &ts,
+                                            chunk_txt.clone(),
                                         );
                                     }
+                                    if let Some(target_id) = attach_target_nonce {
+                                        if !final_steps.is_empty() {
+                                            st.attach_steps_to_message(target_id, final_steps);
+                                        }
+                                        if let Some(trace) = trace_state {
+                                            st.attach_trace_to_message(
+                                                target_id,
+                                                trace,
+                                                total_duration_ms,
+                                            );
+                                        }
+                                    }
+                                    st_cx.notify();
+                                    (collapsed, viewing)
+                                });
+                            if let Some(ref tid) = target_thread_id {
+                                shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                            } else {
+                                for plan_id in collapsed_plan_ids {
+                                    shell.persist_local_chat_message_from_stage(
+                                        chat_id, plan_id, cx,
+                                    );
                                 }
-                                st_cx.notify();
-                                collapsed
-                            });
-                            for plan_id in collapsed_plan_ids {
-                                shell.persist_local_chat_message_from_stage(chat_id, plan_id, cx);
                             }
                             if !is_sleeping_done {
                                 shell.complete_browser_subagent_activity_cards_for_chat(
                                     chat_id, cx,
                                 );
                             }
-                            shell.composer.update(cx, |c, ccx| {
-                                c.set_agent_busy(false);
-                                ccx.notify();
-                            });
+                            if viewing_target {
+                                shell.composer.update(cx, |c, ccx| {
+                                    c.set_agent_busy(false);
+                                    ccx.notify();
+                                });
+                            }
                             shell.push_browser_cookies_for_session_if_unlocked(
                                 Some(session_for_cookies),
                                 cx,
@@ -8403,7 +8710,7 @@ impl AppShell {
                             } else {
                                 shell.refresh_live_provider_usage_rings(cx);
                             }
-                            if !is_sleeping_done {
+                            if !is_sleeping_done && !is_side_chat_turn {
                                 cx.spawn(async move |weak_reset: WeakEntity<Self>,
                                                      app_reset: &mut AsyncApp| {
                                     app_reset
@@ -8425,35 +8732,40 @@ impl AppShell {
                                 })
                                 .detach();
                             }
-                            shell.refresh_chat_context_usage(chat_id, cx);
-                            if let Some(resume) = shell
-                                .bot_browser
-                                .pending_takeover_resumes
-                                .remove(&chat_id)
-                            {
-                                shell.spawn_local_fabushi_turn(
-                                    chat_id,
-                                    resume.target,
-                                    resume.hermes_session_id,
-                                    resume.prompt,
-                                    cx,
-                                );
-                            } else if let Some(next_wakeup) = shell
-                                .bot_browser
-                                .pending_watch_wakeups
-                                .get_mut(&chat_id)
-                                .and_then(|q| q.pop_front())
-                            {
-                                shell.handle_watch_wakeup_event(next_wakeup, cx);
-                            } else {
-                                let _ = shell.drain_next_user_queued_message_if_idle(chat_id, cx);
+                            if viewing_target {
+                                shell.refresh_chat_context_usage(chat_id, cx);
+                            }
+                            if !is_side_chat_turn {
+                                if let Some(resume) = shell
+                                    .bot_browser
+                                    .pending_takeover_resumes
+                                    .remove(&chat_id)
+                                {
+                                    shell.spawn_local_fabushi_turn(
+                                        chat_id,
+                                        resume.target,
+                                        resume.hermes_session_id,
+                                        resume.prompt,
+                                        cx,
+                                    );
+                                } else if let Some(next_wakeup) = shell
+                                    .bot_browser
+                                    .pending_watch_wakeups
+                                    .get_mut(&chat_id)
+                                    .and_then(|q| q.pop_front())
+                                {
+                                    shell.handle_watch_wakeup_event(next_wakeup, cx);
+                                } else {
+                                    let _ =
+                                        shell.drain_next_user_queued_message_if_idle(chat_id, cx);
+                                }
                             }
                             cx.notify();
                         });
 
-                        // Archive final answer chunks in strict FIFO chat commit order;
-                        // remap_message_id carries steps, trace waterfall, and turn duration over.
-                        if is_current_turn() {
+                        // Archive Main Chat final answer chunks in strict FIFO chat commit order;
+                        // Side Chats are strictly locally isolated and persisted in SQLite.
+                        if !is_side_chat_turn && is_current_turn() {
                             for (nonce, chunk_txt) in chunk_pairs {
                                 let commit_ticket = chat_commit_chain.enqueue(chat_id);
                                 spawn_archive_bubble(
@@ -8544,8 +8856,11 @@ impl AppShell {
                         turn_finished = true;
                         {
                             let mut guard = active_turns_arc.lock();
-                            if guard.get(&chat_id).is_some_and(|(seq, _)| *seq == turn_seq) {
-                                guard.remove(&chat_id);
+                            if guard
+                                .get(&turn_key)
+                                .is_some_and(|(seq, _)| *seq == turn_seq)
+                            {
+                                guard.remove(&turn_key);
                             }
                         }
                         if !is_current_turn() {
@@ -8564,47 +8879,66 @@ impl AppShell {
                             if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
-                            let collapsed_plan_ids = shell.stage.update(cx, |st, st_cx| {
-                                let mut changed = false;
-                                if let Some((prev_nonce, prev_txt)) = partial_stream_bubble {
-                                    if st.has_message_in_chat(chat_id, prev_nonce) {
-                                        st.finalize_streaming_bot_message(
+                            let (collapsed_plan_ids, viewing_target) =
+                                shell.stage.update(cx, |st, st_cx| {
+                                    let mut changed = false;
+                                    if let Some((prev_nonce, prev_txt)) = partial_stream_bubble {
+                                        if st.has_message_in_thread(
                                             chat_id,
+                                            target_thread_id.as_deref(),
                                             prev_nonce,
-                                            sender_uid,
-                                            &name,
-                                            &init,
-                                            bot_color,
-                                            &ts,
-                                            prev_txt,
+                                        ) {
+                                            st.finalize_streaming_bot_message_in_thread(
+                                                chat_id,
+                                                target_thread_id.as_deref(),
+                                                prev_nonce,
+                                                sender_uid,
+                                                &name,
+                                                &init,
+                                                bot_color,
+                                                &ts,
+                                                prev_txt,
+                                            );
+                                            changed = true;
+                                        }
+                                    }
+                                    let collapsed = st
+                                        .collapse_agent_plan_cards_in_thread_returning_ids(
+                                            chat_id,
+                                            target_thread_id.as_deref(),
+                                            None,
                                         );
+                                    let viewing = st
+                                        .is_viewing_thread(chat_id, target_thread_id.as_deref());
+                                    if viewing {
+                                        st.flush_streaming_reveal();
+                                        st.set_live_agent_steps(Vec::new());
+                                        changed = true;
+                                    } else if !collapsed.is_empty() {
                                         changed = true;
                                     }
+                                    if changed {
+                                        st_cx.notify();
+                                    }
+                                    (collapsed, viewing)
+                                });
+                            if target_thread_id.is_none() {
+                                for plan_id in collapsed_plan_ids {
+                                    shell.persist_local_chat_message_from_stage(
+                                        chat_id, plan_id, cx,
+                                    );
                                 }
-                                let collapsed =
-                                    st.collapse_agent_plan_cards_returning_ids(chat_id, None);
-                                if st.active_chat_id == Some(chat_id) {
-                                    st.flush_streaming_reveal();
-                                    st.set_live_agent_steps(Vec::new());
-                                    changed = true;
-                                } else if !collapsed.is_empty() {
-                                    changed = true;
-                                }
-                                if changed {
-                                    st_cx.notify();
-                                }
-                                collapsed
-                            });
-                            for plan_id in collapsed_plan_ids {
-                                shell.persist_local_chat_message_from_stage(chat_id, plan_id, cx);
                             }
                             shell.complete_browser_subagent_activity_cards_for_chat(chat_id, cx);
-                            shell.composer.update(cx, |c, ccx| {
-                                c.set_agent_busy(false);
-                                ccx.notify();
-                            });
-                            shell.apply_local_fabushi_turn_error_to_shell(
+                            if viewing_target {
+                                shell.composer.update(cx, |c, ccx| {
+                                    c.set_agent_busy(false);
+                                    ccx.notify();
+                                });
+                            }
+                            shell.apply_local_fabushi_turn_error_to_shell_in_thread(
                                 chat_id,
+                                target_thread_id.as_deref(),
                                 bot_user_id,
                                 &name,
                                 &message,
@@ -8619,12 +8953,15 @@ impl AppShell {
             }
 
             // Defensive cleanup if the stream dropped without Done or Error.
-            // Skip UI resets if a newer turn already superseded this `turn_seq` on `chat_id`.
+            // Skip UI resets if a newer turn already superseded this `turn_seq` on `turn_key`.
             if !turn_finished {
                 {
                     let mut guard = active_turns_arc.lock();
-                    if guard.get(&chat_id).is_some_and(|(seq, _)| *seq == turn_seq) {
-                        guard.remove(&chat_id);
+                    if guard
+                        .get(&turn_key)
+                        .is_some_and(|(seq, _)| *seq == turn_seq)
+                    {
+                        guard.remove(&turn_key);
                     }
                 }
                 if !is_current_turn() {
@@ -8643,62 +8980,84 @@ impl AppShell {
                     if !fence.is_valid(shell) || !is_current_turn() {
                         return;
                     }
-                    shell.sidebar.update(cx, |sb, sb_cx| {
-                        sb.set_typing(chat_id, None);
-                        sb.set_bot_execution_state(chat_id, "idle");
-                        sb_cx.notify();
-                    });
-                    let collapsed_plan_ids = shell.stage.update(cx, |st, st_cx| {
-                        let mut changed = false;
-                        if let Some((prev_nonce, prev_txt)) = partial_stream_bubble {
-                            if st.has_message_in_chat(chat_id, prev_nonce) {
-                                st.finalize_streaming_bot_message(
+                    if !is_side_chat_turn {
+                        shell.sidebar.update(cx, |sb, sb_cx| {
+                            sb.set_typing(chat_id, None);
+                            sb.set_bot_execution_state(chat_id, "idle");
+                            sb_cx.notify();
+                        });
+                    }
+                    let (collapsed_plan_ids, viewing_target) =
+                        shell.stage.update(cx, |st, st_cx| {
+                            let mut changed = false;
+                            if let Some((prev_nonce, prev_txt)) = partial_stream_bubble {
+                                if st.has_message_in_thread(
                                     chat_id,
+                                    target_thread_id.as_deref(),
                                     prev_nonce,
-                                    sender_uid,
-                                    &name,
-                                    &init,
-                                    bot_color,
-                                    &ts,
-                                    prev_txt,
-                                );
+                                ) {
+                                    st.finalize_streaming_bot_message_in_thread(
+                                        chat_id,
+                                        target_thread_id.as_deref(),
+                                        prev_nonce,
+                                        sender_uid,
+                                        &name,
+                                        &init,
+                                        bot_color,
+                                        &ts,
+                                        prev_txt,
+                                    );
+                                    changed = true;
+                                }
+                            }
+                            let collapsed = st.collapse_agent_plan_cards_in_thread_returning_ids(
+                                chat_id,
+                                target_thread_id.as_deref(),
+                                None,
+                            );
+                            let viewing =
+                                st.is_viewing_thread(chat_id, target_thread_id.as_deref());
+                            if viewing {
+                                st.set_live_agent_steps(Vec::new());
+                                st.set_bot_activity("idle", None);
+                                st.flush_streaming_reveal();
+                                changed = true;
+                            } else if !collapsed.is_empty() {
                                 changed = true;
                             }
+                            if changed {
+                                st_cx.notify();
+                            }
+                            (collapsed, viewing)
+                        });
+                    if let Some(ref tid) = target_thread_id {
+                        shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                    } else {
+                        for plan_id in collapsed_plan_ids {
+                            shell.persist_local_chat_message_from_stage(chat_id, plan_id, cx);
                         }
-                        let collapsed = st.collapse_agent_plan_cards_returning_ids(chat_id, None);
-                        if st.active_chat_id == Some(chat_id) {
-                            st.set_live_agent_steps(Vec::new());
-                            st.set_bot_activity("idle", None);
-                            st.flush_streaming_reveal();
-                            changed = true;
-                        } else if !collapsed.is_empty() {
-                            changed = true;
-                        }
-                        if changed {
-                            st_cx.notify();
-                        }
-                        collapsed
-                    });
-                    for plan_id in collapsed_plan_ids {
-                        shell.persist_local_chat_message_from_stage(chat_id, plan_id, cx);
                     }
                     shell.complete_browser_subagent_activity_cards_for_chat(chat_id, cx);
-                    shell.composer.update(cx, |c, ccx| {
-                        c.set_agent_busy(false);
-                        ccx.notify();
-                    });
-                    if let Some(resume) = shell
-                        .bot_browser
-                        .pending_takeover_resumes
-                        .remove(&chat_id)
-                    {
-                        shell.spawn_local_fabushi_turn(
-                            chat_id,
-                            resume.target,
-                            resume.hermes_session_id,
-                            resume.prompt,
-                            cx,
-                        );
+                    if viewing_target {
+                        shell.composer.update(cx, |c, ccx| {
+                            c.set_agent_busy(false);
+                            ccx.notify();
+                        });
+                    }
+                    if !is_side_chat_turn {
+                        if let Some(resume) = shell
+                            .bot_browser
+                            .pending_takeover_resumes
+                            .remove(&chat_id)
+                        {
+                            shell.spawn_local_fabushi_turn(
+                                chat_id,
+                                resume.target,
+                                resume.hermes_session_id,
+                                resume.prompt,
+                                cx,
+                            );
+                        }
                     }
                 });
             }
@@ -8730,7 +9089,23 @@ impl AppShell {
         } else {
             host.core_engine()
         };
-        let session_id = format!("local_chat_{chat_id}_bot_{bot_user_id}");
+        let (active_thread_id, is_draft_side_chat, stage_model) = {
+            let st_r = self.stage.read(cx);
+            if st_r.active_chat_id == Some(chat_id) {
+                let raw = st_r.active_model_label.trim();
+                let sm = (!raw.is_empty()
+                    && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(raw))
+                .then(|| raw.to_string());
+                (st_r.active_thread_id.clone(), st_r.draft_side_chat, sm)
+            } else {
+                (None, false, None)
+            }
+        };
+        if is_draft_side_chat {
+            return None;
+        }
+        let session_id =
+            local_fabushi_session_id(chat_id, bot_user_id, active_thread_id.as_deref());
         let user_id = self.session_sync.user_id.map(|u| u.to_string());
         let explicit_profile_model = self
             .computers
@@ -8741,17 +9116,6 @@ impl AppShell {
                 !m.is_empty()
                     && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(m)
             });
-        let stage_model = {
-            let st_r = self.stage.read(cx);
-            if st_r.active_chat_id == Some(chat_id) {
-                let raw = st_r.active_model_label.trim();
-                (!raw.is_empty()
-                    && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(raw))
-                .then(|| raw.to_string())
-            } else {
-                None
-            }
-        };
         let model_override = target
             .provision_spec
             .as_ref()
@@ -8780,9 +9144,17 @@ impl AppShell {
     /// Inspects and syncs OpenBot-aligned context utilization state for `chat_id` into both
     /// `ConversationStage` and `CanonicalComposer` (hiding the meter on human DMs & groups).
     pub fn refresh_chat_context_usage(&mut self, chat_id: u64, cx: &mut Context<Self>) {
-        let (is_active_chat, is_bot_chat, fallback_model, fallback_est_tokens, prev_vm) = {
+        let (
+            is_active_chat,
+            is_side_chat_view,
+            is_bot_chat,
+            fallback_model,
+            fallback_est_tokens,
+            prev_vm,
+        ) = {
             let st_r = self.stage.read(cx);
             let is_active = st_r.active_chat_id == Some(chat_id);
+            let is_side = is_active && (st_r.draft_side_chat || st_r.active_thread_id.is_some());
             let rich = self.session_sync.rich_chats_by_id.get(&chat_id);
             let is_group = if is_active {
                 st_r.is_group_chat
@@ -8800,7 +9172,9 @@ impl AppShell {
             } else {
                 st_r.settings_default_model.clone()
             };
-            let msgs = if is_active {
+            let msgs = if is_active && st_r.draft_side_chat {
+                None
+            } else if is_active {
                 Some(st_r.messages.as_slice())
             } else {
                 st_r.chat_histories.get(&chat_id).map(|v| v.as_slice())
@@ -8822,8 +9196,12 @@ impl AppShell {
                         .sum()
                 })
                 .unwrap_or(0);
-            let prev = st_r.context_usage_by_chat.get(&chat_id).cloned();
-            (is_active, is_bot, model, est_tokens, prev)
+            let prev = if is_side {
+                None
+            } else {
+                st_r.context_usage_by_chat.get(&chat_id).cloned()
+            };
+            (is_active, is_side, is_bot, model, est_tokens, prev)
         };
 
         if !is_bot_chat {
@@ -8912,9 +9290,17 @@ impl AppShell {
         }
 
         let pop_open = self.stage.update(cx, |st, st_cx| {
-            st.set_context_usage_for_chat(chat_id, Some(vm.clone()));
-            if st.active_chat_id == Some(chat_id) {
-                st_cx.notify();
+            if is_side_chat_view {
+                if st.active_chat_id == Some(chat_id) {
+                    st.context_usage = Some(vm.clone());
+                    st_cx.notify();
+                }
+            } else {
+                st.context_usage_by_chat.insert(chat_id, vm.clone());
+                if st.is_viewing_main_chat(chat_id) {
+                    st.context_usage = Some(vm.clone());
+                    st_cx.notify();
+                }
             }
             st.context_popover_open
         });
@@ -8928,9 +9314,17 @@ impl AppShell {
 
     /// Triggers manual context compaction (`立即压缩` / `Compact now`) from the OpenBot context popover.
     pub fn trigger_manual_context_compaction(&mut self, cx: &mut Context<Self>) {
-        let Some(chat_id) = self.stage.read(cx).active_chat_id else {
-            return;
+        let (chat_id, target_thread_id, is_draft_side_chat) = {
+            let st = self.stage.read(cx);
+            let Some(cid) = st.active_chat_id else {
+                return;
+            };
+            (cid, st.active_thread_id.clone(), st.draft_side_chat)
         };
+        if is_draft_side_chat {
+            return;
+        }
+        let is_side_chat = target_thread_id.is_some();
         let lang = self.active_lang_id().to_string();
         let is_busy = self.stage.read(cx).bot_activity_state != "idle"
             || self.composer.read(cx).is_agent_busy;
@@ -9011,9 +9405,18 @@ impl AppShell {
         let updated_vm = self.stage.update(cx, |st, st_cx| {
             st.context_popover_open = false;
             st.set_context_manual_error_for_chat(chat_id, None);
-            st.apply_compaction_snapshot_for_chat(chat_id, &running_snap);
-            let _ = st.upsert_context_compaction_marker(chat_id, running_marker, &ts);
-            if st.active_chat_id == Some(chat_id) {
+            if !is_side_chat {
+                st.apply_compaction_snapshot_for_chat(chat_id, &running_snap);
+            } else if let Some(ref mut u) = st.context_usage {
+                u.apply_compaction_snapshot(&running_snap);
+            }
+            let _ = st.upsert_context_compaction_marker_in_thread(
+                chat_id,
+                target_thread_id.as_deref(),
+                running_marker,
+                &ts,
+            );
+            if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
                 st.start_compaction_ticker(st_cx);
             }
             st_cx.notify();
@@ -9089,21 +9492,34 @@ impl AppShell {
                         final_marker.compaction_id = provisional_id.clone();
 
                         let (is_active, final_marker_id) = shell.stage.update(cx, |st, st_cx| {
-                            st.set_context_usage_for_chat(chat_id, Some(vm.clone()));
-                            let mid = st.upsert_context_compaction_marker(
+                            let viewing =
+                                st.is_viewing_thread(chat_id, target_thread_id.as_deref());
+                            if !is_side_chat {
+                                st.context_usage_by_chat.insert(chat_id, vm.clone());
+                            }
+                            if viewing {
+                                st.context_usage = Some(vm.clone());
+                            }
+                            let mid = st.upsert_context_compaction_marker_in_thread(
                                 chat_id,
+                                target_thread_id.as_deref(),
                                 final_marker,
                                 &finish_ts,
                             );
-                            let active = if st.active_chat_id == Some(chat_id) {
+                            if viewing {
                                 st_cx.notify();
-                                true
-                            } else {
-                                false
-                            };
-                            (active, mid)
+                            }
+                            (viewing, mid)
                         });
-                        shell.persist_local_chat_message_from_stage(chat_id, final_marker_id, cx);
+                        if let Some(ref tid) = target_thread_id {
+                            shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                        } else {
+                            shell.persist_local_chat_message_from_stage(
+                                chat_id,
+                                final_marker_id,
+                                cx,
+                            );
+                        }
                         if is_active {
                             let pop_open = shell.stage.read(cx).context_popover_open;
                             shell.composer.update(cx, |c, ccx| {
@@ -9119,16 +9535,23 @@ impl AppShell {
                             || lower.contains("nothing to compact")
                             || lower.contains("too few");
                         if too_short {
-                            let removed_ids = shell.stage.update(cx, |st, st_cx| {
-                                let ids =
-                                    st.remove_context_compaction_marker(chat_id, &provisional_id);
-                                if let Some(u) = st.context_usage_by_chat.get_mut(&chat_id) {
-                                    u.compacting = false;
-                                    u.compaction_status = None;
-                                    u.compaction_id = None;
-                                    u.compaction_finished_at_ms = None;
+                            let (removed_ids, viewing) = shell.stage.update(cx, |st, st_cx| {
+                                let ids = st.remove_context_compaction_marker_in_thread(
+                                    chat_id,
+                                    target_thread_id.as_deref(),
+                                    &provisional_id,
+                                );
+                                if !is_side_chat {
+                                    if let Some(u) = st.context_usage_by_chat.get_mut(&chat_id) {
+                                        u.compacting = false;
+                                        u.compaction_status = None;
+                                        u.compaction_id = None;
+                                        u.compaction_finished_at_ms = None;
+                                    }
                                 }
-                                if st.active_chat_id == Some(chat_id) {
+                                let viewing =
+                                    st.is_viewing_thread(chat_id, target_thread_id.as_deref());
+                                if viewing {
                                     if let Some(ref mut u) = st.context_usage {
                                         u.compacting = false;
                                         u.compaction_status = None;
@@ -9138,25 +9561,29 @@ impl AppShell {
                                     st.context_popover_open = true;
                                 }
                                 st_cx.notify();
-                                ids
+                                (ids, viewing)
                             });
-                            if !removed_ids.is_empty() {
+                            if let Some(ref tid) = target_thread_id {
+                                shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                            } else if !removed_ids.is_empty() {
                                 shell
                                     .client
                                     .local_store
                                     .delete_local_chat_messages(chat_id, &removed_ids);
                             }
-                            shell.refresh_chat_context_usage(chat_id, cx);
-                            let friendly = tr_str(
-                                &lang_bg,
-                                "当前对话较短，暂无需压缩。",
-                                "Conversation is already short enough to keep in full.",
-                            )
-                            .to_string();
-                            shell.stage.update(cx, |st, st_cx| {
-                                st.set_context_manual_error_for_chat(chat_id, Some(friendly));
-                                st_cx.notify();
-                            });
+                            if viewing {
+                                shell.refresh_chat_context_usage(chat_id, cx);
+                                let friendly = tr_str(
+                                    &lang_bg,
+                                    "当前对话较短，暂无需压缩。",
+                                    "Conversation is already short enough to keep in full.",
+                                )
+                                .to_string();
+                                shell.stage.update(cx, |st, st_cx| {
+                                    st.set_context_manual_error_for_chat(chat_id, Some(friendly));
+                                    st_cx.notify();
+                                });
+                            }
                         } else {
                             let failed_snap = gpui_telegram_agent::ContextCompactionSnapshot {
                                 id: provisional_id.clone(),
@@ -9175,13 +9602,29 @@ impl AppShell {
                                 );
                             let (updated_vm, fail_marker_id) =
                                 shell.stage.update(cx, |st, st_cx| {
-                                    st.apply_compaction_snapshot_for_chat(chat_id, &failed_snap);
-                                    let mid = st.upsert_context_compaction_marker(
+                                    let viewing =
+                                        st.is_viewing_thread(chat_id, target_thread_id.as_deref());
+                                    if !is_side_chat {
+                                        let saved_active = st.context_usage.clone();
+                                        st.apply_compaction_snapshot_for_chat(
+                                            chat_id,
+                                            &failed_snap,
+                                        );
+                                        if !viewing {
+                                            st.context_usage = saved_active;
+                                        }
+                                    } else if viewing {
+                                        if let Some(ref mut u) = st.context_usage {
+                                            u.apply_compaction_snapshot(&failed_snap);
+                                        }
+                                    }
+                                    let mid = st.upsert_context_compaction_marker_in_thread(
                                         chat_id,
+                                        target_thread_id.as_deref(),
                                         fail_marker,
                                         &finish_ts,
                                     );
-                                    let vm = if st.active_chat_id == Some(chat_id) {
+                                    let vm = if viewing {
                                         st_cx.notify();
                                         st.context_usage.clone()
                                     } else {
@@ -9189,11 +9632,15 @@ impl AppShell {
                                     };
                                     (vm, mid)
                                 });
-                            shell.persist_local_chat_message_from_stage(
-                                chat_id,
-                                fail_marker_id,
-                                cx,
-                            );
+                            if let Some(ref tid) = target_thread_id {
+                                shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                            } else {
+                                shell.persist_local_chat_message_from_stage(
+                                    chat_id,
+                                    fail_marker_id,
+                                    cx,
+                                );
+                            }
                             if let Some(vm) = updated_vm {
                                 let pop_open = shell.stage.read(cx).context_popover_open;
                                 shell.composer.update(cx, |c, ccx| {
@@ -9212,9 +9659,20 @@ impl AppShell {
     /// Starts a fresh bot chat session (`新对话` / `New chat`) from the OpenBot context popover,
     /// resetting Hermes session context to 0% and inserting a clean timeline divider.
     pub fn start_fresh_bot_chat_session(&mut self, cx: &mut Context<Self>) {
-        let Some(chat_id) = self.stage.read(cx).active_chat_id else {
-            return;
+        let (chat_id, target_thread_id, is_draft_side_chat) = {
+            let st = self.stage.read(cx);
+            let Some(cid) = st.active_chat_id else {
+                return;
+            };
+            (cid, st.active_thread_id.clone(), st.draft_side_chat)
         };
+        if is_draft_side_chat {
+            self.stage.update(cx, |st, st_cx| {
+                st.context_popover_open = false;
+                st_cx.notify();
+            });
+            return;
+        }
         let lang = self.active_lang_id().to_string();
         let is_busy = self.stage.read(cx).bot_activity_state != "idle"
             || self.composer.read(cx).is_agent_busy;
@@ -9295,11 +9753,23 @@ impl AppShell {
                 };
                 self.stage.update(cx, |st, st_cx| {
                     st.context_popover_open = false;
-                    st.set_context_usage_for_chat(chat_id, Some(vm.clone()));
-                    st.insert_local_main_chat_message(chat_id, divider);
+                    if target_thread_id.is_some() {
+                        st.context_usage = Some(vm.clone());
+                    } else {
+                        st.set_context_usage_for_chat(chat_id, Some(vm.clone()));
+                    }
+                    st.insert_local_message_in_thread(
+                        chat_id,
+                        target_thread_id.as_deref(),
+                        divider,
+                    );
                     st_cx.notify();
                 });
-                self.persist_local_chat_message_from_stage(chat_id, local_id, cx);
+                if let Some(ref tid) = target_thread_id {
+                    self.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                } else {
+                    self.persist_local_chat_message_from_stage(chat_id, local_id, cx);
+                }
                 self.composer.update(cx, |c, ccx| {
                     c.set_context_usage(Some(vm), false);
                     ccx.notify();
@@ -9609,15 +10079,233 @@ impl AppShell {
         }
     }
 
-    /// Clears persisted strictly-local messages & in-memory card tracking for `chat_id`
-    /// (called only on explicit history clear, chat delete, or secret-chat destruction).
+    /// Hydrates persisted Side Chat (`旁聊`) tabs, active selection, and per-thread messages from
+    /// SQLite `LocalStore` into `ConversationStage` when `chat_id` does not yet have in-memory
+    /// side-chat state.
+    pub(crate) fn hydrate_persisted_side_chats_for_chat(
+        &self,
+        chat_id: u64,
+        st: &mut crate::views::conversation_stage::ConversationStage,
+    ) {
+        if chat_id == 0 {
+            return;
+        }
+        let persisted_threads = self.client.local_store.get_side_chat_threads(chat_id);
+        let persisted_msgs_by_thread = self
+            .client
+            .local_store
+            .get_all_side_chat_messages_for_chat(chat_id);
+        if persisted_threads.is_empty() && persisted_msgs_by_thread.is_empty() {
+            return;
+        }
+
+        let has_in_memory_tabs = if st.active_chat_id == Some(chat_id) {
+            !st.thread_tabs.is_empty()
+        } else {
+            st.chat_thread_tabs
+                .get(&chat_id)
+                .is_some_and(|tabs| !tabs.is_empty())
+        };
+        if !has_in_memory_tabs && !persisted_threads.is_empty() {
+            let tabs: Vec<(String, String)> = persisted_threads
+                .iter()
+                .map(|t| (t.thread_id.clone(), t.title.clone()))
+                .collect();
+            let active_tid = persisted_threads
+                .iter()
+                .find(|t| t.is_active)
+                .map(|t| t.thread_id.clone());
+            st.chat_thread_tabs.insert(chat_id, tabs.clone());
+            if let Some(ref tid) = active_tid {
+                st.chat_active_thread_ids.insert(chat_id, tid.clone());
+            } else {
+                st.chat_active_thread_ids.remove(&chat_id);
+            }
+            if st.active_chat_id == Some(chat_id) {
+                st.thread_tabs = tabs;
+                st.thread_tab_seq = st
+                    .thread_tabs
+                    .iter()
+                    .filter_map(|(tid, _)| tid.strip_prefix("thread-")?.parse::<u64>().ok())
+                    .max()
+                    .unwrap_or(st.thread_tab_seq);
+                if st.active_thread_id.is_none() && !st.draft_side_chat {
+                    st.active_thread_id = active_tid;
+                }
+            }
+        }
+
+        for (tid, rows) in persisted_msgs_by_thread {
+            let mut decoded: Vec<MessageItemModel> = Vec::with_capacity(rows.len());
+            for row in rows {
+                if let Ok(model) = serde_json::from_str::<MessageItemModel>(&row.payload_json) {
+                    if model.id > 0 && !model.is_local_only() {
+                        st.side_chat_server_msg_owners
+                            .insert((chat_id, model.id), tid.clone());
+                    }
+                    decoded.push(model);
+                }
+            }
+            st.thread_messages
+                .entry((chat_id, tid))
+                .or_insert(decoded);
+        }
+    }
+
+    /// Persists the ordered Side Chat (`旁聊`) tab list and active thread selection for `chat_id`
+    /// to SQLite `LocalStore`.
+    pub(crate) fn persist_side_chat_threads_for_chat(&self, chat_id: u64, cx: &App) {
+        if chat_id == 0 {
+            return;
+        }
+        let (tabs, active_tid) = {
+            let st = self.stage.read(cx);
+            if st.active_chat_id == Some(chat_id) {
+                let active = if st.draft_side_chat {
+                    None
+                } else {
+                    st.active_thread_id.clone()
+                };
+                (st.thread_tabs.clone(), active)
+            } else {
+                (
+                    st.chat_thread_tabs
+                        .get(&chat_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                    st.chat_active_thread_ids.get(&chat_id).cloned(),
+                )
+            }
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let records: Vec<gpui_telegram_client::cache::PersistedSideChatThread> = tabs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (thread_id, title))| {
+                let is_active = active_tid.as_deref() == Some(thread_id.as_str());
+                gpui_telegram_client::cache::PersistedSideChatThread {
+                    chat_id,
+                    thread_id,
+                    title,
+                    sort_order: idx as i64,
+                    is_active,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                }
+            })
+            .collect();
+        self.client
+            .local_store
+            .replace_side_chat_threads(chat_id, records);
+    }
+
+    /// Persists all messages belonging to Side Chat `(chat_id, thread_id)` to SQLite `LocalStore`.
+    pub(crate) fn persist_side_chat_messages_for_thread(
+        &self,
+        chat_id: u64,
+        thread_id: &str,
+        cx: &App,
+    ) {
+        let tid = thread_id.trim();
+        if chat_id == 0 || tid.is_empty() {
+            return;
+        }
+        let messages: Vec<MessageItemModel> = {
+            let st = self.stage.read(cx);
+            if st.is_viewing_thread(chat_id, Some(tid)) {
+                st.messages.clone()
+            } else {
+                st.thread_messages
+                    .get(&(chat_id, tid.to_string()))
+                    .cloned()
+                    .unwrap_or_default()
+            }
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut records = Vec::with_capacity(messages.len());
+        for (idx, model) in messages.iter().enumerate() {
+            if let Ok(payload_json) = serde_json::to_string(model) {
+                records.push(gpui_telegram_client::cache::PersistedSideChatMessage {
+                    chat_id,
+                    thread_id: tid.to_string(),
+                    msg_id: model.id,
+                    sort_seq: idx as i64,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                    payload_json,
+                });
+            }
+        }
+        self.client
+            .local_store
+            .replace_side_chat_messages(chat_id, tid, records);
+    }
+
+    /// Synchronizes SQLite persistence, composer placeholder/busy state, stage activity indicator,
+    /// and context-window meter whenever the user switches between Main Chat and a Side Chat.
+    pub(crate) fn on_stage_thread_changed(
+        &mut self,
+        chat_id: u64,
+        thread_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized_tid = thread_id
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        self.persist_side_chat_threads_for_chat(chat_id, cx);
+        self.client
+            .local_store
+            .set_active_side_chat_thread(chat_id, normalized_tid.as_deref());
+
+        let (active_label, is_draft) = {
+            let st = self.stage.read(cx);
+            if st.active_chat_id == Some(chat_id) {
+                (
+                    st.active_thread_label().map(str::to_string),
+                    st.draft_side_chat,
+                )
+            } else {
+                (None, false)
+            }
+        };
+        let thread_busy =
+            !is_draft && self.has_running_local_turn_in_thread(chat_id, normalized_tid.as_deref());
+        let thinking_txt =
+            tr_str(self.active_lang_id(), "正在思考…", "Thinking…").to_string();
+
+        self.stage.update(cx, |st, st_cx| {
+            if st.active_chat_id == Some(chat_id) {
+                st.set_live_agent_steps(Vec::new());
+                if thread_busy {
+                    if st.bot_activity_state.eq_ignore_ascii_case("idle") {
+                        st.set_bot_activity("thinking", Some(thinking_txt.clone()));
+                        st.start_bot_activity_ticker(st_cx);
+                    }
+                } else {
+                    st.set_bot_activity("idle", None);
+                }
+                st_cx.notify();
+            }
+        });
+        self.composer.update(cx, |c, ccx| {
+            c.set_side_chat_placeholder(active_label);
+            c.set_agent_busy(thread_busy);
+            ccx.notify();
+        });
+        self.refresh_chat_context_usage(chat_id, cx);
+    }
+
+    /// Clears persisted strictly-local messages, Side Chats, active local turns & in-memory card
+    /// tracking for `chat_id` (called only on explicit history clear, chat delete, or secret-chat destruction).
     pub(crate) fn clear_persisted_local_messages_for_chat(&mut self, chat_id: u64) {
+        self.stop_all_local_turns_for_chat(chat_id);
         self.client.local_store.clear_local_chat_messages(chat_id);
+        self.client.local_store.clear_side_chats_for_chat(chat_id);
         self.bot_browser.clear_card_locations_for_chat(chat_id);
     }
 
-    /// Inserts a structured local Bot error card into `ConversationStage`, persists it to SQLite,
-    /// clears typing/activity indicators, updates the sidebar preview, and shows only a concise toast.
+    /// Inserts a structured local Bot error card into `ConversationStage`'s Main Chat, persists
+    /// it to SQLite, clears typing/activity indicators, updates the sidebar preview, and shows a toast.
     pub fn apply_local_fabushi_turn_error_to_shell(
         &mut self,
         chat_id: u64,
@@ -9626,6 +10314,29 @@ impl AppShell {
         err: &str,
         cx: &mut Context<Self>,
     ) {
+        self.apply_local_fabushi_turn_error_to_shell_in_thread(
+            chat_id,
+            None,
+            bot_user_id,
+            bot_display_name,
+            err,
+            cx,
+        );
+    }
+
+    /// Thread-scoped variant of [`Self::apply_local_fabushi_turn_error_to_shell`] so Side Chat
+    /// errors stay strictly inside their Side Chat and never leak into Main Chat or sidebar preview.
+    pub fn apply_local_fabushi_turn_error_to_shell_in_thread(
+        &mut self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        bot_user_id: i64,
+        bot_display_name: &str,
+        err: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized_tid = thread_id.map(str::trim).filter(|t| !t.is_empty());
+        let is_side_chat = normalized_tid.is_some();
         let is_zh = self.active_lang_id().starts_with("zh");
         let needs_provider_cta = self.bot_browser.local_fabushi.as_ref().is_some_and(|host| {
             let uid = self.session_sync.user_id.map(|id| id.to_string());
@@ -9649,16 +10360,18 @@ impl AppShell {
         let color = peer_avatar_color(bot_user_id.max(1) as u64);
         let local_id = self.bot_browser.next_ephemeral_local_msg_id();
 
-        self.sidebar.update(cx, |sb, sb_cx| {
-            sb.set_typing(chat_id, None);
-            sb.set_bot_execution_state(chat_id, "failed");
-            if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id) {
-                d.last_message = super::shell_pts_updates::format_sidebar_preview(&card_text);
-                d.timestamp = ts.clone();
-                d.delivery_status = DialogDeliveryStatus::Read;
-            }
-            sb_cx.notify();
-        });
+        if !is_side_chat {
+            self.sidebar.update(cx, |sb, sb_cx| {
+                sb.set_typing(chat_id, None);
+                sb.set_bot_execution_state(chat_id, "failed");
+                if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                    d.last_message = super::shell_pts_updates::format_sidebar_preview(&card_text);
+                    d.timestamp = ts.clone();
+                    d.delivery_status = DialogDeliveryStatus::Read;
+                }
+                sb_cx.notify();
+            });
+        }
         let model = MessageItemModel {
             id: local_id,
             sender_id: bot_user_id.max(0) as u64,
@@ -9679,21 +10392,24 @@ impl AppShell {
         };
         let fallback_anchor = self.fallback_cached_remote_anchor(chat_id);
         let (anchor, created_ms) = self.stage.update(cx, |st, st_cx| {
-            if st.active_chat_id == Some(chat_id) {
+            if st.is_viewing_thread(chat_id, normalized_tid) {
                 st.set_bot_activity("idle", None);
             }
-            let anchor_pair = st.record_local_message_anchor_if_absent(
-                chat_id,
-                local_id,
-                fallback_anchor,
-                now_ms,
-            );
+            let anchor_pair = if !is_side_chat {
+                st.record_local_message_anchor_if_absent(chat_id, local_id, fallback_anchor, now_ms)
+            } else {
+                (0, now_ms)
+            };
             st.message_meta.entry(local_id).or_default().timestamp_unix = now_ms / 1000;
-            st.insert_local_main_chat_message(chat_id, model.clone());
+            st.insert_local_message_in_thread(chat_id, normalized_tid, model.clone());
             st_cx.notify();
             anchor_pair
         });
-        self.persist_local_chat_message_record(chat_id, &model, anchor, created_ms);
+        if let Some(tid) = normalized_tid {
+            self.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+        } else {
+            self.persist_local_chat_message_record(chat_id, &model, anchor, created_ms);
+        }
         if self.is_chat_visible_for_toast(chat_id, cx) {
             self.show_chat_toast(chat_id, toast_summary, 3200, cx);
         }

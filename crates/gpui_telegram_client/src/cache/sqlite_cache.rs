@@ -53,6 +53,39 @@ pub struct PersistedLocalChatMessage {
     pub payload_json: String,
 }
 
+/// Persisted per-chat Side Chat (`旁聊`) thread metadata so side chats and active thread
+/// selection survive chat switches and application restarts without mixing with Main Chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedSideChatThread {
+    pub chat_id: u64,
+    pub thread_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+/// Persisted message inside a specific Side Chat (`(chat_id, thread_id)`), isolated from
+/// Main Chat server history and `local_chat_messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedSideChatMessage {
+    pub chat_id: u64,
+    pub thread_id: String,
+    pub msg_id: u64,
+    #[serde(default)]
+    pub sort_seq: i64,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    pub payload_json: String,
+}
+
 pub(crate) struct SqliteClientCache {
     pub(crate) conn: Mutex<Connection>,
     base_dir: PathBuf,
@@ -280,6 +313,30 @@ const CLIENT_SCHEMA_SQL: &str = "
     );
     CREATE INDEX IF NOT EXISTS idx_cached_contacts_order
         ON cached_contacts(sort_order ASC, user_id ASC);
+    CREATE TABLE IF NOT EXISTS side_chat_threads (
+        chat_id INTEGER NOT NULL,
+        thread_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (chat_id, thread_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_side_chat_threads_chat_order
+        ON side_chat_threads(chat_id, sort_order ASC, created_at_ms ASC);
+    CREATE TABLE IF NOT EXISTS side_chat_messages (
+        chat_id INTEGER NOT NULL,
+        thread_id TEXT NOT NULL,
+        msg_id INTEGER NOT NULL,
+        sort_seq INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        payload_json TEXT NOT NULL,
+        PRIMARY KEY (chat_id, thread_id, msg_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_side_chat_messages_order
+        ON side_chat_messages(chat_id, thread_id, sort_seq ASC, created_at_ms ASC, msg_id ASC);
 ";
 
 impl SqliteClientCache {
@@ -433,6 +490,8 @@ impl SqliteClientCache {
                     "cached_chat_histories",
                     "local_chat_messages",
                     "cached_contacts",
+                    "side_chat_threads",
+                    "side_chat_messages",
                 ];
                 for table in TABLES {
                     let sql = format!("DELETE FROM {table}");
@@ -1202,6 +1261,235 @@ impl SqliteClientCache {
              WHERE chat_id = ?2 AND anchor_remote_msg_id = ?3",
             params![new_remote_id as i64, chat_id as i64, old_remote_id as i64],
         );
+    }
+
+    pub(crate) fn load_side_chat_threads(
+        &self,
+    ) -> Result<HashMap<u64, Vec<PersistedSideChatThread>>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT chat_id, thread_id, title, sort_order, is_active, created_at_ms, updated_at_ms
+                 FROM side_chat_threads
+                 ORDER BY chat_id ASC, sort_order ASC, created_at_ms ASC, thread_id ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut out: HashMap<u64, Vec<PersistedSideChatThread>> = HashMap::new();
+        for row in rows {
+            let (cid, thread_id, title, sort_order, is_active, created_at_ms, updated_at_ms) =
+                row.map_err(db_err)?;
+            if cid > 0 && !thread_id.trim().is_empty() {
+                let chat_id = cid as u64;
+                out.entry(chat_id)
+                    .or_default()
+                    .push(PersistedSideChatThread {
+                        chat_id,
+                        thread_id,
+                        title,
+                        sort_order,
+                        is_active: is_active != 0,
+                        created_at_ms,
+                        updated_at_ms,
+                    });
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn replace_side_chat_threads(
+        &self,
+        chat_id: u64,
+        threads: &[PersistedSideChatThread],
+    ) {
+        if chat_id == 0 {
+            return;
+        }
+        let mut conn = self.conn.lock();
+        if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            let _ = tx.execute(
+                "DELETE FROM side_chat_threads WHERE chat_id = ?1",
+                params![chat_id as i64],
+            );
+            for (idx, t) in threads.iter().enumerate() {
+                if t.thread_id.trim().is_empty() {
+                    continue;
+                }
+                let _ = tx.execute(
+                    "INSERT OR REPLACE INTO side_chat_threads
+                        (chat_id, thread_id, title, sort_order, is_active, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        chat_id as i64,
+                        t.thread_id,
+                        t.title,
+                        if t.sort_order != 0 {
+                            t.sort_order
+                        } else {
+                            idx as i64
+                        },
+                        if t.is_active { 1i64 } else { 0i64 },
+                        t.created_at_ms,
+                        t.updated_at_ms,
+                    ],
+                );
+            }
+            let _ = tx.commit();
+        }
+    }
+
+    pub(crate) fn set_active_side_chat_thread(&self, chat_id: u64, active_thread_id: Option<&str>) {
+        if chat_id == 0 {
+            return;
+        }
+        let mut conn = self.conn.lock();
+        if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            let _ = tx.execute(
+                "UPDATE side_chat_threads SET is_active = 0 WHERE chat_id = ?1",
+                params![chat_id as i64],
+            );
+            if let Some(tid) = active_thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = tx.execute(
+                    "UPDATE side_chat_threads SET is_active = 1 WHERE chat_id = ?1 AND thread_id = ?2",
+                    params![chat_id as i64, tid],
+                );
+            }
+            let _ = tx.commit();
+        }
+    }
+
+    pub(crate) fn load_side_chat_messages(
+        &self,
+    ) -> Result<HashMap<(u64, String), Vec<PersistedSideChatMessage>>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT chat_id, thread_id, msg_id, sort_seq, created_at_ms, updated_at_ms, payload_json
+                 FROM side_chat_messages
+                 ORDER BY chat_id ASC, thread_id ASC, sort_seq ASC, created_at_ms ASC, msg_id ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut out: HashMap<(u64, String), Vec<PersistedSideChatMessage>> = HashMap::new();
+        for row in rows {
+            let (cid, thread_id, msg_id, sort_seq, created_at_ms, updated_at_ms, payload_json) =
+                row.map_err(db_err)?;
+            if cid > 0 && !thread_id.trim().is_empty() && msg_id != 0 && !payload_json.is_empty() {
+                let chat_id = cid as u64;
+                out.entry((chat_id, thread_id.clone()))
+                    .or_default()
+                    .push(PersistedSideChatMessage {
+                        chat_id,
+                        thread_id,
+                        msg_id: msg_id as u64,
+                        sort_seq,
+                        created_at_ms,
+                        updated_at_ms,
+                        payload_json,
+                    });
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn replace_side_chat_messages(
+        &self,
+        chat_id: u64,
+        thread_id: &str,
+        messages: &[PersistedSideChatMessage],
+    ) {
+        let tid = thread_id.trim();
+        if chat_id == 0 || tid.is_empty() {
+            return;
+        }
+        let mut conn = self.conn.lock();
+        if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            let _ = tx.execute(
+                "DELETE FROM side_chat_messages WHERE chat_id = ?1 AND thread_id = ?2",
+                params![chat_id as i64, tid],
+            );
+            for (idx, m) in messages.iter().enumerate() {
+                if m.msg_id == 0 || m.payload_json.is_empty() {
+                    continue;
+                }
+                let _ = tx.execute(
+                    "INSERT OR REPLACE INTO side_chat_messages
+                        (chat_id, thread_id, msg_id, sort_seq, created_at_ms, updated_at_ms, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        chat_id as i64,
+                        tid,
+                        m.msg_id as i64,
+                        if m.sort_seq != 0 { m.sort_seq } else { idx as i64 },
+                        m.created_at_ms,
+                        m.updated_at_ms,
+                        m.payload_json,
+                    ],
+                );
+            }
+            let _ = tx.commit();
+        }
+    }
+
+    pub(crate) fn delete_side_chat_thread(&self, chat_id: u64, thread_id: &str) {
+        let tid = thread_id.trim();
+        if chat_id == 0 || tid.is_empty() {
+            return;
+        }
+        let mut conn = self.conn.lock();
+        if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            let _ = tx.execute(
+                "DELETE FROM side_chat_messages WHERE chat_id = ?1 AND thread_id = ?2",
+                params![chat_id as i64, tid],
+            );
+            let _ = tx.execute(
+                "DELETE FROM side_chat_threads WHERE chat_id = ?1 AND thread_id = ?2",
+                params![chat_id as i64, tid],
+            );
+            let _ = tx.commit();
+        }
+    }
+
+    pub(crate) fn clear_side_chats_for_chat(&self, chat_id: u64) {
+        if chat_id == 0 {
+            return;
+        }
+        let mut conn = self.conn.lock();
+        if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            let _ = tx.execute(
+                "DELETE FROM side_chat_messages WHERE chat_id = ?1",
+                params![chat_id as i64],
+            );
+            let _ = tx.execute(
+                "DELETE FROM side_chat_threads WHERE chat_id = ?1",
+                params![chat_id as i64],
+            );
+            let _ = tx.commit();
+        }
     }
 
     pub(crate) fn load_cached_contacts(&self) -> Result<Vec<ContactDto>> {

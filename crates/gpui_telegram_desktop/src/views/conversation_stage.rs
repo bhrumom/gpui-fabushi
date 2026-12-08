@@ -62,11 +62,12 @@ use crate::views::stage::session_hud::{
 };
 use crate::views::stage::stage_bars::{
     ChatSearchBarLayout, MuseStageHeaderProps, OpenBotHeaderProps, OpenBotModelPickerPopoverProps,
-    TopBarUiAction, compute_chat_search_bar_layout, compute_muse_side_chats_popover_top_y,
-    render_muse_apple_stage_header, render_openbot_conversation_header,
-    render_openbot_model_picker_popover, render_openbot_pinned_messages_popover,
-    render_pinned_banner_46px, render_scroll_to_bottom_fab, render_side_chats_popover,
-    render_stage_more_menu_overlay, render_stage_search_bar, render_stage_top_bar_with_group_ext,
+    TopBarUiAction, compute_chat_search_bar_layout, render_muse_apple_stage_header,
+    render_openbot_conversation_header, render_openbot_model_picker_popover,
+    render_openbot_pinned_messages_popover, render_pinned_banner_46px,
+    render_scroll_to_bottom_fab, render_side_chats_popover, render_stage_more_menu_overlay,
+    render_stage_search_bar, render_stage_top_bar_with_group_ext,
+    resolve_muse_side_chats_popover_top_y,
 };
 use crate::views::stage::stage_bubble::{
     BotAssistRenderContext, BubbleGroupLayout, OpenBotBubbleExtra, render_message_row_openbot,
@@ -774,6 +775,7 @@ pub enum StageAction {
     OpenContactProfile,
     ToggleSidePanel,
     NewThread,
+    SelectThread(Option<String>),
     DeleteThread {
         thread_id: String,
         label: String,
@@ -1219,13 +1221,18 @@ pub struct ConversationStage {
     pub side_chats_collapsed: bool,
     pub side_chats_search_query: String,
     pub side_chats_search_focused: bool,
+    pub side_chats_trigger_bounds_probe: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub profile_popover_open: bool,
     /// Keeps the centered stage header avatar hidden while the avatar is flying to/from the edge-docked profile panel.
     pub profile_avatar_transition_hidden: bool,
     pub compact_floating_overlay: bool,
     pub draft_side_chat: bool,
     pub chat_thread_tabs: HashMap<u64, Vec<(String, String)>>,
+    pub chat_active_thread_ids: HashMap<u64, String>,
     pub thread_messages: HashMap<(u64, String), Vec<MessageItemModel>>,
+    /// Maps `(chat_id, server_msg_id)` -> `thread_id` for any server-backed message that belongs to a Side Chat,
+    /// preventing Main Chat history fetches or WS pushes from absorbing it into Main Chat.
+    pub side_chat_server_msg_owners: HashMap<(u64, u64), String>,
     // M4 Messaging Parity: Protected content, Scheduled Queue, Saved Tags, Extended Polls/Todos/Reactions
     pub no_forwards: bool,
     pub chat_no_forwards: HashMap<u64, bool>,
@@ -1499,12 +1506,15 @@ impl ConversationStage {
             side_chats_collapsed: false,
             side_chats_search_query: String::new(),
             side_chats_search_focused: false,
+            side_chats_trigger_bounds_probe: Rc::new(Cell::new(None)),
             profile_popover_open: false,
             profile_avatar_transition_hidden: false,
             compact_floating_overlay: false,
             draft_side_chat: false,
             chat_thread_tabs: HashMap::new(),
+            chat_active_thread_ids: HashMap::new(),
             thread_messages: HashMap::new(),
+            side_chat_server_msg_owners: HashMap::new(),
             no_forwards: false,
             chat_no_forwards: HashMap::new(),
             scheduled_messages: Vec::new(),
@@ -1670,33 +1680,75 @@ impl ConversationStage {
         }
     }
 
-    /// Returns `true` if `msg_id` currently exists in `chat_id`'s active transcript or cached history.
-    pub fn has_message_in_chat(&self, chat_id: u64, msg_id: u64) -> bool {
-        if self.active_chat_id == Some(chat_id) && self.messages.iter().any(|m| m.id == msg_id) {
-            return true;
-        }
-        self.chat_histories
-            .get(&chat_id)
-            .is_some_and(|hist| hist.iter().any(|m| m.id == msg_id))
+    /// Returns `true` if `(chat_id, msg_id)` is owned by a Side Chat rather than Main Chat.
+    pub fn is_side_chat_server_message(&self, chat_id: u64, msg_id: u64) -> bool {
+        self.side_chat_server_msg_owners
+            .contains_key(&(chat_id, msg_id))
     }
 
-    /// Returns `true` if `msg_id` is currently the last non-local message in `chat_id`
+    /// Returns `true` if `msg_id` exists in `(chat_id, thread_id)`'s active transcript or backing store.
+    pub fn has_message_in_thread(
+        &self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        msg_id: u64,
+    ) -> bool {
+        if self.is_viewing_thread(chat_id, thread_id) && self.messages.iter().any(|m| m.id == msg_id)
+        {
+            return true;
+        }
+        match thread_id {
+            Some(tid) => self
+                .thread_messages
+                .get(&(chat_id, tid.to_string()))
+                .is_some_and(|hist| hist.iter().any(|m| m.id == msg_id)),
+            None => self
+                .chat_histories
+                .get(&chat_id)
+                .is_some_and(|hist| hist.iter().any(|m| m.id == msg_id)),
+        }
+    }
+
+    /// Returns `true` if `msg_id` currently exists in `chat_id`'s Main Chat transcript or cached history.
+    pub fn has_message_in_chat(&self, chat_id: u64, msg_id: u64) -> bool {
+        self.has_message_in_thread(chat_id, None, msg_id)
+    }
+
+    /// Returns `true` if `msg_id` is currently the last non-local message in `(chat_id, thread_id)`
     /// (ensuring finalized bot answers never overwrite an earlier slot above newer bubbles).
-    pub fn is_latest_message_in_chat(&self, chat_id: u64, msg_id: u64) -> bool {
+    pub fn is_latest_message_in_thread(
+        &self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        msg_id: u64,
+    ) -> bool {
         let last_non_local = |list: &[MessageItemModel]| -> Option<u64> {
             list.iter()
                 .rev()
                 .find(|m| !m.is_local_only())
                 .map(|m| m.id)
         };
-        if self.active_chat_id == Some(chat_id) {
+        if self.is_viewing_thread(chat_id, thread_id) {
             last_non_local(&self.messages) == Some(msg_id)
         } else {
-            self.chat_histories
-                .get(&chat_id)
-                .and_then(|h| last_non_local(h))
-                == Some(msg_id)
+            match thread_id {
+                Some(tid) => self
+                    .thread_messages
+                    .get(&(chat_id, tid.to_string()))
+                    .and_then(|h| last_non_local(h))
+                    == Some(msg_id),
+                None => self
+                    .chat_histories
+                    .get(&chat_id)
+                    .and_then(|h| last_non_local(h))
+                    == Some(msg_id),
+            }
         }
+    }
+
+    /// Returns `true` if `msg_id` is currently the last non-local message in `chat_id`'s Main Chat.
+    pub fn is_latest_message_in_chat(&self, chat_id: u64, msg_id: u64) -> bool {
+        self.is_latest_message_in_thread(chat_id, None, msg_id)
     }
 
     /// Ensures a lightweight ~60fps GPUI timer is running while [`LineReveal`] has unrevealed
@@ -2154,6 +2206,7 @@ impl ConversationStage {
         self.thread_tabs.push((tid.clone(), derived_title));
         if let Some(cid) = self.active_chat_id {
             self.chat_thread_tabs.insert(cid, self.thread_tabs.clone());
+            self.chat_active_thread_ids.insert(cid, tid.clone());
         }
         self.draft_side_chat = false;
         self.active_thread_id = Some(tid.clone());
@@ -2174,8 +2227,13 @@ impl ConversationStage {
         self.quick_strip_msg_id = None;
         self.hover_grace = None;
         self.hover_grace_generation = self.hover_grace_generation.wrapping_add(1);
+        self.flush_streaming_reveal();
         self.clear_text_selection();
         self.measured_text_runs.borrow_mut().clear();
+        self.bubble_widths_probe.borrow_mut().clear();
+        self.bubble_bounds_probe.borrow_mut().clear();
+        self.row_heights_probe.borrow_mut().clear();
+        self.row_height_cache.measured_heights.clear();
         if let Some(cid) = self.active_chat_id {
             if !self.draft_side_chat {
                 if let Some(prev_tid) = self.active_thread_id.clone() {
@@ -2187,14 +2245,21 @@ impl ConversationStage {
             }
             self.draft_side_chat = false;
             self.active_thread_id = next_thread_id.clone();
-            self.messages = if let Some(tid) = next_thread_id {
-                self.thread_messages
-                    .get(&(cid, tid))
+            if let Some(ref tid) = next_thread_id {
+                self.chat_active_thread_ids.insert(cid, tid.clone());
+                self.is_loading_history = false;
+                self.messages = self
+                    .thread_messages
+                    .get(&(cid, tid.clone()))
                     .cloned()
-                    .unwrap_or_default()
+                    .unwrap_or_default();
             } else {
-                self.chat_histories.get(&cid).cloned().unwrap_or_default()
-            };
+                self.chat_active_thread_ids.remove(&cid);
+                self.messages = self.chat_histories.get(&cid).cloned().unwrap_or_default();
+                if !self.messages.is_empty() || self.loaded_history_chats.contains(&cid) {
+                    self.is_loading_history = false;
+                }
+            }
             self.row_height_cache.mark_dirty();
             self.scroll_to_bottom();
         } else {
@@ -2240,7 +2305,13 @@ impl ConversationStage {
         let removed = self.thread_tabs.remove(pos);
         if let Some(cid) = self.active_chat_id {
             self.thread_messages.remove(&(cid, thread_id.to_string()));
-            self.chat_thread_tabs.insert(cid, self.thread_tabs.clone());
+            self.side_chat_server_msg_owners
+                .retain(|(c, _), owner| !(*c == cid && owner == thread_id));
+            if self.thread_tabs.is_empty() {
+                self.chat_thread_tabs.remove(&cid);
+            } else {
+                self.chat_thread_tabs.insert(cid, self.thread_tabs.clone());
+            }
         }
         if self.thread_tab_menu_id.as_deref() == Some(thread_id) {
             self.thread_tab_menu_id = None;
@@ -2254,15 +2325,20 @@ impl ConversationStage {
                 self.thread_tabs.first().map(|(tid, _)| tid.clone())
             };
             self.active_thread_id = next_tid.clone();
+            self.flush_streaming_reveal();
             if let Some(cid) = self.active_chat_id {
-                self.messages = if let Some(tid) = next_tid {
-                    self.thread_messages
-                        .get(&(cid, tid))
+                if let Some(ref tid) = next_tid {
+                    self.chat_active_thread_ids.insert(cid, tid.clone());
+                    self.messages = self
+                        .thread_messages
+                        .get(&(cid, tid.clone()))
                         .cloned()
-                        .unwrap_or_default()
+                        .unwrap_or_default();
                 } else {
-                    self.chat_histories.get(&cid).cloned().unwrap_or_default()
-                };
+                    self.chat_active_thread_ids.remove(&cid);
+                    self.messages = self.chat_histories.get(&cid).cloned().unwrap_or_default();
+                }
+                self.row_height_cache.measured_heights.clear();
                 self.row_height_cache.mark_dirty();
                 self.scroll_to_bottom();
             }
@@ -2282,10 +2358,16 @@ impl ConversationStage {
         self.thread_tabs.retain(|(tid, _)| tid == keep_thread_id);
         let removed = before.saturating_sub(self.thread_tabs.len());
         if let Some(cid) = self.active_chat_id {
-            for rid in removed_ids {
-                self.thread_messages.remove(&(cid, rid));
+            for rid in &removed_ids {
+                self.thread_messages.remove(&(cid, rid.clone()));
             }
-            self.chat_thread_tabs.insert(cid, self.thread_tabs.clone());
+            self.side_chat_server_msg_owners
+                .retain(|(c, _), owner| !(*c == cid && removed_ids.iter().any(|r| r == owner)));
+            if self.thread_tabs.is_empty() {
+                self.chat_thread_tabs.remove(&cid);
+            } else {
+                self.chat_thread_tabs.insert(cid, self.thread_tabs.clone());
+            }
         }
         self.thread_tab_menu_id = None;
         if let Some(ref cur) = self.active_thread_id {
@@ -2316,10 +2398,16 @@ impl ConversationStage {
         let removed = self.thread_tabs.len().saturating_sub(keep_len);
         self.thread_tabs.truncate(keep_len);
         if let Some(cid) = self.active_chat_id {
-            for rid in removed_ids {
-                self.thread_messages.remove(&(cid, rid));
+            for rid in &removed_ids {
+                self.thread_messages.remove(&(cid, rid.clone()));
             }
-            self.chat_thread_tabs.insert(cid, self.thread_tabs.clone());
+            self.side_chat_server_msg_owners
+                .retain(|(c, _), owner| !(*c == cid && removed_ids.iter().any(|r| r == owner)));
+            if self.thread_tabs.is_empty() {
+                self.chat_thread_tabs.remove(&cid);
+            } else {
+                self.chat_thread_tabs.insert(cid, self.thread_tabs.clone());
+            }
         }
         self.thread_tab_menu_id = None;
         if let Some(ref cur) = self.active_thread_id {
@@ -2796,7 +2884,12 @@ impl ConversationStage {
             }
         }
         if let Some(cid) = self.active_chat_id {
-            if let Some(hist) = self.chat_histories.get_mut(&cid) {
+            let backing = if let Some(ref tid) = self.active_thread_id {
+                self.thread_messages.get_mut(&(cid, tid.clone()))
+            } else {
+                self.chat_histories.get_mut(&cid)
+            };
+            if let Some(hist) = backing {
                 if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
                     if let MessageContent::AgentPlanCard(ref mut plan) = m.content {
                         plan.collapsed = !plan.collapsed;
@@ -2811,13 +2904,12 @@ impl ConversationStage {
         toggled
     }
 
-    /// Collapses all `AgentPlanCard` entries in `chat_id` (optionally excluding `except_msg_id`),
-    /// returning the list of message IDs whose collapsed state transitioned to `true`.
-    /// Mirrors OpenBot's single-active-plan UX where completed/older task checklists fold cleanly
-    /// into a compact summary row and can be re-persisted to SQLite.
-    pub fn collapse_agent_plan_cards_returning_ids(
+    /// Collapses all `AgentPlanCard` entries in `(chat_id, thread_id)` (optionally excluding
+    /// `except_msg_id`), returning the list of message IDs whose collapsed state transitioned to `true`.
+    pub fn collapse_agent_plan_cards_in_thread_returning_ids(
         &mut self,
         chat_id: u64,
+        thread_id: Option<&str>,
         except_msg_id: Option<u64>,
     ) -> Vec<u64> {
         let mut changed_active = false;
@@ -2840,10 +2932,14 @@ impl ConversationStage {
             }
             hit
         };
-        if self.is_viewing_main_chat(chat_id) && collapse_list(&mut self.messages) {
+        if self.is_viewing_thread(chat_id, thread_id) && collapse_list(&mut self.messages) {
             changed_active = true;
         }
-        if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
+        let backing = match thread_id {
+            Some(tid) => self.thread_messages.get_mut(&(chat_id, tid.to_string())),
+            None => self.chat_histories.get_mut(&chat_id),
+        };
+        if let Some(hist) = backing {
             let _ = collapse_list(hist);
         }
         if changed_active {
@@ -2853,7 +2949,17 @@ impl ConversationStage {
         collapsed_ids
     }
 
-    /// Collapses all `AgentPlanCard` entries in `chat_id` (optionally excluding `except_msg_id`),
+    /// Collapses all `AgentPlanCard` entries in `chat_id`'s Main Chat (optionally excluding `except_msg_id`),
+    /// returning the list of message IDs whose collapsed state transitioned to `true`.
+    pub fn collapse_agent_plan_cards_returning_ids(
+        &mut self,
+        chat_id: u64,
+        except_msg_id: Option<u64>,
+    ) -> Vec<u64> {
+        self.collapse_agent_plan_cards_in_thread_returning_ids(chat_id, None, except_msg_id)
+    }
+
+    /// Collapses all `AgentPlanCard` entries in `chat_id`'s Main Chat (optionally excluding `except_msg_id`),
     /// returning `true` if any card's collapsed state changed.
     pub fn collapse_agent_plan_cards(&mut self, chat_id: u64, except_msg_id: Option<u64>) -> bool {
         !self
@@ -2862,13 +2968,20 @@ impl ConversationStage {
     }
 
     /// Finds the most recent still-active (containing at least one non-`Completed` step)
-    /// `AgentPlanCard` from `sender_id` near the tail of `chat_id` so multi-turn continuations
-    /// update the existing live checklist in-place instead of spawning duplicate `任务 0/3` cards.
-    pub fn find_recent_active_plan_card(&self, chat_id: u64, sender_id: u64) -> Option<u64> {
-        let list: &[MessageItemModel] = if self.is_viewing_main_chat(chat_id) {
+    /// `AgentPlanCard` from `sender_id` near the tail of `(chat_id, thread_id)`.
+    pub fn find_recent_active_plan_card_in_thread(
+        &self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        sender_id: u64,
+    ) -> Option<u64> {
+        let list: &[MessageItemModel] = if self.is_viewing_thread(chat_id, thread_id) {
             &self.messages
         } else {
-            self.chat_histories.get(&chat_id)?.as_slice()
+            match thread_id {
+                Some(tid) => self.thread_messages.get(&(chat_id, tid.to_string()))?.as_slice(),
+                None => self.chat_histories.get(&chat_id)?.as_slice(),
+            }
         };
         list.iter().rev().take(12).find_map(|msg| {
             if msg.sender_id != sender_id {
@@ -2888,12 +3001,18 @@ impl ConversationStage {
         })
     }
 
-    /// Inserts or updates a live collapsible OpenBot `任务 done/total` card in-place for a turn,
-    /// preserving any user collapse state when updating steps.
+    /// Finds the most recent still-active `AgentPlanCard` from `sender_id` in Main Chat.
+    pub fn find_recent_active_plan_card(&self, chat_id: u64, sender_id: u64) -> Option<u64> {
+        self.find_recent_active_plan_card_in_thread(chat_id, None, sender_id)
+    }
+
+    /// Inserts or updates a live collapsible OpenBot `任务 done/total` card in-place for a turn
+    /// scoped strictly to `(chat_id, thread_id)`.
     #[allow(clippy::too_many_arguments)]
-    pub fn upsert_agent_plan_card(
+    pub fn upsert_agent_plan_card_in_thread(
         &mut self,
         chat_id: u64,
+        thread_id: Option<&str>,
         msg_id: u64,
         sender_id: u64,
         sender_name: &str,
@@ -2932,12 +3051,22 @@ impl ConversationStage {
             bot_keyboard: None,
             is_pinned: false,
         };
-        if self.is_viewing_main_chat(chat_id) {
+        if self.is_viewing_thread(chat_id, thread_id) {
             if !preserve_collapsed(&mut self.messages, &mut plan) {
-                self.collapse_agent_plan_cards(chat_id, Some(msg_id));
+                let _ = self.collapse_agent_plan_cards_in_thread_returning_ids(
+                    chat_id,
+                    thread_id,
+                    Some(msg_id),
+                );
                 self.add_message(make_model(plan.clone()));
             } else {
-                let hist = self.chat_histories.entry(chat_id).or_default();
+                let hist = match thread_id {
+                    Some(tid) => self
+                        .thread_messages
+                        .entry((chat_id, tid.to_string()))
+                        .or_default(),
+                    None => self.chat_histories.entry(chat_id).or_default(),
+                };
                 let mut hist_plan = plan;
                 if !preserve_collapsed(hist, &mut hist_plan) {
                     hist.push(make_model(hist_plan));
@@ -2949,7 +3078,13 @@ impl ConversationStage {
                 }
             }
         } else {
-            let hist = self.chat_histories.entry(chat_id).or_default();
+            let hist = match thread_id {
+                Some(tid) => self
+                    .thread_messages
+                    .entry((chat_id, tid.to_string()))
+                    .or_default(),
+                None => self.chat_histories.entry(chat_id).or_default(),
+            };
             if !preserve_collapsed(hist, &mut plan) {
                 for m in hist.iter_mut() {
                     if let MessageContent::AgentPlanCard(ref mut old) = m.content {
@@ -2961,13 +3096,61 @@ impl ConversationStage {
         }
     }
 
-    /// Inserts or updates a streaming incoming bot text bubble in-place (for both staged
-    /// `commentary` updates and final answer streaming).
-    ///
-    /// Canonical `self.messages` and `self.chat_histories` ALWAYS store the full,
-    /// untruncated `text`. Smooth causal drip (`LineReveal`) is applied strictly as a
-    /// transient render-time overlay while streaming is active so messages are never
-    /// left truncated in history, copy, or after switching chats.
+    /// Inserts or updates a live collapsible OpenBot `任务 done/total` card in-place for Main Chat.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_agent_plan_card(
+        &mut self,
+        chat_id: u64,
+        msg_id: u64,
+        sender_id: u64,
+        sender_name: &str,
+        avatar_initials: &str,
+        avatar_color: u32,
+        timestamp: &str,
+        plan: AgentPlanCardModel,
+    ) {
+        self.upsert_agent_plan_card_in_thread(
+            chat_id,
+            None,
+            msg_id,
+            sender_id,
+            sender_name,
+            avatar_initials,
+            avatar_color,
+            timestamp,
+            plan,
+        );
+    }
+
+    /// Inserts or updates a streaming incoming bot text bubble in-place inside `(chat_id, thread_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_streaming_bot_message_in_thread(
+        &mut self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        msg_id: u64,
+        sender_id: u64,
+        sender_name: &str,
+        avatar_initials: &str,
+        avatar_color: u32,
+        timestamp: &str,
+        text: String,
+    ) {
+        self.upsert_bot_message_internal(
+            chat_id,
+            thread_id,
+            msg_id,
+            sender_id,
+            sender_name,
+            avatar_initials,
+            avatar_color,
+            timestamp,
+            text,
+            true,
+        );
+    }
+
+    /// Inserts or updates a streaming incoming bot text bubble in-place in Main Chat.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_streaming_bot_message(
         &mut self,
@@ -2980,8 +3163,9 @@ impl ConversationStage {
         timestamp: &str,
         text: String,
     ) {
-        self.upsert_bot_message_internal(
+        self.upsert_streaming_bot_message_in_thread(
             chat_id,
+            None,
             msg_id,
             sender_id,
             sender_name,
@@ -2989,13 +3173,40 @@ impl ConversationStage {
             avatar_color,
             timestamp,
             text,
-            true,
         );
     }
 
     /// Commits the complete, authoritative final text for a bot bubble (`Commentary` or
-    /// `Done`), flushing and clearing any active [`LineReveal`] drip state so the full
-    /// verbatim reply renders immediately with zero trailing truncation.
+    /// `Done`) strictly inside `(chat_id, thread_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_streaming_bot_message_in_thread(
+        &mut self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        msg_id: u64,
+        sender_id: u64,
+        sender_name: &str,
+        avatar_initials: &str,
+        avatar_color: u32,
+        timestamp: &str,
+        text: String,
+    ) {
+        self.upsert_bot_message_internal(
+            chat_id,
+            thread_id,
+            msg_id,
+            sender_id,
+            sender_name,
+            avatar_initials,
+            avatar_color,
+            timestamp,
+            text,
+            false,
+        );
+    }
+
+    /// Commits the complete, authoritative final text for a bot bubble (`Commentary` or
+    /// `Done`) in Main Chat.
     #[allow(clippy::too_many_arguments)]
     pub fn finalize_streaming_bot_message(
         &mut self,
@@ -3008,8 +3219,9 @@ impl ConversationStage {
         timestamp: &str,
         text: String,
     ) {
-        self.upsert_bot_message_internal(
+        self.finalize_streaming_bot_message_in_thread(
             chat_id,
+            None,
             msg_id,
             sender_id,
             sender_name,
@@ -3017,7 +3229,6 @@ impl ConversationStage {
             avatar_color,
             timestamp,
             text,
-            false,
         );
     }
 
@@ -3025,6 +3236,7 @@ impl ConversationStage {
     fn upsert_bot_message_internal(
         &mut self,
         chat_id: u64,
+        thread_id: Option<&str>,
         msg_id: u64,
         sender_id: u64,
         sender_name: &str,
@@ -3034,12 +3246,13 @@ impl ConversationStage {
         text: String,
         is_streaming: bool,
     ) {
-        if msg_id >= 1_000_000_000_000 {
+        if thread_id.is_none() && msg_id >= 1_000_000_000_000 {
             self.pending_local_bot_nonces.insert(msg_id);
         }
+        let viewing_target = self.is_viewing_thread(chat_id, thread_id);
         let msg_key = format!("chat:{chat_id}:msg:{msg_id}");
         if is_streaming {
-            if self.active_chat_id == Some(chat_id) && !self.reduced_motion {
+            if viewing_target && !self.reduced_motion {
                 if self.streaming_reveal_target == Some((chat_id, msg_id)) {
                     if let Some(delta) = text.strip_prefix(self.line_reveal.full_text()) {
                         if !delta.is_empty() {
@@ -3068,9 +3281,10 @@ impl ConversationStage {
         } else {
             self.line_reveal.mark_seen(&msg_key);
             if self.streaming_reveal_target == Some((chat_id, msg_id))
-                || self
-                    .streaming_reveal_target
-                    .is_some_and(|(cid, _)| cid == chat_id)
+                || (viewing_target
+                    && self
+                        .streaming_reveal_target
+                        .is_some_and(|(cid, _)| cid == chat_id))
             {
                 self.line_reveal.start_message(msg_key, &text, true);
                 self.streaming_reveal_target = None;
@@ -3101,34 +3315,31 @@ impl ConversationStage {
         if meta.timestamp_unix <= 0 {
             meta.timestamp_unix = chrono::Utc::now().timestamp();
         }
-        if self.active_chat_id == Some(chat_id) {
-            if let Some(pos) = self.messages.iter().rposition(|m| m.id == msg_id) {
-                self.messages[pos].content = MessageContent::Text {
+        // Always update the authoritative backing timeline for `(chat_id, thread_id)`.
+        {
+            let backing = match thread_id {
+                Some(tid) => self
+                    .thread_messages
+                    .entry((chat_id, tid.to_string()))
+                    .or_default(),
+                None => self.chat_histories.entry(chat_id).or_default(),
+            };
+            if let Some(bm) = backing.iter_mut().rev().find(|m| m.id == msg_id) {
+                bm.content = MessageContent::Text {
                     text: text.clone(),
                     is_edited: false,
                 };
-                if let Some(ref tid) = self.active_thread_id {
-                    if let Some(th) = self.thread_messages.get_mut(&(chat_id, tid.clone())) {
-                        if let Some(tm) = th.iter_mut().rev().find(|m| m.id == msg_id) {
-                            tm.content = MessageContent::Text {
-                                text,
-                                is_edited: false,
-                            };
-                        } else {
-                            th.push(make_model(text));
-                        }
-                    }
-                } else {
-                    let hist = self.chat_histories.entry(chat_id).or_default();
-                    if let Some(hm) = hist.iter_mut().rev().find(|m| m.id == msg_id) {
-                        hm.content = MessageContent::Text {
-                            text,
-                            is_edited: false,
-                        };
-                    } else {
-                        hist.push(make_model(text));
-                    }
-                }
+            } else {
+                backing.push(make_model(text.clone()));
+            }
+        }
+        // Mirror into the live rendered timeline ONLY when the user is viewing this exact thread.
+        if viewing_target {
+            if let Some(pos) = self.messages.iter().rposition(|m| m.id == msg_id) {
+                self.messages[pos].content = MessageContent::Text {
+                    text,
+                    is_edited: false,
+                };
                 self.row_heights_probe.borrow_mut().remove(&msg_id);
                 self.row_height_cache
                     .update_row_height_for_index(&self.messages, pos);
@@ -3140,17 +3351,19 @@ impl ConversationStage {
                     self.scroll_to_bottom();
                 }
             } else {
-                self.add_message(make_model(text));
-            }
-        } else {
-            let hist = self.chat_histories.entry(chat_id).or_default();
-            if let Some(hm) = hist.iter_mut().rev().find(|m| m.id == msg_id) {
-                hm.content = MessageContent::Text {
-                    text,
-                    is_edited: false,
-                };
-            } else {
-                hist.push(make_model(text));
+                let was_at_bottom = self.is_at_bottom();
+                self.is_loading_history = false;
+                self.messages.push(make_model(text));
+                self.row_height_cache.mark_dirty();
+                if was_at_bottom {
+                    self.unread_anchor_msg_id = None;
+                    self.scroll_to_bottom();
+                } else {
+                    if self.unread_anchor_msg_id.is_none() {
+                        self.unread_anchor_msg_id = Some(msg_id);
+                    }
+                    self.unread_incoming_count += 1;
+                }
             }
         }
     }
@@ -3233,12 +3446,23 @@ impl ConversationStage {
         }
     }
 
+    /// Returns true when the stage is currently displaying `(chat_id, thread_id)`:
+    /// - `thread_id == None`: Main Chat (neither a side thread nor an unsent draft side chat),
+    /// - `thread_id == Some(tid)`: that exact Side Chat (`!draft_side_chat`).
+    pub fn is_viewing_thread(&self, chat_id: u64, thread_id: Option<&str>) -> bool {
+        if self.active_chat_id != Some(chat_id) || self.draft_side_chat {
+            return false;
+        }
+        match thread_id {
+            Some(tid) => self.active_thread_id.as_deref() == Some(tid),
+            None => self.active_thread_id.is_none(),
+        }
+    }
+
     /// Returns true when the stage is currently displaying `chat_id`'s main transcript
     /// (as opposed to another chat, a side thread, or an unsent draft side chat).
     pub fn is_viewing_main_chat(&self, chat_id: u64) -> bool {
-        self.active_chat_id == Some(chat_id)
-            && self.active_thread_id.is_none()
-            && !self.draft_side_chat
+        self.is_viewing_thread(chat_id, None)
     }
 
     /// Returns the last non-local remote message ID currently known for `chat_id` (`0` if none).
@@ -3276,6 +3500,42 @@ impl ConversationStage {
         self.local_message_anchors
             .insert(local_msg_id, (anchor, created_at_ms));
         (anchor, created_at_ms)
+    }
+
+    /// Inserts a strictly-local message into `(chat_id, thread_id)` (updating `self.messages`
+    /// only when that exact thread is currently visible), preventing cross-thread bleeding.
+    pub fn insert_local_message_in_thread(
+        &mut self,
+        chat_id: u64,
+        thread_id: Option<&str>,
+        model: MessageItemModel,
+    ) {
+        if thread_id.is_none() {
+            self.insert_local_main_chat_message(chat_id, model);
+            return;
+        }
+        let tid = thread_id.unwrap();
+        let hist = self
+            .thread_messages
+            .entry((chat_id, tid.to_string()))
+            .or_default();
+        if let Some(existing) = hist.iter_mut().find(|m| m.id == model.id) {
+            *existing = model.clone();
+        } else {
+            hist.push(model.clone());
+        }
+        if self.is_viewing_thread(chat_id, Some(tid)) {
+            let was_at_bottom = self.is_at_bottom();
+            if let Some(existing) = self.messages.iter_mut().find(|m| m.id == model.id) {
+                *existing = model;
+            } else {
+                self.messages.push(model);
+            }
+            self.row_height_cache.mark_dirty();
+            if was_at_bottom {
+                self.scroll_to_bottom();
+            }
+        }
     }
 
     /// Inserts a strictly-local main-chat message into `chat_histories[chat_id]` and (when viewing
@@ -3499,11 +3759,12 @@ impl ConversationStage {
         }
     }
 
-    /// Inserts or updates an inline OpenBot `ContextCompactionMarker` row in `chat_id`'s transcript.
-    /// Returns the assigned/updated strictly-local message ID so callers can persist it.
-    pub fn upsert_context_compaction_marker(
+    /// Inserts or updates an inline OpenBot `ContextCompactionMarker` row strictly inside
+    /// `(chat_id, thread_id)`, returning the assigned/updated strictly-local message ID.
+    pub fn upsert_context_compaction_marker_in_thread(
         &mut self,
         chat_id: u64,
+        thread_id: Option<&str>,
         marker: crate::views::openbot::ContextCompactionMarkerModel,
         timestamp: &str,
     ) -> u64 {
@@ -3535,11 +3796,14 @@ impl ConversationStage {
                         })
                     })
             };
-            if self.is_viewing_main_chat(chat_id) {
-                find_id(&self.messages)
-                    .or_else(|| self.chat_histories.get(&chat_id).and_then(|h| find_id(h)))
+            let backing = match thread_id {
+                Some(tid) => self.thread_messages.get(&(chat_id, tid.to_string())),
+                None => self.chat_histories.get(&chat_id),
+            };
+            if self.is_viewing_thread(chat_id, thread_id) {
+                find_id(&self.messages).or_else(|| backing.and_then(|h| find_id(h)))
             } else {
-                self.chat_histories.get(&chat_id).and_then(|h| find_id(h))
+                backing.and_then(|h| find_id(h))
             }
         };
 
@@ -3553,6 +3817,7 @@ impl ConversationStage {
             let max_in_hist = self
                 .chat_histories
                 .values()
+                .chain(self.thread_messages.values())
                 .flat_map(|v| v.iter().map(|m| m.id))
                 .filter(|&id| id >= BOT_ASSIST_LOCAL_MSG_ID_BASE)
                 .max();
@@ -3632,7 +3897,7 @@ impl ConversationStage {
             }
         };
 
-        if self.is_viewing_main_chat(chat_id) {
+        if self.is_viewing_thread(chat_id, thread_id) {
             let was_at_bottom = self.is_anchored_to_bottom || self.is_at_bottom();
             update_list(&mut self.messages);
             self.row_height_cache.rebuild_prefix_sums(&self.messages);
@@ -3640,17 +3905,34 @@ impl ConversationStage {
                 self.scroll_to_bottom();
             }
         }
-        let hist = self.chat_histories.entry(chat_id).or_default();
+        let hist = match thread_id {
+            Some(tid) => self
+                .thread_messages
+                .entry((chat_id, tid.to_string()))
+                .or_default(),
+            None => self.chat_histories.entry(chat_id).or_default(),
+        };
         update_list(hist);
         target_id
     }
 
-    /// Removes a provisional inline compaction marker by `compaction_id` (e.g. when a manual
-    /// compaction request is declined because the conversation is already short).
-    /// Returns the removed local message IDs so callers can remove them from persistence.
-    pub fn remove_context_compaction_marker(
+    /// Inserts or updates an inline OpenBot `ContextCompactionMarker` row in `chat_id`'s Main Chat.
+    /// Returns the assigned/updated strictly-local message ID so callers can persist it.
+    pub fn upsert_context_compaction_marker(
         &mut self,
         chat_id: u64,
+        marker: crate::views::openbot::ContextCompactionMarkerModel,
+        timestamp: &str,
+    ) -> u64 {
+        self.upsert_context_compaction_marker_in_thread(chat_id, None, marker, timestamp)
+    }
+
+    /// Removes a provisional inline compaction marker by `compaction_id` strictly within
+    /// `(chat_id, thread_id)`. Returns the removed local message IDs.
+    pub fn remove_context_compaction_marker_in_thread(
+        &mut self,
+        chat_id: u64,
+        thread_id: Option<&str>,
         compaction_id: &str,
     ) -> Vec<u64> {
         let matches_id = |m: &MessageItemModel| {
@@ -3661,7 +3943,7 @@ impl ConversationStage {
             )
         };
         let mut removed_ids: Vec<u64> = Vec::new();
-        if self.is_viewing_main_chat(chat_id) {
+        if self.is_viewing_thread(chat_id, thread_id) {
             for m in &self.messages {
                 if matches_id(m) && !removed_ids.contains(&m.id) {
                     removed_ids.push(m.id);
@@ -3673,7 +3955,11 @@ impl ConversationStage {
                 self.row_height_cache.rebuild_prefix_sums(&self.messages);
             }
         }
-        if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
+        let hist_opt = match thread_id {
+            Some(tid) => self.thread_messages.get_mut(&(chat_id, tid.to_string())),
+            None => self.chat_histories.get_mut(&chat_id),
+        };
+        if let Some(hist) = hist_opt {
             for m in hist.iter() {
                 if matches_id(m) && !removed_ids.contains(&m.id) {
                     removed_ids.push(m.id);
@@ -3685,6 +3971,43 @@ impl ConversationStage {
             self.local_message_anchors.remove(id);
         }
         removed_ids
+    }
+
+    /// Removes a provisional inline compaction marker by `compaction_id` from `chat_id`'s Main Chat.
+    /// Returns the removed local message IDs so callers can remove them from persistence.
+    pub fn remove_context_compaction_marker(
+        &mut self,
+        chat_id: u64,
+        compaction_id: &str,
+    ) -> Vec<u64> {
+        self.remove_context_compaction_marker_in_thread(chat_id, None, compaction_id)
+    }
+
+    /// Clears all in-memory side-chat tabs, active selection, messages, and server-ID ownership
+    /// associated with `chat_id`.
+    pub fn clear_side_chats_for_chat(&mut self, chat_id: u64) {
+        self.chat_thread_tabs.remove(&chat_id);
+        self.chat_active_thread_ids.remove(&chat_id);
+        self.thread_messages.retain(|(cid, _), _| *cid != chat_id);
+        self.side_chat_server_msg_owners
+            .retain(|(cid, _), _| *cid != chat_id);
+        if self.active_chat_id == Some(chat_id) {
+            let was_in_side = self.active_thread_id.is_some() || self.draft_side_chat;
+            self.active_thread_id = None;
+            self.draft_side_chat = false;
+            self.thread_tabs.clear();
+            self.thread_tab_seq = 0;
+            self.thread_tab_menu_id = None;
+            self.close_side_chats_popover();
+            if was_in_side {
+                self.messages = self
+                    .chat_histories
+                    .get(&chat_id)
+                    .cloned()
+                    .unwrap_or_default();
+                self.row_height_cache.rebuild_prefix_sums(&self.messages);
+            }
+        }
     }
 
     /// Starts a lightweight 120ms animation ticker while context compaction is running
@@ -3999,11 +4322,14 @@ impl ConversationStage {
         self.side_chats_suppress_hover_until = None;
         self.side_chats_collapsed = false;
         self.side_chats_search_query.clear();
+        self.side_chats_trigger_bounds_probe.set(None);
         self.profile_popover_open = false;
         self.profile_avatar_transition_hidden = false;
         self.compact_floating_overlay = false;
         self.chat_thread_tabs.clear();
+        self.chat_active_thread_ids.clear();
         self.thread_messages.clear();
+        self.side_chat_server_msg_owners.clear();
         self.scroll_rail_hovered = false;
         self.scroll_rail_hovered_turn_idx = None;
         self.chat_custom_colors.clear();
@@ -4234,12 +4560,16 @@ impl ConversationStage {
             if !self.draft_side_chat {
                 if let Some(prev_tid) = self.active_thread_id.clone() {
                     self.thread_messages
-                        .insert((prev_id, prev_tid), self.messages.clone());
+                        .insert((prev_id, prev_tid.clone()), self.messages.clone());
+                    self.chat_active_thread_ids.insert(prev_id, prev_tid);
                 } else {
                     self.chat_histories.insert(prev_id, self.messages.clone());
+                    self.chat_active_thread_ids.remove(&prev_id);
                 }
             }
-            if !self.thread_tabs.is_empty() {
+            if self.thread_tabs.is_empty() {
+                self.chat_thread_tabs.remove(&prev_id);
+            } else {
                 self.chat_thread_tabs
                     .insert(prev_id, self.thread_tabs.clone());
             }
@@ -4280,13 +4610,20 @@ impl ConversationStage {
             self.group_member_tiles.clear();
             self.group_member_briefs.clear();
             self.permission_dock.sync_requests(Vec::new());
-            self.active_thread_id = None;
             self.draft_side_chat = false;
             self.thread_tabs = self
                 .chat_thread_tabs
                 .get(&chat_id)
                 .cloned()
                 .unwrap_or_default();
+            self.active_thread_id = self
+                .chat_active_thread_ids
+                .get(&chat_id)
+                .filter(|tid| self.thread_tabs.iter().any(|(id, _)| id == *tid))
+                .cloned();
+            if self.active_thread_id.is_none() {
+                self.chat_active_thread_ids.remove(&chat_id);
+            }
             self.thread_tab_seq = self
                 .thread_tabs
                 .iter()
@@ -4297,6 +4634,7 @@ impl ConversationStage {
             self.close_side_chats_popover();
             self.side_chats_suppress_hover_until = None;
             self.side_chats_search_query.clear();
+            self.side_chats_trigger_bounds_probe.set(None);
             self.profile_popover_open = false;
             self.expanded_error_msg_ids.clear();
             self.expanded_steps_msg_ids.clear();
@@ -4371,13 +4709,25 @@ impl ConversationStage {
         self.scheduled_messages.clear();
         self.active_saved_tag_filter = None;
 
-        // 1. Cleanly load history without cross-chat bleeding
-        self.messages = self
-            .chat_histories
-            .get(&chat_id)
-            .cloned()
-            .unwrap_or_default();
-        if !self.messages.is_empty() || self.loaded_history_chats.contains(&chat_id) {
+        // 1. Cleanly load history for the active thread (Side Chat vs Main Chat) without cross-chat or cross-thread bleeding
+        self.messages = if self.draft_side_chat {
+            Vec::new()
+        } else if let Some(ref tid) = self.active_thread_id {
+            self.thread_messages
+                .get(&(chat_id, tid.clone()))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            self.chat_histories
+                .get(&chat_id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        if self.draft_side_chat
+            || self.active_thread_id.is_some()
+            || !self.messages.is_empty()
+            || self.loaded_history_chats.contains(&chat_id)
+        {
             self.is_loading_history = false;
         }
         self.row_height_cache.mark_dirty();
@@ -6314,6 +6664,7 @@ impl Render for ConversationStage {
                         profile_popover_open: self.profile_popover_open,
                         hide_center_avatar: self.profile_popover_open
                             || self.profile_avatar_transition_hidden,
+                        trigger_bounds_probe: Some(self.side_chats_trigger_bounds_probe.clone()),
                     };
                     el.child(render_muse_apple_stage_header(
                         &muse_props,
@@ -7281,11 +7632,20 @@ impl Render for ConversationStage {
             let has_inline_header = !self.external_header_hosted
                 && show_top_chrome
                 && !(self.select_mode_active || !self.selected_message_ids.is_empty());
-            let top_y = compute_muse_side_chats_popover_top_y(
+            let has_session_hud = self.active_comments_thread.is_none()
+                && (self.is_bot_chat
+                    || self.active_fabushi_bot.is_some()
+                    || self.session_hud.execution_location.is_some()
+                    || !self.session_hud.model_label.is_empty());
+            let top_y = resolve_muse_side_chats_popover_top_y(
+                self.stage_bounds_probe.get(),
+                self.transcript_bounds_probe.get(),
+                self.side_chats_trigger_bounds_probe.get(),
                 is_bot,
                 is_group_chat,
                 is_thinking,
                 has_inline_header,
+                has_session_hud,
             );
             root = root.child(render_side_chats_popover(
                 self.active_thread_id.as_deref(),

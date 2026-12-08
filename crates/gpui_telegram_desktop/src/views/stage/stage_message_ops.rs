@@ -136,6 +136,7 @@ impl ConversationStage {
         self.clear_text_selection();
         self.measured_text_runs.borrow_mut().clear();
         self.transcript_bounds_probe.set(None);
+        self.side_chats_trigger_bounds_probe.set(None);
         self.bubble_widths_probe.borrow_mut().clear();
         self.bubble_bounds_probe.borrow_mut().clear();
         self.row_heights_probe.borrow_mut().clear();

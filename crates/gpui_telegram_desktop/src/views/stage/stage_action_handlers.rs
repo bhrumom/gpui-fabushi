@@ -585,11 +585,15 @@ impl ConversationStage {
                     Some(crate::views::conversation_stage::StageAction::NewThread);
             }
             TopBarUiAction::SelectThread(thread_id) => {
-                self.select_thread_with_messages(thread_id);
+                self.select_thread_with_messages(thread_id.clone());
                 self.pinned_popover_open = false;
                 self.model_picker_open = false;
                 self.dismiss_side_chats_popover();
                 self.thread_tab_menu_id = None;
+                self.pending_stage_action =
+                    Some(crate::views::conversation_stage::StageAction::SelectThread(
+                        thread_id,
+                    ));
             }
             TopBarUiAction::DeleteThread(thread_id) => {
                 self.more_menu_open = false;

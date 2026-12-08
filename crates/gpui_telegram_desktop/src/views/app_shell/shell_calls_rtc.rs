@@ -2778,6 +2778,18 @@ impl AppShell {
             });
             scx.notify();
         });
+        let target_thread_id = {
+            let st = self.stage.read(cx);
+            if st.active_chat_id == Some(chat_id) && !st.draft_side_chat {
+                st.active_thread_id.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(ref tid) = target_thread_id {
+            self.persist_side_chat_threads_for_chat(chat_id, cx);
+            self.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+        }
         let wav = note.wav_bytes;
         let wave = note.waveform_5bit;
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -2884,16 +2896,28 @@ impl AppShell {
                     }
                     shell.session_sync.pending_outgoing_nonces.remove(&client_nonce);
                     shell.stage.update(cx, |st, scx| {
-                        if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
-                            m.delivery_status = DeliveryStatus::Failed;
+                        if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
+                            if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
+                                m.delivery_status = DeliveryStatus::Failed;
+                            }
                         }
-                        if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
+                        if let Some(ref tid) = target_thread_id {
+                            if let Some(hist) = st.thread_messages.get_mut(&(chat_id, tid.clone()))
+                            {
+                                if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
+                                    m.delivery_status = DeliveryStatus::Failed;
+                                }
+                            }
+                        } else if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
                             if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
                                 m.delivery_status = DeliveryStatus::Failed;
                             }
                         }
                         scx.notify();
                     });
+                    if let Some(ref tid) = target_thread_id {
+                        shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                    }
                     let lang = shell.active_lang_id();
                     shell.show_chat_toast(
                         chat_id,
@@ -2918,21 +2942,27 @@ impl AppShell {
                     return;
                 }
                 shell.stage.update(cx, |st, scx| {
-                    if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
-                        if let MessageContent::Voice {
-                            ref mut file_id,
-                            ref mut transcript,
-                            ..
-                        } = m.content
-                        {
-                            *file_id = Some(uploaded_file_id.clone());
-                            if transcript_for_stage.is_some() {
-                                *transcript = transcript_for_stage.clone();
+                    if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
+                        if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
+                            if let MessageContent::Voice {
+                                ref mut file_id,
+                                ref mut transcript,
+                                ..
+                            } = m.content
+                            {
+                                *file_id = Some(uploaded_file_id.clone());
+                                if transcript_for_stage.is_some() {
+                                    *transcript = transcript_for_stage.clone();
+                                }
+                                scx.notify();
                             }
-                            scx.notify();
                         }
                     }
-                    if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
+                    let hist_opt = match target_thread_id.as_deref() {
+                        Some(tid) => st.thread_messages.get_mut(&(chat_id, tid.to_string())),
+                        None => st.chat_histories.get_mut(&chat_id),
+                    };
+                    if let Some(hist) = hist_opt {
                         if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
                             if let MessageContent::Voice {
                                 ref mut file_id,
@@ -2948,67 +2978,76 @@ impl AppShell {
                         }
                     }
                 });
+                if let Some(ref tid) = target_thread_id {
+                    shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                }
             });
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
-            let send_fence = fence.clone();
-            let transcript_for_wire = voice_transcript.clone();
-            let send_res = fence
-                .client
-                .runtime()
-                .spawn(async move {
-                    if send_fence
-                        .client
-                        .ensure_pinned_session(send_fence.client_epoch, &send_fence.token)
-                        .is_err()
-                    {
-                        return None;
-                    }
-                    let wire_text = transcript_for_wire
-                        .as_deref()
-                        .map(|t| format!("[Voice message ({dur_secs}s)]\n{t}"))
-                        .unwrap_or_else(|| "Voice message".into());
-                    let req = RichSendMessageRequest {
-                        chat_id: chat_id as i64,
-                        text: Some(wire_text),
-                        content: Some(ProtoMessageContent::Voice(VoiceItem {
-                            file_id: up.file_id,
-                            duration_seconds: dur_secs,
-                            waveform: wave,
-                            mime_type: "audio/wav".into(),
-                            size_bytes: uploaded_size,
-                            transcript: transcript_for_wire,
-                        })),
-                        entities: Vec::new(),
-                        reply_to: None,
-                        quote_text: None,
-                        topic_id: active_topic_id,
-                        client_nonce: Some(client_nonce),
-                        forward_from_chat_id: None,
-                        forward_from_msg_id: None,
-                        silent: false,
-                        scheduled_at_ms: None,
-                        inline_keyboard: None,
-                        send_as_peer_id,
-                        skip_server_bot_reply,
-                        floating_tabs_context: floating_tabs_ctx_for_server,
-                        ..Default::default()
-                    };
-                    send_fence
-                        .client
-                        .send_message_durable_with_token(
-                            &send_fence.token,
-                            send_fence.client_epoch,
-                            req,
-                        )
-                        .await
-                        .ok()
-                        .map(|resp| resp.message_id.max(0) as u64)
-                })
-                .await
-                .ok()
-                .flatten();
+            let skip_server_for_local_side_chat =
+                target_thread_id.is_some() && local_bot_target.is_some();
+            let send_res = if skip_server_for_local_side_chat {
+                Some(0u64)
+            } else {
+                let send_fence = fence.clone();
+                let transcript_for_wire = voice_transcript.clone();
+                fence
+                    .client
+                    .runtime()
+                    .spawn(async move {
+                        if send_fence
+                            .client
+                            .ensure_pinned_session(send_fence.client_epoch, &send_fence.token)
+                            .is_err()
+                        {
+                            return None;
+                        }
+                        let wire_text = transcript_for_wire
+                            .as_deref()
+                            .map(|t| format!("[Voice message ({dur_secs}s)]\n{t}"))
+                            .unwrap_or_else(|| "Voice message".into());
+                        let req = RichSendMessageRequest {
+                            chat_id: chat_id as i64,
+                            text: Some(wire_text),
+                            content: Some(ProtoMessageContent::Voice(VoiceItem {
+                                file_id: up.file_id,
+                                duration_seconds: dur_secs,
+                                waveform: wave,
+                                mime_type: "audio/wav".into(),
+                                size_bytes: uploaded_size,
+                                transcript: transcript_for_wire,
+                            })),
+                            entities: Vec::new(),
+                            reply_to: None,
+                            quote_text: None,
+                            topic_id: active_topic_id,
+                            client_nonce: Some(client_nonce),
+                            forward_from_chat_id: None,
+                            forward_from_msg_id: None,
+                            silent: false,
+                            scheduled_at_ms: None,
+                            inline_keyboard: None,
+                            send_as_peer_id,
+                            skip_server_bot_reply,
+                            floating_tabs_context: floating_tabs_ctx_for_server,
+                            ..Default::default()
+                        };
+                        send_fence
+                            .client
+                            .send_message_durable_with_token(
+                                &send_fence.token,
+                                send_fence.client_epoch,
+                                req,
+                            )
+                            .await
+                            .ok()
+                            .map(|resp| resp.message_id.max(0) as u64)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+            };
             let _ = weak.update(app, |shell, cx| {
                 if !fence.is_valid(shell) {
                     return;
@@ -3016,16 +3055,28 @@ impl AppShell {
                 shell.session_sync.pending_outgoing_nonces.remove(&client_nonce);
                 let Some(server_id) = send_res else {
                     shell.stage.update(cx, |st, scx| {
-                        if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
-                            m.delivery_status = DeliveryStatus::Failed;
+                        if st.is_viewing_thread(chat_id, target_thread_id.as_deref()) {
+                            if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
+                                m.delivery_status = DeliveryStatus::Failed;
+                            }
                         }
-                        if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
+                        if let Some(ref tid) = target_thread_id {
+                            if let Some(hist) = st.thread_messages.get_mut(&(chat_id, tid.clone()))
+                            {
+                                if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
+                                    m.delivery_status = DeliveryStatus::Failed;
+                                }
+                            }
+                        } else if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
                             if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
                                 m.delivery_status = DeliveryStatus::Failed;
                             }
                         }
                         scx.notify();
                     });
+                    if let Some(ref tid) = target_thread_id {
+                        shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                    }
                     let lang = shell.active_lang_id();
                     shell.show_chat_toast(
                         chat_id,
@@ -3035,14 +3086,36 @@ impl AppShell {
                     );
                     return;
                 };
-                if server_id > 0 {
+                if skip_server_for_local_side_chat {
+                    if let Some(ref tid) = target_thread_id {
+                        shell.stage.update(cx, |st, scx| {
+                            if st.is_viewing_thread(chat_id, Some(tid)) {
+                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
+                                    m.delivery_status = DeliveryStatus::Sent;
+                                }
+                            }
+                            if let Some(hist) = st.thread_messages.get_mut(&(chat_id, tid.clone()))
+                            {
+                                if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
+                                    m.delivery_status = DeliveryStatus::Sent;
+                                }
+                            }
+                            scx.notify();
+                        });
+                        shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                    }
+                } else if server_id > 0 {
                     shell
                         .session_sync
                         .resolved_outgoing_nonces
                         .insert(client_nonce, server_id);
                     shell.stage.update(cx, |st, scx| {
                         let mut remapped = false;
-                        if st.active_chat_id == Some(chat_id)
+                        if let Some(ref tid) = target_thread_id {
+                            st.side_chat_server_msg_owners
+                                .insert((chat_id, server_id), tid.clone());
+                        }
+                        if st.is_viewing_thread(chat_id, target_thread_id.as_deref())
                             && reconcile_stage_message_list(
                                 &mut st.messages,
                                 msg_id,
@@ -3054,7 +3127,11 @@ impl AppShell {
                             st.row_height_cache.rebuild_prefix_sums(&st.messages);
                             remapped = true;
                         }
-                        if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
+                        let hist_opt = match target_thread_id.as_deref() {
+                            Some(tid) => st.thread_messages.get_mut(&(chat_id, tid.to_string())),
+                            None => st.chat_histories.get_mut(&chat_id),
+                        };
+                        if let Some(hist) = hist_opt {
                             if reconcile_stage_message_list(
                                 hist,
                                 msg_id,
@@ -3067,8 +3144,12 @@ impl AppShell {
                         }
                         scx.notify();
                     });
+                    if let Some(ref tid) = target_thread_id {
+                        shell.persist_side_chat_messages_for_thread(chat_id, tid, cx);
+                    }
                 }
-                if shell.stage.read(cx).active_chat_id == Some(chat_id) {
+                if target_thread_id.is_none() && shell.stage.read(cx).active_chat_id == Some(chat_id)
+                {
                     shell.load_historical_messages(chat_id, cx);
                 }
                 if local_saved && (local_bot_target.is_some() || run_local_group) {
@@ -3089,8 +3170,9 @@ impl AppShell {
                         is_zh,
                     );
                     if let Some(target) = local_bot_target {
-                        shell.spawn_local_fabushi_turn_with_attachments(
+                        shell.spawn_local_fabushi_turn_with_attachments_in_thread(
                             chat_id,
+                            target_thread_id,
                             target,
                             None,
                             prompt,

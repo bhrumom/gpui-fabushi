@@ -1627,6 +1627,7 @@ impl AppShell {
                         st.chat_histories.insert(chat_id, reconciled);
                     }
                 }
+                self.hydrate_persisted_side_chats_for_chat(chat_id, st);
                 self.inspector.update(st_cx, |insp, insp_cx| {
                     let had_insp_focus = insp.is_bot_input_active();
                     selected = select_authoritative_dialog(sb, st, insp, chat_id);
@@ -1664,7 +1665,8 @@ impl AppShell {
                             }
                         }
                         insp.bot_chat_bubble_color = st.chat_bg_tint_hex.clone();
-                        if st.messages.is_empty()
+                        if st.is_viewing_main_chat(chat_id)
+                            && st.messages.is_empty()
                             && !st.loaded_history_chats.contains(&chat_id)
                             && !st.show_bot_start_bar
                         {
@@ -1750,6 +1752,38 @@ impl AppShell {
             });
             self.sidebar
                 .update(cx, |sb, _| sb.set_draft(chat_id, cached_draft));
+        }
+        {
+            let (restored_tid, restored_label, restored_draft) = {
+                let st = self.stage.read(cx);
+                (
+                    st.active_thread_id.clone(),
+                    st.active_thread_label().map(str::to_string),
+                    st.draft_side_chat,
+                )
+            };
+            let thread_busy = !restored_draft
+                && self.has_running_local_turn_in_thread(chat_id, restored_tid.as_deref());
+            let thinking_txt =
+                tr_str(self.active_lang_id(), "正在思考…", "Thinking…").to_string();
+            self.stage.update(cx, |st, st_cx| {
+                if st.active_chat_id == Some(chat_id) {
+                    if thread_busy {
+                        if st.bot_activity_state.eq_ignore_ascii_case("idle") {
+                            st.set_bot_activity("thinking", Some(thinking_txt.clone()));
+                            st.start_bot_activity_ticker(st_cx);
+                        }
+                    } else if !st.bot_activity_state.eq_ignore_ascii_case("idle") {
+                        st.set_bot_activity("idle", None);
+                    }
+                    st_cx.notify();
+                }
+            });
+            self.composer.update(cx, |c, ccx| {
+                c.set_side_chat_placeholder(restored_label);
+                c.set_agent_busy(thread_busy);
+                ccx.notify();
+            });
         }
         self.miniapps.pending_prestart_bot = None;
         let sb_is_bot = self.sidebar.read(cx).bot_ids.contains(&chat_id);
@@ -4677,27 +4711,58 @@ impl AppShell {
                 StageAction::NewThread => {
                     self.stage.update(cx, |st, scx| {
                         st.begin_draft_side_chat();
+                        st.set_live_agent_steps(Vec::new());
+                        st.set_bot_activity("idle", None);
                         scx.notify();
                     });
                     self.composer.update(cx, |c, ccx| {
                         c.clear();
                         c.set_side_chat_placeholder(None);
+                        c.set_agent_busy(false);
                         c.is_input_focused = true;
                         ccx.notify();
                     });
+                    if let Some(cid) = active_chat {
+                        self.refresh_chat_context_usage(cid, cx);
+                    }
                     self.blur_side_terminals(cx);
                 }
-                StageAction::DeleteThread { label, .. } => {
-                    let active_label = self
-                        .stage
-                        .read(cx)
-                        .active_thread_label()
-                        .map(str::to_string);
-                    self.composer.update(cx, |c, ccx| {
-                        c.set_side_chat_placeholder(active_label);
-                        ccx.notify();
-                    });
+                StageAction::SelectThread(thread_id) => {
                     if let Some(cid) = active_chat {
+                        self.on_stage_thread_changed(cid, thread_id, cx);
+                    }
+                }
+                StageAction::DeleteThread { thread_id, label } => {
+                    if let Some(cid) = active_chat {
+                        let (remaining_ids, next_active_tid) = {
+                            let st = self.stage.read(cx);
+                            (
+                                st.thread_tabs
+                                    .iter()
+                                    .map(|(id, _)| id.clone())
+                                    .collect::<std::collections::HashSet<_>>(),
+                                st.active_thread_id.clone(),
+                            )
+                        };
+                        let persisted_before = self.client.local_store.get_side_chat_threads(cid);
+                        let mut deleted_ids: Vec<String> = persisted_before
+                            .into_iter()
+                            .map(|t| t.thread_id)
+                            .filter(|tid| !remaining_ids.contains(tid))
+                            .collect();
+                        if !thread_id.trim().is_empty()
+                            && !remaining_ids.contains(&thread_id)
+                            && !deleted_ids.contains(&thread_id)
+                        {
+                            deleted_ids.push(thread_id);
+                        }
+                        for del_tid in &deleted_ids {
+                            self.stop_active_local_turn_in_thread(cid, Some(del_tid), cx);
+                            self.client
+                                .local_store
+                                .delete_side_chat_thread(cid, del_tid);
+                        }
+                        self.on_stage_thread_changed(cid, next_active_tid, cx);
                         self.show_chat_toast(
                             cid,
                             format!(
@@ -4707,6 +4772,16 @@ impl AppShell {
                             1800,
                             cx,
                         );
+                    } else {
+                        let active_label = self
+                            .stage
+                            .read(cx)
+                            .active_thread_label()
+                            .map(str::to_string);
+                        self.composer.update(cx, |c, ccx| {
+                            c.set_side_chat_placeholder(active_label);
+                            ccx.notify();
+                        });
                     }
                 }
                 StageAction::SelectModel {

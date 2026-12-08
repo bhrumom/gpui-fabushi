@@ -1,7 +1,7 @@
 use crate::cache::sqlite_cache::{
     CachedChatHistorySnapshot, CachedMediaEntry, META_CREATIONS_LAST_REVISION,
-    PersistedLocalChatMessage, SqliteClientCache, sort_public_catalog_items,
-    sort_user_creation_states, sort_user_creations,
+    PersistedLocalChatMessage, PersistedSideChatMessage, PersistedSideChatThread,
+    SqliteClientCache, sort_public_catalog_items, sort_user_creation_states, sort_user_creations,
 };
 use crate::net::hermes_client::{HermesRichChatDto, HermesRichMessageDto};
 use crate::net::http_client::{ChatSummary, HistoricalMessage};
@@ -351,6 +351,8 @@ struct LocalCacheState {
     cached_rich_chats: HashMap<u64, HermesRichChatDto>,
     cached_chat_histories: HashMap<u64, CachedChatHistorySnapshot>,
     local_chat_messages: HashMap<u64, Vec<PersistedLocalChatMessage>>,
+    side_chat_threads: HashMap<u64, Vec<PersistedSideChatThread>>,
+    side_chat_messages: HashMap<(u64, String), Vec<PersistedSideChatMessage>>,
     cached_contacts: Vec<ContactDto>,
     last_active_chat_id: Option<u64>,
     cached_user_display_name: Option<String>,
@@ -505,6 +507,8 @@ impl LocalStore {
         let cached_rich_chats = db.load_cached_rich_chats().unwrap_or_default();
         let cached_chat_histories = db.load_cached_chat_histories().unwrap_or_default();
         let local_chat_messages = db.load_local_chat_messages().unwrap_or_default();
+        let side_chat_threads = db.load_side_chat_threads().unwrap_or_default();
+        let side_chat_messages = db.load_side_chat_messages().unwrap_or_default();
         let cached_contacts = db.load_cached_contacts().unwrap_or_default();
         let last_active_chat_id = db
             .load_meta_value(META_KEY_LAST_ACTIVE_CHAT_ID)
@@ -543,6 +547,8 @@ impl LocalStore {
             cached_rich_chats,
             cached_chat_histories,
             local_chat_messages,
+            side_chat_threads,
+            side_chat_messages,
             cached_contacts,
             last_active_chat_id,
             cached_user_display_name,
@@ -598,6 +604,8 @@ impl LocalStore {
             || !g.cached_rich_chats.is_empty()
             || !g.cached_chat_histories.is_empty()
             || !g.local_chat_messages.is_empty()
+            || !g.side_chat_threads.is_empty()
+            || !g.side_chat_messages.is_empty()
             || !g.cached_contacts.is_empty()
             || g.last_active_chat_id.is_some()
             || g.cached_user_display_name.is_some()
@@ -635,6 +643,8 @@ impl LocalStore {
                         || !guard.cached_rich_chats.is_empty()
                         || !guard.cached_chat_histories.is_empty()
                         || !guard.local_chat_messages.is_empty()
+                        || !guard.side_chat_threads.is_empty()
+                        || !guard.side_chat_messages.is_empty()
                         || !guard.cached_contacts.is_empty()
                         || guard.last_active_chat_id.is_some()
                         || guard.cached_user_display_name.is_some()
@@ -695,6 +705,8 @@ impl LocalStore {
             guard.cached_rich_chats.clear();
             guard.cached_chat_histories.clear();
             guard.local_chat_messages.clear();
+            guard.side_chat_threads.clear();
+            guard.side_chat_messages.clear();
             guard.cached_contacts.clear();
             guard.last_active_chat_id = None;
             guard.cached_user_display_name = None;
@@ -919,6 +931,8 @@ impl LocalStore {
             if let Some(cid) = cid_u64 {
                 guard.cached_dialog_summaries.remove(cid);
                 guard.cached_rich_chats.remove(&cid);
+                guard.side_chat_threads.remove(&cid);
+                guard.side_chat_messages.retain(|(c, _), _| *c != cid);
                 if guard.last_active_chat_id == Some(cid) {
                     guard.last_active_chat_id = None;
                     true
@@ -934,6 +948,7 @@ impl LocalStore {
             if let Some(cid) = cid_u64 {
                 db.delete_cached_dialog_summary(cid);
                 db.delete_cached_rich_chat(cid);
+                db.clear_side_chats_for_chat(cid);
                 if clear_last_active {
                     db.save_meta_value(META_KEY_LAST_ACTIVE_CHAT_ID, None);
                 }
@@ -1960,6 +1975,163 @@ impl LocalStore {
         }
     }
 
+    pub fn get_side_chat_threads(&self, chat_id: u64) -> Vec<PersistedSideChatThread> {
+        self.state
+            .read()
+            .side_chat_threads
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn replace_side_chat_threads(&self, chat_id: u64, mut threads: Vec<PersistedSideChatThread>) {
+        if chat_id == 0 {
+            return;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        for (idx, t) in threads.iter_mut().enumerate() {
+            t.chat_id = chat_id;
+            t.sort_order = idx as i64;
+            if t.created_at_ms <= 0 {
+                t.created_at_ms = now_ms;
+            }
+            if t.updated_at_ms <= 0 {
+                t.updated_at_ms = now_ms;
+            }
+        }
+        {
+            let mut guard = self.state.write();
+            if threads.is_empty() {
+                guard.side_chat_threads.remove(&chat_id);
+            } else {
+                guard.side_chat_threads.insert(chat_id, threads.clone());
+            }
+        }
+        if let Some(db) = &self.sqlite {
+            db.replace_side_chat_threads(chat_id, &threads);
+        }
+    }
+
+    pub fn set_active_side_chat_thread(&self, chat_id: u64, active_thread_id: Option<&str>) {
+        if chat_id == 0 {
+            return;
+        }
+        let target = active_thread_id.map(str::trim).filter(|s| !s.is_empty());
+        {
+            let mut guard = self.state.write();
+            if let Some(list) = guard.side_chat_threads.get_mut(&chat_id) {
+                for t in list.iter_mut() {
+                    t.is_active = target.is_some_and(|tid| t.thread_id == tid);
+                }
+            }
+        }
+        if let Some(db) = &self.sqlite {
+            db.set_active_side_chat_thread(chat_id, target);
+        }
+    }
+
+    pub fn get_side_chat_messages(
+        &self,
+        chat_id: u64,
+        thread_id: &str,
+    ) -> Vec<PersistedSideChatMessage> {
+        let tid = thread_id.trim();
+        if chat_id == 0 || tid.is_empty() {
+            return Vec::new();
+        }
+        self.state
+            .read()
+            .side_chat_messages
+            .get(&(chat_id, tid.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn get_all_side_chat_messages_for_chat(
+        &self,
+        chat_id: u64,
+    ) -> HashMap<String, Vec<PersistedSideChatMessage>> {
+        if chat_id == 0 {
+            return HashMap::new();
+        }
+        self.state
+            .read()
+            .side_chat_messages
+            .iter()
+            .filter_map(|((cid, tid), msgs)| (*cid == chat_id).then(|| (tid.clone(), msgs.clone())))
+            .collect()
+    }
+
+    pub fn replace_side_chat_messages(
+        &self,
+        chat_id: u64,
+        thread_id: &str,
+        mut messages: Vec<PersistedSideChatMessage>,
+    ) {
+        let tid = thread_id.trim();
+        if chat_id == 0 || tid.is_empty() {
+            return;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        for (idx, m) in messages.iter_mut().enumerate() {
+            m.chat_id = chat_id;
+            m.thread_id = tid.to_string();
+            m.sort_seq = idx as i64;
+            if m.created_at_ms <= 0 {
+                m.created_at_ms = now_ms;
+            }
+            if m.updated_at_ms <= 0 {
+                m.updated_at_ms = now_ms;
+            }
+        }
+        {
+            let mut guard = self.state.write();
+            let key = (chat_id, tid.to_string());
+            if messages.is_empty() {
+                guard.side_chat_messages.remove(&key);
+            } else {
+                guard.side_chat_messages.insert(key, messages.clone());
+            }
+        }
+        if let Some(db) = &self.sqlite {
+            db.replace_side_chat_messages(chat_id, tid, &messages);
+        }
+    }
+
+    pub fn delete_side_chat_thread(&self, chat_id: u64, thread_id: &str) {
+        let tid = thread_id.trim();
+        if chat_id == 0 || tid.is_empty() {
+            return;
+        }
+        {
+            let mut guard = self.state.write();
+            guard.side_chat_messages.remove(&(chat_id, tid.to_string()));
+            if let Some(list) = guard.side_chat_threads.get_mut(&chat_id) {
+                list.retain(|t| t.thread_id != tid);
+                if list.is_empty() {
+                    guard.side_chat_threads.remove(&chat_id);
+                }
+            }
+        }
+        if let Some(db) = &self.sqlite {
+            db.delete_side_chat_thread(chat_id, tid);
+        }
+    }
+
+    pub fn clear_side_chats_for_chat(&self, chat_id: u64) {
+        if chat_id == 0 {
+            return;
+        }
+        {
+            let mut guard = self.state.write();
+            guard.side_chat_threads.remove(&chat_id);
+            guard.side_chat_messages.retain(|(cid, _), _| *cid != chat_id);
+        }
+        if let Some(db) = &self.sqlite {
+            db.clear_side_chats_for_chat(chat_id);
+        }
+    }
+
     pub fn replace_cached_contacts(&self, contacts: &[ContactDto]) {
         {
             let mut guard = self.state.write();
@@ -2712,5 +2884,142 @@ mod tests {
         let snap = store.get_cached_chat_history(42).expect("cached history");
         let ids: Vec<u64> = snap.messages.iter().map(|m| m.message_id).collect();
         assert_eq!(ids, vec![100, 101, 102]);
+    }
+
+    #[test]
+    fn side_chat_threads_and_messages_persist_and_isolate_across_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LocalStore::open_with_dir(dir.path()).expect("open sqlite store");
+
+        // Main Chat cached history must stay completely independent from Side Chats.
+        store.upsert_cached_historical_message(
+            42,
+            crate::net::HistoricalMessage {
+                message_id: 1,
+                sender_id: 2,
+                text: "Main chat welcome".to_string(),
+                ..Default::default()
+            },
+        );
+        store.replace_side_chat_threads(
+            42,
+            vec![
+                super::PersistedSideChatThread {
+                    chat_id: 42,
+                    thread_id: "thread-1".to_string(),
+                    title: "你可以操控电脑吗".to_string(),
+                    sort_order: 0,
+                    is_active: false,
+                    created_at_ms: 1000,
+                    updated_at_ms: 1000,
+                },
+                super::PersistedSideChatThread {
+                    chat_id: 42,
+                    thread_id: "thread-2".to_string(),
+                    title: "回复微信消息".to_string(),
+                    sort_order: 1,
+                    is_active: true,
+                    created_at_ms: 2000,
+                    updated_at_ms: 2000,
+                },
+            ],
+        );
+        store.replace_side_chat_messages(
+            42,
+            "thread-1",
+            vec![
+                super::PersistedSideChatMessage {
+                    chat_id: 42,
+                    thread_id: "thread-1".to_string(),
+                    msg_id: 9001,
+                    sort_seq: 0,
+                    created_at_ms: 1001,
+                    updated_at_ms: 1001,
+                    payload_json: r#"{"id":9001,"text":"你可以操控电脑吗"}"#.to_string(),
+                },
+                super::PersistedSideChatMessage {
+                    chat_id: 42,
+                    thread_id: "thread-1".to_string(),
+                    msg_id: 9002,
+                    sort_seq: 1,
+                    created_at_ms: 1002,
+                    updated_at_ms: 1002,
+                    payload_json: r#"{"id":9002,"text":"可以"}"#.to_string(),
+                },
+            ],
+        );
+        store.replace_side_chat_messages(
+            42,
+            "thread-2",
+            vec![super::PersistedSideChatMessage {
+                chat_id: 42,
+                thread_id: "thread-2".to_string(),
+                msg_id: 9100,
+                sort_seq: 0,
+                created_at_ms: 2001,
+                updated_at_ms: 2001,
+                payload_json: r#"{"id":9100,"text":"回复微信"}"#.to_string(),
+            }],
+        );
+        drop(store);
+
+        // Reopen from SQLite and verify exact round-trip of threads, active flag, and messages.
+        let reopened = LocalStore::open_with_dir(dir.path()).expect("reopen sqlite store");
+        let threads = reopened.get_side_chat_threads(42);
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[0].thread_id, "thread-1");
+        assert!(!threads[0].is_active);
+        assert_eq!(threads[1].thread_id, "thread-2");
+        assert!(threads[1].is_active);
+
+        let t1_msgs = reopened.get_side_chat_messages(42, "thread-1");
+        assert_eq!(t1_msgs.len(), 2);
+        assert_eq!(t1_msgs[0].msg_id, 9001);
+        assert_eq!(t1_msgs[1].msg_id, 9002);
+        let t2_msgs = reopened.get_side_chat_messages(42, "thread-2");
+        assert_eq!(t2_msgs.len(), 1);
+        assert_eq!(t2_msgs[0].msg_id, 9100);
+
+        // Switching active thread back to Main Chat clears is_active across all side chats.
+        reopened.set_active_side_chat_thread(42, None);
+        drop(reopened);
+        let reopened2 = LocalStore::open_with_dir(dir.path()).expect("reopen2 sqlite store");
+        assert!(
+            reopened2
+                .get_side_chat_threads(42)
+                .iter()
+                .all(|t| !t.is_active)
+        );
+
+        // Deleting one side chat deletes only its thread + messages; others & Main Chat stay intact.
+        reopened2.delete_side_chat_thread(42, "thread-1");
+        drop(reopened2);
+        let reopened3 = LocalStore::open_with_dir(dir.path()).expect("reopen3 sqlite store");
+        let remaining = reopened3.get_side_chat_threads(42);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].thread_id, "thread-2");
+        assert!(reopened3.get_side_chat_messages(42, "thread-1").is_empty());
+        assert_eq!(reopened3.get_side_chat_messages(42, "thread-2").len(), 1);
+        assert_eq!(
+            reopened3
+                .get_cached_chat_history(42)
+                .expect("main history intact")
+                .messages
+                .len(),
+            1
+        );
+
+        // Clearing side chats for chat 42 removes remaining side chats while leaving Main Chat untouched.
+        reopened3.clear_side_chats_for_chat(42);
+        assert!(reopened3.get_side_chat_threads(42).is_empty());
+        assert!(reopened3.get_all_side_chat_messages_for_chat(42).is_empty());
+        assert_eq!(
+            reopened3
+                .get_cached_chat_history(42)
+                .expect("main history still intact")
+                .messages
+                .len(),
+            1
+        );
     }
 }

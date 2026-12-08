@@ -1144,6 +1144,14 @@ impl AppShell {
 
         let caption_for_bot = clean_caption.clone();
         let active_topic_id = self.active_topic_id_for_chat(chat_id);
+        let target_thread_id = {
+            let st = self.stage.read(cx);
+            if st.active_chat_id == Some(chat_id) && !st.draft_side_chat {
+                st.active_thread_id.clone()
+            } else {
+                None
+            }
+        };
         let floating_tabs_ctx_for_server = if !skip_server_bot_reply {
             self.collect_chat_floating_tabs_context(chat_id, cx)
         } else {
@@ -1153,6 +1161,7 @@ impl AppShell {
             let mut remaining_caption = clean_caption;
             let mut bot_attachments: Vec<super::shell_bot_browser::LocalTurnAttachment> = Vec::new();
             let mut failed_names: Vec<String> = Vec::new();
+            let mut sent_server_ids: Vec<u64> = Vec::new();
             let mut sent_count: usize = 0;
             for path in paths {
                 if !fence.preflight_ui(&weak, app).await {
@@ -1469,7 +1478,7 @@ impl AppShell {
                 let exp_tok = fence.token.clone();
                 let item_grouped_id = if is_visual_media { album_grouped_id } else { None };
                 let floating_ctx_for_item = floating_tabs_ctx_for_server.clone();
-                let send_ok = fence
+                let sent_server_id = fence
                     .client
                     .runtime()
                     .spawn(async move {
@@ -1477,7 +1486,7 @@ impl AppShell {
                             .ensure_pinned_session(exp_epoch, &exp_tok)
                             .is_err()
                         {
-                            return false;
+                            return None;
                         }
                         let mut req = RichSendMessageRequest {
                             chat_id: chat_id as i64,
@@ -1504,12 +1513,17 @@ impl AppShell {
                         send_client
                             .send_message_durable_with_token(&exp_tok, exp_epoch, req)
                             .await
-                            .is_ok()
+                            .ok()
+                            .map(|resp| u64::try_from(resp.message_id).unwrap_or(0))
                     })
                     .await
-                    .unwrap_or(false);
-                if send_ok {
+                    .ok()
+                    .flatten();
+                if let Some(sid) = sent_server_id {
                     sent_count += 1;
+                    if sid > 0 {
+                        sent_server_ids.push(sid);
+                    }
                     bot_attachments.push(super::shell_bot_browser::LocalTurnAttachment {
                         local_path: path,
                         file_name: filename,
@@ -1544,15 +1558,25 @@ impl AppShell {
                 if sent_count == 0 {
                     return;
                 }
-                if s.stage.read(cx).active_chat_id == Some(chat_id) {
+                if let Some(ref tid) = target_thread_id {
+                    if !sent_server_ids.is_empty() {
+                        s.stage.update(cx, |st, _| {
+                            for sid in &sent_server_ids {
+                                st.side_chat_server_msg_owners
+                                    .insert((chat_id, *sid), tid.clone());
+                            }
+                        });
+                    }
+                } else if s.stage.read(cx).active_chat_id == Some(chat_id) {
                     s.load_historical_messages(chat_id, cx);
                 }
                 if let Some(target) = local_bot_target {
                     let prompt = caption_for_bot.unwrap_or_else(|| {
                         super::shell_bot_browser::default_attachment_prompt(&bot_attachments, is_zh)
                     });
-                    s.spawn_local_fabushi_turn_with_attachments(
+                    s.spawn_local_fabushi_turn_with_attachments_in_thread(
                         chat_id,
+                        target_thread_id,
                         target,
                         None,
                         prompt,
@@ -1729,8 +1753,16 @@ impl AppShell {
             if !self.try_handle_fapp_slash_command(&text, cx)
                 && !self.try_handle_bot_fusion_dollar_command(&text, cx)
             {
+                let active_thread_id = {
+                    let st = self.stage.read(cx);
+                    if st.active_chat_id == active_chat && !st.draft_side_chat {
+                        st.active_thread_id.clone()
+                    } else {
+                        None
+                    }
+                };
                 let should_queue_while_busy = active_chat.is_some_and(|cid| {
-                    self.has_running_local_turn(cid)
+                    self.has_running_local_turn_in_thread(cid, active_thread_id.as_deref())
                         && self.inspector.read(cx).bot_busy_mode == "queue"
                         && self.active_fabushi_bot_for_fusion(cx).is_some()
                 });

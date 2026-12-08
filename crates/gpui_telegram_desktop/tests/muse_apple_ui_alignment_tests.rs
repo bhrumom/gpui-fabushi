@@ -702,3 +702,304 @@ fn centered_single_line_input_layout_centers_bot_name_and_scrolls_overflow() {
     assert!((ph_x - 171.75).abs() < 0.01);
 }
 
+#[test]
+fn side_chats_popover_geometry_respects_hud_and_uses_non_occluding_card_inside_hover_zone() {
+    use gpui::{Bounds, Pixels, Point, Size, px};
+    use gpui_telegram_desktop::views::stage::stage_bars::{
+        compute_muse_side_chats_popover_top_y_with_hud, resolve_muse_side_chats_popover_top_y,
+    };
+
+    // Session HUD sits above the scrolling transcript, so HUD-aware fallback shifts down >= 30px
+    // and never drops the popover card on top of the bot name pill.
+    let without_hud = compute_muse_side_chats_popover_top_y_with_hud(true, false, false, false, false);
+    let with_hud = compute_muse_side_chats_popover_top_y_with_hud(true, false, false, false, true);
+    assert!(
+        with_hud >= without_hud + 30.0,
+        "HUD-aware fallback must shift down by at least 30px (without={without_hud}, with={with_hud})"
+    );
+
+    // Measured trigger pill bounds take precedence: hover-zone top aligns flush with pill bottom
+    // (zero gap to drop hover, zero overlap on the pill to cause flicker).
+    let stage_bounds = Bounds::<Pixels>::new(Point::new(px(100.0), px(40.0)), Size::new(px(800.0), px(700.0)));
+    let transcript_bounds = Bounds::<Pixels>::new(Point::new(px(100.0), px(72.0)), Size::new(px(800.0), px(668.0)));
+    let trigger_bounds = Bounds::<Pixels>::new(Point::new(px(440.0), px(136.0)), Size::new(px(120.0), px(24.0)));
+    let resolved_measured = resolve_muse_side_chats_popover_top_y(
+        Some(stage_bounds),
+        Some(transcript_bounds),
+        Some(trigger_bounds),
+        true,
+        false,
+        false,
+        false,
+        true,
+    );
+    let expected_pill_bottom_rel = 136.0 + 24.0 - 40.0;
+    assert!(
+        (resolved_measured - expected_pill_bottom_rel).abs() < 0.01,
+        "measured top_y must equal pill_bottom - stage_top ({expected_pill_bottom_rel}), got {resolved_measured}"
+    );
+
+    // Without trigger bounds, transcript bounds offset is still honored accurately.
+    let resolved_from_transcript = resolve_muse_side_chats_popover_top_y(
+        Some(stage_bounds),
+        Some(transcript_bounds),
+        None,
+        true,
+        false,
+        false,
+        false,
+        true,
+    );
+    assert!(
+        resolved_from_transcript >= without_hud + 32.0 - 0.01,
+        "transcript-offset top_y must include the 32px HUD strip (got {resolved_from_transcript})"
+    );
+
+    // GPUI 0.2.2 HitboxBehavior::BlockMouse (`.occlude()`) halts reverse hit-testing BEFORE reaching
+    // parent elements. Therefore the outer hover wrapper MUST own `.occlude()` + `.on_hover(...)`,
+    // and the inner popover card MUST NOT call `.occlude()`, otherwise moving the mouse from the
+    // name pill onto the popover card immediately triggers Hover(false) and closes/flickers the menu.
+    let stage_bars_src = include_str!("../src/views/stage/stage_bars.rs");
+    let fn_start = stage_bars_src
+        .find("pub fn render_side_chats_popover<V: 'static>")
+        .expect("render_side_chats_popover must exist");
+    let fn_end = stage_bars_src[fn_start..]
+        .find("/// Pure layout descriptor")
+        .or_else(|| stage_bars_src[fn_start..].find("pub struct "))
+        .unwrap_or(stage_bars_src.len() - fn_start);
+    let popover_fn = &stage_bars_src[fn_start..fn_start + fn_end];
+    let hz_idx = popover_fn
+        .find("\"muse-side-chats-popover-hover-zone\"")
+        .expect("hover zone id must exist");
+    let card_section = &popover_fn[..hz_idx];
+    let hover_zone_section = &popover_fn[hz_idx..];
+    let card_code_has_occlude = card_section
+        .lines()
+        .any(|line| !line.trim_start().starts_with("//") && line.contains(".occlude()"));
+    assert!(
+        !card_code_has_occlude,
+        "inner #muse-side-chats-popover card must NOT call .occlude() (blocks parent hover-zone hitbox in GPUI 0.2.2)"
+    );
+    assert!(
+        hover_zone_section
+            .lines()
+            .any(|line| !line.trim_start().starts_with("//") && line.contains(".occlude()")),
+        "outer #muse-side-chats-popover-hover-zone must call .occlude() on the same element as .on_hover()"
+    );
+    assert!(
+        hover_zone_section.contains(".on_hover("),
+        "outer #muse-side-chats-popover-hover-zone must own .on_hover()"
+    );
+
+    // Same GPUI .occlude() hitbox invariant on the Session HUD execution-location popover.
+    let hud_src = include_str!("../src/views/stage/session_hud.rs");
+    let hud_fn_start = hud_src
+        .find("pub fn render_execution_location_popover<V: 'static>")
+        .expect("render_execution_location_popover must exist");
+    let hud_fn = &hud_src[hud_fn_start..];
+    let hud_hz_idx = hud_fn
+        .find("\"hud-execution-popover-hover-zone\"")
+        .expect("hud-execution-popover-hover-zone must exist");
+    assert!(
+        !hud_fn[..hud_hz_idx]
+            .lines()
+            .any(|line| !line.trim_start().starts_with("//") && line.contains(".occlude()")),
+        "inner hud-execution-popover card must NOT call .occlude()"
+    );
+    assert!(
+        hud_fn[hud_hz_idx..]
+            .lines()
+            .any(|line| !line.trim_start().starts_with("//") && line.contains(".occlude()")),
+        "outer hud-execution-popover-hover-zone must call .occlude() alongside .on_hover()"
+    );
+}
+
+#[test]
+fn side_chat_restores_active_thread_on_reenter_and_strictly_isolates_from_main_chat() {
+    use gpui_telegram_desktop::views::app_shell::shell_bot_browser::{
+        extract_thread_id_from_local_session_id, local_fabushi_session_id,
+    };
+    use gpui_telegram_desktop::views::app_shell::shell_truth::apply_authoritative_chat_history_with_locals;
+
+    // 1. Canonical Hermes session IDs strictly separate Main Chat vs each Side Chat.
+    let main_sid = local_fabushi_session_id(42, 777_000, None);
+    let side_sid = local_fabushi_session_id(42, 777_000, Some("thread-1"));
+    assert_eq!(main_sid, "local_chat_42_bot_777000");
+    assert_eq!(side_sid, "local_chat_42_bot_777000_thread_thread-1");
+    assert_eq!(extract_thread_id_from_local_session_id(&main_sid), None);
+    assert_eq!(
+        extract_thread_id_from_local_session_id(&side_sid).as_deref(),
+        Some("thread-1")
+    );
+
+    // 2. Enter bot chat `x运营` with an existing Main Chat message (e.g. error card).
+    let mut stage = ConversationStage::new();
+    stage.set_chat(42, "x运营", "online", "X", 0x0A84FF);
+    stage.add_message(sample_text_msg(1, false, "主聊天历史消息"));
+    assert_eq!(stage.messages.len(), 1);
+    assert!(stage.is_viewing_main_chat(42));
+
+    // 3. Create a draft Side Chat (`+`), send first message -> materializes & auto-titles.
+    stage.begin_draft_side_chat();
+    stage.add_message(sample_text_msg(100, true, "你可以操控电脑吗"));
+    let tid = stage
+        .active_thread_id
+        .clone()
+        .expect("draft side chat must materialize");
+    assert_eq!(stage.active_thread_label(), Some("你可以操控电脑吗"));
+    assert!(stage.is_viewing_thread(42, Some(&tid)));
+    assert!(!stage.is_viewing_main_chat(42));
+
+    // Bot streams & finalizes reply strictly into this Side Chat.
+    stage.upsert_streaming_bot_message_in_thread(
+        42,
+        Some(&tid),
+        101,
+        777_000,
+        "x运营",
+        "X",
+        0x0A84FF,
+        "12:01",
+        "可以，我可以操控".to_string(),
+    );
+    stage.finalize_streaming_bot_message_in_thread(
+        42,
+        Some(&tid),
+        101,
+        777_000,
+        "x运营",
+        "X",
+        0x0A84FF,
+        "12:01",
+        "可以，我可以操控你的电脑。".to_string(),
+    );
+    stage.add_message(sample_text_msg(102, true, "你打开微信帮回复高的消息"));
+
+    // Main Chat must still have ONLY message 1; Side Chat must have ONLY [100, 101, 102].
+    assert_eq!(
+        stage
+            .chat_histories
+            .get(&42)
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(
+        stage.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![100, 101, 102]
+    );
+
+    // 4. Re-calling set_chat for the SAME chat (e.g. dialog list refresh) must NOT overwrite
+    //    the open Side Chat with Main Chat history!
+    stage.set_chat(42, "x运营", "online", "X", 0x0A84FF);
+    assert_eq!(stage.active_thread_id.as_deref(), Some(tid.as_str()));
+    assert_eq!(
+        stage.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![100, 101, 102]
+    );
+
+    // 5. Switching to another chat and re-entering `x运营` must restore the last active Side Chat
+    //    (NOT dump the user back into Main Chat!).
+    stage.set_chat(99, "其他联系人", "online", "O", 0x34C759);
+    assert!(stage.active_thread_id.is_none());
+    stage.set_chat(42, "x运营", "online", "X", 0x0A84FF);
+    assert_eq!(stage.active_thread_id.as_deref(), Some(tid.as_str()));
+    assert_eq!(
+        stage.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![100, 101, 102]
+    );
+
+    // 6. While viewing Side Chat, an authoritative Main Chat history fetch (including a tagged
+    //    side-chat server message ID 555) must update ONLY Main Chat and filter out 555.
+    stage
+        .side_chat_server_msg_owners
+        .insert((42, 555), tid.clone());
+    apply_authoritative_chat_history_with_locals(
+        &mut stage,
+        42,
+        vec![
+            sample_text_msg(1, false, "主聊天历史消息"),
+            sample_text_msg(2, false, "主聊天新消息"),
+            sample_text_msg(555, true, "归属旁聊的服务端消息"),
+        ],
+        &std::collections::HashSet::new(),
+        &[],
+    );
+    assert_eq!(
+        stage.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![100, 101, 102],
+        "Main Chat history fetch must never overwrite open Side Chat"
+    );
+    assert_eq!(
+        stage
+            .chat_histories
+            .get(&42)
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![1, 2],
+        "Main Chat history must exclude side-chat-owned server message IDs"
+    );
+
+    // 7. Switching to Main Chat shows ONLY [1, 2]; meanwhile a background reply & error card
+    //    targeting the Side Chat must NOT bleed into Main Chat!
+    stage.select_thread_with_messages(None);
+    assert!(stage.is_viewing_main_chat(42));
+    assert_eq!(
+        stage.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    stage.finalize_streaming_bot_message_in_thread(
+        42,
+        Some(&tid),
+        103,
+        777_000,
+        "x运营",
+        "X",
+        0x0A84FF,
+        "12:02",
+        "已在旁聊后台完成微信回复。".to_string(),
+    );
+    stage.insert_local_message_in_thread(
+        42,
+        Some(&tid),
+        sample_text_msg(900_000_000_123, false, "旁聊局部错误卡片"),
+    );
+    assert_eq!(
+        stage.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![1, 2],
+        "background Side Chat replies/errors must never bleed into visible Main Chat"
+    );
+
+    // Clicking back into Side Chat displays the complete Side Chat timeline [100, 101, 102, 103, 900_000_000_123].
+    stage.select_thread_with_messages(Some(tid.clone()));
+    assert_eq!(
+        stage.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![100, 101, 102, 103, 900_000_000_123]
+    );
+
+    // 8. Regression guard: Side Panel Threads pane in shell_bot_fusion.rs must use
+    //    `select_thread_with_messages` rather than mutating `st.active_thread_id =` directly.
+    let fusion_src = include_str!("../src/views/app_shell/shell_bot_fusion.rs");
+    let sp_main_idx = fusion_src
+        .find("\"openbot-sp-thread-main\"")
+        .expect("openbot-sp-thread-main must exist");
+    let sp_del_idx = fusion_src[sp_main_idx..]
+        .find("\"openbot-sp-thread-delete\"")
+        .expect("openbot-sp-thread-delete must exist");
+    let sp_threads_slice = &fusion_src[sp_main_idx..sp_main_idx + sp_del_idx];
+    assert!(
+        !sp_threads_slice.contains("st.active_thread_id ="),
+        "Side Panel Threads pane must never assign st.active_thread_id directly without swapping messages"
+    );
+    assert!(
+        sp_threads_slice.contains("st.select_thread_with_messages(None)")
+            && sp_threads_slice.contains("st.select_thread_with_messages(Some("),
+        "Side Panel Threads pane must use st.select_thread_with_messages for both Main Chat and Side Chats"
+    );
+}
+
+

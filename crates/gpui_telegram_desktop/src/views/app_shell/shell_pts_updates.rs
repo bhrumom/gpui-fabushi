@@ -3344,9 +3344,33 @@ impl AppShell {
             });
         }
 
-        if is_current_chat && topic_matches_active_view {
+        let owner_side_thread: Option<String> = {
+            let st = self.stage.read(cx);
+            st.side_chat_server_msg_owners
+                .get(&(chat_u64, server_id))
+                .cloned()
+                .or_else(|| {
+                    msg.client_nonce.and_then(|n| {
+                        self.session_sync
+                            .pending_side_chat_nonces
+                            .get(&n)
+                            .filter(|(c, _)| *c == chat_u64)
+                            .map(|(_, tid)| tid.clone())
+                    })
+                })
+        };
+        let is_viewing_target_thread = {
+            let st = self.stage.read(cx);
+            st.is_viewing_thread(chat_u64, owner_side_thread.as_deref())
+        };
+
+        if is_viewing_target_thread && topic_matches_active_view {
             self.stage.update(cx, |st, st_cx| {
                 if server_id > 0 {
+                    if let Some(ref tid) = owner_side_thread {
+                        st.side_chat_server_msg_owners
+                            .insert((chat_u64, server_id), tid.clone());
+                    }
                     if let Some(prev) = st.message_meta.get(&server_id) {
                         if incoming_meta.via_bot_id.is_none() {
                             incoming_meta.via_bot_id = prev.via_bot_id;
@@ -3376,7 +3400,11 @@ impl AppShell {
                 });
                 if merged {
                     st.row_height_cache.mark_dirty();
-                    if let Some(hist) = st.chat_histories.get_mut(&chat_u64) {
+                    let backing = match owner_side_thread.as_deref() {
+                        Some(tid) => st.thread_messages.get_mut(&(chat_u64, tid.to_string())),
+                        None => st.chat_histories.get_mut(&chat_u64),
+                    };
+                    if let Some(hist) = backing {
                         if let Some(gid) = msg.grouped_id.filter(|&g| g != 0) {
                             let _ = try_merge_into_album(hist, &st.message_meta, &model, gid);
                         }
@@ -3392,7 +3420,11 @@ impl AppShell {
                         ) {
                             st.row_height_cache.rebuild_prefix_sums(&st.messages);
                         }
-                        if let Some(hist) = st.chat_histories.get_mut(&chat_u64) {
+                        let backing = match owner_side_thread.as_deref() {
+                            Some(tid) => st.thread_messages.get_mut(&(chat_u64, tid.to_string())),
+                            None => st.chat_histories.get_mut(&chat_u64),
+                        };
+                        if let Some(hist) = backing {
                             let _ = reconcile_stage_message_list(
                                 hist,
                                 server_id,
@@ -3408,6 +3440,10 @@ impl AppShell {
         } else {
             self.stage.update(cx, |st, _| {
                 if server_id > 0 {
+                    if let Some(ref tid) = owner_side_thread {
+                        st.side_chat_server_msg_owners
+                            .insert((chat_u64, server_id), tid.clone());
+                    }
                     if let Some(prev) = st.message_meta.get(&server_id) {
                         if incoming_meta.via_bot_id.is_none() {
                             incoming_meta.via_bot_id = prev.via_bot_id;
@@ -3427,7 +3463,13 @@ impl AppShell {
                     }
                 }
                 let metas_snapshot = st.message_meta.clone();
-                let hist = st.chat_histories.entry(chat_u64).or_default();
+                let hist = match owner_side_thread.as_deref() {
+                    Some(tid) => st
+                        .thread_messages
+                        .entry((chat_u64, tid.to_string()))
+                        .or_default(),
+                    None => st.chat_histories.entry(chat_u64).or_default(),
+                };
                 let merged = msg
                     .grouped_id
                     .filter(|&g| g != 0)

@@ -182,6 +182,25 @@ impl AppShell {
             st_cx.notify();
         });
 
+        let (target_thread_id, active_thread_label) = {
+            let st = self.stage.read(cx);
+            if st.active_chat_id == Some(active_chat_id) && !st.draft_side_chat {
+                (
+                    st.active_thread_id.clone(),
+                    st.active_thread_label().map(str::to_string),
+                )
+            } else {
+                (None, None)
+            }
+        };
+        let is_side_chat_send = target_thread_id.is_some();
+        if is_side_chat_send {
+            self.composer.update(cx, |c, ccx| {
+                c.set_side_chat_placeholder(active_thread_label);
+                ccx.notify();
+            });
+        }
+
         let is_bot_dialog = {
             let sb = self.sidebar.read(cx);
             sb.bot_ids.contains(&active_chat_id)
@@ -202,17 +221,19 @@ impl AppShell {
             })
             || (self.stage.read(cx).active_chat_id == Some(active_chat_id)
                 && self.stage.read(cx).is_group_chat);
-        self.sidebar.update(cx, |sb, sb_cx| {
-            if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == active_chat_id) {
-                d.last_message = super::shell_pts_updates::format_sidebar_preview(&wire_text);
-                d.timestamp = now_ts.clone();
-                d.delivery_status = DialogDeliveryStatus::Sending;
-            }
-            sb_cx.notify();
-        });
+        if !is_side_chat_send {
+            self.sidebar.update(cx, |sb, sb_cx| {
+                if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == active_chat_id) {
+                    d.last_message = super::shell_pts_updates::format_sidebar_preview(&wire_text);
+                    d.timestamp = now_ts.clone();
+                    d.delivery_status = DialogDeliveryStatus::Sending;
+                }
+                sb_cx.notify();
+            });
+        }
 
-        // Clear any pending draft for this chat upon sending from the composer
-        if clear_composer_draft {
+        // Clear any pending Main Chat draft for this chat upon sending from the composer
+        if clear_composer_draft && !is_side_chat_send {
             self.session_sync
                 .bump_draft_op_gen_and_clear_in_flight(active_chat_id);
             self.session_sync
@@ -238,6 +259,71 @@ impl AppShell {
         let run_local_group = !run_local_fabushi
             && is_group_or_channel
             && self.should_run_local_group_orchestration(active_chat_id, cx);
+
+        let build_bot_prompt = || {
+            if let Some(ref r) = reply_ref {
+                let snippet = r.snippet.trim();
+                let sender = r.sender_name.trim();
+                if !snippet.is_empty() {
+                    format!(
+                        "[Replying to {} (message #{}): \"{}\"]\n{}",
+                        if sender.is_empty() { "message" } else { sender },
+                        r.message_id,
+                        snippet,
+                        text
+                    )
+                } else {
+                    text.clone()
+                }
+            } else {
+                text.clone()
+            }
+        };
+
+        // Local-First Fabushi Bot Side Chats (`旁聊`) are strictly locally isolated:
+        // never POST them into the flat server Main Chat timeline (which has no side-chat column
+        // and would otherwise concatenate Side Chat and Main Chat on the next history fetch).
+        if let Some(ref tid) = target_thread_id {
+            if let Some(target) = fabushi_target.clone().filter(|_| run_local_fabushi) {
+                self.session_sync.pending_outgoing_nonces.remove(&msg_id);
+                self.sync_connecting_widget_outbox_count();
+                self.stage.update(cx, |st, st_cx| {
+                    if st.is_viewing_thread(active_chat_id, Some(tid)) {
+                        if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
+                            m.delivery_status = DeliveryStatus::Sent;
+                        }
+                    }
+                    if let Some(hist) = st
+                        .thread_messages
+                        .get_mut(&(active_chat_id, tid.clone()))
+                    {
+                        if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
+                            m.delivery_status = DeliveryStatus::Sent;
+                        }
+                    }
+                    st_cx.notify();
+                });
+                self.persist_side_chat_threads_for_chat(active_chat_id, cx);
+                self.persist_side_chat_messages_for_thread(active_chat_id, tid, cx);
+                let bot_prompt = build_bot_prompt();
+                self.spawn_local_fabushi_turn_in_thread(
+                    active_chat_id,
+                    Some(tid.clone()),
+                    target,
+                    None,
+                    bot_prompt,
+                    cx,
+                );
+                cx.notify();
+                return;
+            } else {
+                self.session_sync
+                    .pending_side_chat_nonces
+                    .insert(msg_id, (active_chat_id, tid.clone()));
+                self.persist_side_chat_threads_for_chat(active_chat_id, cx);
+                self.persist_side_chat_messages_for_thread(active_chat_id, tid, cx);
+            }
+        }
 
         let active_topic_id = self.active_topic_id_for_chat(active_chat_id);
         let comment_target = self
@@ -298,6 +384,7 @@ impl AppShell {
                 ..Default::default()
             };
             let sent_msg_id = msg_id;
+            let sent_side_thread = target_thread_id.clone();
             let mut commit_ticket = self.session_sync.enqueue_chat_commit(active_chat_id);
 
             cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -354,6 +441,7 @@ impl AppShell {
                     .read_with(app, |shell, _| shell.is_e2ee_chat(active_chat_id))
                     .unwrap_or(false);
                 if clear_composer_draft
+                    && sent_side_thread.is_none()
                     && !is_e2ee_chat
                     && res.is_ok()
                     && fence.preflight_ui(&weak_shell, app).await
@@ -383,7 +471,7 @@ impl AppShell {
                     shell.session_sync.pending_outgoing_nonces.remove(&sent_msg_id);
                     match res {
                         Ok(resp) => {
-                            if clear_composer_draft {
+                            if clear_composer_draft && sent_side_thread.is_none() {
                                 shell
                                     .client
                                     .local_store
@@ -422,14 +510,38 @@ impl AppShell {
                         }
                         Err(err) => {
                             shell.session_sync.pending_nonce_reactions.remove(&sent_msg_id);
+                            let failed_side_thread = shell
+                                .session_sync
+                                .pending_side_chat_nonces
+                                .remove(&sent_msg_id)
+                                .map(|(_, tid)| tid)
+                                .or_else(|| sent_side_thread.clone());
                             shell.stage.update(cx, |st, st_cx| {
                                 let mut updated_visible = false;
-                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == sent_msg_id)
-                                {
-                                    m.delivery_status = DeliveryStatus::Failed;
-                                    updated_visible = true;
+                                if st.is_viewing_thread(
+                                    active_chat_id,
+                                    failed_side_thread.as_deref(),
+                                ) {
+                                    if let Some(m) =
+                                        st.messages.iter_mut().find(|m| m.id == sent_msg_id)
+                                    {
+                                        m.delivery_status = DeliveryStatus::Failed;
+                                        updated_visible = true;
+                                    }
                                 }
-                                if let Some(hist) = st.chat_histories.get_mut(&active_chat_id) {
+                                if let Some(ref tid) = failed_side_thread {
+                                    if let Some(hist) = st
+                                        .thread_messages
+                                        .get_mut(&(active_chat_id, tid.clone()))
+                                    {
+                                        if let Some(m) =
+                                            hist.iter_mut().find(|m| m.id == sent_msg_id)
+                                        {
+                                            m.delivery_status = DeliveryStatus::Failed;
+                                        }
+                                    }
+                                } else if let Some(hist) = st.chat_histories.get_mut(&active_chat_id)
+                                {
                                     if let Some(m) = hist.iter_mut().find(|m| m.id == sent_msg_id) {
                                         m.delivery_status = DeliveryStatus::Failed;
                                     }
@@ -439,14 +551,22 @@ impl AppShell {
                                 }
                                 st_cx.notify();
                             });
-                            shell.sidebar.update(cx, |sb, sb_cx| {
-                                if let Some(d) =
-                                    sb.dialogs.iter_mut().find(|d| d.id == active_chat_id)
-                                {
-                                    d.delivery_status = DialogDeliveryStatus::Failed;
-                                }
-                                sb_cx.notify();
-                            });
+                            if let Some(ref tid) = failed_side_thread {
+                                shell.persist_side_chat_messages_for_thread(
+                                    active_chat_id,
+                                    tid,
+                                    cx,
+                                );
+                            } else {
+                                shell.sidebar.update(cx, |sb, sb_cx| {
+                                    if let Some(d) =
+                                        sb.dialogs.iter_mut().find(|d| d.id == active_chat_id)
+                                    {
+                                        d.delivery_status = DialogDeliveryStatus::Failed;
+                                    }
+                                    sb_cx.notify();
+                                });
+                            }
                             let err_s = err.to_string();
                             if let Some(wait_s) =
                                 crate::views::boxes::modal_render_admin::parse_slowmode_retry_after_secs(&err_s)
@@ -478,24 +598,15 @@ impl AppShell {
                 || peer_name.contains("Bot"));
 
         if let Some(target) = fabushi_target.filter(|_| run_local_fabushi) {
-            let bot_prompt = if let Some(ref r) = reply_ref {
-                let snippet = r.snippet.trim();
-                let sender = r.sender_name.trim();
-                if !snippet.is_empty() {
-                    format!(
-                        "[Replying to {} (message #{}): \"{}\"]\n{}",
-                        if sender.is_empty() { "message" } else { sender },
-                        r.message_id,
-                        snippet,
-                        text
-                    )
-                } else {
-                    text.clone()
-                }
-            } else {
-                text.clone()
-            };
-            self.spawn_local_fabushi_turn(active_chat_id, target, None, bot_prompt, cx);
+            let bot_prompt = build_bot_prompt();
+            self.spawn_local_fabushi_turn_in_thread(
+                active_chat_id,
+                target_thread_id,
+                target,
+                None,
+                bot_prompt,
+                cx,
+            );
         } else if run_local_group {
             self.dispatch_local_group_turn(
                 active_chat_id,
@@ -509,13 +620,15 @@ impl AppShell {
             let lang = self.active_lang_id();
             let thinking_txt =
                 tr_str(lang, "AI 助手正在思考...", "Assistant is thinking...").to_string();
-            self.sidebar.update(cx, |sb, sb_cx| {
-                sb.set_typing(active_chat_id, Some(thinking_txt.clone()));
-                sb.set_bot_execution_state(active_chat_id, "working");
-                sb_cx.notify();
-            });
+            if !is_side_chat_send {
+                self.sidebar.update(cx, |sb, sb_cx| {
+                    sb.set_typing(active_chat_id, Some(thinking_txt.clone()));
+                    sb.set_bot_execution_state(active_chat_id, "working");
+                    sb_cx.notify();
+                });
+            }
             self.stage.update(cx, |st, st_cx| {
-                if st.active_chat_id == Some(active_chat_id) {
+                if st.is_viewing_thread(active_chat_id, target_thread_id.as_deref()) {
                     st.is_bot_chat = true;
                     st.set_bot_activity("thinking", Some(thinking_txt));
                     st_cx.notify();
@@ -772,10 +885,78 @@ impl AppShell {
                 .sync_coordinator
                 .set_pts(ChatId(chat_id as i64), pts);
         }
+        let side_chat_tid = self
+            .session_sync
+            .pending_side_chat_nonces
+            .remove(&local_id)
+            .filter(|(cid, _)| *cid == chat_id)
+            .map(|(_, tid)| tid)
+            .or_else(|| {
+                let st = self.stage.read(cx);
+                if server_id > 0 {
+                    if let Some(tid) = st.side_chat_server_msg_owners.get(&(chat_id, server_id)) {
+                        return Some(tid.clone());
+                    }
+                }
+                st.thread_messages
+                    .iter()
+                    .find(|((cid, _), msgs)| {
+                        *cid == chat_id
+                            && msgs
+                                .iter()
+                                .any(|m| m.id == local_id || (server_id > 0 && m.id == server_id))
+                    })
+                    .map(|((_, tid), _)| tid.clone())
+            });
+
+        if let Some(tid) = side_chat_tid {
+            self.stage.update(cx, |st, st_cx| {
+                let mut changed = false;
+                let mut remapped = false;
+                if server_id > 0 {
+                    st.side_chat_server_msg_owners
+                        .insert((chat_id, server_id), tid.clone());
+                }
+                if st.is_viewing_thread(chat_id, Some(&tid))
+                    && reconcile_stage_message_list(
+                        &mut st.messages,
+                        local_id,
+                        server_id,
+                        min_status,
+                    )
+                {
+                    st.remap_message_id(local_id, server_id);
+                    st.row_height_cache.rebuild_prefix_sums(&st.messages);
+                    changed = true;
+                    remapped = true;
+                }
+                if let Some(history) = st.thread_messages.get_mut(&(chat_id, tid.clone())) {
+                    if reconcile_stage_message_list(history, local_id, server_id, min_status)
+                        && !remapped
+                    {
+                        st.remap_message_id(local_id, server_id);
+                    }
+                }
+                if changed {
+                    st_cx.notify();
+                }
+            });
+            self.persist_side_chat_messages_for_thread(chat_id, &tid, cx);
+            if server_id > 0 {
+                if let Some(queued) = self.session_sync.pending_nonce_reactions.remove(&local_id) {
+                    for (emoji, is_added) in queued {
+                        self.dispatch_reaction_mutation(chat_id, server_id, emoji, is_added, cx);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
         self.stage.update(cx, |st, st_cx| {
             let mut changed = false;
             let mut remapped = false;
-            if st.active_chat_id == Some(chat_id)
+            if st.is_viewing_main_chat(chat_id)
                 && reconcile_stage_message_list(&mut st.messages, local_id, server_id, min_status)
             {
                 st.remap_message_id(local_id, server_id);
@@ -800,7 +981,7 @@ impl AppShell {
         let confirmed_meta = {
             let st = self.stage.read(cx);
             let target_id = if server_id > 0 { server_id } else { local_id };
-            let found = if st.active_chat_id == Some(chat_id) {
+            let found = if st.is_viewing_main_chat(chat_id) {
                 st.messages.iter().find(|m| m.id == target_id)
             } else {
                 None

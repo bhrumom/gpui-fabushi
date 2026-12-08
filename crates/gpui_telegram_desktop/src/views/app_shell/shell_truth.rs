@@ -2273,6 +2273,7 @@ pub fn apply_authoritative_chat_history_with_locals(
     protected_reaction_msg_ids: &HashSet<u64>,
     persisted_locals: &[MessageItemModel],
 ) {
+    server_models.retain(|m| !stage.is_side_chat_server_message(chat_id, m.id));
     let viewing_main = stage.is_viewing_main_chat(chat_id);
     let active_snapshot: Vec<MessageItemModel> = if viewing_main {
         stage.messages.clone()

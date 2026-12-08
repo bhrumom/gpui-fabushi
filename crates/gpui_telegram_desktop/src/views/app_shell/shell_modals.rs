@@ -1289,6 +1289,7 @@ impl AppShell {
                         sb_cx.notify();
                     });
                     self.stage.update(cx, |st, st_cx| {
+                        st.clear_side_chats_for_chat(cid);
                         st.messages.clear();
                         st.chat_histories.insert(cid, Vec::new());
                         st.pinned_message = None;
@@ -1869,6 +1870,14 @@ impl AppShell {
                     && self.should_run_local_group_orchestration(chat_id, cx);
                 let skip_server_bot_reply = local_bot_target.is_some() || run_local_group;
                 let caption_for_bot = clean_caption.clone();
+                let target_thread_id = {
+                    let st = self.stage.read(cx);
+                    if st.active_chat_id == Some(chat_id) && !st.draft_side_chat {
+                        st.active_thread_id.clone()
+                    } else {
+                        None
+                    }
+                };
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
                         return;
@@ -2052,7 +2061,7 @@ impl AppShell {
                                 ..Default::default()
                             };
                             req.media_spoiler = has_spoiler;
-                            let send_ok = upload_fence
+                            let send_resp = upload_fence
                                 .client
                                 .send_message_durable_with_token(
                                     &upload_fence.token,
@@ -2060,10 +2069,8 @@ impl AppShell {
                                     req,
                                 )
                                 .await
-                                .is_ok();
-                            if !send_ok {
-                                return None;
-                            }
+                                .ok()?;
+                            let sent_server_id = u64::try_from(send_resp.message_id).unwrap_or(0);
                             let att = super::shell_bot_browser::LocalTurnAttachment {
                                 local_path: temp_path,
                                 file_name: filename,
@@ -2074,18 +2081,25 @@ impl AppShell {
                                 duration_secs: up.duration_seconds,
                                 transcript: None,
                             };
-                            Some((att, vision_image))
+                            Some((att, vision_image, sent_server_id))
                         })
                         .await
                         .ok()
                         .flatten();
 
-                    if let Some((att, vision_image)) = prepared {
+                    if let Some((att, vision_image, sent_server_id)) = prepared {
                         let _ = weak.update(app, |s, cx| {
                             if !fence.is_valid(s) {
                                 return;
                             }
-                            if s.stage.read(cx).active_chat_id == Some(chat_id) {
+                            if let Some(ref tid) = target_thread_id {
+                                if sent_server_id > 0 {
+                                    s.stage.update(cx, |st, _| {
+                                        st.side_chat_server_msg_owners
+                                            .insert((chat_id, sent_server_id), tid.clone());
+                                    });
+                                }
+                            } else if s.stage.read(cx).active_chat_id == Some(chat_id) {
                                 s.load_historical_messages(chat_id, cx);
                             }
                             let is_zh = s.active_lang_id().starts_with("zh");
@@ -2098,8 +2112,9 @@ impl AppShell {
                                         is_zh,
                                     )
                                 });
-                                s.spawn_local_fabushi_turn_with_attachments(
+                                s.spawn_local_fabushi_turn_with_attachments_in_thread(
                                     chat_id,
+                                    target_thread_id,
                                     target,
                                     None,
                                     prompt,

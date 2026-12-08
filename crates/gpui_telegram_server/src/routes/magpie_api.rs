@@ -1902,7 +1902,6 @@ pub async fn magpie_subscriptions_get(
                     SubscriptionKind::GoogleVertex => vec![
                         "gemini-2.5-flash".to_string(),
                         "gemini-2.5-pro".to_string(),
-                        "gemini-1.5-pro".to_string(),
                     ],
                     SubscriptionKind::CodexChatGpt => vec![
                         s.default_model

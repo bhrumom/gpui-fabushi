@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.22.1",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.22.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "从根源修复 Google Vertex AI 频繁报出 `HTTP 429 (RESOURCE_EXHAUSTED)` 并直接中断对话的问题：在 `ProviderRouter` 中为瞬时限流与过载（`HTTP 429` / `503` / `529` 以及 SSE 流内 `RESOURCE_EXHAUSTED`）补齐带随机抖动的截断指数退避自动重试（自动解析 `Retry-After` 头与 Google RPC `retryDelay` 字段，并在流式取消时立即中止等待，同时对永久性账单/余额不足快速失败避免无谓重试）。",
+            "新增按供应商维度的共享自适应限速节流（`provider_pacing_until_ms`），并收口同供应商执行回退风暴：Vertex AI 回退不再 0 延迟连续轰炸全部 15–30 个模型目录，而是最多精选 3 个跨配额池模型并优先切往高容量稳定版 GA 模型（`gemini-2.5-flash` / `gemini-2.5-pro`，跳过已下线 `gemini-1.5-*`），同时将跨供应商独立配额降级前置。",
+            "修复单供应商/单凭据下的熔断死循环与误判鉴权失效缺陷：`CircuitBreaker` 将每分钟配额与 Vertex DSQ 429 归类为瞬时 `RateRest`（不再误判为 1 小时 `QuotaRest`），单一外部供应商的瞬时冷却封顶至 15 秒并在下一轮请求自动等待短冷却结束恢复；单凭据供应商在 429 时不再把唯一凭据打入 `CredentialPool` 冷却，避免备选模型丢失令牌并误将供应商标为鉴权不可用。",
+            "修复服务端多步执行消息（前带 `🔧 执行步骤`）后附带 `PROVIDER_ERROR` 时桌面端无法折叠而倾倒整屏原始 JSON 的问题：`extract_structured_error_payload` 现可保留上方已完成步骤并把下方错误折叠为简洁的中文限流提示卡片，同时压缩单条 JSON 错误体避免多行刷屏。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed frequent Google Vertex AI `HTTP 429 (RESOURCE_EXHAUSTED)` failures aborting multi-step bot turns from the root cause: added cancel-aware truncated exponential backoff with jitter in `ProviderRouter` for transient `HTTP 429` / `503` / `529` and in-stream Gemini/Vertex SSE `RESOURCE_EXHAUSTED` errors, honoring both `Retry-After` headers and Google RPC `retryDelay` fields while failing fast on permanent billing/credit exhaustion.",
+            "Added shared per-provider adaptive rate-limit pacing (`provider_pacing_until_ms`) across concurrent turns/bots and eliminated same-provider 20-model 429 cascades: Vertex AI execution fallbacks are now bounded to at most 3 distinct-bucket models prioritizing high-capacity GA tiers (`gemini-2.5-flash` / `gemini-2.5-pro`, skipping retired `gemini-1.5-*`) while promoting independent cross-provider fallbacks earlier in the chain.",
+            "Fixed single-provider circuit-breaker lockout death spirals and false authentication unavailability: `CircuitBreaker` now classifies per-minute and Vertex DSQ `RESOURCE_EXHAUSTED` 429s as transient `RateRest` (never 1-hour `QuotaRest`), caps sole-external-provider transient rest to 15s, waits out brief remaining cooldowns on the next turn automatically, and prevents single-credential providers from cooling their sole token in `CredentialPool` on 429.",
+            "Fixed desktop chat bubbles spilling walls of raw upstream JSON when a multi-step server bot reply (`🔧 执行步骤`) ends in a `PROVIDER_ERROR`: `extract_structured_error_payload` now preserves completed execution steps above a sleek collapsible localized rate-limit card and compacts pretty-printed JSON error bodies onto a single line."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.22.0",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.22.0",

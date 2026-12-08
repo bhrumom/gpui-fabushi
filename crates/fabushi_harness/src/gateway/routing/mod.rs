@@ -395,6 +395,18 @@ impl CircuitBreaker {
             }
         }
 
+        let is_transient_per_minute_or_dsq_429 = status == 429
+            && reset_at_ms.is_none()
+            && (err_lower.contains("resource_exhausted")
+                || err_lower.contains("resource exhausted")
+                || err_lower.contains("try again later")
+                || err_lower.contains("error-code-429")
+                || err_lower.contains("per_minute")
+                || err_lower.contains("per minute")
+                || err_lower.contains("requests_per_minute")
+                || err_lower.contains("tokens_per_minute")
+                || err_lower.contains("too many requests"));
+
         let (kind, duration_ms) = if status == 402
             || err_lower.contains("credit")
             || err_lower.contains("insufficient_quota")
@@ -415,7 +427,9 @@ impl CircuitBreaker {
             || status == 529
         {
             (RestKind::OverloadRest, OVERLOAD_REST_MS)
-        } else if reset_at_ms.is_some() || err_lower.contains("quota") {
+        } else if !is_transient_per_minute_or_dsq_429
+            && (reset_at_ms.is_some() || err_lower.contains("quota"))
+        {
             let dur = reset_at_ms
                 .map(|r| (r - now_ms).max(1000))
                 .or_else(|| retry_after_secs.map(|s| (s as i64).saturating_mul(1000).max(1000)))
@@ -608,6 +622,37 @@ impl RouteRuntimeMetrics {
                 false
             }
             Err(_) => false,
+        }
+    }
+
+    pub fn active_cooldown_info(&self, seat_key: &str, now_ms: i64) -> Option<(i64, bool)> {
+        let mut until_ms: Option<i64> = None;
+        let mut transient = true;
+        if let Some(seat) = self.seats.get(seat_key)
+            && seat.is_in_cooldown(now_ms)
+        {
+            until_ms = Some(seat.cooldown_until_ms);
+        }
+        if let Some(rest) = self.circuit_breaker.rests.get(seat_key)
+            && rest.is_active(now_ms)
+        {
+            until_ms = Some(until_ms.map_or(rest.until_ms, |u| u.max(rest.until_ms)));
+            transient = matches!(rest.kind, RestKind::RateRest | RestKind::OverloadRest);
+        }
+        until_ms.map(|u| (u, transient))
+    }
+
+    pub fn cap_transient_seat_cooldown(&mut self, seat_key: &str, max_until_ms: i64) {
+        if let Some(rest) = self.circuit_breaker.rests.get_mut(seat_key)
+            && matches!(rest.kind, RestKind::RateRest | RestKind::OverloadRest)
+            && rest.until_ms > max_until_ms
+        {
+            rest.until_ms = max_until_ms;
+        }
+        if let Some(seat) = self.seats.get_mut(seat_key)
+            && seat.cooldown_until_ms > max_until_ms
+        {
+            seat.cooldown_until_ms = max_until_ms;
         }
     }
 

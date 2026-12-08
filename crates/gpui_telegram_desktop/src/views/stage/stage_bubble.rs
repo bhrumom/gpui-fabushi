@@ -484,6 +484,7 @@ pub struct StructuredErrorCard {
     pub summary_title: String,
     pub concise_reason: String,
     pub raw_payload: String,
+    pub leading_context: Option<String>,
     pub is_json: bool,
     pub is_provider_error: bool,
     pub is_provider_auth_error: bool,
@@ -1605,7 +1606,7 @@ pub fn render_message_row_openbot<V: 'static>(
     let media_inner_w = media_widths.map(|(inner, _)| inner).unwrap_or(eff_max_w);
 
     let body_el = if let Some(ref err_card) = structured_error {
-        render_structured_error_step_card(
+        let err_el = render_structured_error_step_card(
             msg_id,
             err_card,
             extra.error_expanded,
@@ -1613,7 +1614,47 @@ pub fn render_message_row_openbot<V: 'static>(
             lang_id,
             cx,
             on_action.clone(),
-        )
+        );
+        if let Some(ref leading_md) = err_card.leading_context {
+            let mut leading_msg = msg.clone();
+            let is_edited = matches!(
+                msg.content,
+                MessageContent::Text {
+                    is_edited: true,
+                    ..
+                }
+            );
+            leading_msg.content = MessageContent::Text {
+                text: leading_md.clone(),
+                is_edited,
+            };
+            let leading_el = render_bubble_inner_content_ext(
+                &leading_msg,
+                meta,
+                is_outgoing,
+                extra.long_expanded,
+                media_inner_w,
+                revealed_spoilers,
+                expanded_quotes,
+                copied_code_msg,
+                bot_assist,
+                None,
+                extra.pending_callback_buttons,
+                palette,
+                lang_id,
+                cx,
+                on_action.clone(),
+            );
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(leading_el)
+                .child(err_el)
+                .into_any_element()
+        } else {
+            err_el
+        }
     } else {
         render_bubble_inner_content_ext(
             msg,
@@ -4436,8 +4477,9 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
         return None;
     }
 
-    const ERROR_PREFIXES: [&str; 11] = [
+    const ERROR_PREFIXES: [&str; 12] = [
         "⚠️ **执行失败",
+        "⚠️ 执行失败",
         "⚠️ **AI 服务请求失败",
         "⚠️ **本地 AI 执行失败",
         "⚠️ **未配置可用的 AI 供应商",
@@ -4450,10 +4492,33 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
         "tool_error:",
     ];
 
-    let matched_prefix = ERROR_PREFIXES
+    let matched_prefix_with_leading: Option<(Option<String>, &str, &'static str)> = ERROR_PREFIXES
         .iter()
         .find(|p| trimmed.starts_with(**p))
-        .copied();
+        .copied()
+        .map(|p| (None, trimmed, p))
+        .or_else(|| {
+            // Multi-step server bot replies prepend `🔧 **执行步骤**` / `💭 **思考过程**` before
+            // `\n\n⚠️ **执行失败 (PROVIDER_ERROR)**：...`. Detect any line-anchored error section
+            // so raw upstream JSON walls never spill into the chat bubble.
+            let mut offset = 0usize;
+            for line in trimmed.split('\n') {
+                let line_trimmed = line.trim_start();
+                if offset > 0 {
+                    if let Some(&prefix) = ERROR_PREFIXES
+                        .iter()
+                        .find(|p| line_trimmed.starts_with(**p))
+                    {
+                        let leading = trimmed[..offset].trim();
+                        let err_slice = trimmed[offset..].trim_start();
+                        let leading_opt = (!leading.is_empty()).then(|| leading.to_string());
+                        return Some((leading_opt, err_slice, prefix));
+                    }
+                }
+                offset += line.len() + 1;
+            }
+            None
+        });
 
     let extract_json_reason = |val: &serde_json::Value| -> Option<String> {
         if let Some(msg) = val
@@ -4513,6 +4578,7 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
                     summary_title: "执行失败".to_string(),
                     concise_reason: short_reason,
                     raw_payload: trimmed.to_string(),
+                    leading_context: None,
                     is_json: true,
                     is_provider_error: false,
                     is_provider_auth_error: false,
@@ -4541,6 +4607,7 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
                     concise_reason: "Model provider returned an invalid request payload"
                         .to_string(),
                     raw_payload: trimmed.to_string(),
+                    leading_context: None,
                     is_json: true,
                     is_provider_error: false,
                     is_provider_auth_error: false,
@@ -4553,14 +4620,14 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
     }
 
     // Case 2: Prefixed provider/tool failure card containing JSON / HTTP error traces / provider auth or request failures
-    if let Some(prefix) = matched_prefix {
-        let lower = trimmed.to_ascii_lowercase();
-        let has_embedded_json = trimmed.contains('{') && trimmed.contains('}');
-        let has_http_trace = trimmed.contains("HTTP 4")
-            || trimmed.contains("HTTP 5")
-            || trimmed.contains("status=")
-            || trimmed.contains("fieldViolations")
-            || trimmed.contains("function_declarations");
+    if let Some((leading_context, err_text, prefix)) = matched_prefix_with_leading {
+        let lower = err_text.to_ascii_lowercase();
+        let has_embedded_json = err_text.contains('{') && err_text.contains('}');
+        let has_http_trace = err_text.contains("HTTP 4")
+            || err_text.contains("HTTP 5")
+            || err_text.contains("status=")
+            || err_text.contains("fieldViolations")
+            || err_text.contains("function_declarations");
         let has_explicit_auth_signal = lower.contains("provider authentication error")
             || lower.contains("invalid_grant")
             || lower.contains("oauth token refresh failed")
@@ -4573,7 +4640,9 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             || lower.contains("authentication_error")
             || lower.contains("invalid api key")
             || lower.contains("missing api key");
-        let is_rate_limited = lower.contains("http 429") || lower.contains("rate limited");
+        let is_rate_limited = lower.contains("http 429")
+            || lower.contains("rate limited")
+            || lower.contains("resource_exhausted");
         let is_protocol_or_bad_request = !has_explicit_auth_signal
             && (lower.contains("provider protocol error")
                 || lower.contains("no tool output found")
@@ -4611,9 +4680,12 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             || lower.contains("provider rate limited")
             || lower.contains("provider upstream http");
 
-        if has_embedded_json || has_http_trace || is_provider_error || trimmed.chars().count() > 180
+        if has_embedded_json
+            || has_http_trace
+            || is_provider_error
+            || err_text.chars().count() > 180
         {
-            let title_line = trimmed
+            let title_line = err_text
                 .lines()
                 .next()
                 .unwrap_or(prefix)
@@ -4630,7 +4702,7 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
                 .to_string();
 
             let (failed_provider_id, failed_provider_kind) = if is_provider_error {
-                extract_failed_provider_from_error(trimmed)
+                extract_failed_provider_from_error(err_text)
             } else {
                 (None, None)
             };
@@ -4645,7 +4717,7 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
                 } else {
                     Some(
                         gpui_telegram_agent::hermes::providers::classify_provider_auth_error_code(
-                            trimmed,
+                            err_text,
                         )
                         .to_string(),
                     )
@@ -4655,13 +4727,37 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             };
 
             let mut concise = String::new();
-            if let (Some(j_start), Some(j_end)) = (trimmed.find('{'), trimmed.rfind('}')) {
-                if j_start < j_end {
-                    if let Ok(val) =
-                        serde_json::from_str::<serde_json::Value>(&trimmed[j_start..=j_end])
-                    {
-                        if let Some(r) = extract_json_reason(&val) {
-                            concise = r;
+            let prefer_actionable_provider_reason = is_provider_error
+                && matches!(
+                    unavailable_code.as_deref(),
+                    Some(
+                        "rate_limited"
+                            | "upstream_error"
+                            | "oauth_invalid_grant"
+                            | "token_expired"
+                            | "oauth_refresh_failed"
+                            | "unreachable"
+                    )
+                );
+            if prefer_actionable_provider_reason {
+                if let Some(ref code) = unavailable_code {
+                    concise = build_actionable_provider_reason(
+                        err_text,
+                        failed_provider_id.as_deref(),
+                        failed_provider_kind.as_deref(),
+                        code,
+                    );
+                }
+            }
+            if concise.is_empty() {
+                if let (Some(j_start), Some(j_end)) = (err_text.find('{'), err_text.rfind('}')) {
+                    if j_start < j_end {
+                        if let Ok(val) =
+                            serde_json::from_str::<serde_json::Value>(&err_text[j_start..=j_end])
+                        {
+                            if let Some(r) = extract_json_reason(&val) {
+                                concise = r;
+                            }
                         }
                     }
                 }
@@ -4669,7 +4765,7 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             if concise.is_empty() && is_provider_error {
                 if let Some(ref code) = unavailable_code {
                     concise = build_actionable_provider_reason(
-                        trimmed,
+                        err_text,
                         failed_provider_id.as_deref(),
                         failed_provider_kind.as_deref(),
                         code,
@@ -4684,7 +4780,7 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
                     .unwrap_or("");
                 if !after_colon.is_empty() && !after_colon.starts_with('{') {
                     concise = after_colon.to_string();
-                } else if let Some(body_line) = trimmed
+                } else if let Some(body_line) = err_text
                     .lines()
                     .skip(1)
                     .map(str::trim)
@@ -4699,7 +4795,8 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             return Some(StructuredErrorCard {
                 summary_title,
                 concise_reason,
-                raw_payload: trimmed.to_string(),
+                raw_payload: err_text.to_string(),
+                leading_context,
                 is_json: has_embedded_json,
                 is_provider_error,
                 is_provider_auth_error,
@@ -5286,6 +5383,33 @@ mod tests {
             card3.concise_reason.contains("重新登录"),
             "expected re-login hint for Codex, got: {}",
             card3.concise_reason
+        );
+
+        let multistep_vertex_429 = "🔧 **执行步骤 (3/3)**\n1. ✅ `tool_describe` (`file`) · 9ms\n2. ✅ `tool_search` (`send document file upload chat`) · 8ms\n3. ✅ `read_file` (`僧伽吒经_全四卷完整原文.txt`) · 9ms\n\n⚠️ **执行失败 (PROVIDER_ERROR)**：All providers exhausted: google_vertex:bhrum21@gmail.com/gemini-4-neon: Provider rate limited (HTTP 429): {\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"Resource exhausted. Please try again later.\",\n    \"status\": \"RESOURCE_EXHAUSTED\"\n  }\n} | google_vertex:bhrum21@gmail.com/gemini-4-hydrogen: Provider rate limited (HTTP 429): {\n  \"error\": {\n    \"code\": 429,\n    \"message\": \"Resource exhausted. Please try again later.\",\n    \"status\": \"RESOURCE_EXHAUSTED\"\n  }\n}";
+        let card4 = extract_structured_error_payload(multistep_vertex_429)
+            .expect("multi-step Vertex 429 PROVIDER_ERROR must collapse into structured error card");
+        assert!(card4.is_provider_error);
+        assert!(!card4.is_provider_auth_error);
+        assert_eq!(card4.unavailable_code.as_deref(), Some("rate_limited"));
+        assert_eq!(
+            card4.failed_provider_id.as_deref(),
+            Some("google_vertex:bhrum21@gmail.com")
+        );
+        assert_eq!(card4.failed_provider_kind.as_deref(), Some("google_vertex"));
+        let leading = card4
+            .leading_context
+            .as_deref()
+            .expect("leading execution steps must be preserved above error card");
+        assert!(leading.contains("执行步骤 (3/3)"));
+        assert!(leading.contains("read_file"));
+        assert!(
+            card4.concise_reason.contains("Google Vertex AI") && card4.concise_reason.contains("429"),
+            "expected concise localized Vertex 429 reason, got: {}",
+            card4.concise_reason
+        );
+        assert!(
+            !card4.raw_payload.contains("执行步骤"),
+            "raw_payload should isolate the error block without duplicating leading steps"
         );
 
         let codex_protocol_err = "⚠️ **AI 服务请求失败**\n\nAll providers exhausted: codex:rickloveharry@gmail.com/gpt-6.2-sol: Provider protocol error: No tool output found for function call call_683f9a5ee2ad48a5921b715d41a9a37a. | codex:rickloveharry@gmail.com/gpt-4o: Provider upstream HTTP 400: unsupported model";

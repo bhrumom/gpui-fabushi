@@ -1036,11 +1036,7 @@ impl ProviderConfig {
         cfg.api_mode = ApiMode::GoogleVertex;
         cfg.is_subscription = true;
         cfg.no_key_required = true;
-        cfg.fallback_models = vec![
-            "gemini-2.5-flash".to_string(),
-            "gemini-2.5-pro".to_string(),
-            "gemini-1.5-pro".to_string(),
-        ];
+        cfg.fallback_models = vec!["gemini-2.5-flash".to_string(), "gemini-2.5-pro".to_string()];
         cfg.preset_id = Some("google-vertex".to_string());
         if let Some(proj) = quota_project_id {
             cfg.headers.insert("x-goog-user-project".to_string(), proj);
@@ -1102,11 +1098,7 @@ pub fn subscription_to_provider_config(sub: &SubscriptionAccount) -> ProviderCon
                 sub.default_model
                     .clone()
                     .unwrap_or_else(|| "gemini-2.5-flash".to_string()),
-                vec![
-                    "gemini-2.5-flash".to_string(),
-                    "gemini-2.5-pro".to_string(),
-                    "gemini-1.5-pro".to_string(),
-                ],
+                vec!["gemini-2.5-flash".to_string(), "gemini-2.5-pro".to_string()],
                 Some("google-vertex".to_string()),
                 true,
             )
@@ -1289,6 +1281,7 @@ pub struct ProviderRouter {
     multi_tenant_server_mode: Arc<AtomicBool>,
     vertex_managers: Arc<Mutex<HashMap<String, (Arc<VertexTokenManager>, bool)>>>,
     codex_managers: Arc<Mutex<HashMap<String, Arc<CodexTokenManager>>>>,
+    provider_pacing_until_ms: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 /// Default TTL (60s) for reusing cached live availability checks on passive state reads.
@@ -1769,6 +1762,7 @@ impl ProviderRouter {
             multi_tenant_server_mode: Arc::new(AtomicBool::new(false)),
             vertex_managers: Arc::new(Mutex::new(HashMap::new())),
             codex_managers: Arc::new(Mutex::new(HashMap::new())),
+            provider_pacing_until_ms: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1932,6 +1926,9 @@ impl ProviderRouter {
         let mut m = self.route_metrics.lock().unwrap_or_else(|e| e.into_inner());
         m.seats.clear();
         m.circuit_breaker = fabushi_harness::gateway::CircuitBreaker::default();
+        if let Ok(mut pacing) = self.provider_pacing_until_ms.lock() {
+            pacing.clear();
+        }
     }
 
     /// Invalidates the OS system-proxy cache, rebuilds the HTTP client pool, and clears stale
@@ -4548,15 +4545,23 @@ impl ProviderRouter {
         match err {
             None => cfg.credentials.report_success(cred_id),
             Some(e) => {
-                if let Some(status) = e.http_status() {
-                    if status == 429 || status >= 500 || status == 401 {
-                        let now_ms = Utc::now().timestamp_millis();
-                        cfg.credentials.report_rate_limit(
-                            cred_id,
-                            now_ms,
-                            status,
-                            e.retry_after_secs(),
-                        );
+                // Only cool individual credentials when rotating a multi-key pool (>1 key).
+                // For single-credential providers (including Vertex legacy bearer tokens),
+                // per-(provider, model) cooldowns are tracked in `route_metrics` and shared
+                // pacing in `provider_pacing_until_ms`; cooling the sole key on 429 blocks
+                // same-provider fallback models and (for `no_key_required` providers) drops
+                // the token into a false Authentication failure that disables the provider.
+                if cfg.credentials.len() > 1 {
+                    if let Some(status) = e.http_status() {
+                        if status == 429 || status >= 500 || status == 401 {
+                            let now_ms = Utc::now().timestamp_millis();
+                            cfg.credentials.report_rate_limit(
+                                cred_id,
+                                now_ms,
+                                status,
+                                e.retry_after_secs(),
+                            );
+                        }
                     }
                 }
             }
@@ -4623,6 +4628,63 @@ impl ProviderRouter {
         } else {
             m.record_failure(&seat_key, None, err.retry_after_secs(), now_ms);
         }
+    }
+
+    fn cap_sole_provider_transient_cooldown(
+        &self,
+        provider_id: &str,
+        model: &str,
+        max_cooldown_ms: i64,
+    ) {
+        let now_ms = Utc::now().timestamp_millis();
+        let seat_key = format!("{provider_id}/{model}");
+        let mut m = self.route_metrics.lock().unwrap_or_else(|e| e.into_inner());
+        m.cap_transient_seat_cooldown(&seat_key, now_ms.saturating_add(max_cooldown_ms));
+    }
+
+    fn record_provider_pacing(&self, provider_id: &str, delay_ms: i64) {
+        if delay_ms <= 0 || provider_id == "local_hermes" {
+            return;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let target_until = now_ms.saturating_add(delay_ms.min(15_000));
+        if let Ok(mut pacing) = self.provider_pacing_until_ms.lock() {
+            let entry = pacing.entry(provider_id.to_string()).or_insert(0);
+            if target_until > *entry {
+                *entry = target_until;
+            }
+        }
+    }
+
+    fn clear_provider_pacing(&self, provider_id: &str) {
+        if let Ok(mut pacing) = self.provider_pacing_until_ms.lock() {
+            pacing.remove(provider_id);
+        }
+    }
+
+    async fn wait_for_provider_pacing(
+        &self,
+        provider_id: &str,
+        fast_test_mode: bool,
+        stream_tx: Option<&mpsc::Sender<ProviderStreamEvent>>,
+    ) -> Result<(), ProviderError> {
+        if provider_id == "local_hermes" {
+            return Ok(());
+        }
+        let max_wait_ms = if fast_test_mode { 120 } else { 15_000 };
+        let wait_ms = {
+            let now_ms = Utc::now().timestamp_millis();
+            self.provider_pacing_until_ms
+                .lock()
+                .ok()
+                .and_then(|pacing| pacing.get(provider_id).copied())
+                .map(|until| until.saturating_sub(now_ms).clamp(0, max_wait_ms))
+                .unwrap_or(0)
+        };
+        if wait_ms > 0 {
+            sleep_cancelable(Duration::from_millis(wait_ms as u64), stream_tx).await?;
+        }
+        Ok(())
     }
 
     /// Execute a completion using the active provider/model (or Magpie `group/<id>` routing + privacy masking) and walking the fallback chain on failure.
@@ -4891,11 +4953,12 @@ impl ProviderRouter {
                 }
             }
 
+            let mut resolved_primary_model = requested_model.clone();
             if !routed_explicit_owner
                 && (state.active_provider_id == "local_hermes"
                     || active_cfg.is_some_and(|c| Self::is_provider_usable(&state, c)))
             {
-                let primary_model = match active_cfg {
+                let (primary_model, primary_reason) = match active_cfg {
                     Some(cfg) if !cfg.default_model.trim().is_empty() => {
                         let req_lower = requested_model.trim().to_ascii_lowercase();
                         let cfg_lists_model =
@@ -4920,32 +4983,39 @@ impl ProviderRouter {
                                 _ => false,
                             };
                         if foreign_vendor_mismatch {
-                            cfg.default_model.clone()
+                            tracing::warn!(
+                                requested_model = %requested_model,
+                                active_provider = %cfg.id,
+                                rewritten_model = %cfg.default_model,
+                                "Requested model vendor mismatches active usable provider; routing to active provider default model"
+                            );
+                            (cfg.default_model.clone(), "primary_vendor_fallback")
                         } else {
-                            requested_model.clone()
+                            (requested_model.clone(), "primary")
                         }
                     }
-                    _ => requested_model.clone(),
+                    _ => (requested_model.clone(), "primary"),
                 };
-                push_unique_target(state.active_provider_id.clone(), primary_model, "primary");
+                resolved_primary_model = primary_model.clone();
+                push_unique_target(
+                    state.active_provider_id.clone(),
+                    primary_model,
+                    primary_reason,
+                );
             }
-            if let Some(cfg) = active_cfg.filter(|c| Self::is_provider_usable(&state, c)) {
-                for fb_model in &cfg.fallback_models {
-                    if !fb_model.trim().is_empty() {
-                        push_unique_target(
-                            state.active_provider_id.clone(),
-                            fb_model.clone(),
-                            "provider_fallback",
-                        );
-                    }
-                }
-                if cfg.id == "magpie_local"
-                    || (cfg.id == "codex_oauth" && is_local_magpie_url(&cfg.base_url))
-                {
-                    for m in ["auto/gemini-3.8-flash", "auto/gemini-3.1-pro-preview"] {
-                        push_unique_target(cfg.id.clone(), m.to_string(), "magpie_auto_fallback");
-                    }
-                }
+            let curated_active_fallbacks = active_cfg
+                .filter(|c| Self::is_provider_usable(&state, c))
+                .map(|cfg| select_execution_fallback_models(cfg, &resolved_primary_model))
+                .unwrap_or_default();
+            // Push the top distinct-tier same-provider fallback first (e.g. Vertex GA `gemini-2.5-flash`),
+            // then try other external providers with independent quotas from `fallback_chain`,
+            // then remaining curated same-provider fallbacks (bounded to avoid 20-model 429 storms).
+            if let Some(first_fb) = curated_active_fallbacks.first() {
+                push_unique_target(
+                    state.active_provider_id.clone(),
+                    first_fb.clone(),
+                    "provider_fallback",
+                );
             }
             for target in &state.fallback_chain {
                 if state
@@ -4958,6 +5028,22 @@ impl ProviderRouter {
                         target.model.clone(),
                         "fallback_chain",
                     );
+                }
+            }
+            for fb_model in curated_active_fallbacks.iter().skip(1) {
+                push_unique_target(
+                    state.active_provider_id.clone(),
+                    fb_model.clone(),
+                    "provider_fallback",
+                );
+            }
+            if let Some(cfg) = active_cfg.filter(|c| Self::is_provider_usable(&state, c)) {
+                if cfg.id == "magpie_local"
+                    || (cfg.id == "codex_oauth" && is_local_magpie_url(&cfg.base_url))
+                {
+                    for m in ["auto/gemini-3.8-flash", "auto/gemini-3.1-pro-preview"] {
+                        push_unique_target(cfg.id.clone(), m.to_string(), "magpie_auto_fallback");
+                    }
                 }
             }
             if state.active_provider_id == "magpie_local"
@@ -5004,26 +5090,93 @@ impl ProviderRouter {
             .enabled
             .then(|| Arc::new(MaskingEngine::new(state.masking.clone())));
 
+        let total_distinct_external_providers = routed_targets
+            .iter()
+            .filter(|(pid, _, _, _)| pid != "local_hermes")
+            .map(|(pid, _, _, _)| pid.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+
+        let all_external_are_fast_test = is_offline_test_mode()
+            || routed_targets
+                .iter()
+                .filter(|(pid, _, _, _)| pid != "local_hermes")
+                .all(|(pid, _, _, _)| {
+                    state
+                        .providers
+                        .get(pid)
+                        .is_some_and(|p| is_loopback_server_url(&p.base_url))
+                });
+
         // Honor seat cooldowns and circuit-breaker rests in both group and non-group routing
         // (including keyless `no_key_required` providers such as GoogleVertex).
-        let active_targets: Vec<_> = {
+        let (mut active_targets, earliest_transient_cooldown): (
+            Vec<_>,
+            Option<(i64, (String, String, RoutingStrategy, String))>,
+        ) = {
             let m = self.route_metrics.lock().unwrap_or_else(|e| e.into_inner());
-            routed_targets
-                .into_iter()
-                .filter(|(pid, mdl, _, _)| {
-                    if pid == "local_hermes" {
-                        return true;
+            let mut active = Vec::new();
+            let mut earliest_transient: Option<(i64, (String, String, RoutingStrategy, String))> =
+                None;
+            for target in routed_targets {
+                let (ref pid, ref mdl, _, _) = target;
+                if pid == "local_hermes" {
+                    active.push(target);
+                    continue;
+                }
+                let seat_key = format!("{pid}/{mdl}");
+                if let Some((until_ms, is_transient)) = m.active_cooldown_info(&seat_key, now_ms) {
+                    if is_transient
+                        && earliest_transient
+                            .as_ref()
+                            .is_none_or(|(best_until, _)| until_ms < *best_until)
+                    {
+                        earliest_transient = Some((until_ms, target));
                     }
-                    let seat_key = format!("{pid}/{mdl}");
-                    let cooled = m
-                        .seats
-                        .get(&seat_key)
-                        .is_some_and(|s| s.is_in_cooldown(now_ms))
-                        || m.circuit_breaker.is_in_rest(&seat_key, now_ms);
-                    !cooled
-                })
-                .collect()
+                } else {
+                    active.push(target);
+                }
+            }
+            (active, earliest_transient)
         };
+
+        let has_active_external = active_targets
+            .iter()
+            .any(|(pid, _, _, _)| pid != "local_hermes");
+        if !has_active_external {
+            if let Some((until_ms, recovered_target)) = earliest_transient_cooldown {
+                let remaining_ms = until_ms.saturating_sub(Utc::now().timestamp_millis());
+                let max_wait_ms = if all_external_are_fast_test {
+                    150
+                } else {
+                    12_000
+                };
+                if remaining_ms <= max_wait_ms {
+                    if remaining_ms > 0 {
+                        tracing::info!(
+                            provider_id = %recovered_target.0,
+                            model = %recovered_target.1,
+                            wait_ms = remaining_ms,
+                            "All external provider seats are briefly rate-limited; waiting for earliest cooldown to expire"
+                        );
+                        sleep_cancelable(
+                            Duration::from_millis(remaining_ms as u64),
+                            stream_tx.as_ref(),
+                        )
+                        .await?;
+                    }
+                    active_targets.insert(0, recovered_target);
+                } else if active_targets.is_empty() {
+                    let retry_secs = ((remaining_ms + 999) / 1000).clamp(1, 60) as u64;
+                    return Err(ProviderError::RateLimited {
+                        status: 429,
+                        retry_after_secs: Some(retry_secs),
+                        message: "All candidate providers are currently in cooldown or rest"
+                            .to_string(),
+                    });
+                }
+            }
+        }
 
         if active_targets.is_empty() {
             return Err(ProviderError::RateLimited {
@@ -5043,7 +5196,10 @@ impl ProviderRouter {
         let mut errors = Vec::new();
         let mut auth_failed_providers = std::collections::HashSet::<String>::new();
         let mut transport_failed_providers = std::collections::HashSet::<String>::new();
-        for (provider_id, model, strategy, reason) in active_targets {
+        let mut provider_transient_rate_limit_hits = HashMap::<String, usize>::new();
+        for (target_idx, (provider_id, model, strategy, reason)) in
+            active_targets.iter().cloned().enumerate()
+        {
             if stream_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
                 return Err(ProviderError::Transport(
                     "Stream client disconnected".to_string(),
@@ -5052,6 +5208,16 @@ impl ProviderRouter {
             if auth_failed_providers.contains(&provider_id)
                 || transport_failed_providers.contains(&provider_id)
             {
+                continue;
+            }
+            let has_other_external_ahead = active_targets[target_idx + 1..]
+                .iter()
+                .any(|(pid, _, _, _)| pid != "local_hermes" && pid != &provider_id);
+            let prior_429_hits_on_provider = provider_transient_rate_limit_hits
+                .get(&provider_id)
+                .copied()
+                .unwrap_or(0);
+            if prior_429_hits_on_provider >= 2 && has_other_external_ahead {
                 continue;
             }
             let Some(cfg) = self
@@ -5256,15 +5422,41 @@ impl ProviderRouter {
             };
 
             let started = Instant::now();
+            let has_more_candidates = target_idx + 1 < targets_len;
+            let max_transient_retries = if cfg.api_mode == ApiMode::LocalHermes {
+                0
+            } else if prior_429_hits_on_provider > 0 {
+                1
+            } else if has_more_candidates {
+                2
+            } else {
+                3
+            };
             let exec_res = if let Some(ref outer_tx) = stream_tx {
                 tokio::select! {
                     biased;
                     _ = outer_tx.closed() => Err(ProviderError::Transport("Stream client disconnected".to_string())),
-                    res = self.execute_single_provider(&cfg, target_req, exec_tx.as_ref()) => res,
+                    res = self.execute_single_provider_with_retry(
+                        &cfg,
+                        target_req,
+                        exec_tx.as_ref(),
+                        Some(outer_tx),
+                        Some(emitted_to_caller.as_ref()),
+                        max_transient_retries,
+                        has_more_candidates,
+                    ) => res,
                 }
             } else {
-                self.execute_single_provider(&cfg, target_req, exec_tx.as_ref())
-                    .await
+                self.execute_single_provider_with_retry(
+                    &cfg,
+                    target_req,
+                    exec_tx.as_ref(),
+                    None,
+                    Some(emitted_to_caller.as_ref()),
+                    max_transient_retries,
+                    has_more_candidates,
+                )
+                .await
             };
             drop(exec_tx);
             if let Some(handle) = forward_handle {
@@ -5286,6 +5478,7 @@ impl ProviderRouter {
                     let latency_ms = started.elapsed().as_millis() as u64;
                     if resp.provider_id != "local_hermes" {
                         self.mark_provider_usable(&resp.provider_id);
+                        self.clear_provider_pacing(&resp.provider_id);
                     }
                     self.record_route_success(
                         &requested_model_raw,
@@ -5305,11 +5498,29 @@ impl ProviderRouter {
                         return Err(err);
                     }
                     let is_transport_err = matches!(err, ProviderError::Transport(_));
+                    let is_transient_rl = is_transient_rate_limit_or_overload(&err);
                     if is_transport_err {
                         transport_failed_providers.insert(provider_id.clone());
                     }
+                    if is_transient_rl {
+                        *provider_transient_rate_limit_hits
+                            .entry(provider_id.clone())
+                            .or_insert(0) += 1;
+                    }
                     if !is_transport_err || distinct_external_providers > 1 {
                         self.record_route_failure(&provider_id, &model, &err);
+                        if is_transient_rl && total_distinct_external_providers <= 1 {
+                            let sole_cap_ms = if all_external_are_fast_test {
+                                100
+                            } else {
+                                15_000
+                            };
+                            self.cap_sole_provider_transient_cooldown(
+                                &provider_id,
+                                &model,
+                                sole_cap_ms,
+                            );
+                        }
                     }
                     if let ProviderError::Authentication(ref auth_msg) = err {
                         auth_failed_providers.insert(provider_id.clone());
@@ -5357,12 +5568,25 @@ impl ProviderRouter {
             request.model = cfg.default_model.clone();
         }
         match self
-            .execute_single_provider(&cfg, request, stream_tx.as_ref())
+            .execute_single_provider_with_retry(
+                &cfg,
+                request,
+                stream_tx.as_ref(),
+                stream_tx.as_ref(),
+                None,
+                if cfg.api_mode == ApiMode::LocalHermes {
+                    0
+                } else {
+                    3
+                },
+                false,
+            )
             .await
         {
             Ok(mut resp) => {
                 if resp.provider_id != "local_hermes" {
                     self.mark_provider_usable(&resp.provider_id);
+                    self.clear_provider_pacing(&resp.provider_id);
                 }
                 self.enrich_cost(&mut resp);
                 Ok(resp)
@@ -5421,11 +5645,16 @@ impl ProviderRouter {
         });
     }
 
-    async fn execute_single_provider(
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_single_provider_with_retry(
         &self,
         cfg: &ProviderConfig,
         request: ProviderRequest,
         stream_tx: Option<&mpsc::Sender<ProviderStreamEvent>>,
+        cancel_tx: Option<&mpsc::Sender<ProviderStreamEvent>>,
+        emitted_to_caller: Option<&AtomicBool>,
+        max_transient_retries: usize,
+        has_other_candidates: bool,
     ) -> Result<ProviderResponse, ProviderError> {
         let offline_rule_bot_allowed = self
             .inner
@@ -5455,78 +5684,39 @@ impl ProviderRouter {
         }
 
         let max_key_attempts = cfg.credentials.len().max(1);
+        let fast_test_mode =
+            is_offline_test_mode() || fabushi_harness::gateway::is_loopback_server_url(&cfg.base_url);
         let mut last_err = None;
 
-        for _ in 0..max_key_attempts {
-            let (cred_id_opt, api_key, base_url_override) =
-                match self.acquire_credential(&cfg.id)? {
-                    Some(c) => (Some(c.id), c.api_key, c.base_url_override),
-                    None if cfg.no_key_required => (None, String::new(), None),
-                    None => {
-                        return Err(ProviderError::Authentication(format!(
-                            "No credential available for '{}'",
-                            cfg.id
-                        )));
-                    }
-                };
-            let base_url = base_url_override.as_deref().unwrap_or(&cfg.base_url);
-            let http = self.http_client();
-            let mut res = self
-                .execute_provider_once(
-                    &http,
-                    cfg,
-                    base_url,
-                    &api_key,
-                    cred_id_opt.as_deref(),
-                    &request,
-                    stream_tx,
-                    offline_rule_bot_allowed,
-                )
-                .await;
-            let should_retry_network = match &res {
-                Err(first_err) => {
-                    !self.has_pinned_http_client()
-                        && !is_offline_test_mode()
-                        && !fabushi_harness::gateway::is_loopback_server_url(base_url)
-                        && !first_err.to_string().contains(" (tried ")
-                        && is_retryable_pre_response_network_error(first_err)
-                }
-                Ok(_) => false,
-            };
-            if should_retry_network {
-                let first_err_summary = res
-                    .as_ref()
-                    .err()
-                    .map(ToString::to_string)
-                    .unwrap_or_default();
-                self.refresh_http_client();
-                let retry_http =
-                    if fabushi_harness::gateway::current_effective_proxy_config().is_empty() {
-                        let alt_pref = match fabushi_harness::gateway::default_ip_preference() {
-                            fabushi_harness::gateway::IpPreference::Ipv4First => {
-                                fabushi_harness::gateway::IpPreference::Ipv6First
-                            }
-                            fabushi_harness::gateway::IpPreference::Ipv6First
-                            | fabushi_harness::gateway::IpPreference::System => {
-                                fabushi_harness::gateway::IpPreference::Ipv4First
-                            }
-                        };
-                        Self::build_http_client_with_ip_preference_mode(
-                            alt_pref,
-                            self.is_multi_tenant_server_mode(),
-                        )
-                    } else {
-                        self.http_client()
+        for transient_retry_idx in 0..=max_transient_retries {
+            if cancel_tx.is_some_and(|tx| tx.is_closed()) {
+                return Err(ProviderError::Transport(
+                    "Stream client disconnected".to_string(),
+                ));
+            }
+            self.wait_for_provider_pacing(&cfg.id, fast_test_mode, cancel_tx)
+                .await?;
+
+            let mut retry_after_backoff: Option<Duration> = None;
+            for _ in 0..max_key_attempts {
+                let (cred_id_opt, api_key, base_url_override) =
+                    match self.acquire_credential(&cfg.id)? {
+                        Some(c) => (Some(c.id), c.api_key, c.base_url_override),
+                        None if cfg.no_key_required => (None, String::new(), None),
+                        None => {
+                            return Err(ProviderError::Authentication(format!(
+                                "No credential available for '{}'",
+                                cfg.id
+                            )));
+                        }
                     };
-                tracing::warn!(
-                    provider_id = %cfg.id,
-                    base_url = %base_url,
-                    error = %first_err_summary,
-                    "Pre-response network error detected; retrying once with refreshed proxy/alternate IP family"
-                );
-                if let Ok(recovered) = self
+                let base_url = base_url_override.as_deref().unwrap_or(&cfg.base_url);
+                let attempt_fast_test =
+                    fast_test_mode || fabushi_harness::gateway::is_loopback_server_url(base_url);
+                let http = self.http_client();
+                let mut res = self
                     .execute_provider_once(
-                        &retry_http,
+                        &http,
                         cfg,
                         base_url,
                         &api_key,
@@ -5535,29 +5725,130 @@ impl ProviderRouter {
                         stream_tx,
                         offline_rule_bot_allowed,
                     )
-                    .await
-                {
-                    res = Ok(recovered);
+                    .await;
+                let should_retry_network = match &res {
+                    Err(first_err) => {
+                        !self.has_pinned_http_client()
+                            && !is_offline_test_mode()
+                            && !fabushi_harness::gateway::is_loopback_server_url(base_url)
+                            && !first_err.to_string().contains(" (tried ")
+                            && is_retryable_pre_response_network_error(first_err)
+                    }
+                    Ok(_) => false,
+                };
+                if should_retry_network {
+                    let first_err_summary = res
+                        .as_ref()
+                        .err()
+                        .map(ToString::to_string)
+                        .unwrap_or_default();
+                    self.refresh_http_client();
+                    let retry_http =
+                        if fabushi_harness::gateway::current_effective_proxy_config().is_empty() {
+                            let alt_pref = match fabushi_harness::gateway::default_ip_preference() {
+                                fabushi_harness::gateway::IpPreference::Ipv4First => {
+                                    fabushi_harness::gateway::IpPreference::Ipv6First
+                                }
+                                fabushi_harness::gateway::IpPreference::Ipv6First
+                                | fabushi_harness::gateway::IpPreference::System => {
+                                    fabushi_harness::gateway::IpPreference::Ipv4First
+                                }
+                            };
+                            Self::build_http_client_with_ip_preference_mode(
+                                alt_pref,
+                                self.is_multi_tenant_server_mode(),
+                            )
+                        } else {
+                            self.http_client()
+                        };
+                    tracing::warn!(
+                        provider_id = %cfg.id,
+                        base_url = %base_url,
+                        error = %first_err_summary,
+                        "Pre-response network error detected; retrying once with refreshed proxy/alternate IP family"
+                    );
+                    if let Ok(recovered) = self
+                        .execute_provider_once(
+                            &retry_http,
+                            cfg,
+                            base_url,
+                            &api_key,
+                            cred_id_opt.as_deref(),
+                            &request,
+                            stream_tx,
+                            offline_rule_bot_allowed,
+                        )
+                        .await
+                    {
+                        res = Ok(recovered);
+                    }
+                }
+                match res {
+                    Ok(resp) => {
+                        if let Some(ref cred_id) = cred_id_opt {
+                            self.report_credential_outcome(&cfg.id, cred_id, None);
+                        }
+                        self.clear_provider_pacing(&cfg.id);
+                        return Ok(resp);
+                    }
+                    Err(err) => {
+                        let already_emitted = emitted_to_caller
+                            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+                        let can_backoff_retry_same_key = max_key_attempts <= 1
+                            && !already_emitted
+                            && transient_retry_idx < max_transient_retries
+                            && is_transient_rate_limit_or_overload(&err);
+                        if can_backoff_retry_same_key {
+                            if let Some(delay) = compute_transient_retry_delay(
+                                transient_retry_idx,
+                                err.retry_after_secs(),
+                                attempt_fast_test,
+                                has_other_candidates,
+                            ) {
+                                self.record_provider_pacing(&cfg.id, delay.as_millis() as i64);
+                                tracing::warn!(
+                                    provider_id = %cfg.id,
+                                    model = %request.model,
+                                    retry = transient_retry_idx + 1,
+                                    max_retries = max_transient_retries,
+                                    delay_ms = delay.as_millis() as u64,
+                                    error = %err,
+                                    "Transient upstream rate-limit/overload (429/503/529); retrying with truncated exponential backoff"
+                                );
+                                last_err = Some(err);
+                                retry_after_backoff = Some(delay);
+                                break;
+                            }
+                        }
+
+                        if is_transient_rate_limit_or_overload(&err) {
+                            let pacing_ms = if attempt_fast_test {
+                                25
+                            } else {
+                                err.retry_after_secs()
+                                    .map(|s| (s.clamp(1, 10) * 1000) as i64)
+                                    .unwrap_or(1_200)
+                            };
+                            self.record_provider_pacing(&cfg.id, pacing_ms);
+                        }
+
+                        if let Some(ref cred_id) = cred_id_opt {
+                            self.report_credential_outcome(&cfg.id, cred_id, Some(&err));
+                        }
+                        let retry_key = err.is_retryable() || err.http_status() == Some(401);
+                        last_err = Some(err);
+                        if !retry_key || already_emitted {
+                            break;
+                        }
+                    }
                 }
             }
-            match res {
-                Ok(resp) => {
-                    if let Some(ref cred_id) = cred_id_opt {
-                        self.report_credential_outcome(&cfg.id, cred_id, None);
-                    }
-                    return Ok(resp);
-                }
-                Err(err) => {
-                    if let Some(ref cred_id) = cred_id_opt {
-                        self.report_credential_outcome(&cfg.id, cred_id, Some(&err));
-                    }
-                    let retry_key = err.is_retryable() || err.http_status() == Some(401);
-                    last_err = Some(err);
-                    if !retry_key {
-                        break;
-                    }
-                }
+
+            if let Some(delay) = retry_after_backoff {
+                sleep_cancelable(delay, cancel_tx).await?;
+                continue;
             }
+            break;
         }
 
         Err(last_err.unwrap_or_else(|| {
@@ -7824,6 +8115,255 @@ fn is_retryable_pre_response_network_error(err: &ProviderError) -> bool {
     }
 }
 
+fn is_permanent_quota_or_billing_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let is_transient_hint = lower.contains("resource_exhausted")
+        || lower.contains("resource exhausted")
+        || lower.contains("try again later")
+        || lower.contains("error-code-429")
+        || lower.contains("per_minute")
+        || lower.contains("per minute")
+        || lower.contains("requests_per_minute")
+        || lower.contains("tokens_per_minute");
+    if is_transient_hint
+        && !lower.contains("billing")
+        && !lower.contains("credit balance")
+        && !lower.contains("insufficient_quota")
+        && !lower.contains("payment required")
+    {
+        return false;
+    }
+    lower.contains("insufficient_quota")
+        || lower.contains("billing")
+        || lower.contains("credit balance")
+        || lower.contains("payment required")
+        || lower.contains("account has been deactivated")
+        || lower.contains("hard limit")
+        || lower.contains("monthly quota")
+        || lower.contains("spending limit")
+}
+
+pub(crate) fn is_transient_rate_limit_or_overload(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::RateLimited { message, .. } => !is_permanent_quota_or_billing_error(message),
+        ProviderError::UpstreamHttp { status, .. } => matches!(*status, 503 | 529),
+        _ => false,
+    }
+}
+
+fn compute_transient_retry_delay(
+    attempt_idx: usize,
+    retry_after_secs: Option<u64>,
+    fast_test_mode: bool,
+    has_other_candidates: bool,
+) -> Option<Duration> {
+    if retry_after_secs.is_some_and(|s| s > 20) && has_other_candidates {
+        return None;
+    }
+    if fast_test_mode {
+        const FAST_DELAYS_MS: [u64; 3] = [15, 30, 60];
+        let base_ms = *FAST_DELAYS_MS.get(attempt_idx)?;
+        let capped = retry_after_secs
+            .map(|s| (s.saturating_mul(10)).clamp(15, 80))
+            .unwrap_or(base_ms);
+        return Some(Duration::from_millis(capped));
+    }
+    const PROD_BASE_MS: [u64; 3] = [1_000, 2_500, 5_000];
+    let base_ms = *PROD_BASE_MS.get(attempt_idx)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let jitter_window = (base_ms / 3).max(150);
+    let jitter_ms = nanos
+        .wrapping_add((attempt_idx as u64).wrapping_mul(131))
+        % jitter_window;
+    let total_ms = if let Some(secs) = retry_after_secs {
+        secs.clamp(1, 15).saturating_mul(1_000) + (jitter_ms % 350)
+    } else {
+        base_ms.saturating_add(jitter_ms)
+    };
+    Some(Duration::from_millis(total_ms))
+}
+
+async fn sleep_cancelable(
+    dur: Duration,
+    stream_tx: Option<&mpsc::Sender<ProviderStreamEvent>>,
+) -> Result<(), ProviderError> {
+    if dur.is_zero() {
+        return Ok(());
+    }
+    if let Some(tx) = stream_tx {
+        tokio::select! {
+            biased;
+            _ = tx.closed() => Err(ProviderError::Transport("Stream client disconnected".to_string())),
+            _ = tokio::time::sleep(dur) => Ok(()),
+        }
+    } else {
+        tokio::time::sleep(dur).await;
+        Ok(())
+    }
+}
+
+fn gemini_model_family(model: &str) -> String {
+    let lower = model
+        .trim()
+        .strip_prefix("models/")
+        .unwrap_or(model.trim())
+        .to_ascii_lowercase();
+    let mut parts = lower.split('-');
+    match (parts.next(), parts.next()) {
+        (Some(p0), Some(p1)) if p0 == "gemini" => format!("{p0}-{p1}"),
+        _ => lower,
+    }
+}
+
+/// Selects a concise, high-resilience same-provider execution fallback list from `cfg.fallback_models`
+/// without mutating the provider's full UI model catalog.
+///
+/// For Google Vertex AI / Gemini, caps same-provider execution fallbacks to at most 3 models,
+/// skips retired `gemini-1.5-*` models when modern alternatives exist, and prioritizes a
+/// high-capacity GA tier (`gemini-2.5-flash` / `gemini-2.5-pro`) from a distinct quota pool ahead
+/// of same-family preview models so a DSQ 429 burst on `gemini-4-*` does not hammer 15+ models.
+pub(crate) fn select_execution_fallback_models(
+    cfg: &ProviderConfig,
+    primary_model: &str,
+) -> Vec<String> {
+    let primary_trimmed = primary_model.trim();
+    let mut deduped: Vec<String> = Vec::new();
+    for m in &cfg.fallback_models {
+        let trimmed = m.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case(primary_trimmed)
+            || deduped.iter().any(|e| e.eq_ignore_ascii_case(trimmed))
+        {
+            continue;
+        }
+        deduped.push(trimmed.to_string());
+    }
+
+    if !matches!(
+        cfg.api_mode,
+        ApiMode::GoogleVertex | ApiMode::GeminiGenerateContent
+    ) {
+        deduped.truncate(4);
+        return deduped;
+    }
+
+    let is_retired = |m: &str| {
+        let lo = m.to_ascii_lowercase();
+        lo.starts_with("gemini-1.5-") || lo.starts_with("gemini-1.0-")
+    };
+    let active_pool: Vec<String> = if deduped.iter().any(|m| !is_retired(m)) {
+        deduped.into_iter().filter(|m| !is_retired(m)).collect()
+    } else {
+        deduped
+    };
+
+    const MAX_VERTEX_EXEC_FALLBACKS: usize = 3;
+    let primary_family = gemini_model_family(primary_trimmed);
+    let mut selected: Vec<String> = Vec::with_capacity(MAX_VERTEX_EXEC_FALLBACKS);
+    fn push_selected(selected: &mut Vec<String>, primary_trimmed: &str, model: String) {
+        if selected.len() < MAX_VERTEX_EXEC_FALLBACKS
+            && !model.eq_ignore_ascii_case(primary_trimmed)
+            && !selected.iter().any(|e| e.eq_ignore_ascii_case(&model))
+        {
+            selected.push(model);
+        }
+    }
+
+    // 1. Prefer high-capacity GA Flash (`gemini-2.5-flash` / `gemini-2.5-flash-lite`) from a
+    //    separate Vertex DSQ quota bucket whenever available.
+    for preferred_ga in ["gemini-2.5-flash", "gemini-2.5-flash-lite"] {
+        if let Some(found) = active_pool
+            .iter()
+            .find(|m| m.eq_ignore_ascii_case(preferred_ga))
+        {
+            push_selected(&mut selected, primary_trimmed, found.clone());
+            break;
+        }
+    }
+
+    // On real production Google Vertex AI endpoints, guarantee `gemini-2.5-flash` is available as a
+    // high-capacity GA safety net even if the synced model list only contained `gemini-4-*` preview models.
+    let is_real_prod_vertex = cfg.api_mode == ApiMode::GoogleVertex
+        && !is_offline_test_mode()
+        && !fabushi_harness::gateway::is_loopback_server_url(&cfg.base_url);
+    if is_real_prod_vertex
+        && !primary_trimmed.eq_ignore_ascii_case("gemini-2.5-flash")
+        && !selected
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case("gemini-2.5-flash"))
+    {
+        push_selected(&mut selected, primary_trimmed, "gemini-2.5-flash".to_string());
+    }
+
+    // 2. Next prefer a different-family GA Pro or Flash model (`gemini-2.5-pro`, `gemini-3.8-flash`, etc.).
+    if let Some(found_pro) = active_pool
+        .iter()
+        .find(|m| m.eq_ignore_ascii_case("gemini-2.5-pro"))
+    {
+        push_selected(&mut selected, primary_trimmed, found_pro.clone());
+    }
+    for m in &active_pool {
+        if selected.len() >= MAX_VERTEX_EXEC_FALLBACKS {
+            break;
+        }
+        if gemini_model_family(m) != primary_family {
+            push_selected(&mut selected, primary_trimmed, m.clone());
+        }
+    }
+
+    // 3. Fill any remaining slot up to MAX_VERTEX_EXEC_FALLBACKS from the configured order.
+    for m in active_pool {
+        if selected.len() >= MAX_VERTEX_EXEC_FALLBACKS {
+            break;
+        }
+        push_selected(&mut selected, primary_trimmed, m);
+    }
+
+    selected
+}
+
+fn parse_google_retry_delay_token(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Some(ms_str) = trimmed.strip_suffix("ms") {
+        let ms: f64 = ms_str.trim().parse().ok()?;
+        if ms.is_finite() && ms > 0.0 {
+            return Some(((ms / 1000.0).ceil() as u64).max(1));
+        }
+        return None;
+    }
+    if let Some(sec_str) = trimmed.strip_suffix('s') {
+        let secs: f64 = sec_str.trim().parse().ok()?;
+        if secs.is_finite() && secs > 0.0 {
+            return Some((secs.ceil() as u64).max(1));
+        }
+    }
+    None
+}
+
+fn parse_google_retry_delay_secs(raw_body: &str) -> Option<u64> {
+    let val: Value = serde_json::from_str(raw_body.trim()).ok()?;
+    let root = if let Some(arr) = val.as_array() {
+        arr.first()?
+    } else {
+        &val
+    };
+    let details = root
+        .get("error")
+        .and_then(|e| e.get("details"))
+        .and_then(Value::as_array)?;
+    for item in details {
+        if let Some(delay) = item.get("retryDelay").and_then(Value::as_str) {
+            if let Some(secs) = parse_google_retry_delay_token(delay) {
+                return Some(secs);
+            }
+        }
+    }
+    None
+}
+
 async fn read_next_sse_chunk(
     resp: &mut reqwest::Response,
     raw_bytes: &mut Vec<u8>,
@@ -7898,7 +8438,8 @@ fn strip_html_blocks_case_insensitive(input: &str, tag: &str) -> String {
 }
 
 /// Condenses raw HTML upstream error pages (e.g. Google/Cloudflare 404/502 HTML with inline CSS)
-/// into a concise single-line summary while preserving structured JSON error messages intact.
+/// into a concise single-line summary while preserving structured JSON error messages intact
+/// (compacting pretty-printed multi-line JSON onto a single line).
 pub fn summarize_http_error_body(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -7911,12 +8452,22 @@ pub fn summarize_http_error_body(raw: &str) -> String {
         || (lower.contains("<title>") && lower.contains("<style"));
 
     if !looks_html {
+        let normalized = if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        {
+            serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .and_then(|v| serde_json::to_string(&v).ok())
+                .unwrap_or_else(|| trimmed.to_string())
+        } else {
+            trimmed.to_string()
+        };
         let max_chars = 600;
-        if trimmed.chars().count() > max_chars {
-            let truncated: String = trimmed.chars().take(max_chars).collect();
+        if normalized.chars().count() > max_chars {
+            let truncated: String = normalized.chars().take(max_chars).collect();
             return format!("{truncated}...");
         }
-        return trimmed.to_string();
+        return normalized;
     }
 
     let no_style = strip_html_blocks_case_insensitive(trimmed, "style");
@@ -7965,7 +8516,7 @@ async fn check_http_error(resp: reqwest::Response) -> Result<reqwest::Response, 
     if status.is_success() {
         return Ok(resp);
     }
-    let retry_after = resp
+    let header_retry_after = resp
         .headers()
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
@@ -7975,6 +8526,7 @@ async fn check_http_error(resp: reqwest::Response) -> Result<reqwest::Response, 
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
+    let retry_after = header_retry_after.or_else(|| parse_google_retry_delay_secs(&raw_body));
     let body = summarize_http_error_body(&raw_body);
     let code = status.as_u16();
     if code == 401 || code == 403 {
@@ -10557,8 +11109,33 @@ async fn process_gemini_sse_line(
     } else if !*saw_sse_data {
         non_sse_lines.push(line.to_string());
     }
-    let Some(delta) = parse_gemini_sse_data(trimmed, tool_calls.len())
-        .map_err(|e| ProviderError::Protocol(e.to_string()))?
+    let Some(delta) = parse_gemini_sse_data(trimmed, tool_calls.len()).map_err(|e| {
+        let msg = e.to_string();
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("resource_exhausted")
+            || lower.contains("resource exhausted")
+            || lower.contains("429")
+            || lower.contains("too many requests")
+        {
+            ProviderError::RateLimited {
+                status: 429,
+                retry_after_secs: parse_google_retry_delay_secs(
+                    trimmed.strip_prefix("data:").map(str::trim).unwrap_or(trimmed),
+                ),
+                message: msg,
+            }
+        } else if lower.contains("503")
+            || lower.contains("unavailable")
+            || lower.contains("overloaded")
+        {
+            ProviderError::UpstreamHttp {
+                status: 503,
+                message: msg,
+            }
+        } else {
+            ProviderError::Protocol(msg)
+        }
+    })?
     else {
         return Ok(());
     };
@@ -11971,4 +12548,396 @@ mod tests {
         assert_eq!(resp2.content, "Part 1 + Part 2");
         assert!(!resp2.commentary_only);
     }
+
+    async fn spawn_mock_http_server<F>(handler: F) -> String
+    where
+        F: Fn(String, String) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = stream.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if buf.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&buf);
+                    let path = req_text
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let body = header_end
+                        .map(|he| String::from_utf8_lossy(&buf[he..]).to_string())
+                        .unwrap_or_default();
+                    let (status, headers, resp_body) = h(path, body);
+                    let reason = match status {
+                        200 => "OK",
+                        429 => "Too Many Requests",
+                        503 => "Service Unavailable",
+                        _ => "Error",
+                    };
+                    let mut raw = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        resp_body.len()
+                    );
+                    for (k, v) in headers {
+                        raw.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    raw.push_str("\r\n");
+                    raw.push_str(&resp_body);
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    fn gemini_ok_json(text: &str) -> String {
+        serde_json::json!({
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": text }] },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 12,
+                "candidatesTokenCount": 8,
+                "totalTokenCount": 20
+            }
+        })
+        .to_string()
+    }
+
+    fn vertex_429_pretty_json() -> String {
+        r#"{
+  "error": {
+    "code": 429,
+    "message": "Resource exhausted. Please try again later. Please refer to https://cloud.google.com/vertex-ai/generative-ai/docs/error-code-429 for more details.",
+    "status": "RESOURCE_EXHAUSTED"
+  }
+}"#
+        .to_string()
+    }
+
+    #[test]
+    fn parse_google_retry_delay_and_compact_json_error_body() {
+        let pretty = r#"{
+  "error": {
+    "code": 429,
+    "message": "Resource exhausted. Please try again later.",
+    "status": "RESOURCE_EXHAUSTED",
+    "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "2.4s"}]
+  }
+}"#;
+        assert_eq!(parse_google_retry_delay_secs(pretty), Some(3));
+        assert_eq!(
+            parse_google_retry_delay_secs(
+                r#"[{"error":{"details":[{"retryDelay":"500ms"}]}}]"#
+            ),
+            Some(1)
+        );
+        let compact = summarize_http_error_body(pretty);
+        assert!(
+            !compact.contains('\n'),
+            "compact JSON error body must be single-line: {compact}"
+        );
+        assert!(compact.contains("RESOURCE_EXHAUSTED"));
+    }
+
+    #[test]
+    fn select_execution_fallback_models_caps_vertex_storm_and_prioritizes_ga_flash() {
+        let mut cfg = ProviderConfig::google_vertex(
+            "google_vertex:test@gmail.com",
+            "Google Vertex AI",
+            "http://127.0.0.1:9999",
+            "gemini-4-neon",
+            Some("proj-1".into()),
+        );
+        cfg.fallback_models = vec![
+            "gemini-4-hydrogen".into(),
+            "gemini-4-carbon".into(),
+            "gemini-4-helium".into(),
+            "gemini-3.8-flash".into(),
+            "gemini-2.5-pro".into(),
+            "gemini-2.5-flash".into(),
+            "gemini-1.5-pro".into(),
+        ];
+        let picked = select_execution_fallback_models(&cfg, "gemini-4-neon");
+        assert_eq!(picked.len(), 3, "must cap Vertex fallbacks to 3: {picked:?}");
+        assert_eq!(
+            picked[0], "gemini-2.5-flash",
+            "high-capacity GA flash must be prioritized first: {picked:?}"
+        );
+        assert!(
+            !picked.iter().any(|m| m.starts_with("gemini-1.5-")),
+            "retired gemini-1.5-* must be skipped when modern models exist: {picked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vertex_transient_429_resource_exhausted_recovers_via_backoff_retry() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let base_url = spawn_mock_http_server(move |path, _body| {
+            let n = attempts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            assert!(
+                path.contains("/models/gemini-4-neon:"),
+                "must retry primary model in-place before switching: {path}"
+            );
+            if n <= 2 {
+                (429, vec![], vertex_429_pretty_json())
+            } else {
+                (200, vec![], gemini_ok_json("Recovered after 429 backoff"))
+            }
+        })
+        .await;
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        let mut cfg = ProviderConfig::google_vertex(
+            "google_vertex:bhrum21@gmail.com",
+            "Google Vertex AI",
+            base_url,
+            "gemini-4-neon",
+            Some("proj-1".into()),
+        );
+        cfg.fallback_models = vec!["gemini-4-hydrogen".into(), "gemini-2.5-flash".into()];
+        cfg.credentials.add_entry(CredentialEntry::new(
+            "vertex_tok",
+            "ya29.test-token",
+            "test",
+        ));
+        router.register_provider(cfg);
+        router.set_active("google_vertex:bhrum21@gmail.com", Some("gemini-4-neon")).unwrap();
+
+        let mut req = ProviderRequest::new("gemini-4-neon", vec![ProviderChatMessage::user("hi")]);
+        req.stream = false;
+        let resp = router
+            .complete(req, None)
+            .await
+            .expect("transient Vertex 429 must recover transparently via backoff retries");
+        assert_eq!(resp.model, "gemini-4-neon");
+        assert_eq!(resp.content, "Recovered after 429 backoff");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn vertex_persistent_429_on_preview_falls_back_to_ga_flash_without_storm() {
+        let seen_models = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen_models);
+        let base_url = spawn_mock_http_server(move |path, _body| {
+            let mdl = path
+                .split("/models/")
+                .nth(1)
+                .and_then(|s| s.split(':').next())
+                .unwrap_or("unknown")
+                .to_string();
+            seen_srv.lock().unwrap().push(mdl.clone());
+            if mdl == "gemini-2.5-flash" {
+                (200, vec![], gemini_ok_json("Saved by GA Flash"))
+            } else {
+                (429, vec![], vertex_429_pretty_json())
+            }
+        })
+        .await;
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        let mut cfg = ProviderConfig::google_vertex(
+            "google_vertex:bhrum21@gmail.com",
+            "Google Vertex AI",
+            base_url,
+            "gemini-4-neon",
+            Some("proj-1".into()),
+        );
+        cfg.fallback_models = vec![
+            "gemini-4-hydrogen".into(),
+            "gemini-4-carbon".into(),
+            "gemini-3.8-flash".into(),
+            "gemini-2.5-flash".into(),
+            "gemini-2.5-pro".into(),
+            "gemini-1.5-pro".into(),
+        ];
+        cfg.credentials.add_entry(CredentialEntry::new(
+            "vertex_tok",
+            "ya29.test-token",
+            "test",
+        ));
+        router.register_provider(cfg);
+        router.set_active("google_vertex:bhrum21@gmail.com", Some("gemini-4-neon")).unwrap();
+
+        let mut req = ProviderRequest::new("gemini-4-neon", vec![ProviderChatMessage::user("hi")]);
+        req.stream = false;
+        let resp = router
+            .complete(req, None)
+            .await
+            .expect("persistent 429 on gemini-4-neon must fail over to gemini-2.5-flash");
+        assert_eq!(resp.model, "gemini-2.5-flash");
+        assert_eq!(resp.content, "Saved by GA Flash");
+        let calls = seen_models.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|m| m == "gemini-4-hydrogen" || m == "gemini-1.5-pro"),
+            "must jump directly to distinct-bucket GA flash instead of hammering same-family/retired models: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sole_provider_transient_429_cooldown_recovers_on_immediate_next_turn() {
+        let should_succeed = Arc::new(AtomicBool::new(false));
+        let flag_srv = Arc::clone(&should_succeed);
+        let base_url = spawn_mock_http_server(move |_path, _body| {
+            if flag_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                (200, vec![], gemini_ok_json("Turn 2 succeeded after brief cooldown"))
+            } else {
+                (429, vec![], vertex_429_pretty_json())
+            }
+        })
+        .await;
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        let mut cfg = ProviderConfig::google_vertex(
+            "google_vertex:bhrum21@gmail.com",
+            "Google Vertex AI",
+            base_url,
+            "gemini-4-neon",
+            Some("proj-1".into()),
+        );
+        cfg.fallback_models = vec!["gemini-2.5-flash".into()];
+        cfg.credentials.add_entry(CredentialEntry::new(
+            "vertex_tok",
+            "ya29.test-token",
+            "test",
+        ));
+        router.register_provider(cfg);
+        router.set_active("google_vertex:bhrum21@gmail.com", Some("gemini-4-neon")).unwrap();
+
+        let mut req1 = ProviderRequest::new("gemini-4-neon", vec![ProviderChatMessage::user("t1")]);
+        req1.stream = false;
+        let err1 = router.complete(req1, None).await.expect_err("turn 1 should fail when all 429");
+        assert!(err1.to_string().contains("429"));
+
+        // Immediately invoke Turn 2 while seats are in their short capped cooldown:
+        // must wait out the brief cooldown and succeed instead of bouncing immediately!
+        should_succeed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut req2 = ProviderRequest::new("gemini-4-neon", vec![ProviderChatMessage::user("t2")]);
+        req2.stream = false;
+        let resp2 = router
+            .complete(req2, None)
+            .await
+            .expect("turn 2 must wait out brief sole-provider cooldown and recover");
+        assert_eq!(resp2.content, "Turn 2 succeeded after brief cooldown");
+    }
+
+    #[tokio::test]
+    async fn permanent_billing_429_fails_fast_without_wasting_retries() {
+        let vertex_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&vertex_hits);
+        let vertex_url = spawn_mock_http_server(move |_path, _body| {
+            hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (
+                429,
+                vec![],
+                r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details (insufficient_quota)."}}"#.to_string(),
+            )
+        })
+        .await;
+        let fallback_url = spawn_mock_http_server(move |_path, _body| {
+            (
+                200,
+                vec![],
+                serde_json::json!({
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "Cross-provider fallback ok" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+                })
+                .to_string(),
+            )
+        })
+        .await;
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        let mut v_cfg = ProviderConfig::google_vertex(
+            "google_vertex:bhrum21@gmail.com",
+            "Google Vertex AI",
+            vertex_url,
+            "gemini-4-neon",
+            Some("proj-1".into()),
+        );
+        v_cfg.fallback_models = Vec::new();
+        v_cfg.credentials.add_entry(CredentialEntry::new(
+            "vertex_tok",
+            "ya29.test-token",
+            "test",
+        ));
+        router.register_provider(v_cfg);
+        let ds_cfg = ProviderConfig::openai_compatible(
+            "deepseek",
+            "DeepSeek",
+            fallback_url,
+            "deepseek-chat",
+            "sk-test",
+        );
+        router.register_provider(ds_cfg);
+        router
+            .set_active("google_vertex:bhrum21@gmail.com", Some("gemini-4-neon"))
+            .unwrap();
+        router.set_fallback_chain(vec![FallbackTarget {
+            provider_id: "deepseek".to_string(),
+            model: "deepseek-chat".to_string(),
+        }]);
+
+        let mut req = ProviderRequest::new("gemini-4-neon", vec![ProviderChatMessage::user("hi")]);
+        req.stream = false;
+        let resp = router
+            .complete(req, None)
+            .await
+            .expect("must fail over cleanly to cross-provider fallback");
+        assert_eq!(resp.provider_id, "deepseek");
+        assert_eq!(resp.content, "Cross-provider fallback ok");
+        assert_eq!(
+            vertex_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "permanent insufficient_quota/billing 429 must NOT waste in-place retries"
+        );
+    }
 }
+

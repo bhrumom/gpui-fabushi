@@ -460,3 +460,80 @@ pub fn parse_retry_after_header(raw: &str) -> Option<u64> {
 
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circuit_breaker_classifies_vertex_dsq_and_per_minute_429_as_rate_rest_not_hour_quota_rest() {
+        let mut cb = CircuitBreaker::default();
+        let now_ms = 1_700_000_000_000i64;
+        let vertex_err = r#"Provider rate limited (HTTP 429): {"error":{"code":429,"message":"Resource exhausted. Please try again later. Please refer to https://cloud.google.com/vertex-ai/generative-ai/docs/error-code-429 for more details.","status":"RESOURCE_EXHAUSTED"}}"#;
+        let rest = cb
+            .record_upstream_error(
+                "google_vertex:user@gmail.com/gemini-4-neon",
+                "google_vertex:user@gmail.com",
+                429,
+                vertex_err,
+                None,
+                None,
+                now_ms,
+            )
+            .expect("ok")
+            .expect("rest state");
+        assert_eq!(rest.kind, RestKind::RateRest);
+        assert_eq!(rest.until_ms - now_ms, BASE_RATE_REST_MS);
+
+        let rpm_quota_err = "Quota exceeded for quota metric aiplatform.googleapis.com/generate_content_requests_per_minute_per_project_per_base_model";
+        let rest2 = cb
+            .record_upstream_error(
+                "google_vertex:user@gmail.com/gemini-2.5-flash",
+                "google_vertex:user@gmail.com",
+                429,
+                rpm_quota_err,
+                None,
+                None,
+                now_ms,
+            )
+            .expect("ok")
+            .expect("rest state");
+        assert_eq!(
+            rest2.kind,
+            RestKind::RateRest,
+            "per-minute quota 429 must be transient RateRest, not 1-hour QuotaRest"
+        );
+        assert_eq!(rest2.until_ms - now_ms, BASE_RATE_REST_MS);
+    }
+
+    #[test]
+    fn route_metrics_active_cooldown_and_sole_provider_cap_prevent_long_lockout() {
+        let mut metrics = RouteRuntimeMetrics::default();
+        let now_ms = 1_700_000_000_000i64;
+        let seat = "google_vertex:user@gmail.com/gemini-4-neon";
+        for _ in 0..6 {
+            metrics.record_failure_disambiguated(
+                seat,
+                "google_vertex:user@gmail.com",
+                429,
+                "Resource exhausted. Please try again later.",
+                None,
+                None,
+                now_ms,
+            );
+        }
+        let (until_before, transient) = metrics
+            .active_cooldown_info(seat, now_ms)
+            .expect("cooldown active");
+        assert!(transient);
+        assert!(until_before - now_ms > 60_000);
+
+        metrics.cap_transient_seat_cooldown(seat, now_ms + 15_000);
+        let (until_after, transient_after) = metrics
+            .active_cooldown_info(seat, now_ms)
+            .expect("capped cooldown active");
+        assert!(transient_after);
+        assert_eq!(until_after - now_ms, 15_000);
+    }
+}
+

@@ -474,6 +474,12 @@ impl RemoteControlHub {
         removed
     }
 
+    /// Releases a single-op ephemeral AI control lease without emitting `SessionDisconnected`
+    /// or bumping `override_epoch`, preserving session-scoped AX snapshots across multi-step turns.
+    pub fn release_ephemeral_lease_without_disconnect(&self, session_id: &str) -> bool {
+        self.sessions.write().remove(session_id).is_some()
+    }
+
     pub fn disconnect_all(&self) -> usize {
         let count = {
             let mut guard = self.sessions.write();

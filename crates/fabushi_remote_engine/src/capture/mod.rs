@@ -699,6 +699,104 @@ impl ScreenCaptureEngine {
         Ok(frame)
     }
 
+    /// Captures a display frame scaled to fit within `(max_width, max_height)` (ideal for
+    /// multimodal VLM vision inspection without oversized 5K PNG payloads).
+    pub fn capture_screen_scaled(
+        &self,
+        display_index: u32,
+        format: CaptureFormat,
+        max_width: Option<u32>,
+        max_height: Option<u32>,
+    ) -> EngineResult<CapturedFrame> {
+        if let Some(rgba) = self.backend.capture_rgba(display_index)? {
+            let scaled = downscale_rgba_if_needed(rgba, max_width, max_height);
+            let seq = self.adaptive_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let frame = encode_rgba_image(scaled, format, display_index, seq)?;
+            self.cache.write().insert(display_index, frame.clone());
+            return Ok(frame);
+        }
+        let frame = self.backend.capture_display_scaled(
+            display_index,
+            format,
+            max_width,
+            max_height,
+            true,
+        )?;
+        self.cache.write().insert(display_index, frame.clone());
+        Ok(frame)
+    }
+
+    /// Captures a screenshot cropped to the logical window `bounds = [x, y, w, h]` on
+    /// `display_index`, accounting for Retina / HiDPI scaling and display `(origin_x, origin_y)`.
+    /// Falls back cleanly to a scaled full-display capture when `bounds` is empty or outside display.
+    pub fn capture_window_region(
+        &self,
+        display_index: u32,
+        bounds: [i32; 4],
+        max_width: Option<u32>,
+        format: CaptureFormat,
+    ) -> EngineResult<CapturedFrame> {
+        let [bx, by, bw, bh] = bounds;
+        if bw <= 0 || bh <= 0 {
+            return self.capture_screen_scaled(display_index, format, max_width, None);
+        }
+
+        let rgba = match self.backend.capture_rgba(display_index)? {
+            Some(img) => img,
+            None => {
+                let raw = self.backend.capture_display(display_index, CaptureFormat::Png)?;
+                image::load_from_memory(&raw.data)
+                    .map_err(|e| RemoteEngineError::Other(format!("capture decode error: {e}")))?
+                    .to_rgba8()
+            }
+        };
+
+        let img_w = rgba.width();
+        let img_h = rgba.height();
+        if img_w == 0 || img_h == 0 {
+            return self.capture_screen_scaled(display_index, format, max_width, None);
+        }
+
+        let displays = self.list_displays().unwrap_or_default();
+        let display_info = displays
+            .iter()
+            .find(|d| d.display_id == display_index)
+            .or_else(|| displays.first())
+            .cloned();
+        let (origin_x, origin_y, logical_w, logical_h) = match display_info {
+            Some(d) => {
+                let (lw, lh) = effective_logical_dimensions(&d);
+                (d.origin_x, d.origin_y, lw.max(1), lh.max(1))
+            }
+            None => (0, 0, img_w.max(1), img_h.max(1)),
+        };
+
+        let scale_x = f64::from(img_w) / f64::from(logical_w);
+        let scale_y = f64::from(img_h) / f64::from(logical_h);
+
+        let rel_x = f64::from(bx.saturating_sub(origin_x));
+        let rel_y = f64::from(by.saturating_sub(origin_y));
+        let px0 = (rel_x * scale_x).floor().max(0.0) as u32;
+        let py0 = (rel_y * scale_y).floor().max(0.0) as u32;
+        let px1 = ((rel_x + f64::from(bw)) * scale_x)
+            .ceil()
+            .clamp(0.0, f64::from(img_w)) as u32;
+        let py1 = ((rel_y + f64::from(bh)) * scale_y)
+            .ceil()
+            .clamp(0.0, f64::from(img_h)) as u32;
+
+        let crop_w = px1.saturating_sub(px0);
+        let crop_h = py1.saturating_sub(py0);
+        let cropped = if crop_w >= 8 && crop_h >= 8 && px0 < img_w && py0 < img_h {
+            image::imageops::crop_imm(&rgba, px0, py0, crop_w, crop_h).to_image()
+        } else {
+            rgba
+        };
+        let final_img = downscale_rgba_if_needed(cropped, max_width, None);
+        let seq = self.adaptive_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        encode_rgba_image(final_img, format, display_index, seq)
+    }
+
     /// Captures an adaptive remote stream frame with dirty-frame hash skip (`unchanged: true`),
     /// aspect-preserving resolution downscaling, dirty tile rects, cursor metadata, and ABR tracking.
     pub fn capture_adaptive_frame(

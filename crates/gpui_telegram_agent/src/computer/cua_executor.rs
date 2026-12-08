@@ -10,7 +10,8 @@ pub use mahayana_node_agent_coordinator::gateway::box_vnc_proxy::{
 };
 
 use super::cloud_bridge::{
-    AgentComputerExecInput, AgentComputerExecOutput, ComputerCloudProvider,
+    AgentComputerExecInput, AgentComputerExecOutput, AgentComputerNodeSummary,
+    ComputerCloudProvider,
 };
 use super::lease::ComputerControlLease;
 
@@ -57,6 +58,41 @@ pub enum CuaAction {
 pub struct CuaExecutor;
 
 impl CuaExecutor {
+    /// Selects the default controllable computer node when an explicit `node_id` is omitted.
+    ///
+    /// Priority order:
+    /// 1. Online node explicitly bound to this bot.
+    /// 2. Online current desktop device running Fabushi locally (`is_current_device`).
+    /// 3. Unique online `local_device` (so server/mobile turns auto-target the user's sole online desktop even when a free `cloud_sandbox` is also online).
+    /// 4. Unique online node overall.
+    /// 5. Unique explicitly bound node (even if offline, so callers receive an accurate offline diagnostic).
+    pub fn select_default_node<'a>(
+        nodes: &'a [AgentComputerNodeSummary],
+    ) -> Option<&'a AgentComputerNodeSummary> {
+        if let Some(bound_online) = nodes.iter().find(|n| n.online && n.bound_to_this_bot) {
+            return Some(bound_online);
+        }
+        if let Some(current_online) = nodes.iter().find(|n| n.online && n.is_current_device) {
+            return Some(current_online);
+        }
+        let online_local: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.online && n.kind.eq_ignore_ascii_case("local_device"))
+            .collect();
+        if online_local.len() == 1 {
+            return Some(online_local[0]);
+        }
+        let online: Vec<_> = nodes.iter().filter(|n| n.online).collect();
+        if online.len() == 1 {
+            return Some(online[0]);
+        }
+        let bound: Vec<_> = nodes.iter().filter(|n| n.bound_to_this_bot).collect();
+        if bound.len() == 1 {
+            return Some(bound[0]);
+        }
+        None
+    }
+
     fn normalize_non_placeholder_node(raw: Option<String>) -> Option<String> {
         raw.map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty() && n != "local" && n != "local_desktop")
@@ -78,18 +114,7 @@ impl CuaExecutor {
             return Ok(lease_node);
         }
         let nodes = provider.list_computers(user_id, bot_id).await?;
-        let bound_online = nodes.iter().find(|n| n.online && n.bound_to_this_bot);
-        let single_online = {
-            let online: Vec<_> = nodes.iter().filter(|n| n.online).collect();
-            (online.len() == 1).then(|| online[0])
-        };
-        let single_bound = {
-            let bound: Vec<_> = nodes.iter().filter(|n| n.bound_to_this_bot).collect();
-            (bound.len() == 1).then(|| bound[0])
-        };
-        bound_online
-            .or(single_online)
-            .or(single_bound)
+        Self::select_default_node(&nodes)
             .map(|n| n.node_id.clone())
             .ok_or_else(|| TelegramError::Internal(CUA_BACKEND_UNAVAILABLE_ERR.into()))
     }
@@ -825,5 +850,74 @@ mod tests {
         let calls = provider.calls.lock().unwrap();
         assert_eq!(calls[0].timeout_ms, Some(30_000));
         assert_eq!(calls[0].stable_samples, Some(5));
+    }
+
+    #[test]
+    fn select_default_node_prioritizes_bound_then_current_device_then_unique_local_device() {
+        let mk = |id: &str, kind: &str, online: bool, current: bool, bound: bool| {
+            AgentComputerNodeSummary {
+                node_id: id.into(),
+                kind: kind.into(),
+                display_name: id.into(),
+                online,
+                is_current_device: current,
+                bound_to_this_bot: bound,
+                ..Default::default()
+            }
+        };
+
+        // 1. Desktop user with local Mac + online free CloudSandbox (unbound): MUST select current Mac!
+        let nodes = vec![
+            mk("sandbox:free", "cloud_sandbox", true, false, false),
+            mk("local:mac-1", "local_device", true, true, false),
+        ];
+        assert_eq!(
+            CuaExecutor::select_default_node(&nodes).map(|n| n.node_id.as_str()),
+            Some("local:mac-1")
+        );
+
+        // 2. Explicit online bot binding overrides current device.
+        let nodes = vec![
+            mk("local:mac-1", "local_device", true, true, false),
+            mk("cloud:prod", "cloud_server", true, false, true),
+        ];
+        assert_eq!(
+            CuaExecutor::select_default_node(&nodes).map(|n| n.node_id.as_str()),
+            Some("cloud:prod")
+        );
+
+        // 3. Server/mobile turn (is_current_device=false on all): unique online local_device beats CloudSandbox.
+        let nodes = vec![
+            mk("sandbox:free", "cloud_sandbox", true, false, false),
+            mk("local:mac-home", "local_device", true, false, false),
+        ];
+        assert_eq!(
+            CuaExecutor::select_default_node(&nodes).map(|n| n.node_id.as_str()),
+            Some("local:mac-home")
+        );
+
+        // 4. Two online local devices with neither current nor bound: stays ambiguous (None).
+        let nodes = vec![
+            mk("local:mac-a", "local_device", true, false, false),
+            mk("local:mac-b", "local_device", true, false, false),
+        ];
+        assert!(CuaExecutor::select_default_node(&nodes).is_none());
+
+        // 5. Only free CloudSandbox online -> picks CloudSandbox.
+        let nodes = vec![mk("sandbox:free", "cloud_sandbox", true, false, false)];
+        assert_eq!(
+            CuaExecutor::select_default_node(&nodes).map(|n| n.node_id.as_str()),
+            Some("sandbox:free")
+        );
+
+        // 6. All offline, single bound node -> returns bound node for accurate offline diagnostic.
+        let nodes = vec![
+            mk("local:mac-1", "local_device", false, false, true),
+            mk("sandbox:free", "cloud_sandbox", false, false, false),
+        ];
+        assert_eq!(
+            CuaExecutor::select_default_node(&nodes).map(|n| n.node_id.as_str()),
+            Some("local:mac-1")
+        );
     }
 }

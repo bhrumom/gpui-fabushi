@@ -442,18 +442,55 @@ mod imp {
         }
     }
 
-    fn walk_platform_node(
+    const MAX_AX_WALK_NODES: u32 = 1024;
+    const MAX_AX_RAW_DEPTH: u32 = 48;
+
+    fn is_collapsible_layout_role(role: &str) -> bool {
+        matches!(
+            role,
+            "AXGroup"
+                | "AXSplitGroup"
+                | "AXScrollArea"
+                | "AXLayoutArea"
+                | "AXLayoutItem"
+                | "AXUnknown"
+        )
+    }
+
+    fn copy_children_array(el: *const c_void) -> Option<CFTypeRef> {
+        for attr in ["AXChildren", "AXVisibleChildren", "AXRows"] {
+            if let Some(arr_val) = ax_copy_value(el, attr) {
+                if unsafe { CFGetTypeID(arr_val) } == unsafe { CFArrayGetTypeID() } {
+                    let count = unsafe { CFArrayGetCount(arr_val as CFArrayRef) };
+                    if count > 0 {
+                        return Some(arr_val);
+                    }
+                }
+                unsafe { CFRelease(arr_val) };
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_platform_node_list(
         el: *const c_void,
         path: &str,
         pid: i32,
         depth: u32,
+        raw_depth: u32,
         max_depth: u32,
         visited: &mut u32,
-    ) -> PlatformAxNode {
+        is_root: bool,
+    ) -> Vec<PlatformAxNode> {
         *visited += 1;
         let role = ax_string(el, "AXRole").unwrap_or_else(|| "unknown".into());
-        let name = ax_string(el, "AXTitle").or_else(|| ax_string(el, "AXDescription"));
-        let value = ax_string(el, "AXValue");
+        let name = ax_string(el, "AXTitle")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| ax_string(el, "AXDescription").filter(|s| !s.trim().is_empty()))
+            .or_else(|| ax_string(el, "AXHelp").filter(|s| !s.trim().is_empty()))
+            .or_else(|| ax_string(el, "AXPlaceholderValue").filter(|s| !s.trim().is_empty()));
+        let value = ax_string(el, "AXValue").filter(|s| !s.trim().is_empty());
         let enabled = ax_bool(el, "AXEnabled");
         let selected = ax_bool(el, "AXSelected");
         let focused = ax_bool(el, "AXFocused");
@@ -467,41 +504,59 @@ mod imp {
             actions.push("set_value".to_string());
         }
 
+        let is_empty_layout_wrapper = !is_root
+            && is_collapsible_layout_role(&role)
+            && name.is_none()
+            && value.is_none()
+            && actions.is_empty()
+            && custom_actions.is_empty()
+            && focused != Some(true)
+            && selected != Some(true);
+
         let element_id = format!("macos-ax:{pid}:{path}");
         let mut children = Vec::new();
-        if depth < max_depth && *visited < 256 {
-            if let Some(arr_val) = ax_copy_value(el, "AXChildren") {
-                if unsafe { CFGetTypeID(arr_val) } == unsafe { CFArrayGetTypeID() } {
-                    let arr = arr_val as CFArrayRef;
-                    let count = unsafe { CFArrayGetCount(arr) }.max(0);
-                    for i in 0..count {
-                        if *visited >= 256 {
-                            break;
-                        }
-                        let child = unsafe { CFArrayGetValueAtIndex(arr, i) };
-                        if child.is_null() {
-                            continue;
-                        }
-                        let child_path = if path == "root" {
-                            i.to_string()
-                        } else {
-                            format!("{path}.{i}")
-                        };
-                        children.push(walk_platform_node(
-                            child,
-                            &child_path,
-                            pid,
-                            depth + 1,
-                            max_depth,
-                            visited,
-                        ));
+        let next_depth = if is_empty_layout_wrapper {
+            depth
+        } else {
+            depth + 1
+        };
+        if depth < max_depth && raw_depth < MAX_AX_RAW_DEPTH && *visited < MAX_AX_WALK_NODES {
+            if let Some(arr_val) = copy_children_array(el) {
+                let arr = arr_val as CFArrayRef;
+                let count = unsafe { CFArrayGetCount(arr) }.max(0);
+                for i in 0..count {
+                    if *visited >= MAX_AX_WALK_NODES {
+                        break;
                     }
+                    let child = unsafe { CFArrayGetValueAtIndex(arr, i) };
+                    if child.is_null() {
+                        continue;
+                    }
+                    let child_path = if path == "root" {
+                        i.to_string()
+                    } else {
+                        format!("{path}.{i}")
+                    };
+                    children.extend(walk_platform_node_list(
+                        child,
+                        &child_path,
+                        pid,
+                        next_depth,
+                        raw_depth + 1,
+                        max_depth,
+                        visited,
+                        false,
+                    ));
                 }
                 unsafe { CFRelease(arr_val) };
             }
         }
 
-        PlatformAxNode {
+        if is_empty_layout_wrapper {
+            return children;
+        }
+
+        vec![PlatformAxNode {
             element_id,
             ax_path: path.to_string(),
             role,
@@ -514,7 +569,34 @@ mod imp {
             actions,
             custom_actions,
             children,
-        }
+        }]
+    }
+
+    fn walk_platform_node(
+        el: *const c_void,
+        path: &str,
+        pid: i32,
+        depth: u32,
+        max_depth: u32,
+        visited: &mut u32,
+    ) -> PlatformAxNode {
+        walk_platform_node_list(el, path, pid, depth, 0, max_depth, visited, true)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PlatformAxNode {
+                element_id: format!("macos-ax:{pid}:{path}"),
+                ax_path: path.to_string(),
+                role: "AXWindow".to_string(),
+                name: None,
+                value: None,
+                enabled: None,
+                selected: None,
+                focused: None,
+                bounds: None,
+                actions: Vec::new(),
+                custom_actions: Vec::new(),
+                children: Vec::new(),
+            })
     }
 
     fn platform_node_to_unminted_dto(node: &PlatformAxNode) -> AccessibilityNodeDto {
@@ -546,7 +628,7 @@ mod imp {
             "root",
             pid,
             0,
-            max_depth.unwrap_or(6).clamp(1, 12),
+            max_depth.unwrap_or(10).clamp(1, 20),
             &mut visited,
         );
         unsafe { CFRelease(win as CFTypeRef) };
@@ -565,7 +647,7 @@ mod imp {
             "root",
             pid as i32,
             0,
-            max_depth.clamp(1, 16),
+            max_depth.clamp(1, 20),
             &mut visited,
         );
         unsafe { CFRelease(win as CFTypeRef) };
@@ -585,7 +667,7 @@ mod imp {
                 let idx: isize = seg
                     .parse()
                     .map_err(|_| RemoteEngineError::InvalidArgument("invalid AX index".into()))?;
-                let Some(arr_val) = ax_copy_value(cur, "AXChildren") else {
+                let Some(arr_val) = copy_children_array(cur) else {
                     unsafe { CFRelease(cur as CFTypeRef) };
                     return Err(RemoteEngineError::NotFound("AX element disappeared".into()));
                 };

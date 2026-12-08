@@ -1619,6 +1619,20 @@ impl ComputerCloudProvider for ComputerControlService {
                 None
             };
 
+            let operation = agent_input_to_remote_op(&req)?;
+            let is_gui_desktop_op = matches!(
+                operation,
+                RemoteComputerOp::CaptureScreen
+                    | RemoteComputerOp::GuiInput { .. }
+                    | RemoteComputerOp::GetCapabilities
+                    | RemoteComputerOp::ListApps
+                    | RemoteComputerOp::ListWindows { .. }
+                    | RemoteComputerOp::GetWindowState { .. }
+                    | RemoteComputerOp::TargetedAction { .. }
+                    | RemoteComputerOp::VerifyState { .. }
+                    | RemoteComputerOp::ListPresence
+            );
+
             let resolved_node_id = if let Some(explicit) = req
                 .node_id
                 .as_deref()
@@ -1638,19 +1652,23 @@ impl ComputerCloudProvider for ComputerControlService {
                 for dto in &mut nodes {
                     self.apply_derp_online_override(user_id, dto);
                 }
+                let primary_kind = if is_gui_desktop_op {
+                    ComputerNodeKind::LocalDevice
+                } else {
+                    ComputerNodeKind::CloudServer
+                };
+                let secondary_kind = if is_gui_desktop_op {
+                    ComputerNodeKind::CloudServer
+                } else {
+                    ComputerNodeKind::LocalDevice
+                };
                 nodes
                     .iter()
-                    .find(|n| n.kind == ComputerNodeKind::CloudServer && n.online)
-                    .or_else(|| {
-                        nodes
-                            .iter()
-                            .find(|n| n.kind == ComputerNodeKind::LocalDevice && n.online)
-                    })
+                    .find(|n| n.kind == primary_kind && n.online)
+                    .or_else(|| nodes.iter().find(|n| n.kind == secondary_kind && n.online))
                     .map(|n| n.node_id.clone())
                     .unwrap_or_else(|| DEFAULT_SANDBOX_NODE_ID.to_string())
             };
-
-            let operation = agent_input_to_remote_op(&req)?;
             let caller_label = req
                 .caller_bot_id
                 .map(|bid| format!("Bot {bid}"))

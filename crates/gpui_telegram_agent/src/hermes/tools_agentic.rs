@@ -1842,9 +1842,13 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
         "click"
         | "move_cursor"
         | "key_press"
+        | "hotkey"
         | "type_string"
         | "screenshot"
         | "wait"
+        | "activate"
+        | "focus_window"
+        | "raise"
         | "press"
         | "focus"
         | "set_value"
@@ -1859,9 +1863,17 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 || args.get("expected_frame_id").is_some_and(|v| !v.is_null())
                 || args.get("pid").is_some_and(|v| !v.is_null())
                 || args.get("window_id").is_some_and(|v| !v.is_null())
+                || args
+                    .get("modifiers")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
                 || matches!(
                     action_name,
-                    "press"
+                    "hotkey"
+                        | "activate"
+                        | "focus_window"
+                        | "raise"
+                        | "press"
                         | "focus"
                         | "set_value"
                         | "double_click"
@@ -1909,7 +1921,7 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                     else {
                         return HermesToolResult::err(
                             "computer_use",
-                            "targeted_action requires 'sub_action' or 'op' (e.g. press, click, type, focus, set_value)",
+                            "targeted_action requires 'sub_action' or 'op' (e.g. press, click, type, hotkey, activate, focus, set_value)",
                         );
                     };
                     sub.to_string()
@@ -1966,6 +1978,18 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 };
                 let bot_id = ctx.bot_id.and_then(|id| u64::try_from(id).ok());
                 let explicit_node = extract_node_id_arg(&args);
+                let resolved_node = if explicit_node.is_some() {
+                    explicit_node
+                } else {
+                    provider
+                        .list_computers(user_id, bot_id)
+                        .await
+                        .ok()
+                        .and_then(|nodes| {
+                            super::toolsets::select_default_computer_node(&nodes)
+                                .map(|n| n.node_id.clone())
+                        })
+                };
                 let targeted_req = TargetedCuaRequest {
                     session_id: ctx.session_id.clone(),
                     target: target.clone(),
@@ -1986,7 +2010,7 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                     provider.as_ref(),
                     user_id,
                     bot_id,
-                    explicit_node,
+                    resolved_node,
                 )
                 .await
                 {
@@ -2045,7 +2069,7 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                 _ => unreachable!(),
             };
 
-            // Route through real ComputerCloudProvider when available and a remote computer is bound/online.
+            // Route through real ComputerCloudProvider when available and a remote/local computer is online.
             if let (Some(provider), Some(user_id)) = (ctx.computer_provider.as_ref(), ctx.user_id) {
                 let bot_id = ctx.bot_id.and_then(|id| u64::try_from(id).ok());
                 let explicit_node = extract_node_id_arg(&args);
@@ -2054,23 +2078,8 @@ async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesTo
                     explicit_node
                 } else {
                     match provider.list_computers(user_id, bot_id).await {
-                        Ok(nodes) => {
-                            let bound_online =
-                                nodes.iter().find(|n| n.online && n.bound_to_this_bot);
-                            let single_online = {
-                                let online: Vec<_> = nodes.iter().filter(|n| n.online).collect();
-                                (online.len() == 1).then(|| online[0])
-                            };
-                            let single_bound = {
-                                let bound: Vec<_> =
-                                    nodes.iter().filter(|n| n.bound_to_this_bot).collect();
-                                (bound.len() == 1).then(|| bound[0])
-                            };
-                            bound_online
-                                .or(single_online)
-                                .or(single_bound)
-                                .map(|n| n.node_id.clone())
-                        }
+                        Ok(nodes) => super::toolsets::select_default_computer_node(&nodes)
+                            .map(|n| n.node_id.clone()),
                         Err(err) => {
                             return HermesToolResult::err(
                                 "computer_use",
@@ -2568,6 +2577,43 @@ async fn tool_computer_screen(args: Value, ctx: &HermesToolContext) -> HermesToo
     }
 }
 
+fn strip_frame_data_url_for_text_output(value: &Value) -> (Value, bool) {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            let mut stripped = false;
+            for (k, v) in map {
+                if k == "frame_data_url" {
+                    if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                        stripped = true;
+                        out.insert("screenshot_attached".into(), json!(true));
+                    }
+                    continue;
+                }
+                let (child, child_stripped) = strip_frame_data_url_for_text_output(v);
+                if child_stripped {
+                    stripped = true;
+                }
+                out.insert(k.clone(), child);
+            }
+            (Value::Object(out), stripped)
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            let mut stripped = false;
+            for item in items {
+                let (child, child_stripped) = strip_frame_data_url_for_text_output(item);
+                if child_stripped {
+                    stripped = true;
+                }
+                out.push(child);
+            }
+            (Value::Array(out), stripped)
+        }
+        other => (other.clone(), false),
+    }
+}
+
 fn cua_json_output_to_tool_result(
     tool_name: &str,
     data_key: &str,
@@ -2612,8 +2658,19 @@ fn cua_json_output_to_tool_result(
     if let Some(frame) = out.frame_data_url {
         obj.insert("frame_data_url".into(), json!(frame));
     }
-    let payload = Value::Object(obj);
-    HermesToolResult::ok(tool_name, payload.to_string(), Some(payload))
+    let structured_payload = Value::Object(obj);
+    let (mut text_payload, has_screenshot) =
+        strip_frame_data_url_for_text_output(&structured_payload);
+    if has_screenshot {
+        if let Some(map) = text_payload.as_object_mut() {
+            map.insert("screenshot_attached".into(), json!(true));
+            map.insert(
+                "screenshot_note".into(),
+                json!("Visual screenshot attached in the following multimodal observation message; inspect it directly to read text, contacts, and UI elements."),
+            );
+        }
+    }
+    HermesToolResult::ok(tool_name, text_payload.to_string(), Some(structured_payload))
 }
 
 async fn tool_computer_capabilities(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
@@ -2859,12 +2916,23 @@ fn exec_output_to_tool_result(tool_name: &str, out: AgentComputerExecOutput) -> 
         frame_data_url: out.frame_data_url,
         executed_by: out.executed_by,
     };
-    let payload = serde_json::to_value(&safe_out).unwrap_or_else(|_| {
+    let structured_payload = serde_json::to_value(&safe_out).unwrap_or_else(|_| {
         json!({"node_id": safe_out.node_id, "ok": safe_out.ok, "exit_code": safe_out.exit_code, })
     });
 
     if safe_out.ok {
-        HermesToolResult::ok(tool_name, payload.to_string(), Some(payload))
+        let (mut text_payload, has_screenshot) =
+            strip_frame_data_url_for_text_output(&structured_payload);
+        if has_screenshot {
+            if let Some(map) = text_payload.as_object_mut() {
+                map.insert("screenshot_attached".into(), json!(true));
+                map.insert(
+                    "screenshot_note".into(),
+                    json!("Visual screenshot attached in the following multimodal observation message; inspect it directly to read text, contacts, and UI elements."),
+                );
+            }
+        }
+        HermesToolResult::ok(tool_name, text_payload.to_string(), Some(structured_payload))
     } else {
         let err_msg = if !safe_out.stderr.trim().is_empty() {
             format!(
@@ -2880,7 +2948,7 @@ fn exec_output_to_tool_result(tool_name: &str, out: AgentComputerExecOutput) -> 
             )
         };
         let mut res = HermesToolResult::err(tool_name, err_msg);
-        res.structured = Some(payload);
+        res.structured = Some(structured_payload);
         res
     }
 }
@@ -4595,5 +4663,79 @@ mod cua_v2_tests {
         assert!(recorded.iter().any(|c| c.op == "get_window_state"));
         assert!(recorded.iter().any(|c| c.op == "verify_state"));
         assert!(recorded.iter().any(|c| c.op == "targeted_action"));
+    }
+
+    #[test]
+    fn cua_screenshot_result_strips_base64_from_text_but_preserves_structured_frame_data_url() {
+        let fake_b64 = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgK";
+        let out = AgentComputerExecOutput {
+            node_id: "local:mac-1".into(),
+            ok: true,
+            exit_code: 0,
+            stdout: json!({
+                "snapshot_id": "snap-1",
+                "frame_id": 7,
+                "pid": 888,
+                "window_id": 99,
+                "title": "WeChat",
+                "bounds": [100, 100, 900, 680],
+                "frame_data_url": fake_b64
+            })
+            .to_string(),
+            stderr: String::new(),
+            entries: Vec::new(),
+            frame_data_url: Some(fake_b64.to_string()),
+            executed_by: "local_desktop".into(),
+        };
+
+        let cua_res = cua_json_output_to_tool_result("computer_window_state", "snapshot", out);
+        assert!(cua_res.success);
+        assert!(
+            !cua_res.output.contains("data:image/jpeg;base64,"),
+            "text output must not contain raw base64 image data: {}",
+            cua_res.output
+        );
+        let cua_text_json: Value = serde_json::from_str(&cua_res.output).expect("valid JSON");
+        assert_eq!(
+            cua_text_json.get("screenshot_attached").and_then(Value::as_bool),
+            Some(true)
+        );
+        let structured = cua_res.structured.expect("structured payload");
+        assert_eq!(
+            structured.get("frame_data_url").and_then(Value::as_str),
+            Some(fake_b64)
+        );
+
+        let screen_out = AgentComputerExecOutput {
+            node_id: "local:mac-1".into(),
+            ok: true,
+            exit_code: 0,
+            stdout: json!({
+                "summary": "Captured primary display (1512x982 logical, image 1512x982)",
+                "logical_width": 1512,
+                "logical_height": 982,
+            })
+            .to_string(),
+            stderr: String::new(),
+            entries: Vec::new(),
+            frame_data_url: Some(fake_b64.to_string()),
+            executed_by: "local_desktop".into(),
+        };
+        let screen_res = exec_output_to_tool_result("computer_screen", screen_out);
+        assert!(screen_res.success);
+        assert!(!screen_res.output.contains("data:image/jpeg;base64,"));
+        let screen_text_json: Value = serde_json::from_str(&screen_res.output).expect("valid JSON");
+        assert_eq!(
+            screen_text_json.get("screenshot_attached").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            screen_res
+                .structured
+                .as_ref()
+                .and_then(|v| v.get("frame_data_url"))
+                .and_then(Value::as_str),
+            Some(fake_b64)
+        );
     }
 }

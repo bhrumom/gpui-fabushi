@@ -932,3 +932,143 @@ async fn cua_runtime_kill_switch_delivery_honesty_frame_drift_and_end_to_end_flo
         .expect_err("Kill-Switch disconnect_all must immediately block CUA mutations");
     assert!(matches!(killed_err, RemoteEngineError::Preempted(_)));
 }
+
+#[tokio::test]
+async fn cua_runtime_window_region_capture_activate_and_hotkey_normalization() {
+    init_headless();
+    reset_headless_fixture_state();
+
+    // 1. ScreenCaptureEngine::capture_window_region crops and scales cleanly in headless mode.
+    let cap = fabushi_remote_engine::capture::ScreenCaptureEngine::new();
+    let region = cap
+        .capture_window_region(
+            0,
+            [100, 100, 800, 600],
+            Some(400),
+            fabushi_remote_engine::capture::CaptureFormat::Jpeg { quality: 82 },
+        )
+        .expect("capture_window_region must succeed in headless mode");
+    assert!(region.width > 0 && region.width <= 400);
+    assert!(region.height > 0);
+    assert!(region.to_data_url().starts_with("data:image/jpeg;base64,"));
+
+    // 2. FabushiCuaRuntime activate action: refused honestly in Background, succeeds in Auto/Foreground.
+    let runtime = FabushiCuaRuntime::headless();
+    let sid = "cua-sess-activate";
+    runtime.control_hub().register_session(make_session(sid));
+
+    let wins = runtime.list_windows(None).expect("list_windows");
+    let win = &wins[0];
+
+    let bg_activate = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            expected_override_epoch: None,
+            target: ActionTarget::Window {
+                pid: win.pid,
+                window_id: win.window_id,
+            },
+            delivery: InputDeliveryMode::Background,
+            action: "activate".to_string(),
+            element_token: None,
+            x: None,
+            y: None,
+            text: None,
+            key: None,
+            modifiers: Vec::new(),
+            expected_frame_id: None,
+        })
+        .await
+        .expect_err("activate must be refused in strict Background delivery mode");
+    assert!(matches!(bg_activate, RemoteEngineError::UnsupportedDelivery(_)));
+
+    let fg_activate = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            expected_override_epoch: None,
+            target: ActionTarget::Window {
+                pid: win.pid,
+                window_id: win.window_id,
+            },
+            delivery: InputDeliveryMode::Auto,
+            action: "activate".to_string(),
+            element_token: None,
+            x: None,
+            y: None,
+            text: None,
+            key: None,
+            modifiers: Vec::new(),
+            expected_frame_id: None,
+        })
+        .await
+        .expect("activate must succeed in Auto/Foreground delivery mode");
+    assert_eq!(fg_activate.delivered_mode, InputDeliveryMode::Foreground);
+
+    // 3. Hotkey & key_press normalization in Foreground HID dispatch.
+    let hk = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            expected_override_epoch: None,
+            target: ActionTarget::Window {
+                pid: win.pid,
+                window_id: win.window_id,
+            },
+            delivery: InputDeliveryMode::Foreground,
+            action: "hotkey".to_string(),
+            element_token: None,
+            x: None,
+            y: None,
+            text: None,
+            key: Some("f".to_string()),
+            modifiers: vec!["cmd".to_string()],
+            expected_frame_id: None,
+        })
+        .await
+        .expect("hotkey with modifiers must succeed in headless Foreground mode");
+    assert_eq!(hk.delivered_mode, InputDeliveryMode::Foreground);
+
+    let kp = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some(sid.to_string()),
+            expected_override_epoch: None,
+            target: ActionTarget::Window {
+                pid: win.pid,
+                window_id: win.window_id,
+            },
+            delivery: InputDeliveryMode::Foreground,
+            action: "key_press".to_string(),
+            element_token: None,
+            x: None,
+            y: None,
+            text: None,
+            key: Some("Return".to_string()),
+            modifiers: Vec::new(),
+            expected_frame_id: None,
+        })
+        .await
+        .expect("key_press alias must normalize cleanly");
+    assert_eq!(kp.delivered_mode, InputDeliveryMode::Foreground);
+
+    // 4. release_ephemeral_lease_without_disconnect releases the hub lease WITHOUT wiping snapshots.
+    let snap = runtime
+        .get_window_state(&WindowStateRequest {
+            session_id: sid.to_string(),
+            pid: win.pid,
+            window_id: Some(win.window_id),
+            max_depth: Some(6),
+            include_screenshot: true,
+        })
+        .expect("get_window_state");
+    assert!(snap.frame_data_url.is_some());
+    assert!(runtime.control_hub().release_ephemeral_lease_without_disconnect(sid));
+    assert!(runtime.control_hub().list_sessions().is_empty());
+    let first_token = snap
+        .tree
+        .as_ref()
+        .and_then(|t| t.element_token.as_deref())
+        .expect("root element token");
+    assert!(
+        runtime.snapshot_store().resolve_token(sid, first_token).is_ok(),
+        "ephemeral lease release must NOT wipe SnapshotStore tokens"
+    );
+}

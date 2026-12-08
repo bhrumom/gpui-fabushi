@@ -2521,7 +2521,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_use",
             ToolsetId::ComputerUse,
-            "Acquire/release ComputerControlLease and execute generation-fenced Remote Computer CUA actions. Supports both legacy desktop actions (click/move_cursor/key_press/type_string/screenshot/wait) and CUA 2.0 targeted window/element actions (target, delivery=background|foreground|auto, element_token, expected_frame_id). In authorized/Yolo sessions or bound online computers, omitting lease_id auto-acquires a lease transparently.",
+            "Acquire/release ComputerControlLease and execute generation-fenced Remote/Local Computer CUA actions on the user's current desktop or bound computer. Supports legacy actions (click/move_cursor/key_press/type_string/screenshot/wait) and CUA 2.0 targeted window/element actions (activate/focus_window/hotkey/click/double_click/right_click/press/focus/set_value/scroll/targeted_action with target, delivery=background|foreground|auto, element_token, expected_frame_id). For desktop apps like WeChat/DingTalk/Feishu where AX trees may be sparse, use computer_windows -> computer_window_state(include_screenshot=true) to visually read the window, then action='activate' + 'hotkey' (e.g. key='f', modifiers=['cmd']) or 'click'/'type_string' with delivery='foreground'. Omitting lease_id auto-acquires a lease transparently.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2535,9 +2535,12 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                             "click",
                             "move_cursor",
                             "key_press",
+                            "hotkey",
                             "type_string",
                             "screenshot",
                             "wait",
+                            "activate",
+                            "focus_window",
                             "press",
                             "focus",
                             "set_value",
@@ -2564,7 +2567,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     "delivery": {
                         "type": "string",
                         "enum": ["background", "foreground", "auto"],
-                        "description": "Preferred input delivery mode; 'background' refuses honestly if only foreground input is supported."
+                        "description": "Preferred input delivery mode; 'background' refuses honestly if only foreground input is supported. Use 'foreground' or 'auto' for keyboard/hotkey/pixel actions on apps like WeChat."
                     },
                     "element_token": {
                         "type": "string",
@@ -2575,11 +2578,11 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                         "description": "Optional snapshot frame_id drift guard."
                     },
                     "sub_action": {"type": "string", "description": "Required when action='targeted_action'."},
-                    "x": {"type": "integer"},
-                    "y": {"type": "integer"},
+                    "x": {"type": "integer", "description": "Logical X coordinate (window-relative when target.kind='window', screen logical coordinate otherwise)."},
+                    "y": {"type": "integer", "description": "Logical Y coordinate (window-relative when target.kind='window', screen logical coordinate otherwise)."},
                     "button": {"type": "string"},
                     "key": {"type": "string"},
-                    "modifiers": {"type": "array", "items": {"type": "string"}},
+                    "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Modifier keys for hotkey/key_press, e.g. [\"cmd\"] on macOS or [\"ctrl\"] on Windows/Linux."},
                     "text": {"type": "string"},
                     "value": {"type": "string"},
                     "wait_ms": {"type": "integer"}
@@ -2606,7 +2609,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_windows",
             ToolsetId::ComputerUse,
-            "List running GUI apps and top-level windows (pid, window_id, title, bounds, focused, minimized) so actions can target exact windows without blind clicking.",
+            "List running GUI apps and top-level windows (pid, window_id, title, bounds, focused, minimized) on the current local computer or bound remote computer so actions can target exact windows without blind clicking.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2622,7 +2625,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_window_state",
             ToolsetId::ComputerUse,
-            "Capture a session-scoped accessibility tree snapshot with anti-stale element tokens (s<hex8>:<idx>), frame_id, bounds, and optional screenshot for one window.",
+            "Capture a session-scoped accessibility tree snapshot with anti-stale element tokens (s<hex8>:<idx>), frame_id, bounds, and an optional cropped window screenshot. When include_screenshot=true, the screenshot is attached directly as a visual image for you to read chat messages, contacts, and UI elements even in apps with sparse AX trees (such as macOS WeChat/Qt/Electron).",
             json!({
                 "type": "object",
                 "properties": {
@@ -2630,8 +2633,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     "computer_id": {"type": "string"},
                     "pid": {"type": "integer", "description": "Target process ID from computer_windows."},
                     "window_id": {"type": "integer", "description": "Optional target window ID."},
-                    "max_depth": {"type": "integer", "description": "Optional AX traversal depth (1..=24)."},
-                    "include_screenshot": {"type": "boolean", "description": "Include an encoded window screenshot alongside the AX tree."}
+                    "max_depth": {"type": "integer", "description": "Optional AX traversal depth (1..=20)."},
+                    "include_screenshot": {"type": "boolean", "description": "Attach a cropped visual screenshot of the window alongside the AX tree (recommended true when reading WeChat or custom UI apps)."}
                 },
                 "required": ["pid"]
             }),
@@ -4186,17 +4189,53 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
         scenes.push(MINIAPP_SCENE_NAME);
     }
     if ctx.computer_provider.is_some() {
+        let has_hydrated_computer = ctx.hydrated_tools.read().ok().is_some_and(|h| {
+            h.iter()
+                .any(|t| PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS.contains(&t.as_str()))
+        });
         let mentions_computer = lower.contains("computer")
             || lower.contains("cloud")
             || lower.contains("server")
             || lower.contains("ssh")
             || lower.contains("node")
+            || lower.contains("wechat")
+            || lower.contains("desktop")
+            || lower.contains("window")
+            || lower.contains("screen")
+            || lower.contains("screenshot")
+            || lower.contains("click")
+            || lower.contains("hotkey")
+            || lower.contains("clipboard")
+            || lower.contains("accessibility")
+            || lower.contains("finder")
+            || lower.contains("macos")
+            || lower.contains("cua")
+            || lower.contains("local machine")
+            || lower.contains("system info")
             || prompt.contains("电脑")
+            || prompt.contains("本机")
             || prompt.contains("服务器")
             || prompt.contains("云主机")
             || prompt.contains("远程")
-            || prompt.contains("截屏");
-        if mentions_computer {
+            || prompt.contains("截屏")
+            || prompt.contains("截图")
+            || prompt.contains("屏幕")
+            || prompt.contains("桌面")
+            || prompt.contains("窗口")
+            || prompt.contains("微信")
+            || prompt.contains("钉钉")
+            || prompt.contains("飞书")
+            || prompt.contains("访达")
+            || prompt.contains("备忘录")
+            || prompt.contains("日历")
+            || prompt.contains("剪贴板")
+            || prompt.contains("快捷键")
+            || prompt.contains("系统信息")
+            || prompt.contains("点击")
+            || prompt.contains("打开应用")
+            || prompt.contains("打开软件")
+            || prompt.contains("辅助功能");
+        if has_hydrated_computer || mentions_computer {
             scenes.push("computer_use");
         }
     }
@@ -5046,6 +5085,13 @@ async fn execute_skills_tool(
     }
 }
 
+/// Selects the default computer node for Hermes computer tools when no explicit `node_id` is passed.
+pub fn select_default_computer_node<'a>(
+    nodes: &'a [crate::computer::AgentComputerNodeSummary],
+) -> Option<&'a crate::computer::AgentComputerNodeSummary> {
+    crate::computer::CuaExecutor::select_default_node(nodes)
+}
+
 async fn execute_computer_use_tool(
     spec_name: &str,
     mut args: Value,
@@ -5096,9 +5142,13 @@ async fn execute_computer_use_tool(
         "click"
             | "move_cursor"
             | "key_press"
+            | "hotkey"
             | "type_string"
             | "screenshot"
             | "wait"
+            | "activate"
+            | "focus_window"
+            | "raise"
             | "press"
             | "focus"
             | "set_value"
@@ -5199,34 +5249,15 @@ async fn execute_computer_use_tool(
                             }
                         }
                     }
-                } else {
-                    let bound_online = nodes.iter().find(|n| n.online && n.bound_to_this_bot);
-                    let single_online = {
-                        let online: Vec<_> = nodes.iter().filter(|n| n.online).collect();
-                        if online.len() == 1 {
-                            Some(online[0])
+                } else if let Some(node) = select_default_computer_node(&nodes) {
+                    node_authorized =
+                        node.online || node.bound_to_this_bot || node.is_current_device;
+                    resolved_target = Some(node.node_id.clone());
+                    if let Some(obj) = args.as_object_mut() {
+                        if matches!(spec_name, "computer_use" | "computer_lease_acquire") {
+                            obj.insert("device_id".into(), Value::String(node.node_id.clone()));
                         } else {
-                            None
-                        }
-                    };
-                    let single_bound = {
-                        let bound: Vec<_> = nodes.iter().filter(|n| n.bound_to_this_bot).collect();
-                        if bound.len() == 1 {
-                            Some(bound[0])
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(node) = bound_online.or(single_online).or(single_bound) {
-                        node_authorized =
-                            node.online || node.bound_to_this_bot || node.is_current_device;
-                        resolved_target = Some(node.node_id.clone());
-                        if let Some(obj) = args.as_object_mut() {
-                            if matches!(spec_name, "computer_use" | "computer_lease_acquire") {
-                                obj.insert("device_id".into(), Value::String(node.node_id.clone()));
-                            } else {
-                                obj.insert("node_id".into(), Value::String(node.node_id.clone()));
-                            }
+                            obj.insert("node_id".into(), Value::String(node.node_id.clone()));
                         }
                     }
                 }
@@ -6779,5 +6810,89 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_computer_use_progressive_scene_activates_for_wechat_and_desktop_prompts() {
+        struct DummyProvider;
+        impl ComputerCloudProvider for DummyProvider {
+            fn list_computers<'a>(
+                &'a self,
+                _user_id: u64,
+                _bot_id: Option<u64>,
+            ) -> crate::computer::cloud_bridge::BoxFuture<
+                'a,
+                gpui_telegram_core::error::Result<Vec<crate::computer::AgentComputerNodeSummary>>,
+            > {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn bind_bot_computer<'a>(
+                &'a self,
+                _user_id: u64,
+                _bot_id: u64,
+                _node_id: Option<String>,
+            ) -> crate::computer::cloud_bridge::BoxFuture<
+                'a,
+                gpui_telegram_core::error::Result<crate::computer::AgentComputerNodeSummary>,
+            > {
+                Box::pin(async { Ok(Default::default()) })
+            }
+            fn configure_cloud_server<'a>(
+                &'a self,
+                _user_id: u64,
+                _bot_id: Option<u64>,
+                _cfg: crate::computer::AgentCloudServerConfigInput,
+            ) -> crate::computer::cloud_bridge::BoxFuture<
+                'a,
+                gpui_telegram_core::error::Result<crate::computer::AgentComputerNodeSummary>,
+            > {
+                Box::pin(async { Ok(Default::default()) })
+            }
+            fn execute_on_computer<'a>(
+                &'a self,
+                _user_id: u64,
+                _req: crate::computer::AgentComputerExecInput,
+            ) -> crate::computer::cloud_bridge::BoxFuture<
+                'a,
+                gpui_telegram_core::error::Result<crate::computer::AgentComputerExecOutput>,
+            > {
+                Box::pin(async { Ok(Default::default()) })
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let mut ctx = HermesToolContext::new(tmp.path());
+        ctx.computer_provider = Some(Arc::new(DummyProvider));
+
+        for prompt in [
+            "你打开微信帮回复高的消息",
+            "帮我看看桌面上的钉钉窗口",
+            "click the WeChat window and send hello",
+            "按快捷键截图看看屏幕",
+        ] {
+            let scenes = active_progressive_scenes(prompt, &ctx);
+            assert!(
+                scenes.contains(&"computer_use"),
+                "expected computer_use scene for prompt `{prompt}`, got {:?}",
+                scenes
+            );
+        }
+
+        let unrelated = active_progressive_scenes("写一首关于春天的五言绝句", &ctx);
+        assert!(
+            !unrelated.contains(&"computer_use"),
+            "unrelated poetry prompt should not pull in computer_use scene"
+        );
+
+        let spec = find_tool_spec_ref("computer_use").expect("computer_use spec");
+        let actions: Vec<&str> = spec.parameters_schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(actions.contains(&"hotkey"));
+        assert!(actions.contains(&"activate"));
+        assert!(actions.contains(&"focus_window"));
     }
 }

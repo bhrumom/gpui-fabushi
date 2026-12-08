@@ -791,7 +791,144 @@ pub async fn execute_approved_local_computer_command_once(
         return None;
     }
     let _guard = try_claim_local_command_execution(&cmd.command_id)?;
-    Some(execute_local_computer_op(&cmd.node_id, &cmd.command_id, &cmd.operation).await)
+    let caller = if cmd.caller_label.trim().is_empty() {
+        "Fabushi Bot".to_string()
+    } else {
+        cmd.caller_label.clone()
+    };
+    Some(
+        execute_local_computer_op_with_ai_lease(
+            &cmd.node_id,
+            &cmd.command_id,
+            &caller,
+            &cmd.operation,
+        )
+        .await,
+    )
+}
+
+/// Executes a local computer operation on behalf of an authorized local/approved AI bot,
+/// automatically acquiring an ephemeral `AiMcp` control lease in `RemoteControlHub` for
+/// `TargetedAction` operations (still strictly respecting human desktop control priority
+/// and `USER_OVERRIDE_EPOCH` Kill-Switch preemption).
+pub async fn execute_local_computer_op_with_ai_lease(
+    node_id: &str,
+    command_id: &str,
+    caller_label: &str,
+    op: &RemoteComputerOp,
+) -> RemoteComputerCommandResult {
+    struct EphemeralAiLeaseGuard {
+        hub: Arc<RemoteControlHub>,
+        session_id: String,
+    }
+    impl Drop for EphemeralAiLeaseGuard {
+        fn drop(&mut self) {
+            self.hub
+                .release_ephemeral_lease_without_disconnect(&self.session_id);
+        }
+    }
+
+    let engine = shared_remote_engine();
+    engine.poll_kill_switch_events();
+
+    let mut ephemeral_guard: Option<EphemeralAiLeaseGuard> = None;
+    let mut patched_op: Option<RemoteComputerOp> = None;
+
+    if let RemoteComputerOp::TargetedAction { session_id, .. } = op {
+        if !engine.is_remote_control_enabled() || engine.is_kill_switch_engaged() {
+            return RemoteComputerCommandResult {
+                command_id: command_id.to_string(),
+                node_id: node_id.to_string(),
+                ok: false,
+                exit_code: 499,
+                stdout: String::new(),
+                stderr: format!(
+                    "preempted: remote control halted by local user kill switch (override_epoch={})",
+                    engine.hub.override_epoch()
+                ),
+                entries: Vec::new(),
+                frame_data_url: None,
+                executed_by: format!("local-host:{}", detect_local_hostname()),
+                duration_ms: 0,
+            };
+        }
+
+        let effective_sid = session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+
+        if engine.hub.get_session(&effective_sid).is_none() {
+            use gpui_telegram_proto::remote_control_contracts::{
+                RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
+            };
+            use gpui_telegram_proto::tailnet_contracts::TailnetRelayMode;
+
+            let dto = RemoteSessionDto {
+                session_id: effective_sid.clone(),
+                controller_kind: RemoteControllerKind::AiMcp,
+                controller_name: if caller_label.trim().is_empty() {
+                    "Fabushi AI".to_string()
+                } else {
+                    caller_label.trim().to_string()
+                },
+                controller_platform: std::env::consts::OS.to_string(),
+                controller_id: format!("local-ai:{command_id}"),
+                target_node_id: node_id.to_string(),
+                target_device_id: node_id.to_string(),
+                mode: RemoteControlMode::AiControl,
+                started_at_ms: 0,
+                last_activity_ms: 0,
+                active_tool: Some("computer_use".to_string()),
+                relay_mode: TailnetRelayMode::DirectUdp,
+                rtt_ms: Some(1),
+                fps: None,
+                bitrate_kbps: None,
+                packet_loss_pct: None,
+                codec: None,
+                consent_status: Some("authorized".to_string()),
+                permissions: None,
+            };
+            // `allow_preempt_ai = false`: NEVER evicts an active human Desktop session.
+            if let Err(err) = engine.hub.acquire_exclusive_lease(dto, false) {
+                return RemoteComputerCommandResult {
+                    command_id: command_id.to_string(),
+                    node_id: node_id.to_string(),
+                    ok: false,
+                    exit_code: 499,
+                    stdout: String::new(),
+                    stderr: format!("preempted: {err}"),
+                    entries: Vec::new(),
+                    frame_data_url: None,
+                    executed_by: format!("local-host:{}", detect_local_hostname()),
+                    duration_ms: 0,
+                };
+            }
+            ephemeral_guard = Some(EphemeralAiLeaseGuard {
+                hub: Arc::clone(&engine.hub),
+                session_id: effective_sid.clone(),
+            });
+        }
+
+        if session_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            let mut cloned = op.clone();
+            if let RemoteComputerOp::TargetedAction {
+                session_id: ref mut slot,
+                ..
+            } = cloned
+            {
+                *slot = Some(effective_sid);
+            }
+            patched_op = Some(cloned);
+        }
+    }
+
+    let op_ref = patched_op.as_ref().unwrap_or(op);
+    let res = execute_local_computer_op(node_id, command_id, op_ref).await;
+    drop(ephemeral_guard);
+    res
 }
 
 /// Executes a `RemoteComputerOp` directly on the local host machine via `fabushi_remote_engine`.
@@ -1062,22 +1199,53 @@ pub async fn execute_local_computer_op(
             let display_idx = engine.display_privacy.active_display_index();
             let capture = Arc::clone(&engine.capture);
             let capture_res = tokio::task::spawn_blocking(move || {
-                capture.capture_screen(display_idx, CaptureFormat::Png)
+                let displays = capture.list_displays().unwrap_or_default();
+                let disp = displays
+                    .iter()
+                    .find(|d| d.display_id == display_idx)
+                    .or_else(|| displays.first())
+                    .cloned();
+                let frame = capture.capture_screen_scaled(
+                    display_idx,
+                    CaptureFormat::Jpeg { quality: 84 },
+                    Some(1600),
+                    Some(1000),
+                )?;
+                Ok::<_, RemoteEngineError>((frame, disp))
             })
             .await;
 
             match capture_res {
-                Ok(Ok(frame))
+                Ok(Ok((frame, disp)))
                     if frame.data.len() > 8
                         && (frame.data.starts_with(b"\x89PNG\r\n\x1a\n")
                             || frame.data.starts_with(b"\xff\xd8\xff")) =>
                 {
                     result.ok = true;
                     result.exit_code = 0;
-                    result.stdout = format!(
-                        "Captured screen frame ({}x{}, {})",
-                        frame.width, frame.height, frame.mime_type
-                    );
+                    let (logical_w, logical_h, origin_x, origin_y, scale_x100) = match disp {
+                        Some(d) => {
+                            let (lw, lh) = effective_logical_dimensions(&d);
+                            (lw, lh, d.origin_x, d.origin_y, d.scale_factor_x100.max(100))
+                        }
+                        None => (frame.width, frame.height, 0, 0, 100),
+                    };
+                    result.stdout = serde_json::json!({
+                        "summary": format!(
+                            "Captured screen frame ({}x{}, {}, logical={}x{}, origin=({}, {}))",
+                            frame.width, frame.height, frame.mime_type, logical_w, logical_h, origin_x, origin_y
+                        ),
+                        "display_id": frame.display_id,
+                        "image_width": frame.width,
+                        "image_height": frame.height,
+                        "logical_width": logical_w,
+                        "logical_height": logical_h,
+                        "origin_x": origin_x,
+                        "origin_y": origin_y,
+                        "scale_factor_x100": scale_x100,
+                        "mime_type": frame.mime_type,
+                    })
+                    .to_string();
                     result.frame_data_url = Some(frame.to_data_url());
                 }
                 Ok(Ok(_)) => {
@@ -3944,5 +4112,179 @@ mod tests {
             duplicate_res.is_none(),
             "duplicate execution of same command_id must be deduplicated"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_local_computer_op_with_ai_lease_preserves_snapshots_and_respects_human_and_kill_switch() {
+        use gpui_telegram_proto::computer_contracts::{ActionTarget, InputDeliveryMode};
+        use gpui_telegram_proto::remote_control_contracts::{
+            RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
+        };
+
+        let _guard = test_engine_guard();
+        fabushi_remote_engine::accessibility::reset_headless_fixture_state();
+        let engine = shared_remote_engine();
+        engine.reset_kill_switch();
+
+        // 1. CaptureScreen returns structured logical-display JSON metadata + valid JPEG data URL.
+        let cap = execute_local_computer_op_with_ai_lease(
+            "local:1:dev",
+            "cmd-cap-meta",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::CaptureScreen,
+        )
+        .await;
+        assert!(cap.ok, "CaptureScreen failed: {}", cap.stderr);
+        let cap_meta: serde_json::Value =
+            serde_json::from_str(&cap.stdout).expect("CaptureScreen stdout must be JSON");
+        assert!(cap_meta.get("logical_width").and_then(|v| v.as_u64()).unwrap_or(0) > 0);
+        assert!(cap_meta.get("image_width").and_then(|v| v.as_u64()).unwrap_or(0) > 0);
+        assert!(cap
+            .frame_data_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")));
+
+        // 2. Discover headless window & take snapshot under caller session "agent-cua-sess".
+        let wins_res = execute_local_computer_op_with_ai_lease(
+            "local:1:dev",
+            "cmd-ai-wins",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::ListWindows { pid: None },
+        )
+        .await;
+        assert!(wins_res.ok);
+        let wins: Vec<WindowInfoDto> = serde_json::from_str(&wins_res.stdout).unwrap();
+        let win = &wins[0];
+
+        let sess = "agent-cua-sess".to_string();
+        let snap_res = execute_local_computer_op_with_ai_lease(
+            "local:1:dev",
+            "cmd-ai-snap",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::GetWindowState {
+                session_id: Some(sess.clone()),
+                pid: win.pid,
+                window_id: Some(win.window_id),
+                max_depth: Some(6),
+                include_screenshot: Some(true),
+            },
+        )
+        .await;
+        assert!(snap_res.ok, "GetWindowState failed: {}", snap_res.stderr);
+        let snap: WindowStateSnapshotDto = serde_json::from_str(&snap_res.stdout).unwrap();
+        let tree = snap.tree.expect("snapshot tree");
+        let text_field_token = tree
+            .children
+            .iter()
+            .find(|c| c.role == "AXTextField")
+            .and_then(|c| c.element_token.clone())
+            .expect("AXTextField token");
+
+        // 3. Two consecutive TargetedActions WITHOUT pre-registering a hub session MUST both
+        //    succeed — proving ephemeral AI lease acquires cleanly AND does not wipe SnapshotStore!
+        for (idx, val) in ["first-step", "second-step"].iter().enumerate() {
+            let act = execute_local_computer_op_with_ai_lease(
+                "local:1:dev",
+                &format!("cmd-ai-act-{idx}"),
+                "Desktop Local Fabushi Bot #1",
+                &RemoteComputerOp::TargetedAction {
+                    session_id: Some(sess.clone()),
+                    target: ActionTarget::Window {
+                        pid: win.pid,
+                        window_id: win.window_id,
+                    },
+                    delivery: InputDeliveryMode::Background,
+                    action: "set_value".to_string(),
+                    element_token: Some(text_field_token.clone()),
+                    x: None,
+                    y: None,
+                    text: Some((*val).to_string()),
+                    key: None,
+                    modifiers: Vec::new(),
+                    expected_frame_id: Some(snap.frame_id),
+                },
+            )
+            .await;
+            assert!(
+                act.ok,
+                "TargetedAction #{idx} with ephemeral AI lease failed: {}",
+                act.stderr
+            );
+        }
+
+        // 4. While a human Desktop session holds the exclusive lease, AI ephemeral lease MUST NOT evict it (499).
+        let human_sid = format!("human-desktop-{}", uuid::Uuid::new_v4().simple());
+        engine
+            .hub
+            .acquire_exclusive_lease(
+                RemoteSessionDto {
+                    session_id: human_sid.clone(),
+                    controller_kind: RemoteControllerKind::OwnDevice,
+                    controller_name: "Human Operator".to_string(),
+                    controller_platform: "macos".to_string(),
+                    controller_id: "human-1".to_string(),
+                    target_node_id: "local:1:dev".to_string(),
+                    target_device_id: "dev".to_string(),
+                    mode: RemoteControlMode::Desktop,
+                    ..Default::default()
+                },
+                true,
+            )
+            .expect("human lease");
+        let blocked_by_human = execute_local_computer_op_with_ai_lease(
+            "local:1:dev",
+            "cmd-ai-blocked-human",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::TargetedAction {
+                session_id: Some(sess.clone()),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                delivery: InputDeliveryMode::Background,
+                action: "press".to_string(),
+                element_token: Some(text_field_token.clone()),
+                x: None,
+                y: None,
+                text: None,
+                key: None,
+                modifiers: Vec::new(),
+                expected_frame_id: None,
+            },
+        )
+        .await;
+        assert!(!blocked_by_human.ok);
+        assert_eq!(blocked_by_human.exit_code, 499);
+        engine.hub.disconnect_session(&human_sid);
+
+        // 5. When Kill-Switch is engaged, AI ephemeral lease MUST immediately fail closed (499).
+        engine.hub.disconnect_all();
+        let blocked_by_ks = execute_local_computer_op_with_ai_lease(
+            "local:1:dev",
+            "cmd-ai-blocked-ks",
+            "Desktop Local Fabushi Bot #1",
+            &RemoteComputerOp::TargetedAction {
+                session_id: Some(sess),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                delivery: InputDeliveryMode::Background,
+                action: "press".to_string(),
+                element_token: Some(text_field_token),
+                x: None,
+                y: None,
+                text: None,
+                key: None,
+                modifiers: Vec::new(),
+                expected_frame_id: None,
+            },
+        )
+        .await;
+        assert!(!blocked_by_ks.ok);
+        assert_eq!(blocked_by_ks.exit_code, 499);
+
+        engine.poll_kill_switch_events();
+        engine.reset_kill_switch();
     }
 }

@@ -4030,6 +4030,104 @@ fn apply_focus_prefix_to_compacted_messages(
     messages
 }
 
+const COMPUTER_SCREENSHOT_OBSERVATION_MARKER: &str = "[COMPUTER_SCREENSHOT_OBSERVATION]";
+const MAX_TOOL_VISION_BASE64_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn parse_image_data_url_attachment(
+    data_url: &str,
+    filename: Option<String>,
+) -> Option<ProviderImageAttachment> {
+    let trimmed = data_url.trim();
+    let rest = trimmed.strip_prefix("data:")?;
+    let (meta, b64_raw) = rest.split_once(";base64,")?;
+    let mime_norm = match meta.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/png" => "image/png",
+        "image/webp" => "image/webp",
+        "image/gif" => "image/gif",
+        _ => return None,
+    };
+    let clean_b64: String = b64_raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean_b64.len() < 16 || clean_b64.len() > MAX_TOOL_VISION_BASE64_BYTES {
+        return None;
+    }
+    Some(ProviderImageAttachment {
+        mime_type: mime_norm.to_string(),
+        data_base64: clean_b64,
+        filename,
+    })
+}
+
+pub(crate) fn extract_tool_result_vision_image(
+    tool_name: &str,
+    structured: Option<&Value>,
+) -> Option<(String, ProviderImageAttachment)> {
+    let val = structured?;
+    let data_url = val
+        .get("frame_data_url")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            val.get("snapshot")
+                .and_then(|s| s.get("frame_data_url"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            val.get("verification")
+                .and_then(|s| s.get("frame_data_url"))
+                .and_then(Value::as_str)
+        })?;
+    let ext = if data_url.starts_with("data:image/png") {
+        "png"
+    } else if data_url.starts_with("data:image/webp") {
+        "webp"
+    } else {
+        "jpg"
+    };
+    let attachment =
+        parse_image_data_url_attachment(data_url, Some(format!("{tool_name}_screenshot.{ext}")))?;
+
+    let mut meta_parts = Vec::new();
+    if let Some(snap) = val.get("snapshot").and_then(Value::as_object) {
+        if let Some(pid) = snap.get("pid").and_then(Value::as_u64) {
+            meta_parts.push(format!("pid={pid}"));
+        }
+        if let Some(wid) = snap.get("window_id").and_then(Value::as_u64) {
+            meta_parts.push(format!("window_id={wid}"));
+        }
+        if let Some(title) = snap
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            meta_parts.push(format!("title={title:?}"));
+        }
+        if let Some(bounds) = snap.get("bounds").and_then(Value::as_array) {
+            if bounds.len() == 4 {
+                meta_parts.push(format!(
+                    "window_bounds=[{},{},{},{}]",
+                    bounds[0], bounds[1], bounds[2], bounds[3]
+                ));
+            }
+        }
+        if let Some(fid) = snap.get("frame_id").and_then(Value::as_u64) {
+            meta_parts.push(format!("frame_id={fid}"));
+        }
+    } else if let Some(stdout) = val.get("stdout").and_then(Value::as_str) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(stdout) {
+            if let Some(summary) = parsed.get("summary").and_then(Value::as_str) {
+                meta_parts.push(summary.to_string());
+            }
+        }
+    }
+
+    let caption = if meta_parts.is_empty() {
+        format!("- Screenshot from `{tool_name}`")
+    } else {
+        format!("- Screenshot from `{tool_name}` ({})", meta_parts.join(", "))
+    };
+    Some((caption, attachment))
+}
+
 fn reattach_turn_images(
     llm_messages: &mut [ProviderChatMessage],
     images: &[ProviderImageAttachment],
@@ -4037,11 +4135,12 @@ fn reattach_turn_images(
     if images.is_empty() {
         return;
     }
-    if let Some(last_user) = llm_messages
-        .iter_mut()
-        .rev()
-        .find(|m| m.role == ProviderMessageRole::User)
-    {
+    if let Some(last_user) = llm_messages.iter_mut().rev().find(|m| {
+        m.role == ProviderMessageRole::User
+            && !m
+                .content
+                .starts_with(COMPUTER_SCREENSHOT_OBSERVATION_MARKER)
+    }) {
         last_user.images = images.to_vec();
     }
 }
@@ -8371,6 +8470,7 @@ impl HermesEngine {
             let mut short_circuit_after_batch = false;
             let mut suspended_spec: Option<TurnSuspendSpec> = None;
             let mut deferred_trusted_host_facts: Vec<String> = Vec::new();
+            let mut deferred_tool_images: Vec<(String, ProviderImageAttachment)> = Vec::new();
             let mut call_idx = 0usize;
             while call_idx < normalized_calls.len() {
                 if cancel_flag.load(Ordering::SeqCst) {
@@ -8905,6 +9005,19 @@ impl HermesEngine {
                         }
                     }
 
+                    // Collect visual screenshots returned by computer/CUA tools so multimodal
+                    // models directly SEE the captured window/screen (critical for Qt/WeChat/custom UIs).
+                    if result.success {
+                        if let Some(img_item) =
+                            extract_tool_result_vision_image(&tc.name, result.structured.as_ref())
+                        {
+                            deferred_tool_images.push(img_item);
+                            if deferred_tool_images.len() > 2 {
+                                deferred_tool_images.remove(0);
+                            }
+                        }
+                    }
+
                     if let Some(spec) = result.suspend_turn {
                         suspended_spec = Some(spec);
                         short_circuit_after_batch = true;
@@ -8944,6 +9057,45 @@ impl HermesEngine {
                     name: None,
                     cache_control: None,
                     images: Vec::new(),
+                    audio: Vec::new(),
+                    phase: None,
+                });
+            }
+
+            // Inject tool-captured screenshots as a multimodal `role="user"` observation message
+            // right after the contiguous tool_result block (universally supported by OpenAI
+            // ChatCompletions, CodexResponses, Anthropic Messages, and Gemini), while pruning
+            // older synthetic screenshot payloads to keep multi-step CUA loops lean.
+            if !deferred_tool_images.is_empty() && !short_circuit_after_batch {
+                for prev in llm_messages.iter_mut() {
+                    if prev.role == ProviderMessageRole::User
+                        && prev
+                            .content
+                            .starts_with(COMPUTER_SCREENSHOT_OBSERVATION_MARKER)
+                        && !prev.images.is_empty()
+                    {
+                        prev.images.clear();
+                    }
+                }
+                let mut captions = Vec::with_capacity(deferred_tool_images.len());
+                let mut images = Vec::with_capacity(deferred_tool_images.len());
+                for (caption, img) in deferred_tool_images {
+                    captions.push(caption);
+                    images.push(img);
+                }
+                let obs_text = format!(
+                    "{COMPUTER_SCREENSHOT_OBSERVATION_MARKER}\n{}\nInspect the attached image(s) directly to read on-screen text, contacts, and messages. When clicking window coordinates, use logical pixels relative to window_bounds origin (or logical display coordinates for full-screen captures).",
+                    captions.join("\n")
+                );
+                llm_messages.push(ProviderChatMessage {
+                    role: ProviderMessageRole::User,
+                    content: obs_text,
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    name: None,
+                    cache_control: None,
+                    images,
                     audio: Vec::new(),
                     phase: None,
                 });
@@ -11441,5 +11593,83 @@ mod tests {
         assert_ne!(sig2, sig3);
         assert!(!specs3.iter().any(|s| s.name == "kanban_list_boards"));
         assert!(!tools3.iter().any(|t| t.name == "kanban_list_boards"));
+    }
+
+    #[test]
+    fn test_extract_tool_result_vision_image_and_reattach_skips_synthetic_observations() {
+        let jpeg_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgK";
+        let data_url = format!("data:image/jpeg;base64,{jpeg_b64}");
+
+        let window_structured = json!({
+            "snapshot": {
+                "pid": 9001,
+                "window_id": 42,
+                "title": "WeChat",
+                "bounds": [120, 80, 960, 720],
+                "frame_id": 11,
+                "frame_data_url": data_url,
+            },
+            "frame_data_url": data_url,
+        });
+        let (caption, att) =
+            extract_tool_result_vision_image("computer_window_state", Some(&window_structured))
+                .expect("must extract multimodal image from window snapshot");
+        assert_eq!(att.mime_type, "image/jpeg");
+        assert_eq!(att.data_base64, jpeg_b64);
+        assert!(caption.contains("pid=9001"));
+        assert!(caption.contains("window_id=42"));
+        assert!(caption.contains("window_bounds=[120,80,960,720]"));
+        assert!(caption.contains("frame_id=11"));
+
+        let screen_structured = json!({
+            "stdout": json!({
+                "summary": "Captured primary display (1512x982 logical, image 1512x982)"
+            }).to_string(),
+            "frame_data_url": data_url,
+        });
+        let (screen_cap, screen_att) =
+            extract_tool_result_vision_image("computer_screen", Some(&screen_structured))
+                .expect("must extract multimodal image from computer_screen");
+        assert_eq!(screen_att.mime_type, "image/jpeg");
+        assert!(screen_cap.contains("1512x982 logical"));
+
+        // reattach_turn_images MUST attach user turn images to the real user message,
+        // NOT overwrite the synthetic [COMPUTER_SCREENSHOT_OBSERVATION] message.
+        let mut msgs = vec![
+            ProviderChatMessage {
+                role: ProviderMessageRole::User,
+                content: "你打开微信帮回复高的消息".to_string(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
+                cache_control: None,
+                images: Vec::new(),
+                audio: Vec::new(),
+                phase: None,
+            },
+            ProviderChatMessage {
+                role: ProviderMessageRole::User,
+                content: format!("{COMPUTER_SCREENSHOT_OBSERVATION_MARKER}\n{caption}"),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
+                cache_control: None,
+                images: vec![att.clone()],
+                audio: Vec::new(),
+                phase: None,
+            },
+        ];
+        let user_img = ProviderImageAttachment {
+            mime_type: "image/png".to_string(),
+            data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB".to_string(),
+            filename: Some("user_upload.png".to_string()),
+        };
+        reattach_turn_images(&mut msgs, &[user_img.clone()]);
+        assert_eq!(msgs[0].images.len(), 1);
+        assert_eq!(msgs[0].images[0].filename.as_deref(), Some("user_upload.png"));
+        assert_eq!(msgs[1].images.len(), 1);
+        assert_eq!(msgs[1].images[0].mime_type, "image/jpeg");
     }
 }

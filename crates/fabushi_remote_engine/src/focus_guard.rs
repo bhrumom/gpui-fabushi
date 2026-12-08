@@ -321,6 +321,11 @@ impl FocusGuard {
         self.controller.supports_focus_restore()
     }
 
+    /// Explicitly activates / raises `pid` as the frontmost application when supported.
+    pub fn activate_pid(&self, pid: u32) -> EngineResult<()> {
+        self.controller.activate_pid(pid)
+    }
+
     /// Executes an async mutation targeting `target_pid` and restores prior focus if `target_pid`
     /// reflexively stole frontmost focus from a different PID.
     pub async fn guard_async<F, Fut, T>(

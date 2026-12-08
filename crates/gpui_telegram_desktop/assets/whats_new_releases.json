@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.26.1",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.26.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "打通本机桌面电脑控制开箱即用体验：修复当本机与免费云沙盒同时在线时未显式绑定电脑的 Bot 误报「电脑控制接口未连接」的问题，默认按「已绑定在线节点 → 当前桌面本机 → 唯一在线本地设备」自动解析目标节点；服务端未绑定 Bot 在执行 GUI/CUA 桌面操作时亦优先路由至在线本地设备。",
+            "补齐微信、钉钉、飞书等桌面应用的工具渐进激活与操作动作：在自然语言提到微信、桌面、窗口、截图、快捷键等指令时自动激活电脑控制工具集，新增 `activate` / `focus_window` / `hotkey` 窗口前置激活与快捷键动作，并在执行前台点击或键鼠操作前自动将目标应用窗口置顶聚焦。",
+            "修复本机桌面 CUA 2.0 操控权限租约闭环：桌面端本地直连执行与已审批远程命令现在会自动申请受控的临时 AI 操控租约，既在执行期间严格遵守紧急急停（Kill-Switch）与人工接管独占权（绝不驱逐人工会话），又在释放租约时保留跨步骤元素快照令牌，不再触发 `499 / preempted`。",
+            "上线端到端多模态视觉截图闭环：工具返回的窗口裁剪图与全屏缩放 JPEG 截图现已自动注入多模态模型观察消息（兼容全协议模型），并从纯文本工具输出中剥离冗余 Base64 数据以节省上下文；同时升级 macOS 辅助功能树遍历（节点上限提升至 1024、折叠 Qt/Cocoa 空布局容器、兼容 `AXVisibleChildren`/`AXRows`），大幅增强微信等自绘界面应用的视觉识别与可控性。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Enabled out-of-the-box local desktop computer control: fixed unbound Bots reporting \"computer control backend unavailable\" whenever both the current desktop and the free Cloud Sandbox are online, introducing deterministic default node resolution (bound online -> current desktop -> unique online local device) and preferring online local devices for desktop GUI/CUA ops on server-hosted Bots.",
+            "Expanded progressive tool activation and desktop control actions for WeChat, DingTalk, Feishu, and native desktop apps: prompts referencing desktop apps, windows, screenshots, or shortcuts now immediately hydrate computer-use tools, adding `activate` / `focus_window` / `hotkey` actions and automatic target-window activation prior to foreground HID input.",
+            "Fixed local CUA 2.0 execution leasing: desktop local fast-path and approved remote commands now acquire ephemeral AI control leases automatically—strictly respecting the emergency Kill-Switch and never evicting active human sessions—while releasing leases without wiping cross-step element snapshot tokens.",
+            "Delivered an end-to-end multimodal screenshot vision pipeline for Computer Use: cropped window captures and scaled JPEG screen captures are automatically attached as multimodal visual observations across all model protocols while stripping raw base64 bloat from text outputs; upgraded macOS Accessibility traversal (1,024-node budget, collapsible empty Qt/Cocoa layout wrappers, `AXVisibleChildren`/`AXRows` fallback) so Bots can visually read and operate custom-rendered apps such as WeChat."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.26.0",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.26.0",

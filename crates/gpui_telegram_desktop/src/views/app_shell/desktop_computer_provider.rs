@@ -12,7 +12,7 @@ use gpui_telegram_agent::computer::{
     AgentComputerNodeSummary, ComputerCloudProvider,
 };
 use gpui_telegram_client::TelegramClient;
-use gpui_telegram_client::net::api_computers::execute_local_computer_op;
+use gpui_telegram_client::net::api_computers::execute_local_computer_op_with_ai_lease;
 use gpui_telegram_core::error::{Result as CoreResult, TelegramError};
 use gpui_telegram_proto::computer_contracts::{
     ActionTarget, CloudAuthMethod, ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy,
@@ -546,11 +546,22 @@ impl ComputerCloudProvider for DesktopComputerCloudProvider {
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
 
+            let caller_label = req
+                .caller_bot_id
+                .map(|bid| format!("Desktop Local Fabushi Bot #{bid}"))
+                .unwrap_or_else(|| format!("Desktop Device {local_dev_id}"));
+
             // Fast-path when explicitly targeting local device even without a network round-trip.
             if let Some(ref target) = explicit_node {
                 if is_local_device_target(target, &local_dev_id, None) {
                     let cmd_id = format!("local_desktop_cmd_{}", Uuid::new_v4().simple());
-                    let res = execute_local_computer_op(target, &cmd_id, &remote_op).await;
+                    let res = execute_local_computer_op_with_ai_lease(
+                        target,
+                        &cmd_id,
+                        &caller_label,
+                        &remote_op,
+                    )
+                    .await;
                     return Ok(AgentComputerExecOutput {
                         node_id: res.node_id,
                         ok: res.ok,
@@ -628,7 +639,13 @@ impl ComputerCloudProvider for DesktopComputerCloudProvider {
                 .find(|n| n.node_id.eq_ignore_ascii_case(&resolved_node_id));
             if is_local_device_target(&resolved_node_id, &local_dev_id, matched_dto) {
                 let cmd_id = format!("local_desktop_cmd_{}", Uuid::new_v4().simple());
-                let res = execute_local_computer_op(&resolved_node_id, &cmd_id, &remote_op).await;
+                let res = execute_local_computer_op_with_ai_lease(
+                    &resolved_node_id,
+                    &cmd_id,
+                    &caller_label,
+                    &remote_op,
+                )
+                .await;
                 return Ok(AgentComputerExecOutput {
                     node_id: res.node_id,
                     ok: res.ok,
@@ -642,10 +659,6 @@ impl ComputerCloudProvider for DesktopComputerCloudProvider {
             }
 
             let token = self.require_session_token()?;
-            let caller_label = req
-                .caller_bot_id
-                .map(|bid| format!("Desktop Local Fabushi Bot #{bid}"))
-                .unwrap_or_else(|| format!("Desktop Device {local_dev_id}"));
             let cmd_req = RemoteComputerCommandRequest {
                 node_id: resolved_node_id,
                 caller_device_id: (!local_dev_id.trim().is_empty()).then_some(local_dev_id),

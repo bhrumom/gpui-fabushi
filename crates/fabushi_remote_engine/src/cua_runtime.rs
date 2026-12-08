@@ -238,9 +238,30 @@ impl FabushiCuaRuntime {
                         .and_then(|w| w.display_id)
                 })
                 .unwrap_or(0);
-            let frame = self
-                .capture
-                .capture_screen(display_id, CaptureFormat::Jpeg { quality: 80 })?;
+            let frame = if snapshot.bounds[2] > 0 && snapshot.bounds[3] > 0 {
+                self.capture
+                    .capture_window_region(
+                        display_id,
+                        snapshot.bounds,
+                        Some(1280),
+                        CaptureFormat::Jpeg { quality: 82 },
+                    )
+                    .or_else(|_| {
+                        self.capture.capture_screen_scaled(
+                            display_id,
+                            CaptureFormat::Jpeg { quality: 82 },
+                            Some(1600),
+                            Some(1000),
+                        )
+                    })?
+            } else {
+                self.capture.capture_screen_scaled(
+                    display_id,
+                    CaptureFormat::Jpeg { quality: 82 },
+                    Some(1600),
+                    Some(1000),
+                )?
+            };
             snapshot.frame_data_url = Some(frame.to_data_url());
         }
         Ok(snapshot)
@@ -303,6 +324,48 @@ impl FabushiCuaRuntime {
         if action.is_empty() {
             return Err(RemoteEngineError::InvalidArgument(
                 "targeted action name must not be empty".to_string(),
+            ));
+        }
+        let action_low = action.to_ascii_lowercase();
+
+        // Explicit window activation / focus request (bringing an app like WeChat to the foreground).
+        if matches!(action_low.as_str(), "activate" | "focus_window" | "raise")
+            && req.element_token.as_deref().is_none_or(|t| t.trim().is_empty())
+        {
+            if req.delivery == InputDeliveryMode::Background {
+                return Err(RemoteEngineError::UnsupportedDelivery(
+                    "window activation brings the target app to foreground; refusing delivery='background' (use delivery='foreground' or 'auto')"
+                        .to_string(),
+                ));
+            }
+            if let ActionTarget::Window { pid, window_id } = &req.target {
+                let target_pid = *pid;
+                let target_wid = *window_id;
+                self.pid_lock
+                    .run_serialized(target_pid, || async {
+                        preemption.check()?;
+                        self.focus_guard.activate_pid(target_pid)?;
+                        if !crate::is_headless_test_env() {
+                            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        }
+                        Ok::<(), RemoteEngineError>(())
+                    })
+                    .await?;
+                return Ok(TargetedActionResult {
+                    delivered_mode: InputDeliveryMode::Foreground,
+                    action: action.to_string(),
+                    override_epoch,
+                    element_token: None,
+                    window_id: Some(target_wid),
+                    pid: Some(target_pid),
+                    focus_restored: false,
+                    detail: format!(
+                        "activated target application window (pid={target_pid}, window_id={target_wid})"
+                    ),
+                });
+            }
+            return Err(RemoteEngineError::InvalidArgument(
+                "activate/focus_window requires a Window target with pid and window_id".to_string(),
             ));
         }
 
@@ -412,6 +475,31 @@ impl FabushiCuaRuntime {
                     }
                     return Err(RemoteEngineError::Unavailable(reason));
                 }
+                Err(RemoteEngineError::Other(reason))
+                    if req.delivery == InputDeliveryMode::Auto
+                        && is_clickable_semantic_action(action)
+                        && record.bounds.is_some()
+                        && self.input.is_available() =>
+                {
+                    tracing::debug!(
+                        token,
+                        action,
+                        reason = %reason,
+                        "AX semantic action rejected by target app under Auto delivery; falling back to foreground bounds click"
+                    );
+                    return self
+                        .execute_foreground_element_click(
+                            sid,
+                            override_epoch,
+                            &record.token,
+                            record.pid,
+                            record.window_id,
+                            record.bounds,
+                            action,
+                            req.text.as_deref(),
+                        )
+                        .await;
+                }
                 Err(other) => return Err(other),
             }
         }
@@ -456,17 +544,25 @@ impl FabushiCuaRuntime {
         let (target_pid, target_window_id, origin_offset) =
             self.resolve_target_origin(req.session_id.as_deref(), &req.target);
 
-        let execute_hid = || -> EngineResult<(Option<(i32, i32)>, String)> {
-            preemption.check()?;
-            self.dispatch_raw_hid_action(req, origin_offset)
-        };
-
         let (cursor_pos, detail) = if let Some(pid) = target_pid {
             self.pid_lock
-                .run_serialized(pid, || async { execute_hid() })
+                .run_serialized(pid, || async {
+                    preemption.check()?;
+                    // Bring target application (e.g. WeChat) to foreground so HID events land
+                    // inside the intended window rather than staying on Fabushi.
+                    if self.focus_guard.supports_focus_restore() {
+                        let _ = self.focus_guard.activate_pid(pid);
+                        if !crate::is_headless_test_env() {
+                            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        }
+                    }
+                    preemption.check()?;
+                    self.dispatch_raw_hid_action(req, origin_offset)
+                })
                 .await?
         } else {
-            execute_hid()?
+            preemption.check()?;
+            self.dispatch_raw_hid_action(req, origin_offset)?
         };
 
         if let (Some(sid), Some((cx, cy))) = (req.session_id.as_deref(), cursor_pos) {
@@ -511,19 +607,30 @@ impl FabushiCuaRuntime {
         self.pid_lock
             .run_serialized(pid, || async {
                 preemption.check()?;
+                if self.focus_guard.supports_focus_restore() {
+                    let _ = self.focus_guard.activate_pid(pid);
+                    if !crate::is_headless_test_env() {
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    }
+                }
+                preemption.check()?;
                 self.input.execute_mouse_action(&MouseActionParams {
                     action: "click".to_string(),
                     x: Some(cx),
                     y: Some(cy),
                     dx: None,
                     dy: None,
-                    button: Some("left".to_string()),
+                    button: Some(if action_low == "right_click" {
+                        "right".to_string()
+                    } else {
+                        "left".to_string()
+                    }),
                     clicks: Some(if action_low == "double_click" { 2 } else { 1 }),
                     scroll_x: None,
                     scroll_y: None,
                     relative: false,
                 })?;
-                if action_low == "set_value" || action_low == "type" {
+                if matches!(action_low.as_str(), "set_value" | "type" | "type_string") {
                     if let Some(ref txt) = text_owned {
                         self.input.execute_keyboard_action(&KeyboardActionParams {
                             action: "type".to_string(),
@@ -616,15 +723,20 @@ impl FabushiCuaRuntime {
 
         match act.as_str() {
             "click" | "left_click" | "right_click" | "middle_click" | "double_click" | "move"
-            | "mouse_move" | "down" | "mouse_down" | "up" | "mouse_up" | "drag" | "scroll"
-            | "scroll_wheel" => {
+            | "move_cursor" | "mouse_move" | "down" | "mouse_down" | "up" | "mouse_up" | "drag"
+            | "scroll" | "scroll_wheel" => {
                 let button = match act.as_str() {
                     "right_click" => Some("right".to_string()),
                     "middle_click" => Some("middle".to_string()),
                     _ => Some("left".to_string()),
                 };
+                let mouse_act = match act.as_str() {
+                    "move_cursor" => "move",
+                    "left_click" => "click",
+                    other => other,
+                };
                 self.input.execute_mouse_action(&MouseActionParams {
-                    action: act.clone(),
+                    action: mouse_act.to_string(),
                     x: abs_x,
                     y: abs_y,
                     dx: None,
@@ -645,8 +757,17 @@ impl FabushiCuaRuntime {
                     format!("executed foreground mouse action '{act}' at {:?}", pos),
                 ))
             }
-            "type" | "press" | "hotkey" | "key_down" | "key_up" | "release_all" => {
+            "type" | "type_string" | "text" | "press" | "key" | "key_press" | "hotkey"
+            | "key_down" | "key_up" | "release_all" => {
                 let kb_action = match act.as_str() {
+                    "type_string" | "text" => "type",
+                    "key" | "key_press" => {
+                        if req.modifiers.is_empty() {
+                            "press"
+                        } else {
+                            "hotkey"
+                        }
+                    }
                     "key_down" => "down",
                     "key_up" => "up",
                     other => other,

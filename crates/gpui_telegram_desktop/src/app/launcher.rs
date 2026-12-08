@@ -68,6 +68,10 @@ pub fn run_desktop_gui() {
             gpui_telegram_core::shell_env::resolve_env_var(name)
         })
     }));
+    // Desktop hosts commonly run Clash/Mihomo/Surge/sing-box TUN Fake-IP (198.18.0.0/15);
+    // tolerate Fake-IP answers strictly for validated multi-label public domains while keeping
+    // loopback, RFC 1918 LAN, CGNAT, link-local/IMDS, ULA, and literal IP URLs unconditionally blocked.
+    fabushi_harness::set_desktop_tun_fake_ip_allowed(true);
 
     let config = ClientConfig::resolve();
     println!(

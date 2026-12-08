@@ -192,7 +192,11 @@ pub use security::approval::{
     is_safe_readonly_command_in_workspace, sanitize_tool_arguments,
 };
 pub use security::capability::{CapabilityError, CapabilityToken, SubagentCapabilityRequest};
-pub use security::http_client::{SafeHttpClient, SafePublicDnsResolver, read_body_bounded};
+pub use security::http_client::{
+    SafeHttpClient, SafePublicDnsResolver, is_desktop_tun_fake_ip_allowed,
+    is_safe_resolved_ip_for_host, is_tun_fake_ip_v4, read_body_bounded,
+    set_desktop_tun_fake_ip_allowed,
+};
 pub use security::policy::{
     HttpPolicyError, SafeHttpConfig, SafeHttpPolicy, SafeHttpResponse, UntrustedDataFence,
     ValidatedEndpoint, wrap_untrusted_data,

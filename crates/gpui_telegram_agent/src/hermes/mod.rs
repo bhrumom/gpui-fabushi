@@ -5736,7 +5736,11 @@ impl HermesEngine {
                 }
                 mcp_xor.hash(&mut h);
             }
-            effective_ctx.reverse_mcp_bridge.is_some().hash(&mut h);
+            effective_ctx
+                .reverse_mcp_bridge
+                .as_ref()
+                .map(|b| b.current_grant().is_held())
+                .hash(&mut h);
         }
 
         platform_im_enabled.hash(&mut h);

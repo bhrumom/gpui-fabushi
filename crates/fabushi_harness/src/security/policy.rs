@@ -136,7 +136,8 @@ impl SafeHttpPolicy {
         })
     }
 
-    /// Validates that every IP returned by DNS resolution is globally routable.
+    /// Validates that every IP returned by DNS resolution is globally routable (or an opted-in
+    /// desktop RFC 2544 TUN Fake-IP for a validated public domain).
     ///
     /// Rejects empty IP sets and rejects the entire request if even one resolved address
     /// falls into loopback, RFC1918 private, CGNAT, link-local/IMDS, or ULA ranges.
@@ -147,7 +148,7 @@ impl SafeHttpPolicy {
             });
         }
         for &ip in ips {
-            if !browser_policy::is_public_ip(ip) {
+            if !crate::security::http_client::is_safe_resolved_ip_for_host(host, ip) {
                 return Err(HttpPolicyError::NonPublicResolvedIp {
                     host: host.to_string(),
                     ip,

@@ -30,9 +30,11 @@ pub use backend::{
     build_in_page_fetch_js, build_install_trusted_click_probe_js,
     build_read_trusted_click_probe_js, build_scrollable_ancestor_request_js,
     build_synthetic_paste_rich_text_js, canonicalize_navigation_url, discover_chrome_binary,
-    evaluate_navigation_url_policy, origin_deny_code_str, plan_eased_wheel_steps,
-    validate_and_canonicalize_navigation_url, validate_navigation_dns_ips, validate_navigation_url,
-    validate_navigation_url_with_policy, validate_resolved_ips,
+    evaluate_navigation_url_policy, is_desktop_tun_fake_ip_allowed, is_safe_resolved_ip_for_host,
+    is_tun_fake_ip_v4, origin_deny_code_str, plan_eased_wheel_steps,
+    set_desktop_tun_fake_ip_allowed, validate_and_canonicalize_navigation_url,
+    validate_navigation_dns_ips, validate_navigation_url, validate_navigation_url_with_policy,
+    validate_resolved_ips,
 };
 pub use browser_run::{
     ActionReceipt, BrowserRunEngine, BrowserRunGuard, BrowserRunRequest, BrowserRunResult,

@@ -4749,10 +4749,65 @@ pub fn validate_and_canonicalize_navigation_url(
     }
 }
 
+static DESKTOP_TUN_FAKE_IP_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables tolerating RFC 2544 `198.18.0.0/15` TUN Fake-IP DNS answers for public
+/// multi-label domains on desktop runtimes (e.g. macOS/Windows Clash, Mihomo, Surge, sing-box).
+///
+/// Defaults to `false` (strictly off on servers and tests). Loopback, RFC 1918 LAN, CGNAT,
+/// link-local / cloud IMDS, ULA, and literal IP URLs remain unconditionally blocked.
+pub fn set_desktop_tun_fake_ip_allowed(allowed: bool) {
+    DESKTOP_TUN_FAKE_IP_ALLOWED.store(allowed, Ordering::SeqCst);
+}
+
+/// Returns whether desktop TUN Fake-IP DNS resolution (`198.18.0.0/15`) is currently opted in.
+pub fn is_desktop_tun_fake_ip_allowed() -> bool {
+    DESKTOP_TUN_FAKE_IP_ALLOWED.load(Ordering::SeqCst)
+}
+
+/// Returns `true` when `ip` lies inside RFC 2544 `198.18.0.0/15`, the standard Fake-IP address
+/// pool assigned by desktop TUN proxy/VPN stacks.
+pub fn is_tun_fake_ip_v4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 198 && (b & 0xfe) == 18
+}
+
+/// Validates a DNS-resolved IP address for `host`:
+/// - Always permits globally routable public IPs (`browser_policy::is_public_ip`).
+/// - Always rejects loopback, RFC 1918 LAN, CGNAT, link-local / cloud IMDS, ULA, unspecified,
+///   multicast, and reserved ranges.
+/// - When [`set_desktop_tun_fake_ip_allowed(true)`] is active on a desktop host, also permits
+///   RFC 2544 `198.18.0.0/15` Fake-IPs strictly for validated multi-label public domain names
+///   (never for literal IPs, `localhost`, `.local`, `.internal`, or `.arpa`).
+pub fn is_safe_resolved_ip_for_host(host: &str, ip: std::net::IpAddr) -> bool {
+    if browser_policy::is_public_ip(ip) {
+        return true;
+    }
+    if !is_desktop_tun_fake_ip_allowed() {
+        return false;
+    }
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if clean.is_empty()
+        || clean.parse::<std::net::IpAddr>().is_ok()
+        || !clean.contains('.')
+        || !browser_policy::is_public_http_url(&format!("https://{clean}/"))
+    {
+        return false;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => is_tun_fake_ip_v4(v4),
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(is_tun_fake_ip_v4),
+    }
+}
+
 /// Validates every IP address returned by DNS resolution for `host` against
-/// [`browser_policy::is_public_ip`] to block DNS rebinding and public-domain-to-private-IP SSRF
-/// (RFC 1918, CGNAT, cloud IMDS `169.254.169.254` / `fd00:ec2::254`, ULA, IPv4-mapped loopback,
-/// and unexpected loopback addresses).
+/// [`browser_policy::is_public_ip`] (plus optional desktop TUN Fake-IP opt-in) to block DNS
+/// rebinding and public-domain-to-private-IP SSRF (RFC 1918, CGNAT, cloud IMDS `169.254.169.254` /
+/// `fd00:ec2::254`, ULA, IPv4-mapped loopback, and unexpected loopback addresses).
 ///
 /// Loopback IPs (`127.0.0.0/8` / `::1`) are permitted ONLY when BOTH:
 /// 1. `config` explicitly enables `allow_loopback_dev == true`, AND
@@ -4769,7 +4824,7 @@ pub fn validate_resolved_ips(
         && is_canonical_loopback_hostname(trimmed_host);
 
     for &ip in resolved_ips {
-        if browser_policy::is_public_ip(ip) {
+        if is_safe_resolved_ip_for_host(trimmed_host, ip) {
             continue;
         }
         let is_plain_loopback = match ip {

@@ -25,10 +25,12 @@ use bot_browser::types::{
     PageProtectionSignals, ReusePolicy, SemanticLocator, TakeoverReason,
 };
 use browser_policy::{
-    OriginDecision, evaluate_origin_policy, is_local_or_loopback_host, is_public_http_url,
-    is_public_ip, validate_single_segment_filename,
+    OriginDecision, evaluate_origin_policy, is_dangerous_download, is_local_or_loopback_host,
+    is_public_http_url, is_public_ip, sanitize_download_name, validate_single_segment_filename,
+    verify_within_root,
 };
 use gpui_telegram_media::{ThumbnailGenerator, encode_wav_i16, waveform_from_pcm_i16};
+use sha2::{Digest, Sha256};
 
 use super::HermesEvent;
 use super::browser_session::{
@@ -98,6 +100,7 @@ pub async fn execute_web_media_tool(
             res
         }
         "browser_upload_file" => tool_browser_upload_file(args, ctx).await,
+        "browser_download" => tool_browser_download(args, ctx).await,
         "read_reference_file" => tool_read_reference_file(args, ctx).await,
         "browser_subagent" => tool_browser_subagent(args, ctx).await,
         "browser_subagent_close" => tool_browser_subagent_close(args, ctx).await,
@@ -314,7 +317,7 @@ pub(crate) async fn resolve_and_validate_public_http_url(
         ));
     }
     for addr in &resolved {
-        if !is_public_ip(addr.ip()) {
+        if !fabushi_harness::is_safe_resolved_ip_for_host(unbracketed, addr.ip()) {
             return Err(format!(
                 "Blocked SSRF: host '{host}' resolved to non-public IP address {}",
                 addr.ip()
@@ -427,7 +430,7 @@ async fn validate_browser_navigation_url(
         if unbracketed.parse::<std::net::IpAddr>().is_err() {
             if let Ok(addrs) = tokio::net::lookup_host((unbracketed, port)).await {
                 for addr in addrs {
-                    if !is_public_ip(addr.ip()) {
+                    if !fabushi_harness::is_safe_resolved_ip_for_host(unbracketed, addr.ip()) {
                         let reason = format!(
                             "Blocked SSRF navigation: host '{host}' resolved to non-public IP {}",
                             addr.ip()
@@ -8016,6 +8019,431 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
     }
 }
 
+const MAX_BROWSER_DOWNLOAD_BYTES: usize = 20 * 1024 * 1024;
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn infer_extension_from_content_type(content_type: Option<&str>) -> Option<&'static str> {
+    let mime = content_type?
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
+        "text/plain" => Some("txt"),
+        "text/markdown" | "text/x-markdown" => Some("md"),
+        "text/html" | "application/xhtml+xml" => Some("html"),
+        "application/xml" | "text/xml" => Some("xml"),
+        "application/json" | "application/ld+json" => Some("json"),
+        "text/csv" => Some("csv"),
+        "application/pdf" => Some("pdf"),
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/svg+xml" => Some("svg"),
+        "audio/mpeg" => Some("mp3"),
+        "audio/wav" | "audio/x-wav" => Some("wav"),
+        "video/mp4" => Some("mp4"),
+        "application/zip" => Some("zip"),
+        _ => None,
+    }
+}
+
+fn derive_download_filename_from_url(raw_url: &str, content_type: Option<&str>) -> String {
+    let from_path = reqwest::Url::parse(raw_url.trim())
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut segs| segs.rfind(|s| !s.trim().is_empty()))
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default();
+    let decoded = if from_path.contains('%') {
+        fabushi_harness::web_search::decode_html_entities(&percent_decode_lossy(&from_path))
+    } else {
+        from_path
+    };
+    let candidate = if decoded.trim().is_empty() {
+        match infer_extension_from_content_type(content_type) {
+            Some(ext) => format!("download.{ext}"),
+            None => "download.bin".to_string(),
+        }
+    } else {
+        let trimmed = decoded.trim();
+        if !trimmed.contains('.') {
+            if let Some(ext) = infer_extension_from_content_type(content_type) {
+                format!("{trimmed}.{ext}")
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let sanitized = sanitize_download_name(&candidate);
+    validate_single_segment_filename(&sanitized).unwrap_or_else(|_| "download.bin".to_string())
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn split_filename_stem_ext(name: &str) -> (&str, Option<&str>) {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    }
+}
+
+fn write_confined_workspace_download(
+    workspace_root: &Path,
+    sanitized_name: &str,
+    bytes: &[u8],
+) -> Result<(String, std::path::PathBuf, String, String), String> {
+    use std::io::Write as _;
+
+    let clean_name = validate_single_segment_filename(sanitized_name)
+        .map_err(|e| format!("Invalid download filename '{sanitized_name}': {e:?}"))?;
+    fs::create_dir_all(workspace_root)
+        .map_err(|e| format!("Failed to prepare workspace root: {e}"))?;
+    let canon_ws = fs::canonicalize(workspace_root)
+        .map_err(|e| format!("Failed to canonicalize workspace root: {e}"))?;
+    let downloads_dir = canon_ws.join("downloads");
+    if let Ok(meta) = fs::symlink_metadata(&downloads_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("Workspace downloads/ path is not a regular directory".to_string());
+        }
+    } else {
+        fs::create_dir_all(&downloads_dir)
+            .map_err(|e| format!("Failed to create workspace downloads/ directory: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&downloads_dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let ws_str = canon_ws
+        .to_str()
+        .ok_or_else(|| "Workspace root contains non-UTF-8 path".to_string())?;
+    let dl_dir_str = downloads_dir
+        .to_str()
+        .ok_or_else(|| "Workspace downloads/ path contains non-UTF-8 characters".to_string())?;
+    let verified_dl_dir = verify_within_root(dl_dir_str, ws_str, false)
+        .ok_or_else(|| "Workspace downloads/ directory escapes workspace root".to_string())?;
+    let verified_dl_path = std::path::PathBuf::from(&verified_dl_dir);
+
+    let (stem, ext) = split_filename_stem_ext(&clean_name);
+    for attempt in 0u32..=999 {
+        let candidate = if attempt == 0 {
+            clean_name.clone()
+        } else if let Some(ext) = ext {
+            format!("{stem}_{attempt}.{ext}")
+        } else {
+            format!("{stem}_{attempt}")
+        };
+        let target = verified_dl_path.join(&candidate);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+                    let _ = fs::remove_file(&target);
+                    return Err(format!("Failed writing downloaded file: {err}"));
+                }
+                drop(file);
+                let target_str = target
+                    .to_str()
+                    .ok_or_else(|| "Downloaded file path is non-UTF-8".to_string())?;
+                let verified_file = verify_within_root(target_str, &verified_dl_dir, true)
+                    .ok_or_else(|| {
+                        let _ = fs::remove_file(&target);
+                        "Downloaded file escaped workspace downloads/ directory".to_string()
+                    })?;
+                let sha256 = sha256_hex_bytes(bytes);
+                let rel = format!("downloads/{candidate}");
+                return Ok((candidate, std::path::PathBuf::from(verified_file), rel, sha256));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Failed allocating download file: {err}")),
+        }
+    }
+    Err(format!(
+        "Unable to allocate unique download filename for '{clean_name}' after 1000 attempts"
+    ))
+}
+
+async fn tool_browser_download(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let explicit_url = args
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let requested_filename = args
+        .get("filename")
+        .or_else(|| args.get("save_as"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let mut acquired_session: Option<AcquiredBrowserSession> = None;
+    let raw_url = if let Some(u) = explicit_url {
+        u
+    } else if ctx.browser_sessions.is_some() {
+        let acquired = match resolve_and_lock_session("browser_download", &args, ctx, None).await {
+            Ok(a) => a,
+            Err(err_res) => return err_res,
+        };
+        let active_url = acquired
+            .session()
+            .backend()
+            .current_url()
+            .await
+            .ok()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+        acquired_session = Some(acquired);
+        match active_url {
+            Some(u) => u,
+            None => {
+                return HermesToolResult::err(
+                    "browser_download",
+                    "Missing required 'url' parameter (and no active browser tab URL is open)",
+                );
+            }
+        }
+    } else {
+        return HermesToolResult::err(
+            "browser_download",
+            "Missing required 'url' parameter",
+        );
+    };
+
+    // 1. Validate URL syntax, origin deny rules, and SSRF policy.
+    let initial_origin = match validate_browser_navigation_url(&raw_url, ctx).await {
+        Ok(o) => o,
+        Err(err) => return HermesToolResult::err("browser_download", err),
+    };
+
+    // 2. Pre-download dangerous executable filename check before issuing network I/O.
+    if let Some(ref req_name) = requested_filename {
+        let sanitized = sanitize_download_name(req_name);
+        if is_dangerous_download(&sanitized, "") {
+            return HermesToolResult::err(
+                "browser_download",
+                format!(
+                    "Blocked dangerous executable/installer download filename '{req_name}'"
+                ),
+            );
+        }
+    }
+
+    // 3. Enforce interactive chat domain authorization card (`Fabushi 浏览器域名访问授权`)
+    //    when a browser session registry is attached and the domain is not yet whitelisted.
+    if ctx.browser_sessions.is_some() && acquired_session.is_none() {
+        match resolve_and_lock_session("browser_download", &args, ctx, Some(&initial_origin)).await
+        {
+            Ok(a) => acquired_session = Some(a),
+            Err(err_res) => return err_res,
+        }
+    }
+    if let Some(ref acquired) = acquired_session {
+        if let Err(err) =
+            enforce_origin_policy_and_approval("browser_download", &raw_url, ctx, acquired.session())
+                .await
+        {
+            return HermesToolResult::err("browser_download", err);
+        }
+    }
+
+    // 4. Perform bounded SSRF-safe + live-proxy-aware HTTP download with per-hop redirect checks.
+    let (final_url, status, content_type, raw_body) = match safe_http_get_follow_public_redirects(
+        &raw_url,
+        MAX_SAFE_HTTP_REDIRECTS,
+        MAX_BROWSER_DOWNLOAD_BYTES,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return HermesToolResult::err("browser_download", err),
+    };
+    if !status.is_success() {
+        return HermesToolResult::err(
+            "browser_download",
+            format!("Download URL returned HTTP {status}"),
+        );
+    }
+
+    // 5. Post-redirect origin validation & approval enforcement on cross-origin redirects.
+    let final_origin = match validate_browser_navigation_url(&final_url, ctx).await {
+        Ok(o) => o,
+        Err(err) => return HermesToolResult::err("browser_download", err),
+    };
+    if final_origin != initial_origin {
+        if let Some(ref acquired) = acquired_session {
+            if let Err(err) = enforce_origin_policy_and_approval(
+                "browser_download",
+                &final_url,
+                ctx,
+                acquired.session(),
+            )
+            .await
+            {
+                return HermesToolResult::err("browser_download", err);
+            }
+        }
+    }
+
+    // 6. Finalize sanitized filename & enforce executable/MIME safety against actual Content-Type.
+    let final_name = match requested_filename {
+        Some(ref explicit) => {
+            let sanitized = sanitize_download_name(explicit);
+            validate_single_segment_filename(&sanitized)
+                .unwrap_or_else(|_| derive_download_filename_from_url(&final_url, content_type.as_deref()))
+        }
+        None => derive_download_filename_from_url(&final_url, content_type.as_deref()),
+    };
+    let mime_str = content_type.as_deref().unwrap_or("");
+    if is_dangerous_download(&final_name, mime_str) {
+        return HermesToolResult::err(
+            "browser_download",
+            format!(
+                "Blocked dangerous executable/installer download '{final_name}' (content-type: '{mime_str}')"
+            ),
+        );
+    }
+
+    // 7. Save into isolated browser SessionSandbox `downloads/` when bound, otherwise into
+    //    confined `<workspace_root>/downloads/` (never polluting user ~/Downloads).
+    let sandbox_opt = ctx.browser_sandbox.clone().or_else(|| {
+        acquired_session.as_ref().and_then(|acq| {
+            resolve_orchestrator_for_session(ctx, acq.session())
+                .and_then(|orch| orch.session_sandbox(acq.session().session_id()))
+        })
+    });
+
+    if let Some(sandbox) = sandbox_opt {
+        let rec = match sandbox.record_download_bytes(
+            &final_name,
+            &raw_body,
+            content_type.as_deref(),
+            Some(final_origin.as_str()),
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                return HermesToolResult::err(
+                    "browser_download",
+                    format!("Sandboxed download failed: {err}"),
+                );
+            }
+        };
+        if let Some(ref facts) = ctx.browser_host_facts {
+            facts.record_download(rec.clone());
+        }
+        let path_str = rec.sandbox_path.display().to_string();
+        let summary = format!(
+            "Downloaded '{}' ({} bytes, sha256={}) from {} to isolated sandbox path: {}",
+            rec.file_name, rec.size_bytes, rec.sha256, final_url, path_str
+        );
+        return HermesToolResult::ok(
+            "browser_download",
+            summary,
+            Some(json!({
+                "downloaded": true,
+                "sandbox_isolated": true,
+                "filename": rec.file_name,
+                "path": path_str,
+                "size_bytes": rec.size_bytes,
+                "sha256": rec.sha256,
+                "content_type": content_type,
+                "url": raw_url,
+                "final_url": final_url,
+                "source_origin": final_origin.as_str(),
+            })),
+        );
+    }
+
+    let (saved_name, saved_path, rel_path, sha256) =
+        match write_confined_workspace_download(&ctx.workspace_root, &final_name, &raw_body) {
+            Ok(v) => v,
+            Err(err) => return HermesToolResult::err("browser_download", err),
+        };
+    if let Some(ref facts) = ctx.browser_host_facts {
+        facts.record_download(bot_browser::SandboxDownloadRecord {
+            file_name: saved_name.clone(),
+            sandbox_path: saved_path.clone(),
+            size_bytes: raw_body.len() as u64,
+            sha256: sha256.clone(),
+            source_origin: Some(final_origin.as_str().to_string()),
+            downloaded_at_ms: chrono::Utc::now().timestamp_millis(),
+        });
+    }
+    let path_str = saved_path.display().to_string();
+    let summary = format!(
+        "Downloaded '{}' ({} bytes, sha256={}) from {} to workspace path: {} (relative: {}). You can inspect it with `read_file` or pass `file_path=\"{}\"` directly to file-capable tools.",
+        saved_name,
+        raw_body.len(),
+        sha256,
+        final_url,
+        path_str,
+        rel_path,
+        path_str
+    );
+    HermesToolResult::ok(
+        "browser_download",
+        summary,
+        Some(json!({
+            "downloaded": true,
+            "sandbox_isolated": false,
+            "filename": saved_name,
+            "path": path_str,
+            "relative_path": rel_path,
+            "size_bytes": raw_body.len(),
+            "sha256": sha256,
+            "content_type": content_type,
+            "url": raw_url,
+            "final_url": final_url,
+            "source_origin": final_origin.as_str(),
+        })),
+    )
+}
+
 async fn tool_read_reference_file(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let raw_name = args
         .get("filename")
@@ -11888,5 +12316,45 @@ mod protected_page_takeover_tests {
             rx.try_recv().is_err(),
             "takeover_resume must NOT emit a second BrowserTakeoverRequired"
         );
+    }
+
+    #[test]
+    fn browser_download_filename_derivation_and_confined_workspace_writer() {
+        assert_eq!(
+            derive_download_filename_from_url(
+                "https://raw.githubusercontent.com/cbeta-org/xml-p5/master/T/T13/T13n0423.xml",
+                Some("text/xml; charset=utf-8"),
+            ),
+            "T13n0423.xml"
+        );
+        let decoded = derive_download_filename_from_url(
+            "https://zh.wikisource.org/zh-hans/%E5%83%A7%E4%BC%BD%E5%90%92%E7%B6%93",
+            Some("text/html; charset=utf-8"),
+        );
+        assert_eq!(decoded, "僧伽吒經.html");
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let payload = b"<?xml version=\"1.0\"?><TEI>sutra</TEI>";
+        let (name1, path1, rel1, sha1) =
+            write_confined_workspace_download(tmp.path(), "T13n0423.xml", payload)
+                .expect("first download write");
+        assert_eq!(name1, "T13n0423.xml");
+        assert_eq!(rel1, "downloads/T13n0423.xml");
+        assert_eq!(fs::read(&path1).unwrap(), payload);
+        assert_eq!(sha1, sha256_hex_bytes(payload));
+
+        // Second download with the same name allocates a unique suffix without overwriting.
+        let (name2, path2, rel2, sha2) =
+            write_confined_workspace_download(tmp.path(), "T13n0423.xml", b"second copy")
+                .expect("second unique download write");
+        assert_eq!(name2, "T13n0423_1.xml");
+        assert_eq!(rel2, "downloads/T13n0423_1.xml");
+        assert_ne!(path1, path2);
+        assert_ne!(sha1, sha2);
+        assert_eq!(fs::read(&path1).unwrap(), payload);
+        assert_eq!(fs::read(&path2).unwrap(), b"second copy");
+
+        // Path traversal filenames are strictly rejected.
+        assert!(write_confined_workspace_download(tmp.path(), "../escape.txt", b"x").is_err());
     }
 }

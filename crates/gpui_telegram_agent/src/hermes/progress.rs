@@ -316,6 +316,31 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
                     "Opening web page".to_string()
                 }
             }
+            "browser_download" => {
+                let target = arguments
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        arguments
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .and_then(extract_url_host)
+                    });
+                if let Some(t) = target {
+                    if is_zh {
+                        format!("正在下载 {t}")
+                    } else {
+                        format!("Downloading {t}")
+                    }
+                } else if is_zh {
+                    "正在下载网页文件".to_string()
+                } else {
+                    "Downloading web file".to_string()
+                }
+            }
             "browser_snapshot" | "browser_extract_text" | "browser_screenshot" => {
                 if is_zh {
                     "正在查看网页内容".to_string()

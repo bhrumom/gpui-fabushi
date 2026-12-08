@@ -401,6 +401,7 @@ pub const BROWSER_SUBAGENT_ALLOWED_TOOLS: &[&str] = &[
     "browser_wait",
     "browser_screenshot",
     "browser_upload_file",
+    "browser_download",
     "browser_extract_text",
     "browser_dialog",
     "browser_drag",
@@ -2211,6 +2212,14 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             false,
         ),
         HermesToolSpec::new(
+            "browser_download",
+            ToolsetId::Browser,
+            "Download a non-executable remote file (XML, TXT, PDF, Markdown, JSON, CSV, images, archives, etc.) from a public http/https URL into the isolated browser sandbox or workspace `downloads/` directory with SSRF protection, interactive chat domain authorization card enforcement, dangerous-executable blocking, and SHA-256 verification. Returns the saved local `path` ready for `read_file` or Mini-App `file_path` sending.",
+            json!({"type": "object", "properties": {"url": {"type": "string", "description": "Public http/https URL to download (if omitted, falls back to the active browser tab's current URL)"}, "filename": {"type": "string", "description": "Optional single-segment filename (e.g. 'T13n0423.xml'); sanitized automatically"}, "session_id": {"type": "string"}}}),
+            ToolRiskLevel::Medium,
+            false,
+        ),
+        HermesToolSpec::new(
             "read_reference_file",
             ToolsetId::Browser,
             "Read a read-only reference file from the browser subagent session `references/` sandbox by single-segment filename. Strictly prohibited from reading `uploads/` or any external host path.",
@@ -3259,7 +3268,11 @@ impl HermesToolExecutor {
                 }
             }
             if let Some(ref bridge) = ctx.reverse_mcp_bridge {
+                let browser_grant_held = bridge.current_grant().is_held();
                 for bspec in bridge.tool_specs() {
+                    if bspec.requires_browser_grant && !browser_grant_held {
+                        continue;
+                    }
                     if !existing.insert(bspec.name.clone()) {
                         continue;
                     }
@@ -3315,6 +3328,8 @@ impl HermesToolExecutor {
                 "web_fetch" | "webfetch"
             ) {
                 find_tool_spec("web_extract")
+            } else if spec_name.trim().eq_ignore_ascii_case("browser_open") {
+                find_tool_spec("browser_navigate")
             } else if normalized_alias != spec_name {
                 find_tool_spec(&normalized_alias)
             } else {
@@ -3456,6 +3471,15 @@ impl HermesToolExecutor {
                     .into_iter()
                     .find(|s| s.name == spec_name)
                 {
+                    if bspec.requires_browser_grant && !bridge.current_grant().is_held() {
+                        return HermesToolResult::err(
+                            spec_name,
+                            format!(
+                                "Reverse MCP tool '{spec_name}' is inactive without a held reverse bridge grant; use built-in browser/web tools (`browser_navigate`, `browser_download`, `browser_extract_text`, `web_extract`) instead."
+                            ),
+                        )
+                        .with_duration(start.elapsed().as_millis() as u64);
+                    }
                     if !mcp_enabled {
                         return HermesToolResult::err(
                             spec_name,
@@ -3832,6 +3856,7 @@ pub const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
     "browser_paste_rich",
     "browser_tabs",
     "browser_health",
+    "browser_download",
     "browser_request_takeover",
     "distill_browser_script_app",
     "replay_browser_script_app",

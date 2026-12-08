@@ -47,6 +47,8 @@
     .pill-ok{border-color:rgba(74,222,128,.45);color:#BBF7D0}
     .pill-warn{border-color:rgba(251,191,36,.5);color:#FDE68A}
     .pill-err{border-color:rgba(248,113,113,.5);color:#FECACA}
+    .pill-loop-on{border-color:rgba(255,215,0,.72);background:rgba(123,31,162,.42);color:var(--gold)}
+    .chip-off{background:rgba(255,255,255,.07);border-color:var(--border);color:rgba(232,234,246,.78)}
     .avatar-img{width:54px;height:54px;border-radius:50%;object-fit:cover;border:1px solid var(--border);flex-shrink:0}
     .rail-btn{border:1px solid var(--border);background:rgba(255,255,255,.06);color:var(--text);padding:6px 11px;border-radius:999px;font-size:12px;font-weight:600;cursor:pointer}
     .rail-btn.on{background:rgba(212,175,55,.22);border-color:var(--gold);color:var(--gold)}
@@ -477,6 +479,13 @@
     status: 'idle',
     receiptText: '',
     errorText: '',
+    loopActive: false,
+    loopRound: 0,
+    loopMaxRounds: 0,
+    loopIntervalSecs: 0,
+    loopTimer: null,
+    loopNextAtMs: 0,
+    loopSpec: null,
   };
 
   function normalizeBaseUrl(raw) {
@@ -1123,6 +1132,16 @@
   }
 
   function resolveRealBroadcastSource(overrideSpec) {
+    if (overrideSpec && typeof overrideSpec.readSlice === 'function' && Number(overrideSpec.totalBytes) > 0) {
+      return {
+        ok: true,
+        title: overrideSpec.title || '自定义内容',
+        contentKind: overrideSpec.contentKind || '本机文件',
+        mimeType: overrideSpec.mimeType || 'application/octet-stream',
+        totalBytes: Number(overrideSpec.totalBytes),
+        readSlice: overrideSpec.readSlice,
+      };
+    }
     if (overrideSpec && overrideSpec.bytes instanceof Uint8Array) {
       return {
         ok: true,
@@ -1209,8 +1228,55 @@
     return { ok: false, error: '请先选择内置经文、输入经文或选择本机文件后再发起传输' };
   }
 
+  function clearBroadcastLoopTimer() {
+    if (activeBroadcast.loopTimer) {
+      clearTimeout(activeBroadcast.loopTimer);
+      activeBroadcast.loopTimer = null;
+    }
+    activeBroadcast.loopNextAtMs = 0;
+  }
+
+  function resetBroadcastLoopState() {
+    clearBroadcastLoopTimer();
+    activeBroadcast.loopActive = false;
+    activeBroadcast.loopMaxRounds = 0;
+    activeBroadcast.loopIntervalSecs = 0;
+    activeBroadcast.loopSpec = null;
+  }
+
+  function toggleLoopMode() {
+    if (!wasm || !lastVm) return false;
+    dispatch({ type: 'toggle_looping' });
+    const enabled = !!(lastVm && lastVm.is_looping);
+    localStore.is_looping = enabled;
+    persistLocalStore(true);
+    if (!enabled) {
+      const wasWaiting = activeBroadcast.status === 'loop_waiting' && !activeBroadcast.running;
+      const hadLoop = activeBroadcast.loopActive || !!activeBroadcast.loopTimer;
+      resetBroadcastLoopState();
+      if (wasWaiting) {
+        activeBroadcast.status = 'completed';
+        showDirectToast(`已关闭循环模式（已完成 ${activeBroadcast.loopRound || 0} 轮真实传输）`);
+      } else if (hadLoop && activeBroadcast.running) {
+        showDirectToast('已关闭循环模式，当前轮次完成后停止');
+      } else {
+        showDirectToast('已切换为单轮传输模式');
+      }
+    } else {
+      if (activeBroadcast.running) {
+        activeBroadcast.loopActive = true;
+      }
+      showDirectToast('已开启持续循环模式（每轮均真实分片上传并校验 SHA-256）');
+    }
+    forceHudRefresh();
+    return enabled;
+  }
+
   async function cancelRealBroadcast(sessionIdOverride) {
     const sid = sessionIdOverride || activeBroadcast.sessionId;
+    const hadLoop = !!(activeBroadcast.loopActive || activeBroadcast.loopTimer);
+    const completedRounds = activeBroadcast.loopRound || 0;
+    resetBroadcastLoopState();
     if (activeBroadcast.abortController) {
       try { activeBroadcast.abortController.abort(); } catch (_) {}
       activeBroadcast.abortController = null;
@@ -1226,17 +1292,26 @@
     if (wasm && lastVm) {
       dispatch({ type: 'transfer_cancelled', session_id: sid || null });
     }
-    showDirectToast('已取消传输（未完成分片不计入功德字节）');
+    showDirectToast(
+      hadLoop && completedRounds > 0
+        ? `已停止循环法布施（已完成 ${completedRounds} 轮真实校验，未完成分片不计入功德字节）`
+        : '已取消传输（未完成分片不计入功德字节）'
+    );
     forceHudRefresh();
   }
 
   async function startRealBroadcast(overrideSpec) {
+    const isContinuation = !!(overrideSpec && overrideSpec._loopContinuation);
     if (activeBroadcast.running) {
       return { ok: false, error: '已有正在进行的真实传输任务，请等待完成或先停止' };
+    }
+    if (!isContinuation && activeBroadcast.loopTimer) {
+      clearBroadcastLoopTimer();
     }
     if (!serverReachable) {
       const reachable = await probeServerHealthAndNodes();
       if (!reachable) {
+        resetBroadcastLoopState();
         const msg = '当前处于离线状态，无法连接服务器发起全球法布施';
         activeBroadcast.status = 'error';
         activeBroadcast.errorText = msg;
@@ -1246,6 +1321,7 @@
       }
     }
     if (!authState.authenticated) {
+      resetBroadcastLoopState();
       const msg = '请先登录 Fabushi 账号后再发起真实全球法布施';
       activeBroadcast.status = 'error';
       activeBroadcast.errorText = msg;
@@ -1256,6 +1332,7 @@
 
     const src = resolveRealBroadcastSource(overrideSpec);
     if (!src.ok) {
+      resetBroadcastLoopState();
       activeBroadcast.status = 'error';
       activeBroadcast.errorText = src.error;
       showDirectToast(src.error);
@@ -1263,11 +1340,13 @@
       return { ok: false, error: src.error };
     }
     if (!src.totalBytes || src.totalBytes <= 0) {
+      resetBroadcastLoopState();
       const msg = '文件内容为空（0 字节），无法发起传输';
       showDirectToast(msg);
       return { ok: false, error: msg };
     }
     if (src.totalBytes > 100 * 1024 * 1024) {
+      resetBroadcastLoopState();
       const msg = `文件大小 ${formatBytesShort(src.totalBytes)} 超出单次真实传输上限 (100 MB)`;
       showDirectToast(msg);
       return { ok: false, error: msg };
@@ -1276,6 +1355,34 @@
     const targetCountries = (overrideSpec && Array.isArray(overrideSpec.targetCountries) && overrideSpec.targetCountries.length)
       ? overrideSpec.targetCountries.slice()
       : ((lastVm && Array.isArray(lastVm.country_list) && lastVm.country_list.length) ? lastVm.country_list.slice() : ['ALL']);
+
+    const wantLoop = (overrideSpec && typeof overrideSpec.looping === 'boolean')
+      ? overrideSpec.looping
+      : (isContinuation ? !!activeBroadcast.loopActive : !!(lastVm && lastVm.is_looping));
+    const parsedMaxRounds = (overrideSpec && overrideSpec.maxRounds != null && overrideSpec.maxRounds !== '')
+      ? Math.max(0, Math.min(100000, Math.floor(Number(overrideSpec.maxRounds) || 0)))
+      : (isContinuation ? (activeBroadcast.loopMaxRounds || 0) : 0);
+    const parsedIntervalSecs = (overrideSpec && overrideSpec.intervalSecs != null && Number(overrideSpec.intervalSecs) > 0)
+      ? Math.max(1, Math.min(86400, Math.floor(Number(overrideSpec.intervalSecs))))
+      : (isContinuation ? (activeBroadcast.loopIntervalSecs || 0) : 0);
+
+    if (!isContinuation) {
+      activeBroadcast.loopRound = 0;
+    }
+    activeBroadcast.loopActive = wantLoop;
+    activeBroadcast.loopMaxRounds = wantLoop ? parsedMaxRounds : 0;
+    activeBroadcast.loopIntervalSecs = wantLoop ? parsedIntervalSecs : 0;
+    activeBroadcast.loopSpec = {
+      title: src.title,
+      contentKind: src.contentKind,
+      mimeType: src.mimeType,
+      totalBytes: src.totalBytes,
+      readSlice: src.readSlice,
+      targetCountries: targetCountries.slice(),
+      looping: wantLoop,
+      maxRounds: activeBroadcast.loopMaxRounds,
+      intervalSecs: activeBroadcast.loopIntervalSecs,
+    };
 
     const ac = new AbortController();
     Object.assign(activeBroadcast, {
@@ -1314,6 +1421,7 @@
     if (!createRes.ok || !createRes.data || !createRes.data.session_id) {
       activeBroadcast.running = false;
       activeBroadcast.abortController = null;
+      resetBroadcastLoopState();
       if (createRes.aborted) {
         activeBroadcast.status = 'cancelled';
         return { ok: false, cancelled: true, error: '已取消传输' };
@@ -1441,8 +1549,42 @@
       activeBroadcast.uploadedBytes = verifiedBytes;
       activeBroadcast.deliveredNodes = deliveredNodes;
       activeBroadcast.sha256 = verifiedSha;
-      activeBroadcast.status = 'completed';
-      activeBroadcast.receiptText = `已完成真实传输《${src.title}》 · ${formatBytesShort(verifiedBytes)} · SHA-256 校验通过 · 送达 ${deliveredCount} 个节点`;
+      activeBroadcast.loopRound = (activeBroadcast.loopRound || 0) + 1;
+
+      const shouldContinueLoop = !!(
+        activeBroadcast.loopActive &&
+        (activeBroadcast.loopMaxRounds === 0 || activeBroadcast.loopRound < activeBroadcast.loopMaxRounds)
+      );
+
+      if (shouldContinueLoop) {
+        const delayMs = activeBroadcast.loopIntervalSecs > 0 ? activeBroadcast.loopIntervalSecs * 1000 : 1500;
+        const roundCapText = activeBroadcast.loopMaxRounds > 0 ? `/${activeBroadcast.loopMaxRounds}` : '';
+        activeBroadcast.status = 'loop_waiting';
+        activeBroadcast.receiptText = `已完成第 ${activeBroadcast.loopRound}${roundCapText} 轮真实传输《${src.title}》 · ${formatBytesShort(verifiedBytes)} · SHA-256 校验通过 · 送达 ${deliveredCount} 个节点（循环中）`;
+        clearBroadcastLoopTimer();
+        activeBroadcast.loopNextAtMs = Date.now() + delayMs;
+        activeBroadcast.loopTimer = setTimeout(() => {
+          activeBroadcast.loopTimer = null;
+          activeBroadcast.loopNextAtMs = 0;
+          if (!activeBroadcast.loopActive || activeBroadcast.running) return;
+          const nextSpec = activeBroadcast.loopSpec
+            ? Object.assign({}, activeBroadcast.loopSpec, {
+                looping: true,
+                maxRounds: activeBroadcast.loopMaxRounds,
+                intervalSecs: activeBroadcast.loopIntervalSecs,
+                _loopContinuation: true,
+              })
+            : { looping: true, _loopContinuation: true };
+          startRealBroadcast(nextSpec).catch(() => {});
+        }, delayMs);
+      } else {
+        const totalRoundsDone = activeBroadcast.loopRound || 1;
+        resetBroadcastLoopState();
+        activeBroadcast.status = 'completed';
+        activeBroadcast.receiptText = totalRoundsDone > 1
+          ? `已完成全部 ${totalRoundsDone} 轮真实传输《${src.title}》 · 本轮 ${formatBytesShort(verifiedBytes)} · SHA-256 校验通过 · 送达 ${deliveredCount} 个节点`
+          : `已完成真实传输《${src.title}》 · ${formatBytesShort(verifiedBytes)} · SHA-256 校验通过 · 送达 ${deliveredCount} 个节点`;
+      }
 
       if (wasm && lastVm) {
         dispatch({
@@ -1456,7 +1598,9 @@
           leaderboard: Array.isArray(commitRes.data.leaderboard) ? commitRes.data.leaderboard : null,
         });
       }
-      showDirectToast(activeBroadcast.receiptText, 4800);
+      if (!isContinuation || !shouldContinueLoop) {
+        showDirectToast(activeBroadcast.receiptText, 4200);
+      }
       forceHudRefresh();
       return {
         ok: true,
@@ -1466,6 +1610,12 @@
         sha256: verifiedSha,
         delivered_nodes: deliveredNodes,
         receipt: rcpt,
+        looping: activeBroadcast.loopActive,
+        is_looping: !!(lastVm && lastVm.is_looping) || activeBroadcast.loopActive,
+        loop_active: activeBroadcast.loopActive,
+        loop_count: activeBroadcast.loopRound,
+        max_rounds: activeBroadcast.loopMaxRounds,
+        interval_secs: activeBroadcast.loopIntervalSecs,
         summary: activeBroadcast.receiptText,
         state_summary: snapshotSummary(),
       };
@@ -1474,6 +1624,7 @@
       activeBroadcast.running = false;
       activeBroadcast.abortController = null;
       activeBroadcast.sessionId = '';
+      resetBroadcastLoopState();
       if (wasAborted) {
         activeBroadcast.status = 'cancelled';
         return { ok: false, cancelled: true, error: '已取消传输' };
@@ -1501,7 +1652,7 @@
     if (now - lastMainBtnAt < 180) return;
     lastMainBtnAt = now;
     if (!wasm || !lastVm) return;
-    if (activeBroadcast.running) {
+    if (activeBroadcast.running || activeBroadcast.loopActive) {
       await cancelRealBroadcast();
       return;
     }
@@ -2841,12 +2992,18 @@
     }
     const isAuthed = !!(authState.authenticated || lastVm.authenticated);
     const isTx = !!(activeBroadcast.running || lastVm.is_transferring);
+    const isLoopEnabled = !!(lastVm.is_looping || activeBroadcast.loopActive);
+    const isLoopActive = !!activeBroadcast.loopActive;
+    const loopCount = Math.max(Number(activeBroadcast.loopRound) || 0, Number(lastVm.loop_count) || 0);
     const verifiedBytes = Number(lastVm.profile?.total_transfer_bytes) || 0;
     let status_text = '';
     if (isTx) {
       const sent = activeBroadcast.uploadedBytes || lastVm.verified_bytes_sent || 0;
       const tot = activeBroadcast.totalBytes || lastVm.total_bytes_to_send || 0;
-      status_text = `真实传输中: 《${activeBroadcast.title || lastVm.current_sending_scripture || '文件'}》 · ${formatBytesShort(sent)} / ${formatBytesShort(tot)}`;
+      const roundTag = isLoopActive ? ` · 第 ${activeBroadcast.loopRound + 1} 轮循环中` : '';
+      status_text = `真实传输中: 《${activeBroadcast.title || lastVm.current_sending_scripture || '文件'}》 · ${formatBytesShort(sent)} / ${formatBytesShort(tot)}${roundTag}`;
+    } else if (activeBroadcast.status === 'loop_waiting' && isLoopActive) {
+      status_text = `循环法布施进行中（已完成第 ${activeBroadcast.loopRound} 轮）：《${activeBroadcast.title || lastVm.current_sending_scripture || '文件'}》 · 等待下一轮真实传输`;
     } else if (activeBroadcast.status === 'completed' && activeBroadcast.receiptText) {
       status_text = activeBroadcast.receiptText;
     } else if (lastVm.is_in_session) {
@@ -2870,6 +3027,16 @@
       activeTab: lastVm.active_tab,
       is_transferring: isTx,
       isTransferring: isTx,
+      is_looping: isLoopEnabled,
+      isLooping: isLoopEnabled,
+      loop_active: isLoopActive,
+      loopActive: isLoopActive,
+      loop_count: loopCount,
+      loopCount: loopCount,
+      max_rounds: activeBroadcast.loopMaxRounds || 0,
+      maxRounds: activeBroadcast.loopMaxRounds || 0,
+      interval_secs: activeBroadcast.loopIntervalSecs || 0,
+      intervalSecs: activeBroadcast.loopIntervalSecs || 0,
       current_sending_scripture: activeBroadcast.title || lastVm.current_sending_scripture,
       currentSendingScripture: activeBroadcast.title || lastVm.current_sending_scripture,
       verified_bytes_sent: activeBroadcast.uploadedBytes || lastVm.verified_bytes_sent || 0,
@@ -3014,7 +3181,10 @@
       const prefix = activeBroadcast.status === 'committing'
         ? '正在校验 SHA-256'
         : (activeBroadcast.status === 'starting' ? '正在创建会话' : '正在真实传输');
-      const v = `${prefix}《${title}》`;
+      const roundPrefix = activeBroadcast.loopActive
+        ? `🔁 第 ${activeBroadcast.loopRound + 1}${activeBroadcast.loopMaxRounds > 0 ? '/' + activeBroadcast.loopMaxRounds : ''} 轮 · `
+        : '';
+      const v = `${roundPrefix}${prefix}《${title}》`;
       if (v !== lastLiveRendered.xt) { lastLiveRendered.xt = v; liveEls.xt.textContent = v; }
     }
     if (liveEls.xs) {
@@ -3105,6 +3275,17 @@
           h('div', { id: 'xfer-sub', style: 'font-size:12px;opacity:.85' }),
           h('div', { class: 'prog' }, h('i', { id: 'xfer-prog-bar' }))
         );
+      } else if (activeBroadcast.status === 'loop_waiting' && activeBroadcast.loopActive) {
+        const roundCap = activeBroadcast.loopMaxRounds > 0 ? ` / ${activeBroadcast.loopMaxRounds}` : '';
+        const waitSecs = Math.max(1, Math.ceil(Math.max(0, activeBroadcast.loopNextAtMs - Date.now()) / 1000));
+        mid = h('div', { class: 'receipt-card col pe', style: 'align-self:center;width:min(96%,420px)' },
+          h('div', { class: 'row sp' },
+            h('strong', { text: `🔁 持续循环法布施 · 已完成第 ${activeBroadcast.loopRound}${roundCap} 轮` }),
+            h('button', { class: 'btn btn-red', style: 'padding:2px 9px;font-size:11px', text: '停止循环', onClick: () => cancelRealBroadcast() })
+          ),
+          h('div', { text: activeBroadcast.receiptText || `《${activeBroadcast.title || '内容'}》真实传输校验通过` }),
+          h('div', { style: 'font-size:11px;opacity:.88', text: `约 ${waitSecs}s 后自动发起第 ${activeBroadcast.loopRound + 1} 轮真实分片上传${activeBroadcast.sha256 ? ` · SHA-256: ${activeBroadcast.sha256.slice(0, 16)}…` : ''}` })
+        );
       } else if (activeBroadcast.status === 'completed' && activeBroadcast.receiptText) {
         mid = h('div', { class: 'receipt-card col pe', style: 'align-self:center;width:min(96%,420px)' },
           h('div', { class: 'row sp' },
@@ -3145,8 +3326,26 @@
       });
       inp.placeholder = vm.is_dharma_composer_mode ? s.dharma_hint : s.ask_ai_hint;
       if (!keepInp || vm.composer_text === '') inp.value = vm.composer_text;
+      const loopOn = !!(vm.is_looping || activeBroadcast.loopActive);
+      const loopBtnLabel = activeBroadcast.loopActive
+        ? `🔁 循环中${activeBroadcast.loopRound > 0 ? ` · ${activeBroadcast.loopRound}轮` : ''}`
+        : (loopOn ? '🔁 循环开' : '🔁 单轮');
+      const isBusyOrLooping = !!(activeBroadcast.running || activeBroadcast.loopActive || vm.is_transferring);
       hud.append(top, mid || h('div'), h('div', { class: 'glass col pe', style: 'padding:12px' },
-        h('div', { class: 'row sp' }, h('strong', { style: 'font-size:14px', text: s.global_pudu }), segPill(vm.home_render_mode, vm.can_use_3d, 'select_home_render_mode', false)),
+        h('div', { class: 'row sp' },
+          h('strong', { style: 'font-size:14px', text: s.global_pudu }),
+          h('div', { class: 'row', style: 'gap:6px' },
+            h('button', {
+              id: 'btn-loop-toggle',
+              class: 'pill' + (loopOn ? ' pill-loop-on' : ''),
+              style: 'padding:5px 10px;font-size:11.5px',
+              title: loopOn ? '持续循环法布施已开启（每轮真实分片上传并校验 SHA-256，点击切回单轮）' : '当前为单轮传输（点击开启持续循环法布施）',
+              text: loopBtnLabel,
+              onClick: () => toggleLoopMode(),
+            }),
+            segPill(vm.home_render_mode, vm.can_use_3d, 'select_home_render_mode', false)
+          )
+        ),
         !vm.is_dharma_composer_mode && (vm.ai_messages.length > 0 || vm.is_ai_generating) && h('div', { class: 'chat-box col' }, vm.ai_messages.map(m => h('div', { class: 'bub ' + (m.is_user ? 'u' : 'a'), style: m.is_error ? 'border:1px solid rgba(248,113,113,.5);color:#FECACA' : '', text: m.text })), vm.is_ai_generating && h('div', { class: 'bub a', text: '...' })),
         vm.is_plus_menu_open && h('div', { class: 'menu col' },
           h('div', { class: 'row sp' }, h('button', { class: 'btn btn-purple grow', text: '🙏 全球法布施', onClick: () => dispatch({ type: 'activate_dharma_mode' }) }), h('button', { class: 'btn', text: '📎 选择本机文件', onClick: () => filePicker.click() })),
@@ -3165,6 +3364,12 @@
         vm.is_dharma_composer_mode && h('div', { class: 'wrap' },
           h('span', { class: 'chip', text: '🙏 法布施 ×', onClick: () => { selectedLocalFile = null; selectedInlineBytes = null; selectedInlineMeta = null; dispatch({ type: 'clear_dharma_mode' }); } }),
           h('span', { class: 'chip', text: `🌐 地区 ${vm.region_summary}`, onClick: () => dispatch({ type: 'open_region_selector', open: true }) }),
+          h('span', {
+            id: 'chip-loop-toggle',
+            class: 'chip' + (loopOn ? '' : ' chip-off'),
+            text: loopOn ? '🔁 持续循环: 开' : '🔁 持续循环: 关',
+            onClick: () => toggleLoopMode(),
+          }),
           vm.selected_content && h('span', {
             class: 'chip',
             text: `${vm.selected_content.kind === '本机文件' ? '📎' : '📖'} ${vm.selected_content.title} (${formatBytesShort(vm.selected_content.size_bytes)}) ×`,
@@ -3173,8 +3378,8 @@
         ),
         h('div', { class: 'composer row' },
           h('button', { id: 'btn-plus', class: 'icon-btn', text: '+', onClick: () => dispatch({ type: 'toggle_plus_menu', open: null }) }), inp,
-          (activeBroadcast.running || vm.is_transferring || vm.is_ai_generating)
-            ? h('button', { id: 'btn-stop', class: 'icon-btn btn-red', text: '■', onClick: () => (activeBroadcast.running || vm.is_transferring) ? cancelRealBroadcast() : dispatch({ type: 'stop_ai_generation' }) })
+          (isBusyOrLooping || vm.is_ai_generating)
+            ? h('button', { id: 'btn-stop', class: 'icon-btn btn-red', text: '■', onClick: () => isBusyOrLooping ? cancelRealBroadcast() : dispatch({ type: 'stop_ai_generation' }) })
             : h('button', { id: 'btn-submit', class: 'icon-btn btn-gold', text: '↑', onClick: () => { syncComposerTextFast(inp.value); dispatch({ type: 'submit_composer' }); } })
         )
       ));
@@ -3928,6 +4133,11 @@
       url,
       target_country,
       targetCountry,
+      looping,
+      interval_secs,
+      intervalSecs,
+      max_rounds,
+      maxRounds,
       note,
     } = rawArgs || {};
 
@@ -3953,6 +4163,9 @@
     const customTextArg = custom_text != null ? custom_text : (customText != null ? customText : (text != null ? text : url));
     const customTitleArg = custom_title != null ? custom_title : (customTitle != null ? customTitle : title);
     const targetArg = target_country != null ? target_country : targetCountry;
+    const explicitLoop = typeof looping === 'boolean' ? looping : null;
+    const intervalArg = interval_secs != null ? interval_secs : intervalSecs;
+    const maxRoundsArg = max_rounds != null ? max_rounds : maxRounds;
 
     const hasPkg = pkgArg != null && String(pkgArg).trim() !== '';
     const hasCustom = customTextArg != null && String(customTextArg).trim() !== '';
@@ -4000,6 +4213,10 @@
       };
     }
 
+    if (activeBroadcast.loopActive && !activeBroadcast.running) {
+      resetBroadcastLoopState();
+    }
+
     dispatch({ type: 'select_tab', tab: 'home' });
     dispatch({ type: 'activate_dharma_mode' });
     dispatch({ type: 'set_composer_text', text: '' });
@@ -4007,6 +4224,12 @@
     selectedLocalFile = null;
     selectedInlineBytes = null;
     selectedInlineMeta = null;
+
+    if (explicitLoop !== null && !!lastVm.is_looping !== explicitLoop) {
+      dispatch({ type: 'toggle_looping' });
+      localStore.is_looping = explicitLoop;
+      persistLocalStore(true);
+    }
 
     let payloadBytes;
     let contentLabel = '';
@@ -4053,12 +4276,16 @@
       local_loopback: false,
     });
 
+    const resolvedLooping = explicitLoop !== null ? explicitLoop : !!(lastVm && lastVm.is_looping);
     const result = await startRealBroadcast({
       bytes: payloadBytes,
       title: contentLabel,
       contentKind,
       mimeType,
       targetCountries: targetCodes,
+      looping: resolvedLooping,
+      intervalSecs: intervalArg != null ? Number(intervalArg) : undefined,
+      maxRounds: maxRoundsArg != null ? Number(maxRoundsArg) : undefined,
     });
     return Object.assign({
       dispatched: !!result.ok,
@@ -4067,23 +4294,34 @@
       content_kind: contentKind,
       target_country: targetCodes.join(','),
       bytes_size: payloadBytes.byteLength,
+      looping: resolvedLooping,
     }, result);
   }
 
   async function executeStopDharma() {
     await ensureReady();
-    const wasRunning = !!(activeBroadcast.running || lastVm.is_transferring);
+    const wasLooping = !!(activeBroadcast.loopActive || activeBroadcast.loopTimer);
+    const wasRunning = !!(activeBroadcast.running || wasLooping || lastVm.is_transferring);
+    const completedRounds = activeBroadcast.loopRound || 0;
     const prevTitle = activeBroadcast.title || lastVm.current_sending_scripture || '';
     if (wasRunning) {
       await cancelRealBroadcast();
     }
+    if (wasLooping && lastVm && lastVm.is_looping) {
+      dispatch({ type: 'toggle_looping' });
+      localStore.is_looping = false;
+      persistLocalStore(true);
+    }
     const snap = snapshotSummary();
     const summary = wasRunning
-      ? `已停止《${prevTitle || '内容'}》的真实法布施传输（未完成字节未计入）。`
+      ? (wasLooping
+          ? `已停止《${prevTitle || '内容'}》的持续循环法布施（已完成 ${completedRounds} 轮真实校验，未完成字节未计入）。`
+          : `已停止《${prevTitle || '内容'}》的真实法布施传输（未完成字节未计入）。`)
       : '当前没有正在进行的法布施传输。';
     return Object.assign({
       ok: true,
       stopped: wasRunning,
+      completed_rounds: completedRounds,
       statusText: (snap && snap.status_text) || summary,
       summary,
       state_summary: snap,
@@ -4094,7 +4332,7 @@
   const flagshipTools = [
     {
       name: 'dedicate_merit',
-      description: '通过 Fabushi 服务器分片流式上传并 SHA-256 校验，向真实节点发起内置经典、自定义经文或本机/内联文件的法布施传输',
+      description: '通过 Fabushi 服务器分片流式上传并 SHA-256 校验，向真实节点发起内置经典、自定义经文或本机/内联文件的法布施传输（支持 looping 持续真实循环发送）',
       inputSchema: {
         type: 'object',
         properties: {
@@ -4112,6 +4350,11 @@
           fileMimeType: { type: 'string', description: '可选文件 MIME 类型' },
           file_mime_type: { type: 'string', description: 'Optional file MIME type' },
           targetCountry: { type: 'string' },
+          looping: { type: 'boolean', description: '是否开启持续真实循环法布施（每轮均真实分片上传并校验 SHA-256）' },
+          intervalSecs: { type: 'integer', description: '可选每轮间隔秒数（默认快速连续循环）' },
+          interval_secs: { type: 'integer', description: 'Optional loop interval seconds' },
+          maxRounds: { type: 'integer', description: '循环最大轮次（0 表示持续循环直至手动停止）' },
+          max_rounds: { type: 'integer', description: 'Optional max rounds (0 for continuous loop until stopped)' },
           note: { type: 'string' },
         },
       },
@@ -4119,7 +4362,7 @@
     },
     {
       name: 'stop_dharma',
-      description: '取消当前正在进行的真实分片法布施传输任务',
+      description: '停止并取消当前正在进行的真实分片法布施传输或持续循环任务',
       inputSchema: { type: 'object', properties: {} },
       execute: executeStopDharma,
     },
@@ -4172,7 +4415,7 @@
     // Backward-compatible legacy WebMCP tool aliases
     {
       name: 'fabushi_get_status',
-      description: '读取全球法布施小程序当前实时状态（连接/登录状态、真实传输进度、已验证累计字节、禅修会话与功德档案）',
+      description: '读取全球法布施小程序当前实时状态（连接/登录状态、真实传输与循环轮次进度、已验证累计字节、禅修会话与功德档案）',
       inputSchema: { type: 'object', properties: {} },
       annotations: { readOnlyHint: true },
       execute: async () => { await ensureReady(); return snapshotSummary(); },
@@ -4215,7 +4458,7 @@
     },
     {
       name: 'fabushi_send_dharma',
-      description: `发起真实分片流式法布施传输（支持内置 8 部经典：${CANONICAL_SUTRAS.join('、')}、自定义经文 custom_title + custom_text 或含真实字节的本机/内联文件）`,
+      description: `发起真实分片流式法布施传输（支持内置 8 部经典：${CANONICAL_SUTRAS.join('、')}、自定义经文 custom_title + custom_text 或含真实字节的本机/内联文件；支持 looping 持续循环）`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -4228,13 +4471,16 @@
           file_base64: { type: 'string' },
           file_mime_type: { type: 'string' },
           target_country: { type: 'string' },
+          looping: { type: 'boolean' },
+          interval_secs: { type: 'integer' },
+          max_rounds: { type: 'integer' },
         },
       },
       execute: executeSendDharma,
     },
     {
       name: 'fabushi_stop_dharma',
-      description: '停止并取消当前正在进行的真实分片法布施传输',
+      description: '停止并取消当前正在进行的真实分片法布施传输或持续循环',
       inputSchema: { type: 'object', properties: {} },
       execute: executeStopDharma,
     },
@@ -4309,12 +4555,12 @@
       {
         name: 'fabushi_get_status',
         title: '查询法布施与修行状态',
-        description: '读取全球法布施小程序当前实时状态（连接登录状态、真实分片传输进度、服务器已验证累计字节、禅修会话与功德档案）',
+        description: '读取全球法布施小程序当前实时状态（连接登录状态、真实分片传输与循环进度、服务器已验证累计字节、禅修会话与功德档案）',
         inputSchema: { type: 'object', properties: {} },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         execution_surface: 'hybrid',
         ui_mode: 'silent',
-        intents: ['查询法布施状态', '查看我的功德', '查询修行统计', '当前传输进度'],
+        intents: ['查询法布施状态', '查看我的功德', '查询修行统计', '当前传输进度', '查看循环状态'],
         examples: ['查询我当前的法布施进度', '查看我的真实累计字节'],
         execute: async () => {
           await ensureReady();
@@ -4396,8 +4642,8 @@
       },
       {
         name: 'fabushi_send_dharma',
-        title: '发起全球法布施（真实分片传输与 SHA-256 校验）',
-        description: `通过 Fabushi 服务器分片流式上传并 SHA-256 校验，向真实节点发起内置经典（${sutrasDesc}）、自定义经文（custom_title + custom_text）或含真实字节的本机/内联文件（file_path 或 file_name + file_text / file_base64）的法布施传输`,
+        title: '发起全球法布施（真实分片传输与 SHA-256 校验，支持持续循环）',
+        description: `通过 Fabushi 服务器分片流式上传并 SHA-256 校验，向真实节点发起内置经典（${sutrasDesc}）、自定义经文（custom_title + custom_text）或含真实字节的本机/内联文件（file_path 或 file_name + file_text / file_base64）的法布施传输；传入 looping=true 开启持续真实循环发送`,
         inputSchema: {
           type: 'object',
           properties: {
@@ -4410,25 +4656,28 @@
             file_base64: { type: 'string', description: '内联二进制或文本文件的 Base64 内容' },
             file_mime_type: { type: 'string', description: '可选文件 MIME 类型（如 text/plain, application/pdf, video/mp4）' },
             target_country: { type: 'string', description: '回向目标地区 ISO 代码或中文名，ALL 代表全球（默认 ALL，如 CN / US / JP）' },
+            looping: { type: 'boolean', description: '是否开启持续真实循环法布施（每轮均真实分片上传并校验 SHA-256）' },
+            interval_secs: { type: 'integer', description: '循环每轮间隔秒数（可选，不传则每轮完成后短暂间隔立即发起下一轮）' },
+            max_rounds: { type: 'integer', description: '最大循环轮次（0 表示无限持续循环直至手动停止）' },
           },
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         execution_surface: 'hybrid',
         ui_mode: 'pip',
-        intents: ['发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '发送经文', '发送文件', '发文件', '发送本地文件', '布施文件', '上传文件', 'send file', 'send dharma'],
-        examples: ['发送金刚经', '向全球发送心经', '布施地藏经到中国', '把本地经文.txt发送到全球'],
+        intents: ['发送金刚经', '循环发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '持续循环法布施', '发送经文', '发送文件', '发文件', '发送本地文件', '布施文件', '上传文件', 'send file', 'send dharma'],
+        examples: ['发送金刚经', '循环发送心经到全球', '布施地藏经到中国', '把本地经文.txt循环发送到全球'],
         execute: executeSendDharma,
       },
       {
         name: 'fabushi_stop_dharma',
-        title: '取消全球法布施传输',
-        description: '取消当前正在进行的真实分片法布施传输（未完成分片不计入功德字节）',
+        title: '停止或取消全球法布施传输/循环',
+        description: '停止当前正在进行的真实分片法布施传输或持续循环任务（未完成分片不计入功德字节）',
         inputSchema: { type: 'object', properties: {} },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         execution_surface: 'hybrid',
         ui_mode: 'pip',
-        intents: ['停止法布施', '取消法布施传输', '停止发送经文', '结束法布施'],
-        examples: ['停止法布施', '取消当前传输'],
+        intents: ['停止法布施', '停止循环法布施', '取消法布施传输', '停止发送经文', '结束法布施'],
+        examples: ['停止法布施', '停止循环传输', '取消当前传输'],
         execute: executeStopDharma,
       },
       {
@@ -4689,7 +4938,7 @@
           practice_records: localStore.practice_records || [],
           practice_stats: stats,
           country_list: Array.isArray(localStore.country_list) && localStore.country_list.length ? localStore.country_list : ['ALL'],
-          is_looping: false,
+          is_looping: !!localStore.is_looping,
           is_field_energy_mode: false,
           is_local_loopback_enabled: false,
           unlocked_achievement_ids: Array.isArray(localStore.unlocked_achievement_ids) ? localStore.unlocked_achievement_ids : [],

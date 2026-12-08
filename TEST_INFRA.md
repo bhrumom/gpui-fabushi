@@ -4042,3 +4042,30 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-`dist/` Gate 6.7 violations; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions).
+
+
+### 2026-12-08 — Fabushi v2.26.4: Local-First Proxy/TUN Web Search & Fetch (Zero Cloud Search Relay), Built-In `browser_download` & Ghost-Stub Removal, and Global Fabushi MiniApp Loop Switch Restoration (Append-Only)
+
+- **Root Causes Addressed & Architecture**:
+  - **100% Local-First Desktop Proxy & TUN Fake-IP Compatibility (Zero Cloud Search Relay) (`crates/bot-browser/src/{backend.rs, lib.rs}`, `crates/fabushi_harness/src/{lib.rs, security/http_client.rs, security/policy.rs, security/mod.rs}`, `crates/gpui_telegram_desktop/src/app/launcher.rs`)**:
+    - Added strictly public-domain-scoped desktop TUN Fake-IP (`198.18.0.0/15`, RFC 2544) opt-in helpers (`set_desktop_tun_fake_ip_allowed`, `is_desktop_tun_fake_ip_allowed`, `is_tun_fake_ip_v4`, `is_safe_resolved_ip_for_host`), defaulting to `false` on servers/tests and enabled on desktop startup in `launcher.rs` while keeping literal IPs, `localhost`, `.local`, `.internal`, loopback, RFC 1918, CGNAT, link-local/IMDS, and ULA strictly blocked.
+    - Upgraded `SafePublicDnsResolver` and `SafeHttpClient` (`crates/fabushi_harness/src/security/http_client.rs`, 646 lines ≤ 800) to honor live OS/PAC/SOCKS5/login-shell proxy routes (`resolve_proxy_route_candidates`, bounded proxy client cache invalidated on `current_proxy_fingerprint()` change, `precheck_dns_before_proxy` SSRF guard, IPv4-first `order_socket_addrs`, and proxy connect failover).
+  - **Eliminated `ReverseMcpBridge` `browser_*` Ghost Authorization Deadlock & Shipped Real Built-In `browser_download` (`crates/gpui_telegram_agent/src/hermes/{toolsets.rs, mod.rs, tools_web_media.rs, progress.rs, context.rs}`)**:
+    - Stopped exposing ungranted `ReverseMcpBridge` `browser_*` stubs (`browser_open`/`browser_cdp`/`browser_download`) in `HermesToolExecutor::list_specs`, hashed bridge grant state in `compute_catalog_fingerprint`, aliased `browser_open` to built-in `browser_navigate`, and replaced ungranted bridge fallback with an actionable message (zero `Refusal::GrantRequired` deadlock).
+    - Added first-class built-in `browser_download` under `ToolsetId::Browser` and `BROWSER_SUBAGENT_ALLOWED_TOOLS` wired to the real interactive chat domain authorization card (`enforce_origin_policy_and_approval` including cross-origin redirect re-check), SSRF checks, pre- and post-download `is_dangerous_download` blocking, 20 MiB cap, `BrowserHostFacts` recording, and confined `SessionSandbox` or `<workspace_root>/downloads/` storage (`verify_within_root` + atomic `create_new(true)` + SHA-256).
+  - **Restored Global Fabushi MiniApp Loop Toggle UI & Real Continuous Streaming Loop (`crates/fabushi_miniapp/assets/hosted_bundle.html`, `crates/fabushi_miniapp/src/flagship_fapp.rs`)**:
+    - Restored the visible `🔁 单轮 / 循环开 / 循环中` toggle button (`#btn-loop-toggle`) in the Home `全球普渡` header bar and `#chip-loop-toggle` in the dharma composer chips row, plus a live `loop_waiting` status card and persisted `localStore.is_looping` hydration.
+    - Wired genuine multi-round chunked streaming uploads + SHA-256 commit verification in `startRealBroadcast` / `cancelRealBroadcast` / `executeSendDharma` / `executeStopDharma` using single-shot `setTimeout` (zero `setInterval` / zero fake bytes) and restored `looping` / `interval_secs` / `max_rounds` WebMCP tool parameters and `snapshotSummary()` loop fields.
+- **Automated Verification Results (`--offline --locked`, `CARGO_BUILD_JOBS=4`, rebased cleanly atop `v2.26.3` `ffa511c5`)**:
+  - `bot-browser --lib`: **31 / 31 PASS**.
+  - `fabushi_harness --lib security::`: **35 / 35 PASS** (incl. `desktop_tun_fake_ip_opt_in_is_strictly_scoped_to_public_domains`, `proxy_client_pool_caches_and_validates_proxy_urls`).
+  - `fabushi_miniapp --all-features`: **33 / 33 PASS** (`31` lib + `2` integration, incl. `flagship_web_bundle_preserves_loop_switch_and_real_continuous_loop`; plus `node --check` valid syntax and 0 forbidden power-hungry primitives on extracted `hosted_bundle.html` JS).
+  - `gpui_telegram_agent`: `browser_v2_tools_tests` (**11 / 11 PASS**, incl. `ungranted_reverse_mcp_browser_ghosts_hidden_and_builtin_browser_download_enforced`), `miniapp_famap_tests` (**15 / 15 PASS**), `web_search_tests` (**9 / 9 PASS**), `--lib browser_download_filename_derivation_and_confined_workspace_writer` (**1 / 1 PASS**).
+  - Post-rebase cross-crate locked verification at `v2.26.4`: `cargo check --offline --locked -p fabushi_app -p gpui_telegram_desktop -p gpui_telegram_server -p gpui_telegram_cli` (**PASS**, 0 errors).
+  - **Total Verified: 135 / 135 PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.26.4` across `Cargo.toml`, `Cargo.lock` (28/28 workspace crates bumped, 0 third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (120 entries, `2.26.4` at index `0`, `2.26.3` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

@@ -579,4 +579,26 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn flagship_web_bundle_preserves_loop_switch_and_real_continuous_loop() {
+        let files = flagship_payload_files();
+        let app_js = std::str::from_utf8(&files["ui/web/app.js"]).expect("utf8 app.js");
+        for required in [
+            "btn-loop-toggle",
+            "chip-loop-toggle",
+            "toggleLoopMode",
+            "toggle_looping",
+            "loopActive",
+            "loop_waiting",
+            "loop_count",
+            "_loopContinuation",
+            "clearBroadcastLoopTimer",
+        ] {
+            assert!(
+                app_js.contains(required),
+                "flagship ui/web/app.js missing required loop toggle/orchestration hook `{required}`"
+            );
+        }
+    }
 }

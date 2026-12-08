@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.26.4",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.26.4",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "全面打通本机桌面直连维基百科、维基文库与公开网页检索（零云端搜索中继）：升级 `SafeHttpClient` 与 DNS SSRF 防护以动态遵循本机系统代理（Clash/Surge/V2Ray/PAC/SOCKS5 及登录 Shell 代理）并采用 IPv4 优先连接策略；桌面端安全启用针对已校验公网域名的 TUN Fake-IP（`198.18.0.0/15`）兼容，彻底消除代理或 TUN 模式下搜索与抓取静默超时或误拦截，同时继续严密封锁回环、内网、IMDS 与字面量 IP。",
+            "根除 `browser_download` 幽灵授权死锁并上线真实内置安全下载工具：不再向模型暴露未接通 UI 与授权状态的 `ReverseMcpBridge` 占位工具（`browser_open` 自动转发至内置 `browser_navigate`），新增一等内置 `browser_download` 工具并接入聊天区实时域名授权卡片、SSRF/跨源重定向复检、危险可执行文件拦截与沙盒/工作区 `downloads/` 隔离落盘及 SHA-256 校验。",
+            "恢复「全球法布施 / 禅房」小程序循环开关与真实持续流式循环：在首页「全球普渡」标题栏及法布施输入芯片栏恢复清晰可见的「🔁 单轮 / 循环开 / 循环中」切换开关与实时轮次卡片，支持单轮/持续循环无缝切换、偏好持久化及 WebMCP `looping` / `interval_secs` / `max_rounds` 参数；每一轮循环均执行真实的服务器端分片流式上传与 SHA-256 校验，绝不虚构进度或字节。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Restored reliable 100% local-first Wikipedia, Wikisource, and public web search/fetch on Desktop without any cloud search relay: upgraded `SafeHttpClient` and DNS SSRF resolution to honor live OS/PAC/SOCKS5/login-shell proxy routes with IPv4-first ordering, and added strictly public-domain-scoped desktop TUN Fake-IP (`198.18.0.0/15`) opt-in while keeping loopback, private subnets, IMDS, and literal IPs strictly blocked.",
+            "Eliminated the `browser_download` ghost authorization deadlock and shipped a real built-in `browser_download` tool: stopped exposing ungranted `ReverseMcpBridge` `browser_*` stubs to LLMs (aliasing `browser_open` to built-in `browser_navigate`), and wired built-in `browser_download` directly into the interactive chat domain authorization card, SSRF/cross-origin redirect checks, dangerous executable blocking, and confined sandbox/workspace `downloads/` storage with SHA-256 verification.",
+            "Restored the Global Fabushi MiniApp loop toggle and real continuous streaming loop: restored the visible `🔁 Single / Loop On / Looping` switch in both the Home header and Dharma composer bar alongside a live multi-round HUD card, persisted loop preference across restarts, and wired WebMCP `looping` / `interval_secs` / `max_rounds` parameters so every round executes genuine server-verified chunked upload and SHA-256 commit."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.26.3",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.26.3",

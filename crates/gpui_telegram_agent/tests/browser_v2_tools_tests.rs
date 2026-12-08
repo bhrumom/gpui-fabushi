@@ -1225,3 +1225,150 @@ async fn browser_run_hard_stop_quarantine_discards_partial_logs_and_blocks_secre
     let _ = reg;
 }
 
+#[tokio::test]
+async fn ungranted_reverse_mcp_browser_ghosts_hidden_and_builtin_browser_download_enforced() {
+    use gpui_telegram_agent::hermes::toolsets::{ToolsetId, ToolsetPreset};
+    use gpui_telegram_agent::opencode::mcp_bridge::ReverseMcpBridge;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = Arc::new(ReverseMcpBridge::new(tmp.path(), None));
+    assert!(!bridge.current_grant().is_held());
+
+    let mut ctx = HermesToolContext::new(tmp.path())
+        .with_session("sess_dl_ghost_test", 1)
+        .with_preset(ToolsetPreset::Full);
+    ctx.reverse_mcp_bridge = Some(Arc::clone(&bridge));
+
+    // 1. Ungranted ReverseMcpBridge `browser_*` ghost tools MUST NOT leak into list_specs.
+    let specs = HermesToolExecutor::list_specs(&ctx);
+    let dl_specs: Vec<_> = specs
+        .iter()
+        .filter(|s| s.name == "browser_download")
+        .collect();
+    assert_eq!(
+        dl_specs.len(),
+        1,
+        "browser_download must appear exactly once"
+    );
+    assert_eq!(
+        dl_specs[0].toolset,
+        ToolsetId::Browser,
+        "browser_download must come from built-in ToolsetId::Browser, never ReverseMcpBridge"
+    );
+    assert!(
+        !specs.iter().any(|s| s.name == "browser_cdp"),
+        "ungranted ReverseMcpBridge browser_cdp ghost must not be exposed"
+    );
+    assert!(
+        !specs.iter().any(|s| s.name == "browser_open"),
+        "ungranted ReverseMcpBridge browser_open ghost must not be exposed"
+    );
+    assert!(
+        specs.iter().any(|s| s.name == "open_file"),
+        "non-browser ReverseMcpBridge IDE tools (open_file) remain available"
+    );
+
+    // 2. Direct call to ungranted ReverseMcpBridge `browser_cdp` must NEVER emit deadlocked GrantRequired.
+    let cdp_res = HermesToolExecutor::execute(
+        "browser_cdp",
+        json!({ "method": "Runtime.evaluate", "params": {} }),
+        &ctx,
+    )
+    .await;
+    assert!(!cdp_res.success);
+    assert!(
+        !cdp_res.output.contains("GrantRequired"),
+        "ungranted browser_cdp must not surface deadlocked GrantRequired: {}",
+        cdp_res.output
+    );
+
+    // 3. `browser_open` aliases cleanly to real built-in `browser_navigate` (SSRF check proves dispatch).
+    let open_res = HermesToolExecutor::execute(
+        "browser_open",
+        json!({ "url": "http://169.254.169.254/latest/meta-data/" }),
+        &ctx,
+    )
+    .await;
+    assert!(!open_res.success);
+    assert_eq!(open_res.tool_name, "browser_navigate");
+    assert!(!open_res.output.contains("GrantRequired"));
+
+    // 4. Built-in `browser_download` enforces SSRF & dangerous-executable guards without GrantRequired.
+    let missing_url = HermesToolExecutor::execute("browser_download", json!({}), &ctx).await;
+    assert!(!missing_url.success);
+    assert!(missing_url.output.contains("Missing required 'url'"));
+    assert!(!missing_url.output.contains("GrantRequired"));
+
+    for ssrf_url in [
+        "http://127.0.0.1:8080/sutra.xml",
+        "http://169.254.169.254/latest/meta-data/",
+        "file:///etc/passwd",
+    ] {
+        let res = HermesToolExecutor::execute(
+            "browser_download",
+            json!({ "url": ssrf_url, "filename": "sutra.xml" }),
+            &ctx,
+        )
+        .await;
+        assert!(!res.success, "SSRF URL '{ssrf_url}' must be blocked");
+        assert!(
+            !res.output.contains("GrantRequired"),
+            "SSRF block must not emit GrantRequired: {}",
+            res.output
+        );
+    }
+
+    for bad_name in ["installer.dmg", "payload.exe", "setup.pkg", "run.sh"] {
+        let res = HermesToolExecutor::execute(
+            "browser_download",
+            json!({ "url": "https://example.com/file", "filename": bad_name }),
+            &ctx,
+        )
+        .await;
+        assert!(
+            !res.success,
+            "dangerous filename '{bad_name}' must be refused before download"
+        );
+        assert!(
+            res.output.contains("Blocked dangerous executable"),
+            "unexpected refusal for '{bad_name}': {}",
+            res.output
+        );
+    }
+
+    // 5. Attached browser session with deny-listed domain blocks `browser_download` via OriginPolicy.
+    let backend = Arc::new(MockV2BrowserBackend::new(
+        "https://github.com/cbeta-org/xml-p5",
+        "CBETA",
+    ));
+    let (_tmp_b, mut ctx_b, reg_b, facts_b, _rx_b) =
+        build_v2_ctx(backend, vec!["github.com".to_string()]);
+    reg_b.set_origin_policy(browser_policy::OriginPolicyConfig {
+        allowlist: vec!["github.com".to_string()],
+        blocklist: vec!["blocked.example.com".to_string()],
+        allow_loopback_dev: false,
+        ..Default::default()
+    });
+    ctx_b.reverse_mcp_bridge = Some(Arc::clone(&bridge));
+    let denied = HermesToolExecutor::execute(
+        "browser_download",
+        json!({ "url": "https://blocked.example.com/T13n0423.xml", "filename": "T13n0423.xml" }),
+        &ctx_b,
+    )
+    .await;
+    assert!(!denied.success);
+    assert!(
+        denied.output.contains("Origin policy denied"),
+        "expected OriginPolicy denial, got: {}",
+        denied.output
+    );
+    assert!(
+        facts_b
+            .snapshot()
+            .blocked_origins
+            .iter()
+            .any(|b| b.attempted_url.contains("blocked.example.com"))
+    );
+}
+
+

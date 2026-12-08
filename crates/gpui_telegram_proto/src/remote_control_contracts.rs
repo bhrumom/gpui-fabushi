@@ -581,7 +581,8 @@ pub struct McpOAuthGrantsResponse {
     pub grants: Vec<McpOAuthGrantSummaryDto>,
 }
 
-/// Snapshot node of the host accessibility tree returned by `RemoteComputerOp::AccessibilityTree`.
+/// Snapshot node of the host accessibility tree returned by `RemoteComputerOp::AccessibilityTree`
+/// and `RemoteComputerOp::GetWindowState`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AccessibilityNodeDto {
@@ -597,6 +598,16 @@ pub struct AccessibilityNodeDto {
     pub actions: Vec<String>,
     #[serde(default)]
     pub children: Vec<AccessibilityNodeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_actions: Vec<String>,
 }
 
 /// Cursor overlay metadata accompanying a captured remote desktop frame.

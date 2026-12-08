@@ -108,6 +108,7 @@ impl SettingsComputersSections {
                 tr_str(lang, "当前设备", "Current Device")
             }
             ComputerNodeKind::LocalDevice => tr_str(lang, "同账号设备", "Account Device"),
+            ComputerNodeKind::LocalVm => tr_str(lang, "本地虚拟机", "Local VM"),
             ComputerNodeKind::CloudServer => tr_str(lang, "云服务器", "Cloud Server"),
             ComputerNodeKind::CloudSandbox => tr_str(lang, "云沙箱", "Cloud Sandbox"),
         };

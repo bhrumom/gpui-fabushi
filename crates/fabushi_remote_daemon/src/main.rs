@@ -3,6 +3,9 @@ use fabushi_remote_engine::audio::AudioPipeline;
 use fabushi_remote_engine::capture::{CaptureFormat, ScreenCaptureEngine};
 use fabushi_remote_engine::clipboard::ClipboardSyncEngine;
 use fabushi_remote_engine::control_lease::RemoteControlHub;
+use fabushi_remote_engine::cua_runtime::{
+    FabushiCuaRuntime, TargetedActionRequest, WindowStateRequest,
+};
 use fabushi_remote_engine::display_privacy::DisplayPrivacyManager;
 use fabushi_remote_engine::file_transfer::FileTransferManager;
 use fabushi_remote_engine::input::{KeyboardActionParams, MouseActionParams, NativeInputEngine};
@@ -11,7 +14,9 @@ use fabushi_remote_engine::ipc::{
 };
 use fabushi_remote_engine::power::PowerManager;
 use fabushi_remote_engine::terminal::{handle_terminal_ipc_method, PtyMuxServer};
+use fabushi_remote_engine::verify_state::VerifyStateRequest;
 use fabushi_remote_engine::{EngineResult, RemoteEngineError};
+use gpui_telegram_proto::computer_contracts::{ActionTarget, InputDeliveryMode, StatePredicateDto};
 use gpui_telegram_proto::remote_control_contracts::{
     ClipboardPayloadDto, LocalIpcRequest, LocalIpcResponse, PowerActionKind, RemoteSessionDto,
 };
@@ -122,6 +127,11 @@ fn optional_u64(params: &Value, key: &str) -> Result<Option<u64>, String> {
         .ok_or_else(|| format!("invalid unsigned integer parameter '{key}': got {val}"))
 }
 
+fn require_u64(params: &Value, key: &str) -> Result<u64, String> {
+    optional_u64(params, key)?
+        .ok_or_else(|| format!("missing required unsigned integer parameter '{key}'"))
+}
+
 fn optional_str<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
     let Some(val) = params.get(key) else {
         return Ok(None);
@@ -146,6 +156,8 @@ fn require_non_empty_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, St
 
 pub struct DaemonServices {
     pub mode: DaemonRunMode,
+    pub embedded: bool,
+    pub host_bundle_id: Option<String>,
     pub control_hub: Arc<RemoteControlHub>,
     pub pty_mux: Arc<PtyMuxServer>,
     pub capture: Arc<ScreenCaptureEngine>,
@@ -153,6 +165,7 @@ pub struct DaemonServices {
     pub clipboard: Arc<ClipboardSyncEngine>,
     pub display_privacy: Arc<DisplayPrivacyManager>,
     pub accessibility: Arc<AccessibilityEngine>,
+    pub cua_runtime: Arc<FabushiCuaRuntime>,
     pub audio: Arc<AudioPipeline>,
     pub file_transfer: Arc<FileTransferManager>,
 }
@@ -168,18 +181,39 @@ impl DaemonServices {
         control_hub: Arc<RemoteControlHub>,
     ) -> EngineResult<Self> {
         let host_id = format!("daemon-{}", std::process::id());
+        let capture = Arc::new(ScreenCaptureEngine::new());
+        let input = Arc::new(NativeInputEngine::new());
+        let accessibility = Arc::new(AccessibilityEngine);
+        let cua_runtime = Arc::new(FabushiCuaRuntime::with_daemon_version(
+            Arc::clone(&control_hub),
+            Arc::clone(&accessibility),
+            Arc::clone(&capture),
+            Arc::clone(&input),
+            env!("CARGO_PKG_VERSION"),
+        ));
         Ok(Self {
             mode,
+            embedded: false,
+            host_bundle_id: None,
             control_hub,
             pty_mux: Arc::new(PtyMuxServer::new()),
-            capture: Arc::new(ScreenCaptureEngine::new()),
-            input: Arc::new(NativeInputEngine::new()),
+            capture,
+            input,
             clipboard: Arc::new(ClipboardSyncEngine::new(host_id)),
             display_privacy: Arc::new(DisplayPrivacyManager::new()),
-            accessibility: Arc::new(AccessibilityEngine),
+            accessibility,
+            cua_runtime,
             audio: Arc::new(AudioPipeline::new()),
             file_transfer: Arc::new(FileTransferManager::new(state_dir)?),
         })
+    }
+
+    pub fn with_embedded_context(mut self, embedded: bool, host_bundle_id: Option<String>) -> Self {
+        self.embedded = embedded;
+        self.host_bundle_id = host_bundle_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
     }
 
     /// Enforces kill-switch preemption and active lease authorization before executing
@@ -267,6 +301,8 @@ impl LocalIpcHandler for DaemonServices {
                             DaemonRunMode::Agent => "agent",
                             DaemonRunMode::Foreground => "foreground",
                         },
+                        "embedded": self.embedded,
+                        "host_bundle_id": self.host_bundle_id,
                         "version": env!("CARGO_PKG_VERSION"),
                         "pid": std::process::id(),
                         "active_sessions": self.control_hub.active_count(),
@@ -349,6 +385,7 @@ impl LocalIpcHandler for DaemonServices {
                         }
                     };
                     let disconnected = self.control_hub.disconnect_session(sid);
+                    self.cua_runtime.leave_session(sid);
                     LocalIpcResponse::ok(
                         req.id,
                         serde_json::json!({
@@ -359,7 +396,16 @@ impl LocalIpcHandler for DaemonServices {
                     )
                 }
                 "sessions.disconnect_all" => {
+                    let active_ids: Vec<String> = self
+                        .control_hub
+                        .list_sessions()
+                        .into_iter()
+                        .map(|s| s.session_id)
+                        .collect();
                     let count = self.control_hub.disconnect_all();
+                    for sid in active_ids {
+                        self.cua_runtime.leave_session(&sid);
+                    }
                     let epoch = self.control_hub.override_epoch();
                     log_daemon_event(
                         "warn",
@@ -695,6 +741,369 @@ impl LocalIpcHandler for DaemonServices {
                     req.id,
                     serde_json::json!({ "tasks": self.file_transfer.list_tasks() }),
                 ),
+                "cua.capabilities" => {
+                    let caps = self.cua_runtime.get_capabilities();
+                    match serde_json::to_value(caps) {
+                        Ok(val) => LocalIpcResponse::ok(req.id, val),
+                        Err(err) => LocalIpcResponse::err(
+                            req.id,
+                            "serialization_failed",
+                            err.to_string(),
+                        ),
+                    }
+                }
+                "cua.list_apps" => match self.cua_runtime.list_apps() {
+                    Ok(apps) => match serde_json::to_value(apps) {
+                        Ok(val) => LocalIpcResponse::ok(req.id, val),
+                        Err(err) => LocalIpcResponse::err(
+                            req.id,
+                            "serialization_failed",
+                            err.to_string(),
+                        ),
+                    },
+                    Err(err) => LocalIpcResponse::err(req.id, err.error_code(), err.to_string()),
+                },
+                "cua.list_windows" => {
+                    let pid = match optional_u32(p, "pid") {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
+                        }
+                    };
+                    match self.cua_runtime.list_windows(pid) {
+                        Ok(windows) => match serde_json::to_value(windows) {
+                            Ok(val) => LocalIpcResponse::ok(req.id, val),
+                            Err(err) => LocalIpcResponse::err(
+                                req.id,
+                                "serialization_failed",
+                                err.to_string(),
+                            ),
+                        },
+                        Err(err) => {
+                            LocalIpcResponse::err(req.id, err.error_code(), err.to_string())
+                        }
+                    }
+                }
+                "cua.get_window_state" => {
+                    let session_id = match optional_str(p, "session_id") {
+                        Ok(Some(s)) => {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                return LocalIpcResponse::err(
+                                    req.id,
+                                    "invalid_params",
+                                    "parameter 'session_id' must not be empty",
+                                );
+                            }
+                            trimmed.to_string()
+                        }
+                        Ok(None) => "default".to_string(),
+                        Err(msg) => {
+                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
+                        }
+                    };
+                    let pid = match require_u32(p, "pid") {
+                        Ok(v) if v > 0 => v,
+                        Ok(_) => {
+                            return LocalIpcResponse::err(
+                                req.id,
+                                "invalid_params",
+                                "parameter 'pid' must be a positive process ID",
+                            );
+                        }
+                        Err(msg) => {
+                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
+                        }
+                    };
+                    let window_id = match optional_u64(p, "window_id") {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
+                        }
+                    };
+                    let max_depth = match optional_u32(p, "max_depth") {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
+                        }
+                    };
+                    let include_screenshot = match optional_bool(p, "include_screenshot") {
+                        Ok(v) => v.unwrap_or(false),
+                        Err(msg) => {
+                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
+                        }
+                    };
+                    let state_req = WindowStateRequest {
+                        session_id,
+                        pid,
+                        window_id,
+                        max_depth,
+                        include_screenshot,
+                    };
+                    match self.cua_runtime.get_window_state(&state_req) {
+                        Ok(snapshot) => match serde_json::to_value(snapshot) {
+                            Ok(val) => LocalIpcResponse::ok(req.id, val),
+                            Err(err) => LocalIpcResponse::err(
+                                req.id,
+                                "serialization_failed",
+                                err.to_string(),
+                            ),
+                        },
+                        Err(err) => {
+                            LocalIpcResponse::err(req.id, err.error_code(), err.to_string())
+                        }
+                    }
+                }
+                "cua.targeted_action" => {
+                    let verified_epoch =
+                        match self.enforce_control_lease(&req.id, "cua.targeted_action", p) {
+                            Ok(ep) => ep,
+                            Err(resp) => return resp,
+                        };
+                    let session_id = match optional_str(p, "session_id") {
+                        Ok(v) => v
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                        Err(msg) => {
+                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
+                        }
+                    };
+                    let action = match require_non_empty_str(p, "action") {
+                        Ok(s) => s.to_string(),
+                        Err(msg) => {
+                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
+                        }
+                    };
+                    let target = if let Some(tv) = p.get("target").filter(|v| !v.is_null()) {
+                        match serde_json::from_value::<ActionTarget>(tv.clone()) {
+                            Ok(t) => t,
+                            Err(err) => {
+                                return LocalIpcResponse::err(
+                                    req.id,
+                                    "invalid_params",
+                                    format!("invalid 'target': {err}"),
+                                );
+                            }
+                        }
+                    } else {
+                        let pid_opt = match optional_u32(p, "pid") {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                return LocalIpcResponse::err(req.id, "invalid_params", msg);
+                            }
+                        };
+                        let wid_opt = match optional_u64(p, "window_id") {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                return LocalIpcResponse::err(req.id, "invalid_params", msg);
+                            }
+                        };
+                        match (pid_opt, wid_opt) {
+                            (Some(pid), Some(window_id)) => ActionTarget::Window { pid, window_id },
+                            _ => ActionTarget::default(),
+                        }
+                    };
+                    let delivery = if let Some(dv) = p
+                        .get("delivery")
+                        .or_else(|| p.get("delivery_mode"))
+                        .filter(|v| !v.is_null())
+                    {
+                        match serde_json::from_value::<InputDeliveryMode>(dv.clone()) {
+                            Ok(d) => d,
+                            Err(err) => {
+                                return LocalIpcResponse::err(
+                                    req.id,
+                                    "invalid_params",
+                                    format!("invalid 'delivery': {err}"),
+                                );
+                            }
+                        }
+                    } else {
+                        InputDeliveryMode::Auto
+                    };
+                    let element_token = match optional_str(p, "element_token") {
+                        Ok(v) => v
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                        Err(msg) => {
+                            return LocalIpcResponse::err(req.id, "invalid_params", msg);
+                        }
+                    };
+                    let parse_opt_i32 = |key: &str| -> Result<Option<i32>, String> {
+                        let Some(val) = p.get(key) else {
+                            return Ok(None);
+                        };
+                        if val.is_null() {
+                            return Ok(None);
+                        }
+                        let raw = val.as_i64().ok_or_else(|| {
+                            format!("invalid integer parameter '{key}': got {val}")
+                        })?;
+                        i32::try_from(raw).map(Some).map_err(|_| {
+                            format!("parameter '{key}' value {raw} out of i32 range")
+                        })
+                    };
+                    let x = match parse_opt_i32("x") {
+                        Ok(v) => v,
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let y = match parse_opt_i32("y") {
+                        Ok(v) => v,
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let text = match optional_str(p, "text") {
+                        Ok(v) => v.map(ToString::to_string),
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let key = match optional_str(p, "key") {
+                        Ok(v) => v
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let modifiers = if let Some(mv) = p.get("modifiers").filter(|v| !v.is_null()) {
+                        match serde_json::from_value::<Vec<String>>(mv.clone()) {
+                            Ok(m) => m,
+                            Err(err) => {
+                                return LocalIpcResponse::err(
+                                    req.id,
+                                    "invalid_params",
+                                    format!("invalid 'modifiers': {err}"),
+                                );
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let expected_frame_id = match optional_u64(p, "expected_frame_id") {
+                        Ok(v) => v,
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let action_req = TargetedActionRequest {
+                        session_id,
+                        expected_override_epoch: Some(verified_epoch),
+                        target,
+                        delivery,
+                        action,
+                        element_token,
+                        x,
+                        y,
+                        text,
+                        key,
+                        modifiers,
+                        expected_frame_id,
+                    };
+                    match self.cua_runtime.execute_targeted_action(&action_req).await {
+                        Ok(res) => match serde_json::to_value(res) {
+                            Ok(val) => LocalIpcResponse::ok(req.id, val),
+                            Err(err) => LocalIpcResponse::err(
+                                req.id,
+                                "serialization_failed",
+                                err.to_string(),
+                            ),
+                        },
+                        Err(err) => {
+                            LocalIpcResponse::err(req.id, err.error_code(), err.to_string())
+                        }
+                    }
+                }
+                "cua.verify_state" => {
+                    let session_id = match optional_str(p, "session_id") {
+                        Ok(v) => v
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let pid = match require_u32(p, "pid") {
+                        Ok(v) if v > 0 => v,
+                        Ok(_) => {
+                            return LocalIpcResponse::err(
+                                req.id,
+                                "invalid_params",
+                                "parameter 'pid' must be a positive process ID",
+                            );
+                        }
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let window_id = match require_u64(p, "window_id") {
+                        Ok(v) => v,
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let predicates = match p.get("predicates") {
+                        Some(pv) => match serde_json::from_value::<Vec<StatePredicateDto>>(pv.clone())
+                        {
+                            Ok(preds) => preds,
+                            Err(err) => {
+                                return LocalIpcResponse::err(
+                                    req.id,
+                                    "invalid_params",
+                                    format!("invalid 'predicates': {err}"),
+                                );
+                            }
+                        },
+                        None => {
+                            return LocalIpcResponse::err(
+                                req.id,
+                                "invalid_params",
+                                "missing required 'predicates' array",
+                            );
+                        }
+                    };
+                    let timeout_ms = match optional_u64(p, "timeout_ms") {
+                        Ok(v) => v,
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let stable_samples = match optional_u32(p, "stable_samples") {
+                        Ok(Some(v)) => match u8::try_from(v) {
+                            Ok(s) => Some(s),
+                            Err(_) => {
+                                return LocalIpcResponse::err(
+                                    req.id,
+                                    "invalid_params",
+                                    format!("parameter 'stable_samples' value {v} exceeds u8::MAX"),
+                                );
+                            }
+                        },
+                        Ok(None) => None,
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let include_screenshot = match optional_bool(p, "include_screenshot") {
+                        Ok(v) => v.unwrap_or(false),
+                        Err(msg) => return LocalIpcResponse::err(req.id, "invalid_params", msg),
+                    };
+                    let verify_req = VerifyStateRequest {
+                        session_id,
+                        pid,
+                        window_id,
+                        predicates,
+                        timeout_ms,
+                        stable_samples,
+                        include_screenshot,
+                    };
+                    match self.cua_runtime.verify_state(&verify_req).await {
+                        Ok(res) => match serde_json::to_value(res) {
+                            Ok(val) => LocalIpcResponse::ok(req.id, val),
+                            Err(err) => LocalIpcResponse::err(
+                                req.id,
+                                "serialization_failed",
+                                err.to_string(),
+                            ),
+                        },
+                        Err(err) => {
+                            LocalIpcResponse::err(req.id, err.error_code(), err.to_string())
+                        }
+                    }
+                }
+                "cua.presence" => match serde_json::to_value(self.cua_runtime.list_presence()) {
+                    Ok(val) => LocalIpcResponse::ok(req.id, val),
+                    Err(err) => {
+                        LocalIpcResponse::err(req.id, "serialization_failed", err.to_string())
+                    }
+                },
                 other => LocalIpcResponse::err(
                     req.id,
                     "method_not_found",
@@ -810,28 +1219,44 @@ where
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("fabushi-remote-daemon {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DaemonCliConfig {
+    socket_override: Option<PathBuf>,
+    mode: DaemonRunMode,
+    status_only: bool,
+    embedded: bool,
+    host_bundle_id: Option<String>,
+}
 
+fn env_flag_truthy(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .map(|s| s.eq_ignore_ascii_case("1") || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes"))
+        .unwrap_or(false)
+}
+
+fn parse_daemon_cli_args(
+    args: &[String],
+    env_embedded: Option<&str>,
+    env_host_bundle_id: Option<&str>,
+) -> Result<DaemonCliConfig, String> {
     let mut socket_override: Option<PathBuf> = None;
     let mut mode = DaemonRunMode::Foreground;
     let mut status_only = false;
+    let mut embedded = env_flag_truthy(env_embedded);
+    let mut host_bundle_id = env_host_bundle_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--socket" => {
                 let Some(path) = args.get(i + 1) else {
-                    eprintln!("error: --socket requires a path argument");
-                    std::process::exit(2);
+                    return Err("--socket requires a path argument".to_string());
                 };
                 if path.trim().is_empty() {
-                    eprintln!("error: --socket path must not be empty");
-                    std::process::exit(2);
+                    return Err("--socket path must not be empty".to_string());
                 }
                 socket_override = Some(PathBuf::from(path));
                 i += 2;
@@ -848,17 +1273,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 status_only = true;
                 i += 1;
             }
+            "--embedded" => {
+                embedded = true;
+                i += 1;
+            }
+            "--host-bundle-id" => {
+                let Some(bundle) = args.get(i + 1) else {
+                    return Err("--host-bundle-id requires a bundle identifier argument".to_string());
+                };
+                let trimmed = bundle.trim();
+                if trimmed.is_empty() {
+                    return Err("--host-bundle-id must not be empty".to_string());
+                }
+                host_bundle_id = Some(trimmed.to_string());
+                i += 2;
+            }
             other => {
-                eprintln!(
-                    "error: unrecognized flag '{other}'; supported flags: --socket <path>, --daemon, --agent, --status, --version"
-                );
-                std::process::exit(2);
+                return Err(format!(
+                    "unrecognized flag '{other}'; supported flags: --socket <path>, --daemon, --agent, --embedded, --host-bundle-id <id>, --status, --version"
+                ));
             }
         }
     }
-    let endpoint = socket_override.unwrap_or_else(default_ipc_endpoint);
 
-    if status_only {
+    Ok(DaemonCliConfig {
+        socket_override,
+        mode,
+        status_only,
+        embedded,
+        host_bundle_id,
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("fabushi-remote-daemon {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    let env_embedded = std::env::var("FABUSHI_REMOTE_DAEMON_EMBEDDED").ok();
+    let env_host_bundle = std::env::var("FABUSHI_REMOTE_DAEMON_HOST_BUNDLE_ID").ok();
+    let cli = match parse_daemon_cli_args(&args, env_embedded.as_deref(), env_host_bundle.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            std::process::exit(2);
+        }
+    };
+    let mode = cli.mode;
+    let endpoint = cli.socket_override.unwrap_or_else(default_ipc_endpoint);
+
+    if cli.status_only {
         let client = LocalIpcClient::new(endpoint);
         match client.call("status", serde_json::json!({})).await {
             Ok(resp) => {
@@ -872,8 +1339,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let services: Arc<dyn LocalIpcHandler> =
-        Arc::new(DaemonServices::new(mode, default_transfer_state_dir())?);
+    let services: Arc<dyn LocalIpcHandler> = Arc::new(
+        DaemonServices::new(mode, default_transfer_state_dir())?
+            .with_embedded_context(cli.embedded, cli.host_bundle_id.clone()),
+    );
     let Some(server) = bind_ipc_server_with_standby(
         endpoint.clone(),
         services,
@@ -892,6 +1361,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         serde_json::json!({
             "endpoint": endpoint.display().to_string(),
             "mode": format!("{mode:?}"),
+            "embedded": cli.embedded,
+            "host_bundle_id": cli.host_bundle_id,
             "version": env!("CARGO_PKG_VERSION"),
         }),
     );
@@ -1322,5 +1793,267 @@ mod tests {
 
         acquired.shutdown();
         acquired.wait_stopped().await;
+    }
+
+    #[test]
+    fn daemon_cli_parses_embedded_flags_and_env_without_breaking_modes() {
+        let args = vec![
+            "fabushi-remote-daemon".into(),
+            "--agent".into(),
+            "--embedded".into(),
+            "--host-bundle-id".into(),
+            "com.fabushi.desktop".into(),
+            "--socket".into(),
+            "/tmp/fabushi-test.sock".into(),
+        ];
+        let cfg = parse_daemon_cli_args(&args, None, None).expect("parse ok");
+        assert_eq!(cfg.mode, DaemonRunMode::Agent);
+        assert!(cfg.embedded);
+        assert_eq!(cfg.host_bundle_id.as_deref(), Some("com.fabushi.desktop"));
+        assert_eq!(
+            cfg.socket_override.as_deref(),
+            Some(std::path::Path::new("/tmp/fabushi-test.sock"))
+        );
+
+        let env_cfg = parse_daemon_cli_args(
+            &["fabushi-remote-daemon".into(), "--daemon".into()],
+            Some("1"),
+            Some("com.fabushi.app"),
+        )
+        .expect("env parse ok");
+        assert_eq!(env_cfg.mode, DaemonRunMode::Daemon);
+        assert!(env_cfg.embedded);
+        assert_eq!(env_cfg.host_bundle_id.as_deref(), Some("com.fabushi.app"));
+
+        assert!(
+            parse_daemon_cli_args(
+                &["fabushi-remote-daemon".into(), "--host-bundle-id".into()],
+                None,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_cua_v2_ipc_methods_and_unified_kill_switch() {
+        fabushi_remote_engine::set_headless_test_mode(true);
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let sock = tmp.path().join("cua_v2.sock");
+        let state_dir = tmp.path().join("transfers");
+        let hub = Arc::new(RemoteControlHub::new());
+        let services = Arc::new(
+            DaemonServices::with_control_hub(DaemonRunMode::Agent, state_dir, Arc::clone(&hub))
+                .expect("services")
+                .with_embedded_context(true, Some("com.fabushi.desktop".into())),
+        );
+        let server = LocalIpcServer::bind(sock.clone(), services)
+            .await
+            .expect("bind");
+        let client = LocalIpcClient::new(sock);
+
+        // Status reports embedded TCC context cleanly.
+        let status = client.call("status", serde_json::json!({})).await.expect("status");
+        assert!(status.success);
+        assert_eq!(status.data.as_ref().unwrap()["embedded"], true);
+        assert_eq!(
+            status.data.as_ref().unwrap()["host_bundle_id"],
+            "com.fabushi.desktop"
+        );
+
+        // 1. Read-only cua.capabilities / cua.list_apps / cua.list_windows / cua.presence work without a control lease.
+        let caps = client
+            .call("cua.capabilities", serde_json::json!({}))
+            .await
+            .expect("cua.capabilities");
+        assert!(caps.success, "capabilities failed: {:?}", caps.error);
+        assert!(caps.data.as_ref().unwrap().get("os").is_some());
+
+        let apps = client
+            .call("cua.list_apps", serde_json::json!({}))
+            .await
+            .expect("cua.list_apps");
+        assert!(apps.success, "list_apps failed: {:?}", apps.error);
+
+        let wins = client
+            .call("cua.list_windows", serde_json::json!({}))
+            .await
+            .expect("cua.list_windows");
+        assert!(wins.success, "list_windows failed: {:?}", wins.error);
+        let first_win = wins.data.as_ref().unwrap().as_array().unwrap()[0].clone();
+        let pid = first_win["pid"].as_u64().unwrap() as u32;
+        let window_id = first_win["window_id"].as_u64().unwrap();
+
+        let snap_resp = client
+            .call(
+                "cua.get_window_state",
+                serde_json::json!({
+                    "session_id": "sess-cua-1",
+                    "pid": pid,
+                    "window_id": window_id,
+                    "max_depth": 6,
+                    "include_screenshot": false
+                }),
+            )
+            .await
+            .expect("cua.get_window_state");
+        assert!(snap_resp.success, "get_window_state failed: {:?}", snap_resp.error);
+        let snap_data = snap_resp.data.as_ref().unwrap();
+        let frame_id = snap_data["frame_id"].as_u64().unwrap();
+        let token = snap_data["tree"]["element_token"]
+            .as_str()
+            .expect("element_token minted")
+            .to_string();
+
+        let verify_resp = client
+            .call(
+                "cua.verify_state",
+                serde_json::json!({
+                    "session_id": "sess-cua-1",
+                    "pid": pid,
+                    "window_id": window_id,
+                    "predicates": [{ "kind": "window_exists" }],
+                    "timeout_ms": 500,
+                    "stable_samples": 1
+                }),
+            )
+            .await
+            .expect("cua.verify_state");
+        assert!(verify_resp.success, "verify_state failed: {:?}", verify_resp.error);
+        assert_eq!(verify_resp.data.as_ref().unwrap()["outcome"], "satisfied");
+
+        let presence_resp = client
+            .call("cua.presence", serde_json::json!({}))
+            .await
+            .expect("cua.presence");
+        assert!(presence_resp.success);
+        assert!(presence_resp.data.as_ref().unwrap().is_array());
+
+        // 2. cua.targeted_action MUST fail closed with "preempted" without an active lease.
+        let blocked_no_lease = client
+            .call(
+                "cua.targeted_action",
+                serde_json::json!({
+                    "session_id": "sess-cua-1",
+                    "target": { "kind": "window", "pid": pid, "window_id": window_id },
+                    "delivery": "background",
+                    "action": "focus",
+                    "element_token": token,
+                    "expected_frame_id": frame_id
+                }),
+            )
+            .await
+            .expect("targeted without lease");
+        assert!(!blocked_no_lease.success);
+        assert_eq!(blocked_no_lease.error.as_ref().unwrap().code, "preempted");
+
+        // 3. Acquire lease -> valid semantic targeted_action succeeds, while stale token / frame mismatch / unsupported background pixel delivery return exact error codes!
+        let acq = client
+            .call(
+                "sessions.acquire_lease",
+                serde_json::to_value(sample_session("sess-cua-1")).unwrap(),
+            )
+            .await
+            .expect("acquire lease");
+        assert!(acq.success);
+
+        let ok_act = client
+            .call(
+                "cua.targeted_action",
+                serde_json::json!({
+                    "session_id": "sess-cua-1",
+                    "target": { "kind": "window", "pid": pid, "window_id": window_id },
+                    "delivery": "background",
+                    "action": "focus",
+                    "element_token": token,
+                    "expected_frame_id": frame_id
+                }),
+            )
+            .await
+            .expect("valid targeted action");
+        assert!(ok_act.success, "targeted action failed: {:?}", ok_act.error);
+
+        let stale_act = client
+            .call(
+                "cua.targeted_action",
+                serde_json::json!({
+                    "session_id": "sess-cua-1",
+                    "target": { "kind": "window", "pid": pid, "window_id": window_id },
+                    "delivery": "background",
+                    "action": "focus",
+                    "element_token": "sdeadbeef:99"
+                }),
+            )
+            .await
+            .expect("stale token");
+        assert!(!stale_act.success);
+        assert_eq!(
+            stale_act.error.as_ref().unwrap().code,
+            "stale_element_token"
+        );
+
+        let mismatch_act = client
+            .call(
+                "cua.targeted_action",
+                serde_json::json!({
+                    "session_id": "sess-cua-1",
+                    "target": { "kind": "window", "pid": pid, "window_id": window_id },
+                    "delivery": "background",
+                    "action": "focus",
+                    "element_token": token,
+                    "expected_frame_id": frame_id + 999
+                }),
+            )
+            .await
+            .expect("frame mismatch");
+        assert!(!mismatch_act.success);
+        assert_eq!(mismatch_act.error.as_ref().unwrap().code, "frame_mismatch");
+
+        let unsupported_bg = client
+            .call(
+                "cua.targeted_action",
+                serde_json::json!({
+                    "session_id": "sess-cua-1",
+                    "target": { "kind": "desktop", "display_id": "primary" },
+                    "delivery": "background",
+                    "action": "click",
+                    "x": 100,
+                    "y": 100
+                }),
+            )
+            .await
+            .expect("unsupported background delivery");
+        assert!(!unsupported_bg.success);
+        assert_eq!(
+            unsupported_bg.error.as_ref().unwrap().code,
+            "unsupported_delivery"
+        );
+
+        // 4. Unified Kill-Switch (`sessions.disconnect_all`) immediately blocks cua.targeted_action!
+        let kill = client
+            .call("sessions.disconnect_all", serde_json::json!({}))
+            .await
+            .expect("disconnect_all");
+        assert!(kill.success);
+
+        let post_kill = client
+            .call(
+                "cua.targeted_action",
+                serde_json::json!({
+                    "session_id": "sess-cua-1",
+                    "target": { "kind": "desktop", "display_id": "primary" },
+                    "delivery": "foreground",
+                    "action": "click",
+                    "x": 100,
+                    "y": 100
+                }),
+            )
+            .await
+            .expect("post-kill targeted action");
+        assert!(!post_kill.success);
+        assert_eq!(post_kill.error.as_ref().unwrap().code, "preempted");
+
+        server.shutdown();
+        server.wait_stopped().await;
     }
 }

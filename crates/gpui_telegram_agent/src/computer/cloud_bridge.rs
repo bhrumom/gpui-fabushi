@@ -66,6 +66,13 @@ impl Default for AgentCloudServerConfigInput {
 /// - `"click"` / `"move"` (`x`, `y`)
 /// - `"type"` (`text`)
 /// - `"key"` (`key`)
+/// - `"get_capabilities"`
+/// - `"list_apps"`
+/// - `"list_windows"` (optional `pid`)
+/// - `"get_window_state"` (`session_id`, `pid`, optional `window_id`, `max_depth`, `include_screenshot`)
+/// - `"targeted_action"` (`session_id`, `target_kind`, `pid`/`window_id`/`display_id`, `delivery_mode`, `action`, `element_token`, `x`, `y`, `text`, `key`, `modifiers`, `expected_frame_id`)
+/// - `"verify_state"` (`session_id`, `pid`, `window_id`, `predicates_json`, optional `timeout_ms`, `stable_samples`, `include_screenshot`)
+/// - `"list_presence"`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AgentComputerExecInput {
@@ -80,6 +87,36 @@ pub struct AgentComputerExecInput {
     pub y: Option<i32>,
     pub text: Option<String>,
     pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_frame_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicates_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_screenshot: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_samples: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<String>,
 }
 
 /// Output produced by [`ComputerCloudProvider::execute_on_computer`].

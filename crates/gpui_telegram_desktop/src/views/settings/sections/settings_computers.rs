@@ -1143,6 +1143,80 @@ mod tests {
             "en",
         );
         assert!(key_msg.contains("Meta+c") && !key_msg.contains("None"));
+
+        use gpui_telegram_proto::computer_contracts::{
+            ActionTarget, ComputerNodeKind, InputDeliveryMode, StatePredicateDto,
+            StatePredicateKind,
+        };
+        assert!(!format_remote_op_human_readable(&RemoteComputerOp::GetCapabilities, "en").is_empty());
+        assert!(!format_remote_op_human_readable(&RemoteComputerOp::ListApps, "zh-CN").is_empty());
+        let win_list_msg = format_remote_op_human_readable(
+            &RemoteComputerOp::ListWindows { pid: Some(42) },
+            "en",
+        );
+        assert!(win_list_msg.contains("42"));
+        let win_state_msg = format_remote_op_human_readable(
+            &RemoteComputerOp::GetWindowState {
+                session_id: Some("s1".into()),
+                pid: 42,
+                window_id: Some(7),
+                max_depth: Some(4),
+                include_screenshot: Some(true),
+            },
+            "zh-CN",
+        );
+        assert!(win_state_msg.contains("42") && win_state_msg.contains("截图"));
+        let targeted_msg = format_remote_op_human_readable(
+            &RemoteComputerOp::TargetedAction {
+                session_id: Some("s1".into()),
+                target: ActionTarget::Window {
+                    pid: 42,
+                    window_id: 7,
+                },
+                delivery: InputDeliveryMode::Background,
+                action: "press".into(),
+                element_token: Some("s00000001:3".into()),
+                x: None,
+                y: None,
+                text: None,
+                key: None,
+                modifiers: vec![],
+                expected_frame_id: Some(1),
+            },
+            "en",
+        );
+        assert!(
+            targeted_msg.contains("background")
+                && targeted_msg.contains("press")
+                && targeted_msg.contains("s00000001:3")
+        );
+        let verify_msg = format_remote_op_human_readable(
+            &RemoteComputerOp::VerifyState {
+                session_id: None,
+                pid: 42,
+                window_id: 7,
+                predicates: vec![StatePredicateDto {
+                    kind: StatePredicateKind::WindowExists,
+                    ..Default::default()
+                }],
+                timeout_ms: Some(1000),
+                stable_samples: Some(2),
+                include_screenshot: None,
+            },
+            "en",
+        );
+        assert!(verify_msg.contains("1 predicates"));
+        assert!(!format_remote_op_human_readable(&RemoteComputerOp::ListPresence, "en").is_empty());
+
+        let vm_node = ComputerNodeDto {
+            kind: ComputerNodeKind::LocalVm,
+            os_name: "macOS 15 (Lume VM)".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::remote_hub::node_os_short_label(&vm_node, false, "en"),
+            "macOS VM"
+        );
     }
 
     #[std::prelude::v1::test]

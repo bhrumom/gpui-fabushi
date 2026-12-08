@@ -15,7 +15,43 @@ pub enum RemoteEngineError {
     Timeout(String),
     Ipc(String),
     Io(std::io::Error),
+    StaleElementToken {
+        token: String,
+        current_snapshots: Vec<String>,
+        message: String,
+    },
+    UnsupportedDelivery(String),
+    FrameMismatch {
+        expected: u64,
+        actual: Option<u64>,
+        message: String,
+    },
+    InvalidPredicate(String),
     Other(String),
+}
+
+impl RemoteEngineError {
+    /// Returns a stable machine-readable error code for IPC and API envelopes.
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::Unavailable(_) => "unavailable",
+            Self::PermissionDenied(_) => "permission_denied",
+            Self::InvalidArgument(_) => "invalid_argument",
+            Self::NotFound(_) => "not_found",
+            Self::Preempted(_) => "preempted",
+            Self::SessionRejected(_) => "session_rejected",
+            Self::NestedMuxBlocked(_) => "nested_mux_blocked",
+            Self::ChecksumMismatch { .. } => "checksum_mismatch",
+            Self::Timeout(_) => "timeout",
+            Self::Ipc(_) => "ipc_error",
+            Self::Io(_) => "io_error",
+            Self::StaleElementToken { .. } => "stale_element_token",
+            Self::UnsupportedDelivery(_) => "unsupported_delivery",
+            Self::FrameMismatch { .. } => "frame_mismatch",
+            Self::InvalidPredicate(_) => "invalid_predicate",
+            Self::Other(_) => "engine_error",
+        }
+    }
 }
 
 impl fmt::Display for RemoteEngineError {
@@ -40,6 +76,32 @@ impl fmt::Display for RemoteEngineError {
             Self::Timeout(msg) => write!(f, "operation timed out: {msg}"),
             Self::Ipc(msg) => write!(f, "local IPC error: {msg}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
+            Self::StaleElementToken {
+                token,
+                current_snapshots,
+                message,
+            } => write!(
+                f,
+                "stale element token '{token}': {message} (current snapshots: [{}])",
+                current_snapshots.join(", ")
+            ),
+            Self::UnsupportedDelivery(msg) => {
+                write!(f, "unsupported input delivery mode: {msg}")
+            }
+            Self::FrameMismatch {
+                expected,
+                actual,
+                message,
+            } => {
+                let actual_str = actual
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "<none>".to_string());
+                write!(
+                    f,
+                    "frame mismatch (expected={expected}, actual={actual_str}): {message}"
+                )
+            }
+            Self::InvalidPredicate(msg) => write!(f, "invalid verify predicate: {msg}"),
             Self::Other(msg) => f.write_str(msg),
         }
     }

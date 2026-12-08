@@ -1,5 +1,62 @@
 [
   {
+    "version": "2.19.0",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.19.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新推出 Fabushi Computer Engine v2（CUA 2.0）原生计算机操控内核（`FabushiCuaRuntime`）：新增按会话隔离的窗口语义快照与防陈旧元素令牌（`s<hex8>:<idx>`，单 `(session_id, pid)` LRU 容量 8，遵循 RFC #4722 跨会话隔离），每次操作均可绑定 `frame_id` 校验画面漂移，并内置 `PerPidMutationLock` 同进程串行锁与 macOS `FocusGuard` 焦点恢复守护，跨平台覆盖 macOS AX（含 Chromium/Electron `AXManualAccessibility` 与自定义动作分类）、Linux Wayland/X11 诚实探测及 Windows Win32 窗口枚举。",
+            "新增显式目标与投递契约（`ActionTarget::Window` / `Desktop` 与 `InputDeliveryMode::Background` / `Foreground` / `Auto`）、三态语义后置校验引擎（`VerifyStateEngine`：支持 1–8 条 `AND` 谓词、`<= 30s` 有界轮询与 `1–5` 次稳定采样，`Unknown` 严禁退化为 `Satisfied`）、自描述宿主能力探测（`HostCapabilitiesDto`）以及多人实时 AI 代理光标在线状态中心（`CursorPresenceHub` + 桌面工作台实时光标钉与 `AX`/`BG`/`LocalVM` 状态徽章 + 一键 Kill-Switch 接管横幅）。",
+            "新增 Layer-1 统一计算机使用治理层（`fabushi_harness::computer_use`）：提供启动期不可变权限模式（`Standard` / `Bounded` 能力清单 / 双标志 fail-closed `Unrestricted`）、无条件阻断浏览器/CDP 影子工具以守护唯一 `bot-browser` 栈、递归剥离 `_*` 内部键与信任边界字段、可选 MIT `cua-driver` 嵌入式 TCC 继承侧车 MCP 适配器（`--embedded` + `0600` 私有 UDS + 延迟工具目录），以及去守护进程化的本地 VM/容器沙箱管理器（`ComputerNodeKind::LocalVm`，支持 Lume 与 Docker/Podman + gVisor `runsc` 及仅限回环的 TCP/HTTP 就绪探针）。",
+            "端到端贯通 Daemon IPC（`cua.capabilities` / `cua.list_apps` / `cua.list_windows` / `cua.get_window_state` / `cua.targeted_action` / `cua.verify_state` / `cua.presence` 与 `--embedded` 启动模式）、Agent 工具集（新增 `computer_capabilities` / `computer_windows` / `computer_window_state` / `computer_verify_state` 并增强 `computer_use`）、Client/Server/DB 路由与桌面审批弹窗本地化描述。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "强化后台静默投递诚实性：当请求 `InputDeliveryMode::Background` 但目标仅支持前台像素/HID 输入时，引擎与守护进程明确返回 `unsupported_delivery` 结构化拒绝，绝不静默抢占用户前台焦点；同步将统一 `USER_OVERRIDE_EPOCH` Kill-Switch 强制覆盖所有 `cua.targeted_action` 写操作。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "加固多代理并发与信任边界安全：阻止 LLM 入参注入 `allowedRoots`、`approveNode`、`permissionMode`、`bypassApprovals` 等权限字段及 `_` 前缀内部参数，并在 `Standard` 模式下对高风险变更强制值绑定单次审批（`ApprovalLedger` SHA-256），且所有工具输出自动执行敏感凭据脱敏。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced Fabushi Computer Engine v2 (CUA 2.0) native execution runtime (`FabushiCuaRuntime`): adds session-scoped window accessibility snapshots and anti-stale element tokens (`s<hex8>:<idx>`, per-`(session_id, pid)` LRU cap 8 with RFC #4722 multi-session isolation), `expected_frame_id` drift validation, `PerPidMutationLock` per-PID serialization with macOS `FocusGuard` reflexive focus-theft restoration, and cross-platform adapters for macOS AX (including Chromium/Electron `AXManualAccessibility` and standard/custom action separation), honest Linux Wayland/X11 discovery, and Windows Win32 window enumeration.",
+            "Added explicit targeting and delivery contracts (`ActionTarget::Window` / `Desktop`, `InputDeliveryMode::Background` / `Foreground` / `Auto`), a tri-state semantic postcondition verifier (`VerifyStateEngine` evaluating 1–8 ANDed predicates with bounded `<= 30s` polling and 1–5 stability samples where `Unknown` never collapses to `Satisfied`), self-describing host capability probing (`HostCapabilitiesDto`), and multiplayer AI agent cursor presence (`CursorPresenceHub` with live viewport pins, `AX`/`BG`/`LocalVM` HUD pills, and one-click Kill-Switch Takeover banner in Desktop Workbench).",
+            "Added the Layer-1 Computer-Use governance and sandbox orchestration layer (`fabushi_harness::computer_use`): immutable launch-time permission modes (`Standard`, `Bounded` capability manifests, and fail-closed dual-flag `Unrestricted`), unconditional browser/CDP shadow tool blocking preserving `bot-browser` as the sole browser stack, recursive `_*` and trust-field argument sanitization, optional MIT `cua-driver` embedded TCC-inheriting MCP sidecar adapter (`--embedded`, private `0600` UDS, deferred tool catalog), and a daemon-agnostic Local VM/Container Sandbox manager (`ComputerNodeKind::LocalVm` supporting Lume and Docker/Podman with optional gVisor `runsc` and loopback-only TCP/HTTP readiness probes).",
+            "Wired CUA 2.0 end-to-end across `fabushi_remote_daemon` IPC (`cua.capabilities`, `cua.list_apps`, `cua.list_windows`, `cua.get_window_state`, `cua.targeted_action`, `cua.verify_state`, `cua.presence`, plus `--embedded` startup flags), Hermes Agent tools (`computer_capabilities`, `computer_windows`, `computer_window_state`, `computer_verify_state`, plus enhanced `computer_use`), `gpui_telegram_client` / `gpui_telegram_server` / SQLite `computer_store`, and Desktop settings & localized approval prompts."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Enforced strict background-delivery honesty: requesting `InputDeliveryMode::Background` against targets that only support foreground pixel/HID input now returns an explicit `unsupported_delivery` refusal instead of silently stealing foreground focus, while unifying `USER_OVERRIDE_EPOCH` Kill-Switch lease preemption across every `cua.targeted_action` mutation."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Hardened multi-agent trust boundaries: recursively strips internal `_*` arguments and forbidden privilege keys (`allowedRoots`, `approveNode`, `permissionMode`, `bypassApprovals`, etc.) before policy evaluation, enforces value-bound single-use `ApprovalLedger` SHA-256 approvals for high-risk mutations in `Standard` mode, and redacts cloud/host secrets across CUA tool outputs."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.18.0",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.18.0",

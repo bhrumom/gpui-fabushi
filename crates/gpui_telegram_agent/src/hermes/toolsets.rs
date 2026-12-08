@@ -456,6 +456,10 @@ impl LockedToolPolicy {
             "computer_file",
             "computer_screen",
             "computer_use",
+            "computer_capabilities",
+            "computer_windows",
+            "computer_window_state",
+            "computer_verify_state",
             "mcp_call",
             "mcp_list_tools",
             "sleep_and_watch",
@@ -2425,10 +2429,173 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "computer_use",
             ToolsetId::ComputerUse,
-            "Acquire/release ComputerControlLease and execute generation-fenced Remote Computer CUA actions. In authorized/Yolo sessions or bound online computers, omitting lease_id auto-acquires a lease transparently.",
-            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["acquire_lease", "release_lease", "emergency_takeover", "lease_status", "click", "move_cursor", "key_press", "type_string", "screenshot", "wait"]}, "device_id": {"type": "string"}, "computer_id": {"type": "string", "description": "Optional alias for device_id / node_id."}, "lease_id": {"type": "string"}, "x": {"type": "integer"}, "y": {"type": "integer"}, "button": {"type": "string"}, "key": {"type": "string"}, "text": {"type": "string"}, "wait_ms": {"type": "integer"}}, "required": ["action"]}),
+            "Acquire/release ComputerControlLease and execute generation-fenced Remote Computer CUA actions. Supports both legacy desktop actions (click/move_cursor/key_press/type_string/screenshot/wait) and CUA 2.0 targeted window/element actions (target, delivery=background|foreground|auto, element_token, expected_frame_id). In authorized/Yolo sessions or bound online computers, omitting lease_id auto-acquires a lease transparently.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "acquire_lease",
+                            "release_lease",
+                            "emergency_takeover",
+                            "lease_status",
+                            "click",
+                            "move_cursor",
+                            "key_press",
+                            "type_string",
+                            "screenshot",
+                            "wait",
+                            "press",
+                            "focus",
+                            "set_value",
+                            "double_click",
+                            "right_click",
+                            "scroll",
+                            "targeted_action"
+                        ]
+                    },
+                    "device_id": {"type": "string"},
+                    "node_id": {"type": "string"},
+                    "computer_id": {"type": "string", "description": "Optional alias for device_id / node_id."},
+                    "lease_id": {"type": "string"},
+                    "target": {
+                        "type": "object",
+                        "description": "Optional CUA 2.0 target: {\"kind\":\"window\",\"pid\":123,\"window_id\":456} or {\"kind\":\"desktop\",\"display_id\":\"primary\"}.",
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["window", "desktop"]},
+                            "pid": {"type": "integer"},
+                            "window_id": {"type": "integer"},
+                            "display_id": {"type": "string"}
+                        }
+                    },
+                    "delivery": {
+                        "type": "string",
+                        "enum": ["background", "foreground", "auto"],
+                        "description": "Preferred input delivery mode; 'background' refuses honestly if only foreground input is supported."
+                    },
+                    "element_token": {
+                        "type": "string",
+                        "description": "Session-scoped anti-stale AX element token (s<hex8>:<idx>) from computer_window_state."
+                    },
+                    "expected_frame_id": {
+                        "type": "integer",
+                        "description": "Optional snapshot frame_id drift guard."
+                    },
+                    "sub_action": {"type": "string", "description": "Required when action='targeted_action'."},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "button": {"type": "string"},
+                    "key": {"type": "string"},
+                    "modifiers": {"type": "array", "items": {"type": "string"}},
+                    "text": {"type": "string"},
+                    "value": {"type": "string"},
+                    "wait_ms": {"type": "integer"}
+                },
+                "required": ["action"]
+            }),
             ToolRiskLevel::High,
             false,
+        ),
+        HermesToolSpec::new(
+            "computer_capabilities",
+            ToolsetId::ComputerUse,
+            "Inspect self-describing host capabilities and limitations (a11y, background_input, window_capture, desktop_stream, local_vm) before choosing background vs foreground delivery.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string"},
+                    "computer_id": {"type": "string"}
+                }
+            }),
+            ToolRiskLevel::ReadOnly,
+            true,
+        ),
+        HermesToolSpec::new(
+            "computer_windows",
+            ToolsetId::ComputerUse,
+            "List running GUI apps and top-level windows (pid, window_id, title, bounds, focused, minimized) so actions can target exact windows without blind clicking.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string"},
+                    "computer_id": {"type": "string"},
+                    "pid": {"type": "integer", "description": "Optional process ID filter."},
+                    "include_apps": {"type": "boolean", "description": "Whether to also include running GUI app summaries."}
+                }
+            }),
+            ToolRiskLevel::ReadOnly,
+            true,
+        ),
+        HermesToolSpec::new(
+            "computer_window_state",
+            ToolsetId::ComputerUse,
+            "Capture a session-scoped accessibility tree snapshot with anti-stale element tokens (s<hex8>:<idx>), frame_id, bounds, and optional screenshot for one window.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string"},
+                    "computer_id": {"type": "string"},
+                    "pid": {"type": "integer", "description": "Target process ID from computer_windows."},
+                    "window_id": {"type": "integer", "description": "Optional target window ID."},
+                    "max_depth": {"type": "integer", "description": "Optional AX traversal depth (1..=24)."},
+                    "include_screenshot": {"type": "boolean", "description": "Include an encoded window screenshot alongside the AX tree."}
+                },
+                "required": ["pid"]
+            }),
+            ToolRiskLevel::ReadOnly,
+            true,
+        )
+        .with_parallel_safe(false),
+        HermesToolSpec::new(
+            "computer_verify_state",
+            ToolsetId::ComputerUse,
+            "Evaluate 1..=8 ANDed semantic postcondition predicates on a target window with bounded stable polling (returns tri-state satisfied|unsatisfied|unknown).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string"},
+                    "computer_id": {"type": "string"},
+                    "pid": {"type": "integer"},
+                    "window_id": {"type": "integer"},
+                    "predicates": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {
+                                    "type": "string",
+                                    "enum": [
+                                        "window_exists",
+                                        "window_bounds",
+                                        "element_exists",
+                                        "element_value_equals",
+                                        "element_value_contains",
+                                        "element_enabled",
+                                        "element_selected"
+                                    ]
+                                },
+                                "element_token": {"type": "string"},
+                                "role": {"type": "string"},
+                                "name_contains": {"type": "string"},
+                                "expected_value": {"type": "string"},
+                                "expected_bool": {"type": "boolean"},
+                                "expected_bounds": {"type": "array", "items": {"type": "integer"}},
+                                "negate": {"type": "boolean"}
+                            },
+                            "required": ["kind"]
+                        }
+                    },
+                    "timeout_ms": {"type": "integer", "description": "Max polling duration in ms (clamped <= 30000)."},
+                    "stable_samples": {"type": "integer", "description": "Consecutive matching samples required (1..=5)."},
+                    "include_screenshot": {"type": "boolean"}
+                },
+                "required": ["pid", "window_id", "predicates"]
+            }),
+            ToolRiskLevel::ReadOnly,
+            true,
         ),
         HermesToolSpec::new(
             "computer_list",
@@ -3297,6 +3464,10 @@ impl HermesToolExecutor {
             "computer_exec",
             "computer_file",
             "computer_screen",
+            "computer_capabilities",
+            "computer_windows",
+            "computer_window_state",
+            "computer_verify_state",
         ];
 
         // TIR pre-execution check (note: terminal & execute_code also run full ApprovalQueue inside tools_terminal;
@@ -3590,6 +3761,10 @@ const PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS: &[&str] = &[
     "computer_exec",
     "computer_file",
     "computer_screen",
+    "computer_capabilities",
+    "computer_windows",
+    "computer_window_state",
+    "computer_verify_state",
 ];
 
 const PROGRESSIVE_PERSONAL_FEED_SCENE_TOOLS: &[&str] =
@@ -4697,6 +4872,7 @@ async fn execute_computer_use_tool(
     mut args: Value,
     ctx: &HermesToolContext,
 ) -> HermesToolResult {
+    args = sanitize_tool_arguments(&args).value;
     let approval_mode = ctx
         .security
         .read()
@@ -4738,7 +4914,19 @@ async fn execute_computer_use_tool(
         .to_string();
     let is_fenced_cua = matches!(
         cua_action.as_str(),
-        "click" | "move_cursor" | "key_press" | "type_string" | "screenshot" | "wait"
+        "click"
+            | "move_cursor"
+            | "key_press"
+            | "type_string"
+            | "screenshot"
+            | "wait"
+            | "press"
+            | "focus"
+            | "set_value"
+            | "double_click"
+            | "right_click"
+            | "scroll"
+            | "targeted_action"
     );
     let is_lease_or_exec_tool = matches!(
         spec_name,

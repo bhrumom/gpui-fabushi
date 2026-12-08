@@ -11,6 +11,7 @@ pub mod apps;
 pub mod atomic_io;
 pub mod brand;
 pub mod brand_preamble;
+pub mod computer_use;
 pub mod drivers;
 pub mod engine;
 pub mod feed;

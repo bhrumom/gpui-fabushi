@@ -1,0 +1,934 @@
+use fabushi_remote_engine::accessibility::{
+    AccessibilityEngine, classify_ax_actions, reset_headless_fixture_state,
+};
+use fabushi_remote_engine::ax_platform::linux::{
+    parse_hyprctl_clients_json, parse_wmctrl_lpg_output,
+};
+use fabushi_remote_engine::capabilities::probe_host_capabilities;
+use fabushi_remote_engine::cua_runtime::{
+    FabushiCuaRuntime, TargetedActionRequest, WindowStateRequest,
+};
+use fabushi_remote_engine::error::{EngineResult, RemoteEngineError};
+use fabushi_remote_engine::focus_guard::{
+    FocusController, FocusGuard, NoopFocusController, PerPidMutationLock,
+};
+use fabushi_remote_engine::presence::{
+    AGENT_CURSOR_TTL_MS, CursorPresenceHub, HUMAN_CURSOR_TTL_MS,
+};
+use fabushi_remote_engine::set_headless_test_mode;
+use fabushi_remote_engine::snapshot_store::{
+    LRU_CAP_PER_PID, SnapshotElementInput, SnapshotInsertRequest, SnapshotStore,
+    format_snapshot_id, parse_element_token, reject_internal_underscore_args,
+    strip_internal_underscore_args,
+};
+use fabushi_remote_engine::verify_state::{
+    VerifyStateEngine, VerifyStateProbe, VerifyStateRequest, kleene_and, kleene_negate,
+};
+use gpui_telegram_proto::{
+    AccessibilityNodeDto, ActionTarget, AgentCursorPresenceDto, InputDeliveryMode,
+    RemoteControlMode, RemoteControllerKind, RemoteSessionDto, StatePredicateDto,
+    StatePredicateKind, VerifyOutcome, WindowInfoDto,
+};
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::time::Duration;
+
+fn init_headless() {
+    set_headless_test_mode(true);
+}
+
+fn sample_elements(label: &str) -> Vec<SnapshotElementInput> {
+    vec![
+        SnapshotElementInput {
+            element_id: format!("test:{label}:root"),
+            ax_path: "root".to_string(),
+            role: "AXWindow".to_string(),
+            name: Some(label.to_string()),
+            value: None,
+            enabled: Some(true),
+            selected: Some(false),
+            focused: Some(true),
+            bounds: Some([0, 0, 800, 600]),
+            actions: vec!["focus".to_string()],
+            custom_actions: Vec::new(),
+        },
+        SnapshotElementInput {
+            element_id: format!("test:{label}:0"),
+            ax_path: "0".to_string(),
+            role: "AXButton".to_string(),
+            name: Some("Save".to_string()),
+            value: None,
+            enabled: Some(true),
+            selected: Some(false),
+            focused: Some(false),
+            bounds: Some([20, 20, 100, 32]),
+            actions: vec!["press".to_string(), "focus".to_string()],
+            custom_actions: vec!["AXShowMenu".to_string()],
+        },
+    ]
+}
+
+fn make_session(session_id: &str) -> RemoteSessionDto {
+    RemoteSessionDto {
+        session_id: session_id.to_string(),
+        controller_kind: RemoteControllerKind::AiMcp,
+        controller_name: "Fabushi CUA Agent".to_string(),
+        controller_platform: "test".to_string(),
+        controller_id: "agent-1".to_string(),
+        target_node_id: "node-local".to_string(),
+        target_device_id: "dev-local".to_string(),
+        mode: RemoteControlMode::AiControl,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn snapshot_store_monotonic_tokens_lru_and_multi_session_isolation() {
+    let store = SnapshotStore::new();
+    assert_eq!(store.lru_cap_per_pid(), LRU_CAP_PER_PID);
+    assert_eq!(format_snapshot_id(1), "s00000001");
+    assert_eq!(parse_element_token("s00000001:3").unwrap(), ("s00000001", 3));
+    assert!(parse_element_token("bad-token").is_err());
+
+    // Session A captures window 10 on PID 42.
+    let snap_a1 = store
+        .insert_snapshot(SnapshotInsertRequest {
+            session_id: "sess-a".to_string(),
+            pid: 42,
+            window_id: 10,
+            frame_id: Some(100),
+            scale_factor_x100: 200,
+            bounds: [0, 0, 800, 600],
+            elements: sample_elements("a1"),
+        })
+        .unwrap();
+    assert_eq!(snap_a1.snapshot_id, "s00000001");
+    assert_eq!(snap_a1.elements[1].token, "s00000001:1");
+
+    // RFC #4722 multi-session isolation: Session B captures the SAME (pid=42, window_id=10).
+    let snap_b1 = store
+        .insert_snapshot(SnapshotInsertRequest {
+            session_id: "sess-b".to_string(),
+            pid: 42,
+            window_id: 10,
+            frame_id: Some(200),
+            scale_factor_x100: 200,
+            bounds: [0, 0, 800, 600],
+            elements: sample_elements("b1"),
+        })
+        .unwrap();
+    assert_eq!(snap_b1.snapshot_id, "s00000002");
+
+    // Session A's token MUST remain completely valid!
+    let resolved_a = store
+        .resolve_token("sess-a", &snap_a1.elements[1].token)
+        .expect("Session B reading window must NEVER invalidate Session A tokens");
+    assert_eq!(resolved_a.name.as_deref(), Some("Save"));
+
+    // Cross-session access MUST fail with StaleElementToken listing ONLY caller's snapshots.
+    let cross_err = store
+        .resolve_token("sess-a", &snap_b1.elements[1].token)
+        .expect_err("Session A must not resolve Session B token");
+    match cross_err {
+        RemoteEngineError::StaleElementToken {
+            current_snapshots, ..
+        } => {
+            assert_eq!(current_snapshots, vec!["s00000001".to_string()]);
+        }
+        other => panic!("expected StaleElementToken, got {other:?}"),
+    }
+
+    // Session A re-reading window 10 retires ONLY Session A's prior snapshot, NOT Session B's.
+    let snap_a2 = store
+        .insert_snapshot(SnapshotInsertRequest {
+            session_id: "sess-a".to_string(),
+            pid: 42,
+            window_id: 10,
+            frame_id: Some(101),
+            scale_factor_x100: 200,
+            bounds: [0, 0, 800, 600],
+            elements: sample_elements("a2"),
+        })
+        .unwrap();
+    assert_eq!(snap_a2.snapshot_id, "s00000003");
+
+    // Prior Session A token is now stale and lists new snapshot s00000003.
+    let stale_err = store
+        .resolve_token("sess-a", &snap_a1.elements[0].token)
+        .expect_err("prior Session A token should be retired");
+    match stale_err {
+        RemoteEngineError::StaleElementToken {
+            current_snapshots, ..
+        } => {
+            assert_eq!(current_snapshots, vec!["s00000003".to_string()]);
+        }
+        other => panic!("expected StaleElementToken, got {other:?}"),
+    }
+
+    // Session B's token is STILL live!
+    assert!(store
+        .resolve_token("sess-b", &snap_b1.elements[0].token)
+        .is_ok());
+
+    // Frame validation catches drift.
+    assert!(store.validate_frame("sess-a", 10, 101).is_ok());
+    let drift_err = store
+        .validate_frame("sess-a", 10, 100)
+        .expect_err("expected FrameMismatch on drifted frame");
+    assert!(matches!(
+        drift_err,
+        RemoteEngineError::FrameMismatch {
+            expected: 100,
+            actual: Some(101),
+            ..
+        }
+    ));
+
+    // Per-(session_id, pid) LRU capacity = 8: insert 9 distinct windows for sess-lru.
+    let mut first_token = String::new();
+    let mut second_token = String::new();
+    for wid in 1u64..=9 {
+        let s = store
+            .insert_snapshot(SnapshotInsertRequest {
+                session_id: "sess-lru".to_string(),
+                pid: 99,
+                window_id: wid,
+                frame_id: Some(wid),
+                scale_factor_x100: 100,
+                bounds: [0, 0, 400, 300],
+                elements: sample_elements(&format!("w{wid}")),
+            })
+            .unwrap();
+        if wid == 1 {
+            first_token = s.elements[0].token.clone();
+        } else if wid == 2 {
+            second_token = s.elements[0].token.clone();
+        }
+    }
+    assert_eq!(store.bucket_len("sess-lru", 99), LRU_CAP_PER_PID);
+    assert!(matches!(
+        store.resolve_token("sess-lru", &first_token),
+        Err(RemoteEngineError::StaleElementToken { .. })
+    ));
+    assert!(store.resolve_token("sess-lru", &second_token).is_ok());
+}
+
+#[test]
+fn snapshot_store_strips_and_rejects_internal_underscore_args() {
+    let raw = serde_json::json!({
+        "action": "click",
+        "_internal_override": true,
+        "nested": {
+            "x": 10,
+            "_secret_flag": "nope"
+        },
+        "items": [
+            { "ok": 1, "_hidden": 2 }
+        ]
+    });
+    let (clean, stripped) = strip_internal_underscore_args(&raw);
+    assert_eq!(stripped.len(), 3);
+    assert!(clean.get("_internal_override").is_none());
+    assert!(clean["nested"].get("_secret_flag").is_none());
+    assert!(clean["items"][0].get("_hidden").is_none());
+    assert_eq!(clean["action"], "click");
+    assert_eq!(clean["nested"]["x"], 10);
+
+    assert!(reject_internal_underscore_args(&raw).is_err());
+    assert!(reject_internal_underscore_args(&clean).is_ok());
+}
+
+#[tokio::test]
+async fn per_pid_mutation_lock_serializes_same_pid_parallels_distinct_reenters_and_prunes() {
+    let lock = Arc::new(PerPidMutationLock::new());
+
+    // 1. Same PID serializes strictly (max concurrent active count == 1).
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let lock_c = Arc::clone(&lock);
+        let active_c = Arc::clone(&active);
+        let max_c = Arc::clone(&max_active);
+        handles.push(tokio::spawn(async move {
+            lock_c
+                .run_serialized(500, || async {
+                    let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_c.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    active_c.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await;
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        lock.tracked_pid_count(),
+        0,
+        "dropped Weak PID locks must prune automatically"
+    );
+
+    // 2. Different PIDs run concurrently (proved via tokio::sync::Barrier(2)).
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let lock_a = Arc::clone(&lock);
+    let lock_b = Arc::clone(&lock);
+    let bar_a = Arc::clone(&barrier);
+    let bar_b = Arc::clone(&barrier);
+
+    let t1 = tokio::spawn(async move {
+        lock_a
+            .run_serialized(601, || async move {
+                bar_a.wait().await;
+            })
+            .await;
+    });
+    let t2 = tokio::spawn(async move {
+        lock_b
+            .run_serialized(602, || async move {
+                bar_b.wait().await;
+            })
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        t1.await.unwrap();
+        t2.await.unwrap();
+    })
+    .await
+    .expect("distinct PIDs must execute concurrently without blocking each other");
+
+    // 3. Reentrant same-task lock on same PID does NOT deadlock.
+    let inner_val = lock
+        .run_serialized(700, || async {
+            assert!(lock.is_held_by_current_task(700));
+            lock.run_serialized(700, || async {
+                assert!(lock.is_held_by_current_task(700));
+                42u32
+            })
+            .await
+        })
+        .await;
+    assert_eq!(inner_val, 42);
+    assert!(!lock.is_held_by_current_task(700));
+    assert_eq!(lock.tracked_pid_count(), 0);
+}
+
+struct MockFocusController {
+    frontmost: AtomicU32,
+    activated: Mutex<Vec<u32>>,
+}
+
+impl MockFocusController {
+    fn new(initial_pid: u32) -> Self {
+        Self {
+            frontmost: AtomicU32::new(initial_pid),
+            activated: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_frontmost(&self, pid: u32) {
+        self.frontmost.store(pid, Ordering::SeqCst);
+    }
+
+    fn activations(&self) -> Vec<u32> {
+        self.activated.lock().clone()
+    }
+}
+
+impl FocusController for MockFocusController {
+    fn frontmost_pid(&self) -> Option<u32> {
+        Some(self.frontmost.load(Ordering::SeqCst))
+    }
+
+    fn activate_pid(&self, pid: u32) -> EngineResult<()> {
+        self.frontmost.store(pid, Ordering::SeqCst);
+        self.activated.lock().push(pid);
+        Ok(())
+    }
+
+    fn supports_focus_restore(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn focus_guard_restores_prior_pid_on_reflexive_focus_theft() {
+    init_headless();
+    let ctrl = Arc::new(MockFocusController::new(100));
+    let guard = FocusGuard::with_controller(ctrl.clone(), Duration::from_millis(50));
+    assert!(guard.supports_focus_restore());
+
+    // Target PID 200 reflexively steals focus from prior PID 100 during mutation.
+    let ctrl_steal = Arc::clone(&ctrl);
+    let (res, outcome) = guard
+        .guard_async(200, || async move {
+            ctrl_steal.set_frontmost(200);
+            Ok("ok")
+        })
+        .await;
+    assert_eq!(res.unwrap(), "ok");
+    assert_eq!(outcome.prior_frontmost_pid, Some(100));
+    assert_eq!(outcome.post_action_frontmost_pid, Some(200));
+    assert!(outcome.restored_focus);
+    assert_eq!(ctrl.frontmost_pid(), Some(100));
+    assert_eq!(ctrl.activations(), vec![100]);
+
+    // When target PID 100 was ALREADY frontmost, no restore activation happens.
+    let (_, same_outcome) = guard
+        .guard_async(100, || async { Ok(()) })
+        .await;
+    assert!(!same_outcome.restored_focus);
+    assert_eq!(ctrl.activations(), vec![100]);
+
+    // NoopFocusController honestly reports unsupported.
+    let noop = FocusGuard::with_controller(Arc::new(NoopFocusController), Duration::ZERO);
+    assert!(!noop.supports_focus_restore());
+}
+
+#[test]
+fn ax_action_classification_and_linux_window_parsers() {
+    let raw = vec![
+        "AXPress".to_string(),
+        "AXConfirm".to_string(),
+        "AXShowMenu".to_string(),
+        "Name:Pin Tab".to_string(),
+        "AXPress".to_string(),
+    ];
+    let (std_acts, custom_acts) = classify_ax_actions(&raw);
+    assert_eq!(std_acts, vec!["press".to_string(), "confirm".to_string()]);
+    assert_eq!(
+        custom_acts,
+        vec!["AXShowMenu".to_string(), "Name:Pin Tab".to_string()]
+    );
+
+    let hypr_json = r#"[
+        {
+            "address": "0x55a1bc20",
+            "mapped": true,
+            "hidden": false,
+            "at": [100, 200],
+            "size": [1280, 720],
+            "monitor": 0,
+            "class": "Alacritty",
+            "title": "Terminal",
+            "pid": 4242,
+            "focusHistoryID": 0
+        }
+    ]"#;
+    let hypr_wins = parse_hyprctl_clients_json(hypr_json).unwrap();
+    assert_eq!(hypr_wins.len(), 1);
+    assert_eq!(hypr_wins[0].pid, 4242);
+    assert_eq!(hypr_wins[0].window_id, 0x55a1bc20);
+    assert_eq!(hypr_wins[0].bounds, [100, 200, 1280, 720]);
+    assert!(hypr_wins[0].is_focused);
+
+    let wmctrl_out = "0x03400007  0 7777  50  60 1024 768 host-box Fabushi Editor Window\n";
+    let x11_wins = parse_wmctrl_lpg_output(wmctrl_out, Some(0x03400007));
+    assert_eq!(x11_wins.len(), 1);
+    assert_eq!(x11_wins[0].pid, 7777);
+    assert_eq!(x11_wins[0].window_id, 0x03400007);
+    assert_eq!(x11_wins[0].title, "Fabushi Editor Window");
+    assert!(x11_wins[0].is_focused);
+}
+
+#[test]
+fn capabilities_and_presence_ttl_expiry() {
+    init_headless();
+    let caps = probe_host_capabilities("2.19.0");
+    assert_eq!(caps.daemon_version, "2.19.0");
+    assert_eq!(caps.os, std::env::consts::OS);
+    assert_eq!(caps.arch, std::env::consts::ARCH);
+    assert!(caps.features.contains_key("display_server"));
+    assert!(caps.features.contains_key("element_tokens"));
+    assert!(caps.features.contains_key("verify_state"));
+
+    let hub = CursorPresenceHub::new();
+    assert_eq!(hub.agent_ttl_ms(), AGENT_CURSOR_TTL_MS);
+    assert_eq!(hub.human_ttl_ms(), HUMAN_CURSOR_TTL_MS);
+
+    let t0 = 1_000_000i64;
+    hub.update_at(
+        AgentCursorPresenceDto {
+            session_id: "ai-1".to_string(),
+            label: "Claude".to_string(),
+            x: 100,
+            y: 200,
+            nx: 0.25,
+            ny: 0.5,
+            shape: "pointer".to_string(),
+            badge: Some("AI".to_string()),
+            active_action: Some("click".to_string()),
+            is_human: false,
+            updated_at_ms: t0,
+        },
+        t0,
+    )
+    .unwrap();
+    hub.update_at(
+        AgentCursorPresenceDto {
+            session_id: "human-1".to_string(),
+            label: "Owner".to_string(),
+            x: 300,
+            y: 400,
+            nx: 0.5,
+            ny: 0.5,
+            shape: "arrow".to_string(),
+            badge: None,
+            active_action: None,
+            is_human: true,
+            updated_at_ms: t0,
+        },
+        t0,
+    )
+    .unwrap();
+
+    // At +10s both are active.
+    assert_eq!(hub.snapshot_active_at(t0 + 10_000).len(), 2);
+    // At +20s agent (15s TTL) expired, human (60s TTL) still active.
+    let active_20s = hub.snapshot_active_at(t0 + 20_000);
+    assert_eq!(active_20s.len(), 1);
+    assert_eq!(active_20s[0].session_id, "human-1");
+    // At +65s human also expired.
+    assert!(hub.snapshot_active_at(t0 + 65_000).is_empty());
+
+    // Explicit leave removes immediately.
+    hub.update_at(
+        AgentCursorPresenceDto {
+            session_id: "ai-2".to_string(),
+            label: "Bot".to_string(),
+            is_human: false,
+            updated_at_ms: t0 + 70_000,
+            ..Default::default()
+        },
+        t0 + 70_000,
+    )
+    .unwrap();
+    assert!(hub.leave("ai-2"));
+    assert!(hub.snapshot_active_at(t0 + 70_001).is_empty());
+}
+
+struct UnavailableVerifyProbe;
+
+impl VerifyStateProbe for UnavailableVerifyProbe {
+    fn list_windows(&self, pid: u32) -> EngineResult<Vec<WindowInfoDto>> {
+        Ok(vec![WindowInfoDto {
+            pid,
+            window_id: 99,
+            title: "Opaque".to_string(),
+            app_name: "App".to_string(),
+            bounds: [0, 0, 800, 600],
+            focused: true,
+            minimized: false,
+            display_id: Some(0),
+        }])
+    }
+
+    fn capture_tree(
+        &self,
+        _session_id: &str,
+        _pid: u32,
+        _window_id: u64,
+        _store: &SnapshotStore,
+    ) -> EngineResult<Option<AccessibilityNodeDto>> {
+        Err(RemoteEngineError::Unavailable(
+            "AT-SPI2 bus unavailable".to_string(),
+        ))
+    }
+}
+
+struct SequencedValueProbe {
+    sequence: Vec<&'static str>,
+    calls: AtomicUsize,
+}
+
+impl VerifyStateProbe for SequencedValueProbe {
+    fn list_windows(&self, pid: u32) -> EngineResult<Vec<WindowInfoDto>> {
+        Ok(vec![WindowInfoDto {
+            pid,
+            window_id: 77,
+            title: "Form".to_string(),
+            app_name: "App".to_string(),
+            bounds: [0, 0, 800, 600],
+            focused: true,
+            minimized: false,
+            display_id: Some(0),
+        }])
+    }
+
+    fn capture_tree(
+        &self,
+        _session_id: &str,
+        _pid: u32,
+        _window_id: u64,
+        _store: &SnapshotStore,
+    ) -> EngineResult<Option<AccessibilityNodeDto>> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        let val = self
+            .sequence
+            .get(idx)
+            .copied()
+            .unwrap_or_else(|| *self.sequence.last().unwrap());
+        Ok(Some(AccessibilityNodeDto {
+            element_id: "seq:root".to_string(),
+            role: "AXWindow".to_string(),
+            name: Some("Form".to_string()),
+            children: vec![AccessibilityNodeDto {
+                element_id: "seq:0".to_string(),
+                role: "AXTextField".to_string(),
+                name: Some("Status".to_string()),
+                value: Some(val.to_string()),
+                enabled: None, // Intentionally unavailable to test Unknown invariant.
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+    }
+}
+
+#[tokio::test]
+async fn verify_state_tri_state_unknown_invariant_and_stability_sampling() {
+    init_headless();
+    // Kleene truth-table invariants.
+    assert_eq!(kleene_negate(VerifyOutcome::Unknown, true), VerifyOutcome::Unknown);
+    assert_eq!(kleene_negate(VerifyOutcome::Satisfied, true), VerifyOutcome::Unsatisfied);
+    assert_eq!(kleene_negate(VerifyOutcome::Unsatisfied, true), VerifyOutcome::Satisfied);
+    assert_eq!(
+        kleene_and(&[VerifyOutcome::Satisfied, VerifyOutcome::Unknown]),
+        VerifyOutcome::Unknown
+    );
+    assert_eq!(
+        kleene_and(&[VerifyOutcome::Unsatisfied, VerifyOutcome::Unknown]),
+        VerifyOutcome::Unsatisfied
+    );
+
+    let store = SnapshotStore::new();
+    let unavail_engine =
+        VerifyStateEngine::with_probe(Arc::new(UnavailableVerifyProbe), Duration::from_millis(2));
+
+    // Reject 0 and 9 predicates with InvalidArgument.
+    let zero_err = unavail_engine
+        .verify(
+            &VerifyStateRequest {
+                session_id: None,
+                pid: 1,
+                window_id: 99,
+                predicates: vec![],
+                timeout_ms: Some(0),
+                stable_samples: Some(1),
+                include_screenshot: false,
+            },
+            &store,
+            None,
+        )
+        .await
+        .expect_err("0 predicates must be rejected");
+    assert!(matches!(zero_err, RemoteEngineError::InvalidArgument(_)));
+
+    let nine_preds = vec![
+        StatePredicateDto {
+            kind: StatePredicateKind::WindowExists,
+            ..Default::default()
+        };
+        9
+    ];
+    let nine_err = unavail_engine
+        .verify(
+            &VerifyStateRequest {
+                session_id: None,
+                pid: 1,
+                window_id: 99,
+                predicates: nine_preds,
+                timeout_ms: Some(0),
+                stable_samples: Some(1),
+                include_screenshot: false,
+            },
+            &store,
+            None,
+        )
+        .await
+        .expect_err(">8 predicates must be rejected");
+    assert!(matches!(nine_err, RemoteEngineError::InvalidArgument(_)));
+
+    // CRITICAL INVARIANT: Unavailable AX with negate=true MUST stay Unknown (NEVER Satisfied!).
+    let res_unknown = unavail_engine
+        .verify(
+            &VerifyStateRequest {
+                session_id: None,
+                pid: 1,
+                window_id: 99,
+                predicates: vec![StatePredicateDto {
+                    kind: StatePredicateKind::ElementExists,
+                    role: Some("AXButton".to_string()),
+                    negate: true,
+                    ..Default::default()
+                }],
+                timeout_ms: Some(0),
+                stable_samples: Some(1),
+                include_screenshot: false,
+            },
+            &store,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_unknown.outcome, VerifyOutcome::Unknown);
+
+    // Flaky state transitions require `stable_samples = 3` consecutive Satisfied samples.
+    let seq_probe = Arc::new(SequencedValueProbe {
+        sequence: vec!["loading", "done", "loading", "done", "done", "done"],
+        calls: AtomicUsize::new(0),
+    });
+    let seq_engine =
+        VerifyStateEngine::with_probe(seq_probe.clone(), Duration::from_millis(2));
+    let res_stable = seq_engine
+        .verify(
+            &VerifyStateRequest {
+                session_id: None,
+                pid: 1,
+                window_id: 77,
+                predicates: vec![StatePredicateDto {
+                    kind: StatePredicateKind::ElementValueEquals,
+                    role: Some("AXTextField".to_string()),
+                    name_contains: Some("Status".to_string()),
+                    expected_value: Some("done".to_string()),
+                    ..Default::default()
+                }],
+                timeout_ms: Some(1_000),
+                stable_samples: Some(3),
+                include_screenshot: false,
+            },
+            &store,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_stable.outcome, VerifyOutcome::Satisfied);
+    assert_eq!(res_stable.stable_samples_observed, 3);
+    assert_eq!(seq_probe.calls.load(Ordering::SeqCst), 6);
+
+    // Missing `enabled: None` attribute MUST return Unknown even with negate=true.
+    let res_attr_unknown = seq_engine
+        .verify(
+            &VerifyStateRequest {
+                session_id: None,
+                pid: 1,
+                window_id: 77,
+                predicates: vec![StatePredicateDto {
+                    kind: StatePredicateKind::ElementEnabled,
+                    role: Some("AXTextField".to_string()),
+                    expected_bool: Some(true),
+                    negate: true,
+                    ..Default::default()
+                }],
+                timeout_ms: Some(0),
+                stable_samples: Some(1),
+                include_screenshot: false,
+            },
+            &store,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_attr_unknown.outcome, VerifyOutcome::Unknown);
+}
+
+#[tokio::test]
+async fn cua_runtime_kill_switch_delivery_honesty_frame_drift_and_end_to_end_flow() {
+    init_headless();
+    reset_headless_fixture_state();
+    let runtime = FabushiCuaRuntime::headless();
+
+    // Legacy v1 AccessibilityEngine remains compatible.
+    let ax = AccessibilityEngine;
+    assert_eq!(ax.capture_tree(Some(2)).unwrap().element_id, "headless-root");
+
+    // 1. Discover apps & windows.
+    let apps = runtime.list_apps().unwrap();
+    assert!(!apps.is_empty());
+    let windows = runtime.list_windows(None).unwrap();
+    assert!(!windows.is_empty());
+    let target_win = &windows[0];
+
+    // 2. Capture window state with minted element tokens & screenshot.
+    let snap = runtime
+        .get_window_state(&WindowStateRequest {
+            session_id: "cua-sess-1".to_string(),
+            pid: target_win.pid,
+            window_id: Some(target_win.window_id),
+            max_depth: Some(6),
+            include_screenshot: true,
+        })
+        .unwrap();
+    assert!(snap.snapshot_id.starts_with('s'));
+    assert!(snap
+        .frame_data_url
+        .as_deref()
+        .is_some_and(|url| url.starts_with("data:image/jpeg;base64,")));
+    let tree = snap.tree.as_ref().expect("window tree must be present");
+    assert!(tree.element_token.is_some());
+    let text_field = tree
+        .children
+        .iter()
+        .find(|n| n.role == "AXTextField")
+        .expect("headless fixture includes AXTextField");
+    let tf_token = text_field
+        .element_token
+        .clone()
+        .expect("every node must have a minted element_token");
+
+    // 3. Unregistered session MUST be blocked by RemoteControlHub::verify_control_lease!
+    let no_lease_err = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some("cua-sess-1".to_string()),
+            expected_override_epoch: None,
+            target: ActionTarget::Window {
+                pid: target_win.pid,
+                window_id: target_win.window_id,
+            },
+            delivery: InputDeliveryMode::Background,
+            action: "set_value".to_string(),
+            element_token: Some(tf_token.clone()),
+            x: None,
+            y: None,
+            text: Some("hello world".to_string()),
+            key: None,
+            modifiers: Vec::new(),
+            expected_frame_id: Some(snap.frame_id),
+        })
+        .await
+        .expect_err("unregistered session must be blocked");
+    assert!(matches!(no_lease_err, RemoteEngineError::Preempted(_)));
+    assert_eq!(no_lease_err.error_code(), "preempted");
+
+    // Register active AI control session.
+    runtime
+        .control_hub()
+        .register_session(make_session("cua-sess-1"));
+
+    // 4. Raw coordinate action requesting Background delivery MUST be refused honestly!
+    let bg_refusal = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some("cua-sess-1".to_string()),
+            expected_override_epoch: None,
+            target: ActionTarget::Desktop {
+                display_id: "primary".to_string(),
+            },
+            delivery: InputDeliveryMode::Background,
+            action: "click".to_string(),
+            element_token: None,
+            x: Some(120),
+            y: Some(240),
+            text: None,
+            key: None,
+            modifiers: Vec::new(),
+            expected_frame_id: None,
+        })
+        .await
+        .expect_err("raw pixel action in background mode must refuse with UnsupportedDelivery");
+    assert!(matches!(bg_refusal, RemoteEngineError::UnsupportedDelivery(_)));
+    assert_eq!(bg_refusal.error_code(), "unsupported_delivery");
+
+    // 5. Frame drift mismatch MUST fail with FrameMismatch!
+    let drift_err = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some("cua-sess-1".to_string()),
+            expected_override_epoch: None,
+            target: ActionTarget::Window {
+                pid: target_win.pid,
+                window_id: target_win.window_id,
+            },
+            delivery: InputDeliveryMode::Background,
+            action: "set_value".to_string(),
+            element_token: Some(tf_token.clone()),
+            x: None,
+            y: None,
+            text: Some("stale frame".to_string()),
+            key: None,
+            modifiers: Vec::new(),
+            expected_frame_id: Some(snap.frame_id + 999),
+        })
+        .await
+        .expect_err("mismatched expected_frame_id must fail with FrameMismatch");
+    assert!(matches!(drift_err, RemoteEngineError::FrameMismatch { .. }));
+    assert_eq!(drift_err.error_code(), "frame_mismatch");
+
+    // 6. Valid semantic token action succeeds in background and updates cursor presence.
+    let res = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some("cua-sess-1".to_string()),
+            expected_override_epoch: None,
+            target: ActionTarget::Window {
+                pid: target_win.pid,
+                window_id: target_win.window_id,
+            },
+            delivery: InputDeliveryMode::Background,
+            action: "set_value".to_string(),
+            element_token: Some(tf_token.clone()),
+            x: None,
+            y: None,
+            text: Some("verified-cua-2".to_string()),
+            key: None,
+            modifiers: Vec::new(),
+            expected_frame_id: Some(snap.frame_id),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.delivered_mode, InputDeliveryMode::Background);
+    assert_eq!(res.element_token.as_deref(), Some(tf_token.as_str()));
+    assert_eq!(runtime.list_presence().len(), 1);
+
+    // 7. VerifyState confirms the semantic postcondition with 2 consecutive stable samples.
+    let verify = runtime
+        .verify_state(&VerifyStateRequest {
+            session_id: Some("cua-sess-1".to_string()),
+            pid: target_win.pid,
+            window_id: target_win.window_id,
+            predicates: vec![
+                StatePredicateDto {
+                    kind: StatePredicateKind::WindowExists,
+                    ..Default::default()
+                },
+                StatePredicateDto {
+                    kind: StatePredicateKind::ElementValueEquals,
+                    element_token: Some(tf_token.clone()),
+                    expected_value: Some("verified-cua-2".to_string()),
+                    ..Default::default()
+                },
+            ],
+            timeout_ms: Some(500),
+            stable_samples: Some(2),
+            include_screenshot: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(verify.outcome, VerifyOutcome::Satisfied);
+    assert_eq!(verify.stable_samples_observed, 2);
+    assert!(verify.frame_data_url.is_some());
+
+    // 8. Kill-Switch preemption immediately blocks subsequent mutations!
+    runtime.control_hub().disconnect_all();
+    let killed_err = runtime
+        .execute_targeted_action(&TargetedActionRequest {
+            session_id: Some("cua-sess-1".to_string()),
+            expected_override_epoch: None,
+            target: ActionTarget::Window {
+                pid: target_win.pid,
+                window_id: target_win.window_id,
+            },
+            delivery: InputDeliveryMode::Background,
+            action: "press".to_string(),
+            element_token: Some(tf_token),
+            x: None,
+            y: None,
+            text: None,
+            key: None,
+            modifiers: Vec::new(),
+            expected_frame_id: None,
+        })
+        .await
+        .expect_err("Kill-Switch disconnect_all must immediately block CUA mutations");
+    assert!(matches!(killed_err, RemoteEngineError::Preempted(_)));
+}

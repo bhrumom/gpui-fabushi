@@ -14,8 +14,9 @@ use gpui::{
 use gpui_telegram_client::TelegramClient;
 use gpui_telegram_client::net::shared_remote_engine;
 use gpui_telegram_proto::computer_contracts::{
-    ComputerListResponse, ComputerNodeDto, ComputerNodeKind, PendingComputerCommandDto,
-    RemoteComputerCommandRequest, RemoteComputerOp, UpdateBotComputerRequest,
+    AgentCursorPresenceDto, ComputerListResponse, ComputerNodeDto, ComputerNodeKind,
+    HostCapabilitiesDto, PendingComputerCommandDto, RemoteComputerCommandRequest, RemoteComputerOp,
+    UpdateBotComputerRequest,
 };
 use gpui_telegram_proto::remote_control_contracts::{
     DisplayInfoDto, FileConflictPolicy, FileTransferDirection, FileTransferStatus,
@@ -1691,13 +1692,14 @@ impl AppShell {
             self.handle_workbench_command(node_id.clone(), cmd, overlay.clone(), cx);
         }
 
-        // Query multi-monitor layout immediately for accurate Retina / multi-monitor pointer mapping.
+        // Query multi-monitor layout & CUA 2.0 host capabilities immediately.
         self.handle_workbench_command(
             node_id.clone(),
             WorkbenchCommand::ListDisplays,
             overlay.clone(),
             cx,
         );
+        self.fetch_remote_host_capabilities(node_id.clone(), overlay.clone(), cx);
         if initial_tab == WorkbenchTab::RemoteFiles {
             let cwd = overlay.read(cx).remote_cwd.clone();
             self.handle_workbench_command(
@@ -1902,6 +1904,9 @@ impl AppShell {
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let mut reconnect_attempt: u32 = 0;
             let mut last_clip_poll_at = Instant::now();
+            let mut last_presence_poll_at = Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now);
 
             loop {
                 let wake_fut = wb_wake_notify.notified();
@@ -2039,6 +2044,14 @@ impl AppShell {
                                     shell.poll_remote_clipboard_once(
                                         node_id.clone(),
                                         last_clip_seq,
+                                        overlay.clone(),
+                                        cx,
+                                    );
+                                }
+                                if last_presence_poll_at.elapsed() >= Duration::from_millis(2000) {
+                                    last_presence_poll_at = Instant::now();
+                                    shell.poll_remote_presence_once(
+                                        node_id.clone(),
                                         overlay.clone(),
                                         cx,
                                     );
@@ -2324,6 +2337,117 @@ impl AppShell {
                             if should_apply {
                                 cx.write_to_clipboard(ClipboardItem::new_string(txt));
                             }
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn fetch_remote_host_capabilities(
+        &mut self,
+        node_id: String,
+        overlay: Entity<ComputerWorkbench>,
+        cx: &mut Context<Self>,
+    ) {
+        if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
+            return;
+        }
+        let Some(fence) = self.computer_fence() else {
+            return;
+        };
+        let relay_token = overlay.read(cx).assist_relay_token.clone();
+        let caller_label = self
+            .session_sync
+            .username
+            .clone()
+            .unwrap_or_else(|| "Desktop".to_string());
+        let c = fence.client().clone();
+        let req = RemoteComputerCommandRequest {
+            node_id,
+            caller_device_id: Some(c.device_id()),
+            caller_bot_id: None,
+            caller_label,
+            operation: RemoteComputerOp::GetCapabilities,
+        };
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let tok = fence.token().to_string();
+            let epoch = fence.client_epoch();
+            let res = run_on_tokio(&c.clone(), async move {
+                execute_remote_op_any_token(&c, &tok, epoch, relay_token.as_deref(), &req).await
+            })
+            .await
+            .and_then(|inner| inner);
+            let _ = weak.update(app, |shell, cx| {
+                if !shell.computer_fence_matches(&fence)
+                    || shell.overlays.computer_overlay.as_ref() != Some(&overlay)
+                {
+                    return;
+                }
+                if let Ok(out) = res {
+                    if out.ok {
+                        if let Ok(caps) = serde_json::from_str::<HostCapabilitiesDto>(&out.stdout) {
+                            overlay.update(cx, |wb, wcx| {
+                                if wb.set_host_capabilities(Some(caps)) {
+                                    wcx.notify();
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn poll_remote_presence_once(
+        &mut self,
+        node_id: String,
+        overlay: Entity<ComputerWorkbench>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fence) = self.computer_fence() else {
+            return;
+        };
+        let relay_token = overlay.read(cx).assist_relay_token.clone();
+        let caller_label = self
+            .session_sync
+            .username
+            .clone()
+            .unwrap_or_else(|| "Desktop".to_string());
+        let c = fence.client().clone();
+        let req = RemoteComputerCommandRequest {
+            node_id,
+            caller_device_id: Some(c.device_id()),
+            caller_bot_id: None,
+            caller_label,
+            operation: RemoteComputerOp::ListPresence,
+        };
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let tok = fence.token().to_string();
+            let epoch = fence.client_epoch();
+            let res = run_on_tokio(&c.clone(), async move {
+                execute_remote_op_any_token(&c, &tok, epoch, relay_token.as_deref(), &req).await
+            })
+            .await
+            .and_then(|inner| inner);
+            let _ = weak.update(app, |shell, cx| {
+                if !shell.computer_fence_matches(&fence)
+                    || shell.overlays.computer_overlay.as_ref() != Some(&overlay)
+                {
+                    return;
+                }
+                if let Ok(out) = res {
+                    if out.ok {
+                        if let Ok(cursors) =
+                            serde_json::from_str::<Vec<AgentCursorPresenceDto>>(&out.stdout)
+                        {
+                            overlay.update(cx, |wb, wcx| {
+                                if wb.set_agent_cursors(cursors) {
+                                    wcx.notify();
+                                }
+                            });
                         }
                     }
                 }
@@ -3126,6 +3250,14 @@ impl AppShell {
                 self.start_remote_file_download(node_id, remote_path.clone(), overlay, cx);
                 return;
             }
+            WorkbenchCommand::KillSwitchTakeover => {
+                self.disconnect_all_remote_control(cx);
+                overlay.update(cx, |wb, wcx| {
+                    wb.active_agent_cursors.clear();
+                    wcx.notify();
+                });
+                return;
+            }
             _ => {}
         }
 
@@ -3428,7 +3560,8 @@ impl AppShell {
             WorkbenchCommand::TakeScreenshot
             | WorkbenchCommand::ReconnectNow
             | WorkbenchCommand::UploadLocalFile { .. }
-            | WorkbenchCommand::DownloadRemoteFile { .. } => unreachable!(),
+            | WorkbenchCommand::DownloadRemoteFile { .. }
+            | WorkbenchCommand::KillSwitchTakeover => unreachable!(),
         };
 
         let caller_label = self
@@ -3790,7 +3923,8 @@ impl AppShell {
                                 WorkbenchCommand::TakeScreenshot
                                 | WorkbenchCommand::ReconnectNow
                                 | WorkbenchCommand::UploadLocalFile { .. }
-                                | WorkbenchCommand::DownloadRemoteFile { .. } => {}
+                                | WorkbenchCommand::DownloadRemoteFile { .. }
+                                | WorkbenchCommand::KillSwitchTakeover => {}
                             }
                             wcx.notify();
                         });

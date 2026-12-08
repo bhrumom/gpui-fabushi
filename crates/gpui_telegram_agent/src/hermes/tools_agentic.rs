@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 
 use crate::acp::{SubagentLifecycleStatus, SubagentLineage};
+use crate::computer::cua_executor::TargetedCuaRequest;
 use crate::computer::{
     AgentCloudServerConfigInput, AgentComputerExecInput, AgentComputerExecOutput,
     CUA_BACKEND_UNAVAILABLE_ERR, ComputerCloudProvider, CuaAction, CuaExecutor,
@@ -14,6 +15,8 @@ use crate::computer::{
 use crate::mcp::{ToolPermissionDock, ToolPermissionRequest, ToolRiskLevel};
 use crate::talk::TalkSessionState;
 use crate::tasks::{CronExecutionRecord, CronRoutine};
+use fabushi_harness::sanitize_tool_arguments;
+use gpui_telegram_proto::computer_contracts::{ActionTarget, InputDeliveryMode, StatePredicateDto};
 
 use mahayana_host_runtime::agents::agent_messaging::{
     SAND_CREATE_AGENT_TOOL_NAME, SAND_SEND_TO_AGENT_TOOL_NAME, SAND_UPDATE_AGENT_TOOL_NAME,
@@ -194,6 +197,10 @@ pub async fn execute_agentic_tool(
         "computer_exec" => tool_computer_exec(args, ctx).await,
         "computer_file" => tool_computer_file(args, ctx).await,
         "computer_screen" => tool_computer_screen(args, ctx).await,
+        "computer_capabilities" => tool_computer_capabilities(args, ctx).await,
+        "computer_windows" => tool_computer_windows(args, ctx).await,
+        "computer_window_state" => tool_computer_window_state(args, ctx).await,
+        "computer_verify_state" => tool_computer_verify_state(args, ctx).await,
         "voice_session" => tool_voice_session(args, ctx),
         "manage_connections" => tool_manage_connections(args, ctx).await,
         "think" | "reason" => tool_reasoning(name, args),
@@ -1609,7 +1616,159 @@ async fn tool_desktop_ui_act(args: Value, ctx: &HermesToolContext) -> HermesTool
     .with_ui_action(action)
 }
 
-async fn tool_computer_use(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+const FORBIDDEN_CUA_TRUST_KEYS: &[&str] = &[
+    "allowedroots",
+    "allowed_roots",
+    "approvenode",
+    "approve_node",
+    "permissionmode",
+    "permission_mode",
+    "bypassapprovals",
+    "bypass_approvals",
+    "usercontrolled",
+    "user_controlled",
+    "costcredits",
+    "cost_credits",
+    "walletbalance",
+    "wallet_balance",
+    "activeturnowner",
+    "active_turn_owner",
+    "overrideepoch",
+    "override_epoch",
+    "leasevalid",
+    "lease_valid",
+    "sessionid",
+    "session_id",
+];
+
+fn strip_forbidden_cua_keys(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            map.retain(|k, _| {
+                if k.starts_with('_') {
+                    return false;
+                }
+                let lower = k.to_ascii_lowercase();
+                !FORBIDDEN_CUA_TRUST_KEYS.contains(&lower.as_str())
+            });
+            for v in map.values_mut() {
+                strip_forbidden_cua_keys(v);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_forbidden_cua_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Sanitizes LLM-supplied Computer-Use tool arguments by running the harness trust-field
+/// sanitizer and recursively removing underscore-prefixed or trust-escalation keys.
+fn sanitize_cua_tool_args(raw: &Value) -> Value {
+    let mut cleaned = sanitize_tool_arguments(raw).value;
+    strip_forbidden_cua_keys(&mut cleaned);
+    cleaned
+}
+
+fn parse_cua_target_arg(args: &Value) -> std::result::Result<ActionTarget, String> {
+    if let Some(target_val) = args.get("target").filter(|v| !v.is_null()) {
+        if let Ok(parsed) = serde_json::from_value::<ActionTarget>(target_val.clone()) {
+            if let ActionTarget::Window { pid, .. } = &parsed {
+                if *pid == 0 {
+                    return Err("target.pid must be a positive process ID".into());
+                }
+            }
+            return Ok(parsed);
+        }
+        if let Some(obj) = target_val.as_object() {
+            let kind = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            match kind.as_deref() {
+                Some("window") | None if obj.contains_key("pid") || obj.contains_key("window_id") => {
+                    let pid = obj
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&p| p > 0)
+                        .ok_or_else(|| "target.pid must be a positive u32".to_string())?;
+                    let window_id = obj
+                        .get("window_id")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| "target.window_id must be a u64".to_string())?;
+                    return Ok(ActionTarget::Window { pid, window_id });
+                }
+                Some("desktop") | None => {
+                    let display_id = obj
+                        .get("display_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("primary")
+                        .to_string();
+                    return Ok(ActionTarget::Desktop { display_id });
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "Unsupported target.kind '{other}'; expected 'window' or 'desktop'"
+                    ));
+                }
+            }
+        }
+        return Err("Invalid 'target' parameter: expected object {kind: 'window'|'desktop', ...}".into());
+    }
+
+    if let (Some(pid), Some(window_id)) = (
+        args.get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&p| p > 0),
+        args.get("window_id").and_then(Value::as_u64),
+    ) {
+        return Ok(ActionTarget::Window { pid, window_id });
+    }
+
+    let display_id = args
+        .get("display_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("primary")
+        .to_string();
+    Ok(ActionTarget::Desktop { display_id })
+}
+
+fn parse_cua_delivery_arg(args: &Value) -> std::result::Result<InputDeliveryMode, String> {
+    let raw = args
+        .get("delivery")
+        .or_else(|| args.get("delivery_mode"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    match raw.as_deref() {
+        None | Some("") | Some("auto") => Ok(InputDeliveryMode::Auto),
+        Some("background") => Ok(InputDeliveryMode::Background),
+        Some("foreground") => Ok(InputDeliveryMode::Foreground),
+        Some(other) => Err(format!(
+            "Unsupported delivery mode '{other}'; expected background|foreground|auto"
+        )),
+    }
+}
+
+fn extract_node_id_arg(args: &Value) -> Option<String> {
+    args.get("node_id")
+        .or_else(|| args.get("device_id"))
+        .or_else(|| args.get("computer_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "local" && *s != "local_desktop")
+        .map(ToString::to_string)
+}
+
+async fn tool_computer_use(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
     let Some(action_name) = args.get("action").and_then(|v| v.as_str()) else {
         return HermesToolResult::err("computer_use", "Missing required 'action'");
     };
@@ -1680,7 +1839,177 @@ async fn tool_computer_use(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 Some(json!({ "active": active, "generation": generation, "lease": lease })),
             )
         }
-        "click" | "move_cursor" | "key_press" | "type_string" | "screenshot" | "wait" => {
+        "click"
+        | "move_cursor"
+        | "key_press"
+        | "type_string"
+        | "screenshot"
+        | "wait"
+        | "press"
+        | "focus"
+        | "set_value"
+        | "double_click"
+        | "right_click"
+        | "scroll"
+        | "targeted_action" => {
+            let has_cua_v2_params = args.get("target").is_some_and(|v| !v.is_null())
+                || args.get("delivery").is_some_and(|v| !v.is_null())
+                || args.get("delivery_mode").is_some_and(|v| !v.is_null())
+                || args.get("element_token").is_some_and(|v| !v.is_null())
+                || args.get("expected_frame_id").is_some_and(|v| !v.is_null())
+                || args.get("pid").is_some_and(|v| !v.is_null())
+                || args.get("window_id").is_some_and(|v| !v.is_null())
+                || matches!(
+                    action_name,
+                    "press"
+                        | "focus"
+                        | "set_value"
+                        | "double_click"
+                        | "right_click"
+                        | "scroll"
+                        | "targeted_action"
+                );
+
+            let (lease, generation) = {
+                let Ok(broker) = ctx.computer_broker.lock() else {
+                    return HermesToolResult::err(
+                        "computer_use",
+                        "ComputerLeaseBroker lock poisoned",
+                    );
+                };
+                let Some(lease) = broker.active_lease().cloned() else {
+                    return HermesToolResult::err(
+                        "computer_use",
+                        "No active ComputerControlLease; call computer_use(action='acquire_lease') first",
+                    );
+                };
+                (lease, broker.current_generation())
+            };
+
+            if let Err(err) = CuaExecutor::validate_fenced_lease(&lease, generation) {
+                return HermesToolResult::err("computer_use", err.to_string());
+            }
+
+            if has_cua_v2_params {
+                let target = match parse_cua_target_arg(&args) {
+                    Ok(t) => t,
+                    Err(msg) => return HermesToolResult::err("computer_use", msg),
+                };
+                let delivery = match parse_cua_delivery_arg(&args) {
+                    Ok(d) => d,
+                    Err(msg) => return HermesToolResult::err("computer_use", msg),
+                };
+                let effective_action = if action_name == "targeted_action" {
+                    let Some(sub) = args
+                        .get("sub_action")
+                        .or_else(|| args.get("op"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return HermesToolResult::err(
+                            "computer_use",
+                            "targeted_action requires 'sub_action' or 'op' (e.g. press, click, type, focus, set_value)",
+                        );
+                    };
+                    sub.to_string()
+                } else {
+                    match action_name {
+                        "move_cursor" => "move".to_string(),
+                        "key_press" => "key".to_string(),
+                        "type_string" => "type".to_string(),
+                        other => other.to_string(),
+                    }
+                };
+                let element_token = args
+                    .get("element_token")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let x = args
+                    .get("x")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let y = args
+                    .get("y")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let text = args
+                    .get("text")
+                    .or_else(|| args.get("value"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let key = args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let modifiers: Vec<String> = args
+                    .get("modifiers")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let expected_frame_id = args.get("expected_frame_id").and_then(Value::as_u64);
+
+                let Some((provider, user_id)) =
+                    ctx.computer_provider.as_ref().zip(ctx.user_id)
+                else {
+                    return HermesToolResult::err("computer_use", CUA_BACKEND_UNAVAILABLE_ERR);
+                };
+                let bot_id = ctx.bot_id.and_then(|id| u64::try_from(id).ok());
+                let explicit_node = extract_node_id_arg(&args);
+                let targeted_req = TargetedCuaRequest {
+                    session_id: ctx.session_id.clone(),
+                    target: target.clone(),
+                    delivery,
+                    action: effective_action,
+                    element_token,
+                    x,
+                    y,
+                    text,
+                    key,
+                    modifiers,
+                    expected_frame_id,
+                };
+                return match CuaExecutor::execute_targeted_action_via_provider(
+                    &targeted_req,
+                    &lease,
+                    generation,
+                    provider.as_ref(),
+                    user_id,
+                    bot_id,
+                    explicit_node,
+                )
+                .await
+                {
+                    Ok(out) => {
+                        let mut res = exec_output_to_tool_result("computer_use", out);
+                        if let Some(Value::Object(ref mut map)) = res.structured {
+                            map.insert("generation".into(), json!(generation));
+                            map.insert("lease_id".into(), json!(lease.lease_id));
+                            map.insert(
+                                "target".into(),
+                                serde_json::to_value(&target).unwrap_or(Value::Null),
+                            );
+                            map.insert("delivery".into(), json!(delivery.as_str()));
+                        }
+                        res
+                    }
+                    Err(e) => HermesToolResult::err(
+                        "computer_use",
+                        redact_cloud_secrets(&e.to_string()),
+                    ),
+                };
+            }
+
             let cua = match action_name {
                 "click" => CuaAction::Click {
                     x: args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
@@ -1716,37 +2045,10 @@ async fn tool_computer_use(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 _ => unreachable!(),
             };
 
-            let (lease, generation) = {
-                let Ok(broker) = ctx.computer_broker.lock() else {
-                    return HermesToolResult::err(
-                        "computer_use",
-                        "ComputerLeaseBroker lock poisoned",
-                    );
-                };
-                let Some(lease) = broker.active_lease().cloned() else {
-                    return HermesToolResult::err(
-                        "computer_use",
-                        "No active ComputerControlLease; call computer_use(action='acquire_lease') first",
-                    );
-                };
-                (lease, broker.current_generation())
-            };
-
-            if let Err(err) = CuaExecutor::validate_fenced_lease(&lease, generation) {
-                return HermesToolResult::err("computer_use", err.to_string());
-            }
-
             // Route through real ComputerCloudProvider when available and a remote computer is bound/online.
             if let (Some(provider), Some(user_id)) = (ctx.computer_provider.as_ref(), ctx.user_id) {
                 let bot_id = ctx.bot_id.and_then(|id| u64::try_from(id).ok());
-                let explicit_node = args
-                    .get("node_id")
-                    .or_else(|| args.get("device_id"))
-                    .or_else(|| args.get("computer_id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != "local" && *s != "local_desktop")
-                    .map(ToString::to_string);
+                let explicit_node = extract_node_id_arg(&args);
 
                 let resolved_node = if explicit_node.is_some() {
                     explicit_node
@@ -2258,6 +2560,286 @@ async fn tool_computer_screen(args: Value, ctx: &HermesToolContext) -> HermesToo
         Err(err) => {
             HermesToolResult::err("computer_screen", redact_cloud_secrets(&err.to_string()))
         }
+    }
+}
+
+fn cua_json_output_to_tool_result(
+    tool_name: &str,
+    data_key: &str,
+    out: AgentComputerExecOutput,
+) -> HermesToolResult {
+    let safe_stdout = redact_cloud_secrets(&out.stdout);
+    let safe_stderr = redact_cloud_secrets(&out.stderr);
+    if !out.ok {
+        let err_msg = if !safe_stderr.trim().is_empty() {
+            format!(
+                "exit_code={} on {}: {}",
+                out.exit_code,
+                out.node_id,
+                safe_stderr.trim()
+            )
+        } else {
+            format!(
+                "Computer operation failed with exit_code={} on {}",
+                out.exit_code, out.node_id
+            )
+        };
+        let payload = json!({
+            "node_id": out.node_id,
+            "ok": false,
+            "exit_code": out.exit_code,
+            "stdout": safe_stdout,
+            "stderr": safe_stderr,
+            "executed_by": out.executed_by,
+        });
+        let mut res = HermesToolResult::err(tool_name, err_msg);
+        res.structured = Some(payload);
+        return res;
+    }
+
+    let parsed = serde_json::from_str::<Value>(&safe_stdout)
+        .unwrap_or_else(|_| Value::String(safe_stdout.clone()));
+    let mut obj = serde_json::Map::new();
+    obj.insert("node_id".into(), json!(out.node_id));
+    obj.insert("ok".into(), json!(true));
+    obj.insert("executed_by".into(), json!(out.executed_by));
+    obj.insert(data_key.into(), parsed);
+    if let Some(frame) = out.frame_data_url {
+        obj.insert("frame_data_url".into(), json!(frame));
+    }
+    let payload = Value::Object(obj);
+    HermesToolResult::ok(tool_name, payload.to_string(), Some(payload))
+}
+
+async fn tool_computer_capabilities(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
+    let (provider, user_id, bot_id) =
+        match require_computer_provider_and_user("computer_capabilities", ctx) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+    let node_id = extract_node_id_arg(&args);
+    match CuaExecutor::get_capabilities_via_provider(provider.as_ref(), user_id, bot_id, node_id)
+        .await
+    {
+        Ok(out) => cua_json_output_to_tool_result("computer_capabilities", "capabilities", out),
+        Err(err) => HermesToolResult::err(
+            "computer_capabilities",
+            redact_cloud_secrets(&err.to_string()),
+        ),
+    }
+}
+
+async fn tool_computer_windows(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
+    let (provider, user_id, bot_id) =
+        match require_computer_provider_and_user("computer_windows", ctx) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+    let node_id = extract_node_id_arg(&args);
+    let pid = match args.get("pid") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(p) if p > 0 => Some(p),
+            _ => {
+                return HermesToolResult::err(
+                    "computer_windows",
+                    "Invalid 'pid' parameter: expected positive integer",
+                );
+            }
+        },
+    };
+    let include_apps = args
+        .get("include_apps")
+        .and_then(Value::as_bool)
+        .unwrap_or(pid.is_none());
+
+    let win_out = match CuaExecutor::list_windows_via_provider(
+        provider.as_ref(),
+        user_id,
+        bot_id,
+        node_id.clone(),
+        pid,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(err) => {
+            return HermesToolResult::err(
+                "computer_windows",
+                redact_cloud_secrets(&err.to_string()),
+            );
+        }
+    };
+
+    if !win_out.ok {
+        return cua_json_output_to_tool_result("computer_windows", "windows", win_out);
+    }
+
+    let safe_win_stdout = redact_cloud_secrets(&win_out.stdout);
+    let windows_val = serde_json::from_str::<Value>(&safe_win_stdout)
+        .unwrap_or_else(|_| Value::Array(Vec::new()));
+
+    let apps_val = if include_apps {
+        match CuaExecutor::list_apps_via_provider(
+            provider.as_ref(),
+            user_id,
+            bot_id,
+            Some(win_out.node_id.clone()),
+        )
+        .await
+        {
+            Ok(apps_out) if apps_out.ok => {
+                let safe_apps = redact_cloud_secrets(&apps_out.stdout);
+                serde_json::from_str::<Value>(&safe_apps).ok()
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let mut payload_map = serde_json::Map::new();
+    payload_map.insert("node_id".into(), json!(win_out.node_id));
+    payload_map.insert("ok".into(), json!(true));
+    payload_map.insert("executed_by".into(), json!(win_out.executed_by));
+    payload_map.insert("windows".into(), windows_val);
+    if let Some(apps) = apps_val {
+        payload_map.insert("apps".into(), apps);
+    }
+    let payload = Value::Object(payload_map);
+    HermesToolResult::ok("computer_windows", payload.to_string(), Some(payload))
+}
+
+async fn tool_computer_window_state(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
+    let (provider, user_id, bot_id) =
+        match require_computer_provider_and_user("computer_window_state", ctx) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+    let Some(pid) = args
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&p| p > 0)
+    else {
+        return HermesToolResult::err(
+            "computer_window_state",
+            "Missing required positive integer 'pid' parameter",
+        );
+    };
+    let window_id = args.get("window_id").and_then(Value::as_u64);
+    let max_depth = args
+        .get("max_depth")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .map(|d| d.clamp(1, 24));
+    let include_screenshot = args.get("include_screenshot").and_then(Value::as_bool);
+    let node_id = extract_node_id_arg(&args);
+
+    match CuaExecutor::get_window_state_via_provider(
+        provider.as_ref(),
+        user_id,
+        bot_id,
+        node_id,
+        ctx.session_id.clone(),
+        pid,
+        window_id,
+        max_depth,
+        include_screenshot,
+    )
+    .await
+    {
+        Ok(out) => cua_json_output_to_tool_result("computer_window_state", "snapshot", out),
+        Err(err) => HermesToolResult::err(
+            "computer_window_state",
+            redact_cloud_secrets(&err.to_string()),
+        ),
+    }
+}
+
+async fn tool_computer_verify_state(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let args = sanitize_cua_tool_args(&raw_args);
+    let (provider, user_id, bot_id) =
+        match require_computer_provider_and_user("computer_verify_state", ctx) {
+            Ok(v) => v,
+            Err(err_res) => return err_res,
+        };
+    let Some(pid) = args
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&p| p > 0)
+    else {
+        return HermesToolResult::err(
+            "computer_verify_state",
+            "Missing required positive integer 'pid' parameter",
+        );
+    };
+    let Some(window_id) = args.get("window_id").and_then(Value::as_u64) else {
+        return HermesToolResult::err(
+            "computer_verify_state",
+            "Missing required integer 'window_id' parameter",
+        );
+    };
+    let Some(raw_preds) = args.get("predicates") else {
+        return HermesToolResult::err(
+            "computer_verify_state",
+            "Missing required 'predicates' array (1..=8 predicates)",
+        );
+    };
+    let predicates: Vec<StatePredicateDto> = match serde_json::from_value(raw_preds.clone()) {
+        Ok(p) => p,
+        Err(err) => {
+            return HermesToolResult::err(
+                "computer_verify_state",
+                format!("Invalid 'predicates' parameter: {err}"),
+            );
+        }
+    };
+    if predicates.is_empty() || predicates.len() > 8 {
+        return HermesToolResult::err(
+            "computer_verify_state",
+            format!(
+                "computer_verify_state requires between 1 and 8 predicates, got {}",
+                predicates.len()
+            ),
+        );
+    }
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .map(|ms| ms.min(30_000));
+    let stable_samples = args
+        .get("stable_samples")
+        .and_then(Value::as_u64)
+        .and_then(|n| u8::try_from(n).ok())
+        .map(|s| s.clamp(1, 5));
+    let include_screenshot = args.get("include_screenshot").and_then(Value::as_bool);
+    let node_id = extract_node_id_arg(&args);
+
+    match CuaExecutor::verify_state_via_provider(
+        provider.as_ref(),
+        user_id,
+        bot_id,
+        node_id,
+        ctx.session_id.clone(),
+        pid,
+        window_id,
+        &predicates,
+        timeout_ms,
+        stable_samples,
+        include_screenshot,
+    )
+    .await
+    {
+        Ok(out) => cua_json_output_to_tool_result("computer_verify_state", "verification", out),
+        Err(err) => HermesToolResult::err(
+            "computer_verify_state",
+            redact_cloud_secrets(&err.to_string()),
+        ),
     }
 }
 
@@ -3774,5 +4356,239 @@ async fn tool_honcho_profile(args: Value, ctx: &HermesToolContext) -> HermesTool
             "honcho_profile",
             format!("Unsupported honcho action '{other}'"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod cua_v2_tests {
+    use super::*;
+    use crate::computer::cloud_bridge::{
+        AgentCloudServerConfigInput, AgentComputerNodeSummary, BoxFuture,
+    };
+    use crate::hermes::toolsets::HermesToolContext;
+    use std::sync::Mutex;
+
+    struct RecordingComputerProvider {
+        calls: Mutex<Vec<AgentComputerExecInput>>,
+    }
+
+    impl RecordingComputerProvider {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ComputerCloudProvider for RecordingComputerProvider {
+        fn list_computers<'a>(
+            &'a self,
+            _user_id: u64,
+            _bot_id: Option<u64>,
+        ) -> BoxFuture<'a, gpui_telegram_core::Result<Vec<AgentComputerNodeSummary>>> {
+            Box::pin(async move {
+                Ok(vec![AgentComputerNodeSummary {
+                    node_id: "local:mac-test".into(),
+                    kind: "local_device".into(),
+                    display_name: "Mac Test".into(),
+                    ip_address: "127.0.0.1".into(),
+                    host: None,
+                    os_name: "macOS".into(),
+                    online: true,
+                    is_current_device: true,
+                    bound_to_this_bot: true,
+                    run_policy: "always_allow_authorized".into(),
+                    tier_badge: "本地".into(),
+                }])
+            })
+        }
+
+        fn bind_bot_computer<'a>(
+            &'a self,
+            _user_id: u64,
+            _bot_id: u64,
+            _node_id: Option<String>,
+        ) -> BoxFuture<'a, gpui_telegram_core::Result<AgentComputerNodeSummary>> {
+            Box::pin(async move { Err(gpui_telegram_core::TelegramError::Internal("unused".into())) })
+        }
+
+        fn configure_cloud_server<'a>(
+            &'a self,
+            _user_id: u64,
+            _bot_id: Option<u64>,
+            _cfg: AgentCloudServerConfigInput,
+        ) -> BoxFuture<'a, gpui_telegram_core::Result<AgentComputerNodeSummary>> {
+            Box::pin(async move { Err(gpui_telegram_core::TelegramError::Internal("unused".into())) })
+        }
+
+        fn execute_on_computer<'a>(
+            &'a self,
+            _user_id: u64,
+            req: AgentComputerExecInput,
+        ) -> BoxFuture<'a, gpui_telegram_core::Result<AgentComputerExecOutput>> {
+            self.calls.lock().unwrap().push(req.clone());
+            Box::pin(async move {
+                let stdout = match req.op.as_str() {
+                    "get_capabilities" => json!({
+                        "os": "macos",
+                        "a11y": { "supported": true, "backend": "macos_ax" },
+                        "background_input": { "supported": true, "backend": "macos_ax" }
+                    })
+                    .to_string(),
+                    "list_windows" => json!([
+                        { "pid": 4242, "window_id": 77, "title": "Editor", "app_name": "Code", "bounds": [0, 0, 1200, 800], "focused": true, "minimized": false }
+                    ])
+                    .to_string(),
+                    "list_apps" => json!([
+                        { "pid": 4242, "name": "Code", "focused": true, "window_count": 1 }
+                    ])
+                    .to_string(),
+                    "get_window_state" => json!({
+                        "snapshot_id": "s00000001",
+                        "frame_id": 5,
+                        "session_id": req.session_id.unwrap_or_default(),
+                        "pid": 4242,
+                        "window_id": 77,
+                        "title": "Editor"
+                    })
+                    .to_string(),
+                    "verify_state" => json!({
+                        "outcome": "satisfied",
+                        "stable_samples_observed": 2,
+                        "elapsed_ms": 40,
+                        "predicates": [{ "index": 0, "kind": "window_exists", "outcome": "satisfied" }]
+                    })
+                    .to_string(),
+                    _ => json!({ "ok": true, "password": "super-secret-password" }).to_string(),
+                };
+                Ok(AgentComputerExecOutput {
+                    node_id: req.node_id.unwrap_or_else(|| "local:mac-test".into()),
+                    ok: true,
+                    exit_code: 0,
+                    stdout,
+                    stderr: String::new(),
+                    entries: Vec::new(),
+                    frame_data_url: None,
+                    executed_by: "test_provider".into(),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn sanitize_cua_tool_args_strips_trust_and_underscore_fields() {
+        let raw = json!({
+            "action": "click",
+            "allowedRoots": ["/"],
+            "approveNode": true,
+            "permissionMode": "unrestricted",
+            "bypassApprovals": true,
+            "session_id": "spoofed-session",
+            "_internal_override": true,
+            "target": {
+                "kind": "window",
+                "pid": 123,
+                "window_id": 9,
+                "_secret_flag": 1,
+                "userControlled": false
+            }
+        });
+        let clean = sanitize_cua_tool_args(&raw);
+        let obj = clean.as_object().unwrap();
+        assert!(obj.contains_key("action"));
+        assert!(!obj.contains_key("allowedRoots"));
+        assert!(!obj.contains_key("approveNode"));
+        assert!(!obj.contains_key("permissionMode"));
+        assert!(!obj.contains_key("bypassApprovals"));
+        assert!(!obj.contains_key("session_id"));
+        assert!(!obj.contains_key("_internal_override"));
+        let target_obj = obj["target"].as_object().unwrap();
+        assert_eq!(target_obj.get("pid").and_then(Value::as_u64), Some(123));
+        assert!(!target_obj.contains_key("_secret_flag"));
+        assert!(!target_obj.contains_key("userControlled"));
+    }
+
+    #[tokio::test]
+    async fn cua_v2_tools_roundtrip_and_redact_secrets() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(RecordingComputerProvider::new());
+        let mut ctx = HermesToolContext::new(tmp.path());
+        ctx.session_id = "trusted-sess-1".into();
+        ctx.user_id = Some(42);
+        ctx.computer_provider = Some(provider.clone());
+
+        let caps = execute_agentic_tool("computer_capabilities", json!({}), &ctx).await;
+        assert!(caps.success, "capabilities failed: {:?}", caps.error);
+
+        let wins = execute_agentic_tool("computer_windows", json!({}), &ctx).await;
+        assert!(wins.success, "windows failed: {:?}", wins.error);
+        let win_struct = wins.structured.unwrap();
+        assert!(win_struct.get("windows").is_some());
+        assert!(win_struct.get("apps").is_some());
+
+        // Attempt to spoof session_id — tool MUST enforce ctx.session_id!
+        let state = execute_agentic_tool(
+            "computer_window_state",
+            json!({ "pid": 4242, "window_id": 77, "session_id": "attacker-session" }),
+            &ctx,
+        )
+        .await;
+        assert!(state.success, "window_state failed: {:?}", state.error);
+        assert_eq!(
+            state.structured.unwrap()["snapshot"]["session_id"],
+            "trusted-sess-1"
+        );
+
+        let verify = execute_agentic_tool(
+            "computer_verify_state",
+            json!({
+                "pid": 4242,
+                "window_id": 77,
+                "predicates": [{ "kind": "window_exists" }],
+                "stable_samples": 2
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(verify.success, "verify_state failed: {:?}", verify.error);
+        assert_eq!(
+            verify.structured.unwrap()["verification"]["outcome"],
+            "satisfied"
+        );
+
+        // Targeted computer_use acquires lease first, strips trust fields, and redacts raw secrets.
+        let lease = execute_agentic_tool(
+            "computer_use",
+            json!({ "action": "acquire_lease", "device_id": "local:mac-test" }),
+            &ctx,
+        )
+        .await;
+        assert!(lease.success);
+
+        let act = execute_agentic_tool(
+            "computer_use",
+            json!({
+                "action": "press",
+                "target": { "kind": "window", "pid": 4242, "window_id": 77 },
+                "delivery": "background",
+                "element_token": "s00000001:2",
+                "expected_frame_id": 5,
+                "approveNode": true
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(act.success, "targeted action failed: {:?}", act.error);
+        assert!(
+            !act.output.contains("super-secret-password"),
+            "raw secret MUST be redacted from tool output: {}",
+            act.output
+        );
+        let recorded = provider.calls.lock().unwrap();
+        assert!(recorded.iter().any(|c| c.op == "get_capabilities"));
+        assert!(recorded.iter().any(|c| c.op == "list_windows"));
+        assert!(recorded.iter().any(|c| c.op == "get_window_state"));
+        assert!(recorded.iter().any(|c| c.op == "verify_state"));
+        assert!(recorded.iter().any(|c| c.op == "targeted_action"));
     }
 }

@@ -23,11 +23,12 @@ use gpui_telegram_agent::computer::cloud_bridge::{
 use gpui_telegram_core::error::{Result as CoreResult, TelegramError};
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::computer_contracts::{
-    ApproveComputerCommandRequest, AuthorizedControllerKind, BotComputerProfileDto,
-    CloudAuthMethod, ComputerListResponse, ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy,
-    PendingComputerCommandDto, RegisterLocalComputerRequest, RemoteComputerCommandRequest,
-    RemoteComputerCommandResult, RemoteComputerOp, UpdateBotComputerRequest,
-    UpdateComputerPolicyRequest, UpsertCloudComputerRequest,
+    ActionTarget, ApproveComputerCommandRequest, AuthorizedControllerKind, BotComputerProfileDto,
+    CapabilityEntryDto, CloudAuthMethod, ComputerListResponse, ComputerNodeDto, ComputerNodeKind,
+    ComputerRunPolicy, HostCapabilitiesDto, InputDeliveryMode, PendingComputerCommandDto,
+    RegisterLocalComputerRequest, RemoteComputerCommandRequest, RemoteComputerCommandResult,
+    RemoteComputerOp, StatePredicateDto, UpdateBotComputerRequest, UpdateComputerPolicyRequest,
+    UpsertCloudComputerRequest,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
@@ -1123,6 +1124,83 @@ impl ComputerControlService {
                 );
                 Ok(res)
             }
+            ComputerNodeKind::LocalVm => {
+                let has_endpoint = node_rec
+                    .dto
+                    .agent_endpoint_url
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || node_rec
+                        .dto
+                        .host
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                if !has_endpoint {
+                    let end_ms = chrono::Utc::now().timestamp_millis();
+                    let _ = self.db.record_computer_audit(
+                        &command_id,
+                        owner_user_id,
+                        &node_rec.dto.node_id,
+                        &caller_label,
+                        op_summary(&req.operation),
+                        false,
+                        503,
+                        end_ms,
+                    );
+                    return Ok(RemoteComputerCommandResult {
+                        command_id,
+                        node_id: node_rec.dto.node_id,
+                        ok: false,
+                        exit_code: 503,
+                        stdout: String::new(),
+                        stderr: "Local VM node is unavailable: no VM agent endpoint or host address is configured".to_string(),
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by: "local_vm".to_string(),
+                        duration_ms: 0,
+                    });
+                }
+                let decrypted = match (
+                    node_rec.encrypted_secret.as_deref(),
+                    node_rec.secret_nonce.as_deref(),
+                ) {
+                    (Some(ct), Some(nonce)) => Some(decrypt_computer_secret(
+                        &self.master_key,
+                        owner_user_id,
+                        ct,
+                        nonce,
+                    )?),
+                    _ => None,
+                };
+                let mut res = execute_cloud_operation_with_secret(
+                    self.ssrf_allow_private_nets(),
+                    &node_rec.dto,
+                    decrypted,
+                    &command_id,
+                    &req.operation,
+                )
+                .await;
+                res.stdout = redact_cloud_secrets(&res.stdout);
+                res.stderr = redact_cloud_secrets(&res.stderr);
+                let end_ms = chrono::Utc::now().timestamp_millis();
+                let _ = self.db.touch_computer_node_heartbeat_and_frame(
+                    owner_user_id,
+                    &node_rec.dto.node_id,
+                    res.frame_data_url.as_deref(),
+                    end_ms,
+                );
+                let _ = self.db.record_computer_audit(
+                    &command_id,
+                    owner_user_id,
+                    &node_rec.dto.node_id,
+                    &caller_label,
+                    op_summary(&req.operation),
+                    res.ok,
+                    res.exit_code,
+                    end_ms,
+                );
+                Ok(res)
+            }
         }
     }
 }
@@ -1159,7 +1237,9 @@ fn evaluate_node_authorization(
                         }
                         false
                     }
-                    ComputerNodeKind::CloudServer | ComputerNodeKind::CloudSandbox => false,
+                    ComputerNodeKind::CloudServer
+                    | ComputerNodeKind::CloudSandbox
+                    | ComputerNodeKind::LocalVm => false,
                 }
             } else {
                 let authorized = node
@@ -1533,6 +1613,148 @@ fn agent_input_to_remote_op(req: &AgentComputerExecInput) -> CoreResult<RemoteCo
             text: req.text.clone(),
             key: req.key.clone(),
         }),
+        "get_capabilities" | "capabilities" => Ok(RemoteComputerOp::GetCapabilities),
+        "list_apps" | "apps" => Ok(RemoteComputerOp::ListApps),
+        "list_windows" | "windows" => Ok(RemoteComputerOp::ListWindows { pid: req.pid }),
+        "get_window_state" | "window_state" => {
+            let pid = req.pid.filter(|&p| p > 0).ok_or_else(|| {
+                TelegramError::Validation("Missing positive pid for get_window_state".to_string())
+            })?;
+            Ok(RemoteComputerOp::GetWindowState {
+                session_id: req.session_id.clone(),
+                pid,
+                window_id: req.window_id,
+                max_depth: req.max_depth.map(|d| d.clamp(1, 24)),
+                include_screenshot: req.include_screenshot,
+            })
+        }
+        "targeted_action" => {
+            let target_kind_norm = req
+                .target_kind
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase());
+            let target = match target_kind_norm.as_deref() {
+                Some("window") => {
+                    let pid = req.pid.filter(|&p| p > 0).ok_or_else(|| {
+                        TelegramError::Validation(
+                            "Window targeted_action requires positive pid".to_string(),
+                        )
+                    })?;
+                    let window_id = req.window_id.ok_or_else(|| {
+                        TelegramError::Validation(
+                            "Window targeted_action requires window_id".to_string(),
+                        )
+                    })?;
+                    ActionTarget::Window { pid, window_id }
+                }
+                Some("desktop") => ActionTarget::Desktop {
+                    display_id: req
+                        .display_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("primary")
+                        .to_string(),
+                },
+                None => {
+                    if let (Some(pid), Some(window_id)) = (req.pid.filter(|&p| p > 0), req.window_id)
+                    {
+                        ActionTarget::Window { pid, window_id }
+                    } else {
+                        ActionTarget::Desktop {
+                            display_id: req
+                                .display_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("primary")
+                                .to_string(),
+                        }
+                    }
+                }
+                Some(other) => {
+                    return Err(TelegramError::Validation(format!(
+                        "Unsupported targeted_action target_kind `{other}`; expected window|desktop"
+                    )));
+                }
+            };
+            let delivery = match req
+                .delivery_mode
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                None | Some("") | Some("auto") => InputDeliveryMode::Auto,
+                Some("background") => InputDeliveryMode::Background,
+                Some("foreground") => InputDeliveryMode::Foreground,
+                Some(other) => {
+                    return Err(TelegramError::Validation(format!(
+                        "Unsupported delivery_mode `{other}`; expected background|foreground|auto"
+                    )));
+                }
+            };
+            let action = req
+                .action
+                .as_deref()
+                .or(req.command.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    TelegramError::Validation("Missing action for targeted_action".to_string())
+                })?
+                .to_string();
+            Ok(RemoteComputerOp::TargetedAction {
+                session_id: req.session_id.clone(),
+                target,
+                delivery,
+                action,
+                element_token: req.element_token.clone(),
+                x: req.x,
+                y: req.y,
+                text: req.text.clone(),
+                key: req.key.clone(),
+                modifiers: req.modifiers.clone(),
+                expected_frame_id: req.expected_frame_id,
+            })
+        }
+        "verify_state" => {
+            let pid = req.pid.filter(|&p| p > 0).ok_or_else(|| {
+                TelegramError::Validation("Missing positive pid for verify_state".to_string())
+            })?;
+            let window_id = req.window_id.ok_or_else(|| {
+                TelegramError::Validation("Missing window_id for verify_state".to_string())
+            })?;
+            let raw_preds = req
+                .predicates_json
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    TelegramError::Validation(
+                        "Missing predicates_json for verify_state".to_string(),
+                    )
+                })?;
+            let predicates: Vec<StatePredicateDto> =
+                serde_json::from_str(raw_preds).map_err(|e| {
+                    TelegramError::Validation(format!("Invalid verify_state predicates_json: {e}"))
+                })?;
+            if predicates.is_empty() || predicates.len() > 8 {
+                return Err(TelegramError::Validation(format!(
+                    "verify_state requires between 1 and 8 predicates, got {}",
+                    predicates.len()
+                )));
+            }
+            Ok(RemoteComputerOp::VerifyState {
+                session_id: req.session_id.clone(),
+                pid,
+                window_id,
+                predicates,
+                timeout_ms: req.timeout_ms.map(|ms| ms.min(30_000)),
+                stable_samples: req.stable_samples.map(|s| s.clamp(1, 5)),
+                include_screenshot: req.include_screenshot,
+            })
+        }
+        "list_presence" | "presence" => Ok(RemoteComputerOp::ListPresence),
         "test_connection" | "test" => Ok(RemoteComputerOp::TestConnection),
         other => Err(TelegramError::Validation(format!(
             "Unsupported remote computer operation `{other}`"
@@ -1606,7 +1828,7 @@ pub(crate) fn format_computer_context_block(
         ));
     }
     lines.push(
-        "- Tools: computer_list, computer_bind, computer_configure_cloud, computer_exec, computer_file, computer_screen."
+        "- Tools: computer_list, computer_bind, computer_configure_cloud, computer_capabilities, computer_windows, computer_window_state, computer_verify_state, computer_use, computer_exec, computer_file, computer_screen."
             .to_string(),
     );
     lines.push(
@@ -1726,6 +1948,13 @@ fn op_summary(op: &RemoteComputerOp) -> &'static str {
         RemoteComputerOp::FileChunkOp { .. } => "file_chunk_op",
         RemoteComputerOp::FileTransferOp { .. } => "file_transfer_op",
         RemoteComputerOp::GetSessionTelemetry => "get_session_telemetry",
+        RemoteComputerOp::GetCapabilities => "get_capabilities",
+        RemoteComputerOp::ListApps => "list_apps",
+        RemoteComputerOp::ListWindows { .. } => "list_windows",
+        RemoteComputerOp::GetWindowState { .. } => "get_window_state",
+        RemoteComputerOp::TargetedAction { .. } => "targeted_action",
+        RemoteComputerOp::VerifyState { .. } => "verify_state",
+        RemoteComputerOp::ListPresence => "list_presence",
         RemoteComputerOp::TestConnection => "test_connection",
     }
 }
@@ -2565,6 +2794,71 @@ async fn execute_local_fs_and_shell_op(
             stdout: String::new(),
             stderr: format!(
                 "Semantic UI action `{action}` on `{element_id}` is unavailable in headless {executed_by}"
+            ),
+            entries: Vec::new(),
+            frame_data_url: None,
+            executed_by: executed_by.to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+        },
+        RemoteComputerOp::GetCapabilities => {
+            let unavailable = |limitation: &str| CapabilityEntryDto {
+                supported: false,
+                backend: None,
+                limitation: Some(limitation.to_string()),
+            };
+            let caps = HostCapabilitiesDto {
+                os: std::env::consts::OS.to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+                runtime_kind: executed_by.to_string(),
+                a11y: unavailable("Headless sandbox has no interactive accessibility tree"),
+                background_input: unavailable("Headless sandbox has no GUI windowing session"),
+                window_capture: unavailable("Headless sandbox has no interactive window server"),
+                desktop_stream: unavailable("Headless sandbox has no interactive desktop stream"),
+                h264_hw: unavailable("Hardware video encoder unavailable in headless sandbox"),
+                audio_loopback: unavailable("Audio loopback unavailable in headless sandbox"),
+                cursor_shape: unavailable("Cursor tracking unavailable in headless sandbox"),
+                local_vm: unavailable("Nested VM runtime unavailable inside cloud sandbox"),
+                features: std::collections::BTreeMap::new(),
+            };
+            RemoteComputerCommandResult {
+                command_id: command_id.to_string(),
+                node_id: node_id.to_string(),
+                ok: true,
+                exit_code: 0,
+                stdout: serde_json::to_string(&caps).unwrap_or_default(),
+                stderr: String::new(),
+                entries: Vec::new(),
+                frame_data_url: None,
+                executed_by: executed_by.to_string(),
+                duration_ms: started.elapsed().as_millis() as u64,
+            }
+        }
+        RemoteComputerOp::ListPresence => RemoteComputerCommandResult {
+            command_id: command_id.to_string(),
+            node_id: node_id.to_string(),
+            ok: true,
+            exit_code: 0,
+            stdout: "[]".to_string(),
+            stderr: String::new(),
+            entries: Vec::new(),
+            frame_data_url: None,
+            executed_by: executed_by.to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+        },
+        RemoteComputerOp::ListApps
+        | RemoteComputerOp::ListWindows { .. }
+        | RemoteComputerOp::GetWindowState { .. }
+        | RemoteComputerOp::TargetedAction { .. }
+        | RemoteComputerOp::VerifyState { .. } => RemoteComputerCommandResult {
+            command_id: command_id.to_string(),
+            node_id: node_id.to_string(),
+            ok: false,
+            exit_code: 503,
+            stdout: String::new(),
+            stderr: format!(
+                "Operation `{}` is unavailable in headless {executed_by}",
+                op_summary(op)
             ),
             entries: Vec::new(),
             frame_data_url: None,
@@ -3739,6 +4033,8 @@ fn enforce_assist_guest_op_permissions(
                 | RemoteComputerOp::DisplayList
                 | RemoteComputerOp::DisplaySwitch { .. }
                 | RemoteComputerOp::GetSessionTelemetry
+                | RemoteComputerOp::GetCapabilities
+                | RemoteComputerOp::ListPresence
                 | RemoteComputerOp::SetStreamConfig { .. }
                 | RemoteComputerOp::TestConnection
         );
@@ -4727,6 +5023,107 @@ mod tests {
                 .any(|w| w == ["--cwd", "/workspace"]),
             "nsjail must bind workspace and set --cwd /workspace, got: {nsjail_args:?}"
         );
+    }
+
+    #[test]
+    fn cua_v2_ops_allow_read_only_policy_and_agent_mapping() {
+        let node = ComputerNodeDto {
+            node_id: "local:mac-1".to_string(),
+            owner_user_id: 1,
+            kind: ComputerNodeKind::LocalDevice,
+            run_policy: ComputerRunPolicy::AllowReadOnly,
+            online: true,
+            ..Default::default()
+        };
+
+        let read_only_ops = vec![
+            RemoteComputerOp::GetCapabilities,
+            RemoteComputerOp::ListApps,
+            RemoteComputerOp::ListWindows { pid: Some(42) },
+            RemoteComputerOp::GetWindowState {
+                session_id: Some("s1".into()),
+                pid: 42,
+                window_id: Some(7),
+                max_depth: Some(6),
+                include_screenshot: Some(false),
+            },
+            RemoteComputerOp::VerifyState {
+                session_id: Some("s1".into()),
+                pid: 42,
+                window_id: 7,
+                predicates: vec![StatePredicateDto::default()],
+                timeout_ms: Some(1000),
+                stable_samples: Some(2),
+                include_screenshot: Some(false),
+            },
+            RemoteComputerOp::ListPresence,
+        ];
+        for op in &read_only_ops {
+            assert_eq!(
+                evaluate_node_authorization(&node, None, Some(100), op, false, None),
+                Ok(false),
+                "read-only op {} must be allowed without approval under AllowReadOnly",
+                op_summary(op)
+            );
+        }
+
+        let mutating = RemoteComputerOp::TargetedAction {
+            session_id: Some("s1".into()),
+            target: ActionTarget::Window {
+                pid: 42,
+                window_id: 7,
+            },
+            delivery: InputDeliveryMode::Background,
+            action: "press".into(),
+            element_token: Some("s00000001:0".into()),
+            x: None,
+            y: None,
+            text: None,
+            key: None,
+            modifiers: Vec::new(),
+            expected_frame_id: Some(1),
+        };
+        assert_eq!(
+            evaluate_node_authorization(&node, None, Some(100), &mutating, false, None),
+            Ok(true),
+            "TargetedAction MUST require approval under AllowReadOnly"
+        );
+
+        let mapped_caps = agent_input_to_remote_op(&AgentComputerExecInput {
+            op: "get_capabilities".into(),
+            ..Default::default()
+        })
+        .expect("get_capabilities");
+        assert!(matches!(mapped_caps, RemoteComputerOp::GetCapabilities));
+
+        let mapped_targeted = agent_input_to_remote_op(&AgentComputerExecInput {
+            op: "targeted_action".into(),
+            session_id: Some("s1".into()),
+            target_kind: Some("window".into()),
+            pid: Some(42),
+            window_id: Some(7),
+            delivery_mode: Some("background".into()),
+            action: Some("press".into()),
+            element_token: Some("s00000001:0".into()),
+            expected_frame_id: Some(3),
+            ..Default::default()
+        })
+        .expect("targeted_action");
+        assert!(matches!(
+            mapped_targeted,
+            RemoteComputerOp::TargetedAction {
+                delivery: InputDeliveryMode::Background,
+                ..
+            }
+        ));
+
+        let bad_delivery = agent_input_to_remote_op(&AgentComputerExecInput {
+            op: "targeted_action".into(),
+            delivery_mode: Some("teleport".into()),
+            action: Some("click".into()),
+            ..Default::default()
+        });
+        assert!(bad_delivery.is_err(), "unknown delivery_mode must fail closed");
     }
 }
 

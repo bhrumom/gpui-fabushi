@@ -4,18 +4,25 @@
 
 pub mod accessibility;
 pub mod audio;
+pub mod ax_platform;
+pub mod capabilities;
 pub mod capture;
 pub mod clipboard;
 pub mod codec;
 pub mod control_lease;
+pub mod cua_runtime;
 pub mod display_privacy;
 pub mod error;
 pub mod file_transfer;
+pub mod focus_guard;
 pub mod input;
 pub mod ipc;
 pub mod macos_permissions;
 pub mod power;
+pub mod presence;
+pub mod snapshot_store;
 pub mod terminal;
+pub mod verify_state;
 
 pub use error::{EngineResult, RemoteEngineError};
 

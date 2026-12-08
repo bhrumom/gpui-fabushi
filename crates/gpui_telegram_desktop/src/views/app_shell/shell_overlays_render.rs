@@ -2,7 +2,9 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_telegram_proto::computer_contracts::{PendingComputerCommandDto, RemoteComputerOp};
+use gpui_telegram_proto::computer_contracts::{
+    ActionTarget, InputDeliveryMode, PendingComputerCommandDto, RemoteComputerOp,
+};
 use gpui_telegram_proto::contracts::chats::CreateChatRequest;
 use gpui_telegram_proto::miniapp_contracts::{
     GROK_AVATAR_SHAPES, MiniAppControlMode, MiniAppLaunchMode, MiniAppTakeoverEvent,
@@ -407,6 +409,128 @@ pub(crate) fn format_remote_op_human_readable(op: &RemoteComputerOp, lang: &str)
         }
         RemoteComputerOp::GetSessionTelemetry => {
             tr_str(lang, "读取远控链路状态指标", "Read remote telemetry").to_string()
+        }
+        RemoteComputerOp::GetCapabilities => {
+            tr_str(lang, "查询本机自动化能力清单", "Inspect host automation capabilities")
+                .to_string()
+        }
+        RemoteComputerOp::ListApps => {
+            tr_str(lang, "读取运行中的应用列表", "List running applications").to_string()
+        }
+        RemoteComputerOp::ListWindows { pid } => match pid {
+            Some(p) if is_zh => format!("读取窗口列表（PID {p}）"),
+            Some(p) => format!("List windows (PID {p})"),
+            None => tr_str(lang, "读取桌面窗口列表", "List desktop windows").to_string(),
+        },
+        RemoteComputerOp::GetWindowState {
+            pid,
+            window_id,
+            include_screenshot,
+            ..
+        } => {
+            let target_desc = match window_id {
+                Some(wid) => format!("PID {pid} #{wid}"),
+                None => format!("PID {pid}"),
+            };
+            if include_screenshot == &Some(true) {
+                if is_zh {
+                    format!("读取窗口界面状态与截图（{target_desc}）")
+                } else {
+                    format!("Inspect window UI state & screenshot ({target_desc})")
+                }
+            } else if is_zh {
+                format!("读取窗口界面状态（{target_desc}）")
+            } else {
+                format!("Inspect window UI state ({target_desc})")
+            }
+        }
+        RemoteComputerOp::TargetedAction {
+            target,
+            delivery,
+            action,
+            element_token,
+            x,
+            y,
+            text,
+            key,
+            modifiers,
+            ..
+        } => {
+            let delivery_lbl = match delivery {
+                InputDeliveryMode::Background => tr_str(lang, "后台", "background"),
+                InputDeliveryMode::Foreground => tr_str(lang, "前台", "foreground"),
+                InputDeliveryMode::Auto => tr_str(lang, "自动", "auto"),
+            };
+            let target_lbl = match target {
+                ActionTarget::Window { pid, window_id } => {
+                    if is_zh {
+                        format!("窗口 PID {pid} #{window_id}")
+                    } else {
+                        format!("window PID {pid} #{window_id}")
+                    }
+                }
+                ActionTarget::Desktop { display_id } => {
+                    let trimmed = display_id.trim();
+                    if trimmed.is_empty() || trimmed == "primary" {
+                        tr_str(lang, "主桌面", "primary desktop").to_string()
+                    } else if is_zh {
+                        format!("桌面 {trimmed}")
+                    } else {
+                        format!("desktop {trimmed}")
+                    }
+                }
+            };
+            let detail = if let Some(tok) = element_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tok.to_string()
+            } else if let Some(txt) = text.as_deref().filter(|s| !s.is_empty()) {
+                let preview: String = txt.chars().take(32).collect();
+                if is_zh {
+                    format!("「{preview}」")
+                } else {
+                    format!("\"{preview}\"")
+                }
+            } else if let Some(k) = key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if modifiers.is_empty() {
+                    k.to_string()
+                } else {
+                    format!("{}+{}", modifiers.join("+"), k)
+                }
+            } else if let (Some(px_x), Some(px_y)) = (x, y) {
+                format!("({px_x}, {px_y})")
+            } else {
+                String::new()
+            };
+            if detail.is_empty() {
+                if is_zh {
+                    format!("定向{delivery_lbl}操作 {action}（{target_lbl}）")
+                } else {
+                    format!("Targeted {delivery_lbl} {action} ({target_lbl})")
+                }
+            } else if is_zh {
+                format!("定向{delivery_lbl}操作 {action}（{detail} · {target_lbl}）")
+            } else {
+                format!("Targeted {delivery_lbl} {action} ({detail} on {target_lbl})")
+            }
+        }
+        RemoteComputerOp::VerifyState {
+            pid,
+            window_id,
+            predicates,
+            ..
+        } => {
+            let count = predicates.len();
+            if is_zh {
+                format!("验证窗口状态（PID {pid} #{window_id}，{count} 项条件）")
+            } else {
+                format!("Verify window state (PID {pid} #{window_id}, {count} predicates)")
+            }
+        }
+        RemoteComputerOp::ListPresence => {
+            tr_str(lang, "读取协同光标在线状态", "List active cursor presence").to_string()
         }
         RemoteComputerOp::TestConnection => {
             tr_str(lang, "测试远程连接连通性", "Test remote connection").to_string()

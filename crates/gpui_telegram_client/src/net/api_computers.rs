@@ -6,7 +6,11 @@ use fabushi_remote_engine::audio::{AudioPipeline, RemoteSpeakerMuteGuard};
 use fabushi_remote_engine::capture::{AdaptiveCaptureRequest, CaptureFormat, ScreenCaptureEngine};
 use fabushi_remote_engine::clipboard::ClipboardSyncEngine;
 use fabushi_remote_engine::control_lease::{ControlHubEvent, RemoteControlHub};
+use fabushi_remote_engine::cua_runtime::{
+    FabushiCuaRuntime, TargetedActionRequest, WindowStateRequest,
+};
 use fabushi_remote_engine::display_privacy::DisplayPrivacyManager;
+use fabushi_remote_engine::error::RemoteEngineError;
 use fabushi_remote_engine::file_transfer::{
     DEFAULT_CHUNK_SIZE, FileChunkFrame, FileTransferManager, MAX_TRANSFER_BYTES,
 };
@@ -16,11 +20,13 @@ use fabushi_remote_engine::input::{
 };
 use fabushi_remote_engine::power::PowerManager;
 use fabushi_remote_engine::terminal::PtyMuxServer;
+use fabushi_remote_engine::verify_state::VerifyStateRequest;
 use gpui_telegram_proto::computer_contracts::{
-    ApproveComputerCommandRequest, BotComputerProfileDto, ComputerListResponse, ComputerNodeDto,
-    PendingComputerCommandDto, RegisterLocalComputerRequest, RemoteComputerCommandRequest,
-    RemoteComputerCommandResult, RemoteComputerOp, UpdateBotComputerRequest,
-    UpdateComputerPolicyRequest, UpsertCloudComputerRequest,
+    AgentCursorPresenceDto, AppInfoDto, ApproveComputerCommandRequest, BotComputerProfileDto,
+    ComputerListResponse, ComputerNodeDto, HostCapabilitiesDto, PendingComputerCommandDto,
+    RegisterLocalComputerRequest, RemoteComputerCommandRequest, RemoteComputerCommandResult,
+    RemoteComputerOp, UpdateBotComputerRequest, UpdateComputerPolicyRequest,
+    UpsertCloudComputerRequest, VerifyStateResultDto, WindowInfoDto, WindowStateSnapshotDto,
 };
 use gpui_telegram_proto::remote_control_contracts::{
     AssistAllowRequest, AssistSetCodeRequest, AssistStartRequest, AssistStartResponse,
@@ -82,6 +88,7 @@ pub struct LocalRemoteEngine {
     pub clipboard: Arc<ClipboardSyncEngine>,
     pub display_privacy: Arc<DisplayPrivacyManager>,
     pub accessibility: Arc<AccessibilityEngine>,
+    pub cua_runtime: Arc<FabushiCuaRuntime>,
     pub audio: Arc<AudioPipeline>,
     pub file_transfers: Arc<FileTransferManager>,
     relative_mouse_active: AtomicBool,
@@ -102,17 +109,27 @@ impl LocalRemoteEngine {
             FileTransferManager::new(fallback)
                 .expect("Failed to initialize fallback FileTransferManager")
         });
+        let capture = Arc::new(ScreenCaptureEngine::new());
+        let input = Arc::new(NativeInputEngine::new());
+        let accessibility = Arc::new(AccessibilityEngine);
+        let cua_runtime = Arc::new(FabushiCuaRuntime::new(
+            Arc::clone(&hub),
+            Arc::clone(&accessibility),
+            Arc::clone(&capture),
+            Arc::clone(&input),
+        ));
         Self {
             hub,
             pty_mux: Arc::new(PtyMuxServer::new()),
-            capture: Arc::new(ScreenCaptureEngine::new()),
-            input: Arc::new(NativeInputEngine::new()),
+            capture,
+            input,
             clipboard: Arc::new(ClipboardSyncEngine::new(format!(
                 "host-{}",
                 std::process::id()
             ))),
             display_privacy: Arc::new(DisplayPrivacyManager::new()),
-            accessibility: Arc::new(AccessibilityEngine),
+            accessibility,
+            cua_runtime,
             audio: Arc::new(AudioPipeline::new()),
             file_transfers: Arc::new(file_transfers),
             relative_mouse_active: AtomicBool::new(false),
@@ -140,8 +157,9 @@ impl LocalRemoteEngine {
                 Ok(ControlHubEvent::SessionStarted(_)) => {
                     self.kill_switch_engaged.store(false, Ordering::Release);
                 }
-                Ok(ControlHubEvent::SessionDisconnected { .. }) => {
+                Ok(ControlHubEvent::SessionDisconnected { session_id }) => {
                     let _ = self.input.release_all_modifiers();
+                    self.cua_runtime.leave_session(&session_id);
                 }
                 Ok(ControlHubEvent::SessionUpdated(_)) => {}
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
@@ -681,6 +699,18 @@ fn remap_single_key_for_host(key: &str, client_os: &str, host_os: &str, enabled:
     } else {
         key.to_string()
     }
+}
+
+fn apply_cua_engine_error(result: &mut RemoteComputerCommandResult, err: RemoteEngineError) {
+    result.ok = false;
+    result.exit_code = match &err {
+        RemoteEngineError::Preempted(_) => 499,
+        RemoteEngineError::Timeout(_) => 124,
+        RemoteEngineError::NotFound(_) => 404,
+        RemoteEngineError::PermissionDenied(_) => 403,
+        _ => 1,
+    };
+    result.stderr = format!("{}: {err}", err.error_code());
 }
 
 /// Executes a `RemoteComputerOp` directly on the local host machine via `fabushi_remote_engine`.
@@ -2361,6 +2391,151 @@ pub async fn execute_local_computer_op(
             result.exit_code = 0;
             result.stdout = serde_json::to_string(&snapshot).unwrap_or_default();
         }
+        RemoteComputerOp::GetCapabilities => {
+            let caps = engine.cua_runtime.get_capabilities();
+            result.ok = true;
+            result.exit_code = 0;
+            result.stdout = serde_json::to_string(&caps).unwrap_or_default();
+        }
+        RemoteComputerOp::ListApps => match engine.cua_runtime.list_apps() {
+            Ok(apps) => {
+                result.ok = true;
+                result.exit_code = 0;
+                result.stdout = serde_json::to_string(&apps).unwrap_or_default();
+            }
+            Err(err) => apply_cua_engine_error(&mut result, err),
+        },
+        RemoteComputerOp::ListWindows { pid } => match engine.cua_runtime.list_windows(*pid) {
+            Ok(windows) => {
+                result.ok = true;
+                result.exit_code = 0;
+                result.stdout = serde_json::to_string(&windows).unwrap_or_default();
+            }
+            Err(err) => apply_cua_engine_error(&mut result, err),
+        },
+        RemoteComputerOp::GetWindowState {
+            session_id,
+            pid,
+            window_id,
+            max_depth,
+            include_screenshot,
+        } => {
+            let effective_session = session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+                .to_string();
+            let req = WindowStateRequest {
+                session_id: effective_session,
+                pid: *pid,
+                window_id: *window_id,
+                max_depth: *max_depth,
+                include_screenshot: include_screenshot.unwrap_or(false),
+            };
+            match engine.cua_runtime.get_window_state(&req) {
+                Ok(snapshot) => {
+                    result.frame_data_url = snapshot.frame_data_url.clone();
+                    result.ok = true;
+                    result.exit_code = 0;
+                    result.stdout = serde_json::to_string(&snapshot).unwrap_or_default();
+                }
+                Err(err) => apply_cua_engine_error(&mut result, err),
+            }
+        }
+        RemoteComputerOp::TargetedAction {
+            session_id,
+            target,
+            delivery,
+            action,
+            element_token,
+            x,
+            y,
+            text,
+            key,
+            modifiers,
+            expected_frame_id,
+        } => {
+            let req = TargetedActionRequest {
+                session_id: session_id.clone(),
+                expected_override_epoch: Some(current_epoch),
+                target: target.clone(),
+                delivery: *delivery,
+                action: action.clone(),
+                element_token: element_token.clone(),
+                x: *x,
+                y: *y,
+                text: text.clone(),
+                key: key.clone(),
+                modifiers: modifiers.clone(),
+                expected_frame_id: *expected_frame_id,
+            };
+            let outcome = tokio::select! {
+                res = engine.cua_runtime.execute_targeted_action(&req) => Some(res),
+                _ = preemption.cancelled() => None,
+            };
+            match outcome {
+                Some(Ok(action_res)) => {
+                    result.ok = true;
+                    result.exit_code = 0;
+                    result.stdout = serde_json::to_string(&action_res).unwrap_or_default();
+                }
+                Some(Err(err)) => apply_cua_engine_error(&mut result, err),
+                None => {
+                    let _ = engine.input.release_all_modifiers();
+                    result.exit_code = 499;
+                    result.stderr = format!(
+                        "preempted: targeted action interrupted by kill switch (override_epoch={})",
+                        engine.hub.override_epoch()
+                    );
+                }
+            }
+        }
+        RemoteComputerOp::VerifyState {
+            session_id,
+            pid,
+            window_id,
+            predicates,
+            timeout_ms,
+            stable_samples,
+            include_screenshot,
+        } => {
+            let req = VerifyStateRequest {
+                session_id: session_id.clone(),
+                pid: *pid,
+                window_id: *window_id,
+                predicates: predicates.clone(),
+                timeout_ms: *timeout_ms,
+                stable_samples: *stable_samples,
+                include_screenshot: include_screenshot.unwrap_or(false),
+            };
+            let outcome = tokio::select! {
+                res = engine.cua_runtime.verify_state(&req) => Some(res),
+                _ = preemption.cancelled() => None,
+            };
+            match outcome {
+                Some(Ok(verify_res)) => {
+                    result.frame_data_url = verify_res.frame_data_url.clone();
+                    result.ok = true;
+                    result.exit_code = 0;
+                    result.stdout = serde_json::to_string(&verify_res).unwrap_or_default();
+                }
+                Some(Err(err)) => apply_cua_engine_error(&mut result, err),
+                None => {
+                    result.exit_code = 499;
+                    result.stderr = format!(
+                        "preempted: state verification interrupted by kill switch (override_epoch={})",
+                        engine.hub.override_epoch()
+                    );
+                }
+            }
+        }
+        RemoteComputerOp::ListPresence => {
+            let presence = engine.cua_runtime.list_presence();
+            result.ok = true;
+            result.exit_code = 0;
+            result.stdout = serde_json::to_string(&presence).unwrap_or_default();
+        }
         RemoteComputerOp::TestConnection => {
             let (ip, os, res) = detect_local_host_info();
             result.ok = true;
@@ -2499,6 +2674,162 @@ impl HttpClient {
             Some(req),
         )
         .await
+    }
+
+    fn parse_remote_op_json<T: serde::de::DeserializeOwned>(
+        res: RemoteComputerCommandResult,
+    ) -> Result<T, HttpClientError> {
+        if !res.ok {
+            let status = match res.exit_code {
+                400..=599 => res.exit_code as u16,
+                _ => 500,
+            };
+            let message = if res.stderr.trim().is_empty() {
+                format!(
+                    "Remote computer operation failed with exit_code={}",
+                    res.exit_code
+                )
+            } else {
+                res.stderr
+            };
+            return Err(HttpClientError::Api { status, message });
+        }
+        serde_json::from_str(&res.stdout).map_err(HttpClientError::Serialization)
+    }
+
+    async fn execute_node_computer_op(
+        &self,
+        token: &str,
+        node_id: &str,
+        operation: RemoteComputerOp,
+    ) -> Result<RemoteComputerCommandResult, HttpClientError> {
+        let device_id = self.device_id();
+        let req = RemoteComputerCommandRequest {
+            node_id: node_id.to_string(),
+            caller_device_id: Some(device_id.clone()),
+            caller_bot_id: None,
+            caller_label: format!("Device {device_id}"),
+            operation,
+        };
+        self.execute_remote_computer_op(token, &req).await
+    }
+
+    pub async fn get_computer_capabilities(
+        &self,
+        token: &str,
+        node_id: &str,
+    ) -> Result<HostCapabilitiesDto, HttpClientError> {
+        let res = self
+            .execute_node_computer_op(token, node_id, RemoteComputerOp::GetCapabilities)
+            .await?;
+        Self::parse_remote_op_json(res)
+    }
+
+    pub async fn list_computer_apps(
+        &self,
+        token: &str,
+        node_id: &str,
+    ) -> Result<Vec<AppInfoDto>, HttpClientError> {
+        let res = self
+            .execute_node_computer_op(token, node_id, RemoteComputerOp::ListApps)
+            .await?;
+        Self::parse_remote_op_json(res)
+    }
+
+    pub async fn list_computer_windows(
+        &self,
+        token: &str,
+        node_id: &str,
+        pid: Option<u32>,
+    ) -> Result<Vec<WindowInfoDto>, HttpClientError> {
+        let res = self
+            .execute_node_computer_op(token, node_id, RemoteComputerOp::ListWindows { pid })
+            .await?;
+        Self::parse_remote_op_json(res)
+    }
+
+    pub async fn get_computer_window_state(
+        &self,
+        token: &str,
+        node_id: &str,
+        req: &WindowStateRequest,
+    ) -> Result<WindowStateSnapshotDto, HttpClientError> {
+        let session_id = (!req.session_id.trim().is_empty()).then(|| req.session_id.clone());
+        let res = self
+            .execute_node_computer_op(
+                token,
+                node_id,
+                RemoteComputerOp::GetWindowState {
+                    session_id,
+                    pid: req.pid,
+                    window_id: req.window_id,
+                    max_depth: req.max_depth,
+                    include_screenshot: Some(req.include_screenshot),
+                },
+            )
+            .await?;
+        Self::parse_remote_op_json(res)
+    }
+
+    pub async fn execute_targeted_computer_action(
+        &self,
+        token: &str,
+        node_id: &str,
+        req: &TargetedActionRequest,
+    ) -> Result<RemoteComputerCommandResult, HttpClientError> {
+        self.execute_node_computer_op(
+            token,
+            node_id,
+            RemoteComputerOp::TargetedAction {
+                session_id: req.session_id.clone(),
+                target: req.target.clone(),
+                delivery: req.delivery,
+                action: req.action.clone(),
+                element_token: req.element_token.clone(),
+                x: req.x,
+                y: req.y,
+                text: req.text.clone(),
+                key: req.key.clone(),
+                modifiers: req.modifiers.clone(),
+                expected_frame_id: req.expected_frame_id,
+            },
+        )
+        .await
+    }
+
+    pub async fn verify_computer_state(
+        &self,
+        token: &str,
+        node_id: &str,
+        req: &VerifyStateRequest,
+    ) -> Result<VerifyStateResultDto, HttpClientError> {
+        let res = self
+            .execute_node_computer_op(
+                token,
+                node_id,
+                RemoteComputerOp::VerifyState {
+                    session_id: req.session_id.clone(),
+                    pid: req.pid,
+                    window_id: req.window_id,
+                    predicates: req.predicates.clone(),
+                    timeout_ms: req.timeout_ms,
+                    stable_samples: req.stable_samples,
+                    include_screenshot: Some(req.include_screenshot),
+                },
+            )
+            .await?;
+        Self::parse_remote_op_json(res)
+    }
+
+    pub async fn list_computer_presence(
+        &self,
+        token: &str,
+        node_id: &str,
+    ) -> Result<Vec<AgentCursorPresenceDto>, HttpClientError> {
+        let res = self
+            .execute_node_computer_op(token, node_id, RemoteComputerOp::ListPresence)
+            .await?;
+        Self::parse_remote_op_json(res)
     }
 
     pub async fn get_bot_computer_profile(
@@ -3270,5 +3601,212 @@ mod tests {
         let (_ip, _os, res) = detect_local_host_info();
         assert_ne!(res, "1440x900");
         assert!(res.contains('x') || res == "unknown", "unexpected resolution: {res}");
+    }
+
+    #[tokio::test]
+    async fn cua_v2_local_ops_dispatch_capabilities_windows_targeted_action_verify_and_presence() {
+        use gpui_telegram_proto::computer_contracts::{
+            ActionTarget, InputDeliveryMode, StatePredicateDto, StatePredicateKind, VerifyOutcome,
+        };
+        use gpui_telegram_proto::remote_control_contracts::{
+            RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
+        };
+
+        let _guard = test_engine_guard();
+        fabushi_remote_engine::accessibility::reset_headless_fixture_state();
+        let engine = shared_remote_engine();
+        engine.reset_kill_switch();
+
+        let caps_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-cua-caps",
+            &RemoteComputerOp::GetCapabilities,
+        )
+        .await;
+        assert!(caps_res.ok, "GetCapabilities failed: {}", caps_res.stderr);
+        let caps: HostCapabilitiesDto =
+            serde_json::from_str(&caps_res.stdout).expect("parse HostCapabilitiesDto");
+        assert!(!caps.os.is_empty());
+
+        let apps_res =
+            execute_local_computer_op("local:1:dev", "cmd-cua-apps", &RemoteComputerOp::ListApps)
+                .await;
+        assert!(apps_res.ok, "ListApps failed: {}", apps_res.stderr);
+        let apps: Vec<AppInfoDto> =
+            serde_json::from_str(&apps_res.stdout).expect("parse Vec<AppInfoDto>");
+        assert!(!apps.is_empty());
+
+        let wins_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-cua-wins",
+            &RemoteComputerOp::ListWindows { pid: None },
+        )
+        .await;
+        assert!(wins_res.ok, "ListWindows failed: {}", wins_res.stderr);
+        let wins: Vec<WindowInfoDto> =
+            serde_json::from_str(&wins_res.stdout).expect("parse Vec<WindowInfoDto>");
+        assert!(!wins.is_empty());
+        let win = &wins[0];
+
+        let sid = format!("cua-client-{}", uuid::Uuid::new_v4().simple());
+        let state_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-cua-state",
+            &RemoteComputerOp::GetWindowState {
+                session_id: Some(sid.clone()),
+                pid: win.pid,
+                window_id: Some(win.window_id),
+                max_depth: Some(6),
+                include_screenshot: Some(true),
+            },
+        )
+        .await;
+        assert!(state_res.ok, "GetWindowState failed: {}", state_res.stderr);
+        assert!(state_res.frame_data_url.is_some());
+        let snap: WindowStateSnapshotDto =
+            serde_json::from_str(&state_res.stdout).expect("parse WindowStateSnapshotDto");
+        let tf_token = snap
+            .tree
+            .as_ref()
+            .and_then(|t| t.children.iter().find(|n| n.role == "AXTextField"))
+            .and_then(|n| n.element_token.clone())
+            .expect("headless fixture includes AXTextField with minted token");
+
+        // TargetedAction without registered session lease must be blocked with 499 / preempted.
+        let unleased = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-cua-unleased",
+            &RemoteComputerOp::TargetedAction {
+                session_id: Some(sid.clone()),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                delivery: InputDeliveryMode::Background,
+                action: "set_value".into(),
+                element_token: Some(tf_token.clone()),
+                x: None,
+                y: None,
+                text: Some("blocked".into()),
+                key: None,
+                modifiers: vec![],
+                expected_frame_id: Some(snap.frame_id),
+            },
+        )
+        .await;
+        assert!(!unleased.ok);
+        assert_eq!(unleased.exit_code, 499);
+        assert!(unleased.stderr.starts_with("preempted:"));
+
+        // Register an active control lease for this session.
+        engine.hub.register_session(RemoteSessionDto {
+            session_id: sid.clone(),
+            controller_kind: RemoteControllerKind::AiMcp,
+            controller_name: "Client CUA Test".into(),
+            controller_platform: "test".into(),
+            controller_id: "client-test".into(),
+            target_node_id: "local:1:dev".into(),
+            target_device_id: "dev".into(),
+            mode: RemoteControlMode::AiControl,
+            ..Default::default()
+        });
+
+        // Raw pixel action under Background delivery must refuse honestly.
+        let bg_refused = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-cua-bg-refuse",
+            &RemoteComputerOp::TargetedAction {
+                session_id: Some(sid.clone()),
+                target: ActionTarget::Desktop {
+                    display_id: "primary".into(),
+                },
+                delivery: InputDeliveryMode::Background,
+                action: "click".into(),
+                element_token: None,
+                x: Some(100),
+                y: Some(200),
+                text: None,
+                key: None,
+                modifiers: vec![],
+                expected_frame_id: None,
+            },
+        )
+        .await;
+        assert!(!bg_refused.ok);
+        assert!(bg_refused.stderr.starts_with("unsupported_delivery:"));
+
+        // Semantic TargetedAction succeeds and updates presence.
+        let act_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-cua-act",
+            &RemoteComputerOp::TargetedAction {
+                session_id: Some(sid.clone()),
+                target: ActionTarget::Window {
+                    pid: win.pid,
+                    window_id: win.window_id,
+                },
+                delivery: InputDeliveryMode::Background,
+                action: "set_value".into(),
+                element_token: Some(tf_token.clone()),
+                x: None,
+                y: None,
+                text: Some("client-wired-ok".into()),
+                key: None,
+                modifiers: vec![],
+                expected_frame_id: Some(snap.frame_id),
+            },
+        )
+        .await;
+        assert!(act_res.ok, "TargetedAction failed: {}", act_res.stderr);
+
+        let verify_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-cua-verify",
+            &RemoteComputerOp::VerifyState {
+                session_id: Some(sid.clone()),
+                pid: win.pid,
+                window_id: win.window_id,
+                predicates: vec![
+                    StatePredicateDto {
+                        kind: StatePredicateKind::WindowExists,
+                        ..Default::default()
+                    },
+                    StatePredicateDto {
+                        kind: StatePredicateKind::ElementValueEquals,
+                        element_token: Some(tf_token),
+                        expected_value: Some("client-wired-ok".into()),
+                        ..Default::default()
+                    },
+                ],
+                timeout_ms: Some(500),
+                stable_samples: Some(2),
+                include_screenshot: Some(false),
+            },
+        )
+        .await;
+        assert!(verify_res.ok, "VerifyState failed: {}", verify_res.stderr);
+        let parsed_verify: VerifyStateResultDto =
+            serde_json::from_str(&verify_res.stdout).expect("parse VerifyStateResultDto");
+        assert_eq!(parsed_verify.outcome, VerifyOutcome::Satisfied);
+
+        let presence_res = execute_local_computer_op(
+            "local:1:dev",
+            "cmd-cua-presence",
+            &RemoteComputerOp::ListPresence,
+        )
+        .await;
+        assert!(
+            presence_res.ok,
+            "ListPresence failed: {}",
+            presence_res.stderr
+        );
+        let cursors: Vec<AgentCursorPresenceDto> =
+            serde_json::from_str(&presence_res.stdout).expect("parse Vec<AgentCursorPresenceDto>");
+        assert!(cursors.iter().any(|c| c.session_id == sid));
+
+        // Clean up session state so subsequent tests see an empty hub.
+        engine.hub.disconnect_session(&sid);
+        engine.poll_kill_switch_events();
+        engine.reset_kill_switch();
     }
 }

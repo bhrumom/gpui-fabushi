@@ -392,6 +392,7 @@ pub fn parse_node_kind(raw: &str) -> ComputerNodeKind {
         "local_device" => ComputerNodeKind::LocalDevice,
         "cloud_server" => ComputerNodeKind::CloudServer,
         "cloud_sandbox" => ComputerNodeKind::CloudSandbox,
+        "local_vm" => ComputerNodeKind::LocalVm,
         _ => ComputerNodeKind::CloudServer,
     }
 }
@@ -615,6 +616,15 @@ impl RawComputerNodeRow {
                 self.last_seen_ms > 0
                     && now_ms.saturating_sub(self.last_seen_ms) < LOCAL_NODE_HEARTBEAT_TTL_MS
             }
+            ComputerNodeKind::LocalVm => {
+                if self.last_test_ok == Some(false) {
+                    false
+                } else if self.last_seen_ms > 0 {
+                    now_ms.saturating_sub(self.last_seen_ms) < LOCAL_NODE_HEARTBEAT_TTL_MS
+                } else {
+                    self.last_test_ok == Some(true)
+                }
+            }
             ComputerNodeKind::CloudSandbox => true,
             // CloudServer online state reflects actual verified reachability (`last_test_ok`),
             // never merely having a saved credential.
@@ -671,6 +681,13 @@ impl RawComputerNodeRow {
             ComputerNodeKind::LocalDevice => {
                 if online {
                     Some(TailnetRelayMode::HttpFallback.as_str().to_string())
+                } else {
+                    Some(TailnetRelayMode::Offline.as_str().to_string())
+                }
+            }
+            ComputerNodeKind::LocalVm => {
+                if online {
+                    Some("local_vm".to_string())
                 } else {
                     Some(TailnetRelayMode::Offline.as_str().to_string())
                 }
@@ -886,7 +903,7 @@ impl ServerDatabase {
                 .into_secret_record(owner_user_id, current_device_id, &bound_map, now_ms)
                 .dto;
             match dto.kind {
-                ComputerNodeKind::LocalDevice => local_nodes.push(dto),
+                ComputerNodeKind::LocalDevice | ComputerNodeKind::LocalVm => local_nodes.push(dto),
                 ComputerNodeKind::CloudServer => cloud_nodes.push(dto),
                 ComputerNodeKind::CloudSandbox => {
                     if dto.node_id == DEFAULT_SANDBOX_NODE_ID {

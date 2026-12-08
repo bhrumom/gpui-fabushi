@@ -16,7 +16,9 @@ pub(crate) mod this_device_strip;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_telegram_proto::{ComputerNodeDto, ComputerRunPolicy, TailnetPeerLiveState};
+use gpui_telegram_proto::{
+    ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy, TailnetPeerLiveState,
+};
 
 use crate::i18n::tr_str;
 use crate::theme::palette::TdesktopThemePalette;
@@ -237,7 +239,20 @@ pub fn resolve_node_tailnet_ip(
 /// Resolves compact OS short label for card pills and host strips.
 pub fn node_os_short_label(node: &ComputerNodeDto, is_local: bool, lang: &str) -> &'static str {
     let os_lower = node.os_name.to_ascii_lowercase();
-    if !is_local {
+    if node.kind == ComputerNodeKind::LocalVm {
+        if os_lower.contains("mac") || os_lower.contains("darwin") {
+            "macOS VM"
+        } else if os_lower.contains("win") {
+            "Windows VM"
+        } else if os_lower.contains("ubuntu")
+            || os_lower.contains("debian")
+            || os_lower.contains("linux")
+        {
+            "Linux VM"
+        } else {
+            tr_str(lang, "本地 VM", "Local VM")
+        }
+    } else if !is_local {
         if os_lower.contains("ubuntu") || os_lower.contains("debian") || os_lower.contains("linux") {
             "Linux Cloud"
         } else if os_lower.contains("win") {

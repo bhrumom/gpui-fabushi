@@ -16,7 +16,8 @@ use gpui_telegram_proto::remote_control_contracts::{
     StreamCodec, StreamQuality,
 };
 use gpui_telegram_proto::{
-    ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy, TailnetPeerLiveState,
+    AgentCursorPresenceDto, ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy,
+    HostCapabilitiesDto, TailnetPeerLiveState,
 };
 
 use crate::components::macos_permission_modal::{
@@ -186,6 +187,7 @@ pub enum WorkbenchCommand {
         transfer_id: String,
     },
     TerminalAction(RemoteTerminalAction),
+    KillSwitchTakeover,
 }
 
 /// Decodes raw base64 image payload with explicit format hint into `(Arc<gpui::Image>, raw_bytes, gpui::ImageFormat)`.
@@ -372,6 +374,8 @@ pub struct ComputerWorkbench {
     pub last_frame_bytes: Option<(Vec<u8>, gpui::ImageFormat)>,
     pub stream_generation: u64,
     pub desktop_ime_preedit: Option<String>,
+    pub active_agent_cursors: Vec<AgentCursorPresenceDto>,
+    pub host_capabilities: Option<HostCapabilitiesDto>,
     cached_frame_src: Option<String>,
     cached_frame_image: Option<Arc<gpui::Image>>,
     viewport_bounds: Arc<std::sync::Mutex<Option<Bounds<Pixels>>>>,
@@ -469,6 +473,8 @@ impl ComputerWorkbench {
             last_frame_bytes: None,
             stream_generation: 1,
             desktop_ime_preedit: None,
+            active_agent_cursors: Vec::new(),
+            host_capabilities: None,
             cached_frame_src: None,
             cached_frame_image: None,
             viewport_bounds: Arc::new(std::sync::Mutex::new(None)),
@@ -731,6 +737,8 @@ impl ComputerWorkbench {
             self.remote_permission_error = None;
             self.telemetry.reset();
             self.pending_power_confirm = None;
+            self.active_agent_cursors.clear();
+            self.host_capabilities = None;
         }
         self.node_id = Some(node.node_id.clone());
         self.node_kind = node.kind;
@@ -773,6 +781,41 @@ impl ComputerWorkbench {
             self.remote_cwd = wd.clone();
         }
         self.update_frame_url(node.latest_frame_data_url.clone());
+    }
+
+    /// Updates active multiplayer AI/human cursors rendered over the viewport.
+    /// Returns `true` only when the presence list actually changed.
+    pub fn set_agent_cursors(&mut self, cursors: Vec<AgentCursorPresenceDto>) -> bool {
+        if self.active_agent_cursors == cursors {
+            return false;
+        }
+        self.active_agent_cursors = cursors;
+        true
+    }
+
+    /// Updates self-describing host capability pills displayed in the workbench HUD.
+    /// Returns `true` only when capabilities changed.
+    pub fn set_host_capabilities(&mut self, caps: Option<HostCapabilitiesDto>) -> bool {
+        if self.host_capabilities == caps {
+            return false;
+        }
+        self.host_capabilities = caps;
+        true
+    }
+
+    /// Triggers the unified Kill-Switch (`USER_OVERRIDE_EPOCH` / `disconnect_all`) to immediately
+    /// preempt active AI agent control from the workbench overlay.
+    pub fn trigger_kill_switch_takeover(&mut self) {
+        self.active_agent_cursors.clear();
+        self.enqueue_command(WorkbenchCommand::KillSwitchTakeover);
+        self.show_toast(
+            tr_str(
+                &self.language_id,
+                "已触发接管保护：正在停止所有 AI 远程控制会话",
+                "Human takeover triggered: stopping active AI control sessions",
+            ),
+            false,
+        );
     }
 
     pub fn refresh_target_node_status(&mut self, node: &ComputerNodeDto) {
@@ -1845,6 +1888,10 @@ impl ComputerWorkbench {
             }))
             .child(preview)
             .child(bounds_tracker)
+            .when_some(
+                self.render_agent_cursors_overlay(&display_spec, pal, lang, cx),
+                |vp, overlay| vp.child(overlay),
+            )
             .child(
                 div()
                     .id("wb-hud-top-overlay")
@@ -1858,6 +1905,10 @@ impl ComputerWorkbench {
                     .child(remote_viewer::hud_bar::render_floating_hud(
                         self, pal, lang, cx,
                     )),
+            )
+            .when_some(
+                self.render_capabilities_hud_pills(pal, lang),
+                |vp, pills| vp.child(pills),
             )
             .when(self.file_drawer_open, |vp| {
                 vp.child(
@@ -1983,6 +2034,295 @@ impl ComputerWorkbench {
                 },
             )
             .into_any_element()
+    }
+
+    fn render_agent_cursors_overlay(
+        &self,
+        display_spec: &DisplayMappingSpec,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.active_agent_cursors.is_empty() {
+            return None;
+        }
+        let frame_rect = self
+            .viewport_bounds
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|b| {
+                compute_rendered_image_rect(
+                    f32::from(b.size.width),
+                    f32::from(b.size.height),
+                    display_spec.logical_width,
+                    display_spec.logical_height,
+                    self.fit_mode,
+                )
+            });
+
+        let ai_count = self
+            .active_agent_cursors
+            .iter()
+            .filter(|c| !c.is_human)
+            .count();
+
+        let mut layer = div().absolute().inset_0();
+        if let Some(rect) = frame_rect {
+            for (idx, cursor) in self.active_agent_cursors.iter().take(16).enumerate() {
+                let pin_x = rect.x + cursor.nx.clamp(0.0, 1.0) * rect.width;
+                let pin_y = rect.y + cursor.ny.clamp(0.0, 1.0) * rect.height;
+                let pin_color = if cursor.is_human { 0x38BDF8 } else { pal.accent };
+                let label = if cursor.label.trim().is_empty() {
+                    if cursor.is_human {
+                        "Human".to_string()
+                    } else {
+                        "AI Agent".to_string()
+                    }
+                } else {
+                    cursor.label.clone()
+                };
+                let action_badge = cursor
+                    .active_action
+                    .as_deref()
+                    .or(cursor.badge.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+
+                layer = layer.child(
+                    div()
+                        .id(("wb-agent-cursor", idx))
+                        .absolute()
+                        .left(px(pin_x))
+                        .top(px(pin_y))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .w(px(10.0))
+                                .h(px(10.0))
+                                .rounded(px(999.0))
+                                .bg(rgb(pin_color))
+                                .border_1()
+                                .border_color(rgb(0xFFFFFF))
+                                .shadow_lg(),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(rgba(0x0B1120E6))
+                                .border_1()
+                                .border_color(rgb(pin_color))
+                                .shadow_lg()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xF8FAFC))
+                                        .child(label),
+                                )
+                                .when_some(action_badge, |pill, act| {
+                                    pill.child(
+                                        div()
+                                            .px(px(4.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                pin_color, 0.28,
+                                            ))
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xE2E8F0))
+                                            .child(act),
+                                    )
+                                }),
+                        ),
+                );
+            }
+        }
+
+        if ai_count > 0 {
+            let status_text = if lang.starts_with("zh") {
+                format!("AI 控制中 ({ai_count})")
+            } else {
+                format!("AI Active ({ai_count})")
+            };
+            layer = layer.child(
+                div()
+                    .id("wb-ai-takeover-banner")
+                    .absolute()
+                    .top(px(52.0))
+                    .left(px(12.0))
+                    .px(px(9.0))
+                    .py(px(4.5))
+                    .rounded(px(999.0))
+                    .bg(rgba(0x0B1120E8))
+                    .border_1()
+                    .border_color(rgb(pal.accent))
+                    .shadow_lg()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded(px(999.0))
+                            .bg(rgb(pal.accent)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xF8FAFC))
+                            .child(status_text),
+                    )
+                    .child(
+                        div()
+                            .id("wb-ai-kill-switch-btn")
+                            .cursor_pointer()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(999.0))
+                            .bg(rgb(pal.danger))
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.trigger_kill_switch_takeover();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "接管控制", "Take Over")),
+                    ),
+            );
+        }
+
+        Some(layer.into_any_element())
+    }
+
+    fn render_capabilities_hud_pills(
+        &self,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+    ) -> Option<AnyElement> {
+        let caps = self.host_capabilities.as_ref()?;
+        let cap_pill = |id: &'static str, label: &'static str, supported: bool| {
+            let dot_color = if supported { 0x22C55E } else { 0x64748B };
+            div()
+                .id(id)
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(999.0))
+                .bg(if supported {
+                    rgba(0x0B1120DC)
+                } else {
+                    rgba(0x0B1120A8)
+                })
+                .border_1()
+                .border_color(if supported {
+                    rgba(0x22C55E55)
+                } else {
+                    rgba(0xFFFFFF1E)
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w(px(5.5))
+                        .h(px(5.5))
+                        .rounded(px(999.0))
+                        .bg(rgb(dot_color)),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if supported { 0xE2E8F0 } else { 0x94A3B8 }))
+                        .child(label),
+                )
+        };
+
+        let limitation_hint = caps
+            .background_input
+            .limitation
+            .as_deref()
+            .filter(|_| !caps.background_input.supported)
+            .or_else(|| caps.a11y.limitation.as_deref().filter(|_| !caps.a11y.supported))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let mut truncated: String = s.chars().take(52).collect();
+                if s.chars().count() > 52 {
+                    truncated.push('…');
+                }
+                truncated
+            });
+
+        let bottom_offset = if self.stream_settings.privacy_screen {
+            46.0
+        } else {
+            12.0
+        };
+        let is_zh = lang.starts_with("zh");
+        let hint_prefix = if is_zh { "限制: " } else { "Limit: " };
+
+        Some(
+            div()
+                .id("wb-cua-capabilities-pills")
+                .absolute()
+                .bottom(px(bottom_offset))
+                .left(px(12.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(cap_pill("wb-cap-ax", "AX", caps.a11y.supported))
+                .child(cap_pill(
+                    "wb-cap-bg",
+                    "BG",
+                    caps.background_input.supported,
+                ))
+                .child(cap_pill(
+                    "wb-cap-vm",
+                    "LocalVM",
+                    caps.local_vm.supported,
+                ))
+                .when_some(limitation_hint, |row, hint| {
+                    row.child(
+                        div()
+                            .id("wb-cap-limitation-pill")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(999.0))
+                            .bg(rgba(0x0B1120DC))
+                            .border_1()
+                            .border_color(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.35))
+                            .text_size(px(9.5))
+                            .text_color(rgb(0xCBD5E1))
+                            .child(format!("{hint_prefix}{hint}")),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     fn render_terminal_pane(&self) -> AnyElement {

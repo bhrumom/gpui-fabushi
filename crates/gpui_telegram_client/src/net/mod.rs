@@ -92,11 +92,14 @@ pub use api_miniapps::{
     verify_telegram_init_data_hmac, GlobalCatalogSearchResponse, MiniAppManifestResponse,
 };
 pub use gpui_telegram_proto::computer_contracts::{
-    ApproveComputerCommandRequest, AuthorizedControllerEntry, AuthorizedControllerKind,
-    BotComputerProfileDto, CloudAuthMethod, ComputerListResponse, ComputerNodeDto,
-    ComputerNodeKind, ComputerRunPolicy, PendingComputerCommandDto, RegisterLocalComputerRequest,
-    RemoteComputerCommandRequest, RemoteComputerCommandResult, RemoteComputerOp,
-    UpdateBotComputerRequest, UpdateComputerPolicyRequest, UpsertCloudComputerRequest,
+    ActionTarget, AgentCursorPresenceDto, AppInfoDto, ApproveComputerCommandRequest,
+    AuthorizedControllerEntry, AuthorizedControllerKind, BotComputerProfileDto, CapabilityEntryDto,
+    CloudAuthMethod, ComputerListResponse, ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy,
+    HostCapabilitiesDto, InputDeliveryMode, PendingComputerCommandDto, PredicateEvalDto,
+    RegisterLocalComputerRequest, RemoteComputerCommandRequest, RemoteComputerCommandResult,
+    RemoteComputerOp, StatePredicateDto, StatePredicateKind, UpdateBotComputerRequest,
+    UpdateComputerPolicyRequest, UpsertCloudComputerRequest, VerifyOutcome, VerifyStateResultDto,
+    WindowInfoDto, WindowStateSnapshotDto,
 };
 pub use api_fapp_apps::{
     DownloadedFappPackage, FappCatalogQuery, HEADER_FABUSHI_PACKAGE_SHA256, MAX_FAPP_PACKAGE_BYTES,

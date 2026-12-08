@@ -174,6 +174,7 @@ impl BrowserWorkspace {
         ];
 
         let top_bar = self.render_openbot_full_top_bar(&ob, is_zh, cx);
+        let task_spaces_strip = self.render_fabushi_task_spaces_strip(&ob, is_zh, cx);
         let address_row = self.render_opencode_address_row(&ob, is_zh, cx);
         let opencode_bars = self.render_opencode_stacked_bars(&ob, is_zh, cx);
         let popup_alert = self.render_openbot_popup_alert(&ob, is_zh, cx);
@@ -183,6 +184,7 @@ impl BrowserWorkspace {
         let page_menu_overlay = self.render_opencode_options_menu(&ob, is_zh, cx);
         let site_info_overlay = self.render_opencode_site_info_popover(&ob, is_zh, cx);
         let downloads_overlay = self.render_opencode_downloads_popover(&ob, is_zh, cx);
+        let login_import_overlay = self.render_login_import_popover(&ob, is_zh, cx);
         let device_popover_overlay = self.render_opencode_device_popovers(&ob, is_zh, cx);
         let page_context_menu_overlay = self.render_opencode_page_context_menu(&ob, is_zh, cx);
         let suggestions_overlay = self.render_opencode_address_suggestions(&ob, is_zh, cx);
@@ -358,7 +360,9 @@ impl BrowserWorkspace {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    // 44px OpenCode Browser Toolbar (`browser-full-address-row`)
+                    // Fabushi Agent TaskSpaces Co-Browsing Strip (`我的空间` | Parallel Agent TaskSpaces)
+                    .child(task_spaces_strip)
+                    // 44px Browser Toolbar (`browser-full-address-row`)
                     .child(address_row)
                     // OpenCode Stacked Bars (Refusal -> Failure -> Popup -> Permission -> Find -> Device)
                     .children(opencode_bars)
@@ -544,6 +548,7 @@ impl BrowserWorkspace {
             .when_some(suggestions_overlay, |root, ov| root.child(ov))
             .when_some(site_info_overlay, |root, ov| root.child(ov))
             .when_some(downloads_overlay, |root, ov| root.child(ov))
+            .when_some(login_import_overlay, |root, ov| root.child(ov))
             .when_some(page_menu_overlay, |root, ov| root.child(ov))
             .when_some(device_popover_overlay, |root, ov| root.child(ov))
             .when_some(tab_menu_overlay, |root, ov| root.child(ov))

@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use browser_policy::{
-    MAX_DOWNLOAD_NAME_CHARS, MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES_PER_CALL, OriginDecision,
-    OriginDenyCode, OriginPolicyConfig, PageSignalInput, ProtectedPageKind, ProtectedPageMatch,
-    Refusal, SandboxPathError, SandboxRole, allowed_destination, check_cdp, check_typed_cdp,
+    ALLOWED_CDP_METHODS, MAX_DOWNLOAD_NAME_CHARS, MAX_UPLOAD_FILE_BYTES,
+    MAX_UPLOAD_FILES_PER_CALL, MAX_UPLOAD_TOTAL_BYTES, OriginDecision, OriginDenyCode,
+    OriginPolicyConfig, PageSignalInput, ProtectedPageKind, ProtectedPageMatch, Refusal,
+    SandboxPathError, SandboxRole, allowed_destination, check_cdp, check_typed_cdp,
     classify_protected_page, destination_origin, download_url_allowed, evaluate_origin_policy,
     extension_origin, extension_page_refusal, format_osc8_target, frame_guard, is_bidi_control,
     is_dangerous_download, is_dangerous_download_extension, is_dangerous_download_mime,
@@ -16,7 +17,7 @@ use browser_policy::{
     osc8_needs_confirm, refusal, resolve_address, resolve_sandbox_file, sanitize_download_mime,
     sanitize_download_name, searches, subresource_allowed, validate_proxy_endpoint,
     validate_single_segment_filename, validate_upload_batch_count, validate_upload_file_size,
-    with_scheme,
+    validate_upload_total_size, with_scheme,
 };
 use serde_json::json;
 
@@ -446,6 +447,98 @@ fn agent_check_typed_cdp_enforces_extra_guards_and_forbids_arbitrary_files() {
     assert!(check_typed_cdp("Tracing.start", &json!({"transferMode": "ReturnAsStream"}), true).is_err());
     assert!(check_typed_cdp("Input.dispatchDragEvent", &json!({"data": {"files": ["/etc/passwd"]}}), true).is_err());
     assert!(check_typed_cdp("Input.dispatchDragEvent", &json!({"data": {"items": []}}), true).is_ok());
+}
+
+#[test]
+fn cdp_unified_allowlist_and_new_automation_methods_enforce_strict_bounds() {
+    assert_eq!(ALLOWED_CDP_METHODS.len(), 28);
+    // Verify canonical allowlist is strictly sorted and duplicate-free.
+    for pair in ALLOWED_CDP_METHODS.windows(2) {
+        assert!(pair[0] < pair[1], "ALLOWED_CDP_METHODS not sorted/unique: {pair:?}");
+    }
+
+    for method in ALLOWED_CDP_METHODS {
+        let params = if *method == "Page.setInterceptFileChooserDialog" {
+            json!({ "enabled": true })
+        } else {
+            json!({})
+        };
+        assert!(
+            check_cdp(method, &params, true).is_ok(),
+            "check_cdp must allow canonical method {method}"
+        );
+        assert!(
+            check_typed_cdp(method, &params, true).is_ok(),
+            "check_typed_cdp must allow canonical method {method}"
+        );
+    }
+
+    // Explicitly verify the 6 newly unified automation methods.
+    for (method, params) in [
+        ("Accessibility.getPartialAXTree", json!({ "backendNodeId": 7 })),
+        ("Page.setInterceptFileChooserDialog", json!({ "enabled": true })),
+        ("Page.setInterceptFileChooserDialog", json!({ "enabled": false })),
+        ("Page.stopLoading", json!({})),
+        ("Network.enable", json!({})),
+        ("Network.disable", json!({})),
+        ("Network.getResponseBody", json!({ "requestId": "req-1" })),
+    ] {
+        assert!(check_cdp(method, &params, true).is_ok(), "check_cdp failed for {method}");
+        assert!(check_typed_cdp(method, &params, true).is_ok(), "check_typed_cdp failed for {method}");
+        // Legacy engines without URL policy enforcement must still reject these.
+        assert!(check_cdp(method, &params, false).is_err(), "legacy check_cdp must block {method}");
+    }
+
+    // Page.setInterceptFileChooserDialog strictly accepts ONLY `{ enabled: bool }`.
+    for bad in [
+        json!({}),
+        json!(null),
+        json!(true),
+        json!({ "enabled": "true" }),
+        json!({ "enabled": 1 }),
+        json!({ "enabled": null }),
+        json!({ "enabled": true, "cancel": true }),
+        json!({ "enabled": false, "extra": "nope" }),
+        json!({ "cancel": true }),
+    ] {
+        assert!(
+            check_cdp("Page.setInterceptFileChooserDialog", &bad, true).is_err(),
+            "check_cdp must reject Page.setInterceptFileChooserDialog params {bad}"
+        );
+        let typed_err = check_typed_cdp("Page.setInterceptFileChooserDialog", &bad, true)
+            .expect_err("check_typed_cdp must reject bad Page.setInterceptFileChooserDialog params");
+        assert!(
+            typed_err.contains("Page.setInterceptFileChooserDialog"),
+            "unexpected error: {typed_err}"
+        );
+    }
+
+    // Sensitive Network / Storage / Browser / Extensions / File methods remain strictly blocked.
+    for blocked in [
+        "Network.getCookies",
+        "Network.getAllCookies",
+        "Network.setCookie",
+        "Network.setCookies",
+        "Network.deleteCookies",
+        "Network.clearBrowserCookies",
+        "Network.setExtraHTTPHeaders",
+        "Storage.getCookies",
+        "Storage.setCookies",
+        "DOM.setFileInputFiles",
+        "Browser.close",
+        "Browser.getVersion",
+        "Extensions.loadUnpacked",
+    ] {
+        assert!(!ALLOWED_CDP_METHODS.contains(&blocked));
+        assert!(check_cdp(blocked, &json!({}), true).is_err(), "check_cdp must block {blocked}");
+        assert!(check_typed_cdp(blocked, &json!({}), true).is_err(), "check_typed_cdp must block {blocked}");
+    }
+
+    // Parameter-level attacks remain rejected across both check_cdp and check_typed_cdp.
+    assert!(check_typed_cdp("DOM.getDocument", &json!({ "pierce": true }), true).is_err());
+    assert!(check_typed_cdp("DOM.describeNode", &json!({ "pierce": true }), true).is_err());
+    assert!(check_typed_cdp("Input.dispatchMouseEvent", &json!({ "button": "middle" }), true).is_err());
+    assert!(check_typed_cdp("Input.dispatchKeyEvent", &json!({ "modifiers": 2, "key": "v" }), true).is_err());
 }
 
 #[test]
@@ -1327,6 +1420,7 @@ fn sandbox_upload_limits_and_role_dir_names() {
 
     assert_eq!(MAX_UPLOAD_FILES_PER_CALL, 8);
     assert_eq!(MAX_UPLOAD_FILE_BYTES, 25 * 1024 * 1024);
+    assert_eq!(MAX_UPLOAD_TOTAL_BYTES, 25 * 1024 * 1024);
 
     assert!(validate_upload_batch_count(0).is_ok());
     assert!(validate_upload_batch_count(MAX_UPLOAD_FILES_PER_CALL).is_ok());
@@ -1342,6 +1436,14 @@ fn sandbox_upload_limits_and_role_dir_names() {
         validate_upload_file_size(MAX_UPLOAD_FILE_BYTES + 1),
         Err(SandboxPathError::FileTooLarge {
             max_bytes: MAX_UPLOAD_FILE_BYTES
+        })
+    );
+
+    assert!(validate_upload_total_size(MAX_UPLOAD_TOTAL_BYTES).is_ok());
+    assert_eq!(
+        validate_upload_total_size(MAX_UPLOAD_TOTAL_BYTES + 1),
+        Err(SandboxPathError::FileTooLarge {
+            max_bytes: MAX_UPLOAD_TOTAL_BYTES
         })
     );
 }

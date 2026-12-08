@@ -909,6 +909,7 @@ impl BrowserWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
+                    .child(self.render_login_import_toolbar_button(ob, is_zh, cx))
                     .child(inspect_btn)
                     .child(downloads_btn)
                     .child(options_btn),
@@ -4028,11 +4029,12 @@ impl BrowserWorkspace {
                         .text_color(ob.text_secondary())
                         .text_center()
                         .child(if is_zh {
-                            "在上方地址栏输入网址或搜索词，即可在内置 CEF 156 浏览器中浏览并与 AI 协作。"
+                            "在上方地址栏输入网址或搜索词，即可在内置 Fabushi 浏览器中浏览并与 AI 协作。"
                         } else {
-                            "Enter an address or search query above to browse in the built-in CEF 156 engine."
+                            "Enter an address or search query above to browse and co-browse with Fabushi AI."
                         }),
                 )
+                .child(self.render_login_import_home_cta(ob, is_zh, cx))
                 .into_any_element();
         }
 
@@ -4112,9 +4114,17 @@ impl BrowserWorkspace {
                     .child(
                         div()
                             .px(px(8.0))
-                            .text_size(px(13.0))
-                            .text_color(ob.text_secondary())
-                            .child(if is_zh { "最近访问" } else { "Recent" }),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(ob.text_secondary())
+                                    .child(if is_zh { "最近访问" } else { "Recent" }),
+                            )
+                            .child(self.render_login_import_home_cta(ob, is_zh, cx)),
                     )
                     .child(rows_col),
             )

@@ -152,24 +152,39 @@ pub struct EngineCdpLedger {
     /// When `true` (e.g. during human login takeover), keep `Runtime.enable` disabled on web
     /// sessions so anti-bot checks (X / Cloudflare / Arkose) do not detect an active CDP Runtime.
     runtime_suppressed: bool,
+    /// Sessions (`None` = root, `Some(sid)` = web OOPIF) where `Runtime.enable` is currently
+    /// active. Clean web tabs start empty to avoid eager `Runtime.enable` anti-bot fingerprinting.
+    runtime_enabled: HashSet<Option<String>>,
+    /// `true` once an explicit caller (`Runtime.enable`) or bound gate required `Runtime` on this tab.
+    runtime_requested: bool,
 }
 
 impl EngineCdpLedger {
     pub fn with_registered_exts(registered_ext_ids: Arc<Mutex<HashSet<String>>>) -> Self {
         Self { registered_ext_ids, ..Self::default() }
     }
-    /// Messages that arm a tab: auto-attach with every child paused at start, `Page` and `Runtime`
-    /// on the root session, and the frame tree (`chromium.ts:1391-1398`, `child-targets.ts:8-19`).
+
+    /// Messages that arm a clean web tab: auto-attach with every child paused at start, `Page`,
+    /// and the frame tree (`chromium.ts:1391-1398`, `child-targets.ts:8-19`).
+    ///
+    /// Stealth invariant: clean web tabs do NOT eagerly send `Runtime.enable` at arm time so
+    /// anti-bot scripts cannot fingerprint an active DevTools Runtime domain via `console` /
+    /// `Error.stack` traps. `Runtime.enable` is deferred until explicitly requested by a caller
+    /// (`verify_typed_call("Runtime.enable")`) or an active bound gate (`enable_runtime_for_gate`).
     pub fn arm(&mut self) -> Vec<String> {
         self.state = ArmState::Armed;
         let prepare = Some(Internal::Prepare { session: None });
         let tree = Some(Internal::Tree { session: None });
-        vec![
+        let mut msgs = vec![
             self.msg("Target.setAutoAttach", auto_attach(true), None, prepare),
             self.msg("Page.enable", json!({}), None, None),
-            self.msg("Runtime.enable", json!({}), None, None),
-            self.msg("Page.getFrameTree", json!({}), None, tree),
-        ]
+        ];
+        if self.runtime_requested && !self.runtime_suppressed && !self.runtime_enabled.contains(&None) {
+            self.runtime_enabled.insert(None);
+            msgs.push(self.msg("Runtime.enable", json!({}), None, None));
+        }
+        msgs.push(self.msg("Page.getFrameTree", json!({}), None, tree));
+        msgs
     }
 
     /// Arms an extension page or popup with ONLY `Page.enable` and `Runtime.enable` (no
@@ -179,6 +194,7 @@ impl EngineCdpLedger {
     /// promotes it via `self.arm()`.
     pub fn arm_extension_tab(&mut self) -> Vec<String> {
         self.state = ArmState::ExtensionDeferred;
+        self.runtime_enabled.insert(None);
         vec![
             self.msg("Page.enable", json!({}), None, None),
             self.msg("Runtime.enable", json!({}), None, None),
@@ -205,6 +221,76 @@ impl EngineCdpLedger {
     /// `Page.setInterceptFileChooserDialog`) can update every live child target.
     pub fn web_session_ids(&self) -> Vec<String> {
         self.web_sessions.keys().cloned().collect()
+    }
+
+    /// Whether `Runtime.enable` is currently active on `session` (`None` = root).
+    pub fn is_runtime_enabled(&self, session: Option<&str>) -> bool {
+        self.runtime_enabled.contains(&session.map(str::to_owned))
+    }
+
+    /// Whether a caller or bound gate has explicitly requested `Runtime` on this tab.
+    pub fn is_runtime_requested(&self) -> bool {
+        self.runtime_requested
+    }
+
+    pub fn mark_runtime_enabled(&mut self, session: Option<&str>) {
+        self.runtime_enabled.insert(session.map(str::to_owned));
+    }
+
+    pub fn mark_runtime_disabled(&mut self, session: Option<&str>) {
+        self.runtime_enabled.remove(&session.map(str::to_owned));
+    }
+
+    /// Lazily enables `Runtime` on `session` when explicitly needed by a bound gate (e.g.
+    /// mixed-origin same-process frame attribution), respecting `runtime_suppressed`.
+    pub fn enable_runtime_for_gate(&mut self, session: Option<&str>) -> Option<String> {
+        if self.runtime_suppressed {
+            return None;
+        }
+        self.runtime_requested = true;
+        let key = session.map(str::to_owned);
+        if self.runtime_enabled.insert(key) {
+            Some(self.msg("Runtime.enable", json!({}), session, None))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the single browser-process-authoritative origin shared by EVERY tracked frame in
+    /// `session` (`Page.getFrameTree` / `Page.frameNavigated`), or `None` (fail closed) if the
+    /// tab is unprepared or overflowed, contains any extension frame, has zero known frames in
+    /// `session`, has any frame with an empty/opaque (`"null"`) origin, or mixes multiple origins.
+    ///
+    /// Allows per-tab gates (`clipboard_gate`, `media_gate`) to verify origin authority on clean
+    /// single-origin sessions without eagerly sending `Runtime.enable`.
+    pub fn session_unique_origin(&self, session: Option<&str>) -> Option<String> {
+        if self.state != ArmState::Armed || self.overflow || self.has_excluded() {
+            return None;
+        }
+        let mut unique: Option<String> = None;
+        for (id, f) in &self.frames {
+            if f.session.as_deref() != session {
+                continue;
+            }
+            if f.extension || self.extension_contexts.contains(id) {
+                return None;
+            }
+            let raw_origin = f.origin.trim();
+            if raw_origin.is_empty()
+                || raw_origin == "null"
+                || raw_origin.starts_with("://")
+                || extension_origin(raw_origin)
+            {
+                return None;
+            }
+            let normalized = crate::prompts::origin_of(raw_origin)?;
+            match &unique {
+                None => unique = Some(normalized),
+                Some(prev) if prev == &normalized => {}
+                Some(_) => return None,
+            }
+        }
+        unique
     }
 
     /// Every frame an agent call can act in, so a controlled `Default` tab refuses calls into a
@@ -481,7 +567,17 @@ impl EngineCdpLedger {
             "Page.enable" if session.is_none() => Ok(Dispatch::ReplayWebTargets {
                 replay: self.ordered_web_targets(),
             }),
-            "Runtime.enable" => Ok(Dispatch::ReEnable),
+            "Runtime.enable" => {
+                self.runtime_requested = true;
+                self.runtime_suppressed = false;
+                let key = session.map(str::to_owned);
+                if self.runtime_enabled.contains(&key) {
+                    Ok(Dispatch::ReEnable)
+                } else {
+                    self.runtime_enabled.insert(key);
+                    Ok(Dispatch::Send(Post::None))
+                }
+            }
             "Accessibility.getFullAXTree" => {
                 let fid = params
                     .get("frameId")
@@ -686,13 +782,16 @@ impl EngineCdpLedger {
     fn exclude_web_session(&mut self, sid: &str, obs: &mut Observed) {
         if let Some(w) = self.web_sessions.remove(sid) {
             self.exclusion_revision = self.exclusion_revision.wrapping_add(1);
+            let runtime_was_on = self.runtime_enabled.remove(&Some(sid.to_owned()));
             self.drop_session_state(sid);
             if let Some(f) = self.frames.get_mut(&w.target) {
                 f.extension = true;
             }
             self.extension_targets.insert(sid.to_owned(), w.target.clone());
             obs.excluded.push((w.target, w.announced.then(|| sid.to_owned())));
-            obs.send.push(self.msg("Runtime.disable", json!({}), Some(sid), None));
+            if runtime_was_on {
+                obs.send.push(self.msg("Runtime.disable", json!({}), Some(sid), None));
+            }
             obs.send.push(self.msg("Page.disable", json!({}), Some(sid), None));
             let tree = Some(Internal::Tree { session: Some(sid.to_owned()) });
             obs.send.push(self.msg("Page.getFrameTree", json!({}), Some(sid), tree));
@@ -715,6 +814,7 @@ impl EngineCdpLedger {
     }
 
     fn drop_session_state(&mut self, sid: &str) {
+        self.runtime_enabled.remove(&Some(sid.to_owned()));
         self.contexts.retain(|(_, s), _| s.as_deref() != Some(sid));
         self.objects.retain(|_, (s, _)| s.as_deref() != Some(sid));
     }
@@ -951,7 +1051,8 @@ impl EngineCdpLedger {
                 WebTarget { target, parent_session: parent.map(str::to_owned), attach: params.clone(), announced },
             );
             obs.send.push(self.msg("Page.enable", json!({}), Some(child), None));
-            if !self.runtime_suppressed {
+            if self.runtime_requested && !self.runtime_suppressed {
+                self.runtime_enabled.insert(Some(child.to_owned()));
                 obs.send.push(self.msg("Runtime.enable", json!({}), Some(child), None));
             }
             let tree = Some(Internal::Tree { session: Some(child.to_owned()) });
@@ -1111,6 +1212,7 @@ impl EngineCdpLedger {
             .map(|s| self.msg("Runtime.runIfWaitingForDebugger", json!({}), Some(s), None))
             .collect();
         out.push(self.msg("Target.setAutoAttach", auto_attach(false), None, None));
+        self.runtime_enabled.retain(|s| s.is_none());
         self.objects.clear();
         self.object_order.clear();
         out
@@ -1118,25 +1220,53 @@ impl EngineCdpLedger {
 
     /// An internal `Runtime.disable` on `session`, sent before the app's own `Runtime.enable`.
     pub fn runtime_disable(&mut self, session: Option<&str>) -> String {
+        self.runtime_enabled.remove(&session.map(str::to_owned));
         self.msg("Runtime.disable", json!({}), session, None)
     }
 
     /// Toggles `Runtime` domain suppression across root and attached web child sessions.
     /// Disabling `Runtime` during human takeover avoids CDP `Runtime.enable` leak detection
     /// on strict login flows (e.g. X.com / Cloudflare / Arkose).
+    ///
+    /// Stealth invariant: never sends `Runtime.disable` for sessions where `Runtime` was never
+    /// enabled (avoiding unnecessary `Runtime.addBinding` teardown), and never eagerly sends
+    /// `Runtime.enable` when unsuppressing unless a caller or bound gate explicitly requested it.
     pub fn set_runtime_suppressed(&mut self, suppressed: bool) -> Vec<String> {
         if self.runtime_suppressed == suppressed {
             return Vec::new();
         }
         self.runtime_suppressed = suppressed;
-        let method = if suppressed { "Runtime.disable" } else { "Runtime.enable" };
-        let sessions: Vec<String> = self.web_sessions.keys().cloned().collect();
-        let mut out = Vec::with_capacity(1 + sessions.len());
-        out.push(self.msg(method, json!({}), None, None));
-        for sid in sessions {
-            out.push(self.msg(method, json!({}), Some(&sid), None));
+        if suppressed {
+            let mut out = Vec::with_capacity(self.runtime_enabled.len());
+            if self.runtime_enabled.remove(&None) {
+                out.push(self.msg("Runtime.disable", json!({}), None, None));
+            }
+            let child_sids: Vec<String> = self
+                .runtime_enabled
+                .iter()
+                .filter_map(|s| s.clone())
+                .collect();
+            for sid in child_sids {
+                self.runtime_enabled.remove(&Some(sid.clone()));
+                out.push(self.msg("Runtime.disable", json!({}), Some(&sid), None));
+            }
+            out
+        } else {
+            if !self.runtime_requested {
+                return Vec::new();
+            }
+            let sessions: Vec<String> = self.web_sessions.keys().cloned().collect();
+            let mut out = Vec::with_capacity(1 + sessions.len());
+            if self.runtime_enabled.insert(None) {
+                out.push(self.msg("Runtime.enable", json!({}), None, None));
+            }
+            for sid in sessions {
+                if self.runtime_enabled.insert(Some(sid.clone())) {
+                    out.push(self.msg("Runtime.enable", json!({}), Some(&sid), None));
+                }
+            }
+            out
         }
-        out
     }
 
     /// Returns announced web OOPIFs ordered parents-before-children so nested clean OOPIFs attach
@@ -1231,4 +1361,356 @@ fn extension_stack(stack: &Value) -> bool {
         cur = parent;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn methods_of(msgs: &[String]) -> Vec<String> {
+        msgs.iter()
+            .map(|raw| {
+                let v: Value = serde_json::from_str(raw).expect("valid cdp json");
+                v["method"].as_str().expect("method string").to_owned()
+            })
+            .collect()
+    }
+
+    fn session_methods_of(msgs: &[String]) -> Vec<(Option<String>, String)> {
+        msgs.iter()
+            .map(|raw| {
+                let v: Value = serde_json::from_str(raw).expect("valid cdp json");
+                (
+                    v.get("sessionId").and_then(Value::as_str).map(str::to_owned),
+                    v["method"].as_str().expect("method string").to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clean_web_tab_arm_omits_eager_runtime_enable_and_preserves_page_and_auto_attach() {
+        let mut ledger = EngineCdpLedger::default();
+        let msgs = ledger.arm();
+        let methods = methods_of(&msgs);
+
+        assert_eq!(
+            methods,
+            vec!["Target.setAutoAttach", "Page.enable", "Page.getFrameTree"]
+        );
+        assert!(
+            !methods.iter().any(|m| m == "Runtime.enable"),
+            "clean web tab arming must not eagerly send Runtime.enable"
+        );
+        assert!(!ledger.is_unprepared());
+        assert!(!ledger.is_runtime_enabled(None));
+        assert!(!ledger.is_runtime_requested());
+
+        // Toggling human/agent suppression before Runtime is ever requested must send nothing.
+        assert!(ledger.set_runtime_suppressed(true).is_empty());
+        assert!(ledger.set_runtime_suppressed(false).is_empty());
+        assert!(!ledger.is_runtime_enabled(None));
+    }
+
+    #[test]
+    fn clean_web_oopif_attach_omits_eager_runtime_enable_while_preserving_tracking() {
+        let mut ledger = EngineCdpLedger::default();
+        let _ = ledger.arm();
+
+        // Commit clean root main frame.
+        let nav = ledger.observe_event(
+            "Page.frameNavigated",
+            &json!({
+                "frame": {
+                    "id": "main-1",
+                    "url": "https://app.example.com/",
+                    "securityOrigin": "https://app.example.com"
+                }
+            }),
+            None,
+        );
+        assert!(nav.forward);
+        assert!(ledger.main_frame_input_ok());
+        assert!(matches!(ledger.access("main-1"), Access::Frame));
+
+        // Attach a clean web OOPIF iframe.
+        let obs = ledger.observe_event(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "sid-web-1",
+                "targetInfo": {
+                    "type": "iframe",
+                    "targetId": "frame-child-1",
+                    "parentFrameId": "main-1",
+                    "url": "https://widget.example.org/embed"
+                }
+            }),
+            None,
+        );
+        let child_methods = methods_of(&obs.send);
+        assert_eq!(
+            child_methods,
+            vec![
+                "Target.setAutoAttach",
+                "Page.enable",
+                "Page.getFrameTree",
+                "Runtime.runIfWaitingForDebugger",
+            ]
+        );
+        assert!(!child_methods.iter().any(|m| m == "Runtime.enable"));
+        assert_eq!(obs.new_web_session.as_deref(), Some("sid-web-1"));
+        assert!(obs.forward);
+        assert_eq!(ledger.web_session_ids(), vec!["sid-web-1".to_owned()]);
+        assert!(!ledger.is_runtime_enabled(Some("sid-web-1")));
+        assert!(matches!(ledger.access("frame-child-1"), Access::Frame));
+    }
+
+    #[test]
+    fn explicit_runtime_enable_activates_lazily_and_re_enables_only_when_already_active() {
+        let mut ledger = EngineCdpLedger::default();
+        let _ = ledger.arm();
+
+        // First explicit Runtime.enable on root: dispatches directly (no redundant ReEnable).
+        let mut params = json!({});
+        let first = ledger
+            .verify_typed_call("Runtime.enable", &mut params, None, None)
+            .expect("first Runtime.enable allowed");
+        assert!(matches!(first, Dispatch::Send(Post::None)));
+        assert!(ledger.is_runtime_requested());
+        assert!(ledger.is_runtime_enabled(None));
+
+        // Second explicit Runtime.enable on root: triggers ReEnable so existing contexts replay.
+        let second = ledger
+            .verify_typed_call("Runtime.enable", &mut params, None, None)
+            .expect("second Runtime.enable allowed");
+        assert!(matches!(second, Dispatch::ReEnable));
+
+        // Subsequent web OOPIFs inherit Runtime.enable once explicitly requested.
+        let obs = ledger.observe_event(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "sid-web-2",
+                "targetInfo": {
+                    "type": "iframe",
+                    "targetId": "frame-child-2",
+                    "url": "https://widget.example.org/a"
+                }
+            }),
+            None,
+        );
+        let child_methods = methods_of(&obs.send);
+        assert!(child_methods.iter().any(|m| m == "Runtime.enable"));
+        assert!(ledger.is_runtime_enabled(Some("sid-web-2")));
+
+        // Suppression disables only active sessions; unsuppression re-enables because requested.
+        let suppressed = session_methods_of(&ledger.set_runtime_suppressed(true));
+        assert!(suppressed.contains(&(None, "Runtime.disable".to_owned())));
+        assert!(suppressed.contains(&(Some("sid-web-2".to_owned()), "Runtime.disable".to_owned())));
+        assert!(!ledger.is_runtime_enabled(None));
+        assert!(!ledger.is_runtime_enabled(Some("sid-web-2")));
+
+        let restored = session_methods_of(&ledger.set_runtime_suppressed(false));
+        assert!(restored.contains(&(None, "Runtime.enable".to_owned())));
+        assert!(restored.contains(&(Some("sid-web-2".to_owned()), "Runtime.enable".to_owned())));
+        assert!(ledger.is_runtime_enabled(None));
+        assert!(ledger.is_runtime_enabled(Some("sid-web-2")));
+    }
+
+    #[test]
+    fn extension_isolation_and_frame_authority_invariants_hold_without_runtime_enable() {
+        let mut ledger = EngineCdpLedger::default();
+        let _ = ledger.arm();
+
+        // Main frame commits clean web document.
+        let _ = ledger.observe_event(
+            "Page.frameNavigated",
+            &json!({
+                "frame": {
+                    "id": "main-1",
+                    "url": "https://shop.example.com/",
+                    "securityOrigin": "https://shop.example.com"
+                }
+            }),
+            None,
+        );
+        let excl_before = ledger.exclusion_revision;
+
+        // Extension OOPIF attaches inside web page -> must be excluded immediately.
+        let obs = ledger.observe_event(
+            "Target.attachedToTarget",
+            &json!({
+                "sessionId": "sid-ext-1",
+                "targetInfo": {
+                    "type": "iframe",
+                    "targetId": "frame-ext-1",
+                    "parentFrameId": "main-1",
+                    "url": "chrome-extension://abcdefghijklmnop/inject.html"
+                }
+            }),
+            None,
+        );
+        assert!(obs.new_web_session.is_none());
+        assert!(!obs.forward);
+        assert!(ledger.has_excluded());
+        assert!(ledger.exclusion_revision > excl_before);
+        assert!(ledger.web_session_ids().is_empty());
+        assert!(matches!(ledger.access("frame-ext-1"), Access::Extension));
+        assert!(ledger.check_upload_target(Some("sid-ext-1"), Some("frame-ext-1")).is_err());
+
+        // Page.getFrameTree pruning strips extension subframes without needing Runtime.enable.
+        let mut tree_reply = json!({
+            "frameTree": {
+                "frame": {
+                    "id": "main-1",
+                    "url": "https://shop.example.com/",
+                    "securityOrigin": "https://shop.example.com"
+                },
+                "childFrames": [
+                    {
+                        "frame": {
+                            "id": "frame-ext-1",
+                            "parentId": "main-1",
+                            "url": "chrome-extension://abcdefghijklmnop/inject.html",
+                            "securityOrigin": "chrome-extension://abcdefghijklmnop"
+                        }
+                    },
+                    {
+                        "frame": {
+                            "id": "frame-ok-1",
+                            "parentId": "main-1",
+                            "url": "https://shop.example.com/sub",
+                            "securityOrigin": "https://shop.example.com"
+                        }
+                    }
+                ]
+            }
+        });
+        ledger
+            .finish_typed(&Post::Tree, None, &mut tree_reply)
+            .expect("tree prune succeeds");
+        let kept = tree_reply["frameTree"]["childFrames"]
+            .as_array()
+            .expect("childFrames array");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["frame"]["id"], "frame-ok-1");
+    }
+
+    #[test]
+    fn session_unique_origin_is_authoritative_and_fails_closed_on_mixed_opaque_or_extension() {
+        let mut ledger = EngineCdpLedger::default();
+        let _ = ledger.arm();
+
+        // Empty before frame commit -> fail closed.
+        assert_eq!(ledger.session_unique_origin(None), None);
+
+        // Single clean root origin -> authoritative match.
+        let _ = ledger.observe_event(
+            "Page.frameNavigated",
+            &json!({
+                "frame": {
+                    "id": "main-1",
+                    "url": "https://docs.example.com/guide",
+                    "securityOrigin": "https://docs.example.com"
+                }
+            }),
+            None,
+        );
+        assert_eq!(
+            ledger.session_unique_origin(None).as_deref(),
+            Some("https://docs.example.com")
+        );
+
+        // Same-origin subframe in root session preserves unique origin.
+        let _ = ledger.observe_event(
+            "Page.frameNavigated",
+            &json!({
+                "frame": {
+                    "id": "sub-same",
+                    "parentId": "main-1",
+                    "url": "https://docs.example.com/embed",
+                    "securityOrigin": "https://docs.example.com"
+                }
+            }),
+            None,
+        );
+        assert_eq!(
+            ledger.session_unique_origin(None).as_deref(),
+            Some("https://docs.example.com")
+        );
+
+        // Sandboxed opaque ("null") subframe in same session -> fail closed!
+        let _ = ledger.observe_event(
+            "Page.frameNavigated",
+            &json!({
+                "frame": {
+                    "id": "sub-sandbox",
+                    "parentId": "main-1",
+                    "url": "about:srcdoc",
+                    "securityOrigin": "null"
+                }
+            }),
+            None,
+        );
+        assert_eq!(ledger.session_unique_origin(None), None);
+
+        // Detaching sandboxed subframe restores single origin.
+        let _ = ledger.observe_event(
+            "Page.frameDetached",
+            &json!({ "frameId": "sub-sandbox", "reason": "remove" }),
+            None,
+        );
+        assert_eq!(
+            ledger.session_unique_origin(None).as_deref(),
+            Some("https://docs.example.com")
+        );
+
+        // Cross-origin same-process subframe -> fail closed!
+        let _ = ledger.observe_event(
+            "Page.frameNavigated",
+            &json!({
+                "frame": {
+                    "id": "sub-other",
+                    "parentId": "main-1",
+                    "url": "https://sub.docs.example.com/x",
+                    "securityOrigin": "https://sub.docs.example.com"
+                }
+            }),
+            None,
+        );
+        assert_eq!(ledger.session_unique_origin(None), None);
+
+        // Gate fallback can lazily request Runtime.enable when needed.
+        let gate_msg = ledger.enable_runtime_for_gate(None);
+        assert!(gate_msg.is_some());
+        assert!(ledger.is_runtime_enabled(None));
+        assert!(ledger.enable_runtime_for_gate(None).is_none());
+    }
+
+    #[test]
+    fn extension_tab_defers_auto_attach_and_promotes_cleanly_on_web_commit() {
+        let mut ledger = EngineCdpLedger::default();
+        let ext_arm = methods_of(&ledger.arm_extension_tab());
+        assert_eq!(ext_arm, vec!["Page.enable", "Runtime.enable"]);
+        assert!(ledger.is_unprepared());
+        assert!(ledger.is_runtime_enabled(None));
+
+        // Navigating to a web URL promotes to Armed without duplicating Runtime.enable.
+        let obs = ledger.observe_event(
+            "Page.frameNavigated",
+            &json!({
+                "frame": {
+                    "id": "main-ext-promoted",
+                    "url": "https://example.com/",
+                    "securityOrigin": "https://example.com"
+                }
+            }),
+            None,
+        );
+        let promoted = methods_of(&obs.send);
+        assert_eq!(
+            promoted,
+            vec!["Target.setAutoAttach", "Page.enable", "Page.getFrameTree"]
+        );
+        assert!(!ledger.is_unprepared());
+    }
 }

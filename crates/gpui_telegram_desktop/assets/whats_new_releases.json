@@ -1,5 +1,62 @@
 [
   {
+    "version": "2.20.0",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.20.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面上线 Fabushi Browser v2「并行 Agent 任务空间（TaskSpaces）」协作浏览体验：内置浏览器顶部新增 Apple/Arc 风格空间条，清晰隔离「我的空间（用户浏览）」与并行 Agent 任务空间，后台 Agent 永远不会抢夺用户当前浏览焦点；每个任务空间实时展示状态点（运行中 / 待你接管 / 已完成）、3–6 字实时操作胶囊、标签页计数，以及一键「接管」「交回 Agent」「结束空间（保留结果页 / 关闭全部 Agent 标签）」控制，并严格按页面所有权账本（`PageLedger`）保护所有用户自建标签页。",
+            "新增内置浏览器画布实时 Agent 光标高亮环 + 悬浮操作胶囊与全场景人工接管/对话框横幅：Agent 控制期间在页面精确坐标 `(x, y)` 渲染非侵入式实时光标与步骤胶囊（用户接管后自动隐藏）；当触发登录、支付、人机验证（CAPTCHA）、首次域名授权、敏感操作或页面 JS 对话框（`alert`/`confirm`/`prompt`/`beforeunload`）时，在视口顶部展示清晰原因、本机登录态零云端上传隐私徽章及一键「我已完成，交回 Agent」/「同意」「取消」操作。",
+            "上线「一键导入本机浏览器登录态」工具栏与新标签页入口：本地只读扫描 Chrome / Edge / Brave / Arc 配置，调用 `bot_browser::session_import` 仅在本机解密导入 Cookie（全程零云端上传），透明展示已导入条数并在 macOS 钥匙串或完全磁盘访问受限时提供清晰引导。",
+            "全面升级底层浏览器内核与工具链：推出 AXTree + DOM 融合智能快照 v2（支持跨源 iframe / OOPIF 与封闭 Shadow DOM、稳定 `loc=` 定位器、`PageRefRegistry` 过期检测与视口折叠提示）、1:1 HiDPI CSS 像素截图对齐、安全沙盒多步编排 `browser_run` 与硬停止隔离（`HardStopQuarantine`）、只读代理隔离求值、原生 JS 对话框/拖拽/富文本粘贴与 5 态输入验证，以及统一 `fabushi browser` CLI、Chrome MV3 扩展与跨宿主 Agent Skill。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "统一浏览器安全策略与沙盒边界：对齐 `browser-policy` 与 `fabushi_harness` 的 CDP 策略白名单与 25 MiB 上传上限，升级 CEF 防检测隐身策略（干净网页不再预发送 `Runtime.enable`），并在 `browser_batch` 与 `browser_run` 全链路强制执行支付/验证码前置拦截与宿主权威事实审计。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "强化复杂现代网页交互可靠性：新增真实网络在途请求跟踪与空闲快速失败、遮挡元素组合树归因与可信点击防重探针、最近可滚动容器平滑滚轮驱动，以及无响应页面中断恢复探测。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched Fabushi Browser v2 Parallel Agent TaskSpaces Co-Browsing: added an Apple/Arc-clean Space strip separating `My Space` (user browsing, strictly protected from background focus stealing) from parallel Agent TaskSpaces—complete with live status dots (`Running` / `Needs You` / `Completed`), concise 3–6 word action pills, tab counts, and 1-click `Take Over`, `Hand Back`, and `Finish` (`Keep Result Page` vs `Close All Agent Tabs`) controls backed by `PageLedger` ownership so user tabs are never closed accidentally.",
+            "Added Live Agent Cursor Highlight & Actionable Takeover/Dialog Overlays: renders a non-intrusive visual cursor ring and floating action pill at exact page coordinates `(x, y)` while an Agent controls a space (auto-hidden on user takeover or in `My Space`), alongside crisp top-of-viewport banners for `Login`, `Payment`, `Captcha`, `DomainApproval`, `SensitiveAction`, manual takeover, and pending JS dialogs—with 1-click `I'm done — Hand back to Agent` / `Accept` / `Cancel` actions and a local-only privacy badge.",
+            "Added One-Click Local Browser Login Migration in the browser toolbar, New Tab home page, and Login takeover banner: discovers local Chrome / Edge / Brave / Arc profiles read-only via `bot_browser::session_import`, imports cookies strictly on-device (zero cloud upload), and provides transparent cookie counts and macOS Keychain / Full Disk Access TCC guidance when needed.",
+            "Upgraded the browser automation engine and ecosystem: added Hybrid AXTree + DOM Snapshot v2 (cross-origin iframe / OOPIF & closed Shadow DOM coverage, validated `loc=` locators, `PageRefRegistry` stale-ref guards, and viewport fold hints), 1:1 HiDPI CSS-pixel screenshot scaling, sandboxed multi-step `browser_run` with `HardStopQuarantine`, isolated read-only DOM proxy eval, JS dialog/drag/synthetic rich-text paste and 5-state fill verification, plus the `fabushi browser` CLI, Chrome MV3 extension, and cross-host Agent Skill."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Unified browser CDP & upload policies (`25 MiB` aligned across `browser-policy`, `fabushi_harness`, and `browser-engine`), improved CEF anti-detection stealth by omitting eager `Runtime.enable` on clean tabs, and enforced protected-page guards and host-facts auditing across every step of `browser_batch` and `browser_run`."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Improved reliability on complex web apps with real in-flight network tracking and idle fast-fail, composed-tree occlusion attribution with trusted-click anti-double-click probes, eased wheel scrolling on nearest scrollable ancestor containers, and unresponsive-navigation stop-and-probe recovery."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.19.1",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.19.1",

@@ -1,10 +1,40 @@
 //! DevTools Protocol allow-list and parameter guards shared between desktop and browser-engine.
 
-/// Validates a DevTools Protocol call against the 22-method allow-list: 17 protocol calls used by
-/// OpenCode Desktop's fixed actions (`packages/gui-plugins/src/browser/chromium.ts:592,796-880,
-/// 912,938,974,1003,1026,1205,1267-1389,1469-1484,1698-1722`) plus 5 read-only `DOM` inspection
-/// methods (`DOM.getDocument`, `DOM.getBoxModel`, `DOM.getContentQuads`, `DOM.querySelector`,
-/// `DOM.querySelectorAll`) used by Rune's tools. Enforced in both the app and the sidecar.
+/// Canonical allow-list of DevTools Protocol (`CDP`) methods permitted by [`check_cdp`] when the
+/// browser engine enforces URL policy (`engine_has_policy == true`).
+pub const ALLOWED_CDP_METHODS: &[&str] = &[
+    "Accessibility.getFullAXTree",
+    "Accessibility.getPartialAXTree",
+    "DOM.describeNode",
+    "DOM.enable",
+    "DOM.focus",
+    "DOM.getBoxModel",
+    "DOM.getContentQuads",
+    "DOM.getDocument",
+    "DOM.getFrameOwner",
+    "DOM.querySelector",
+    "DOM.querySelectorAll",
+    "DOM.resolveNode",
+    "DOM.scrollIntoViewIfNeeded",
+    "Input.dispatchKeyEvent",
+    "Input.dispatchMouseEvent",
+    "Input.insertText",
+    "Network.disable",
+    "Network.enable",
+    "Network.getResponseBody",
+    "Page.captureScreenshot",
+    "Page.getFrameTree",
+    "Page.getLayoutMetrics",
+    "Page.handleJavaScriptDialog",
+    "Page.setInterceptFileChooserDialog",
+    "Page.stopLoading",
+    "Runtime.callFunctionOn",
+    "Runtime.evaluate",
+    "Runtime.releaseObject",
+];
+
+/// Validates a DevTools Protocol call against the canonical 28-method [`ALLOWED_CDP_METHODS`]
+/// allow-list and strict parameter guards. Enforced identically by the app, harness, and sidecar.
 pub fn check_cdp(method: &str, params: &serde_json::Value, engine_has_policy: bool) -> Result<(), String> {
     if !engine_has_policy {
         return match method {
@@ -16,6 +46,7 @@ pub fn check_cdp(method: &str, params: &serde_json::Value, engine_has_policy: bo
     match method {
         "DOM.getDocument" | "DOM.describeNode" => check_no_pierce(method, params),
         "Accessibility.getFullAXTree"
+        | "Accessibility.getPartialAXTree"
         | "DOM.enable"
         | "DOM.getBoxModel"
         | "DOM.getContentQuads"
@@ -25,17 +56,38 @@ pub fn check_cdp(method: &str, params: &serde_json::Value, engine_has_policy: bo
         | "DOM.querySelector"
         | "DOM.querySelectorAll"
         | "Input.insertText"
+        | "Network.enable"
+        | "Network.disable"
+        | "Network.getResponseBody"
         | "Page.getFrameTree"
         | "Page.getLayoutMetrics"
         | "Page.captureScreenshot"
         | "Page.handleJavaScriptDialog"
+        | "Page.stopLoading"
         | "Runtime.releaseObject" => Ok(()),
+        "Page.setInterceptFileChooserDialog" => check_file_chooser_intercept_params(params),
         "DOM.resolveNode" => check_no_context_params(method, params),
         "Input.dispatchMouseEvent" => check_mouse_params(params),
         "Runtime.evaluate" | "Runtime.callFunctionOn" => check_runtime_params(method, params),
         "Input.dispatchKeyEvent" => check_key_params(params),
         _ => Err(format!("DevTools method '{method}' is not permitted in the built-in browser.")),
     }
+}
+
+fn check_file_chooser_intercept_params(params: &serde_json::Value) -> Result<(), String> {
+    let Some(obj) = params.as_object() else {
+        return Err(
+            "DevTools method 'Page.setInterceptFileChooserDialog' requires an object with only '{ enabled: bool }'."
+                .into(),
+        );
+    };
+    if obj.len() != 1 || !obj.get("enabled").is_some_and(serde_json::Value::is_boolean) {
+        return Err(
+            "DevTools method 'Page.setInterceptFileChooserDialog' only permits '{ enabled: bool }'."
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn check_mouse_params(params: &serde_json::Value) -> Result<(), String> {

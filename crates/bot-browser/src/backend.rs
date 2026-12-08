@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -18,10 +18,16 @@ use crate::cdp::{
     CdpBridge, CdpTransport, WsCdpTransport, check_eval_exception, verify_sandboxed_upload_paths,
 };
 use crate::host_facts::HostFactsCollector;
+use crate::readonly_eval::ReadOnlyEvalResult;
+use crate::ref_registry::{
+    FrameProvenance, PageRefRegistry, PageRefState, SnapshotRefInput, parse_ref_id_and_rev,
+};
 use crate::sandbox::SessionSandbox;
+use crate::snapshot_v2::SnapshotCaptureOptions;
 use crate::types::{
-    BotBrowserError, BrowserSnapshot, BrowserTransientEvent, ElementRect, NormalizedOrigin,
-    PageProtectionSignals,
+    BotBrowserError, BrowserSnapshot, BrowserTransientEvent, ElementRect, NavigationRecoveryReport,
+    NormalizedOrigin, PageFetchResponse, PageProtectionSignals, SnapshotScope,
+    classify_fill_outcome,
 };
 
 pub use crate::types::{
@@ -613,6 +619,137 @@ pub trait BrowserSessionBackend: Send + Sync {
         }
     }
 
+    /// Captures a Snapshot v2 honoring explicit [`SnapshotCaptureOptions`] (`Viewport`,
+    /// `FullPage`, or `Subtree`, optional AXTree fusion, compact tree, and validated locators).
+    async fn snapshot_dom_with_options(
+        &self,
+        _options: &SnapshotCaptureOptions,
+    ) -> Result<BrowserSnapshot, BotBrowserError> {
+        self.snapshot_dom().await
+    }
+
+    /// Returns the number of currently in-flight network requests tracked by the host transport.
+    fn inflight_network_count(&self) -> usize {
+        self.cdp_bridge().map_or(0, |b| b.inflight_network_count())
+    }
+
+    /// Returns the Unix epoch millisecond timestamp of the most recent host-observed network
+    /// activity (`0` if none observed).
+    fn last_network_activity_ms(&self) -> i64 {
+        self.cdp_bridge()
+            .map_or(0, |b| b.last_network_activity_ms())
+    }
+
+    /// Accepts or dismisses a page-authored JavaScript dialog (`alert`, `confirm`, `prompt`).
+    async fn handle_js_dialog(
+        &self,
+        _accept: bool,
+        _prompt_text: Option<&str>,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        Err(BotBrowserError::Unsupported(format!(
+            "handle_js_dialog is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Drags from one semantic locator to another via native pointer events.
+    async fn drag_locator(
+        &self,
+        _source: &SemanticLocator,
+        _target: &SemanticLocator,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        Err(BotBrowserError::Unsupported(format!(
+            "drag_locator is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Drags from `(from_x, from_y)` to `(to_x, to_y)` in CSS viewport coordinates.
+    async fn drag_coords(
+        &self,
+        _from_x: f64,
+        _from_y: f64,
+        _to_x: f64,
+        _to_y: f64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        Err(BotBrowserError::Unsupported(format!(
+            "drag_coords is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Scrolls the target element into view by dispatching eased `mouseWheel` motion on its
+    /// nearest scrollable composed ancestor container (falling back once to programmatic scroll).
+    async fn scroll_target_into_view_or_container(
+        &self,
+        _locator: &SemanticLocator,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        Err(BotBrowserError::Unsupported(format!(
+            "scroll_target_into_view_or_container is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Pastes plain text and optional HTML into a focused non-secret editor via a host-authored
+    /// synthetic `ClipboardEvent("paste")` (`DataTransfer`) — ZERO OS clipboard access.
+    async fn paste_rich_text(
+        &self,
+        _locator: &SemanticLocator,
+        _text: &str,
+        _html: Option<&str>,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        Err(BotBrowserError::Unsupported(format!(
+            "paste_rich_text is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Sends `Page.stopLoading` and probes `Page.getFrameTree` to recover from stalled navigations.
+    async fn stop_loading_and_probe(&self) -> Result<NavigationRecoveryReport, BotBrowserError> {
+        Err(BotBrowserError::Unsupported(format!(
+            "stop_loading_and_probe is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Enables or disables `Page.setInterceptFileChooserDialog` to prevent unexpected native OS
+    /// file chooser dialogs from stalling headless/autonomous sessions.
+    async fn intercept_unexpected_file_chooser(
+        &self,
+        _enabled: bool,
+    ) -> Result<(), BotBrowserError> {
+        Err(BotBrowserError::Unsupported(format!(
+            "intercept_unexpected_file_chooser is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Executes an in-page HTTP fetch strictly enforcing `validate_and_canonicalize_navigation_url`,
+    /// DNS SSRF validation, `OriginPolicyConfig`, bounded response body, and secret redaction.
+    async fn page_fetch(
+        &self,
+        _url: &str,
+        _method: &str,
+        _headers: &HashMap<String, String>,
+        _body: Option<&str>,
+    ) -> Result<PageFetchResponse, BotBrowserError> {
+        Err(BotBrowserError::Unsupported(format!(
+            "page_fetch is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Evaluates a read-only JS expression inside a dedicated isolated world wrapped in a
+    /// read-only DOM Proxy (zero `new Function`, blocks storage/cookies/network, masks secrets).
+    async fn evaluate_readonly_isolated(
+        &self,
+        expression: &str,
+    ) -> Result<ReadOnlyEvalResult, BotBrowserError> {
+        let wrapped = crate::readonly_eval::build_readonly_proxy_eval_js(expression)?;
+        let raw = self.eval_observer_js(&wrapped).await?;
+        crate::readonly_eval::parse_and_sanitize_readonly_eval(raw)
+    }
+
     async fn close(&self) -> Result<(), BotBrowserError> {
         Ok(())
     }
@@ -723,6 +860,7 @@ pub struct CdpBrowserBackend {
     sandbox: Arc<parking_lot::RwLock<Option<Arc<SessionSandbox>>>>,
     sandbox_download_configured: Arc<AtomicBool>,
     host_facts: Arc<parking_lot::RwLock<Option<Arc<HostFactsCollector>>>>,
+    ref_registry: Arc<Mutex<PageRefRegistry>>,
 }
 
 impl CdpBrowserBackend {
@@ -738,6 +876,7 @@ impl CdpBrowserBackend {
             sandbox: Arc::new(parking_lot::RwLock::new(None)),
             sandbox_download_configured: Arc::new(AtomicBool::new(false)),
             host_facts: Arc::new(parking_lot::RwLock::new(None)),
+            ref_registry: Arc::new(Mutex::new(PageRefRegistry::new())),
         }
     }
 
@@ -1136,6 +1275,85 @@ impl CdpBrowserBackend {
         duration_ms
     }
 
+    pub fn ref_registry(&self) -> &Arc<Mutex<PageRefRegistry>> {
+        &self.ref_registry
+    }
+
+    pub fn page_ref_registry_state(&self) -> Option<PageRefState> {
+        self.ref_registry.lock().export_state("main")
+    }
+
+    pub fn restore_page_ref_registry_state(
+        &self,
+        state: PageRefState,
+    ) -> Result<(), BotBrowserError> {
+        self.ref_registry.lock().restore("main", state)
+    }
+
+    fn check_locator_ref_freshness(&self, locator: &SemanticLocator) -> Result<(), BotBrowserError> {
+        if let Some(raw_ref) = locator
+            .ref_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = self.ref_registry.lock().resolve_ref("main", raw_ref)?;
+        }
+        Ok(())
+    }
+
+    fn sync_snapshot_into_ref_registry(&self, snapshot: &mut BrowserSnapshot) {
+        let inputs: Vec<SnapshotRefInput> = snapshot
+            .interactive_elements
+            .iter()
+            .filter_map(|node| {
+                let bid = node.backend_node_id.filter(|&id| id > 0)?;
+                let provenance = if node.frame_id.is_some() {
+                    FrameProvenance::Frame
+                } else {
+                    FrameProvenance::Page
+                };
+                Some(SnapshotRefInput {
+                    raw_ref_id: Some(node.ref_id.clone()),
+                    backend_node_id: bid,
+                    frame_id: node.frame_id.clone(),
+                    frame_provenance: provenance,
+                    document_id: Some(snapshot.url.clone()),
+                    role: node.role.clone(),
+                    name: node
+                        .aria_label
+                        .clone()
+                        .or_else(|| (!node.text.is_empty()).then(|| node.text.clone())),
+                    stable_locator: node.stable_locator.clone(),
+                })
+            })
+            .collect();
+        if inputs.is_empty() {
+            return;
+        }
+        let is_subtree = matches!(snapshot.scope, SnapshotScope::Subtree { .. });
+        let (reg_rev, mapping) = {
+            let mut reg = self.ref_registry.lock();
+            if is_subtree {
+                reg.merge("main", &inputs)
+            } else {
+                reg.replace("main", &inputs)
+            }
+        };
+        snapshot.snapshot_rev = snapshot.snapshot_rev.max(reg_rev);
+        if !mapping.is_empty() {
+            for node in &mut snapshot.interactive_elements {
+                if let Some(mapped) = mapping.get(&node.ref_id) {
+                    node.ref_id = mapped.clone();
+                }
+            }
+            if let Some(ref tree) = snapshot.compact_tree {
+                snapshot.compact_tree =
+                    Some(crate::snapshot_v2::rewrite_snapshot_ref_ids(tree, &mapping));
+            }
+        }
+    }
+
     async fn resolve_locator_internal(
         &self,
         locator: &SemanticLocator,
@@ -1147,9 +1365,22 @@ impl CdpBrowserBackend {
                 "empty semantic locator".to_string(),
             ));
         }
+        self.check_locator_ref_freshness(locator)?;
         let script = build_resolve_locator_js(locator, scroll_into_view, focus)?;
         let res = self.bridge.evaluate_script(&script).await?;
         let resolved: ResolvedLocatorPayload = parse_eval_json(&res, "resolve_locator")?;
+        if resolved.stale_ref {
+            let (norm_ref, parsed_rev) = locator
+                .ref_id
+                .as_deref()
+                .map(parse_ref_id_and_rev)
+                .unwrap_or_else(|| (locator.display_label(), None));
+            return Err(BotBrowserError::StaleRef {
+                ref_id: norm_ref,
+                expected_rev: resolved.expected_rev.or(parsed_rev).unwrap_or(0),
+                current_rev: resolved.current_rev.unwrap_or(0),
+            });
+        }
         if !resolved.found {
             return Err(BotBrowserError::LocatorNotFound(locator.display_label()));
         }
@@ -1162,6 +1393,35 @@ impl CdpBrowserBackend {
             .evaluate_script(crate::cdp::CLEAR_FOCUSED_INPUT_JS)
             .await?;
         Ok(())
+    }
+
+    /// Reads back the current value of `window.__fabushiLastResolved` for 5-state fill
+    /// verification ONLY when the element is provably non-sensitive (returns `None` on password,
+    /// OTP, token, or disconnected nodes and on mock transports).
+    async fn read_non_secret_last_resolved_value(&self) -> Option<String> {
+        let script = r####"(() => {
+  const el = window.__fabushiLastResolved;
+  if (!el || !el.isConnected) return null;
+  const t = String((typeof el.getAttribute === "function" ? el.getAttribute("type") : "") || el.type || "").toLowerCase();
+  const hay = [
+    el.getAttribute && el.getAttribute("autocomplete"),
+    el.getAttribute && el.getAttribute("name"),
+    el.getAttribute && el.getAttribute("id"),
+    el.getAttribute && el.getAttribute("aria-label")
+  ].filter(Boolean).join(" ").toLowerCase();
+  if (t === "password" || /password|passwd|passcode|totp|one-time-code|secret|api_?key|token|otp|pin/.test(hay)) {
+    return null;
+  }
+  const tag = String(el.tagName || "").toLowerCase();
+  if (tag === "input" || tag === "textarea" || tag === "select") {
+    return typeof el.value === "string" ? el.value : "";
+  }
+  return String(el.innerText != null ? el.innerText : (el.textContent || ""));
+})()"####;
+        let res = self.bridge.evaluate_script(script).await.ok()?;
+        extract_eval_value(&res)
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
     }
 
     async fn wait_for_document_settled(&self) {
@@ -1389,6 +1649,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             );
         }
 
+        self.ref_registry.lock().invalidate_all("main");
         let duration_ms = self.record_op("navigate", &final_url, started, true, None);
         Ok(NavigationResult {
             url: final_url,
@@ -1446,6 +1707,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         let res = match res {
             Ok(()) => {
                 self.wait_for_document_settled().await;
+                self.ref_registry.lock().invalidate_all("main");
                 self.enforce_post_action_origin_policy("go_back")
                     .await
                     .map(|_| ())
@@ -1504,6 +1766,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         let res = match res {
             Ok(()) => {
                 self.wait_for_document_settled().await;
+                self.ref_registry.lock().invalidate_all("main");
                 self.enforce_post_action_origin_policy("go_forward")
                     .await
                     .map(|_| ())
@@ -1525,6 +1788,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         let res = match self.bridge.reload_page(false).await.map(|_| ()) {
             Ok(()) => {
                 self.wait_for_document_settled().await;
+                self.ref_registry.lock().invalidate_all("main");
                 self.enforce_post_action_origin_policy("reload")
                     .await
                     .map(|_| ())
@@ -1569,8 +1833,22 @@ impl BrowserSessionBackend for CdpBrowserBackend {
     }
 
     async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
+        let opts = SnapshotCaptureOptions {
+            scope: SnapshotScope::Viewport,
+            root_selector: None,
+            include_stable_locators: true,
+            include_compact_tree: true,
+            include_ax_tree: self.bridge.transport().is_real_browser_transport(),
+        };
+        self.snapshot_dom_with_options(&opts).await
+    }
+
+    async fn snapshot_dom_with_options(
+        &self,
+        options: &SnapshotCaptureOptions,
+    ) -> Result<BrowserSnapshot, BotBrowserError> {
         let started = Instant::now();
-        let mut res = self.bridge.capture_redacted_snapshot(None).await;
+        let mut res = self.bridge.capture_redacted_snapshot_with_options(options).await;
         if let Ok(ref mut snapshot) = res {
             if !snapshot.url.trim().is_empty() {
                 let _ = self.sync_origin_with_url(&snapshot.url);
@@ -1586,6 +1864,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                     let _ = self.sync_origin_with_url(trimmed);
                 }
             }
+            self.sync_snapshot_into_ref_registry(snapshot);
         }
         self.record_op(
             "snapshot_dom",
@@ -1649,20 +1928,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         let rect = resolved.rect.as_ref();
         let has_box = rect.is_some_and(|r| r.width > 0.0 && r.height > 0.0);
         let use_coords = has_box && resolved.hit_verified != Some(false);
-        let click_res = if use_coords {
-            let cx = resolved
-                .center_x
-                .unwrap_or_else(|| rect.map_or(0.0, |r| r.x + r.width / 2.0));
-            let cy = resolved
-                .center_y
-                .unwrap_or_else(|| rect.map_or(0.0, |r| r.y + r.height / 2.0));
-            clicked_x = Some(cx);
-            clicked_y = Some(cy);
-            self.bridge.click_coords(cx, cy).await.map(|_| ())
-        } else {
-            // Element has zero-size box or center point was obscured/in nested shadow DOM:
-            // dispatch synthetic pointer+mouse+click directly on the resolved element reference.
-            let dom_click_js = r####"(() => {
+        let dom_click_js = r####"(() => {
   const el = window.__fabushiLastResolved;
   if (!el || !el.isConnected) return "MISSING";
   if (String(el.tagName || "").toUpperCase() === "OPTION") {
@@ -1700,6 +1966,76 @@ impl BrowserSessionBackend for CdpBrowserBackend {
   }
   return "CLICKED";
 })()"####;
+
+        let click_res = if use_coords {
+            let cx = resolved
+                .center_x
+                .unwrap_or_else(|| rect.map_or(0.0, |r| r.x + r.width / 2.0));
+            let cy = resolved
+                .center_y
+                .unwrap_or_else(|| rect.map_or(0.0, |r| r.y + r.height / 2.0));
+            clicked_x = Some(cx);
+            clicked_y = Some(cy);
+
+            // Install a TTL-expiring `isTrusted` click probe before native dispatch on real
+            // transports so an occluded-window timeout never causes a blind double-click.
+            let probe_id = if self.bridge.transport().is_real_browser_transport() {
+                let pid = format!("clk_{}", Utc::now().timestamp_nanos_opt().unwrap_or(0));
+                let install_js = build_install_trusted_click_probe_js(&pid, cx, cy, 5_000);
+                let _ = self.bridge.evaluate_script(&install_js).await;
+                Some(pid)
+            } else {
+                None
+            };
+
+            match self.bridge.click_coords(cx, cy).await {
+                Ok(_) => Ok(()),
+                Err(timeout_err @ BotBrowserError::SidecarTimeout { .. }) => {
+                    if let Some(pid) = probe_id {
+                        let read_js = build_read_trusted_click_probe_js(&pid);
+                        let seen = self
+                            .bridge
+                            .evaluate_script(&read_js)
+                            .await
+                            .ok()
+                            .and_then(|v| {
+                                parse_eval_json::<TrustedClickProbeResult>(&v, "click_probe").ok()
+                            })
+                            .is_some_and(|p| p.seen);
+                        if seen {
+                            // Trusted click was already delivered to the element; do NOT replay.
+                            Ok(())
+                        } else {
+                            let eval_res = self.bridge.evaluate_script(dom_click_js).await;
+                            let dom_ok = eval_res
+                                .as_ref()
+                                .ok()
+                                .and_then(extract_eval_value)
+                                .and_then(|v| v.as_str())
+                                == Some("CLICKED");
+                            if dom_ok {
+                                Ok(())
+                            } else {
+                                Err(timeout_err)
+                            }
+                        }
+                    } else {
+                        Err(timeout_err)
+                    }
+                }
+                Err(other) => Err(other),
+            }
+        } else if let Some(obs) = resolved
+            .obstructed_by
+            .as_deref()
+            .filter(|s| s.starts_with("dialog"))
+        {
+            Err(BotBrowserError::Cdp(format!(
+                "click_locator({label}) obstructed by {obs}"
+            )))
+        } else {
+            // Element has zero-size box or center point was obscured/in nested shadow DOM:
+            // dispatch synthetic pointer+mouse+click directly on the resolved element reference.
             let eval_res = self.bridge.evaluate_script(dom_click_js).await;
             let dom_ok = eval_res
                 .as_ref()
@@ -1713,6 +2049,10 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                 Ok(())
             } else if let Some(sel) = resolved.selector.as_deref() {
                 self.bridge.click_selector(sel).await.map(|_| ())
+            } else if let Some(obs) = resolved.obstructed_by.as_deref() {
+                Err(BotBrowserError::Cdp(format!(
+                    "click_locator({label}) obstructed by {obs}"
+                )))
             } else {
                 Err(BotBrowserError::LocatorNotFound(label.clone()))
             }
@@ -1731,7 +2071,11 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             return Err(e);
         }
 
-        let duration_ms = self.record_op("click_locator", &label, started, true, None);
+        let detail = resolved
+            .obstructed_by
+            .as_deref()
+            .map(|obs| format!("obstructed_by={obs}"));
+        let duration_ms = self.record_op("click_locator", &label, started, true, detail);
         Ok(ActionOutcome {
             ok: true,
             operation: "click_locator".to_string(),
@@ -1853,11 +2197,43 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             return Err(e);
         }
 
-        let detail = if is_secret {
+        // 5-state fill verification for non-secret fields ONLY (zero readback for secrets!).
+        let mut detail = if is_secret {
             Some("secret_filled".to_string())
         } else {
             None
         };
+        if !is_secret && !resolved.is_sensitive {
+            if let Some(before_val) = resolved.current_value.as_deref() {
+                let input_type = resolved.input_type.as_deref().unwrap_or("");
+                if let Some(actual) = self.read_non_secret_last_resolved_value().await {
+                    let mut outcome =
+                        classify_fill_outcome(before_val, value, &actual, true, input_type);
+                    if !outcome.is_accepted() {
+                        // Retry ONCE after real pointer activation for editors that mount state on
+                        // pointer click (never retried on Transformed/Equivalent so formatted
+                        // inputs are never double-typed).
+                        if let (Some(cx), Some(cy)) = (resolved.center_x, resolved.center_y) {
+                            let _ = self.bridge.click_coords(cx, cy).await;
+                        }
+                        let _ = self.clear_focused_input_internal().await;
+                        let _ = self.bridge.insert_text(value).await;
+                        if let Some(retry_actual) = self.read_non_secret_last_resolved_value().await
+                        {
+                            outcome = classify_fill_outcome(
+                                before_val,
+                                value,
+                                &retry_actual,
+                                true,
+                                input_type,
+                            );
+                        }
+                    }
+                    detail = Some(format!("fill_outcome={}", outcome.as_str()));
+                }
+            }
+        }
+
         let duration_ms = self.record_op("fill_locator", &label, started, true, detail);
         Ok(ActionOutcome {
             ok: true,
@@ -2015,6 +2391,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         let deadline = tokio::time::Instant::now()
             .checked_add(Duration::from_millis(timeout_ms.max(1)));
         let mut consecutive_transient_cdp: u32 = 0;
+        let mut consecutive_idle_checks: u32 = 0;
         loop {
             match self.resolve_locator_internal(locator, false, false).await {
                 Ok(resolved) => {
@@ -2046,6 +2423,30 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                         );
                         return Err(err);
                     }
+                    // Fast-fail once the page is clearly idle (readyState=complete, zero in-flight
+                    // network requests, no DOM mutations for >= 1200ms) across 2 consecutive checks
+                    // after an initial 1500ms grace window.
+                    if timeout_ms >= 2_500 && started.elapsed() >= Duration::from_millis(1_500) {
+                        if crate::observer::is_page_idle_without_target(self, 1_200).await {
+                            consecutive_idle_checks += 1;
+                            if consecutive_idle_checks >= 2 {
+                                let err = BotBrowserError::LocatorNotFound(format!(
+                                    "page is idle without target ({label}) after {}ms",
+                                    started.elapsed().as_millis()
+                                ));
+                                self.record_op(
+                                    "wait_for_locator",
+                                    &label,
+                                    started,
+                                    false,
+                                    Some(err.to_string()),
+                                );
+                                return Err(err);
+                            }
+                        } else {
+                            consecutive_idle_checks = 0;
+                        }
+                    }
                     tokio::time::sleep(WAIT_FOR_POLL_INTERVAL).await;
                 }
                 Err(err)
@@ -2064,6 +2465,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                         return Err(err);
                     }
                     consecutive_transient_cdp += 1;
+                    consecutive_idle_checks = 0;
                     let sleep_for = match deadline {
                         Some(d) => d
                             .saturating_duration_since(now)
@@ -2532,6 +2934,442 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         }
     }
 
+    async fn handle_js_dialog(
+        &self,
+        accept: bool,
+        prompt_text: Option<&str>,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = if accept { "accept" } else { "dismiss" };
+        let res = self.bridge.handle_js_dialog(accept, prompt_text).await;
+        if let Err(e) = res {
+            self.record_op("handle_js_dialog", label, started, false, Some(e.to_string()));
+            return Err(e);
+        }
+        let duration_ms = self.record_op("handle_js_dialog", label, started, true, None);
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "handle_js_dialog".to_string(),
+            duration_ms,
+            matched_strategy: Some("cdp_dialog".to_string()),
+            matched_selector: None,
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
+    async fn drag_locator(
+        &self,
+        source: &SemanticLocator,
+        target: &SemanticLocator,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = format!("{} -> {}", source.display_label(), target.display_label());
+        let src_resolved = match self.resolve_locator_internal(source, true, false).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.record_op("drag_locator", &label, started, false, Some(e.to_string()));
+                return Err(e);
+            }
+        };
+        let dst_resolved = match self.resolve_locator_internal(target, true, false).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.record_op("drag_locator", &label, started, false, Some(e.to_string()));
+                return Err(e);
+            }
+        };
+        let (Some(sx), Some(sy)) = (src_resolved.center_x, src_resolved.center_y) else {
+            let err = BotBrowserError::LocatorNotFound(format!(
+                "drag source has no visible coordinates: {}",
+                source.display_label()
+            ));
+            self.record_op("drag_locator", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        };
+        let (Some(tx), Some(ty)) = (dst_resolved.center_x, dst_resolved.center_y) else {
+            let err = BotBrowserError::LocatorNotFound(format!(
+                "drag target has no visible coordinates: {}",
+                target.display_label()
+            ));
+            self.record_op("drag_locator", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        };
+        if let Err(e) = self.bridge.drag_coords(sx, sy, tx, ty).await {
+            self.record_op("drag_locator", &label, started, false, Some(e.to_string()));
+            return Err(e);
+        }
+        let duration_ms = self.record_op("drag_locator", &label, started, true, None);
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "drag_locator".to_string(),
+            duration_ms,
+            matched_strategy: dst_resolved.strategy,
+            matched_selector: dst_resolved.selector,
+            x: Some(tx),
+            y: Some(ty),
+            extracted_text: None,
+        })
+    }
+
+    async fn drag_coords(
+        &self,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = format!("({from_x:.1},{from_y:.1})->({to_x:.1},{to_y:.1})");
+        if let Err(e) = self.bridge.drag_coords(from_x, from_y, to_x, to_y).await {
+            self.record_op("drag_coords", &label, started, false, Some(e.to_string()));
+            return Err(e);
+        }
+        let duration_ms = self.record_op("drag_coords", &label, started, true, None);
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "drag_coords".to_string(),
+            duration_ms,
+            matched_strategy: Some("coords".to_string()),
+            matched_selector: None,
+            x: Some(to_x),
+            y: Some(to_y),
+            extracted_text: None,
+        })
+    }
+
+    async fn scroll_target_into_view_or_container(
+        &self,
+        locator: &SemanticLocator,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = locator.display_label();
+        self.check_locator_ref_freshness(locator)?;
+        let req_js = build_scrollable_ancestor_request_js(locator)?;
+        let raw = self.bridge.evaluate_script(&req_js).await?;
+        let req: ScrollableAncestorRequest =
+            parse_eval_json(&raw, "scroll_target_into_view_or_container")?;
+        if !req.found {
+            let err = BotBrowserError::LocatorNotFound(label.clone());
+            self.record_op(
+                "scroll_target_into_view_or_container",
+                &label,
+                started,
+                false,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        }
+
+        if req.needs_scroll {
+            let steps = plan_eased_wheel_steps(req.delta_x, req.delta_y);
+            let mut wheel_ok = true;
+            for (idx, (dx, dy)) in steps.iter().enumerate() {
+                if self
+                    .dispatch_pointer_event(PointerInputEvent {
+                        kind: PointerEventKind::Wheel,
+                        x: req.x,
+                        y: req.y,
+                        button: PointerButton::None,
+                        click_count: 0,
+                        delta_x: *dx,
+                        delta_y: *dy,
+                        modifiers: 0,
+                    })
+                    .await
+                    .is_err()
+                {
+                    wheel_ok = false;
+                    break;
+                }
+                if idx + 1 < steps.len() {
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                }
+            }
+
+            // Re-check whether the wheel motion actually scrolled the target into view; fall back
+            // once to programmatic scrollIntoView if a wheel listener called preventDefault().
+            let needs_fallback = if !wheel_ok {
+                true
+            } else if let Ok(post_raw) = self.bridge.evaluate_script(&req_js).await {
+                parse_eval_json::<ScrollableAncestorRequest>(&post_raw, "scroll_recheck")
+                    .map_or(false, |post| {
+                        post.needs_scroll
+                            && (post.delta_x - req.delta_x).abs() < 1.0
+                            && (post.delta_y - req.delta_y).abs() < 1.0
+                    })
+            } else {
+                false
+            };
+
+            if needs_fallback {
+                let _ = self.resolve_locator_internal(locator, true, false).await;
+            }
+        }
+
+        let duration_ms = self.record_op(
+            "scroll_target_into_view_or_container",
+            &label,
+            started,
+            true,
+            None,
+        );
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "scroll_target_into_view_or_container".to_string(),
+            duration_ms,
+            matched_strategy: Some("scroll_container".to_string()),
+            matched_selector: req.selector,
+            x: Some(req.x),
+            y: Some(req.y),
+            extracted_text: None,
+        })
+    }
+
+    async fn paste_rich_text(
+        &self,
+        locator: &SemanticLocator,
+        text: &str,
+        html: Option<&str>,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = locator.display_label();
+        if locator.is_sensitive_hint() {
+            let err = BotBrowserError::PermissionDenied(format!(
+                "refusing paste_rich_text into sensitive locator ({label})"
+            ));
+            self.record_op("paste_rich_text", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+        let resolved = match self.resolve_locator_internal(locator, true, true).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.record_op("paste_rich_text", &label, started, false, Some(e.to_string()));
+                return Err(e);
+            }
+        };
+        if resolved.is_sensitive {
+            let err = BotBrowserError::PermissionDenied(format!(
+                "refusing paste_rich_text into sensitive/password element ({label})"
+            ));
+            self.record_op("paste_rich_text", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+
+        let paste_js = build_synthetic_paste_rich_text_js(text, html)?;
+        let eval_res = self.bridge.evaluate_script(&paste_js).await?;
+        let status: SyntheticPasteResult = parse_eval_json(&eval_res, "paste_rich_text")?;
+        if !status.ok {
+            let err = BotBrowserError::Cdp(
+                status
+                    .error
+                    .unwrap_or_else(|| "synthetic paste_rich_text failed".to_string()),
+            );
+            self.record_op("paste_rich_text", &label, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+        if status.needs_insert_text && !text.is_empty() {
+            self.bridge.insert_text(text).await?;
+        }
+
+        let duration_ms = self.record_op("paste_rich_text", &label, started, true, None);
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "paste_rich_text".to_string(),
+            duration_ms,
+            matched_strategy: resolved.strategy,
+            matched_selector: resolved.selector,
+            x: resolved.center_x,
+            y: resolved.center_y,
+            extracted_text: None,
+        })
+    }
+
+    async fn stop_loading_and_probe(&self) -> Result<NavigationRecoveryReport, BotBrowserError> {
+        let started = Instant::now();
+        let prev_url = self.bridge.authoritative_main_frame_url().await.ok();
+        let res = self
+            .bridge
+            .stop_loading_and_probe(prev_url.as_deref())
+            .await;
+        self.record_op(
+            "stop_loading_and_probe",
+            "stop_loading",
+            started,
+            res.is_ok(),
+            res.as_ref().err().map(ToString::to_string),
+        );
+        res
+    }
+
+    async fn intercept_unexpected_file_chooser(
+        &self,
+        enabled: bool,
+    ) -> Result<(), BotBrowserError> {
+        let started = Instant::now();
+        let label = if enabled { "enable" } else { "disable" };
+        let res = self
+            .bridge
+            .intercept_unexpected_file_chooser(enabled)
+            .await
+            .map(|_| ());
+        self.record_op(
+            "intercept_unexpected_file_chooser",
+            label,
+            started,
+            res.is_ok(),
+            res.as_ref().err().map(ToString::to_string),
+        );
+        res
+    }
+
+    async fn page_fetch(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &HashMap<String, String>,
+        body: Option<&str>,
+    ) -> Result<PageFetchResponse, BotBrowserError> {
+        const MAX_PAGE_FETCH_BODY_BYTES: usize = 64 * 1024;
+        let started = Instant::now();
+
+        let (canonical_url, _) = match self.validate_and_canonicalize_target_url(url) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.record_blocked_if_facts(url, &err);
+                self.record_op("page_fetch", url, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+        };
+        if canonical_url.eq_ignore_ascii_case("about:blank") {
+            let err = BotBrowserError::OriginDenied {
+                code: "invalid_scheme_or_credentials".to_string(),
+                reason: "page_fetch requires an http(s) URL".to_string(),
+            };
+            self.record_blocked_if_facts(url, &err);
+            self.record_op("page_fetch", url, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+        if self.bridge.transport().is_real_browser_transport() {
+            let policy_opt = self.origin_policy();
+            if let Err(err) = validate_navigation_dns_ips(&canonical_url, policy_opt.as_ref()).await
+            {
+                self.record_blocked_if_facts(&canonical_url, &err);
+                self.record_op(
+                    "page_fetch",
+                    &canonical_url,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+        }
+
+        let norm_method = method.trim().to_ascii_uppercase();
+        if !matches!(
+            norm_method.as_str(),
+            "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+        ) {
+            let err = BotBrowserError::PermissionDenied(format!(
+                "page_fetch does not allow HTTP method '{method}'"
+            ));
+            self.record_op("page_fetch", &canonical_url, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+
+        let mut safe_headers = HashMap::new();
+        for (k, v) in headers {
+            let kn = k.trim();
+            let kl = kn.to_ascii_lowercase();
+            if kn.is_empty()
+                || kn.chars().any(|c| c.is_ascii_control())
+                || v.chars().any(|c| c.is_ascii_control())
+            {
+                return Err(BotBrowserError::PermissionDenied(
+                    "page_fetch header contains disallowed control characters".to_string(),
+                ));
+            }
+            if matches!(
+                kl.as_str(),
+                "cookie" | "host" | "origin" | "referer" | "proxy-authorization"
+            ) || kl.starts_with("sec-")
+            {
+                return Err(BotBrowserError::PermissionDenied(format!(
+                    "page_fetch forbids setting restricted header '{kn}'"
+                )));
+            }
+            safe_headers.insert(kn.to_string(), v.clone());
+        }
+
+        let script = build_in_page_fetch_js(
+            &canonical_url,
+            &norm_method,
+            &safe_headers,
+            body,
+            MAX_PAGE_FETCH_BODY_BYTES,
+        )?;
+        let eval_res = self
+            .bridge
+            .send_guarded_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": script,
+                    "awaitPromise": true,
+                    "returnByValue": true
+                }),
+            )
+            .await?;
+        let raw_resp: RawPageFetchPayload = parse_eval_json(&eval_res, "page_fetch")?;
+        if let Some(err_msg) = raw_resp.error.filter(|s| !s.is_empty()) {
+            let err = BotBrowserError::Cdp(format!("page_fetch failed: {err_msg}"));
+            self.record_op("page_fetch", &canonical_url, started, false, Some(err.to_string()));
+            return Err(err);
+        }
+
+        let final_url = if raw_resp.url.trim().is_empty() {
+            canonical_url.clone()
+        } else {
+            raw_resp.url.trim().to_string()
+        };
+        if final_url != canonical_url {
+            if let Err(err) = self.validate_and_canonicalize_target_url(&final_url) {
+                self.record_blocked_if_facts(&final_url, &err);
+                self.record_op("page_fetch", &final_url, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+        }
+
+        let sanitized_body = crate::readonly_eval::sanitize_readonly_eval_value(
+            Value::String(raw_resp.body),
+            MAX_PAGE_FETCH_BODY_BYTES,
+        );
+        let mut resp_headers = HashMap::new();
+        for (k, v) in raw_resp.headers {
+            let kl = k.to_ascii_lowercase();
+            if matches!(
+                kl.as_str(),
+                "set-cookie" | "authorization" | "proxy-authenticate" | "www-authenticate"
+            ) {
+                continue;
+            }
+            resp_headers.insert(k, v);
+        }
+
+        let response = PageFetchResponse {
+            status: raw_resp.status,
+            ok: raw_resp.ok,
+            url: crate::host_facts::redact_sensitive_url(&final_url),
+            content_type: raw_resp.content_type,
+            headers: resp_headers,
+            body: sanitized_body.text,
+            truncated: raw_resp.truncated || sanitized_body.truncated,
+        };
+        self.record_op("page_fetch", &response.url, started, true, None);
+        Ok(response)
+    }
+
     async fn close(&self) -> Result<(), BotBrowserError> {
         let mut lifecycle = self.lifecycle.lock().await.take();
         if let Some(ref mut lc) = lifecycle {
@@ -2562,13 +3400,75 @@ impl BrowserSessionBackend for CdpBrowserBackend {
 }
 
 #[derive(Deserialize)]
+struct TrustedClickProbeResult {
+    #[serde(default)]
+    seen: bool,
+}
+
+#[derive(Deserialize)]
+struct ScrollableAncestorRequest {
+    #[serde(default)]
+    found: bool,
+    #[serde(default)]
+    needs_scroll: bool,
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    y: f64,
+    #[serde(default)]
+    delta_x: f64,
+    #[serde(default)]
+    delta_y: f64,
+    #[serde(default)]
+    selector: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SyntheticPasteResult {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    needs_insert_text: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawPageFetchPayload {
+    #[serde(default)]
+    status: u16,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct ResolvedLocatorPayload {
     #[serde(default)]
     found: bool,
     #[serde(default)]
+    stale_ref: bool,
+    #[serde(default)]
+    expected_rev: Option<u64>,
+    #[serde(default)]
+    current_rev: Option<u64>,
+    #[serde(default)]
     strategy: Option<String>,
     #[serde(default)]
     tag: Option<String>,
+    #[serde(default)]
+    input_type: Option<String>,
     #[serde(default)]
     is_sensitive: bool,
     #[serde(default)]
@@ -2581,6 +3481,10 @@ struct ResolvedLocatorPayload {
     center_y: Option<f64>,
     #[serde(default)]
     hit_verified: Option<bool>,
+    #[serde(default)]
+    obstructed_by: Option<String>,
+    #[serde(default)]
+    current_value: Option<String>,
     #[serde(default)]
     text: Option<String>,
 }
@@ -2930,25 +3834,48 @@ pub fn build_resolve_locator_js(
     return String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   }
 
-  function normalizeRefId(raw) {
-    const s = String(raw || "").trim().replace(/^@/, "");
-    if (/^el_\d+$/.test(s)) return s;
-    const m = /^e(\d+)$/i.exec(s);
-    if (m) return "el_" + m[1];
-    if (/^\d+$/.test(s)) return "el_" + s;
-    return s;
+  function parseRefIdAndRev(raw) {
+    const str = String(raw || "").trim();
+    const parts = str.split("@rev=");
+    const base = parts[0].trim().replace(/^@/, "");
+    let norm = base;
+    if (/^el_\d+$/.test(base)) norm = base;
+    else {
+      const m = /^e(\d+)$/i.exec(base);
+      if (m) norm = "el_" + m[1];
+      else if (/^\d+$/.test(base)) norm = "el_" + base;
+    }
+    const rev = parts.length > 1 ? Number(parts[1]) : null;
+    return { id: norm, expectedRev: (Number.isFinite(rev) && rev > 0) ? rev : null };
   }
 
   let matched = null;
   let strategy = null;
 
-  // 0. Direct O(1) ref_id lookup from latest snapshot (supports el_1, e1, @e1, @el_1)
+  // 0. Direct O(1) ref_id lookup from latest snapshot (supports el_1, e1, @e1, @el_1, el_1@rev=2)
   if (loc.ref_id && window.__fabushiSnapshot && window.__fabushiSnapshot.refs) {
+    const parsedRef = parseRefIdAndRev(loc.ref_id);
+    const curRev = Number(window.__fabushiSnapshot.rev || 0);
+    if (parsedRef.expectedRev !== null && curRev > 0 && parsedRef.expectedRev !== curRev) {
+      return JSON.stringify({
+        found: false,
+        stale_ref: true,
+        expected_rev: parsedRef.expectedRev,
+        current_rev: curRev
+      });
+    }
     const refs = window.__fabushiSnapshot.refs;
-    const entry = refs.get(String(loc.ref_id)) || refs.get(normalizeRefId(loc.ref_id));
+    const entry = refs.get(String(loc.ref_id)) || refs.get(parsedRef.id);
     if (entry && entry.el && entry.el.isConnected) {
       matched = entry.el;
       strategy = "ref_id";
+    } else if (entry && entry.el && !entry.el.isConnected) {
+      return JSON.stringify({
+        found: false,
+        stale_ref: true,
+        expected_rev: parsedRef.expectedRev || curRev,
+        current_rev: curRev
+      });
     }
   }
 
@@ -3113,6 +4040,14 @@ pub fn build_resolve_locator_js(
     return cur;
   }
 
+  function composedParent(el) {
+    if (!el) return null;
+    if (el.assignedSlot) return el.assignedSlot;
+    if (el.parentElement) return el.parentElement;
+    const r = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+    return r && r.nodeType === 11 ? r.host : null;
+  }
+
   function isTargetHit(target, hit) {
     if (!target || !hit) return false;
     if (target === hit) return true;
@@ -3120,20 +4055,56 @@ pub fn build_resolve_locator_js(
       if (typeof target.contains === "function" && target.contains(hit)) return true;
       if (typeof hit.contains === "function" && hit.contains(target)) return true;
     } catch (_) {}
-    // Check shadow host chain from hit up to target
     let cur = hit;
     let guard = 0;
-    while (cur && guard < 12) {
+    while (cur && guard < 16) {
       guard++;
       if (cur === target) return true;
-      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      cur = composedParent(cur);
+    }
+    cur = target;
+    guard = 0;
+    while (cur && guard < 16) {
+      guard++;
+      if (cur === hit) return true;
+      cur = composedParent(cur);
     }
     return false;
+  }
+
+  function describeHitTarget(el) {
+    if (!el || el.nodeType !== 1) return "unknown";
+    let modal = el;
+    let guard = 0;
+    while (modal && guard < 16) {
+      guard++;
+      const role = String((modal.getAttribute && modal.getAttribute("role")) || "").toLowerCase();
+      const ariaModal = modal.getAttribute && modal.getAttribute("aria-modal");
+      const tag = String(modal.tagName || "").toLowerCase();
+      if (role === "dialog" || role === "alertdialog" || ariaModal === "true" || (tag === "dialog" && modal.hasAttribute && modal.hasAttribute("open"))) {
+        const heading = modal.querySelector && modal.querySelector("h1,h2,h3,h4,h5,h6");
+        const name = String(
+          (modal.getAttribute && modal.getAttribute("aria-label")) ||
+          (heading && heading.textContent) ||
+          (modal.getAttribute && modal.getAttribute("title")) ||
+          ""
+        ).replace(/\s+/g, " ").trim().slice(0, 120);
+        return name ? 'dialog "' + name.replace(/"/g, '\\"') + '"' : "dialog";
+      }
+      modal = composedParent(modal);
+    }
+    const tag = String(el.tagName || "unknown").toLowerCase();
+    const id = el.id ? ' id="' + String(el.id).slice(0, 80).replace(/"/g, "&quot;") + '"' : "";
+    const role = (el.getAttribute && el.getAttribute("role"))
+      ? ' role="' + String(el.getAttribute("role")).slice(0, 80).replace(/"/g, "&quot;") + '"'
+      : "";
+    return "<" + tag + id + role + ">";
   }
 
   let cx = rect && rect.width > 0 ? rect.x + rect.width / 2 : null;
   let cy = rect && rect.height > 0 ? rect.y + rect.height / 2 : null;
   let hitVerified = null;
+  let obstructedBy = null;
   if (rect && rect.width > 0 && rect.height > 0 && typeof document.elementFromPoint === "function") {
     const probes = [
       [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5],
@@ -3143,6 +4114,7 @@ pub fn build_resolve_locator_js(
       [rect.x + rect.width * 0.5, rect.y + rect.height * 0.75]
     ];
     hitVerified = false;
+    let firstInterceptor = null;
     for (const [px, py] of probes) {
       const hit = deepElementFromPoint(px, py);
       if (isTargetHit(matched, hit)) {
@@ -3151,17 +4123,31 @@ pub fn build_resolve_locator_js(
         hitVerified = true;
         break;
       }
+      if (!firstInterceptor && hit) {
+        firstInterceptor = hit;
+      }
+    }
+    if (!hitVerified && firstInterceptor) {
+      obstructedBy = describeHitTarget(firstInterceptor);
     }
   }
 
   const sensitive = isSensitive(matched);
   const tag = String(matched.tagName || "").toLowerCase();
+  const inputType = tag === "input"
+    ? String((matched.getAttribute && matched.getAttribute("type")) || matched.type || "text").toLowerCase()
+    : null;
   let safeText = "";
+  let currentValue = null;
   if (!sensitive) {
-    if ((tag === "input" || tag === "textarea" || tag === "select") && typeof matched.value === "string" && matched.value.length > 0) {
-      safeText = matched.value;
+    if ((tag === "input" || tag === "textarea" || tag === "select") && typeof matched.value === "string") {
+      currentValue = matched.value;
+      safeText = matched.value.length > 0 ? matched.value : elementText(matched);
     } else {
       safeText = elementText(matched);
+      if (matched.isContentEditable) {
+        currentValue = String(matched.innerText != null ? matched.innerText : (matched.textContent || ""));
+      }
     }
   }
 
@@ -3169,12 +4155,15 @@ pub fn build_resolve_locator_js(
     found: true,
     strategy,
     tag,
+    input_type: inputType,
     is_sensitive: sensitive,
     selector: cssPath(matched),
     rect,
     center_x: cx,
     center_y: cy,
     hit_verified: hitVerified,
+    obstructed_by: obstructedBy,
+    current_value: currentValue,
     text: safeText
   });
 })()"####;
@@ -3183,6 +4172,337 @@ pub fn build_resolve_locator_js(
         .replace("__LOC_JSON__", &loc_json)
         .replace("__SCROLL_FLAG__", scroll_flag)
         .replace("__FOCUS_FLAG__", focus_flag))
+}
+
+/// Plans smoothstep-eased incremental wheel deltas summing cleanly to `(delta_x, delta_y)`:
+/// distances `<= 120px` execute in 1 immediate step; larger distances ease over up to 12 steps.
+pub fn plan_eased_wheel_steps(delta_x: f64, delta_y: f64) -> Vec<(f64, f64)> {
+    const SINGLE_EVENT_DISTANCE: f64 = 120.0;
+    const PIXELS_PER_STEP: f64 = 80.0;
+    const MAX_STEPS: usize = 12;
+
+    if !delta_x.is_finite() || !delta_y.is_finite() {
+        return Vec::new();
+    }
+    let distance = delta_x.abs().max(delta_y.abs());
+    if distance == 0.0 {
+        return Vec::new();
+    }
+    let steps = if distance <= SINGLE_EVENT_DISTANCE {
+        1usize
+    } else {
+        ((distance / PIXELS_PER_STEP).ceil() as usize).clamp(1, MAX_STEPS)
+    };
+    let mut out = Vec::with_capacity(steps);
+    let mut emitted_x = 0.0;
+    let mut emitted_y = 0.0;
+    for step in 1..=steps {
+        let progress = (step as f64) / (steps as f64);
+        let eased = progress * progress * (3.0 - 2.0 * progress);
+        let cum_x = if step == steps { delta_x } else { delta_x * eased };
+        let cum_y = if step == steps { delta_y } else { delta_y * eased };
+        out.push((cum_x - emitted_x, cum_y - emitted_y));
+        emitted_x = cum_x;
+        emitted_y = cum_y;
+    }
+    out
+}
+
+/// Builds a TTL-expiring capturing `click` probe that records whether a browser-trusted
+/// (`event.isTrusted === true`) click reached the target at `(x, y)` before any timeout fallback.
+pub fn build_install_trusted_click_probe_js(
+    probe_id: &str,
+    x: f64,
+    y: f64,
+    ttl_ms: u64,
+) -> String {
+    let id_json = serde_json::to_string(probe_id).unwrap_or_else(|_| "\"probe\"".to_string());
+    let clamped_ttl = ttl_ms.clamp(250, 30_000);
+    format!(
+        r####"(() => {{
+  const id = {id_json};
+  window.__fabushiClickProbes = window.__fabushiClickProbes || {{}};
+  const target = (typeof document.elementFromPoint === "function") ? document.elementFromPoint({x}, {y}) : null;
+  const probe = {{ seen: false, target }};
+  probe.dispose = () => {{
+    try {{ document.removeEventListener("click", probe.handler, true); }} catch (_) {{}}
+    clearTimeout(probe.timer);
+  }};
+  probe.handler = (event) => {{
+    if (event && event.isTrusted === true && probe.target && (event.target === probe.target || (probe.target.contains && probe.target.contains(event.target)))) {{
+      probe.seen = true;
+      probe.dispose();
+    }}
+  }};
+  probe.timer = setTimeout(() => {{
+    probe.dispose();
+    if (window.__fabushiClickProbes) delete window.__fabushiClickProbes[id];
+  }}, {clamped_ttl});
+  document.addEventListener("click", probe.handler, true);
+  window.__fabushiClickProbes[id] = probe;
+  return Boolean(target);
+}})()"####
+    )
+}
+
+/// Reads and disposes a previously installed trusted-click probe.
+pub fn build_read_trusted_click_probe_js(probe_id: &str) -> String {
+    let id_json = serde_json::to_string(probe_id).unwrap_or_else(|_| "\"probe\"".to_string());
+    format!(
+        r####"(() => {{
+  const id = {id_json};
+  const bag = window.__fabushiClickProbes;
+  const probe = bag && bag[id];
+  if (!probe) return JSON.stringify({{ seen: false }});
+  const seen = Boolean(probe.seen);
+  try {{ probe.dispose(); }} catch (_) {{}}
+  delete bag[id];
+  return JSON.stringify({{ seen }});
+}})()"####
+    )
+}
+
+/// Builds a JS snippet that locates `locator` and computes the wheel scroll vector needed on the
+/// nearest scrollable composed ancestor container (or viewport) to bring the target into view.
+pub fn build_scrollable_ancestor_request_js(
+    locator: &SemanticLocator,
+) -> Result<String, BotBrowserError> {
+    let loc_json = serde_json::to_string(locator)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing locator: {e}")))?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let template = r####"(() => {
+  const loc = __LOC_JSON__;
+  function composedParent(el) {
+    if (!el) return null;
+    if (el.assignedSlot) return el.assignedSlot;
+    if (el.parentElement) return el.parentElement;
+    const r = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+    return r && r.nodeType === 11 ? r.host : null;
+  }
+  function normalizeRef(raw) {
+    const base = String(raw || "").split("@rev=")[0].trim().replace(/^@/, "");
+    if (/^el_\d+$/.test(base)) return base;
+    const m = /^e(\d+)$/i.exec(base);
+    if (m) return "el_" + m[1];
+    if (/^\d+$/.test(base)) return "el_" + base;
+    return base;
+  }
+  function findEl() {
+    if (loc.ref_id && window.__fabushiSnapshot && window.__fabushiSnapshot.refs) {
+      const e = window.__fabushiSnapshot.refs.get(String(loc.ref_id)) || window.__fabushiSnapshot.refs.get(normalizeRef(loc.ref_id));
+      if (e && e.el && e.el.isConnected) return e.el;
+    }
+    if (loc.test_id) {
+      try { const e = document.querySelector('[data-testid="' + String(loc.test_id).replace(/"/g, '\\"') + '"]'); if (e) return e; } catch (_) {}
+    }
+    if (loc.css_selector) {
+      try { const e = document.querySelector(loc.css_selector); if (e) return e; } catch (_) {}
+    }
+    if (loc.name_attr) {
+      try { const e = document.querySelector('[name="' + String(loc.name_attr).replace(/"/g, '\\"') + '"]'); if (e) return e; } catch (_) {}
+    }
+    return null;
+  }
+  const target = findEl();
+  if (!target) return JSON.stringify({ found: false });
+  const r = target.getBoundingClientRect();
+  const px = r.left + r.width / 2;
+  const py = r.top + r.height / 2;
+  const vw = Number(window.innerWidth || 0);
+  const vh = Number(window.innerHeight || 0);
+  const sel = target.id ? ("#" + target.id) : String(target.tagName || "div").toLowerCase();
+
+  let anc = composedParent(target);
+  let guard = 0;
+  while (anc && guard < 32) {
+    guard++;
+    if (anc !== document.body && anc !== document.documentElement) {
+      try {
+        const st = window.getComputedStyle(anc);
+        const canX = /^(auto|scroll|overlay)$/.test(st.overflowX) && anc.scrollWidth > anc.clientWidth + 1;
+        const canY = /^(auto|scroll|overlay)$/.test(st.overflowY) && anc.scrollHeight > anc.clientHeight + 1;
+        if (canX || canY) {
+          const ar = anc.getBoundingClientRect();
+          const left = Math.max(0, ar.left);
+          const top = Math.max(0, ar.top);
+          const right = Math.min(vw, ar.right);
+          const bottom = Math.min(vh, ar.bottom);
+          if (right > left && bottom > top) {
+            let dx = canX && (px < left || px >= right) ? (px - (left + right) / 2) : 0;
+            let dy = canY && (py < top || py >= bottom) ? (py - (top + bottom) / 2) : 0;
+            if ((dx < 0 && anc.scrollLeft <= 0) || (dx > 0 && anc.scrollLeft >= anc.scrollWidth - anc.clientWidth - 1)) dx = 0;
+            if ((dy < 0 && anc.scrollTop <= 0) || (dy > 0 && anc.scrollTop >= anc.scrollHeight - anc.clientHeight - 1)) dy = 0;
+            if (dx !== 0 || dy !== 0) {
+              return JSON.stringify({
+                found: true,
+                needs_scroll: true,
+                x: (left + right) / 2,
+                y: (top + bottom) / 2,
+                delta_x: dx,
+                delta_y: dy,
+                selector: sel
+              });
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    anc = composedParent(anc);
+  }
+  if (px >= 0 && py >= 0 && px < vw && py < vh) {
+    return JSON.stringify({ found: true, needs_scroll: false, x: px, y: py, delta_x: 0, delta_y: 0, selector: sel });
+  }
+  return JSON.stringify({
+    found: true,
+    needs_scroll: true,
+    x: Math.max(0, Math.min(vw - 1, px)),
+    y: Math.max(0, Math.min(vh - 1, py)),
+    delta_x: px - vw / 2,
+    delta_y: py - vh / 2,
+    selector: sel
+  });
+})()"####;
+    Ok(template.replace("__LOC_JSON__", &loc_json))
+}
+
+/// Builds a synthetic in-page `ClipboardEvent("paste")` using a fresh in-memory `DataTransfer`
+/// (`text/plain` + optional `text/html`). NEVER reads or writes the OS system clipboard.
+pub fn build_synthetic_paste_rich_text_js(
+    text: &str,
+    html: Option<&str>,
+) -> Result<String, BotBrowserError> {
+    let text_json = serde_json::to_string(text)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing paste text: {e}")))?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let html_json = match html {
+        Some(h) => serde_json::to_string(h)
+            .map_err(|e| BotBrowserError::Cdp(format!("failed serializing paste html: {e}")))?
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029"),
+        None => "null".to_string(),
+    };
+    let template = r####"(() => {
+  const plainText = __TEXT_JSON__;
+  const htmlText = __HTML_JSON__;
+  const el = window.__fabushiLastResolved || document.activeElement;
+  if (!el || !el.isConnected) {
+    return JSON.stringify({ ok: false, error: "no connected target element for paste_rich_text" });
+  }
+  const tag = String(el.tagName || "").toLowerCase();
+  const tp = String((el.getAttribute && el.getAttribute("type")) || el.type || "").toLowerCase();
+  if (tp === "password") {
+    return JSON.stringify({ ok: false, error: "refusing paste_rich_text into password field" });
+  }
+  try { el.focus(); } catch (_) {}
+
+  let defaultPrevented = false;
+  try {
+    if (typeof DataTransfer === "function" && typeof ClipboardEvent === "function") {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", plainText);
+      if (htmlText !== null) {
+        dt.setData("text/html", htmlText);
+      }
+      const ev = new ClipboardEvent("paste", {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt
+      });
+      defaultPrevented = !el.dispatchEvent(ev);
+    }
+  } catch (_) {}
+
+  if (defaultPrevented) {
+    return JSON.stringify({ ok: true, needs_insert_text: false });
+  }
+  if (htmlText !== null && el.isContentEditable && typeof document.execCommand === "function") {
+    try {
+      if (document.execCommand("insertHTML", false, htmlText)) {
+        return JSON.stringify({ ok: true, needs_insert_text: false });
+      }
+    } catch (_) {}
+  }
+  if (tag === "input" || tag === "textarea" || el.isContentEditable) {
+    return JSON.stringify({ ok: true, needs_insert_text: true });
+  }
+  return JSON.stringify({ ok: true, needs_insert_text: false });
+})()"####;
+    Ok(template
+        .replace("__TEXT_JSON__", &text_json)
+        .replace("__HTML_JSON__", &html_json))
+}
+
+/// Builds a bounded in-page `fetch()` expression executed inside the authenticated page context
+/// after host-side SSRF/origin/DNS validation has succeeded.
+pub fn build_in_page_fetch_js(
+    canonical_url: &str,
+    method: &str,
+    headers: &HashMap<String, String>,
+    body: Option<&str>,
+    max_body_bytes: usize,
+) -> Result<String, BotBrowserError> {
+    let url_json = serde_json::to_string(canonical_url)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fetch url: {e}")))?;
+    let method_json = serde_json::to_string(method)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fetch method: {e}")))?;
+    let headers_json = serde_json::to_string(headers)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fetch headers: {e}")))?;
+    let body_json = match body {
+        Some(b) => serde_json::to_string(b)
+            .map_err(|e| BotBrowserError::Cdp(format!("failed serializing fetch body: {e}")))?,
+        None => "null".to_string(),
+    };
+    let cap = max_body_bytes.clamp(1024, 256 * 1024);
+    let template = r####"(async () => {
+  try {
+    const opts = {
+      method: __METHOD_JSON__,
+      headers: __HEADERS_JSON__,
+      credentials: "same-origin",
+      redirect: "manual"
+    };
+    const reqBody = __BODY_JSON__;
+    if (reqBody !== null && opts.method !== "GET" && opts.method !== "HEAD") {
+      opts.body = reqBody;
+    }
+    const resp = await fetch(__URL_JSON__, opts);
+    if (resp.type === "opaqueredirect") {
+      return JSON.stringify({
+        error: "page_fetch blocked automatic HTTP redirect (re-request target URL directly so origin policy can validate it)"
+      });
+    }
+    const outHeaders = {};
+    try {
+      resp.headers.forEach((v, k) => {
+        outHeaders[String(k)] = String(v).slice(0, 512);
+      });
+    } catch (_) {}
+    const rawText = await resp.text();
+    const limit = __MAX_BODY__;
+    const truncated = rawText.length > limit;
+    return JSON.stringify({
+      status: Number(resp.status || 0),
+      ok: Boolean(resp.ok),
+      url: String(resp.url || __URL_JSON__),
+      content_type: resp.headers ? resp.headers.get("content-type") : null,
+      headers: outHeaders,
+      body: truncated ? rawText.slice(0, limit) : rawText,
+      truncated
+    });
+  } catch (err) {
+    return JSON.stringify({
+      error: String((err && err.message) ? err.message : err)
+    });
+  }
+})()"####;
+    Ok(template
+        .replace("__URL_JSON__", &url_json)
+        .replace("__METHOD_JSON__", &method_json)
+        .replace("__HEADERS_JSON__", &headers_json)
+        .replace("__BODY_JSON__", &body_json)
+        .replace("__MAX_BODY__", &cap.to_string()))
 }
 
 pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<OffscreenFrameBuffer, BotBrowserError> {

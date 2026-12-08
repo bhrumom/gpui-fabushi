@@ -988,16 +988,31 @@ fn extract_step_target(tool_name: &str, arguments: &Value) -> Option<String> {
         "path",
         "selector",
         "ref_id",
+        "root_ref",
         "text_anchor",
         "aria_label",
         "reason",
         "key",
+        "space_name",
+        "space_id",
+        "tab_id",
+        "action",
     ] {
         if let Some(val) = obj.get(key).and_then(Value::as_str) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.chars().take(160).collect());
             }
+        }
+    }
+    if tool_name == "browser_run" {
+        if let Some(steps) = obj.get("steps").and_then(Value::as_array) {
+            return Some(format!("{} step(s)", steps.len()));
+        }
+    }
+    if tool_name == "browser_dialog" {
+        if let Some(accept) = obj.get("accept").and_then(Value::as_bool) {
+            return Some(if accept { "accept" } else { "dismiss" }.to_string());
         }
     }
     if tool_name == "browser_upload_file" {

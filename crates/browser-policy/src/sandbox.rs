@@ -19,6 +19,9 @@ pub const MAX_UPLOAD_FILES_PER_CALL: usize = 8;
 /// Maximum single-file size (25 MiB) permitted for sandboxed uploads.
 pub const MAX_UPLOAD_FILE_BYTES: u64 = 25 * 1024 * 1024;
 
+/// Maximum combined transfer size (25 MiB) across all files in a single upload call.
+pub const MAX_UPLOAD_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
+
 /// Maximum UTF-8 byte length for a single-segment sandbox filename.
 const MAX_SANDBOX_FILENAME_BYTES: usize = 255;
 
@@ -103,6 +106,17 @@ pub const fn validate_upload_file_size(size_bytes: u64) -> Result<(), SandboxPat
     if size_bytes > MAX_UPLOAD_FILE_BYTES {
         return Err(SandboxPathError::FileTooLarge {
             max_bytes: MAX_UPLOAD_FILE_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Validates that `total_bytes` across a single upload call does not exceed
+/// [`MAX_UPLOAD_TOTAL_BYTES`].
+pub const fn validate_upload_total_size(total_bytes: u64) -> Result<(), SandboxPathError> {
+    if total_bytes > MAX_UPLOAD_TOTAL_BYTES {
+        return Err(SandboxPathError::FileTooLarge {
+            max_bytes: MAX_UPLOAD_TOTAL_BYTES,
         });
     }
     Ok(())

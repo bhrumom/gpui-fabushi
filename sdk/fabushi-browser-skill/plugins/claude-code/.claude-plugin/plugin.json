@@ -1,0 +1,13 @@
+{
+  "name": "fabushi-browser",
+  "version": "2.20.0",
+  "description": "Browser automation and co-browsing with Fabushi Browser v2 via the two-layer fabushi-browser Skill",
+  "author": {
+    "name": "Fabushi",
+    "email": "support@fabushi.ai"
+  },
+  "homepage": "https://github.com/bhrumom/gpui-fabushi",
+  "repository": "https://github.com/bhrumom/gpui-fabushi",
+  "license": "Apache-2.0",
+  "skills": "./skills/"
+}

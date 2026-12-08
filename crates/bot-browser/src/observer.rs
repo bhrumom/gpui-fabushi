@@ -888,17 +888,20 @@ pub async fn adaptive_post_action_probe(
             _ => None,
         };
         let host_events = backend.host_observer_events_since(since_seq, 24);
+        let host_inflight = backend.inflight_network_count() as u32;
         let mut probe = match parsed {
             Some(p) => p,
             None => {
-                if !host_events.is_empty() {
+                if !host_events.is_empty() || host_inflight > 0 {
                     let mut fallback = latest.unwrap_or_default();
+                    fallback.pending_requests = fallback.pending_requests.max(host_inflight);
                     merge_host_observer_events(&mut fallback, host_events);
                     return Some(fallback);
                 }
                 return latest;
             }
         };
+        probe.pending_requests = probe.pending_requests.max(host_inflight);
         merge_host_observer_events(&mut probe, host_events);
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -932,6 +935,41 @@ pub async fn adaptive_post_action_probe(
         }
         tokio::time::sleep(Duration::from_millis(75)).await;
     }
+}
+
+/// Returns `true` when the page has no in-flight network requests, no recent network activity
+/// within `idle_threshold_ms`, a `complete` document `readyState`, and no DOM mutations for at
+/// least `idle_threshold_ms` — enabling `wait_for_locator` to fast-fail on obviously missing
+/// targets instead of burning the full wait timeout.
+pub async fn is_page_idle_without_target(
+    backend: &dyn BrowserSessionBackend,
+    idle_threshold_ms: u64,
+) -> bool {
+    if backend.inflight_network_count() > 0 {
+        return false;
+    }
+    let last_net_ms = backend.last_network_activity_ms();
+    if last_net_ms > 0 {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if now_ms.saturating_sub(last_net_ms) < (idle_threshold_ms as i64) {
+            return false;
+        }
+    }
+    let probe_script = build_probe_post_action_js(0);
+    let eval_res = tokio::time::timeout(
+        Duration::from_millis(400),
+        backend.eval_observer_js(&probe_script),
+    )
+    .await;
+    let Some(probe) = (match eval_res {
+        Ok(Ok(val)) => parse_json_eval_value::<PostActionProbe>(val),
+        _ => None,
+    }) else {
+        return false;
+    };
+    probe.ready_state == "complete"
+        && probe.pending_requests == 0
+        && probe.ms_since_mutation >= idle_threshold_ms
 }
 
 fn encode_js_opt_str(value: Option<&str>) -> String {

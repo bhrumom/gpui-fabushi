@@ -5836,7 +5836,7 @@ pub(crate) fn allocate_unique_download_path(
 
 const CEF_UPLOADS_DIR: &str = "opencode-page-uploads";
 const CEF_UPLOADS_MARKER: &str = ".opencode-page-uploads";
-const CEF_MAX_UPLOAD_TOTAL_BYTES: u64 = 5 * 1024 * 1024;
+const CEF_MAX_UPLOAD_TOTAL_BYTES: u64 = browser_policy::MAX_UPLOAD_TOTAL_BYTES;
 
 struct StagedCefUploads {
     staged_files: Vec<PathBuf>,

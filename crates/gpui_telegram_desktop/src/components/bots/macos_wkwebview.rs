@@ -6434,6 +6434,7 @@ fn sanitize_wk_snapshot(raw: RawWkSnapshot) -> BrowserSnapshot {
             expanded: node.expanded,
             selected: node.selected,
             options: if sensitive { Vec::new() } else { node.options },
+            ..Default::default()
         });
     }
 
@@ -6455,6 +6456,7 @@ fn sanitize_wk_snapshot(raw: RawWkSnapshot) -> BrowserSnapshot {
         inline_errors,
         active_dialog: raw.active_dialog,
         observer_seq: raw.observer_seq,
+        ..Default::default()
     }
 }
 

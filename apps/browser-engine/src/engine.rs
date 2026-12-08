@@ -632,9 +632,28 @@ impl EngineManager {
             HostMsg::HighlightNode { tab_id, backend_node_id } => self.handle_highlight_node(tab_id, backend_node_id),
             HostMsg::CdpCall { tab_id, request_id, method, params, session_id } => {
                 self.ensure_tab_unfrozen(tab_id);
+                if method == "Page.handleJavaScriptDialog"
+                    && self
+                        .tabs
+                        .get(&tab_id)
+                        .is_some_and(|t| !t.prompts.can_agent_handle_js_dialog())
+                {
+                    let _ = self.out_tx.send(EngineMsg::CdpResponse {
+                        tab_id,
+                        request_id,
+                        ok: false,
+                        result: json!({ "message": "The user is answering a prompt over this page. Wait for them, or use another tab." }),
+                    });
+                    return true;
+                }
                 self.set_user_reclaimed(tab_id, false);
                 if let Some(t) = self.tabs.get(&tab_id) {
                     t.prompts.agent_command(method.starts_with("Input."));
+                }
+                if method == "Page.handleJavaScriptDialog"
+                    && self.try_handle_raw_js_dialog(tab_id, request_id, &params)
+                {
+                    return true;
                 }
                 self.handle_cdp_call(tab_id, request_id, method, params, session_id);
             }
@@ -761,10 +780,61 @@ impl EngineManager {
                 }
             }
             HostMsg::SetAgentDriven { tab_id, agent_driven } => {
+                let prev_runtime_sessions: Vec<Option<String>> = if !agent_driven {
+                    self.tabs
+                        .get(&tab_id)
+                        .map(|t| {
+                            let l = t.cdp_ledger.lock().unwrap();
+                            std::iter::once(None)
+                                .chain(l.web_session_ids().into_iter().map(Some))
+                                .filter(|s| l.is_runtime_enabled(s.as_deref()))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 self.handle_set_agent_driven(tab_id, agent_driven);
+                if !agent_driven
+                    && let Some(t) = self.tabs.get(&tab_id)
+                {
+                    // If human takeover disabled an active Runtime domain, re-install per-tab gate
+                    // bindings (`V8RuntimeAgentImpl::disable` drops globalBindings).
+                    for sid in &prev_runtime_sessions {
+                        if !t.cdp_ledger.lock().unwrap().is_runtime_enabled(sid.as_deref()) {
+                            for binding in [
+                                Some(t.passkeys.binding_msg(sid.as_deref())),
+                                Some(t.media_gate.binding_msg(sid.as_deref())),
+                                Some(t.notification_gate.binding_msg(sid.as_deref())),
+                                t.clipboard_gate.binding_msg(sid.as_deref()),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                t.host.send_dev_tools_message(Some(binding.as_bytes()));
+                            }
+                        }
+                    }
+                    let prompts_enabled = self.prompt_shared.enabled.load(Ordering::Relaxed);
+                    t.prompts.promote_agent_dialogs_to_user(tab_id, prompts_enabled, &self.out_tx);
+                }
             }
             HostMsg::TypedCdpCall { tab_id, request_id, method, params, session_id, frame_id } => {
                 self.ensure_tab_unfrozen(tab_id);
+                if method == "Page.handleJavaScriptDialog"
+                    && self
+                        .tabs
+                        .get(&tab_id)
+                        .is_some_and(|t| !t.prompts.can_agent_handle_js_dialog())
+                {
+                    let _ = self.out_tx.send(EngineMsg::CdpResponse {
+                        tab_id,
+                        request_id,
+                        ok: false,
+                        result: json!({ "message": "The user is answering a prompt over this page. Wait for them, or use another tab." }),
+                    });
+                    return true;
+                }
                 self.set_user_reclaimed(tab_id, false);
                 if let Some(t) = self.tabs.get(&tab_id) {
                     t.prompts.agent_command(method.starts_with("Input."));
@@ -1528,6 +1598,57 @@ impl EngineManager {
                 url: Some(refused_url),
             });
         }
+    }
+
+    fn try_handle_raw_js_dialog(&self, tab_id: u64, request_id: u64, params: &Value) -> bool {
+        let Some(t) = self.tabs.get(&tab_id) else {
+            return false;
+        };
+        if !t.prompts.has_agent_js_dialog() {
+            return false;
+        }
+        let reply_err = |msg: &str| {
+            let _ = self.out_tx.send(EngineMsg::CdpResponse {
+                tab_id,
+                request_id,
+                ok: false,
+                result: json!({ "message": msg }),
+            });
+        };
+        if !self.contexts.is_tab_ready(tab_id) {
+            reply_err(self.contexts.not_ready_reason(tab_id));
+            return true;
+        }
+        if classify_surface(Some(&t.browser), t.is_popup, &t.snap, &t.prompts, &t.cdp_ledger)
+            != Surface::Clean
+        {
+            reply_err("Agent browser tools cannot read or act on extension pages or tabs with extension frames.");
+            return true;
+        }
+        let reach = crate::cdp_ledger::grant_gated(t).then(|| {
+            t.cdp_ledger
+                .lock()
+                .unwrap()
+                .reach("Page.handleJavaScriptDialog", None, None, params)
+        });
+        if reach
+            .as_ref()
+            .is_some_and(|r| crate::cdp_ledger::granted_origin(t, &self.permissions, r).is_some())
+        {
+            reply_err(crate::permissions::INHERITED_PERMISSION_MSG);
+            return true;
+        }
+        if !t.prompts.can_agent_handle_js_dialog() {
+            reply_err("The user is answering a prompt over this page. Wait for them, or use another tab.");
+            return true;
+        }
+        if let Err(err) = browser_policy::check_cdp("Page.handleJavaScriptDialog", params, true) {
+            reply_err(&err);
+            return true;
+        }
+        t.cdp_ledger.lock().unwrap().app_attached = true;
+        crate::cdp_ledger::resolve_agent_js_dialog(tab_id, request_id, t, params, &self.out_tx);
+        true
     }
 
     fn close_and_refuse_tab(&mut self, tab_id: u64, reason: &str) {

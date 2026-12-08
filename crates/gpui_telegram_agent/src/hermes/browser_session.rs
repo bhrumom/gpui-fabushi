@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bot_browser::backend::{BrowserHealthReport, BrowserSessionBackend, CdpBrowserBackend};
@@ -10,6 +10,9 @@ use bot_browser::extension_protocol::is_chrome_tab_id;
 use bot_browser::host_facts::{HostFactsCollector, wrap_untrusted_browser_payload};
 use bot_browser::observer::FABUSHI_OBSERVER_BOOT_JS;
 use bot_browser::orchestrator::{BotBrowserOrchestrator, QrAssistResult};
+use bot_browser::page_ledger::{
+    FinishPlan, ManagedPage, PageLedger, PageLedgerStore, PageOrigin,
+};
 use bot_browser::script_app::{
     AutomationScriptApp, BrowserActionTrace, BrowserControlGate, BrowserControlMode,
     CredentialVaultSecretResolver, DeterministicScriptRunner, RecordedActionKind,
@@ -128,6 +131,24 @@ pub enum BrowserAutomationEvent {
         needs_takeover: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         takeover_reason: Option<String>,
+    },
+    ActionStatusUpdated {
+        session_id: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<f64>,
+    },
+    TaskSpaceUpdated {
+        space_id: String,
+        name: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_session_id: Option<String>,
+        tab_session_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_label: Option<String>,
     },
 }
 
@@ -1170,6 +1191,15 @@ impl BrowserAutomationSession {
         });
     }
 
+    pub fn emit_action_status(&self, label: impl Into<String>, x: Option<f64>, y: Option<f64>) {
+        self.emit_event(BrowserAutomationEvent::ActionStatusUpdated {
+            session_id: self.session_id.clone(),
+            label: label.into(),
+            x,
+            y,
+        });
+    }
+
     /// Requests human takeover via `BrowserControlGate`, emits `TakeoverRequested` +
     /// `ControlModeChanged`, records a `HumanCheckpoint` boundary in `BrowserActionTrace`,
     /// optionally suspends on `tokio::sync::Notify` until `user_resume_ai()` / `user_cancel_ai()`,
@@ -1423,6 +1453,53 @@ impl BrowserAutomationSession {
             RecordedActionKind::HumanCheckpoint { reason },
             None,
         );
+    }
+
+    /// Appends actions from an already-recorded `BrowserActionTrace` (e.g. produced by
+    /// `BrowserRunEngine::execute`) into this session's active trace with URL/secret redaction
+    /// so `distill_browser_script_app` can compile the run into a 0-token `AutomationScriptApp`.
+    pub fn append_trace(&self, other: &BrowserActionTrace) {
+        let mut trace = self.trace.lock();
+        if trace.initial_url.is_none() {
+            trace.initial_url = other.initial_url.as_deref().map(redact_url_for_trace);
+        }
+        for rec in &other.actions {
+            let safe_page_url = rec.page_url.as_deref().map(redact_url_for_trace);
+            let safe_kind = match &rec.action {
+                RecordedActionKind::Navigate { url } => {
+                    let red = redact_url_for_trace(url);
+                    if trace.initial_url.is_none() {
+                        trace.initial_url = Some(red.clone());
+                    }
+                    RecordedActionKind::Navigate { url: red }
+                }
+                RecordedActionKind::Fill {
+                    locator,
+                    value,
+                    is_secret,
+                    vault_key_hint,
+                    parameter_name_hint,
+                } => {
+                    let (safe_val, secret) = redact_value_for_trace(value, locator, *is_secret);
+                    let hint = if secret && vault_key_hint.is_none() {
+                        parameter_name_hint
+                            .as_deref()
+                            .map(|p| format!("secret.{p}"))
+                    } else {
+                        vault_key_hint.clone()
+                    };
+                    RecordedActionKind::Fill {
+                        locator: locator.clone(),
+                        value: safe_val,
+                        is_secret: secret,
+                        vault_key_hint: hint,
+                        parameter_name_hint: parameter_name_hint.clone(),
+                    }
+                }
+                other_kind => other_kind.clone(),
+            };
+            trace.push_action(safe_page_url, safe_kind, rec.duration_ms);
+        }
     }
 
     pub fn record_vault_fill(
@@ -2133,13 +2210,72 @@ fn extract_embedded_chat_id(session_id: &str) -> Option<i64> {
     digits.parse::<i64>().ok().filter(|&cid| cid > 0)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserTaskSpaceRecord {
+    pub space_id: String,
+    pub ledger_space_id: u64,
+    pub name: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_chat_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserTaskSpaceSummary {
+    pub space_id: String,
+    pub ledger_space_id: u64,
+    pub name: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+    pub user_control_pending: bool,
+    pub tabs: Vec<ManagedPage>,
+    pub unmanaged_targets: BTreeMap<String, PageOrigin>,
+    pub retained_targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSpaceFinishSummary {
+    pub space_id: String,
+    pub name: String,
+    pub keep_policy: String,
+    pub plan: FinishPlan,
+}
+
+fn default_page_ledger_root() -> PathBuf {
+    if let Some(home) = std::env::var_os("FABUSHI_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return home.join("browser_spaces");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return home.join(".fabushi").join("browser_spaces");
+    }
+    std::env::temp_dir().join("fabushi_browser_spaces")
+}
+
 /// Shared registry mapping `session_id`s to active `BrowserAutomationSession`s.
 /// Supports registered in-app `Arc<dyn BrowserSessionBackend>` tabs (zero duplicate tab
-/// spawning), lazy built-in native WebKit / CEF / CDP session creation, and
+/// spawning), lazy built-in native WebKit / CEF / CDP session creation,
+/// `PageLedgerStore`-backed TaskSpaces protecting user-opened tabs, and
 /// requester-isolated Chrome extension tabs routed through `ExtensionHub` + `ExtensionBridgeBackend`.
 pub struct BrowserSessionRegistry {
     sessions: SyncRwLock<HashMap<String, Arc<BrowserAutomationSession>>>,
     tab_visibility: SyncRwLock<HashMap<String, BrowserTabVisibilityScope>>,
+    tab_origins: SyncRwLock<HashMap<String, PageOrigin>>,
+    page_ledger_store: SyncRwLock<PageLedgerStore>,
+    task_spaces: SyncRwLock<BTreeMap<String, BrowserTaskSpaceRecord>>,
+    next_ledger_space_id: AtomicU64,
     orchestrator: Arc<SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>>,
     native_backend_factory: SyncRwLock<Option<NativeBrowserBackendFactory>>,
     extension_hub: SyncRwLock<Option<Arc<ExtensionHub>>>,
@@ -2167,9 +2303,17 @@ impl BrowserSessionRegistry {
     pub fn with_config(config: BrowserSessionConfig) -> Self {
         let cap = config.event_channel_capacity.max(16);
         let (event_tx, _) = broadcast::channel(cap);
+        let instance_id = format!("inst_{}", &Uuid::new_v4().simple().to_string()[..8]);
         Self {
             sessions: SyncRwLock::new(HashMap::new()),
             tab_visibility: SyncRwLock::new(HashMap::new()),
+            tab_origins: SyncRwLock::new(HashMap::new()),
+            page_ledger_store: SyncRwLock::new(PageLedgerStore::new(
+                default_page_ledger_root(),
+                Some(instance_id),
+            )),
+            task_spaces: SyncRwLock::new(BTreeMap::new()),
+            next_ledger_space_id: AtomicU64::new(1),
             orchestrator: Arc::new(SyncRwLock::new(None)),
             native_backend_factory: SyncRwLock::new(None),
             extension_hub: SyncRwLock::new(None),
@@ -2182,6 +2326,536 @@ impl BrowserSessionRegistry {
             safety_policy: SyncRwLock::new(default_browser_safety_policy()),
             event_tx,
         }
+    }
+
+    /// Overrides the filesystem directory used by [`PageLedgerStore`] (useful for isolated tests
+    /// and per-workspace data directories).
+    pub fn set_page_ledger_dir(&self, root_dir: impl Into<PathBuf>) {
+        let instance_id = self
+            .page_ledger_store
+            .read()
+            .browser_instance_id()
+            .map(ToString::to_string);
+        *self.page_ledger_store.write() = PageLedgerStore::new(root_dir, instance_id);
+    }
+
+    pub fn page_ledger_store(&self) -> PageLedgerStore {
+        self.page_ledger_store.read().clone()
+    }
+
+    /// Explicitly marks whether a tab session was opened by an agent (`PageOrigin::Agent`)
+    /// or by the user / unknown origin (`PageOrigin::Unknown`).
+    pub fn mark_tab_origin(&self, session_id: impl Into<String>, origin: PageOrigin) {
+        let sid = session_id.into();
+        if !sid.trim().is_empty() {
+            self.tab_origins.write().insert(sid, origin);
+        }
+    }
+
+    /// Returns the provenance (`PageOrigin::Agent` vs `PageOrigin::Unknown`) for `session_id`.
+    /// Unknown/user tabs default safely to `PageOrigin::Unknown` so they are never auto-closed.
+    pub fn tab_origin(&self, session_id: &str) -> PageOrigin {
+        if session_id.starts_with("chrome:") {
+            return PageOrigin::Unknown;
+        }
+        if let Some(origin) = self.tab_origins.read().get(session_id).copied() {
+            return origin;
+        }
+        if let Some(vis) = self.tab_visibility.read().get(session_id) {
+            if !vis.bot_visible {
+                return PageOrigin::Unknown;
+            }
+        }
+        if session_id.starts_with("btab_")
+            || session_id.starts_with("atab_")
+            || session_id.starts_with("local_chat_")
+            || session_id.starts_with("local_group_")
+        {
+            return PageOrigin::Agent;
+        }
+        PageOrigin::Unknown
+    }
+
+    /// Returns `true` when `tab_id` MUST NOT be closed by automated `browser_tabs(close)` or
+    /// `browser_tabs(finish)` (personal Chrome tabs, unshared user sidebar tabs, or any tab
+    /// whose provenance is `PageOrigin::Unknown` in either registry metadata or `PageLedgerStore`).
+    pub fn is_tab_protected_from_close(&self, tab_id: &str) -> bool {
+        if tab_id.starts_with("chrome:") {
+            return true;
+        }
+        if self
+            .tab_visibility
+            .read()
+            .get(tab_id)
+            .is_some_and(|v| !v.bot_visible)
+        {
+            return true;
+        }
+        if self.tab_origin(tab_id) == PageOrigin::Unknown {
+            return true;
+        }
+        let store = self.page_ledger_store();
+        if let Ok(ledgers) = store.list_spaces() {
+            for ledger in ledgers {
+                if ledger
+                    .pages
+                    .values()
+                    .any(|p| p.target_id == tab_id && p.opened_by == PageOrigin::Unknown)
+                {
+                    return true;
+                }
+                if ledger.unmanaged_targets.get(tab_id) == Some(&PageOrigin::Unknown) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn emit_task_space_updated(
+        &self,
+        rec: &BrowserTaskSpaceRecord,
+        tab_session_ids: Vec<String>,
+    ) {
+        let _ = self.event_tx.send(BrowserAutomationEvent::TaskSpaceUpdated {
+            space_id: rec.space_id.clone(),
+            name: rec.name.clone(),
+            status: rec.status.clone(),
+            active_session_id: rec.active_session_id.clone(),
+            tab_session_ids,
+            action_label: rec.action_label.clone(),
+        });
+    }
+
+    /// Resolves either a ledger page label (`p1`, `p2`, ...) or raw `session_id` to its target `session_id`.
+    pub fn resolve_tab_or_label(&self, space_id: Option<&str>, tab_or_label: &str) -> String {
+        let trimmed = tab_or_label.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let store = self.page_ledger_store();
+        if let Some(sid) = space_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(rec) = self.task_spaces.read().get(sid).cloned() {
+                if let Ok(page) = store.get_page(rec.ledger_space_id, trimmed) {
+                    return page.target_id;
+                }
+            }
+        }
+        let spaces: Vec<BrowserTaskSpaceRecord> =
+            self.task_spaces.read().values().cloned().collect();
+        for rec in spaces {
+            if let Ok(page) = store.get_page(rec.ledger_space_id, trimmed) {
+                return page.target_id;
+            }
+        }
+        trimmed.to_string()
+    }
+
+    /// Returns the ledger label (e.g. `p1`) and owning `space_id` for `tab_id`, if tracked in any TaskSpace.
+    pub fn find_tab_ledger_membership(&self, tab_id: &str) -> Option<(String, String, PageOrigin)> {
+        let store = self.page_ledger_store();
+        let spaces: Vec<BrowserTaskSpaceRecord> =
+            self.task_spaces.read().values().cloned().collect();
+        for rec in spaces {
+            if let Ok(ledger) = store.read(rec.ledger_space_id) {
+                for (label, entry) in ledger.pages {
+                    if entry.target_id == tab_id {
+                        return Some((rec.space_id, label, entry.opened_by));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn create_task_space(
+        &self,
+        requested_space_id: Option<&str>,
+        name: &str,
+        initial_tab_id: Option<&str>,
+        owner_chat_id: Option<i64>,
+    ) -> Result<BrowserTaskSpaceRecord, BotBrowserError> {
+        let ledger_id = self.next_ledger_space_id.fetch_add(1, Ordering::SeqCst);
+        let space_id = requested_space_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("space_{ledger_id}"));
+        if let Some(existing) = self.task_spaces.read().get(&space_id).cloned() {
+            return Ok(existing);
+        }
+        let clean_name = if name.trim().is_empty() {
+            format!("TaskSpace {ledger_id}")
+        } else {
+            name.trim().to_string()
+        };
+        let store = self.page_ledger_store();
+        let mut tab_ids = Vec::new();
+        let active_session_id = if let Some(tid) = initial_tab_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let origin = self.tab_origin(tid);
+            if origin == PageOrigin::Agent {
+                let _ = store.initialize_created_space(ledger_id, tid)?;
+            } else {
+                let _ = store.add_page(ledger_id, tid, None, PageOrigin::Unknown)?;
+            }
+            tab_ids.push(tid.to_string());
+            Some(tid.to_string())
+        } else {
+            None
+        };
+        let rec = BrowserTaskSpaceRecord {
+            space_id: space_id.clone(),
+            ledger_space_id: ledger_id,
+            name: clean_name,
+            status: "running".to_string(),
+            active_session_id,
+            action_label: Some("TaskSpace active".to_string()),
+            owner_chat_id: owner_chat_id.filter(|&cid| cid > 0),
+        };
+        self.task_spaces.write().insert(space_id, rec.clone());
+        self.emit_task_space_updated(&rec, tab_ids);
+        Ok(rec)
+    }
+
+    pub fn get_task_space(&self, space_id: &str) -> Option<BrowserTaskSpaceRecord> {
+        self.task_spaces.read().get(space_id.trim()).cloned()
+    }
+
+    pub fn add_tab_to_space(
+        &self,
+        space_id: &str,
+        tab_id: &str,
+        opened_by: PageOrigin,
+    ) -> Result<ManagedPage, BotBrowserError> {
+        let rec = self.get_task_space(space_id).ok_or_else(|| {
+            BotBrowserError::Storage(format!("TaskSpace '{space_id}' not found"))
+        })?;
+        let store = self.page_ledger_store();
+        let ledger = store.read(rec.ledger_space_id)?;
+        if let Some((lbl, entry)) = ledger.pages.iter().find(|(_, e)| e.target_id == tab_id) {
+            return Ok(ManagedPage {
+                label: lbl.clone(),
+                target_id: entry.target_id.clone(),
+                opened_by: entry.opened_by,
+                refs: entry.refs.clone(),
+            });
+        }
+        let page = store.add_page(rec.ledger_space_id, tab_id, None, opened_by)?;
+        let updated_ledger = store.read(rec.ledger_space_id).unwrap_or_else(|_| {
+            PageLedger::empty(rec.ledger_space_id, store.browser_instance_id().map(ToString::to_string))
+        });
+        let tab_ids: Vec<String> = updated_ledger
+            .pages
+            .values()
+            .map(|p| p.target_id.clone())
+            .collect();
+        let updated_rec = {
+            let mut spaces = self.task_spaces.write();
+            if let Some(entry) = spaces.get_mut(&rec.space_id) {
+                if entry.active_session_id.is_none() {
+                    entry.active_session_id = Some(tab_id.to_string());
+                }
+                entry.clone()
+            } else {
+                rec
+            }
+        };
+        self.emit_task_space_updated(&updated_rec, tab_ids);
+        Ok(page)
+    }
+
+    pub fn release_tab_from_space(
+        &self,
+        space_id: Option<&str>,
+        tab_or_label: &str,
+    ) -> Result<(String, ManagedPage), BotBrowserError> {
+        let store = self.page_ledger_store();
+        let candidates: Vec<BrowserTaskSpaceRecord> = if let Some(sid) = space_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.get_task_space(sid).into_iter().collect()
+        } else {
+            self.task_spaces.read().values().cloned().collect()
+        };
+        for rec in candidates {
+            let ledger = store.read(rec.ledger_space_id)?;
+            let matched_label = if ledger.pages.contains_key(tab_or_label) {
+                Some(tab_or_label.to_string())
+            } else {
+                ledger
+                    .pages
+                    .iter()
+                    .find(|(_, e)| e.target_id == tab_or_label)
+                    .map(|(lbl, _)| lbl.clone())
+            };
+            if let Some(label) = matched_label {
+                let released = store.release_page(rec.ledger_space_id, &label)?;
+                let after = store.read(rec.ledger_space_id)?;
+                let tab_ids: Vec<String> = after.pages.values().map(|p| p.target_id.clone()).collect();
+                let updated_rec = {
+                    let mut spaces = self.task_spaces.write();
+                    if let Some(entry) = spaces.get_mut(&rec.space_id) {
+                        if entry.active_session_id.as_deref() == Some(released.target_id.as_str()) {
+                            entry.active_session_id = tab_ids.first().cloned();
+                        }
+                        entry.clone()
+                    } else {
+                        rec.clone()
+                    }
+                };
+                self.emit_task_space_updated(&updated_rec, tab_ids);
+                return Ok((rec.space_id, released));
+            }
+        }
+        Err(BotBrowserError::Storage(format!(
+            "Tab or label '{tab_or_label}' is not currently managed by any TaskSpace"
+        )))
+    }
+
+    pub fn record_tab_closed_in_ledgers(&self, tab_id: &str) {
+        let store = self.page_ledger_store();
+        let spaces: Vec<BrowserTaskSpaceRecord> =
+            self.task_spaces.read().values().cloned().collect();
+        for rec in spaces {
+            if let Ok(ledger) = store.read(rec.ledger_space_id) {
+                let labels: Vec<String> = ledger
+                    .pages
+                    .iter()
+                    .filter(|(_, e)| e.target_id == tab_id)
+                    .map(|(lbl, _)| lbl.clone())
+                    .collect();
+                for lbl in labels {
+                    let _ = store.close_page(rec.ledger_space_id, &lbl);
+                }
+                if let Ok(after) = store.read(rec.ledger_space_id) {
+                    let tab_ids: Vec<String> =
+                        after.pages.values().map(|p| p.target_id.clone()).collect();
+                    let updated_rec = {
+                        let mut map = self.task_spaces.write();
+                        if let Some(entry) = map.get_mut(&rec.space_id) {
+                            if entry.active_session_id.as_deref() == Some(tab_id) {
+                                entry.active_session_id = tab_ids.first().cloned();
+                            }
+                            Some(entry.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(r) = updated_rec {
+                        self.emit_task_space_updated(&r, tab_ids);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn list_task_spaces(&self, owner_chat_id: Option<i64>) -> Vec<BrowserTaskSpaceSummary> {
+        let store = self.page_ledger_store();
+        let caller = owner_chat_id.filter(|&cid| cid > 0);
+        let records: Vec<BrowserTaskSpaceRecord> = self
+            .task_spaces
+            .read()
+            .values()
+            .filter(|rec| match (rec.owner_chat_id, caller) {
+                (Some(owner), Some(c)) => owner == c,
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        records
+            .into_iter()
+            .map(|rec| {
+                let ledger = store.read(rec.ledger_space_id).unwrap_or_else(|_| {
+                    PageLedger::empty(
+                        rec.ledger_space_id,
+                        store.browser_instance_id().map(ToString::to_string),
+                    )
+                });
+                let tabs = ledger
+                    .pages
+                    .into_iter()
+                    .map(|(label, entry)| ManagedPage {
+                        label,
+                        target_id: entry.target_id,
+                        opened_by: entry.opened_by,
+                        refs: entry.refs,
+                    })
+                    .collect();
+                BrowserTaskSpaceSummary {
+                    space_id: rec.space_id,
+                    ledger_space_id: rec.ledger_space_id,
+                    name: rec.name,
+                    status: rec.status,
+                    active_session_id: rec.active_session_id,
+                    action_label: rec.action_label,
+                    user_control_pending: ledger.user_control_pending,
+                    tabs,
+                    unmanaged_targets: ledger.unmanaged_targets,
+                    retained_targets: ledger.retained_targets,
+                }
+            })
+            .collect()
+    }
+
+    pub fn hand_off_task_space(
+        &self,
+        space_id: &str,
+        reason: Option<&str>,
+    ) -> Result<BrowserTaskSpaceRecord, BotBrowserError> {
+        let rec = self.get_task_space(space_id).ok_or_else(|| {
+            BotBrowserError::Storage(format!("TaskSpace '{space_id}' not found"))
+        })?;
+        let store = self.page_ledger_store();
+        store.begin_user_control(rec.ledger_space_id)?;
+        let ledger = store.read(rec.ledger_space_id)?;
+        let tab_ids: Vec<String> = ledger.pages.values().map(|p| p.target_id.clone()).collect();
+        for tid in &tab_ids {
+            if let Some(sess) = self.get_session(tid) {
+                sess.user_take_over();
+            }
+        }
+        let label = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| Some("Waiting for user takeover".to_string()));
+        let updated = {
+            let mut map = self.task_spaces.write();
+            let entry = map.get_mut(&rec.space_id).ok_or_else(|| {
+                BotBrowserError::Storage(format!("TaskSpace '{space_id}' not found"))
+            })?;
+            entry.status = "needs_takeover".to_string();
+            entry.action_label = label;
+            entry.clone()
+        };
+        self.emit_task_space_updated(&updated, tab_ids);
+        Ok(updated)
+    }
+
+    pub fn take_over_task_space(
+        &self,
+        space_id: &str,
+    ) -> Result<BrowserTaskSpaceRecord, BotBrowserError> {
+        let rec = self.get_task_space(space_id).ok_or_else(|| {
+            BotBrowserError::Storage(format!("TaskSpace '{space_id}' not found"))
+        })?;
+        let store = self.page_ledger_store();
+        store.cancel_user_control(rec.ledger_space_id)?;
+        let ledger = store.read(rec.ledger_space_id)?;
+        let tab_ids: Vec<String> = ledger.pages.values().map(|p| p.target_id.clone()).collect();
+        for tid in &tab_ids {
+            if let Some(sess) = self.get_session(tid) {
+                sess.user_resume_ai();
+            }
+        }
+        let updated = {
+            let mut map = self.task_spaces.write();
+            let entry = map.get_mut(&rec.space_id).ok_or_else(|| {
+                BotBrowserError::Storage(format!("TaskSpace '{space_id}' not found"))
+            })?;
+            entry.status = "running".to_string();
+            entry.action_label = Some("Agent resumed control".to_string());
+            entry.clone()
+        };
+        self.emit_task_space_updated(&updated, tab_ids);
+        Ok(updated)
+    }
+
+    /// Computes and persists the safe finish plan for a TaskSpace while guaranteeing that
+    /// user-opened (`PageOrigin::Unknown`) and Chrome extension tabs are NEVER placed in
+    /// `plan.close_targets`.
+    pub fn plan_and_persist_task_space_finish(
+        &self,
+        space_id: &str,
+        keep_policy: &str,
+        explicit_keep_ids: &[String],
+    ) -> Result<TaskSpaceFinishSummary, BotBrowserError> {
+        let rec = self.get_task_space(space_id).ok_or_else(|| {
+            BotBrowserError::Storage(format!("TaskSpace '{space_id}' not found"))
+        })?;
+        let store = self.page_ledger_store();
+        let ledger = store.read(rec.ledger_space_id)?;
+        let norm_keep = keep_policy.trim().to_ascii_lowercase();
+        let keep_all_agent = matches!(norm_keep.as_str(), "all" | "true" | "keep");
+        let keep_results = matches!(norm_keep.as_str(), "results" | "active");
+
+        let mut plan = ledger.plan_finish(keep_all_agent);
+        let mut keep_set: HashSet<String> = explicit_keep_ids
+            .iter()
+            .map(|id| self.resolve_tab_or_label(Some(space_id), id))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if keep_results {
+            if let Some(ref active) = rec.active_session_id {
+                keep_set.insert(active.clone());
+            } else if let Some(last) = ledger.pages.values().last() {
+                keep_set.insert(last.target_id.clone());
+            }
+        }
+
+        // Defense-in-depth: move any protected user tab or explicitly kept tab out of close_targets.
+        let mut final_close = Vec::new();
+        for tid in plan.close_targets.drain(..) {
+            if self.is_tab_protected_from_close(&tid) {
+                if !plan.preserved_user_targets.contains(&tid) {
+                    plan.preserved_user_targets.push(tid);
+                }
+            } else if keep_set.contains(&tid) {
+                if !plan.retain_targets.contains(&tid) {
+                    plan.retain_targets.push(tid);
+                }
+            } else {
+                final_close.push(tid);
+            }
+        }
+        plan.close_targets = final_close;
+
+        if !plan.retain_targets.is_empty() {
+            store.retain_for_user(rec.ledger_space_id, &plan.retain_targets)?;
+        } else if plan.preserved_user_targets.is_empty() {
+            store.discard(rec.ledger_space_id)?;
+        } else {
+            for entry_label in ledger.pages.keys() {
+                if let Some(entry) = ledger.pages.get(entry_label) {
+                    if plan.close_targets.contains(&entry.target_id) {
+                        let _ = store.close_page(rec.ledger_space_id, entry_label);
+                    } else {
+                        let _ = store.release_page(rec.ledger_space_id, entry_label);
+                    }
+                }
+            }
+        }
+
+        let remaining_tabs: Vec<String> = plan
+            .retain_targets
+            .iter()
+            .chain(plan.preserved_user_targets.iter())
+            .cloned()
+            .collect();
+        let updated = {
+            let mut map = self.task_spaces.write();
+            let entry = map.get_mut(&rec.space_id).ok_or_else(|| {
+                BotBrowserError::Storage(format!("TaskSpace '{space_id}' not found"))
+            })?;
+            entry.status = "finished".to_string();
+            entry.action_label = Some(format!(
+                "Finished ({} closed, {} kept)",
+                plan.close_targets.len(),
+                remaining_tabs.len()
+            ));
+            entry.active_session_id = remaining_tabs.first().cloned();
+            entry.clone()
+        };
+        self.emit_task_space_updated(&updated, remaining_tabs);
+
+        Ok(TaskSpaceFinishSummary {
+            space_id: rec.space_id,
+            name: rec.name,
+            keep_policy: if norm_keep.is_empty() {
+                "none".to_string()
+            } else {
+                norm_keep
+            },
+            plan,
+        })
     }
 
     pub fn set_native_backend_factory(&self, factory: Option<NativeBrowserBackendFactory>) {
@@ -2581,6 +3255,7 @@ impl BrowserSessionRegistry {
     pub fn unregister_backend(&self, session_id: &str) -> Option<Arc<BrowserAutomationSession>> {
         self.origin_approval_gate.cancel_for_session(session_id);
         self.tab_visibility.write().remove(session_id);
+        self.tab_origins.write().remove(session_id);
         let removed = self.sessions.write().remove(session_id);
         let mut active = self.active_session_id.write();
         if active.as_deref() == Some(session_id) {
@@ -3184,6 +3859,13 @@ pub fn redact_snapshot_for_observation(snapshot: &mut BrowserSnapshot) {
             snapshot.redacted_field_count = snapshot.redacted_field_count.saturating_add(1);
         } else if dlg != "[REDACTED]" && looks_like_secret_value(dlg) {
             *dlg = "[REDACTED]".to_string();
+            snapshot.redacted_field_count = snapshot.redacted_field_count.saturating_add(1);
+        }
+    }
+    if let Some(ref mut tree) = snapshot.compact_tree {
+        let (clean, rep) = redactor.redact_text(tree);
+        if rep.total_redactions > 0 {
+            *tree = clean;
             snapshot.redacted_field_count = snapshot.redacted_field_count.saturating_add(1);
         }
     }

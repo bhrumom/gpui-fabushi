@@ -77,6 +77,13 @@ pub enum BotBrowserError {
     #[error("locator not found: {0}")]
     LocatorNotFound(String),
 
+    #[error("Stale ref {ref_id} (snapshot rev {expected_rev} != {current_rev}); take a fresh snapshot")]
+    StaleRef {
+        ref_id: String,
+        expected_rev: u64,
+        current_rev: u64,
+    },
+
     #[error("unsupported backend operation: {0}")]
     Unsupported(String),
 
@@ -582,6 +589,52 @@ impl BrowserTransientEvent {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SnapshotScope {
+    #[default]
+    Viewport,
+    FullPage,
+    Subtree {
+        root_ref: String,
+    },
+}
+
+impl SnapshotScope {
+    pub fn is_viewport(&self) -> bool {
+        matches!(self, Self::Viewport)
+    }
+
+    pub fn from_str_loose(scope: Option<&str>, root_ref: Option<&str>) -> Self {
+        let normalized = scope
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match normalized.as_str() {
+            "full_page" | "fullpage" | "full" | "document" => Self::FullPage,
+            "subtree" => {
+                if let Some(root) = root_ref.map(str::trim).filter(|s| !s.is_empty()) {
+                    Self::Subtree {
+                        root_ref: root.to_string(),
+                    }
+                } else {
+                    Self::Viewport
+                }
+            }
+            "" | "viewport" | "only_within_viewport" => {
+                if let Some(root) = root_ref.map(str::trim).filter(|s| !s.is_empty()) {
+                    Self::Subtree {
+                        root_ref: root.to_string(),
+                    }
+                } else {
+                    Self::Viewport
+                }
+            }
+            _ => Self::Viewport,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct DomNodeSnapshot {
     pub ref_id: String,
@@ -615,6 +668,12 @@ pub struct DomNodeSnapshot {
     pub selected: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_node_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_locator: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -651,6 +710,14 @@ pub struct BrowserSnapshot {
     pub active_dialog: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub observer_seq: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub snapshot_rev: u64,
+    #[serde(default, skip_serializing_if = "SnapshotScope::is_viewport")]
+    pub scope: SnapshotScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_overflow_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_tree: Option<String>,
 }
 
 impl BrowserSnapshot {
@@ -1118,6 +1185,56 @@ impl SemanticLocator {
         }
     }
 
+    /// Pins a `ref_id`-based locator to an expected snapshot revision (`el_N@rev=R`) so stale
+    /// cross-snapshot references fail closed with [`BotBrowserError::StaleRef`].
+    pub fn with_expected_rev(mut self, rev: u64) -> Self {
+        if rev > 0 {
+            if let Some(ref raw) = self.ref_id {
+                let base = raw.split("@rev=").next().unwrap_or(raw).trim();
+                if !base.is_empty() {
+                    self.ref_id = Some(format!("{base}@rev={rev}"));
+                }
+            }
+        }
+        self
+    }
+
+    /// Parses a validated `stable_locator` string (`loc=css:...`, `loc=role:...`, `loc=href:...`)
+    /// into a [`SemanticLocator`].
+    pub fn from_stable_locator(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        let body = trimmed.strip_prefix("loc=").unwrap_or(trimmed).trim();
+        if let Some(css) = body.strip_prefix("css:") {
+            return Self::from_css(css.trim());
+        }
+        if let Some(href) = body.strip_prefix("href:") {
+            let escaped = escape_css_attr(href.trim());
+            return Self::from_css(format!(r#"a[href="{escaped}"]"#));
+        }
+        if let Some(role_spec) = body.strip_prefix("role:") {
+            let spec = role_spec.trim();
+            if let Some((role_part, rest)) = spec.split_once("[name=") {
+                let role = role_part.trim();
+                let name_raw = rest.trim().trim_end_matches(']').trim();
+                let unquoted = serde_json::from_str::<String>(name_raw)
+                    .unwrap_or_else(|_| name_raw.trim_matches('"').to_string());
+                if !role.is_empty() && !unquoted.is_empty() {
+                    return Self::by_role_and_text(role, unquoted);
+                }
+            }
+            if !spec.is_empty() {
+                return Self {
+                    role: Some(spec.to_string()),
+                    ..Default::default()
+                };
+            }
+        }
+        if body.starts_with('@') || body.starts_with("el_") {
+            return Self::by_ref_id(body);
+        }
+        Self::from_css(body)
+    }
+
     pub fn is_empty(&self) -> bool {
         [
             &self.ref_id,
@@ -1475,3 +1592,142 @@ pub struct StepTimingMetric {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
+
+/// 5-state post-fill verification outcome for non-secret text inputs.
+///
+/// Secret fields are NEVER read back from the DOM and skip value verification completely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillOutcome {
+    Exact,
+    Equivalent,
+    Transformed,
+    Appended,
+    Unchanged,
+}
+
+impl FillOutcome {
+    /// Returns `true` when the fill produced an accepted change (`Exact`, `Equivalent`, or
+    /// `Transformed`); returns `false` for `Appended` or `Unchanged` so the caller may perform
+    /// one real-pointer activation retry without double-typing formatted values.
+    pub const fn is_accepted(self) -> bool {
+        matches!(self, Self::Exact | Self::Equivalent | Self::Transformed)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Equivalent => "equivalent",
+            Self::Transformed => "transformed",
+            Self::Appended => "appended",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+fn normalize_fill_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\u{200B}', "")
+}
+
+fn fold_fullwidth_digits(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\u{FF10}'..='\u{FF19}' => char::from(b'0' + ((c as u32 - 0xFF10) as u8)),
+            other => other,
+        })
+        .collect()
+}
+
+fn extract_ascii_digits(raw: &str) -> String {
+    fold_fullwidth_digits(raw)
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect()
+}
+
+/// Classifies the observed DOM value of a non-secret input/editor after a fill attempt.
+pub fn classify_fill_outcome(
+    before_value: &str,
+    expected_value: &str,
+    actual_value: &str,
+    clear_first: bool,
+    input_type: &str,
+) -> FillOutcome {
+    let before = normalize_fill_text(before_value);
+    let expected = normalize_fill_text(expected_value);
+    let actual = normalize_fill_text(actual_value);
+
+    if clear_first {
+        if actual == expected {
+            return FillOutcome::Exact;
+        }
+    } else if actual.contains(expected.as_str()) {
+        return FillOutcome::Exact;
+    }
+
+    if input_type.eq_ignore_ascii_case("number")
+        && !expected.trim().is_empty()
+        && !actual.trim().is_empty()
+    {
+        if let (Ok(exp_num), Ok(act_num)) = (
+            fold_fullwidth_digits(expected.trim()).parse::<f64>(),
+            fold_fullwidth_digits(actual.trim()).parse::<f64>(),
+        ) {
+            if exp_num.is_finite() && act_num.is_finite() && exp_num == act_num {
+                return FillOutcome::Equivalent;
+            }
+        }
+    }
+
+    let expected_folded = fold_fullwidth_digits(&expected);
+    let integer_expected = expected_folded.trim();
+    if !integer_expected.is_empty() && integer_expected.bytes().all(|b| b.is_ascii_digit()) {
+        let actual_digits = extract_ascii_digits(&actual);
+        if actual_digits == integer_expected {
+            return FillOutcome::Equivalent;
+        }
+        let before_digits = extract_ascii_digits(&before);
+        if clear_first
+            && !before_digits.is_empty()
+            && actual_digits == format!("{before_digits}{integer_expected}")
+        {
+            return FillOutcome::Appended;
+        }
+    }
+
+    if clear_first && !before.is_empty() && actual == format!("{before}{expected}") {
+        return FillOutcome::Appended;
+    }
+
+    if actual == before {
+        FillOutcome::Unchanged
+    } else {
+        FillOutcome::Transformed
+    }
+}
+
+/// Result of attempting `Page.stopLoading` + `Page.getFrameTree` responsiveness probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavigationRecoveryReport {
+    pub committed: bool,
+    pub stopped: bool,
+    pub current_url: String,
+}
+
+/// Sanitized, bounded response from an in-page policy-guarded [`BrowserSessionBackend::page_fetch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageFetchResponse {
+    pub status: u16,
+    pub ok: bool,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub headers: std::collections::HashMap<String, String>,
+    pub body: String,
+    #[serde(default)]
+    pub truncated: bool,
+}
+

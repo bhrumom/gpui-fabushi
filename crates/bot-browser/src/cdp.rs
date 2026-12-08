@@ -119,14 +119,14 @@ const SENSITIVE_FIELD_MARKERS: &[&str] = &[
     "ct0",
 ];
 
-/// Strictly enforces `browser_policy::check_cdp(method, params, true)` (the exact 22-method
+/// Strictly enforces `browser_policy::check_cdp(method, params, true)` (the canonical 28-method
 /// DevTools allow-list) across all raw/guarded CDP entrypoints (`WsCdpTransport::send_command`,
 /// `CefEngineCdpTransport::send_command`, `CdpBridge::send_cdp_raw`, `CdpBridge::send_guarded_command`).
 ///
 /// Unconditionally blocks:
 /// - `DOM.setFileInputFiles` (only reachable through the sandbox-bound upload channel)
 /// - Browser extension origins in any URL/origin parameter
-/// - Any method outside `browser_policy::check_cdp`'s 22-method allow-list (including
+/// - Any method outside `browser_policy::check_cdp`'s 28-method allow-list (including
 ///   `Network.getCookies`, `Storage.getCookies`, `Network.setCookies`, `Network.setExtraHTTPHeaders`,
 ///   `Page.navigate`, `Page.reload`, `Browser.close`, `Browser.setDownloadBehavior`, `Debugger.*`, etc.)
 /// - `pierce: true`, `userGesture: true`, explicit execution contexts, middle-click paste, and
@@ -391,6 +391,17 @@ pub trait CdpTransport: Send + Sync {
     fn is_pinned_or_user_active(&self, _idle_ttl: Duration) -> bool {
         false
     }
+
+    /// Returns the number of currently in-flight network requests tracked from host CDP events
+    /// (excluding WebSocket/EventSource/Media/Ping/Prefetch and stale >10s requests).
+    fn inflight_network_count(&self) -> usize {
+        0
+    }
+
+    /// Returns the epoch-ms timestamp of the latest host-observed network activity (`0` if none).
+    fn last_network_activity_ms(&self) -> i64 {
+        0
+    }
 }
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -406,10 +417,85 @@ struct ResolvedWsTarget {
 }
 
 const MAX_HOST_OBSERVER_EVENTS: usize = 64;
+const STALE_INFLIGHT_REQUEST_MS: i64 = 10_000;
+
+/// Returns `true` for long-lived or background resource types excluded from in-flight network
+/// settlement counts (`WebSocket`, `EventSource`, `Media`, `Ping`, `Prefetch`).
+pub fn is_excluded_inflight_resource_type(resource_type: Option<&str>) -> bool {
+    let Some(raw) = resource_type.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "websocket" | "eventsource" | "media" | "ping" | "prefetch"
+    )
+}
+
+/// Host-side CDP network in-flight tracker (`Network.requestWillBeSent` / `loadingFinished` /
+/// `loadingFailed`), excluding long-lived streaming/media/prefetch requests and auto-pruning
+/// entries older than 10 seconds so stuck analytics beacons never block idle detection.
+#[derive(Debug, Clone, Default)]
+pub struct NetworkInflightTracker {
+    inflight: HashMap<String, i64>,
+    last_activity_ms: i64,
+}
+
+impl NetworkInflightTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn ingest_cdp_event_at(&mut self, method: &str, params: &Value, now_ms: i64) {
+        let request_id = params
+            .get("requestId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match method {
+            "Network.requestWillBeSent" => {
+                let resource_type = params.get("type").and_then(Value::as_str);
+                if let Some(req_id) = request_id {
+                    if !is_excluded_inflight_resource_type(resource_type) {
+                        self.prune_stale_at(now_ms);
+                        self.inflight.insert(req_id.to_string(), now_ms);
+                        self.last_activity_ms = self.last_activity_ms.max(now_ms);
+                    }
+                }
+            }
+            "Network.loadingFinished" | "Network.loadingFailed" => {
+                if let Some(req_id) = request_id {
+                    self.inflight.remove(req_id);
+                }
+                self.prune_stale_at(now_ms);
+                self.last_activity_ms = self.last_activity_ms.max(now_ms);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn prune_stale_at(&mut self, now_ms: i64) {
+        self.inflight
+            .retain(|_, started_ms| now_ms.saturating_sub(*started_ms) <= STALE_INFLIGHT_REQUEST_MS);
+    }
+
+    pub fn inflight_count_at(&mut self, now_ms: i64) -> usize {
+        self.prune_stale_at(now_ms);
+        self.inflight.len()
+    }
+
+    pub fn inflight_count(&mut self) -> usize {
+        self.inflight_count_at(chrono::Utc::now().timestamp_millis())
+    }
+
+    pub fn last_activity_ms(&self) -> i64 {
+        self.last_activity_ms
+    }
+}
 
 struct HostCdpObserverBuffer {
     next_seq: u64,
     events: VecDeque<BrowserTransientEvent>,
+    network_inflight: NetworkInflightTracker,
 }
 
 impl HostCdpObserverBuffer {
@@ -417,7 +503,16 @@ impl HostCdpObserverBuffer {
         Self {
             next_seq: 0,
             events: VecDeque::new(),
+            network_inflight: NetworkInflightTracker::new(),
         }
+    }
+
+    fn inflight_network_count(&mut self) -> usize {
+        self.network_inflight.inflight_count()
+    }
+
+    fn last_network_activity_ms(&self) -> i64 {
+        self.network_inflight.last_activity_ms()
     }
 
     fn push(&mut self, kind: &str, level: &str, raw_text: &str, source: &str) {
@@ -452,6 +547,9 @@ impl HostCdpObserverBuffer {
             return;
         };
         let params = msg.get("params").unwrap_or(&Value::Null);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.network_inflight
+            .ingest_cdp_event_at(method, params, now_ms);
         match method {
             "Network.loadingFailed" => {
                 if params.get("canceled").and_then(Value::as_bool) == Some(true) {
@@ -1223,6 +1321,14 @@ impl CdpTransport for WsCdpTransport {
         self.observer_events.lock().events_since(since_seq, limit)
     }
 
+    fn inflight_network_count(&self) -> usize {
+        self.observer_events.lock().inflight_network_count()
+    }
+
+    fn last_network_activity_ms(&self) -> i64 {
+        self.observer_events.lock().last_network_activity_ms()
+    }
+
     async fn host_get_cookies(&self) -> Result<Vec<Value>, BotBrowserError> {
         let res = match self.send_raw_internal("Network.getCookies", json!({})).await {
             Ok(v) => v,
@@ -1785,6 +1891,138 @@ impl CdpBridge {
         self.transport.host_observer_events_since(since_seq, limit)
     }
 
+    /// Returns the number of currently in-flight network requests tracked by the host transport.
+    pub fn inflight_network_count(&self) -> usize {
+        self.transport.inflight_network_count()
+    }
+
+    /// Returns the Unix epoch millisecond timestamp of the latest host-tracked network event.
+    pub fn last_network_activity_ms(&self) -> i64 {
+        self.transport.last_network_activity_ms()
+    }
+
+    /// Accepts or dismisses a page-authored JavaScript dialog (`alert`, `confirm`, `prompt`) via
+    /// allowlisted `Page.handleJavaScriptDialog`.
+    pub async fn handle_js_dialog(
+        &self,
+        accept: bool,
+        prompt_text: Option<&str>,
+    ) -> Result<Value, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        let mut params = json!({ "accept": accept });
+        if let (Some(text), Some(map)) = (prompt_text, params.as_object_mut()) {
+            map.insert("promptText".to_string(), Value::String(text.to_string()));
+        }
+        self.transport
+            .send_command("Page.handleJavaScriptDialog", params)
+            .await
+    }
+
+    /// Dispatches a smooth multi-step mouse drag from `(from_x, from_y)` to `(to_x, to_y)` using
+    /// allowlisted `Input.dispatchMouseEvent` calls.
+    pub async fn drag_coords(
+        &self,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+    ) -> Result<(), BotBrowserError> {
+        validate_finite_coords(from_x, from_y, "drag_coords.from")?;
+        validate_finite_coords(to_x, to_y, "drag_coords.to")?;
+        let _guard = self.acquire_public_guard()?;
+        self.transport
+            .send_command(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": from_x, "y": from_y, "button": "none", "buttons": 0 }),
+            )
+            .await?;
+        self.transport
+            .send_command(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mousePressed", "x": from_x, "y": from_y, "button": "left", "buttons": 1, "clickCount": 1 }),
+            )
+            .await?;
+        let steps: usize = 6;
+        for step in 1..=steps {
+            let t = (step as f64) / (steps as f64);
+            let x = from_x + (to_x - from_x) * t;
+            let y = from_y + (to_y - from_y) * t;
+            self.transport
+                .send_command(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1 }),
+                )
+                .await?;
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+        self.transport
+            .send_command(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseReleased", "x": to_x, "y": to_y, "button": "left", "buttons": 0, "clickCount": 1 }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Sends `Page.stopLoading` and immediately probes `Page.getFrameTree` to distinguish a
+    /// stopped pending navigation from an unresponsive renderer.
+    pub async fn stop_loading_and_probe(
+        &self,
+        previous_url: Option<&str>,
+    ) -> Result<crate::types::NavigationRecoveryReport, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(1),
+            self.transport.send_command("Page.stopLoading", json!({})),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok());
+
+        let probe_res = tokio::time::timeout(
+            Duration::from_millis(500),
+            self.transport.send_command("Page.getFrameTree", json!({})),
+        )
+        .await;
+        let current_url = match probe_res {
+            Ok(Ok(ft)) => extract_frame_tree_url(&ft).unwrap_or_default(),
+            Ok(Err(_)) | Err(_) => {
+                if self.transport.is_real_browser_transport() {
+                    return Err(BotBrowserError::Cdp(
+                        "Page remained unresponsive to Page.getFrameTree after Page.stopLoading"
+                            .to_string(),
+                    ));
+                }
+                self.authoritative_main_frame_url_internal()
+                    .await
+                    .unwrap_or_default()
+            }
+        };
+        let committed = match previous_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(prev) => !current_url.is_empty() && current_url != prev,
+            None => !current_url.is_empty() && !current_url.eq_ignore_ascii_case("about:blank"),
+        };
+        Ok(crate::types::NavigationRecoveryReport {
+            committed,
+            stopped,
+            current_url,
+        })
+    }
+
+    /// Safety guard enabling/disabling `Page.setInterceptFileChooserDialog` (`{ enabled: bool }`)
+    /// so unexpected native OS file dialogs never stall autonomous tabs.
+    pub async fn intercept_unexpected_file_chooser(
+        &self,
+        enabled: bool,
+    ) -> Result<Value, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        self.transport
+            .send_command(
+                "Page.setInterceptFileChooserDialog",
+                json!({ "enabled": enabled }),
+            )
+            .await
+    }
+
     pub async fn send_cdp_raw(
         &self,
         method: &str,
@@ -2118,17 +2356,52 @@ impl CdpBridge {
     }
 
     pub async fn capture_screenshot_png(&self, full_page: bool) -> Result<Vec<u8>, BotBrowserError> {
+        self.capture_screenshot_png_with_scale(full_page, true)
+            .await
+    }
+
+    /// Captures a PNG screenshot, automatically scaling to 1:1 CSS pixels (`clip.scale = 1 / dpr`)
+    /// on HiDPI real browser transports when `css_pixel_scale` is `true` so Vision LLMs get
+    /// coordinates directly matching CSS pixels (with safe fallback if metrics evaluation fails
+    /// or on mock transports).
+    pub async fn capture_screenshot_png_with_scale(
+        &self,
+        full_page: bool,
+        css_pixel_scale: bool,
+    ) -> Result<Vec<u8>, BotBrowserError> {
         let _guard = self.acquire_public_guard()?;
+        let mut params = json!({
+            "format": "png",
+            "fromSurface": true,
+            "captureBeyondViewport": full_page
+        });
+
+        if css_pixel_scale && self.transport.is_real_browser_transport() {
+            let metrics_expr = "(() => ({ dpr: Number(window.devicePixelRatio || 1), width: Number(window.innerWidth || 0), height: Number(window.innerHeight || 0), scroll_x: Number(window.scrollX || window.pageXOffset || 0), scroll_y: Number(window.scrollY || window.pageYOffset || 0), page_width: Number((document.documentElement && document.documentElement.scrollWidth) || 0), page_height: Number((document.documentElement && document.documentElement.scrollHeight) || 0) }))()";
+            if let Ok(Ok(eval_res)) = tokio::time::timeout(
+                Duration::from_millis(800),
+                self.transport.send_command(
+                    "Runtime.evaluate",
+                    json!({ "expression": metrics_expr, "returnByValue": true }),
+                ),
+            )
+            .await
+            {
+                if let Ok(metrics) =
+                    parse_eval_json::<ScreenshotViewportMetrics>(&eval_res, "screenshot_metrics")
+                {
+                    if let Some(clip) = compute_css_pixel_screenshot_clip(&metrics, full_page) {
+                        if let Some(map) = params.as_object_mut() {
+                            map.insert("clip".to_string(), clip);
+                        }
+                    }
+                }
+            }
+        }
+
         let res = self
             .transport
-            .send_command(
-                "Page.captureScreenshot",
-                json!({
-                    "format": "png",
-                    "fromSurface": true,
-                    "captureBeyondViewport": full_page
-                }),
-            )
+            .send_command("Page.captureScreenshot", params)
             .await?;
         decode_screenshot_png(&res)
     }
@@ -2145,8 +2418,36 @@ impl CdpBridge {
         &self,
         root_selector: Option<&str>,
     ) -> Result<BrowserSnapshot, BotBrowserError> {
+        let opts = crate::snapshot_v2::SnapshotCaptureOptions {
+            scope: crate::types::SnapshotScope::Viewport,
+            root_selector: root_selector.map(ToString::to_string),
+            include_stable_locators: true,
+            include_compact_tree: true,
+            include_ax_tree: self.transport.is_real_browser_transport(),
+        };
+        self.capture_redacted_snapshot_with_options(&opts).await
+    }
+
+    /// Captures a Snapshot v2 combining DOM extraction, isolated-world transient events,
+    /// browser-process authoritative URL/origin, optional Hybrid `Accessibility.getFullAXTree`
+    /// fusion (capturing cross-origin OOPIF & closed shadow nodes while preserving strict
+    /// sensitive-field redaction), validated unique `stable_locator` hints, compacted semantic
+    /// tree, and trailing viewport overflow fold hints.
+    pub async fn capture_redacted_snapshot_with_options(
+        &self,
+        opts: &crate::snapshot_v2::SnapshotCaptureOptions,
+    ) -> Result<BrowserSnapshot, BotBrowserError> {
         let _guard = self.acquire_public_guard()?;
-        let script = build_capture_snapshot_js(root_selector)?;
+        let root_ref = match &opts.scope {
+            crate::types::SnapshotScope::Subtree { root_ref } => Some(root_ref.as_str()),
+            _ => None,
+        };
+        let viewport_only = matches!(opts.scope, crate::types::SnapshotScope::Viewport);
+        let script = build_capture_snapshot_js_with_options(
+            opts.root_selector.as_deref(),
+            root_ref,
+            viewport_only,
+        )?;
 
         let res = self
             .transport
@@ -2199,9 +2500,28 @@ impl CdpBridge {
             }
         }
 
-        // Overlay browser-process authoritative main-frame URL/origin when available so spoofed
-        // main-world JS cannot forge `snapshot.url` or `snapshot.origin`.
-        if let Ok(auth_url) = self.authoritative_main_frame_url_internal().await {
+        // Overlay browser-process authoritative main-frame URL/origin and capture main frame_id.
+        let mut default_frame_id: Option<String> = None;
+        if let Ok(frame_tree) = self
+            .transport
+            .send_command("Page.getFrameTree", json!({}))
+            .await
+        {
+            if let Some(idx) = extract_frame_tree_index(&frame_tree) {
+                if !idx.main_frame_id.is_empty() {
+                    default_frame_id = Some(idx.main_frame_id);
+                }
+                let trimmed = idx.main_frame_url.trim();
+                if !trimmed.is_empty() {
+                    raw.url = trimmed.to_string();
+                    if trimmed.eq_ignore_ascii_case("about:blank") {
+                        raw.origin = "about:blank".to_string();
+                    } else if let Ok(norm) = NormalizedOrigin::parse(trimmed) {
+                        raw.origin = norm.as_str().to_string();
+                    }
+                }
+            }
+        } else if let Ok(auth_url) = self.authoritative_main_frame_url_internal().await {
             let trimmed = auth_url.trim();
             if !trimmed.is_empty() {
                 raw.url = trimmed.to_string();
@@ -2213,7 +2533,49 @@ impl CdpBridge {
             }
         }
 
-        Ok(sanitize_snapshot(raw))
+        let scroll_metrics = crate::snapshot_v2::ViewportScrollMetrics {
+            viewport_height: raw
+                .viewport
+                .as_ref()
+                .map_or(0.0, |v| v.height),
+            scroll_y: raw.scroll_y,
+            page_height: raw.page_height,
+        };
+
+        let mut snapshot = sanitize_snapshot(raw);
+        snapshot.scope = opts.scope.clone();
+        if snapshot.snapshot_rev == 0 {
+            snapshot.snapshot_rev = 1;
+        }
+        if matches!(opts.scope, crate::types::SnapshotScope::Viewport) {
+            snapshot.viewport_overflow_hint =
+                crate::snapshot_v2::format_viewport_overflow_hint(&scroll_metrics);
+        }
+
+        let ax_nodes = if opts.include_ax_tree {
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                self.transport
+                    .send_command("Accessibility.getFullAXTree", json!({})),
+            )
+            .await
+            {
+                Ok(Ok(ax_res)) => crate::snapshot_v2::parse_cdp_ax_tree(&ax_res),
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
+        crate::snapshot_v2::fuse_ax_tree_with_snapshot(
+            &mut snapshot,
+            &ax_nodes,
+            default_frame_id.as_deref(),
+            opts.include_stable_locators,
+            opts.include_compact_tree,
+        );
+
+        Ok(snapshot)
     }
 
     pub async fn atomic_fill_and_submit(
@@ -3263,22 +3625,121 @@ fn default_true() -> bool {
     true
 }
 
+/// Viewport and scroll metrics read from the active document before capturing a 1:1 CSS-pixel
+/// screenshot on HiDPI displays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScreenshotViewportMetrics {
+    #[serde(default = "default_dpr")]
+    pub dpr: f64,
+    #[serde(default)]
+    pub width: f64,
+    #[serde(default)]
+    pub height: f64,
+    #[serde(default)]
+    pub scroll_x: f64,
+    #[serde(default)]
+    pub scroll_y: f64,
+    #[serde(default)]
+    pub page_width: f64,
+    #[serde(default)]
+    pub page_height: f64,
+}
+
+/// Computes the CDP `Page.captureScreenshot` `clip` object with `scale: 1.0 / dpr` when
+/// `dpr > 0.0 && (dpr - 1.0).abs() > 0.01`, yielding 1:1 CSS-pixel coordinates for Vision LLMs.
+/// Returns `None` on standard 1x displays or invalid/zero viewport bounds.
+pub fn compute_css_pixel_screenshot_clip(
+    metrics: &ScreenshotViewportMetrics,
+    full_page: bool,
+) -> Option<Value> {
+    if !metrics.dpr.is_finite() || metrics.dpr <= 0.0 || (metrics.dpr - 1.0).abs() <= 0.01 {
+        return None;
+    }
+    let width = if full_page {
+        metrics.page_width
+    } else {
+        metrics.width
+    };
+    let height = if full_page {
+        metrics.page_height
+    } else {
+        metrics.height
+    };
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let x = if full_page {
+        0.0
+    } else if metrics.scroll_x.is_finite() {
+        metrics.scroll_x.max(0.0)
+    } else {
+        0.0
+    };
+    let y = if full_page {
+        0.0
+    } else if metrics.scroll_y.is_finite() {
+        metrics.scroll_y.max(0.0)
+    } else {
+        0.0
+    };
+    Some(json!({
+        "x": x,
+        "y": y,
+        "width": width,
+        "height": height,
+        "scale": 1.0 / metrics.dpr
+    }))
+}
+
 pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, BotBrowserError> {
+    build_capture_snapshot_js_with_options(root_selector, None, false)
+}
+
+pub fn build_capture_snapshot_js_with_options(
+    root_selector: Option<&str>,
+    root_ref: Option<&str>,
+    viewport_only: bool,
+) -> Result<String, BotBrowserError> {
     let root_json = match root_selector {
         Some(sel) => serde_json::to_string(sel)
             .map_err(|e| BotBrowserError::Cdp(format!("invalid root selector: {e}")))?,
         None => "null".to_string(),
     };
+    let root_ref_json = match root_ref {
+        Some(r) => serde_json::to_string(r)
+            .map_err(|e| BotBrowserError::Cdp(format!("invalid root ref: {e}")))?,
+        None => "null".to_string(),
+    };
+    let viewport_only_flag = if viewport_only { "true" } else { "false" };
 
     let script_template = r####"(() => {
   const rootSel = __ROOT_SEL__;
-  const root = rootSel ? document.querySelector(rootSel) : (document.body || document.documentElement);
+  const rootRef = __ROOT_REF__;
+  const viewportOnly = __VIEWPORT_ONLY__;
+  function normalizeSnapRef(raw) {
+    const base = String(raw || "").split("@rev=")[0].trim().replace(/^@/, "");
+    if (/^el_\d+$/.test(base)) return base;
+    const m = /^e(\d+)$/i.exec(base);
+    if (m) return "el_" + m[1];
+    if (/^\d+$/.test(base)) return "el_" + base;
+    return base;
+  }
+  let root = null;
+  if (rootRef && window.__fabushiSnapshot && window.__fabushiSnapshot.refs) {
+    const entry = window.__fabushiSnapshot.refs.get(String(rootRef)) || window.__fabushiSnapshot.refs.get(normalizeSnapRef(rootRef));
+    if (entry && entry.el && entry.el.isConnected) root = entry.el;
+  }
+  if (!root) {
+    root = rootSel ? document.querySelector(rootSel) : (document.body || document.documentElement);
+  }
   const pageUrl = String(window.location.href || "");
   const pageOrigin = String(window.location.origin || "");
   const title = String(document.title || "");
   const vw = Number(window.innerWidth || document.documentElement.clientWidth || 0);
   const vh = Number(window.innerHeight || document.documentElement.clientHeight || 0);
   const dpr = Number(window.devicePixelRatio || 1);
+  const scrollY = Number(window.scrollY || window.pageYOffset || 0);
+  const pageHeight = Number((document.documentElement && document.documentElement.scrollHeight) || (document.body && document.body.scrollHeight) || 0);
 
   const CONTAINER_ROLES = new Set([
     "menu", "menubar", "listbox", "dialog", "alertdialog", "region", "group", "list",
@@ -3726,9 +4187,11 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
   }
 
   collected.sort((a, b) => (a.tier - b.tier) || (a.order - b.order));
-  const selectedItems = collected.slice(0, 220);
+  const filteredItems = viewportOnly ? collected.filter((item) => item.inVp || item.inOv) : collected;
+  const selectedItems = (filteredItems.length > 0 ? filteredItems : collected).slice(0, 220);
 
   const prevRev = (window.__fabushiSnapshot && Number(window.__fabushiSnapshot.rev)) || 0;
+  const nextRev = prevRev + 1;
   const refMap = new Map();
   let redactedCount = 0;
   const leakedStrings = [];
@@ -3761,6 +4224,13 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
     if (tag === "select" && !sensitive && el.options) {
       options = Array.from(el.options).slice(0, 24).map((o) => String(o.textContent || o.label || o.value || "").replace(/\s+/g, " ").trim()).filter(Boolean);
     }
+    let hrefHint = null;
+    if (tag === "a" && !sensitive) {
+      const rawHref = String(el.getAttribute("href") || "").trim();
+      if (rawHref && !rawHref.startsWith("javascript:") && rawHref.length <= 180) {
+        hrefHint = "loc=href:" + rawHref;
+      }
+    }
 
     return {
       ref_id: refId,
@@ -3785,12 +4255,13 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
       readonly,
       expanded,
       selected,
-      options
+      options,
+      stable_locator: hrefHint
     };
   });
 
   try {
-    window.__fabushiSnapshot = { rev: prevRev + 1, refs: refMap };
+    window.__fabushiSnapshot = { rev: nextRev, refs: refMap };
   } catch (_) {}
 
   if (leakedStrings.length > 0 && textExcerpt) {
@@ -3815,10 +4286,16 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
     },
     transient_events,
     inline_errors,
-    observer_seq
+    observer_seq,
+    snapshot_rev: nextRev,
+    scroll_y: scrollY,
+    page_height: pageHeight
   });
 })()"####;
-    Ok(script_template.replace("__ROOT_SEL__", &root_json))
+    Ok(script_template
+        .replace("__ROOT_SEL__", &root_json)
+        .replace("__ROOT_REF__", &root_ref_json)
+        .replace("__VIEWPORT_ONLY__", viewport_only_flag))
 }
 
 #[derive(Deserialize)]
@@ -3845,6 +4322,12 @@ struct RawBrowserSnapshot {
     active_dialog: Option<String>,
     #[serde(default)]
     observer_seq: u64,
+    #[serde(default)]
+    snapshot_rev: u64,
+    #[serde(default)]
+    scroll_y: f64,
+    #[serde(default)]
+    page_height: f64,
 }
 
 #[derive(Deserialize)]
@@ -3892,6 +4375,12 @@ struct RawDomNodeSnapshot {
     selected: Option<bool>,
     #[serde(default)]
     options: Vec<String>,
+    #[serde(default)]
+    backend_node_id: Option<i64>,
+    #[serde(default)]
+    frame_id: Option<String>,
+    #[serde(default)]
+    stable_locator: Option<String>,
 }
 
 fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
@@ -3957,6 +4446,19 @@ fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
             expanded: node.expanded,
             selected: node.selected,
             options: if sensitive { Vec::new() } else { node.options },
+            backend_node_id: node.backend_node_id,
+            frame_id: node.frame_id,
+            stable_locator: if sensitive {
+                None
+            } else {
+                node.stable_locator.map(|loc| {
+                    if let Some(href) = loc.strip_prefix("loc=href:") {
+                        format!("loc=href:{}", crate::host_facts::redact_sensitive_url(href))
+                    } else {
+                        loc
+                    }
+                })
+            },
         });
     }
 
@@ -3995,6 +4497,10 @@ fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
         inline_errors,
         active_dialog: raw.active_dialog,
         observer_seq: raw.observer_seq,
+        snapshot_rev: raw.snapshot_rev,
+        scope: crate::types::SnapshotScope::Viewport,
+        viewport_overflow_hint: None,
+        compact_tree: None,
     }
 }
 

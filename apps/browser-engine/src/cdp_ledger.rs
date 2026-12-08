@@ -97,7 +97,7 @@ pub(crate) fn handle_typed_cdp_call(
     let reply = |ok: bool, result: Value| {
         let _ = out_tx.send(EngineMsg::CdpResponse { tab_id, request_id, ok, result });
     };
-    if method == "Page.handleJavaScriptDialog" && (t.prompts.has_leave_dialog() || t.prompts.is_covered()) {
+    if method == "Page.handleJavaScriptDialog" && !t.prompts.can_agent_handle_js_dialog() {
         return reply(
             false,
             json!({ "message": "The user is answering a prompt over this page. Wait for them, or use another tab." }),
@@ -186,7 +186,13 @@ pub(crate) fn handle_typed_cdp_call(
             return reply(true, json!({}));
         }
         Ok(Dispatch::ReEnable) => {
-            let disable = t.cdp_ledger.lock().unwrap().runtime_disable(session_id.as_deref());
+            let disable = {
+                let mut ledger = t.cdp_ledger.lock().unwrap();
+                let msg = ledger.runtime_disable(session_id.as_deref());
+                // The caller's own `Runtime.enable` is sent immediately below.
+                ledger.mark_runtime_enabled(session_id.as_deref());
+                msg
+            };
             t.host.send_dev_tools_message(Some(disable.as_bytes()));
             for binding in [
                 Some(t.passkeys.binding_msg(session_id.as_deref())),
@@ -203,6 +209,10 @@ pub(crate) fn handle_typed_cdp_call(
         }
         Ok(Dispatch::Send(post)) => post,
     };
+    if method == "Page.handleJavaScriptDialog" && t.prompts.has_agent_js_dialog() {
+        resolve_agent_js_dialog(tab_id, request_id, t, &params, out_tx);
+        return;
+    }
     let started_trace = method == "Tracing.start";
     if started_trace {
         if let Err(owner) = prompt_shared.try_claim_trace(tab_id) {
@@ -227,17 +237,94 @@ pub(crate) fn handle_typed_cdp_call(
         },
     );
     let mut payload = json!({ "id": msg_id, "method": method, "params": params });
-    if let Some(sid) = session_id {
-        payload["sessionId"] = Value::String(sid);
+    if let Some(ref sid) = session_id {
+        payload["sessionId"] = Value::String(sid.clone());
     }
     let raw = payload.to_string();
     if t.host.send_dev_tools_message(Some(raw.as_bytes())) != 1 {
+        if method == "Runtime.enable" {
+            t.cdp_ledger.lock().unwrap().mark_runtime_disabled(session_id.as_deref());
+        }
         if started_trace {
             t.prompts.trace_pid.store(0, Ordering::Release);
             prompt_shared.release_trace(tab_id);
         }
         t.cdp_id_map.lock().unwrap().remove(&msg_id);
         reply(false, json!({ "message": "send_dev_tools_message rejected" }));
+    }
+}
+
+/// Validates CDP `Page.handleJavaScriptDialog` arguments (`accept: bool`, optional `promptText: string`).
+pub(crate) fn parse_handle_js_dialog_params(params: &Value) -> Result<(bool, Option<String>), String> {
+    let Some(accept) = params.get("accept").and_then(Value::as_bool) else {
+        return Err("DevTools method 'Page.handleJavaScriptDialog' requires boolean 'accept'.".into());
+    };
+    let prompt_text = match params.get("promptText") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(
+                "DevTools method 'Page.handleJavaScriptDialog' requires 'promptText' to be a string."
+                    .into(),
+            );
+        }
+    };
+    Ok((accept, prompt_text))
+}
+
+/// Resolves the oldest held agent-controlled page JS dialog in `t.prompts` without flipping
+/// `agent_driven` or `user_reclaimed`, replying with a standard CDP `CdpResponse`.
+pub(crate) fn resolve_agent_js_dialog(
+    tab_id: u64,
+    request_id: u64,
+    t: &crate::engine::ManagedTab,
+    params: &Value,
+    out_tx: &crate::output::Output,
+) {
+    use serde_json::json;
+    let (accept, prompt_text) = match parse_handle_js_dialog_params(params) {
+        Ok(v) => v,
+        Err(msg) => {
+            let _ = out_tx.send(EngineMsg::CdpResponse {
+                tab_id,
+                request_id,
+                ok: false,
+                result: json!({ "message": msg }),
+            });
+            return;
+        }
+    };
+    match t
+        .prompts
+        .answer_agent_js_dialog(accept, prompt_text.as_deref())
+    {
+        Some(dialog) => {
+            let _ = out_tx.send(EngineMsg::PageDiagnostic {
+                tab_id,
+                level: "info".into(),
+                event: "js dialog handled by agent".into(),
+                fields: json!({
+                    "id": dialog.id,
+                    "kind": format!("{:?}", dialog.kind).to_ascii_lowercase(),
+                    "accept": accept,
+                    "origin": crate::diagnostics::log_origin(&dialog.origin),
+                }),
+            });
+            let _ = out_tx.send(EngineMsg::CdpResponse {
+                tab_id,
+                request_id,
+                ok: true,
+                result: json!({}),
+            });
+        }
+        None => {
+            let _ = out_tx.send(EngineMsg::CdpResponse {
+                tab_id,
+                request_id,
+                ok: false,
+                result: json!({ "message": "No JavaScript dialog is currently open." }),
+            });
+        }
     }
 }
 
@@ -870,6 +957,16 @@ wrap_dev_tools_message_observer! {
                 &self.out_tx,
             );
             obs.send.extend(pk_send);
+            if pk_consumed && self.passkeys.host_bridge() {
+                if let Some(enable_msg) = self
+                    .cdp_ledger
+                    .lock()
+                    .unwrap()
+                    .enable_runtime_for_gate(session_id.as_deref())
+                {
+                    obs.send.push(enable_msg);
+                }
+            }
             let mg = self.media_gate.observe_event(&method, &params, session_id.as_deref());
             let mg_consumed = mg.consumed;
             if let Some(audible) = mg.snap_audible_changed {
@@ -889,7 +986,12 @@ wrap_dev_tools_message_observer! {
                 });
             }
             if let Some(ask) = mg.ask
-                && let Some(deny) = self.hold_media_ask(browser.as_deref(), ask)
+                && let Some(deny) = self.hold_media_ask(
+                    browser.as_deref(),
+                    ask,
+                    session_id.as_deref(),
+                    &mut obs.send,
+                )
             {
                 obs.send.push(deny);
             }
@@ -947,12 +1049,28 @@ wrap_dev_tools_message_observer! {
                 Some(crate::notification_gate::NotificationEffect::Close { notif_id }) => {
                     let _ = self.out_tx.send(EngineMsg::ExtensionNotificationClear { ext_id: format!("page:{}", self.tab_id), notif_id });
                 }
-                None => {}
+                None => {
+                    if ng_consumed
+                        && let Some(enable_msg) = self
+                            .cdp_ledger
+                            .lock()
+                            .unwrap()
+                            .enable_runtime_for_gate(session_id.as_deref())
+                    {
+                        obs.send.push(enable_msg);
+                    }
+                }
             }
             let (cb_consumed, cb_sync, cb_ask) = self.clipboard_gate.observe_event(&method, &params, session_id.as_deref());
             obs.send.extend(cb_sync);
             if let Some(ask) = cb_ask {
-                obs.send.push(self.answer_clipboard_ask(browser.as_deref(), ask));
+                let reply_msg = self.answer_clipboard_ask(
+                    browser.as_deref(),
+                    ask,
+                    session_id.as_deref(),
+                    &mut obs.send,
+                );
+                obs.send.push(reply_msg);
             }
             self.send_all(browser.as_deref(), obs.send);
             if pk_consumed || mg_consumed || ng_consumed || cb_consumed || !app_attached {
@@ -1043,7 +1161,13 @@ impl TabCdpObserver {
     /// Holds a gated `getUserMedia` for the bar, or returns the deny answer to send at once: a
     /// preview tab, prompts off, an unknown or insecure context, or an embedded frame of another
     /// origin (the same rules as `TabPermissionHandler::on_request_media_access_permission`).
-    fn hold_media_ask(&self, browser: Option<&Browser>, ask: crate::media_gate::MediaAsk) -> Option<String> {
+    fn hold_media_ask(
+        &self,
+        browser: Option<&Browser>,
+        ask: crate::media_gate::MediaAsk,
+        session_id: Option<&str>,
+        out_send: &mut Vec<String>,
+    ) -> Option<String> {
         // The live main frame, as `on_request_media_access_permission` reads it: the snapshot can
         // lag a navigation that just committed.
         let live = browser
@@ -1053,7 +1177,22 @@ impl TabCdpObserver {
             .filter(|u| !u.trim().is_empty())
             .or_else(|| Some(self.snap.lock().unwrap().url.clone()))
             .and_then(|u| crate::prompts::origin_of(&u));
-        let origin = ask.origin.as_deref().and_then(crate::prompts::origin_of);
+        let origin = ask
+            .origin
+            .as_deref()
+            .and_then(crate::prompts::origin_of)
+            .or_else(|| {
+                let mut ledger = self.cdp_ledger.lock().unwrap();
+                let resolved = ledger
+                    .session_unique_origin(session_id)
+                    .and_then(|o| crate::prompts::origin_of(&o));
+                if resolved.is_none()
+                    && let Some(enable_msg) = ledger.enable_runtime_for_gate(session_id)
+                {
+                    out_send.push(enable_msg);
+                }
+                resolved
+            });
         let ok = !self.is_preview
             && self.context_ready.load(std::sync::atomic::Ordering::Acquire)
             && self.prompt_shared.enabled.load(std::sync::atomic::Ordering::Relaxed)
@@ -1076,7 +1215,13 @@ impl TabCdpObserver {
     /// Authoritative browser-process verdict for `navigator.clipboard.write{Text}` matching
     /// official `site-permissions.ts:152-157`, `page-prompts.ts:453,468`, and
     /// `policy.ts:95,111,132-135` (READER-7 N5).
-    fn answer_clipboard_ask(&self, browser: Option<&Browser>, ask: crate::clipboard_gate::ClipboardAsk) -> String {
+    fn answer_clipboard_ask(
+        &self,
+        browser: Option<&Browser>,
+        ask: crate::clipboard_gate::ClipboardAsk,
+        session_id: Option<&str>,
+        out_send: &mut Vec<String>,
+    ) -> String {
         // Gate on `agent_driven` itself (NOT `agent_owns_dialogs()`): official keeps clipboard
         // writes refused even after human takeover (`control === "reclaimed"`, `policy.ts:132-135`).
         if self.is_preview
@@ -1092,7 +1237,23 @@ impl TabCdpObserver {
             .filter(|u| !u.trim().is_empty())
             .or_else(|| Some(self.snap.lock().unwrap().url.clone()))
             .unwrap_or_default();
-        let req_raw = ask.origin.as_deref().unwrap_or("");
+        let fallback_origin = if ask.origin.is_none() {
+            let mut ledger = self.cdp_ledger.lock().unwrap();
+            let resolved = ledger.session_unique_origin(session_id);
+            if resolved.is_none()
+                && let Some(enable_msg) = ledger.enable_runtime_for_gate(session_id)
+            {
+                out_send.push(enable_msg);
+            }
+            resolved
+        } else {
+            None
+        };
+        let req_raw = ask
+            .origin
+            .as_deref()
+            .or(fallback_origin.as_deref())
+            .unwrap_or("");
         if crate::extensions::manifest::is_extension_scheme(req_raw) {
             let req_id = crate::extensions::manifest::extension_id_from_url(req_raw);
             let top_id = crate::extensions::manifest::extension_id_from_url(&top_raw);
@@ -1315,4 +1476,52 @@ fn replace_preview_urls(grant: &crate::preview::PreviewGrant, s: &str) -> String
     }
     out.push_str(&s[at..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_handle_js_dialog_params_validates_accept_and_optional_prompt_text() {
+        assert_eq!(
+            parse_handle_js_dialog_params(&json!({ "accept": true })),
+            Ok((true, None))
+        );
+        assert_eq!(
+            parse_handle_js_dialog_params(&json!({ "accept": false, "promptText": null })),
+            Ok((false, None))
+        );
+        assert_eq!(
+            parse_handle_js_dialog_params(&json!({ "accept": true, "promptText": "confirmed" })),
+            Ok((true, Some("confirmed".to_owned())))
+        );
+        assert_eq!(
+            parse_handle_js_dialog_params(&json!({ "accept": true, "promptText": "" })),
+            Ok((true, Some(String::new())))
+        );
+
+        assert!(parse_handle_js_dialog_params(&json!({})).is_err());
+        assert!(parse_handle_js_dialog_params(&json!({ "accept": "true" })).is_err());
+        assert!(parse_handle_js_dialog_params(&json!({ "accept": 1 })).is_err());
+        assert!(
+            parse_handle_js_dialog_params(&json!({ "accept": true, "promptText": 123 })).is_err()
+        );
+    }
+
+    #[test]
+    fn scan_top_level_cdp_ignores_nested_id_and_session_fields() {
+        let ev = br#"{"method":"Runtime.consoleAPICalled","params":{"id":99,"sessionId":"nested"}}"#;
+        let parsed = scan_top_level_cdp(ev);
+        assert!(parsed.has_method);
+        assert_eq!(parsed.id, None);
+        assert!(!parsed.has_session_id);
+
+        let reply = br#"{"id":42,"sessionId":"oopif-1","result":{"ok":true}}"#;
+        let parsed_reply = scan_top_level_cdp(reply);
+        assert!(!parsed_reply.has_method);
+        assert_eq!(parsed_reply.id, Some(42));
+        assert!(parsed_reply.has_session_id);
+    }
 }

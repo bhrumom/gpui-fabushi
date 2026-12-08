@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Fabushi Browser Bridge</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">F</span>
+        <div>
+          <h1 class="brand-title">Fabushi Browser</h1>
+          <p class="brand-sub">fabushi-client-browser-v1</p>
+        </div>
+      </div>
+      <span id="statusBadge" class="badge badge-offline">Disconnected</span>
+    </header>
+
+    <main class="content">
+      <section class="card">
+        <div class="row-between">
+          <div>
+            <div class="label">Share Browser Tabs</div>
+            <div id="shareHint" class="hint">Paused — no tab metadata shared</div>
+          </div>
+          <label class="switch" aria-label="Toggle tab sharing">
+            <input id="shareToggle" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="meta-line">
+          <span id="hostMeta">Host: not paired</span>
+          <span id="tabCountMeta">0 tabs</span>
+        </div>
+        <div id="errorBanner" class="error-banner hidden" role="alert"></div>
+      </section>
+
+      <section id="approvalsSection" class="card card-alert hidden">
+        <div class="section-head">
+          <h2>Pending Approvals</h2>
+          <span id="approvalCount" class="pill">0</span>
+        </div>
+        <div id="approvalsList" class="approvals-list"></div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>Shared Tabs (Sanitized)</h2>
+          <span class="hint-inline">Query strings stripped</span>
+        </div>
+        <ul id="sharedTabsList" class="tabs-list">
+          <li class="empty">Enable tab sharing to expose public HTTP(S) tabs to Fabushi.</li>
+        </ul>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>Host Connection</h2>
+          <button id="reconnectNativeBtn" class="btn btn-secondary btn-sm" type="button">
+            Reconnect Native Host
+          </button>
+        </div>
+        <details class="pairing-details">
+          <summary>Manual Loopback / Relay Pairing</summary>
+          <form id="manualPairingForm" class="pairing-form">
+            <label class="field">
+              <span>Mode</span>
+              <select id="pairingMode">
+                <option value="local">Local Loopback (HMAC-SHA256)</option>
+                <option value="remote">Server Relay (Bearer JWT)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>WebSocket URL (zero query tokens)</span>
+              <input
+                id="pairingWsUrl"
+                type="text"
+                placeholder="ws://127.0.0.1:41234/v1/fabushi/ext"
+                autocomplete="off"
+                spellcheck="false"
+                required
+              />
+            </label>
+            <label class="field">
+              <span>Session Secret / Bearer Token</span>
+              <input
+                id="pairingSecret"
+                type="password"
+                placeholder="Paste secret from ~/.fabushi/extension_bridge.json"
+                autocomplete="off"
+                required
+              />
+            </label>
+            <button class="btn btn-primary" type="submit">Save &amp; Connect</button>
+          </form>
+        </details>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <button id="emergencyStopBtn" class="btn btn-danger" type="button">
+        Emergency Stop (Alt+Shift+S)
+      </button>
+      <p class="footer-note">
+        Passwords, OTP fields, cookies &amp; OS clipboard are never exposed to Chrome extension commands.
+      </p>
+    </footer>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

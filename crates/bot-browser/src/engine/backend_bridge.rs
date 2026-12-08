@@ -907,6 +907,7 @@ impl BrowserSessionBackend for CefEngineBackend {
         if let Some(facts) = self.host_facts() {
             facts.record_navigation_observation("navigate", &origin, &final_url, Some(&title));
         }
+        self.cdp_delegate.ref_registry().lock().invalidate_all("main");
 
         Ok(NavigationResult {
             url: final_url,
@@ -927,6 +928,7 @@ impl BrowserSessionBackend for CefEngineBackend {
         self.host.back(self.tab_id);
         self.wait_for_cef_history_settle(prev_doc, &prev_url, state_rx)
             .await;
+        self.cdp_delegate.ref_registry().lock().invalidate_all("main");
         self.enforce_cef_post_action_origin_policy("go_back").await
     }
 
@@ -940,6 +942,7 @@ impl BrowserSessionBackend for CefEngineBackend {
         self.host.forward(self.tab_id);
         self.wait_for_cef_history_settle(prev_doc, &prev_url, state_rx)
             .await;
+        self.cdp_delegate.ref_registry().lock().invalidate_all("main");
         self.enforce_cef_post_action_origin_policy("go_forward")
             .await
     }
@@ -954,6 +957,7 @@ impl BrowserSessionBackend for CefEngineBackend {
         self.host.reload(self.tab_id, false);
         self.wait_for_cef_history_settle(prev_doc, &prev_url, state_rx)
             .await;
+        self.cdp_delegate.ref_registry().lock().invalidate_all("main");
         self.enforce_cef_post_action_origin_policy("reload").await
     }
 
@@ -1394,6 +1398,147 @@ impl BrowserSessionBackend for CefEngineBackend {
 
     async fn recover(&self, action: &str) -> Result<String, BotBrowserError> {
         cef_tab_recover(&self.host, self.tab_id, action).await
+    }
+
+    async fn snapshot_dom_with_options(
+        &self,
+        options: &crate::snapshot_v2::SnapshotCaptureOptions,
+    ) -> Result<BrowserSnapshot, BotBrowserError> {
+        let mut snap = self.cdp_delegate.snapshot_dom_with_options(options).await?;
+        snap.recent_downloads = self
+            .host
+            .recent_downloads()
+            .into_iter()
+            .take(10)
+            .map(|d| crate::types::BrowserDownloadedFile {
+                id: d.id,
+                name: d.name,
+                mime: d.mime,
+                state: match d.state {
+                    crate::engine::DownloadState::Pending => "pending".to_owned(),
+                    crate::engine::DownloadState::Completed => "completed".to_owned(),
+                    crate::engine::DownloadState::Failed => "failed".to_owned(),
+                },
+                bytes: d.bytes,
+                total_bytes: d.total_bytes,
+                path: d.path,
+                error: d.error,
+            })
+            .collect();
+        if snap.active_dialog.is_none() {
+            if let Some(tab) = self.host.tab(self.tab_id) {
+                if let Some(dlg) = tab.prompts.dialog.open() {
+                    let kind_str = match dlg.kind {
+                        crate::engine::protocol::DialogKind::Alert => "alert",
+                        crate::engine::protocol::DialogKind::Confirm => "confirm",
+                        crate::engine::protocol::DialogKind::Prompt => "prompt",
+                        crate::engine::protocol::DialogKind::Leave => "beforeunload",
+                    };
+                    snap.active_dialog = Some(format!("[{kind_str}] {}", dlg.message.trim()));
+                }
+            }
+        }
+        Ok(snap)
+    }
+
+    async fn handle_js_dialog(
+        &self,
+        accept: bool,
+        prompt_text: Option<&str>,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let start = Instant::now();
+        if !accept && prompt_text.is_none() && self.host.dismiss_active_dialog(self.tab_id) {
+            return Ok(ActionOutcome {
+                ok: true,
+                operation: "handle_js_dialog".to_owned(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                matched_strategy: Some("cef_dialog".to_owned()),
+                matched_selector: None,
+                x: None,
+                y: None,
+                extracted_text: None,
+            });
+        }
+        self.cdp_delegate.handle_js_dialog(accept, prompt_text).await
+    }
+
+    async fn drag_locator(
+        &self,
+        source: &SemanticLocator,
+        target: &SemanticLocator,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate.drag_locator(source, target).await
+    }
+
+    async fn drag_coords(
+        &self,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate
+            .drag_coords(from_x, from_y, to_x, to_y)
+            .await
+    }
+
+    async fn scroll_target_into_view_or_container(
+        &self,
+        locator: &SemanticLocator,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate
+            .scroll_target_into_view_or_container(locator)
+            .await
+    }
+
+    async fn paste_rich_text(
+        &self,
+        locator: &SemanticLocator,
+        text: &str,
+        html: Option<&str>,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate.paste_rich_text(locator, text, html).await
+    }
+
+    async fn stop_loading_and_probe(
+        &self,
+    ) -> Result<crate::types::NavigationRecoveryReport, BotBrowserError> {
+        self.host.stop(self.tab_id);
+        match self.cdp_delegate.stop_loading_and_probe().await {
+            Ok(report) => Ok(report),
+            Err(err) => {
+                if let Some(tab) = self.host.tab(self.tab_id) {
+                    Ok(crate::types::NavigationRecoveryReport {
+                        committed: !tab.url.is_empty() && !tab.url.eq_ignore_ascii_case("about:blank"),
+                        stopped: true,
+                        current_url: tab.url,
+                    })
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    async fn intercept_unexpected_file_chooser(
+        &self,
+        enabled: bool,
+    ) -> Result<(), BotBrowserError> {
+        self.cdp_delegate
+            .intercept_unexpected_file_chooser(enabled)
+            .await
+    }
+
+    async fn page_fetch(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &HashMap<String, String>,
+        body: Option<&str>,
+    ) -> Result<crate::types::PageFetchResponse, BotBrowserError> {
+        self.cdp_delegate
+            .page_fetch(url, method, headers, body)
+            .await
     }
 
     async fn close(&self) -> Result<(), BotBrowserError> {

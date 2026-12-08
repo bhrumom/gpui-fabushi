@@ -94,20 +94,21 @@ pub fn check_typed_cdp(method: &str, params: &serde_json::Value, engine_has_poli
             return Ok(());
         }
     }
-    if check_cdp(method, params, engine_has_policy).is_ok() {
-        return Ok(());
+    match check_cdp(method, params, engine_has_policy) {
+        Ok(()) => return Ok(()),
+        Err(err) if engine_has_policy && crate::ALLOWED_CDP_METHODS.contains(&method) => {
+            return Err(err);
+        }
+        Err(_) => {}
     }
     if !engine_has_policy {
         return Err(format!("DevTools method '{method}' requires an updated browser engine that enforces URL policy."));
     }
     match method {
         "Page.enable"
-        | "Accessibility.getPartialAXTree"
         | "Runtime.enable"
         | "Runtime.releaseObjectGroup"
         | "Log.enable"
-        | "Network.enable"
-        | "Network.getResponseBody"
         | "DOM.getNodeForLocation"
         | "Target.setAutoAttach"
         | "Target.detachFromTarget"

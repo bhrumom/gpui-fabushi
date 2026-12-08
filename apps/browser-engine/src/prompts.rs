@@ -99,6 +99,29 @@ impl HeldPermission {
 const MEDIA_GATE_ALLOW_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 /// Held media-gate requests, and unused Allows, one tab keeps at most.
 const MAX_HELD_MEDIA_GATES: usize = 16;
+/// Page-authored JS dialogs held for agent handling (`Page.handleJavaScriptDialog`) per tab.
+const MAX_HELD_AGENT_DIALOGS: usize = 16;
+
+enum AgentDialogContinuation {
+    Cef(JsdialogCallback),
+    #[cfg(test)]
+    Test(Arc<Mutex<Option<(bool, Option<String>)>>>),
+}
+
+impl AgentDialogContinuation {
+    fn cont(self, accept: bool, prompt_text: Option<&str>) {
+        match self {
+            Self::Cef(cb) => {
+                let text = prompt_text.map(CefString::from);
+                cb.cont(i32::from(accept), text.as_ref());
+            }
+            #[cfg(test)]
+            Self::Test(slot) => {
+                *slot.lock().unwrap() = Some((accept, prompt_text.map(str::to_owned)));
+            }
+        }
+    }
+}
 
 /// Per-tab held CEF prompt callbacks and agent-driven isolation flag.
 #[derive(Default)]
@@ -130,6 +153,10 @@ pub struct TabPrompts {
     frame_pids: Mutex<HashMap<String, u32>>,
     pub proxy: Mutex<Option<RemoteProxyConfig>>,
     dialogs: Mutex<Vec<(PageDialog, JsdialogCallback)>>,
+    /// Page-authored `Alert` / `Confirm` / `Prompt` dialogs held on `agent_driven` tabs
+    /// (never `DialogKind::Leave`, HTTP auth, or OS/browser permission prompts) so agents can
+    /// answer them via `Page.handleJavaScriptDialog` without flipping user-control ownership.
+    agent_dialogs: Mutex<Vec<(PageDialog, AgentDialogContinuation)>>,
     permissions: Mutex<Vec<HeldPermission>>,
     auth: Mutex<Vec<(AuthChallenge, AuthCallback)>>,
     pending_top_url: Mutex<Option<String>>,
@@ -273,8 +300,109 @@ impl TabPrompts {
     }
 
 
+    /// Whether a user-facing prompt (user JS dialog, `beforeunload` leave dialog, HTTP auth
+    /// challenge, or OS/browser permission prompt) is currently covering the tab.
+    /// Page-authored JS dialogs held for agent handling (`agent_dialogs`) do NOT count as user
+    /// cover, so `Page.handleJavaScriptDialog` remains permitted while they are open.
     pub fn is_covered(&self) -> bool {
-        !self.dialogs.lock().unwrap().is_empty() || !self.auth.lock().unwrap().is_empty()
+        !self.dialogs.lock().unwrap().is_empty()
+            || !self.auth.lock().unwrap().is_empty()
+            || !self.permissions.lock().unwrap().is_empty()
+    }
+
+    /// Returns `true` when `Page.handleJavaScriptDialog` is permitted (no leave dialog, user JS
+    /// dialog, HTTP auth prompt, or OS/browser permission prompt is covering the tab).
+    pub fn can_agent_handle_js_dialog(&self) -> bool {
+        !self.has_leave_dialog() && !self.is_covered()
+    }
+
+    pub fn has_agent_js_dialog(&self) -> bool {
+        !self.agent_dialogs.lock().unwrap().is_empty()
+    }
+
+    pub fn active_agent_js_dialog(&self) -> Option<PageDialog> {
+        self.agent_dialogs.lock().unwrap().first().map(|(d, _)| d.clone())
+    }
+
+    fn hold_agent_js_dialog_inner(&self, dialog: PageDialog, cont: AgentDialogContinuation) -> bool {
+        // Fail closed: `beforeunload` leave dialogs can NEVER enter agent dialog control.
+        if dialog.kind == DialogKind::Leave {
+            cont.cont(false, None);
+            return false;
+        }
+        let mut list = self.agent_dialogs.lock().unwrap();
+        if list.len() >= MAX_HELD_AGENT_DIALOGS {
+            drop(list);
+            cont.cont(false, None);
+            return false;
+        }
+        list.push((dialog, cont));
+        true
+    }
+
+    pub fn hold_agent_js_dialog(&self, dialog: PageDialog, callback: JsdialogCallback) -> bool {
+        self.hold_agent_js_dialog_inner(dialog, AgentDialogContinuation::Cef(callback))
+    }
+
+    /// Answers the oldest held page-authored JS dialog on an `agent_driven` tab (from CDP
+    /// `Page.handleJavaScriptDialog`) without flipping `agent_driven` or `user_reclaimed`.
+    pub fn answer_agent_js_dialog(&self, accept: bool, prompt_text: Option<&str>) -> Option<PageDialog> {
+        let (dialog, cont) = {
+            let mut list = self.agent_dialogs.lock().unwrap();
+            if list.is_empty() {
+                return None;
+            }
+            list.remove(0)
+        };
+        let effective_text = if accept {
+            match prompt_text {
+                Some(text) => Some(text),
+                None if dialog.kind == DialogKind::Prompt => Some(dialog.default_text.as_str()),
+                None => None,
+            }
+        } else {
+            None
+        };
+        cont.cont(accept, effective_text);
+        Some(dialog)
+    }
+
+    pub fn clear_agent_js_dialogs(&self) {
+        self.agent_dialogs.lock().unwrap().clear();
+    }
+
+    /// Moves any pending agent-held JS dialogs into user-owned dialogs when a tab leaves
+    /// `agent_driven` mode so a human taking over is never stuck on an invisible modal.
+    pub fn promote_agent_dialogs_to_user(&self, tab_id: u64, prompts_enabled: bool, out_tx: &Output) {
+        let pending = std::mem::take(&mut *self.agent_dialogs.lock().unwrap());
+        if pending.is_empty() {
+            return;
+        }
+        if !prompts_enabled {
+            for (_, cont) in pending {
+                cont.cont(false, None);
+            }
+            return;
+        }
+        let mut to_emit = Vec::with_capacity(pending.len());
+        {
+            let mut user_dialogs = self.dialogs.lock().unwrap();
+            for (dialog, cont) in pending {
+                match cont {
+                    AgentDialogContinuation::Cef(cb) => {
+                        to_emit.push(dialog.clone());
+                        user_dialogs.push((dialog, cb));
+                    }
+                    #[cfg(test)]
+                    AgentDialogContinuation::Test(slot) => {
+                        *slot.lock().unwrap() = Some((false, None));
+                    }
+                }
+            }
+        }
+        for dialog in to_emit {
+            let _ = out_tx.send(EngineMsg::Dialog { tab_id, dialog });
+        }
     }
 
     pub fn has_any_pending_ext_subframe(&self) -> bool {
@@ -548,6 +676,9 @@ impl TabPrompts {
         for (_, cb) in dialogs {
             cb.cont(0, None);
         }
+        for (_, cont) in std::mem::take(&mut *self.agent_dialogs.lock().unwrap()) {
+            cont.cont(false, None);
+        }
         if had_dialogs {
             let _ = out_tx.send(EngineMsg::DialogsReset { tab_id });
         }
@@ -559,6 +690,9 @@ impl TabPrompts {
         self.trace_pid.store(0, Ordering::Release);
         for (_, cb) in std::mem::take(&mut *self.dialogs.lock().unwrap()) {
             cb.cont(0, None);
+        }
+        for (_, cont) in std::mem::take(&mut *self.agent_dialogs.lock().unwrap()) {
+            cont.cont(false, None);
         }
         for p in std::mem::take(&mut *self.permissions.lock().unwrap()) {
             match p {
@@ -908,15 +1042,36 @@ wrap_jsdialog_handler! {
             let s = |v: Option<&CefString>| v.map(CefString::to_string).unwrap_or_default();
             let origin_str = s(origin_url);
             let msg_str = s(message_text);
-            if self.prompts.agent_driven.load(Ordering::Acquire) {
-                if let Some(cb) = callback {
-                    cb.cont(0, None);
-                }
+            let default_str = s(default_prompt_text);
+            if self.prompts.agent_owns_dialogs() {
+                let Some(cb) = callback else { return 1 };
+                let sanitized_origin = sanitize_wire_line(
+                    &self
+                        .preview
+                        .as_ref()
+                        .map_or(origin_str.clone(), |g| g.sanitize_reported_url(&origin_str)),
+                    512,
+                );
+                let id = self.shared.next_id();
+                let dialog = PageDialog {
+                    id,
+                    kind,
+                    origin: sanitized_origin,
+                    message: cap_wire_chars(&msg_str, 4096),
+                    default_text: cap_wire_chars(&default_str, 4096),
+                };
+                let held = self.prompts.hold_agent_js_dialog(dialog, cb.clone());
                 let _ = self.out_tx.send(EngineMsg::PageDiagnostic {
                     tab_id: self.tab_id,
-                    level: "warn".into(),
-                    event: "js dialog auto-dismissed".into(),
+                    level: if held { "info" } else { "warn" }.into(),
+                    event: if held {
+                        "js dialog held for agent"
+                    } else {
+                        "js dialog auto-dismissed"
+                    }
+                    .into(),
                     fields: serde_json::json!({
+                        "id": id,
                         "kind": format!("{kind:?}").to_ascii_lowercase(),
                         "origin": crate::diagnostics::log_origin(&origin_str),
                         "message_len": msg_str.chars().count(),
@@ -924,7 +1079,7 @@ wrap_jsdialog_handler! {
                 });
                 return 1;
             }
-            self.hold(kind, origin_str, msg_str, s(default_prompt_text), callback)
+            self.hold(kind, origin_str, msg_str, default_str, callback)
         }
 
         fn on_before_unload_dialog(
@@ -956,6 +1111,7 @@ wrap_jsdialog_handler! {
 impl TabDialogHandler {
     fn forget(&self) {
         let had = !std::mem::take(&mut *self.prompts.dialogs.lock().unwrap()).is_empty();
+        self.prompts.clear_agent_js_dialogs();
         if had {
             let _ = self.out_tx.send(EngineMsg::DialogsReset { tab_id: self.tab_id });
         }
@@ -1199,5 +1355,152 @@ wrap_dialog_handler! {
             }
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_dialog(id: u64, kind: DialogKind, message: &str, default_text: &str) -> PageDialog {
+        PageDialog {
+            id,
+            kind,
+            origin: "https://example.com".to_owned(),
+            message: message.to_owned(),
+            default_text: default_text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn agent_js_dialogs_are_tracked_and_answerable_without_flipping_ownership() {
+        let prompts = TabPrompts::default();
+        prompts.open_as(true, false);
+        assert!(prompts.agent_owns_dialogs());
+        assert!(prompts.can_agent_handle_js_dialog());
+
+        let confirm_slot = Arc::new(Mutex::new(None));
+        assert!(prompts.hold_agent_js_dialog_inner(
+            sample_dialog(1, DialogKind::Confirm, "Proceed?", ""),
+            AgentDialogContinuation::Test(confirm_slot.clone()),
+        ));
+        let prompt_slot = Arc::new(Mutex::new(None));
+        assert!(prompts.hold_agent_js_dialog_inner(
+            sample_dialog(2, DialogKind::Prompt, "Enter name", "Alice"),
+            AgentDialogContinuation::Test(prompt_slot.clone()),
+        ));
+
+        // Agent-held JS dialogs must NOT flip ownership or mark the tab user-covered.
+        assert!(prompts.agent_driven.load(Ordering::Acquire));
+        assert!(!prompts.user_reclaimed.load(Ordering::Acquire));
+        assert!(prompts.agent_owns_dialogs());
+        assert!(!prompts.is_covered());
+        assert!(!prompts.has_leave_dialog());
+        assert!(prompts.can_agent_handle_js_dialog());
+        assert!(prompts.has_agent_js_dialog());
+        assert_eq!(prompts.active_agent_js_dialog().unwrap().id, 1);
+
+        // Answer confirm(true)
+        let answered1 = prompts.answer_agent_js_dialog(true, None).expect("confirm answered");
+        assert_eq!(answered1.id, 1);
+        assert_eq!(*confirm_slot.lock().unwrap(), Some((true, None)));
+
+        // Answer prompt(true, Some("Bob"))
+        let answered2 = prompts
+            .answer_agent_js_dialog(true, Some("Bob"))
+            .expect("prompt answered");
+        assert_eq!(answered2.id, 2);
+        assert_eq!(*prompt_slot.lock().unwrap(), Some((true, Some("Bob".to_owned()))));
+        assert!(!prompts.has_agent_js_dialog());
+        assert!(prompts.answer_agent_js_dialog(true, None).is_none());
+    }
+
+    #[test]
+    fn agent_prompt_uses_default_text_when_accepted_without_override_and_none_when_cancelled() {
+        let prompts = TabPrompts::default();
+        prompts.open_as(true, false);
+
+        let default_slot = Arc::new(Mutex::new(None));
+        assert!(prompts.hold_agent_js_dialog_inner(
+            sample_dialog(10, DialogKind::Prompt, "Project?", "fabushi"),
+            AgentDialogContinuation::Test(default_slot.clone()),
+        ));
+        prompts.answer_agent_js_dialog(true, None).expect("accepted with default");
+        assert_eq!(
+            *default_slot.lock().unwrap(),
+            Some((true, Some("fabushi".to_owned())))
+        );
+
+        let cancel_slot = Arc::new(Mutex::new(None));
+        assert!(prompts.hold_agent_js_dialog_inner(
+            sample_dialog(11, DialogKind::Prompt, "Secret?", "fallback"),
+            AgentDialogContinuation::Test(cancel_slot.clone()),
+        ));
+        prompts
+            .answer_agent_js_dialog(false, Some("ignored"))
+            .expect("cancelled prompt");
+        assert_eq!(*cancel_slot.lock().unwrap(), Some((false, None)));
+    }
+
+    #[test]
+    fn leave_dialog_never_enters_agent_dialog_queue() {
+        let prompts = TabPrompts::default();
+        prompts.open_as(true, false);
+
+        let slot = Arc::new(Mutex::new(None));
+        assert!(!prompts.hold_agent_js_dialog_inner(
+            sample_dialog(99, DialogKind::Leave, "", ""),
+            AgentDialogContinuation::Test(slot.clone()),
+        ));
+        assert!(!prompts.has_agent_js_dialog());
+        assert_eq!(*slot.lock().unwrap(), Some((false, None)));
+    }
+
+    #[test]
+    fn permission_prompt_covers_tab_and_blocks_agent_js_dialog_handling() {
+        let prompts = TabPrompts::default();
+        prompts.open_as(true, false);
+        let out_tx = Output::null();
+
+        let dialog_slot = Arc::new(Mutex::new(None));
+        assert!(prompts.hold_agent_js_dialog_inner(
+            sample_dialog(1, DialogKind::Alert, "Hello", ""),
+            AgentDialogContinuation::Test(dialog_slot.clone()),
+        ));
+        assert!(prompts.can_agent_handle_js_dialog());
+
+        let perm = PermissionPrompt {
+            id: 7,
+            origin: "https://example.com".to_owned(),
+            top_origin: "https://example.com".to_owned(),
+            kinds: vec![PermissionKind::Camera],
+            is_media: true,
+        };
+        assert!(
+            prompts
+                .hold_media_gate(1, perm, "allow".into(), "deny".into(), &out_tx)
+                .is_none()
+        );
+        assert!(prompts.is_covered());
+        assert!(!prompts.can_agent_handle_js_dialog());
+
+        // Clearing permissions on origin change unblocks the tab again.
+        prompts.clear_permissions_on_origin_change(1, Some("https://other.example"), &out_tx);
+        assert!(!prompts.is_covered());
+        assert!(prompts.can_agent_handle_js_dialog());
+
+        // Crash/dismiss safely cancels any remaining agent dialogs.
+        prompts.dismiss_all();
+        assert!(!prompts.has_agent_js_dialog());
+        assert_eq!(*dialog_slot.lock().unwrap(), Some((false, None)));
+    }
+
+    #[test]
+    fn user_reclaimed_tab_does_not_delegate_dialogs_to_agent() {
+        let prompts = TabPrompts::default();
+        prompts.open_as(true, false);
+        assert!(prompts.agent_owns_dialogs());
+        prompts.user_reclaimed.store(true, Ordering::Release);
+        assert!(!prompts.agent_owns_dialogs());
     }
 }

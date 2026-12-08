@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "Fabushi Browser Bridge",
+  "short_name": "Fabushi",
+  "version": "2.20.0",
+  "description": "Authenticated local loopback Chrome MV3 bridge for Fabushi Browser v2 (fabushi-client-browser-v1) with value-bound approvals and Emergency Stop.",
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "scripting",
+    "storage",
+    "nativeMessaging",
+    "alarms"
+  ],
+  "optional_permissions": [
+    "debugger"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Fabushi Browser Bridge"
+  },
+  "commands": {
+    "emergency-stop": {
+      "suggested_key": {
+        "default": "Alt+Shift+S",
+        "mac": "Command+Shift+S"
+      },
+      "description": "Immediately stop all active Fabushi browser automation"
+    }
+  }
+}

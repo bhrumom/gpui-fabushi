@@ -3,7 +3,7 @@
 //!
 //! Matches OpenCode Desktop (`packages/gui-plugins/src/browser/policy.ts`, `address.ts`,
 //! `pane.ts:103-107,162,334-340`, `chromium.ts:432-446`) plus Rune's stricter physical
-//! symlink/junction confinement (matching `#63002`'s `disk/contained-file.ts`) and 22-method
+//! symlink/junction confinement (matching `#63002`'s `disk/contained-file.ts`) and 28-method
 //! DevTools allow-list.
 //!
 //! - Top-level pages may open `about:blank`, `http:`/`https:` without embedded credentials, and
@@ -54,9 +54,9 @@ pub use origin_policy::{
 };
 pub use osc8_display::{Osc8Display, format_osc8_target, osc8_needs_confirm};
 pub use sandbox::{
-    MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES_PER_CALL, SandboxPathError, SandboxRole,
-    resolve_sandbox_file, validate_single_segment_filename, validate_upload_batch_count,
-    validate_upload_file_size,
+    MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES_PER_CALL, MAX_UPLOAD_TOTAL_BYTES, SandboxPathError,
+    SandboxRole, resolve_sandbox_file, validate_single_segment_filename,
+    validate_upload_batch_count, validate_upload_file_size, validate_upload_total_size,
 };
 pub use workspace_root::{
     LocalWorkspaceRoot, WorkspaceRootSafety, classify_workspace_root,
@@ -296,7 +296,7 @@ mod agent;
 mod cdp;
 
 pub use agent::{check_typed_cdp, extension_origin, extension_page_refusal, matches_url};
-pub use cdp::check_cdp;
+pub use cdp::{ALLOWED_CDP_METHODS, check_cdp};
 
 /// Whether the user's address field treats `input` as a web search rather than an address (`address.ts:23-38`).
 pub fn searches(input: &str) -> bool {

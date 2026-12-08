@@ -4382,15 +4382,7 @@ mod hardening_tests {
                     .map(|o| o.as_str().to_string())
                     .unwrap_or_default(),
                 title: self.title.lock().clone(),
-                text_excerpt: String::new(),
-                interactive_elements: Vec::new(),
-                redacted_field_count: 0,
-                viewport: None,
-                recent_downloads: Vec::new(),
-                transient_events: Vec::new(),
-                inline_errors: Vec::new(),
-                active_dialog: None,
-                observer_seq: 0,
+                ..Default::default()
             })
         }
 

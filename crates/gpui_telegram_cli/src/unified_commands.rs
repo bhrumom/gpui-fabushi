@@ -316,6 +316,9 @@ pub async fn execute_unified(
         UnifiedCommand::MiniApp { op } => handle_miniapp(opts, &backend, op).await,
         UnifiedCommand::Task { op } => handle_task(opts, &backend, op).await,
         UnifiedCommand::Mcp { op } => handle_mcp(opts, &backend, op).await,
+        UnifiedCommand::Browser(cmd) => {
+            crate::browser_cmd::execute_browser_command(opts, &backend, cmd).await
+        }
         UnifiedCommand::Harness(cmd) => {
             crate::fabushi_harness_cmd::execute_harness_command(opts, &backend, cmd).await
         }

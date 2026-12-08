@@ -103,6 +103,9 @@ pub enum UnifiedCommand {
         op: McpOp,
     },
 
+    // Unified Fabushi Browser v2 (TaskSpaces, Snapshot v2, browser_run, Skills & MV3 bridge)
+    Browser(crate::browser_cmd::BrowserCliCommand),
+
     // Unified Fabushi Harness, Bot OS, Orchestration, Webhooks/Automations, Worktrees & Agent IDE
     Harness(crate::fabushi_harness_cmd::FabushiHarnessCliCommand),
 }
@@ -767,9 +770,10 @@ pub fn parse_unified_command(
             }
             parse_mcp(args, idx, opts, help_requested)?
         }
+        "browser" => crate::browser_cmd::parse_browser_command(args, idx, opts, help_requested)?,
         "harness" | "rpc" | "orca" | "hermes" | "orchestration" | "workspace" | "workspaces"
         | "webhooks" | "webhook" | "automations" | "automation" | "worktree" | "worktrees"
-        | "ide" | "browser" | "computer" | "artifacts" | "artifact" | "plugin" | "plugins"
+        | "ide" | "computer" | "artifacts" | "artifact" | "plugin" | "plugins"
         | "serve" | "profile" => crate::fabushi_harness_cmd::parse_harness_command(
             head,
             args,

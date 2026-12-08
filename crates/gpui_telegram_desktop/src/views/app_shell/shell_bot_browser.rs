@@ -9115,13 +9115,18 @@ impl AppShell {
         cx: &App,
     ) -> bool {
         let r = bw.read(cx);
+        let sid = session_id.trim();
+        let untouched_default = r.has_only_untouched_default_tab();
+        if !untouched_default && !r.task_spaces.should_allow_background_agent_focus(sid) {
+            return false;
+        }
         Self::should_activate_bot_browser_tab_in_ui(
             self.bot_fusion.side_panel.state.open,
             self.bot_fusion.side_panel.state.maximized,
             self.active_panel == ActiveWorkspacePanel::Browser,
             r.session.active_tab_id.as_deref(),
-            session_id.trim(),
-            r.has_only_untouched_default_tab(),
+            sid,
+            untouched_default,
         )
     }
 
@@ -9796,6 +9801,41 @@ impl AppShell {
                     display_warning,
                     cx,
                 );
+            }
+            BrowserAutomationEvent::ActionStatusUpdated {
+                session_id,
+                label,
+                x,
+                y,
+            } => {
+                if let Some(ref bw) = self.browser_workspace {
+                    bw.update(cx, |w, wcx| {
+                        w.apply_action_status_update(session_id, label, x, y, wcx);
+                    });
+                }
+            }
+            BrowserAutomationEvent::TaskSpaceUpdated {
+                space_id,
+                name,
+                status,
+                active_session_id,
+                tab_session_ids,
+                action_label,
+            } => {
+                let bw = self.ensure_browser_workspace_background(cx);
+                bw.update(cx, |w, wcx| {
+                    w.apply_task_space_update(
+                        space_id,
+                        name,
+                        status,
+                        active_session_id,
+                        tab_session_ids,
+                        action_label,
+                        wcx,
+                    );
+                });
+                self.sync_side_browser_pane_from_workspace(cx);
+                cx.notify();
             }
             BrowserAutomationEvent::StepFailed { .. }
             | BrowserAutomationEvent::TraceCompleted { .. }

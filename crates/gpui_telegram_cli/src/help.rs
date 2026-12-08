@@ -165,6 +165,10 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     );
     let _ = writeln!(
         out,
+        "  browser skill|help|install-skill|status|spaces|tabs|snapshot|run|emergency-stop  Fabushi Browser v2 & Chrome MV3 bridge"
+    );
+    let _ = writeln!(
+        out,
         "  workspace [list|create|open|status|...|worktree <op>|ide <op>]"
     );
     let _ = writeln!(
@@ -354,6 +358,9 @@ pub fn format_topic_help(schema: &CliSchemaExport, topic: Option<&str>) -> Optio
     };
 
     if let Some((cat, act)) = topic.split_once(' ') {
+        if cat == "browser" {
+            return crate::browser_cmd::format_browser_api_help(Some(act));
+        }
         return resolve_category_action(schema, cat, act)
             .map(|sub| format_action_help(&schema.program_name, sub));
     }
@@ -364,6 +371,7 @@ pub fn format_topic_help(schema: &CliSchemaExport, topic: Option<&str>) -> Optio
 
     let p = &schema.program_name;
     let unified_help = match topic {
+        "browser" => Some(crate::browser_cmd::format_browser_cli_overview(p)),
         "status" => Some(format!(
             "Usage: {p} status [--output json|text]\nInspect local Fabushi IPC daemon, desktop, and session status.\n"
         )),

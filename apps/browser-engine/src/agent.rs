@@ -4,8 +4,8 @@
 //! - Both refuse extension surfaces (`engine::tab_is_extension_surface`), as `TypedCdpCall` does.
 //! - `UploadFiles` and `DropFiles` verify every path is a regular file strictly inside the
 //!   marker-guarded `<profile>/opencode-page-uploads/<tab_id>/` staging directory (`<= 8` files,
-//!   `<= 5 MiB` total, canonical symlink-free check) before invoking Chromium's `DOM.setFileInputFiles`
-//!   or `Input.dispatchDragEvent`.
+//!   `<= 25 MiB` total via `browser_policy::MAX_UPLOAD_TOTAL_BYTES`, canonical symlink-free check)
+//!   before invoking Chromium's `DOM.setFileInputFiles` or `Input.dispatchDragEvent`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -21,8 +21,8 @@ use crate::wire::EngineMsg;
 
 pub const UPLOADS_DIR: &str = "opencode-page-uploads";
 pub const UPLOADS_MARKER: &str = ".opencode-page-uploads";
-const MAX_UPLOAD_FILES: usize = 8;
-const MAX_UPLOAD_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_UPLOAD_FILES: usize = browser_policy::MAX_UPLOAD_FILES_PER_CALL;
+const MAX_UPLOAD_BYTES: u64 = browser_policy::MAX_UPLOAD_TOTAL_BYTES;
 
 pub fn remove_owned_uploads(profile_dir: &Path) {
     let root = profile_dir.join(UPLOADS_DIR);
@@ -215,7 +215,10 @@ fn verify_upload_paths(profile_dir: &Path, tab_id: u64, files: &[String]) -> Res
         }
         total_bytes = total_bytes.saturating_add(meta.len());
         if total_bytes > MAX_UPLOAD_BYTES {
-            return Err("Staged upload files exceed the 5 MiB total transfer limit.".into());
+            return Err(format!(
+                "Staged upload files exceed the {} MiB total transfer limit.",
+                MAX_UPLOAD_BYTES / (1024 * 1024)
+            ));
         }
         out.push(canon.to_string_lossy().into_owned());
     }
@@ -260,4 +263,91 @@ fn send_err(out_tx: &Output, tab_id: u64, request_id: u64, msg: &str) {
         ok: false,
         result: json!({ "message": msg }),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempProfileDir(PathBuf);
+
+    impl TempProfileDir {
+        fn new(label: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "browser_engine_agent_test_{label}_{}_{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let tab_dir = root.join(UPLOADS_DIR).join("42");
+            std::fs::create_dir_all(&tab_dir).expect("create staging dir");
+            std::fs::write(root.join(UPLOADS_DIR).join(UPLOADS_MARKER), b"ok\n")
+                .expect("write marker");
+            Self(root)
+        }
+
+        fn tab_dir(&self) -> PathBuf {
+            self.0.join(UPLOADS_DIR).join("42")
+        }
+    }
+
+    impl Drop for TempProfileDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn upload_limits_align_with_browser_policy_constants() {
+        assert_eq!(MAX_UPLOAD_FILES, browser_policy::MAX_UPLOAD_FILES_PER_CALL);
+        assert_eq!(MAX_UPLOAD_BYTES, browser_policy::MAX_UPLOAD_TOTAL_BYTES);
+        assert_eq!(MAX_UPLOAD_BYTES, 25 * 1024 * 1024);
+    }
+
+    #[test]
+    fn verify_upload_paths_allows_files_up_to_25_mib_and_rejects_above_limit() {
+        let profile = TempProfileDir::new("size_limit");
+        let six_mib = profile.tab_dir().join("six_mib.bin");
+        let file = std::fs::File::create(&six_mib).expect("create 6 MiB file");
+        file.set_len(6 * 1024 * 1024).expect("set 6 MiB len");
+        drop(file);
+
+        let ok = verify_upload_paths(&profile.0, 42, &[six_mib.to_string_lossy().into_owned()])
+            .expect("6 MiB upload must succeed under 25 MiB aligned policy");
+        assert_eq!(ok.len(), 1);
+
+        let too_big = profile.tab_dir().join("over_limit.bin");
+        let big = std::fs::File::create(&too_big).expect("create >25 MiB file");
+        big.set_len(browser_policy::MAX_UPLOAD_TOTAL_BYTES + 1)
+            .expect("set >25 MiB len");
+        drop(big);
+
+        let err = verify_upload_paths(&profile.0, 42, &[too_big.to_string_lossy().into_owned()])
+            .expect_err("upload above MAX_UPLOAD_TOTAL_BYTES must fail");
+        assert!(err.contains("25 MiB"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn verify_upload_paths_rejects_cross_tab_escape_and_excess_count() {
+        let profile = TempProfileDir::new("escape_and_count");
+        let other_tab_dir = profile.0.join(UPLOADS_DIR).join("99");
+        std::fs::create_dir_all(&other_tab_dir).expect("create other tab dir");
+        let other_file = other_tab_dir.join("secret.txt");
+        std::fs::write(&other_file, b"nope").expect("write other file");
+
+        let err = verify_upload_paths(&profile.0, 42, &[other_file.to_string_lossy().into_owned()])
+            .expect_err("other tab upload file must be rejected");
+        assert!(err.contains("escapes"));
+
+        let mut many = Vec::new();
+        for i in 0..=MAX_UPLOAD_FILES {
+            let f = profile.tab_dir().join(format!("f{i}.txt"));
+            std::fs::write(&f, b"x").expect("write small file");
+            many.push(f.to_string_lossy().into_owned());
+        }
+        assert!(verify_upload_paths(&profile.0, 42, &many).is_err());
+    }
 }

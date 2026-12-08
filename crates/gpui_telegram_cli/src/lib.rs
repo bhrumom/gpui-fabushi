@@ -2,6 +2,7 @@ pub mod app_commands;
 pub mod app_parser;
 pub mod app_store_commands;
 pub mod approval;
+pub mod browser_cmd;
 pub mod cli_parser;
 pub mod envelope;
 pub mod error;

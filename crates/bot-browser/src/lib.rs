@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod browser_run;
 pub mod cdp;
 pub mod design_mode;
 pub mod e2ee_sync;
@@ -10,10 +11,14 @@ pub mod extension_protocol;
 pub mod host_facts;
 pub mod observer;
 pub mod orchestrator;
+pub mod page_ledger;
+pub mod readonly_eval;
+pub mod ref_registry;
 pub mod sandbox;
 pub mod script_app;
 pub mod session_import;
 pub mod sidecar;
+pub mod snapshot_v2;
 pub mod totp;
 pub mod types;
 pub mod vault;
@@ -22,23 +27,55 @@ pub use backend::{
     ActionOutcome, BrowserHealthReport, BrowserHealthState, BrowserPerformanceMetrics,
     BrowserSessionBackend, CdpBrowserBackend, ChromeLaunchConfig, KeyEventKind, KeyInputEvent,
     NavigationResult, OffscreenFrameBuffer, PointerButton, PointerEventKind, PointerInputEvent,
-    canonicalize_navigation_url, discover_chrome_binary, evaluate_navigation_url_policy,
-    origin_deny_code_str, validate_and_canonicalize_navigation_url, validate_navigation_dns_ips,
-    validate_navigation_url, validate_navigation_url_with_policy, validate_resolved_ips,
+    build_in_page_fetch_js, build_install_trusted_click_probe_js,
+    build_read_trusted_click_probe_js, build_scrollable_ancestor_request_js,
+    build_synthetic_paste_rich_text_js, canonicalize_navigation_url, discover_chrome_binary,
+    evaluate_navigation_url_policy, origin_deny_code_str, plan_eased_wheel_steps,
+    validate_and_canonicalize_navigation_url, validate_navigation_dns_ips, validate_navigation_url,
+    validate_navigation_url_with_policy, validate_resolved_ips,
 };
-pub use cdp::validate_cdp_command;
+pub use browser_run::{
+    ActionReceipt, BrowserRunEngine, BrowserRunGuard, BrowserRunRequest, BrowserRunResult,
+    BrowserRunStep, BrowserRunStepAction, BrowserRunStepErrorPolicy, GuardDecision, HardStopKind,
+    HardStopQuarantine, HardStopReceipt, MAX_BROWSER_RUN_STEPS, NoopBrowserRunGuard,
+    QuarantineOutput,
+};
+pub use cdp::{
+    NetworkInflightTracker, ScreenshotViewportMetrics, build_capture_snapshot_js_with_options,
+    compute_css_pixel_screenshot_clip, is_excluded_inflight_resource_type, validate_cdp_command,
+};
 pub use engine::*;
 pub use host_facts::{
     BlockedOriginEvent, BrowserHostFacts, HostFactsCollector, OriginObservation,
     UserDeniedOriginEvent, generate_untrusted_fence_nonce, redact_sensitive_url,
     wrap_untrusted_browser_payload, wrap_untrusted_browser_payload_with_nonce,
 };
+pub use page_ledger::{
+    FinishPlan, ManagedPage, PageLedger, PageLedgerEntry, PageLedgerStore, PageOrigin,
+    ReconcileOptions,
+};
+pub use readonly_eval::{
+    FABUSHI_READONLY_EVAL_ISOLATED_WORLD_NAME, MAX_READONLY_EVAL_EXPRESSION_BYTES,
+    MAX_READONLY_EVAL_OUTPUT_BYTES, ReadOnlyEvalResult, build_readonly_proxy_eval_js,
+    evaluate_readonly_isolated_on_backend, parse_and_sanitize_readonly_eval,
+    sanitize_readonly_eval_value, validate_readonly_eval_expression,
+};
+pub use ref_registry::{
+    FrameProvenance, PageRefRegistry, PageRefState, SnapshotRefInput, StoredPageRef,
+    normalize_public_ref_id, page_ref_document_id, parse_ref_id_and_rev, validate_page_ref_state,
+};
 pub use sandbox::{SandboxCleanupReport, SandboxDownloadRecord, SessionSandbox, sha256_prefix};
+pub use snapshot_v2::{
+    AxNodeSummary, SnapshotCaptureOptions, ViewportScrollMetrics, compact_snapshot_tree,
+    format_viewport_overflow_hint, fuse_ax_tree_with_snapshot, omit_invalid_snapshot_locators,
+    parse_cdp_ax_tree, rewrite_snapshot_ref_ids, validate_candidate_stable_locators,
+};
 pub use observer::{
     FABUSHI_OBSERVER_BOOT_JS, FABUSHI_OBSERVER_ISOLATED_WORLD_NAME, PostActionProbe,
     PreActionBaseline, adaptive_post_action_probe, build_click_overlay_option_js,
     build_ensure_observer_baseline_js, build_native_select_or_inspect_js,
     build_probe_post_action_js, build_read_observer_snapshot_js, capture_pre_action_baseline,
+    is_page_idle_without_target,
 };
 pub use design_mode::{
     DesignBoxEdges, DesignBoxModel, DesignCaptureContract, DesignDiffMode, DesignDomPayload,

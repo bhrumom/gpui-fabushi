@@ -1,17 +1,26 @@
 //! Built-in Interactive Browser views (`BrowserWorkspace`, `CefEngineSurface`,
 //! `opencode_chrome`, `CdpViewportSurface`, `recorder_panel`, `store_panel`, and engine metadata).
 
+pub mod agent_overlay;
 pub mod cdp_surface;
 pub mod design_mode;
 pub mod engine_surface;
+pub mod login_import;
 pub mod openbot_browser_chrome;
 pub mod openbot_full_view;
 pub mod openbot_session;
 pub mod opencode_chrome;
 pub mod recorder_panel;
 pub mod store_panel;
+pub mod task_spaces;
 pub mod workspace;
 
+pub use agent_overlay::{
+    format_js_dialog_banner, format_manual_takeover_banner, format_permission_banner,
+    format_takeover_overlay_banner, project_cursor_to_canvas_px, AgentCursorState,
+    AgentOverlayState, JsDialogBannerModel, PermissionBannerModel, ProjectedCursorPx,
+    TakeoverOverlayBannerModel,
+};
 pub use cdp_surface::{decode_png_to_render_image, map_point_contain, CdpViewportSurface};
 pub use design_mode::{
     contain_draw_rect, project_css_rect_to_overlay_px, project_norm_bp_to_overlay_px,
@@ -20,6 +29,10 @@ pub use design_mode::{
 pub use engine_surface::{
     bgra_frame_to_render_image, compute_surface_draw_rect, map_point_cef_surface,
     map_point_cef_surface_with_frame, CefEngineSurface, CefEngineSurfaceEvent,
+};
+pub use login_import::{
+    collect_importable_profiles, format_login_import_feedback, format_tcc_keychain_guidance,
+    LocalBrowserProfileOption, LoginImportFeedback, LoginImportPopoverState,
 };
 pub use openbot_browser_chrome::{
     browser_profile_hue_color, openbot_browser_icon, render_browser_owner_avatar,
@@ -42,6 +55,10 @@ pub use openbot_session::{
 pub use opencode_chrome::OpenCodeBrowserUiState;
 pub use recorder_panel::{BrowserLogEntry, BrowserLogLevel, ChromeProbeUiState, RecorderPanelState};
 pub use store_panel::StorePanelState;
+pub use task_spaces::{
+    format_concise_action_pill, FinishSpacePlan, FinishSpacePolicy, TaskSpaceEntry, TaskSpaceKind,
+    TaskSpaceStatus, TaskSpacesState, TaskTabOrigin, USER_TASK_SPACE_ID,
+};
 pub use workspace::{
     ActiveBrowserInput, BrowserInspectorTab, BrowserWorkspace, BrowserWorkspaceConfig,
 };

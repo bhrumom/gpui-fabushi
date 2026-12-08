@@ -15,32 +15,8 @@ use thiserror::Error;
 pub const MAX_DOWNLOAD_FILENAME_CHARS: usize = 180;
 
 /// Explicit allow-list of DevTools Protocol (`CDP`) methods permitted for confined browser tools.
-pub const ALLOWED_CDP_METHODS: &[&str] = &[
-    "Accessibility.getFullAXTree",
-    "DOM.describeNode",
-    "DOM.enable",
-    "DOM.focus",
-    "DOM.getBoxModel",
-    "DOM.getContentQuads",
-    "DOM.getDocument",
-    "DOM.getFrameOwner",
-    "DOM.querySelector",
-    "DOM.querySelectorAll",
-    "DOM.resolveNode",
-    "DOM.scrollIntoViewIfNeeded",
-    "Input.dispatchKeyEvent",
-    "Input.dispatchMouseEvent",
-    "Input.insertText",
-    "Network.enable",
-    "Network.getResponseBody",
-    "Page.captureScreenshot",
-    "Page.getFrameTree",
-    "Page.getLayoutMetrics",
-    "Page.handleJavaScriptDialog",
-    "Runtime.callFunctionOn",
-    "Runtime.evaluate",
-    "Runtime.releaseObject",
-];
+/// Delegated directly to the canonical `browser-policy` crate so harness and engine never drift.
+pub const ALLOWED_CDP_METHODS: &[&str] = ::browser_policy::ALLOWED_CDP_METHODS;
 
 /// Authorization state governing whether reverse MCP `browser_*` tools may execute.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -257,9 +233,6 @@ impl BrowserPolicy {
                 "method '{method}' is not in ALLOWED_CDP_METHODS"
             )));
         }
-        if matches!(method, "Network.enable" | "Network.getResponseBody") {
-            return Ok(());
-        }
         ::browser_policy::check_cdp(method, params, true).map_err(Refusal::CdpDisallowed)
     }
 
@@ -350,4 +323,80 @@ fn extract_host(authority: &str) -> &str {
         }
     }
     authority.split(':').next().unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn allowed_cdp_methods_matches_canonical_browser_policy_with_zero_drift() {
+        assert_eq!(ALLOWED_CDP_METHODS, ::browser_policy::ALLOWED_CDP_METHODS);
+        let policy = BrowserPolicy::new("/tmp/fabushi-workspace", Some(PathBuf::from("/home/tester")));
+        for method in ALLOWED_CDP_METHODS {
+            assert!(BrowserPolicy::is_cdp_method_allowed(method));
+            let params = if *method == "Page.setInterceptFileChooserDialog" {
+                json!({ "enabled": true })
+            } else {
+                json!({})
+            };
+            assert!(
+                policy.validate_cdp_command(method, &params).is_ok(),
+                "expected allowed CDP method '{method}' to validate cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_cdp_command_enforces_strict_file_chooser_params_and_blocks_dangerous_methods() {
+        let policy = BrowserPolicy::new("/tmp/fabushi-workspace", Some(PathBuf::from("/home/tester")));
+
+        assert!(
+            policy
+                .validate_cdp_command("Page.setInterceptFileChooserDialog", &json!({ "enabled": false }))
+                .is_ok()
+        );
+        for bad_params in [
+            json!({}),
+            json!({ "enabled": "true" }),
+            json!({ "enabled": true, "cancel": true }),
+            json!({ "enabled": true, "extra": 1 }),
+            json!(true),
+        ] {
+            assert!(
+                matches!(
+                    policy.validate_cdp_command("Page.setInterceptFileChooserDialog", &bad_params),
+                    Err(Refusal::CdpDisallowed(_))
+                ),
+                "expected rejection for params {bad_params}"
+            );
+        }
+
+        for blocked in [
+            "Network.getCookies",
+            "Network.setCookies",
+            "Network.setExtraHTTPHeaders",
+            "Storage.getCookies",
+            "DOM.setFileInputFiles",
+            "Browser.close",
+            "Extensions.loadUnpacked",
+            "Page.navigate",
+        ] {
+            assert!(!BrowserPolicy::is_cdp_method_allowed(blocked));
+            assert!(matches!(
+                policy.validate_cdp_command(blocked, &json!({})),
+                Err(Refusal::CdpDisallowed(_))
+            ));
+        }
+
+        assert!(matches!(
+            policy.validate_cdp_command("DOM.getDocument", &json!({ "pierce": true })),
+            Err(Refusal::CdpDisallowed(_))
+        ));
+        assert!(matches!(
+            policy.validate_cdp_command("Runtime.evaluate", &json!({ "userGesture": true })),
+            Err(Refusal::CdpDisallowed(_))
+        ));
+    }
 }

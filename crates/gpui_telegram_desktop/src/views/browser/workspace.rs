@@ -49,10 +49,12 @@ use crate::components::bots::{
 };
 use crate::components::ui::{pop_last_char, sanitize_paste_text};
 use crate::theme::TdesktopThemePalette;
+use crate::views::browser::agent_overlay::AgentOverlayState;
 use crate::views::browser::design_mode::{
     render_design_mode_overlay, render_design_mode_tab, BrowserWorkspaceEvent, DesignHandoffTarget,
     DesignModePanelState,
 };
+use crate::views::browser::login_import::LoginImportPopoverState;
 use crate::views::browser::openbot_session::{
     browser_address_url, browser_completion, browser_display_url, browser_suggestions,
     format_teach_message_for_chat, BrowserDockUiState, BrowserSuggestion, BrowserTabEntry,
@@ -65,6 +67,7 @@ use crate::views::browser::recorder_panel::{
     BrowserLogLevel, ChromeProbeUiState, RecorderPanelState,
 };
 use crate::views::browser::store_panel::{render_store_tab, StorePanelState};
+use crate::views::browser::task_spaces::{TaskSpaceStatus, TaskSpacesState};
 use crate::views::browser::{
     decode_png_to_render_image, map_point_contain, BrowserEngineKind, CdpViewportSurface,
     CefEngineSurface, CefEngineSurfaceEvent,
@@ -624,6 +627,9 @@ pub struct BrowserWorkspace {
     pub recorder: RecorderPanelState,
     pub store: StorePanelState,
     pub design_mode: DesignModePanelState,
+    pub task_spaces: TaskSpacesState,
+    pub agent_overlay: AgentOverlayState,
+    pub login_import: LoginImportPopoverState,
     pub session: OpenBotBrowserSession,
     pub dock: BrowserDockUiState,
     pub teach: BrowserTeachUiState,
@@ -880,6 +886,9 @@ impl BrowserWorkspace {
             recorder: RecorderPanelState::default(),
             store,
             design_mode: DesignModePanelState::default(),
+            task_spaces: TaskSpacesState::new(Some(initial_tab_key)),
+            agent_overlay: AgentOverlayState::new(),
+            login_import: LoginImportPopoverState::default(),
             session,
             dock: BrowserDockUiState::new(),
             teach: BrowserTeachUiState::Inactive,
@@ -1039,310 +1048,84 @@ impl BrowserWorkspace {
         Ok(())
     }
 
-    fn render_subagent_top_banners(
-        &self,
-        ob: &crate::theme::openbot_palette::OpenBotPalette,
-        is_zh: bool,
+    pub(crate) fn active_backend_arc(&self) -> Option<Arc<dyn BrowserSessionBackend>> {
+        self.active_backend.clone()
+    }
+
+    /// Updates live agent cursor coordinates `(x, y)` and concise 3–6 word action pill from
+    /// `BrowserAutomationEvent::ActionStatusUpdated`. Automatically hides the cursor on user
+    /// takeover or when browsing `我的空间`.
+    pub fn apply_action_status_update(
+        &mut self,
+        session_id: String,
+        label: String,
+        x: Option<f64>,
+        y: Option<f64>,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let has_apr = self.pending_domain_approval.is_some();
-        let has_takeover = self.active_takeover_reason.is_some();
-        if !has_apr && !has_takeover {
-            return None;
+    ) {
+        let is_zh = self.language_id.starts_with("zh");
+        let now_ms = Self::now_epoch_ms();
+        let is_agent_controlled = self
+            .session_registry
+            .get_session(&session_id)
+            .map(|s| matches!(s.control_mode(), BrowserControlMode::AiControlling { .. }))
+            .unwrap_or_else(|| {
+                self.active_session_id == session_id
+                    && matches!(self.control_mode(), BrowserControlMode::AiControlling { .. })
+            });
+        self.task_spaces
+            .update_action_pill_for_session(&session_id, &label, is_zh, now_ms);
+        self.agent_overlay.update_action_status(
+            &session_id,
+            &label,
+            x,
+            y,
+            is_agent_controlled,
+            is_zh,
+            now_ms,
+        );
+        if self.active_session_id == session_id {
+            self.subagent_step_summary = Some(label);
         }
-        let mut container = div()
-            .id("fabushi-bw-subagent-top-banners")
-            .w_full()
-            .flex_shrink_0()
-            .px(px(12.0))
-            .py(px(8.0))
-            .bg(ob.bg_surface())
-            .border_b_1()
-            .border_color(ob.border_hairline())
-            .flex()
-            .flex_col()
-            .gap(px(8.0));
+        cx.notify();
+    }
 
-        if let Some(ref apr) = self.pending_domain_approval {
-            let disp = apr.display_info();
-            // Fail-closed: missing InputGuard keeps top-bar action buttons locked.
-            let unlocked = self
-                .pending_domain_approval_guard
-                .as_ref()
-                .map(|g| g.is_unlocked(std::time::Instant::now()))
-                .unwrap_or(false);
-            let accent_hex = if disp.has_spoof_warning {
-                0xEF4444
-            } else {
-                0x3B82F6
-            };
-
-            let mut allow_once = div()
-                .id("fabushi-bw-domain-allow-once")
-                .h(px(26.0))
-                .px(px(10.0))
-                .rounded(px(7.0))
-                .bg(ob.bg_control())
-                .border_1()
-                .border_color(ob.border_strong_hairline())
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ob.text_primary())
-                .child(if is_zh { "本次允许" } else { "Allow Once" });
-
-            let mut allow_always = div()
-                .id("fabushi-bw-domain-allow-always")
-                .h(px(26.0))
-                .px(px(10.0))
-                .rounded(px(7.0))
-                .bg(ob.accent())
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0xFFFFFF))
-                .child(if is_zh {
-                    "永久加入白名单"
-                } else {
-                    "Allow Always"
-                });
-
-            let mut deny_btn = div()
-                .id("fabushi-bw-domain-deny")
-                .h(px(26.0))
-                .px(px(10.0))
-                .rounded(px(7.0))
-                .bg(TdesktopThemePalette::rgba_with_alpha(0xEF4444, 0.14))
-                .border_1()
-                .border_color(TdesktopThemePalette::rgba_with_alpha(0xEF4444, 0.42))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0xEF4444))
-                .child(if is_zh { "拒绝" } else { "Deny" });
-
-            if unlocked {
-                allow_once = allow_once
-                    .cursor_pointer()
-                    .hover(|s| s.bg(ob.bg_control_hover()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            let _ = this.resolve_pending_domain_approval_from_bar(
-                                OriginApprovalDecision::AllowOnce,
-                                cx,
-                            );
-                        }),
-                    );
-                allow_always = allow_always
-                    .cursor_pointer()
-                    .hover(|s| s.bg(ob.accent_hover()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            let _ = this.resolve_pending_domain_approval_from_bar(
-                                OriginApprovalDecision::AllowAlways,
-                                cx,
-                            );
-                        }),
-                    );
-                deny_btn = deny_btn
-                    .cursor_pointer()
-                    .hover(|s| s.opacity(0.85))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            let _ = this.resolve_pending_domain_approval_from_bar(
-                                OriginApprovalDecision::Deny { note: None },
-                                cx,
-                            );
-                        }),
-                    );
-            } else {
-                allow_once = allow_once.opacity(0.45);
-                allow_always = allow_always.opacity(0.45);
-                deny_btn = deny_btn.opacity(0.45);
+    /// Synchronizes parallel Agent TaskSpace metadata from `BrowserAutomationEvent::TaskSpaceUpdated`
+    /// without stealing focus away from `我的空间`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_task_space_update(
+        &mut self,
+        space_id: String,
+        name: String,
+        status: String,
+        active_session_id: Option<String>,
+        tab_session_ids: Vec<String>,
+        action_label: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.language_id.starts_with("zh");
+        let now_ms = Self::now_epoch_ms();
+        let parsed_status = TaskSpaceStatus::from_wire_status(&status);
+        self.task_spaces.upsert_agent_space_event(
+            &space_id,
+            &name,
+            parsed_status,
+            active_session_id.as_deref(),
+            &tab_session_ids,
+            action_label.as_deref(),
+            is_zh,
+            now_ms,
+        );
+        if !matches!(parsed_status, TaskSpaceStatus::Running) {
+            if let Some(ref sid) = active_session_id {
+                self.agent_overlay.hide_cursor(sid);
             }
-
-            let mut apr_bar = div()
-                .w_full()
-                .p(px(10.0))
-                .rounded(px(10.0))
-                .bg(ob.bg_control())
-                .border_1()
-                .border_color(rgb(accent_hex))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_baseline()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.5))
-                                        .rounded_full()
-                                        .bg(TdesktopThemePalette::rgba_with_alpha(accent_hex, 0.16))
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(accent_hex))
-                                        .child(if is_zh { "域名授权" } else { "Domain Approval" }),
-                                )
-                                .when(!disp.host_prefix.is_empty(), |r| {
-                                    r.child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(ob.text_muted())
-                                            .child(disp.host_prefix.clone()),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(accent_hex))
-                                        .child(disp.registrable.clone()),
-                                )
-                                .when(!disp.host_suffix.is_empty(), |r| {
-                                    r.child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(ob.text_secondary())
-                                            .child(disp.host_suffix.clone()),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(deny_btn)
-                                .child(allow_once)
-                                .child(allow_always),
-                        ),
-                );
-            if let Some(warn) = disp.warning_text {
-                apr_bar = apr_bar.child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xEF4444))
-                        .child(format!("{warn}（Punycode: {}）", disp.punycode_host)),
-                );
+            for sid in &tab_session_ids {
+                self.agent_overlay.hide_cursor(sid);
             }
-            container = container.child(apr_bar);
         }
-
-        if let Some(ref reason) = self.active_takeover_reason {
-            let spec = crate::views::stage::cards::takeover_banner_spec(reason, is_zh);
-            container = container.child(
-                div()
-                    .w_full()
-                    .p(px(10.0))
-                    .rounded(px(10.0))
-                    .bg(TdesktopThemePalette::rgba_with_alpha(spec.accent_rgb, 0.12))
-                    .border_1()
-                    .border_color(rgb(spec.accent_rgb))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .px(px(7.0))
-                                            .py(px(1.5))
-                                            .rounded_full()
-                                            .bg(TdesktopThemePalette::rgba_with_alpha(
-                                                spec.accent_rgb,
-                                                0.22,
-                                            ))
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(spec.accent_rgb))
-                                            .child(spec.badge_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(ob.text_primary())
-                                            .truncate()
-                                            .child(spec.title),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(ob.text_secondary())
-                                    .child(spec.guidance),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("fabushi-bw-takeover-resume")
-                            .flex_shrink_0()
-                            .h(px(28.0))
-                            .px(px(11.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(spec.accent_rgb))
-                            .hover(|s| s.opacity(0.9))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.active_takeover_reason = None;
-                                    this.user_resume_ai(cx);
-                                }),
-                            )
-                            .child(if is_zh {
-                                "我已完成 / 继续执行"
-                            } else {
-                                "I'm done / Resume"
-                            }),
-                    ),
-            );
-        }
-
-        Some(container.into_any_element())
+        cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+        cx.notify();
     }
 
     pub fn cef_host(&self) -> &Arc<CefEngineHost> {
@@ -2512,12 +2295,22 @@ impl BrowserWorkspace {
     ) {
         match ev {
             BrowserAutomationEvent::StepStarted {
+                session_id,
                 step_index,
                 operation,
                 locator,
                 url,
-                ..
             } => {
+                let is_zh = self.language_id.starts_with("zh");
+                let label = crate::views::browser::openbot_session::browser_action_label(
+                    &operation, is_zh,
+                );
+                self.task_spaces.update_action_pill_for_session(
+                    &session_id,
+                    label,
+                    is_zh,
+                    Self::now_epoch_ms(),
+                );
                 let detail = locator
                     .as_ref()
                     .map(format_locator_summary)
@@ -2603,6 +2396,19 @@ impl BrowserWorkspace {
                 paused_at_step,
                 takeover_reason,
             } => {
+                let is_zh = self.language_id.starts_with("zh");
+                let waiting_mode = BrowserControlMode::WaitingForTakeover {
+                    reason: reason.clone(),
+                };
+                self.agent_overlay.hide_cursor(&session_id);
+                self.task_spaces.sync_agent_session_tab(
+                    &session_id,
+                    &self.dock.active_agent.name,
+                    &waiting_mode,
+                    Some(&reason),
+                    is_zh,
+                    Self::now_epoch_ms(),
+                );
                 let is_active_tab = self.active_session_id == session_id
                     && self
                         .session
@@ -2613,9 +2419,7 @@ impl BrowserWorkspace {
                     self.active_takeover_reason = Some(tr);
                 }
                 if is_active_tab {
-                    self.control_mode = BrowserControlMode::WaitingForTakeover {
-                        reason: reason.clone(),
-                    };
+                    self.control_mode = waiting_mode;
                     self.sync_cdp_surface_interactivity(cx);
                     if let Some(ref surface) = self.cdp_surface {
                         if self.active_engine == BrowserEngineKind::RustCdp
@@ -2639,6 +2443,16 @@ impl BrowserWorkspace {
             BrowserAutomationEvent::ControlModeChanged {
                 session_id, mode, ..
             } => {
+                let is_zh = self.language_id.starts_with("zh");
+                self.agent_overlay.on_control_mode_changed(&session_id, &mode);
+                self.task_spaces.sync_agent_session_tab(
+                    &session_id,
+                    &self.dock.active_agent.name,
+                    &mode,
+                    None,
+                    is_zh,
+                    Self::now_epoch_ms(),
+                );
                 let is_active_tab = self.active_session_id == session_id
                     && self
                         .session
@@ -2815,6 +2629,32 @@ impl BrowserWorkspace {
                 );
                 self.set_pending_domain_approval(card, cx);
                 cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+            }
+            BrowserAutomationEvent::ActionStatusUpdated {
+                session_id,
+                label,
+                x,
+                y,
+            } => {
+                self.apply_action_status_update(session_id, label, x, y, cx);
+            }
+            BrowserAutomationEvent::TaskSpaceUpdated {
+                space_id,
+                name,
+                status,
+                active_session_id,
+                tab_session_ids,
+                action_label,
+            } => {
+                self.apply_task_space_update(
+                    space_id,
+                    name,
+                    status,
+                    active_session_id,
+                    tab_session_ids,
+                    action_label,
+                    cx,
+                );
             }
         }
     }
@@ -3087,6 +2927,35 @@ impl BrowserWorkspace {
         }
 
         let session_control_mode = control_mode.unwrap_or_else(|| session.control_mode());
+        let is_zh = self.language_id.starts_with("zh");
+        let action_hint = match &session_control_mode {
+            BrowserControlMode::AiControlling { status_text, .. }
+                if !status_text.trim().is_empty() =>
+            {
+                Some(status_text.as_str())
+            }
+            BrowserControlMode::WaitingForTakeover { reason } if !reason.trim().is_empty() => {
+                Some(reason.as_str())
+            }
+            _ => None,
+        };
+        let fallback_space_name = target_title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.dock.active_agent.name.as_str());
+        self.task_spaces.sync_agent_session_tab(
+            &trimmed_sid,
+            fallback_space_name,
+            &session_control_mode,
+            action_hint,
+            is_zh,
+            Self::now_epoch_ms(),
+        );
+        self.agent_overlay
+            .on_control_mode_changed(&trimmed_sid, &session_control_mode);
+        if effective_activate {
+            self.task_spaces.select_tab(&trimmed_sid);
+        }
         let shared_cef_tab = backend
             .cef_surface_target()
             .and_then(|(host, tid)| Arc::ptr_eq(&host, &self.cef_host).then_some(tid));
@@ -4391,6 +4260,10 @@ impl BrowserWorkspace {
         } else {
             self.control_mode = BrowserControlMode::UserTakeover { paused_at_step: 0 };
         }
+        self.agent_overlay.hide_cursor(&self.active_session_id);
+        let active_space_id = self.task_spaces.active_space_id.clone();
+        let is_zh = self.language_id.starts_with("zh");
+        let _ = self.task_spaces.take_over_space(&active_space_id, is_zh);
         if let Some(tab) = self.session.active_tab_mut() {
             tab.user_control = true;
         }
@@ -4451,6 +4324,11 @@ impl BrowserWorkspace {
             self.control_mode = BrowserControlMode::Idle;
             false
         };
+        let active_space_id = self.task_spaces.active_space_id.clone();
+        let is_zh = self.language_id.starts_with("zh");
+        let _ = self.task_spaces.hand_back_space(&active_space_id, is_zh);
+        self.agent_overlay
+            .on_control_mode_changed(&self.active_session_id, &self.control_mode);
         if let Some(tab) = self.session.active_tab_mut() {
             tab.user_control = false;
         }
@@ -4821,6 +4699,7 @@ impl BrowserWorkspace {
     pub fn has_covering_popover(&self) -> bool {
         self.page_menu_open
             || self.tab_context_menu_tab_id.is_some()
+            || self.login_import.open
             || self.opencode_ui.has_open_popover()
             || (self.address_suggestions_open && !self.current_address_suggestions().is_empty())
     }
@@ -4828,10 +4707,12 @@ impl BrowserWorkspace {
     pub fn close_all_browser_popovers(&mut self) -> bool {
         let had = self.page_menu_open
             || self.tab_context_menu_tab_id.is_some()
+            || self.login_import.open
             || self.address_suggestions_open
             || self.opencode_ui.close_popovers();
         self.page_menu_open = false;
         self.tab_context_menu_tab_id = None;
+        self.login_import.open = false;
         self.address_suggestions_open = false;
         self.address_suggestion_active_idx = None;
         had
@@ -5038,6 +4919,7 @@ impl BrowserWorkspace {
         self.automation_session = None;
         self.control_mode = BrowserControlMode::Idle;
         self.active_session_id = tab_id.clone();
+        self.task_spaces.register_user_tab(&tab_id, true);
         self.url_input = resolved_url.clone();
         self.current_url = resolved_url.clone();
         self.page_title = resolved_title;
@@ -5078,6 +4960,7 @@ impl BrowserWorkspace {
         if !self.session.activate_tab(tab_id) {
             return false;
         }
+        self.task_spaces.select_tab(tab_id);
         if let Some(live_sess) = self.session_registry.get_session(tab_id) {
             let tab_meta = self.session.tab_by_id(tab_id).cloned();
             let backend = live_sess.backend();
@@ -5294,6 +5177,7 @@ impl BrowserWorkspace {
             }
             self.wkwebview_zooms.remove(id);
             self.session_registry.unregister_backend(id);
+            self.agent_overlay.clear_session(id);
             if let Some(tab) = self.session.tab_by_id_mut(id) {
                 if let Some(img) = tab.preview.image.take() {
                     closing_previews.push(img);
@@ -5302,6 +5186,9 @@ impl BrowserWorkspace {
         }
         crate::ui::drop_exclusive_images_app(cx, closing_previews);
         let closed = self.session.close_tabs(tab_ids);
+        let open_ids: Vec<String> = self.session.tabs.iter().map(|t| t.id.clone()).collect();
+        self.task_spaces
+            .sync_with_open_tabs(&open_ids, self.session.active_tab_id.as_deref());
         if closed == 0 {
             return 0;
         }
@@ -7784,6 +7671,9 @@ impl Render for BrowserWorkspace {
                     }
                 }))
                 .child(body)
+                .when_some(self.render_agent_cursor_overlay(&ob, cx), |host, cursor| {
+                    host.child(cursor)
+                })
                 .when_some(modal_overlay, |host, modal| host.child(modal))
                 .when(self.design_mode.enabled, |host| {
                     host.child(render_design_mode_overlay(self, pal, &lang, cx))
@@ -7864,6 +7754,9 @@ impl Render for BrowserWorkspace {
                     }
                 }))
                 .child(surface.clone())
+                .when_some(self.render_agent_cursor_overlay(&ob, cx), |host, cursor| {
+                    host.child(cursor)
+                })
                 .when(self.design_mode.enabled, |host| {
                     host.child(render_design_mode_overlay(self, pal, &lang, cx))
                 })
@@ -7922,7 +7815,7 @@ impl Render for BrowserWorkspace {
                 .into_any_element()
         };
 
-        let subagent_banners = self.render_subagent_top_banners(&ob, is_zh, cx);
+        let subagent_banners = self.render_agent_takeover_and_dialog_banners(&ob, is_zh, cx);
         let viewport_with_banners: AnyElement = if let Some(banners) = subagent_banners {
             div()
                 .flex_1()

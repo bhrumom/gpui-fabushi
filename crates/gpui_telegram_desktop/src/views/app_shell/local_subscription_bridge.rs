@@ -963,7 +963,7 @@ pub fn build_legacy_save_provider_request(
         SubscriptionKind::CodexChatGpt => (
             "codex_responses",
             "https://chatgpt.com/backend-api/codex",
-            "codex-mini-latest",
+            fabushi_harness::gateway::DEFAULT_CODEX_CHATGPT_MODEL,
         ),
         SubscriptionKind::ClaudeCode => (
             "anthropic_messages",

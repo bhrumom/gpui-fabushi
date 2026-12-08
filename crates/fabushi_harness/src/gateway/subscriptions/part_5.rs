@@ -512,3 +512,39 @@ pub fn discover_openbot_native_local_accounts_in_home(
 
     dedup_syncable_items(items)
 }
+
+#[cfg(test)]
+mod codex_default_and_oauth_recovery_tests {
+    use super::*;
+    use crate::gateway::{IpPreference, ProxyRouteCandidate};
+
+    #[test]
+    fn chatgpt_codex_model_helpers_and_oauth_recovery_plan() {
+        assert_eq!(DEFAULT_CODEX_CHATGPT_MODEL, "gpt-6.1-sol");
+        assert!(is_chatgpt_codex_base_url(
+            "https://chatgpt.com/backend-api/codex"
+        ));
+        assert!(!is_chatgpt_codex_base_url("https://api.openai.com/v1"));
+        assert!(!is_chatgpt_codex_base_url(
+            "http://127.0.0.1:8080/backend-api/codex"
+        ));
+
+        assert!(is_unsupported_chatgpt_codex_model("codex-mini-latest"));
+        assert!(is_unsupported_chatgpt_codex_model("gpt-4o"));
+        assert!(!is_unsupported_chatgpt_codex_model("gpt-6.1-sol"));
+
+        let direct_plan = build_oauth_recovery_plan(&[ProxyRouteCandidate::Direct]);
+        assert_eq!(direct_plan.len(), 2);
+        assert_eq!(direct_plan[0], (ProxyRouteCandidate::Direct, IpPreference::Ipv4Only, false));
+        assert_eq!(direct_plan[1], (ProxyRouteCandidate::Direct, IpPreference::Ipv6Only, true));
+
+        let mixed_plan = build_oauth_recovery_plan(&[
+            ProxyRouteCandidate::Proxy("http://127.0.0.1:10808".to_string()),
+            ProxyRouteCandidate::Direct,
+        ]);
+        assert_eq!(mixed_plan.len(), 3);
+        assert!(!mixed_plan[0].2);
+        assert_eq!(mixed_plan[1], (ProxyRouteCandidate::Direct, IpPreference::Ipv4Only, false));
+        assert_eq!(mixed_plan[2], (ProxyRouteCandidate::Direct, IpPreference::Ipv6Only, true));
+    }
+}

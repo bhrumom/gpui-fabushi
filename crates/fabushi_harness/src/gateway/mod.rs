@@ -19,12 +19,13 @@ pub use http_proxy::{
     build_proxy_aware_http_client_with_ip_preference, current_effective_proxy_config,
     current_proxy_fingerprint, default_ip_preference, extract_pac_candidates_from_script,
     format_proxy_endpoint, format_reqwest_error_chain, host_matches_no_proxy,
-    invalidate_system_proxy_cache, ipv4_preferred_dns_resolver, note_working_route_for_url,
+    invalidate_system_proxy_cache, ipv4_preferred_dns_resolver,
+    note_working_route_and_ip_preference_for_url, note_working_route_for_url,
     order_socket_addrs, parse_macos_scutil_proxy_output, parse_pac_result_string,
     parse_proxy_config_from_env, parse_proxy_config_from_lookup, parse_windows_proxy_settings,
     parse_windows_reg_query_output, preferred_dns_resolver, redact_proxy_url_credentials,
     redact_url_query_secrets, resolve_proxy_route_candidates, resolve_proxy_url_for_target,
-    set_app_proxy_override, set_shell_env_proxy_resolver,
+    set_app_proxy_override, set_shell_env_proxy_resolver, sticky_ip_preference_for_host,
 };
 pub use import::{
     ImportError, ImportedProviderSpec, parse_dotenv_providers, parse_magpie_import_link,
@@ -90,17 +91,18 @@ pub use routing::{
 };
 pub use subscriptions::{
     CachedVertexToken, ClientSubscriptionSyncItem, CodexOAuthCredentials, CodexTokenManager,
-    DEFAULT_CODEX_CLIENT_ID, DEFAULT_TOKEN_REFRESH_LEAD_TIME_MS, GOOGLE_OAUTH2_TOKEN_URL,
-    GoogleOAuthTokenResponse, OPENAI_OAUTH2_TOKEN_URL, SubscriptionAccount, SubscriptionKind,
-    SubscriptionRegistry, TokenRefreshError, VertexAdcCredentials, VertexTokenManager,
-    decode_claude_keychain_secret_text, decode_jwt_payload, default_models_for_subscription_kind,
+    DEFAULT_CODEX_CHATGPT_MODEL, DEFAULT_CODEX_CLIENT_ID, DEFAULT_TOKEN_REFRESH_LEAD_TIME_MS,
+    GOOGLE_OAUTH2_TOKEN_URL, GoogleOAuthTokenResponse, OPENAI_OAUTH2_TOKEN_URL,
+    SubscriptionAccount, SubscriptionKind, SubscriptionRegistry, TokenRefreshError,
+    VertexAdcCredentials, VertexTokenManager, decode_claude_keychain_secret_text,
+    decode_jwt_payload, default_models_for_subscription_kind,
     discover_openbot_native_local_accounts_in_home, discover_subscriptions_in_home,
-    discover_syncable_subscriptions_in_home, extract_jwt_exp_ms,
+    discover_syncable_subscriptions_in_home, extract_jwt_exp_ms, is_chatgpt_codex_base_url,
     is_cross_device_syncable_subscription, is_local_proxy_model_alias, is_loopback_server_url,
-    is_sensitive_header_name, parse_gcloud_config_default, parse_magpie_logins,
-    parse_magpie_providers, parse_vertex_adc_credentials, persist_codex_auth_json,
-    probe_claude_cli_auth_status, redact_header_value, redact_oauth_error_body, scan_claude_dirs,
-    scan_gemini_dirs, scan_magpie_dir, scan_vertex_adc,
+    is_sensitive_header_name, is_unsupported_chatgpt_codex_model, parse_gcloud_config_default,
+    parse_magpie_logins, parse_magpie_providers, parse_vertex_adc_credentials,
+    persist_codex_auth_json, probe_claude_cli_auth_status, redact_header_value,
+    redact_oauth_error_body, scan_claude_dirs, scan_gemini_dirs, scan_magpie_dir, scan_vertex_adc,
 };
 
 #[cfg(test)]

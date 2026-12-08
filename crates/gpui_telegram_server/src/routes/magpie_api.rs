@@ -2023,12 +2023,24 @@ pub async fn magpie_subscriptions_get(
                         "gemini-2.5-flash".to_string(),
                         "gemini-2.5-pro".to_string(),
                     ],
-                    SubscriptionKind::CodexChatGpt => vec![
-                        s.default_model
+                    SubscriptionKind::CodexChatGpt => {
+                        let primary = s
+                            .default_model
                             .clone()
-                            .unwrap_or_else(|| "codex-mini-latest".to_string()),
-                        "gpt-4o".to_string(),
-                    ],
+                            .filter(|m| {
+                                !fabushi_harness::gateway::is_unsupported_chatgpt_codex_model(m)
+                            })
+                            .unwrap_or_else(|| {
+                                fabushi_harness::gateway::DEFAULT_CODEX_CHATGPT_MODEL.to_string()
+                            });
+                        let mut list = vec![primary];
+                        for extra in ["gpt-6.2-sol", "gpt-6.1-sol"] {
+                            if !list.iter().any(|m| m.eq_ignore_ascii_case(extra)) {
+                                list.push(extra.to_string());
+                            }
+                        }
+                        list
+                    }
                     SubscriptionKind::ClaudeCode => vec![
                         "claude-sonnet-4-20250514".to_string(),
                         "claude-3-5-haiku-20241022".to_string(),

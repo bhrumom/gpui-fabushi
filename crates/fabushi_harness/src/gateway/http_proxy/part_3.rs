@@ -434,19 +434,40 @@ pub(super) fn resolve_dynamic_proxy_for_url(target: &reqwest::Url) -> Option<Str
 pub enum IpPreference {
     /// Order IPv4 addresses ahead of IPv6 addresses while keeping all IPv6 addresses as fallback.
     Ipv4First,
+    /// Prefer IPv4 exclusively whenever any IPv4 address is resolved (prevents Happy Eyeballs
+    /// from escaping an IPv4-only TUN onto physical IPv6); falls back to original addresses on
+    /// IPv6-only domains where no A records exist.
+    Ipv4Only,
     /// Order IPv6 addresses ahead of IPv4 addresses while keeping all IPv4 addresses as fallback.
     Ipv6First,
+    /// Prefer IPv6 exclusively whenever any IPv6 address is resolved (clean probe for IPv6-only /
+    /// IPv4-blocked networks); falls back to original addresses on IPv4-only domains.
+    Ipv6Only,
     /// Keep the exact address order returned by the OS resolver.
     System,
 }
 
 impl IpPreference {
-    /// Parses `FABUSHI_IP_PREFERENCE` values (`ipv4`, `ipv6`, `system`), defaulting to `Ipv4First`.
+    /// Parses `FABUSHI_IP_PREFERENCE` values (`ipv4`, `ipv4-only`, `ipv6`, `ipv6-only`, `system`),
+    /// defaulting to `Ipv4First`.
     pub fn parse_env_value(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "ipv4_only" | "ipv4-only" | "v4only" | "v4-only" | "4only" => Self::Ipv4Only,
+            "ipv6_only" | "ipv6-only" | "v6only" | "v6-only" | "6only" => Self::Ipv6Only,
             "ipv6" | "v6" | "ipv6_first" | "ipv6-first" => Self::Ipv6First,
             "system" | "default" | "os" | "auto" => Self::System,
             _ => Self::Ipv4First,
+        }
+    }
+
+    /// Short diagnostic label for transport route logs and user-facing error details.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Ipv4First => "ipv4",
+            Self::Ipv4Only => "ipv4-only",
+            Self::Ipv6First => "ipv6",
+            Self::Ipv6Only => "ipv6-only",
+            Self::System => "system",
         }
     }
 }
@@ -460,37 +481,70 @@ pub fn default_ip_preference() -> IpPreference {
         .unwrap_or(IpPreference::Ipv4First)
 }
 
-/// Stably reorders resolved socket addresses according to `pref` without dropping any address.
+/// Stably reorders (or family-filters for `*Only` modes when the requested family is present)
+/// resolved socket addresses according to `pref`. Never returns an empty list when `addrs` is
+/// non-empty, so IPv6-only and IPv4-only hosts remain reachable.
 pub fn order_socket_addrs(mut addrs: Vec<SocketAddr>, pref: IpPreference) -> Vec<SocketAddr> {
     match pref {
         IpPreference::Ipv4First => {
             addrs.sort_by_key(|addr| addr.is_ipv6());
         }
+        IpPreference::Ipv4Only => {
+            if addrs.iter().any(|addr| addr.is_ipv4()) {
+                addrs.retain(|addr| addr.is_ipv4());
+            }
+        }
         IpPreference::Ipv6First => {
             addrs.sort_by_key(|addr| addr.is_ipv4());
+        }
+        IpPreference::Ipv6Only => {
+            if addrs.iter().any(|addr| addr.is_ipv6()) {
+                addrs.retain(|addr| addr.is_ipv6());
+            }
         }
         IpPreference::System => {}
     }
     addrs
 }
 
-/// Dual-stack aware `reqwest` DNS resolver that orders addresses according to [`IpPreference`]
-/// while keeping every resolved address available for Happy Eyeballs fallback.
+/// Dual-stack aware `reqwest` DNS resolver that orders or family-isolates addresses according to
+/// [`IpPreference`], optionally honoring per-host sticky verified IP preferences when no explicit
+/// `FABUSHI_IP_PREFERENCE` override is set.
 #[derive(Debug, Clone, Copy)]
 pub struct PreferredIpDnsResolver {
     pub(super) preference: IpPreference,
+    pub(super) honor_sticky_host: bool,
 }
 
 impl PreferredIpDnsResolver {
     pub const fn new(preference: IpPreference) -> Self {
-        Self { preference }
+        Self {
+            preference,
+            honor_sticky_host: false,
+        }
+    }
+
+    pub const fn with_sticky_host_override(preference: IpPreference) -> Self {
+        Self {
+            preference,
+            honor_sticky_host: true,
+        }
     }
 }
 
 impl reqwest::dns::Resolve for PreferredIpDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
-        let pref = self.preference;
+        let pref = if self.honor_sticky_host
+            && std::env::var_os("FABUSHI_IP_PREFERENCE").is_none()
+            && matches!(
+                self.preference,
+                IpPreference::Ipv4First | IpPreference::Ipv6First
+            ) {
+            sticky_ip_preference_for_host(&host).unwrap_or(self.preference)
+        } else {
+            self.preference
+        };
         Box::pin(async move {
             let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0u16))
                 .await
@@ -663,6 +717,9 @@ pub fn build_proxy_aware_http_client_builder_with_ip_preference(
     match pref {
         IpPreference::System => builder,
         IpPreference::Ipv4First | IpPreference::Ipv6First => {
+            builder.dns_resolver(Arc::new(PreferredIpDnsResolver::with_sticky_host_override(pref)))
+        }
+        IpPreference::Ipv4Only | IpPreference::Ipv6Only => {
             builder.dns_resolver(preferred_dns_resolver(pref))
         }
     }

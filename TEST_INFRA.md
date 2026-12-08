@@ -3875,3 +3875,20 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, CLI isolation clean).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions).
+
+### Fabushi v2.23.1 Adaptive Network Transport, Diagnostic Fidelity & Codex Multi-Account Fallback Verification (2026-12-08)
+
+- **Scope**:
+  - **Layer 1 Single-Family DNS Isolation & Sticky IP Preference** (`crates/fabushi_harness/src/gateway/http_proxy/{mod.rs, part_3.rs, part_4.rs}`, `crates/fabushi_harness/src/gateway/mod.rs`):
+    - Added `IpPreference::Ipv4Only` / `IpPreference::Ipv6Only` (with `short_label()` and env parsing) so dual-stack hosts behind IPv4-only TUNs never escape into physical IPv6 Happy Eyeballs while single-stack IPv6-only/IPv4-only domains retain all resolved addresses.
+    - Extended sticky route memory (`note_working_route_and_ip_preference_for_url` + `sticky_ip_preference_for_host`) keyed by host and proxy fingerprint, automatically honored by `PreferredIpDnsResolver::with_sticky_host_override` and cleared on `invalidate_system_proxy_cache()`.
+  - **OAuth Refresh & ChatGPT Codex Model Compatibility** (`crates/fabushi_harness/src/gateway/subscriptions/{mod.rs, part_2.rs, part_3.rs, part_5.rs}`, `crates/gpui_telegram_desktop/src/views/app_shell/local_subscription_bridge.rs`, `crates/gpui_telegram_server/src/routes/magpie_api.rs`):
+    - Exported `DEFAULT_CODEX_CHATGPT_MODEL = "gpt-6.1-sol"`, `is_chatgpt_codex_base_url`, and `is_unsupported_chatgpt_codex_model`; removed unsupported `codex-mini-latest` defaults/fallbacks for ChatGPT OAuth Codex subscriptions while keeping OpenAI API-key paths intact.
+    - Upgraded `VertexTokenManager` and `CodexTokenManager` token-refresh recovery via shared `build_oauth_recovery_plan` (`Ipv4Only` then `Ipv6Only`, preserving primary failure cause).
+  - **Agent ProviderRouter Resilience** (`crates/gpui_telegram_agent/src/hermes/providers.rs`, `crates/fabushi_harness/src/gateway/routing/mod.rs`):
+    - Rebuilt `send_provider_http_json_recovery_candidates` with strict single-family Direct probes, a short-backoff primary retry for 1-second TUN/proxy flaps, and primary-cause preservation (`alt [...]` suffix only for distinct secondary causes).
+    - Inherited active requested models first on same-family fallback accounts (`fallback_chain_same_model`), raised default response-header timeout to `180s` (fast connect timeouts intact), added one zero-output SSE stream-drop retry (`!already_emitted`), and rolled back transport-only seat cooldowns via `RouteRuntimeMetrics::clear_seat_cooldown` on global `AllExhausted`.
+- **Verification**:
+  - Local `fabushi_harness gateway::`: **9 / 9 PASS** (`order_socket_addrs_supports_strict_single_family_with_single_stack_fallback`, `sticky_working_ip_preference_records_reads_and_clears_on_invalidation`, `chatgpt_codex_model_helpers_and_oauth_recovery_plan`, plus existing routing/protocol/catalog tests).
+  - Local guardrails: `check_opencode_guardrails.py` (**6/6 PASS**), `check_fabushi_harness_guardrails.py` (**7/7 strict PASS**, all files ≤ 800 lines), `verify_ledger_closure.py --ci-without-upstream --skip-cargo` (Gates 1–6.6 PASS), `clean_build_garbage.py` PASS.
+  - Full workspace compilation, Nextest (`gpui_telegram_agent`, `gpui_telegram_server`, `gpui_telegram_desktop`, `fabushi_harness`), and release packaging verified on GitHub Actions CI & Release (`v2.23.1`).

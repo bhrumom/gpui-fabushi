@@ -656,6 +656,14 @@ impl RouteRuntimeMetrics {
         }
     }
 
+    pub fn clear_seat_cooldown(&mut self, seat_key: &str) {
+        self.circuit_breaker.rests.remove(seat_key);
+        if let Some(seat) = self.seats.get_mut(seat_key) {
+            seat.cooldown_until_ms = 0;
+            seat.consecutive_failures = 0;
+        }
+    }
+
     pub fn push_trace(&mut self, trace: RouteDecisionTrace) {
         if self.traces.len() >= MAX_TRACE_RING {
             self.traces.pop_front();

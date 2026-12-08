@@ -52,6 +52,63 @@ impl SubscriptionKind {
     }
 }
 
+/// Default model used for ChatGPT OAuth Codex subscriptions (`chatgpt.com/backend-api/codex`).
+/// OpenAI's ChatGPT Codex backend rejects `codex-mini-latest` with HTTP 400 (`model_not_found`),
+/// so subscription defaults and fallbacks must use a ChatGPT-supported Codex model.
+pub const DEFAULT_CODEX_CHATGPT_MODEL: &str = "gpt-6.1-sol";
+
+/// Returns `true` when `base_url` targets the ChatGPT OAuth Codex backend rather than the OpenAI
+/// API-key `/v1` endpoint or a local loopback proxy.
+pub fn is_chatgpt_codex_base_url(base_url: &str) -> bool {
+    let lower = base_url.trim().to_ascii_lowercase();
+    lower.contains("/backend-api/codex") && !is_loopback_server_url(&lower)
+}
+
+/// Returns `true` for legacy OpenAI API models that the ChatGPT Codex OAuth backend explicitly
+/// rejects (`HTTP 400: The '...' model is not supported when using Codex with a ChatGPT account`).
+pub fn is_unsupported_chatgpt_codex_model(model: &str) -> bool {
+    matches!(
+        model.trim().to_ascii_lowercase().as_str(),
+        "codex-mini-latest" | "gpt-4o" | "gpt-4o-mini"
+    )
+}
+
+pub(super) fn build_oauth_recovery_plan(
+    candidates: &[crate::gateway::ProxyRouteCandidate],
+) -> Vec<(
+    crate::gateway::ProxyRouteCandidate,
+    crate::gateway::IpPreference,
+    bool,
+)> {
+    use crate::gateway::{IpPreference, ProxyRouteCandidate};
+    let default_pref = crate::gateway::default_ip_preference();
+    let (primary_direct_pref, alt_direct_pref) = match default_pref {
+        IpPreference::Ipv6First | IpPreference::Ipv6Only => {
+            (IpPreference::Ipv6Only, IpPreference::Ipv4Only)
+        }
+        IpPreference::Ipv4First | IpPreference::Ipv4Only | IpPreference::System => {
+            (IpPreference::Ipv4Only, IpPreference::Ipv6Only)
+        }
+    };
+    let mut plan = Vec::new();
+    let mut saw_direct = false;
+    for cand in candidates.iter().take(4) {
+        match cand {
+            ProxyRouteCandidate::Direct => {
+                saw_direct = true;
+                plan.push((cand.clone(), primary_direct_pref, false));
+            }
+            ProxyRouteCandidate::Proxy(_) => {
+                plan.push((cand.clone(), IpPreference::Ipv4First, false));
+            }
+        }
+    }
+    if saw_direct {
+        plan.push((ProxyRouteCandidate::Direct, alt_direct_pref, true));
+    }
+    plan
+}
+
 pub fn is_sensitive_header_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     lower == "authorization"
@@ -505,27 +562,36 @@ impl VertexTokenManager {
             Ok(ok) => ok,
             Err(TokenRefreshError::Http(first_err)) => {
                 crate::gateway::invalidate_system_proxy_cache();
-                let mut last_err = TokenRefreshError::Http(first_err);
+                let mut primary_err = TokenRefreshError::Http(first_err);
                 let mut recovered = None;
                 if let Ok(parsed_url) = reqwest::Url::parse(&self.token_url) {
                     let candidates = crate::gateway::resolve_proxy_route_candidates(&parsed_url);
-                    for cand in candidates.into_iter().take(4) {
-                        let retry_client = crate::gateway::build_http_client_for_route(
-                            &cand,
-                            Some(std::time::Duration::from_secs(10)),
-                            Some(std::time::Duration::from_secs(15)),
-                            true,
-                            true,
-                            None,
-                        );
+                    let plan = build_oauth_recovery_plan(&candidates);
+                    for (cand, ip_pref, is_alt_ip_family) in plan {
+                        let connect_secs = if is_alt_ip_family { 6 } else { 10 };
+                        let retry_client =
+                            crate::gateway::build_http_client_for_route_with_ip_preference(
+                                &cand,
+                                ip_pref,
+                                Some(std::time::Duration::from_secs(connect_secs)),
+                                Some(std::time::Duration::from_secs(15)),
+                                true,
+                                None,
+                            );
                         match self.execute_refresh(&retry_client).await {
                             Ok(ok) => {
-                                crate::gateway::note_working_route_for_url(&parsed_url, &cand);
+                                crate::gateway::note_working_route_and_ip_preference_for_url(
+                                    &parsed_url,
+                                    &cand,
+                                    Some(ip_pref),
+                                );
                                 recovered = Some(ok);
                                 break;
                             }
                             Err(TokenRefreshError::Http(e)) => {
-                                last_err = TokenRefreshError::Http(e);
+                                if !is_alt_ip_family {
+                                    primary_err = TokenRefreshError::Http(e);
+                                }
                             }
                             Err(other) => return Err(other),
                         }
@@ -533,7 +599,7 @@ impl VertexTokenManager {
                 }
                 match recovered {
                     Some(ok) => ok,
-                    None => return Err(last_err),
+                    None => return Err(primary_err),
                 }
             }
             Err(other) => return Err(other),

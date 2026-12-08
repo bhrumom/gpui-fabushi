@@ -146,6 +146,9 @@ static STICKY_WORKING_ROUTES: LazyLock<
     Mutex<HashMap<String, (Instant, String, ProxyRouteCandidate)>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+static STICKY_WORKING_IP_PREFS: LazyLock<Mutex<HashMap<String, (Instant, String, IpPreference)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// Clears all cached OS system proxy, PAC, loopback-reachability, and sticky-route snapshots so
 /// the very next HTTP request reads fresh OS network/proxy settings immediately (e.g., when
 /// clicking "Refresh & Activate" after enabling or switching a VPN/Clash/V2Ray/Surge proxy).
@@ -163,6 +166,9 @@ pub fn invalidate_system_proxy_cache() {
         guard.clear();
     }
     if let Ok(mut guard) = STICKY_WORKING_ROUTES.lock() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = STICKY_WORKING_IP_PREFS.lock() {
         guard.clear();
     }
 }
@@ -194,6 +200,18 @@ pub fn set_shell_env_proxy_resolver(resolver: Option<ShellProxyResolverFn>) {
 /// Records a verified working outbound route for `target`'s origin under the current proxy
 /// configuration so subsequent turns use it immediately on Attempt 1 without repeating timeouts.
 pub fn note_working_route_for_url(target: &reqwest::Url, route: &ProxyRouteCandidate) {
+    note_working_route_and_ip_preference_for_url(target, route, None);
+}
+
+/// Records both a verified working outbound route and an optional verified [`IpPreference`]
+/// (e.g. `Ipv4Only` on IPv4-only TUN hosts or `Ipv6Only` on IPv6-only/IPv4-blocked networks)
+/// under the current proxy fingerprint so subsequent turns succeed on Attempt 1 without repeating
+/// dual-stack Happy Eyeballs escapes or wrong-family retries.
+pub fn note_working_route_and_ip_preference_for_url(
+    target: &reqwest::Url,
+    route: &ProxyRouteCandidate,
+    ip_pref: Option<IpPreference>,
+) {
     let Some(origin_key) = origin_cache_key(target) else {
         return;
     };
@@ -202,7 +220,36 @@ pub fn note_working_route_for_url(target: &reqwest::Url, route: &ProxyRouteCandi
         if guard.len() > 128 {
             guard.retain(|_, (ts, _, _)| ts.elapsed() < STICKY_ROUTE_CACHE_TTL);
         }
-        guard.insert(origin_key, (Instant::now(), fp, route.clone()));
+        guard.insert(origin_key, (Instant::now(), fp.clone(), route.clone()));
+    }
+    if let (Some(host), Some(pref)) = (target.host_str(), ip_pref) {
+        let host_key = host.trim().to_ascii_lowercase();
+        if !host_key.is_empty() && !is_loopback_host(&host_key) {
+            if let Ok(mut guard) = STICKY_WORKING_IP_PREFS.lock() {
+                if guard.len() > 128 {
+                    guard.retain(|_, (ts, _, _)| ts.elapsed() < STICKY_ROUTE_CACHE_TTL);
+                }
+                guard.insert(host_key, (Instant::now(), fp, pref));
+            }
+        }
+    }
+}
+
+/// Returns the cached verified [`IpPreference`] for `host` under the current proxy fingerprint,
+/// if one was recently recorded by a successful transport recovery.
+pub fn sticky_ip_preference_for_host(host: &str) -> Option<IpPreference> {
+    let host_key = host.trim().to_ascii_lowercase();
+    if host_key.is_empty() || is_loopback_host(&host_key) {
+        return None;
+    }
+    let current_fp = current_proxy_fingerprint();
+    let mut guard = STICKY_WORKING_IP_PREFS.lock().ok()?;
+    let (ts, fp, pref) = guard.get(&host_key).cloned()?;
+    if ts.elapsed() < STICKY_ROUTE_CACHE_TTL && fp == current_fp {
+        Some(pref)
+    } else {
+        guard.remove(&host_key);
+        None
     }
 }
 

@@ -112,6 +112,9 @@ pub(super) fn scan_codex_dir(dir: &Path, now_ms: i64) -> Option<SubscriptionAcco
         (None, None) => "Codex ChatGPT".to_string(),
     };
 
+    let is_chatgpt_codex = base_url
+        .as_deref()
+        .is_none_or(is_chatgpt_codex_base_url);
     Some(SubscriptionAccount {
         id: format!("codex:{id_suffix}"),
         kind: SubscriptionKind::CodexChatGpt,
@@ -124,7 +127,8 @@ pub(super) fn scan_codex_dir(dir: &Path, now_ms: i64) -> Option<SubscriptionAcco
         protocol: ProtocolKind::CodexResponses,
         default_model: parsed_cfg
             .model
-            .or_else(|| Some("codex-mini-latest".to_string())),
+            .filter(|m| !(is_chatgpt_codex && is_unsupported_chatgpt_codex_model(m)))
+            .or_else(|| Some(DEFAULT_CODEX_CHATGPT_MODEL.to_string())),
         source_path: if auth_raw.is_some() {
             auth_path.display().to_string()
         } else {

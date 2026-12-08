@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.23.1",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.23.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "全面加固纯 IPv4 TUN + 公网 IPv6 双栈、弱网抖动与反向 IPv6 环境的 HTTP 自适应传输：新增 `IpPreference::Ipv4Only` / `Ipv6Only` 单栈隔离解析（纯单栈域名自动兜底保留地址），并在恢复探测中对直连路由分离执行单栈重试与短暂退避，彻底阻断 IPv4-only TUN 抖动时滑向物理网卡 IPv6 触发 `Connection reset by peer (os error 54)`；同步按主机粘性记住已验证通畅的路由与 IP 协议族偏好，切网或刷新代理时自动失效重探。",
+            "修复多路由恢复与 OAuth 令牌刷新中次选路径（如 `Ipv6Only`）失败覆写主路径真实报错的问题：现在始终保留主路径真实失败原因，并将不同备选路径的失败摘要简洁附注在后，诊断信息不再被误导性重置错误掩盖。",
+            "修复 ChatGPT Codex 订阅多账号容灾与默认模型兼容问题：将 ChatGPT Codex OAuth 后端的默认与回退模型由不受支持的 `codex-mini-latest` 统一更新为 `gpt-6.1-sol`（并在 `/backend-api/codex` 发送层自动兼容映射残留配置，不影响 OpenAI API Key 路径）；同协议族多账号回退时优先沿用当前请求模型实现无缝救场。",
+            "增强长上下文/高思考强度多轮对话稳定性：默认单次上游响应超时提升至 180 秒（保持建连快速超时），新增未吐出任何内容前 SSE 流意外断开的单次刷新连接池重试，并修复全候选均遭遇瞬时网络断流时误将主账号锁定在冷却期的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Hardened adaptive HTTP transport across IPv4-only TUN + dual-stack IPv6 hosts, transient proxy flaps, and IPv6-only/IPv4-blocked networks: added strict single-family DNS modes (`IpPreference::Ipv4Only` / `Ipv6Only`, preserving addresses on single-stack domains), isolated Direct recovery retries with brief backoff to prevent Happy Eyeballs IPv6 escapes (`os error 54`), and cached per-host verified working IP preferences alongside sticky routes (auto-invalidated on proxy changes).",
+            "Preserved primary transport failure root causes across provider and OAuth token-refresh recovery: secondary/alternate-family fallback failures no longer overwrite the real primary error and are appended concisely only when distinct.",
+            "Fixed ChatGPT Codex multi-account fallback and default model compatibility: replaced unsupported `codex-mini-latest` defaults/fallbacks on ChatGPT OAuth endpoints (`/backend-api/codex`) with `gpt-6.1-sol` (while keeping OpenAI API-key endpoints unchanged) and inherited the active requested model first when failing over across same-family accounts.",
+            "Improved long-context multi-step Agent turn resilience: raised default response header timeout to 180s (keeping fast connect timeouts), added a single safe pool-flush retry when an SSE stream drops before emitting any output, and stopped locking primary providers into cooldown when every candidate fails from a global transport blip."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.23.0",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.23.0",

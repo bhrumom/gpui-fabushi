@@ -32,7 +32,10 @@ pub fn build_http_client_for_route_with_ip_preference(
         }
         match pref {
             IpPreference::System => {}
-            IpPreference::Ipv4First | IpPreference::Ipv6First => {
+            IpPreference::Ipv4First
+            | IpPreference::Ipv4Only
+            | IpPreference::Ipv6First
+            | IpPreference::Ipv6Only => {
                 builder = builder.dns_resolver(preferred_dns_resolver(pref));
             }
         }
@@ -99,4 +102,62 @@ pub fn format_reqwest_error_chain(err: &reqwest::Error) -> String {
         parts.push("connection failed".to_string());
     }
     parts.join(": ")
+}
+
+#[cfg(test)]
+mod ip_isolation_and_sticky_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn order_socket_addrs_supports_strict_single_family_with_single_stack_fallback() {
+        let v6_a = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)), 443);
+        let v6_b = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2a06, 0x98c1, 0, 0, 0, 0, 0, 2)), 443);
+        let v4_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(104, 18, 32, 47)), 443);
+        let v4_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 64, 155, 209)), 443);
+
+        // Dual-stack: Ipv4Only drops IPv6 so IPv4-only TUN never leaks into Happy Eyeballs IPv6
+        let v4_only = order_socket_addrs(vec![v6_a, v4_a, v6_b, v4_b], IpPreference::Ipv4Only);
+        assert_eq!(v4_only, vec![v4_a, v4_b]);
+
+        // Dual-stack: Ipv6Only drops IPv4 for clean reverse-network probe
+        let v6_only = order_socket_addrs(vec![v4_a, v6_a, v4_b, v6_b], IpPreference::Ipv6Only);
+        assert_eq!(v6_only, vec![v6_a, v6_b]);
+
+        // IPv6-only host: Ipv4Only preserves IPv6 addresses so IPv6-only hosts stay reachable
+        let v6_host = order_socket_addrs(vec![v6_a, v6_b], IpPreference::Ipv4Only);
+        assert_eq!(v6_host, vec![v6_a, v6_b]);
+
+        // IPv4-only host: Ipv6Only preserves IPv4 addresses
+        let v4_host = order_socket_addrs(vec![v4_a, v4_b], IpPreference::Ipv6Only);
+        assert_eq!(v4_host, vec![v4_a, v4_b]);
+
+        // Env parsing & short labels
+        assert_eq!(IpPreference::parse_env_value("ipv4-only"), IpPreference::Ipv4Only);
+        assert_eq!(IpPreference::parse_env_value("v6only"), IpPreference::Ipv6Only);
+        assert_eq!(IpPreference::Ipv4Only.short_label(), "ipv4-only");
+        assert_eq!(IpPreference::Ipv6Only.short_label(), "ipv6-only");
+    }
+
+    #[test]
+    fn sticky_working_ip_preference_records_reads_and_clears_on_invalidation() {
+        invalidate_system_proxy_cache();
+        let url = reqwest::Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+        assert_eq!(sticky_ip_preference_for_host("chatgpt.com"), None);
+
+        note_working_route_and_ip_preference_for_url(
+            &url,
+            &ProxyRouteCandidate::Direct,
+            Some(IpPreference::Ipv4Only),
+        );
+        assert_eq!(
+            sticky_ip_preference_for_host("CHATGPT.COM"),
+            Some(IpPreference::Ipv4Only)
+        );
+        // Loopback hosts are never polluted by sticky prefs
+        assert_eq!(sticky_ip_preference_for_host("127.0.0.1"), None);
+
+        invalidate_system_proxy_cache();
+        assert_eq!(sticky_ip_preference_for_host("chatgpt.com"), None);
+    }
 }

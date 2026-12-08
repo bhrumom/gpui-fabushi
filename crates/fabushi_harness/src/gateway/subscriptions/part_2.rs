@@ -184,27 +184,36 @@ impl CodexTokenManager {
             Ok(ok) => ok,
             Err(TokenRefreshError::Http(first_err)) => {
                 crate::gateway::invalidate_system_proxy_cache();
-                let mut last_err = TokenRefreshError::Http(first_err);
+                let mut primary_err = TokenRefreshError::Http(first_err);
                 let mut recovered = None;
                 if let Ok(parsed_url) = reqwest::Url::parse(&self.token_url) {
                     let candidates = crate::gateway::resolve_proxy_route_candidates(&parsed_url);
-                    for cand in candidates.into_iter().take(4) {
-                        let retry_client = crate::gateway::build_http_client_for_route(
-                            &cand,
-                            Some(std::time::Duration::from_secs(10)),
-                            Some(std::time::Duration::from_secs(15)),
-                            true,
-                            true,
-                            None,
-                        );
+                    let plan = build_oauth_recovery_plan(&candidates);
+                    for (cand, ip_pref, is_alt_ip_family) in plan {
+                        let connect_secs = if is_alt_ip_family { 6 } else { 10 };
+                        let retry_client =
+                            crate::gateway::build_http_client_for_route_with_ip_preference(
+                                &cand,
+                                ip_pref,
+                                Some(std::time::Duration::from_secs(connect_secs)),
+                                Some(std::time::Duration::from_secs(15)),
+                                true,
+                                None,
+                            );
                         match self.execute_refresh(&retry_client).await {
                             Ok(ok) => {
-                                crate::gateway::note_working_route_for_url(&parsed_url, &cand);
+                                crate::gateway::note_working_route_and_ip_preference_for_url(
+                                    &parsed_url,
+                                    &cand,
+                                    Some(ip_pref),
+                                );
                                 recovered = Some(ok);
                                 break;
                             }
                             Err(TokenRefreshError::Http(e)) => {
-                                last_err = TokenRefreshError::Http(e);
+                                if !is_alt_ip_family {
+                                    primary_err = TokenRefreshError::Http(e);
+                                }
                             }
                             Err(other) => return Err(other),
                         }
@@ -212,7 +221,7 @@ impl CodexTokenManager {
                 }
                 match recovered {
                     Some(ok) => ok,
-                    None => return Err(last_err),
+                    None => return Err(primary_err),
                 }
             }
             Err(TokenRefreshError::OAuth { status, body })
@@ -453,7 +462,7 @@ pub fn parse_magpie_logins(raw: &str, now_ms: i64) -> Vec<SubscriptionAccount> {
                     active,
                     base_url: Some("https://chatgpt.com/backend-api/codex".to_string()),
                     protocol: ProtocolKind::CodexResponses,
-                    default_model: Some("codex-mini-latest".to_string()),
+                    default_model: Some(DEFAULT_CODEX_CHATGPT_MODEL.to_string()),
                     source_path: "logins.json".to_string(),
                     expires_at_ms,
                     access_token,

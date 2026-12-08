@@ -912,7 +912,7 @@ pub struct ProviderConfig {
 }
 
 fn default_timeout_secs() -> u64 {
-    90
+    180
 }
 
 impl Default for ProviderConfig {
@@ -986,7 +986,7 @@ impl ProviderConfig {
             headers: HashMap::new(),
             credentials: pool,
             fallback_models: Vec::new(),
-            timeout_secs: 90,
+            timeout_secs: default_timeout_secs(),
             enabled: true,
             preset_id: None,
             region_id: None,
@@ -1118,13 +1118,30 @@ pub fn subscription_to_provider_config(sub: &SubscriptionAccount) -> ProviderCon
             if !sub.source_path.is_empty() {
                 headers.insert("x-codex-source-path".to_string(), sub.source_path.clone());
             }
+            let is_chatgpt_codex = sub
+                .base_url
+                .as_deref()
+                .is_none_or(fabushi_harness::gateway::is_chatgpt_codex_base_url);
             let default_mdl = sub
                 .default_model
                 .clone()
-                .filter(|m| !m.trim().is_empty())
-                .unwrap_or_else(|| "codex-mini-latest".to_string());
+                .filter(|m| {
+                    let trimmed = m.trim();
+                    !trimmed.is_empty()
+                        && !(is_chatgpt_codex
+                            && fabushi_harness::gateway::is_unsupported_chatgpt_codex_model(
+                                trimmed,
+                            ))
+                })
+                .unwrap_or_else(|| {
+                    fabushi_harness::gateway::DEFAULT_CODEX_CHATGPT_MODEL.to_string()
+                });
             let mut fallbacks = Vec::new();
-            for candidate in [default_mdl.as_str(), "gpt-6.1-sol", "codex-mini-latest"] {
+            for candidate in [
+                default_mdl.as_str(),
+                "gpt-6.2-sol",
+                fabushi_harness::gateway::DEFAULT_CODEX_CHATGPT_MODEL,
+            ] {
                 if !candidate.trim().is_empty()
                     && !fallbacks
                         .iter()
@@ -1195,7 +1212,7 @@ pub fn subscription_to_provider_config(sub: &SubscriptionAccount) -> ProviderCon
         headers,
         credentials,
         fallback_models,
-        timeout_secs: 90,
+        timeout_secs: default_timeout_secs(),
         enabled: sub.active,
         preset_id,
         region_id: None,
@@ -5028,11 +5045,46 @@ impl ProviderRouter {
                 );
             }
             for target in &state.fallback_chain {
-                if state
+                if let Some(p) = state
                     .providers
                     .get(&target.provider_id)
-                    .is_some_and(|p| Self::is_provider_usable(&state, p))
+                    .filter(|p| Self::is_provider_usable(&state, p))
                 {
+                    let req_trimmed = resolved_primary_model.trim();
+                    let req_l = req_trimmed.to_ascii_lowercase();
+                    let same_family = match p.api_mode {
+                        ApiMode::CodexResponses => {
+                            active_cfg.is_some_and(|ac| ac.api_mode == ApiMode::CodexResponses)
+                                || req_l.starts_with("gpt-")
+                                || req_l.starts_with("o1")
+                                || req_l.starts_with("o3")
+                                || req_l.starts_with("o4")
+                        }
+                        ApiMode::AnthropicMessages => req_l.starts_with("claude-"),
+                        ApiMode::GoogleVertex | ApiMode::GeminiGenerateContent => {
+                            req_l.starts_with("gemini-")
+                        }
+                        ApiMode::ChatCompletions => active_cfg.is_some_and(|ac| {
+                            ac.api_mode == ApiMode::ChatCompletions
+                                && ac.preset_id.is_some()
+                                && ac.preset_id == p.preset_id
+                        }),
+                        ApiMode::LocalHermes => false,
+                    };
+                    if same_family
+                        && !req_trimmed.is_empty()
+                        && !is_legacy_placeholder_model(req_trimmed, &p.id, &p.base_url)
+                        && !(fabushi_harness::gateway::is_chatgpt_codex_base_url(&p.base_url)
+                            && fabushi_harness::gateway::is_unsupported_chatgpt_codex_model(
+                                req_trimmed,
+                            ))
+                    {
+                        push_unique_target(
+                            target.provider_id.clone(),
+                            req_trimmed.to_string(),
+                            "fallback_chain_same_model",
+                        );
+                    }
                     push_unique_target(
                         target.provider_id.clone(),
                         target.model.clone(),
@@ -5206,6 +5258,7 @@ impl ProviderRouter {
         let mut errors = Vec::new();
         let mut auth_failed_providers = std::collections::HashSet::<String>::new();
         let mut transport_failed_providers = std::collections::HashSet::<String>::new();
+        let mut recorded_transport_cooldowns: Vec<(String, String)> = Vec::new();
         let mut provider_transient_rate_limit_hits = HashMap::<String, usize>::new();
         for (target_idx, (provider_id, model, strategy, reason)) in
             active_targets.iter().cloned().enumerate()
@@ -5519,6 +5572,10 @@ impl ProviderRouter {
                     }
                     if !is_transport_err || distinct_external_providers > 1 {
                         self.record_route_failure(&provider_id, &model, &err);
+                        if is_transport_err {
+                            recorded_transport_cooldowns
+                                .push((provider_id.clone(), model.clone()));
+                        }
                         if is_transient_rl && total_distinct_external_providers <= 1 {
                             let sole_cap_ms = if all_external_are_fast_test {
                                 100
@@ -5552,6 +5609,17 @@ impl ProviderRouter {
                         return Err(err);
                     }
                 }
+            }
+        }
+
+        // If every external candidate failed with zero successes (e.g. transient global VPN/TUN
+        // hiccup while a secondary relay is offline), roll back transport-only seat cooldowns so
+        // the user's immediate retry goes straight back to their primary provider instead of
+        // getting locked onto a broken secondary fallback.
+        if !recorded_transport_cooldowns.is_empty() {
+            let mut m = self.route_metrics.lock().unwrap_or_else(|e| e.into_inner());
+            for (pid, mdl) in recorded_transport_cooldowns {
+                m.clear_seat_cooldown(&format!("{pid}/{mdl}"));
             }
         }
 
@@ -5756,12 +5824,14 @@ impl ProviderRouter {
                     let retry_http =
                         if fabushi_harness::gateway::current_effective_proxy_config().is_empty() {
                             let alt_pref = match fabushi_harness::gateway::default_ip_preference() {
-                                fabushi_harness::gateway::IpPreference::Ipv4First => {
-                                    fabushi_harness::gateway::IpPreference::Ipv6First
+                                fabushi_harness::gateway::IpPreference::Ipv4First
+                                | fabushi_harness::gateway::IpPreference::Ipv4Only => {
+                                    fabushi_harness::gateway::IpPreference::Ipv6Only
                                 }
                                 fabushi_harness::gateway::IpPreference::Ipv6First
+                                | fabushi_harness::gateway::IpPreference::Ipv6Only
                                 | fabushi_harness::gateway::IpPreference::System => {
-                                    fabushi_harness::gateway::IpPreference::Ipv4First
+                                    fabushi_harness::gateway::IpPreference::Ipv4Only
                                 }
                             };
                             Self::build_http_client_with_ip_preference_mode(
@@ -5804,6 +5874,10 @@ impl ProviderRouter {
                     Err(err) => {
                         let already_emitted = emitted_to_caller
                             .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+                        let is_zero_output_stream_drop = !already_emitted
+                            && transient_retry_idx == 0
+                            && transient_retry_idx < max_transient_retries
+                            && is_zero_output_transient_stream_drop(&err);
                         let can_backoff_retry_same_key = max_key_attempts <= 1
                             && !already_emitted
                             && transient_retry_idx < max_transient_retries
@@ -5829,6 +5903,23 @@ impl ProviderRouter {
                                 retry_after_backoff = Some(delay);
                                 break;
                             }
+                        } else if is_zero_output_stream_drop {
+                            self.refresh_http_client_pool_only();
+                            let delay = if attempt_fast_test {
+                                Duration::from_millis(20)
+                            } else {
+                                Duration::from_millis(900)
+                            };
+                            tracing::warn!(
+                                provider_id = %cfg.id,
+                                model = %request.model,
+                                delay_ms = delay.as_millis() as u64,
+                                error = %err,
+                                "Zero-output SSE stream dropped before first emitted event; flushing pool and retrying once"
+                            );
+                            last_err = Some(err);
+                            retry_after_backoff = Some(delay);
+                            break;
                         }
 
                         if is_transient_rate_limit_or_overload(&err) {
@@ -7387,11 +7478,18 @@ fn discover_codex_and_magpie(env: &EnvLookup) -> CodexDiscoveryResult {
                 })
                 .unwrap_or_else(|| "auto/gemini-3.8-flash".to_string())
         } else {
+            let is_chatgpt = fabushi_harness::gateway::is_chatgpt_codex_base_url(&codex_base_url);
             codex_cfg
                 .model
                 .clone()
-                .filter(|m| !is_legacy_placeholder_model(m, "codex_oauth", &codex_base_url))
-                .unwrap_or_else(|| "codex-mini-latest".to_string())
+                .filter(|m| {
+                    !is_legacy_placeholder_model(m, "codex_oauth", &codex_base_url)
+                        && !(is_chatgpt
+                            && fabushi_harness::gateway::is_unsupported_chatgpt_codex_model(m))
+                })
+                .unwrap_or_else(|| {
+                    fabushi_harness::gateway::DEFAULT_CODEX_CHATGPT_MODEL.to_string()
+                })
         };
 
         let mut fallbacks = Vec::new();
@@ -8256,6 +8354,11 @@ pub(crate) fn select_execution_fallback_models(
         cfg.api_mode,
         ApiMode::GoogleVertex | ApiMode::GeminiGenerateContent
     ) {
+        if cfg.api_mode == ApiMode::CodexResponses
+            && fabushi_harness::gateway::is_chatgpt_codex_base_url(&cfg.base_url)
+        {
+            deduped.retain(|m| !fabushi_harness::gateway::is_unsupported_chatgpt_codex_model(m));
+        }
         deduped.truncate(4);
         return deduped;
     }
@@ -8602,6 +8705,10 @@ pub fn normalize_wire_model_for_provider(provider_id: &str, base_url: &str, mode
             "deepseek-r1" | "o1" | "o3-mini" => "deepseek-reasoner".to_string(),
             _ => m.to_string(),
         }
+    } else if fabushi_harness::gateway::is_chatgpt_codex_base_url(base_url)
+        && fabushi_harness::gateway::is_unsupported_chatgpt_codex_model(m)
+    {
+        fabushi_harness::gateway::DEFAULT_CODEX_CHATGPT_MODEL.to_string()
     } else {
         m.to_string()
     }
@@ -8764,6 +8871,45 @@ async fn send_provider_http_json_with_recovery(
     .await
 }
 
+fn is_zero_output_transient_stream_drop(err: &ProviderError) -> bool {
+    let ProviderError::Transport(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("stream client disconnected") {
+        return false;
+    }
+    let is_stream_phase = lower.contains("stream error") || lower.contains("body failed");
+    let is_transient_drop = lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("incomplete message")
+        || lower.contains("end of file")
+        || lower.contains("timed out")
+        || lower.contains("connection aborted");
+    is_stream_phase && is_transient_drop
+}
+
+fn is_fast_deterministic_connect_error(cause: &str) -> bool {
+    let lower = cause.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("failed to lookup address")
+        || lower.contains("dns error")
+        || lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+}
+
+fn strip_redundant_reqwest_url_prefix(cause: &str) -> &str {
+    let trimmed = cause.trim();
+    if let Some(rest) = trimmed.strip_prefix("error sending request for url (") {
+        if let Some(idx) = rest.find("): ") {
+            return rest[idx + 3..].trim();
+        }
+    }
+    trimmed
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_provider_http_json_recovery_candidates(
     router: Option<&ProviderRouter>,
@@ -8775,59 +8921,121 @@ async fn send_provider_http_json_recovery_candidates(
     candidates: &[fabushi_harness::gateway::ProxyRouteCandidate],
     initial_cause: String,
 ) -> Result<reqwest::Response, ProviderError> {
-    let mut tried_labels: Vec<String> = Vec::new();
-    let mut last_cause = initial_cause;
+    use fabushi_harness::gateway::{IpPreference, ProxyRouteCandidate};
 
+    let mut tried_labels: Vec<String> = Vec::new();
     let default_pref = fabushi_harness::gateway::default_ip_preference();
-    let alt_pref = match default_pref {
-        fabushi_harness::gateway::IpPreference::Ipv4First => {
-            fabushi_harness::gateway::IpPreference::Ipv6First
+    let (primary_direct_pref, alt_direct_pref) = match default_pref {
+        IpPreference::Ipv6First | IpPreference::Ipv6Only => {
+            (IpPreference::Ipv6Only, IpPreference::Ipv4Only)
         }
-        fabushi_harness::gateway::IpPreference::Ipv6First
-        | fabushi_harness::gateway::IpPreference::System => {
-            fabushi_harness::gateway::IpPreference::Ipv4First
+        IpPreference::Ipv4First | IpPreference::Ipv4Only | IpPreference::System => {
+            (IpPreference::Ipv4Only, IpPreference::Ipv6Only)
         }
     };
 
-    // Build bounded recovery plan (max 4 fresh HTTP/1.1 attempts):
-    // - Primary freshly resolved route first (heals stale sockets, PAC switch, HTTP/2, IPv6 AAAA)
-    // - Up to 3 distinct alternative routes (HTTP <-> SOCKS5h <-> login-shell proxy <-> Direct)
-    // - If only Direct exists, retry once more with the alternate IP family (IPv4 <-> IPv6).
+    // Build bounded recovery plan with strict single-family Direct isolation:
+    // - Explicit proxy routes are tried first via fresh HTTP/1.1 clients.
+    // - Direct routes use strict single-family DNS (`Ipv4Only` / `Ipv6Only`) so an IPv4-only TUN
+    //   never silently leaks into physical IPv6 Happy Eyeballs, while still probing the opposite
+    //   IP family cleanly for IPv6-only / IPv4-blocked networks.
+    // - Pure-Direct environments get one extra short-backoff retry on the primary IP family to
+    //   absorb 1-second proxy/TUN/Cloudflare flaps without masking the real primary error behind
+    //   a deterministic alternate-family failure.
     let mut plan: Vec<(
-        fabushi_harness::gateway::ProxyRouteCandidate,
-        fabushi_harness::gateway::IpPreference,
+        ProxyRouteCandidate,
+        IpPreference,
         Duration,
+        bool, // is_alt_ip_family
+        bool, // skip_if_fast_deterministic
     )> = Vec::new();
-    for (idx, cand) in candidates.iter().take(4).enumerate() {
-        let backoff = if idx == 0 {
-            Duration::from_millis(120)
-        } else {
-            Duration::from_millis(80)
-        };
+    let only_direct = candidates.len() == 1 && matches!(candidates[0], ProxyRouteCandidate::Direct);
+    if only_direct {
         plan.push((
-            cand.clone(),
-            fabushi_harness::gateway::IpPreference::Ipv4First,
-            backoff,
+            ProxyRouteCandidate::Direct,
+            primary_direct_pref,
+            Duration::from_millis(150),
+            false,
+            false,
         ));
-    }
-    if plan.len() == 1 {
-        plan.push((plan[0].0.clone(), alt_pref, Duration::from_millis(250)));
+        plan.push((
+            ProxyRouteCandidate::Direct,
+            primary_direct_pref,
+            Duration::from_millis(700),
+            false,
+            true,
+        ));
+        plan.push((
+            ProxyRouteCandidate::Direct,
+            alt_direct_pref,
+            Duration::from_millis(150),
+            true,
+            false,
+        ));
+    } else {
+        let mut saw_direct = false;
+        for (idx, cand) in candidates.iter().take(4).enumerate() {
+            let backoff = if idx == 0 {
+                Duration::from_millis(120)
+            } else {
+                Duration::from_millis(80)
+            };
+            match cand {
+                ProxyRouteCandidate::Direct => {
+                    saw_direct = true;
+                    plan.push((cand.clone(), primary_direct_pref, backoff, false, false));
+                }
+                ProxyRouteCandidate::Proxy(_) => {
+                    plan.push((cand.clone(), IpPreference::Ipv4First, backoff, false, false));
+                }
+            }
+        }
+        if saw_direct {
+            plan.push((
+                ProxyRouteCandidate::Direct,
+                alt_direct_pref,
+                Duration::from_millis(100),
+                true,
+                false,
+            ));
+        }
     }
 
     let primary_candidate = candidates.first().cloned();
-    for (idx, (cand, ip_pref, backoff)) in plan.into_iter().enumerate() {
+    let mut primary_cause: Option<String> = None;
+    let mut last_primary_retry_cause: Option<String> = None;
+    let mut alt_causes: Vec<(String, String)> = Vec::new();
+
+    for (idx, (cand, ip_pref, backoff, is_alt_ip_family, skip_if_fast_deterministic)) in
+        plan.into_iter().enumerate()
+    {
+        if skip_if_fast_deterministic
+            && is_fast_deterministic_connect_error(&initial_cause)
+            && last_primary_retry_cause
+                .as_deref()
+                .is_some_and(is_fast_deterministic_connect_error)
+        {
+            continue;
+        }
         if !backoff.is_zero() {
             tokio::time::sleep(backoff).await;
         }
-        let label = cand.display_label();
+        let label = match &cand {
+            ProxyRouteCandidate::Direct => format!("direct/{}", ip_pref.short_label()),
+            ProxyRouteCandidate::Proxy(_) => cand.display_label(),
+        };
         if !tried_labels.contains(&label) {
             tried_labels.push(label.clone());
         }
-        let is_alt_route = primary_candidate.as_ref() != Some(&cand);
-        let connect_timeout = if is_alt_route {
+        let is_alt_route = is_alt_ip_family || primary_candidate.as_ref() != Some(&cand);
+        let connect_timeout = if is_alt_ip_family {
+            timeout.min(Duration::from_secs(8))
+        } else if is_alt_route {
             timeout.min(Duration::from_secs(10))
+        } else if idx > 0 {
+            timeout.min(Duration::from_secs(18))
         } else {
-            timeout.min(Duration::from_secs(12))
+            timeout.min(Duration::from_secs(15))
         };
         let attempt_timeout = if is_alt_route {
             timeout.min(Duration::from_secs(45))
@@ -8855,10 +9063,15 @@ async fn send_provider_http_json_recovery_candidates(
         {
             Ok(Ok(resp)) => {
                 if let Some(pu) = parsed_url {
-                    fabushi_harness::gateway::note_working_route_for_url(pu, &cand);
+                    let sticky_pref = matches!(cand, ProxyRouteCandidate::Direct).then_some(ip_pref);
+                    fabushi_harness::gateway::note_working_route_and_ip_preference_for_url(
+                        pu,
+                        &cand,
+                        sticky_pref,
+                    );
                 }
-                if is_alt_route {
-                    if let Some(r) = router {
+                if let Some(r) = router {
+                    if is_alt_route || matches!(cand, ProxyRouteCandidate::Direct) {
                         r.refresh_http_client_pool_only();
                     }
                 }
@@ -8871,23 +9084,42 @@ async fn send_provider_http_json_recovery_candidates(
                 return Ok(resp);
             }
             Ok(Err(err)) => {
-                last_cause = fabushi_harness::gateway::format_reqwest_error_chain(&err);
+                let cause = fabushi_harness::gateway::format_reqwest_error_chain(&err);
                 tracing::debug!(
                     url = %fabushi_harness::gateway::redact_url_query_secrets(url),
                     route = %label,
                     retry_index = idx + 1,
-                    error = %last_cause,
+                    error = %cause,
                     "Provider HTTP recovery attempt failed"
                 );
+                if !is_alt_route {
+                    last_primary_retry_cause = Some(cause.clone());
+                    primary_cause = Some(cause);
+                } else if primary_cause.is_none() && !is_alt_ip_family {
+                    primary_cause = Some(cause);
+                } else {
+                    let brief = strip_redundant_reqwest_url_prefix(&cause).to_string();
+                    if !alt_causes.iter().any(|(_, existing)| existing == &brief) {
+                        alt_causes.push((label, brief));
+                    }
+                }
             }
             Err(_) => {
-                last_cause = "operation timed out".to_string();
+                let cause = "operation timed out".to_string();
                 tracing::debug!(
                     url = %fabushi_harness::gateway::redact_url_query_secrets(url),
                     route = %label,
                     retry_index = idx + 1,
                     "Provider HTTP recovery attempt timed out"
                 );
+                if !is_alt_route {
+                    last_primary_retry_cause = Some(cause.clone());
+                    primary_cause = Some(cause);
+                } else if primary_cause.is_none() && !is_alt_ip_family {
+                    primary_cause = Some(cause);
+                } else if !alt_causes.iter().any(|(_, existing)| existing == &cause) {
+                    alt_causes.push((label, cause));
+                }
             }
         }
     }
@@ -8897,14 +9129,29 @@ async fn send_provider_http_json_recovery_candidates(
     } else {
         format!(" (tried {})", tried_labels.join(", "))
     };
+    let headline = primary_cause.unwrap_or(initial_cause);
+    let headline_brief = strip_redundant_reqwest_url_prefix(&headline);
+    let alt_suffix = {
+        let distinct_alts: Vec<String> = alt_causes
+            .into_iter()
+            .filter(|(_, brief)| brief != headline_brief)
+            .take(2)
+            .map(|(label, brief)| format!("alt [{label}]: {brief}"))
+            .collect();
+        if distinct_alts.is_empty() {
+            String::new()
+        } else {
+            format!("; {}", distinct_alts.join("; "))
+        }
+    };
     let safe_url = fabushi_harness::gateway::redact_url_query_secrets(url);
-    if last_cause.contains("for url (") {
+    if headline.contains("for url (") {
         Err(ProviderError::Transport(format!(
-            "HTTP request failed{route_suffix}: {last_cause}"
+            "HTTP request failed{route_suffix}: {headline}{alt_suffix}"
         )))
     } else {
         Err(ProviderError::Transport(format!(
-            "HTTP request to {safe_url} failed{route_suffix}: {last_cause}"
+            "HTTP request to {safe_url} failed{route_suffix}: {headline}{alt_suffix}"
         )))
     }
 }
@@ -12947,6 +13194,308 @@ mod tests {
             vertex_hits.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "permanent insufficient_quota/billing 429 must NOT waste in-place retries"
+        );
+    }
+
+    #[test]
+    fn chatgpt_codex_defaults_and_wire_normalization_avoid_unsupported_codex_mini() {
+        let sub = SubscriptionAccount {
+            id: "codex_acct:aad059d24720447ea".to_string(),
+            kind: SubscriptionKind::CodexChatGpt,
+            label: "Codex Backup".to_string(),
+            email: Some("backup@example.com".to_string()),
+            account_id: Some("acct_backup".to_string()),
+            plan: Some("plus".to_string()),
+            active: true,
+            base_url: Some("https://chatgpt.com/backend-api/codex".to_string()),
+            protocol: ProtocolKind::CodexResponses,
+            default_model: Some("codex-mini-latest".to_string()),
+            source_path: String::new(),
+            expires_at_ms: None,
+            access_token: Some("tok".to_string()),
+            headers: Default::default(),
+        };
+        let cfg = subscription_to_provider_config(&sub);
+        assert_eq!(cfg.default_model, "gpt-6.1-sol");
+        assert!(
+            !cfg.fallback_models
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("codex-mini-latest")),
+            "ChatGPT Codex fallback_models must exclude codex-mini-latest: {:?}",
+            cfg.fallback_models
+        );
+        assert_eq!(
+            normalize_wire_model_for_provider(
+                "codex_acct:aad059d24720447ea",
+                "https://chatgpt.com/backend-api/codex",
+                "codex-mini-latest",
+            ),
+            "gpt-6.1-sol"
+        );
+        // OpenAI API-key endpoint still preserves codex-mini-latest verbatim
+        assert_eq!(
+            normalize_wire_model_for_provider(
+                "openai_responses",
+                "https://api.openai.com/v1",
+                "codex-mini-latest",
+            ),
+            "codex-mini-latest"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_same_family_fallback_account_inherits_requested_model() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Primary Codex account: closed dead port (immediate transport error)
+        let dead = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dead_addr = dead.local_addr().expect("addr");
+        drop(dead);
+
+        // Secondary Codex account: asserts it receives `gpt-6.1-sol` (NOT `codex-mini-latest`)
+        let seen_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen_models);
+        let backup_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let backup_addr = backup_listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = backup_listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body)) = raw.split_once("\r\n\r\n") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                        if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
+                            seen_srv.lock().unwrap().push(m.to_string());
+                        }
+                    }
+                }
+                let sse_body = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fb\",\"model\":\"gpt-6.1-sol\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"backup-codex-ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        let mut primary = ProviderConfig::codex_responses(
+            "codex:primary@example.com",
+            "Codex Primary",
+            format!("http://{dead_addr}/backend-api/codex"),
+            "gpt-6.1-sol",
+            "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.",
+        );
+        primary.timeout_secs = 5;
+        let mut backup = ProviderConfig::codex_responses(
+            "codex_acct:backup123",
+            "Codex Backup",
+            format!("http://{backup_addr}/backend-api/codex"),
+            "gpt-6.2-sol",
+            "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.",
+        );
+        backup.timeout_secs = 5;
+        router.register_provider(primary);
+        router.register_provider(backup);
+        router
+            .set_active("codex:primary@example.com", Some("gpt-6.1-sol"))
+            .unwrap();
+        router.set_fallback_chain(vec![FallbackTarget {
+            provider_id: "codex_acct:backup123".to_string(),
+            model: "gpt-6.2-sol".to_string(),
+        }]);
+
+        let resp = router
+            .complete(
+                ProviderRequest::new("gpt-6.1-sol", vec![ProviderChatMessage::user("hi")]),
+                None,
+            )
+            .await
+            .expect("backup Codex account must rescue cleanly");
+        assert_eq!(resp.provider_id, "codex_acct:backup123");
+        assert_eq!(resp.content, "backup-codex-ok");
+        assert_eq!(
+            seen_models.lock().unwrap().as_slice(),
+            &["gpt-6.1-sol".to_string()],
+            "same-family Codex fallback must inherit requested model gpt-6.1-sol first"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn recovery_candidates_preserve_primary_error_instead_of_overwriting_with_alt_route() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        // Primary proxy accepts TCP then immediately drops (broken pipe / closed before response)
+        let primary_proxy = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let primary_addr = primary_proxy.local_addr().expect("addr");
+        let p_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = primary_proxy.accept().await {
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        // Secondary proxy is dead (connection refused)
+        let dead_proxy = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dead_addr = dead_proxy.local_addr().expect("addr");
+        drop(dead_proxy);
+
+        let url = "http://codex-diag-test.invalid/backend-api/codex/responses";
+        let parsed = reqwest::Url::parse(url).unwrap();
+        let headers = reqwest::header::HeaderMap::new();
+        let candidates = vec![
+            fabushi_harness::gateway::ProxyRouteCandidate::Proxy(format!("http://{primary_addr}")),
+            fabushi_harness::gateway::ProxyRouteCandidate::Proxy(format!("http://{dead_addr}")),
+        ];
+
+        let err = send_provider_http_json_recovery_candidates(
+            None,
+            url,
+            Some(&parsed),
+            &headers,
+            b"{}".to_vec(),
+            Duration::from_secs(3),
+            &candidates,
+            "initial primary failure".to_string(),
+        )
+        .await
+        .expect_err("all dead proxies must error");
+        let msg = err.to_string();
+        let (primary_part, alt_part) = msg.split_once("; alt [").unwrap_or_else(|| {
+            panic!("diagnostic must preserve primary failure and append distinct alt-route cause: {msg}")
+        });
+        assert!(
+            !primary_part.to_ascii_lowercase().contains("connection refused"),
+            "secondary proxy's connection refused must not overwrite primary failure headline: {msg}"
+        );
+        assert!(
+            alt_part.to_ascii_lowercase().contains("refused"),
+            "alt-route diagnostic must retain secondary proxy failure cause: {msg}"
+        );
+        p_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn zero_output_sse_stream_drop_retries_once_and_recovers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let n = hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                if n == 1 {
+                    // Send 200 SSE headers with chunked encoding, then abruptly close before any SSE frame.
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    drop(sock);
+                    continue;
+                }
+                let sse_body = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_z\",\"model\":\"gpt-6.1-sol\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"zero-output-recovered\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":4,\"total_tokens\":14}}}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                break;
+            }
+        });
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        let mut cfg = ProviderConfig::codex_responses(
+            "codex:streamdrop@example.com",
+            "Codex StreamDrop",
+            format!("http://{addr}/backend-api/codex"),
+            "gpt-6.1-sol",
+            "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.",
+        );
+        cfg.timeout_secs = 5;
+        router.register_provider(cfg);
+        router
+            .set_active("codex:streamdrop@example.com", Some("gpt-6.1-sol"))
+            .unwrap();
+
+        let resp = router
+            .complete(
+                ProviderRequest::new("gpt-6.1-sol", vec![ProviderChatMessage::user("hi")]),
+                None,
+            )
+            .await
+            .expect("zero-output stream drop must self-heal on retry");
+        assert_eq!(resp.content, "zero-output-recovered");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn all_exhausted_transport_failure_does_not_lock_primary_in_cooldown() {
+        use tokio::net::TcpListener;
+
+        let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dead1 = l1.local_addr().unwrap();
+        drop(l1);
+        let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dead2 = l2.local_addr().unwrap();
+        drop(l2);
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        let mut p1 = ProviderConfig::codex_responses(
+            "codex:primary@example.com",
+            "Codex Primary",
+            format!("http://{dead1}/backend-api/codex"),
+            "gpt-6.1-sol",
+            "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.",
+        );
+        p1.timeout_secs = 5;
+        let mut p2 = ProviderConfig::openai_compatible(
+            "claude_code:settings",
+            "Dead Relay",
+            format!("http://{dead2}/v1"),
+            "claude-sonnet-4-6",
+            "sk-dead",
+        );
+        p2.timeout_secs = 5;
+        router.register_provider(p1);
+        router.register_provider(p2);
+        router
+            .set_active("codex:primary@example.com", Some("gpt-6.1-sol"))
+            .unwrap();
+        router.set_fallback_chain(vec![FallbackTarget {
+            provider_id: "claude_code:settings".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
+        }]);
+
+        let err = router
+            .complete(
+                ProviderRequest::new("gpt-6.1-sol", vec![ProviderChatMessage::user("first")]),
+                None,
+            )
+            .await
+            .expect_err("both dead endpoints must exhaust");
+        assert!(err.to_string().contains("All providers exhausted"));
+
+        // Primary seat must NOT be locked in cooldown after a global all-exhausted transport blip
+        let now_ms = Utc::now().timestamp_millis();
+        let m = router.route_metrics.lock().unwrap();
+        assert_eq!(
+            m.active_cooldown_info("codex:primary@example.com/gpt-6.1-sol", now_ms),
+            None,
+            "global transport exhaustion must not lock primary provider in cooldown"
         );
     }
 }

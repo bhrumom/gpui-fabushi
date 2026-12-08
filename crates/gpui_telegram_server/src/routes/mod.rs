@@ -25,6 +25,7 @@ pub mod fabushi_miniapp_mount;
 pub mod fabushi_miniapp_proxy;
 pub mod fabushi_workflows;
 pub mod fapp_apps;
+pub mod fapp_repo;
 pub mod hermes;
 pub mod hermes_opencode;
 pub mod im_parity;

@@ -4068,5 +4068,386 @@ fn ensure_flagship_installed_auto_upgrades_v1_4_0_to_bundled_v1_5_0_and_never_do
     assert_eq!(kept.version, "9.9.0");
 }
 
+#[test]
+fn miniapp_repo_panel_state_prompts_fork_slug_and_modal_tab_ime() {
+    use gpui_telegram_proto::miniapp_package_contracts::AppDistributionKind;
+    use gpui_telegram_proto::miniapp_repo_contracts::{
+        MiniAppDiffResponse, MiniAppFileChangeKind, MiniAppFileDiffDto, MiniAppReleaseChannel,
+        MiniAppRepoAuthorKind, MiniAppRepoInfoDto, MiniAppRevisionDto, SemVerBumpKind,
+    };
+    use gpui_telegram_proto::miniapp_submission_contracts::MyAppSubmissionItemDto;
 
+    use crate::views::content_hub::miniapp_publish_modal::{
+        MiniAppPublishField, MiniAppPublishModalState, MiniAppStudioTab,
+    };
+    use crate::views::content_hub::miniapp_repo_panel::{
+        DiffLineKind, MiniAppRepoSubTab, build_bot_iterate_prompt, build_bot_remix_prompt,
+        classify_unified_diff_line, derive_fork_slug, preview_next_semver,
+    };
 
+    // 1. Prompt builders include app_id, live version, workspace path, changelog, and pull context.
+    let zh_prompt = build_bot_iterate_prompt(
+        "静心计时器",
+        "community.fabushi-studio.zen-timer",
+        "zen-timer",
+        "1.2.0",
+        Some("/home/user/.fabushi/miniapp-studio/zen-timer"),
+        Some("Added bell sound toggle"),
+        true,
+        true,
+    );
+    assert!(zh_prompt.contains("community.fabushi-studio.zen-timer"));
+    assert!(zh_prompt.contains("v1.2.0"));
+    assert!(zh_prompt.contains("/home/user/.fabushi/miniapp-studio/zen-timer"));
+    assert!(zh_prompt.contains("Added bell sound toggle"));
+    assert!(zh_prompt.contains("自动从云端拉取"));
+
+    let en_remix = build_bot_remix_prompt(
+        "Zen Timer Remix",
+        "community.fabushi-studio.zen-timer-remix",
+        "zen-timer-remix",
+        "community.fabushi-studio.zen-timer",
+        "1.2.0",
+        "/home/user/.fabushi/miniapp-studio/zen-timer-remix",
+        false,
+    );
+    assert!(en_remix.contains("community.fabushi-studio.zen-timer"));
+    assert!(en_remix.contains("community.fabushi-studio.zen-timer-remix"));
+    assert!(en_remix.contains("v1.2.0"));
+
+    // 2. Collision-free slug derivation & SemVer bump preview + diff line classifier.
+    assert_eq!(derive_fork_slug("Zen_Timer!", &[]), "zen-timer-remix");
+    assert_eq!(
+        derive_fork_slug(
+            "zen-timer",
+            &[
+                "zen-timer-remix".to_string(),
+                "zen-timer-remix-2".to_string(),
+            ],
+        ),
+        "zen-timer-remix-3"
+    );
+    assert_eq!(preview_next_semver("1.2.3", SemVerBumpKind::Patch), "1.2.4");
+    assert_eq!(preview_next_semver("1.2.3", SemVerBumpKind::Minor), "1.3.0");
+    assert_eq!(preview_next_semver("1.2.3", SemVerBumpKind::Major), "2.0.0");
+    assert_eq!(classify_unified_diff_line("+added"), DiffLineKind::Added);
+    assert_eq!(classify_unified_diff_line("-removed"), DiffLineKind::Removed);
+    assert_eq!(classify_unified_diff_line("@@ -1,2 +1,3 @@"), DiffLineKind::Hunk);
+    assert_eq!(classify_unified_diff_line("+++ b/ui/web/app.js"), DiffLineKind::Context);
+    assert_eq!(classify_unified_diff_line(" unchanged"), DiffLineKind::Context);
+
+    // 3. Modal & Repo Panel state transitions + Tab/IME support in Tab 3.
+    let mut modal = MiniAppPublishModalState::default();
+    modal.open(MiniAppStudioTab::MySubmissions);
+    assert!(!modal.handle_non_char_key("tab", false, false));
+
+    let sub = MyAppSubmissionItemDto {
+        app_id: "community.fabushi-studio.zen-timer".to_string(),
+        slug: "zen-timer".to_string(),
+        name: "Zen Timer".to_string(),
+        version: "1.2.0".to_string(),
+        distribution_kind: AppDistributionKind::FappBundle,
+        status: "published".to_string(),
+        active_stable_version: Some("1.0.0".to_string()),
+        active_beta_version: Some("1.2.0".to_string()),
+        head_rev_id: Some("rev_002".to_string()),
+        repository_url: Some("https://github.com/fabushi/zen-timer".to_string()),
+        allow_remix: true,
+        versions: vec!["1.0.0".to_string(), "1.2.0".to_string(), "0.9.0".to_string()],
+        ..Default::default()
+    };
+    modal.repo_panel.open_for_submission(&sub);
+    assert!(modal.repo_panel.is_open_for(&sub.app_id));
+    assert_eq!(modal.repo_panel.active_sub_tab, MiniAppRepoSubTab::Timeline);
+    assert_eq!(
+        modal.repo_panel.github_url.text,
+        "https://github.com/fabushi/zen-timer"
+    );
+    assert!(modal.repo_panel.allow_remix);
+
+    // Stale async response for another app_id MUST be ignored.
+    modal.repo_panel.apply_loaded_bundle(
+        "community.other.app",
+        Some(MiniAppRepoInfoDto {
+            app_id: "community.other.app".to_string(),
+            slug: "other".to_string(),
+            revision_count: 99,
+            ..Default::default()
+        }),
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+    );
+    assert!(modal.repo_panel.repo_info.is_none());
+
+    // Matching app_id updates state cleanly and sorts published versions descending by SemVer.
+    modal.repo_panel.apply_loaded_bundle(
+        &sub.app_id,
+        Some(MiniAppRepoInfoDto {
+            app_id: sub.app_id.clone(),
+            slug: sub.slug.clone(),
+            head_rev_id: Some("rev_003".to_string()),
+            active_stable_version: Some("1.0.0".to_string()),
+            active_beta_version: Some("2.0.0".to_string()),
+            allow_remix: true,
+            revision_count: 3,
+            ..Default::default()
+        }),
+        vec![MiniAppRevisionDto {
+            rev_id: "rev_003".to_string(),
+            app_id: sub.app_id.clone(),
+            parent_rev_id: Some("rev_002".to_string()),
+            branch: "main".to_string(),
+            message: "feat: beta v2".to_string(),
+            author_kind: MiniAppRepoAuthorKind::Bot,
+            tree_sha256: "a".repeat(64),
+            file_count: 4,
+            release_version: Some("2.0.0".to_string()),
+            release_channel: Some(MiniAppReleaseChannel::Beta),
+            created_at: "2026-12-08T00:00:00Z".to_string(),
+        }],
+        Vec::new(),
+        Some("/tmp/zen-timer".to_string()),
+        Some("dev-ed25519-0123456789abcdef".to_string()),
+    );
+    assert_eq!(
+        modal.repo_panel.all_published_versions(&sub),
+        vec!["2.0.0", "1.2.0", "1.0.0", "0.9.0"]
+    );
+
+    // Applying a diff auto-populates empty release_notes from suggested_release_notes.
+    modal.repo_panel.apply_diff(
+        &sub.app_id,
+        "rev_003".to_string(),
+        MiniAppDiffResponse {
+            app_id: sub.app_id.clone(),
+            from_rev_id: Some("rev_002".to_string()),
+            to_rev_id: "rev_003".to_string(),
+            files: vec![MiniAppFileDiffDto {
+                path: "ui/web/app.js".to_string(),
+                kind: MiniAppFileChangeKind::Modified,
+                old_sha256: None,
+                new_sha256: None,
+                is_binary: false,
+                unified_diff: Some("@@ -1 +1 @@\n-old\n+new".to_string()),
+                lines_added: 1,
+                lines_removed: 1,
+            }],
+            total_added: 1,
+            total_removed: 1,
+            requires_permission_approval: true,
+            added_capabilities: vec!["net.fetch".to_string()],
+            suggested_release_notes: "Updated ui/web/app.js (+1/-1)".to_string(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        modal.repo_panel.release_notes.text,
+        "Updated ui/web/app.js (+1/-1)"
+    );
+
+    // Tab navigation & IME preedit work cleanly for RepoReleaseNotes <-> RepoGitHubUrl.
+    assert!(modal.handle_non_char_key("tab", false, false));
+    assert_eq!(
+        modal.focused_field,
+        Some(MiniAppPublishField::RepoGitHubUrl)
+    );
+    modal.set_ime_preedit(Some("仓"));
+    assert!(modal.has_any_preedit());
+    modal.clear_all_preedits();
+    assert!(!modal.has_any_preedit());
+    assert!(modal.handle_non_char_key("tab", false, false));
+    assert_eq!(
+        modal.focused_field,
+        Some(MiniAppPublishField::RepoReleaseNotes)
+    );
+    assert!(modal.is_active_field_multiline());
+}
+
+#[test]
+fn app_store_catalog_upgrade_comparator_channels_and_remix_metadata() {
+    use gpui_telegram_proto::miniapp_package_contracts::{
+        AppCatalogItemDto, AppDistributionKind, AppForkSourceSpec, AppStoreListingSpec,
+    };
+
+    use super::builtin_flagship_catalog_item;
+    use crate::views::content_hub::app_store_view::{
+        catalog_item_allows_remix, catalog_item_forked_from, catalog_item_release_notes,
+        catalog_item_repository_url, is_catalog_channel_rolled_back, is_catalog_upgrade_available,
+    };
+
+    let flagship = builtin_flagship_catalog_item();
+    assert_eq!(flagship.active_channel.as_deref(), Some("stable"));
+
+    let mut item = AppCatalogItemDto {
+        id: "community.fabushi-studio.zen-timer".to_string(),
+        slug: "zen-timer".to_string(),
+        name: "Zen Timer".to_string(),
+        version: "1.2.0".to_string(),
+        distribution_kind: AppDistributionKind::FappBundle,
+        active_channel: Some("stable".to_string()),
+        beta_version: Some("1.3.0".to_string()),
+        repository_url: Some("https://github.com/fabushi/zen-timer".to_string()),
+        allow_remix: true,
+        forked_from: Some(AppForkSourceSpec {
+            app_id: "community.fabushi-studio.base-timer".to_string(),
+            version: "1.0.0".to_string(),
+            author_name: Some("Alice".to_string()),
+        }),
+        release_notes: Some("Added bell audio and dark mode".to_string()),
+        ..Default::default()
+    };
+
+    // Newer stable version -> upgrade available.
+    assert!(is_catalog_upgrade_available(&item, Some("1.0.0")));
+    assert!(!is_catalog_channel_rolled_back(&item, Some("1.0.0")));
+    // Same version -> neither upgrade nor rollback.
+    assert!(!is_catalog_upgrade_available(&item, Some("1.2.0")));
+    assert!(!is_catalog_channel_rolled_back(&item, Some("1.2.0")));
+    // Author rolled back stable channel below installed version -> rolled back, not upgrade.
+    assert!(!is_catalog_upgrade_available(&item, Some("1.3.0")));
+    assert!(is_catalog_channel_rolled_back(&item, Some("1.3.0")));
+    // Not installed yet -> no upgrade badge.
+    assert!(!is_catalog_upgrade_available(&item, None));
+
+    // Metadata resolvers.
+    assert_eq!(
+        catalog_item_release_notes(&item),
+        Some("Added bell audio and dark mode")
+    );
+    assert_eq!(
+        catalog_item_repository_url(&item),
+        Some("https://github.com/fabushi/zen-timer")
+    );
+    assert_eq!(
+        catalog_item_forked_from(&item).map(|f| f.app_id.as_str()),
+        Some("community.fabushi-studio.base-timer")
+    );
+    assert!(catalog_item_allows_remix(&item));
+
+    // Beta-only channel item must NOT trigger a stable upgrade badge.
+    item.active_channel = Some("beta".to_string());
+    assert!(!is_catalog_upgrade_available(&item, Some("1.0.0")));
+
+    // Listing fallback when top-level catalog fields are absent.
+    let listing_only = AppCatalogItemDto {
+        id: "community.fabushi-studio.fallback".to_string(),
+        slug: "fallback".to_string(),
+        name: "Fallback".to_string(),
+        version: "1.0.0".to_string(),
+        distribution_kind: AppDistributionKind::HostedUrl,
+        listing: Some(AppStoreListingSpec {
+            release_notes: Some("From listing".to_string()),
+            repository_url: Some("https://github.com/fabushi/fallback".to_string()),
+            allow_remix: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(!is_catalog_upgrade_available(&listing_only, Some("0.9.0")));
+    assert_eq!(catalog_item_release_notes(&listing_only), Some("From listing"));
+    assert_eq!(
+        catalog_item_repository_url(&listing_only),
+        Some("https://github.com/fabushi/fallback")
+    );
+    assert!(catalog_item_allows_remix(&listing_only));
+}
+
+#[test]
+fn desktop_miniapp_studio_bridge_tree_conversion_git_checkpoint_and_release_tag() {
+    use base64::Engine as _;
+    use fabushi_harness::apps::{
+        MiniAppScaffoldRequest, MiniAppTemplateKind, list_git_checkpoints, scaffold_miniapp_project,
+    };
+    use gpui_telegram_proto::miniapp_repo_contracts::{MiniAppFileContentDto, MiniAppTreeResponse};
+
+    use crate::views::app_shell::desktop_miniapp_studio_bridge::{
+        record_preview_git_checkpoint, tag_published_git_release, tree_response_to_revision_tree,
+    };
+
+    // 1. Wire `MiniAppTreeResponse` -> `MiniAppRevisionTree` (UTF-8 text + base64 binary + manifest fallback).
+    let bin_payload = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let tree_resp = MiniAppTreeResponse {
+        app_id: "community.fabushi-studio.tree-test".to_string(),
+        rev_id: "rev_1234567890".to_string(),
+        tree_sha256: "b".repeat(64),
+        manifest_json: Some(r#"{"schema":"fabushi.app/v1"}"#.to_string()),
+        entries: Vec::new(),
+        files: vec![
+            MiniAppFileContentDto {
+                path: "ui/web/index.html".to_string(),
+                sha256: sha256_hex(b"<h1>Hi</h1>"),
+                size_bytes: 11,
+                is_binary: false,
+                text_content: Some("<h1>Hi</h1>".to_string()),
+                base64_content: None,
+            },
+            MiniAppFileContentDto {
+                path: "assets/icon.png".to_string(),
+                sha256: sha256_hex(&bin_payload),
+                size_bytes: bin_payload.len() as u64,
+                is_binary: true,
+                text_content: None,
+                base64_content: Some(base64::engine::general_purpose::STANDARD.encode(&bin_payload)),
+            },
+        ],
+    };
+    let parsed = tree_response_to_revision_tree(&tree_resp).expect("convert tree response");
+    assert!(parsed.files.contains_key("manifest.json"));
+    assert_eq!(parsed.files.get("ui/web/index.html").map(Vec::as_slice), Some(&b"<h1>Hi</h1>"[..]));
+    assert_eq!(parsed.files.get("assets/icon.png").map(Vec::as_slice), Some(bin_payload.as_slice()));
+
+    // Hostile `.git/config` entry inside cloud tree response MUST be rejected fail-closed.
+    let hostile = MiniAppTreeResponse {
+        files: vec![MiniAppFileContentDto {
+            path: ".git/config".to_string(),
+            sha256: sha256_hex(b"[core]"),
+            size_bytes: 6,
+            is_binary: false,
+            text_content: Some("[core]".to_string()),
+            base64_content: None,
+        }],
+        ..Default::default()
+    };
+    assert!(tree_response_to_revision_tree(&hostile).is_err());
+
+    // 2. Local Git checkpoint on preview + release tag on store publish inside TempDir.
+    let tmp = TempDir::new().expect("tempdir");
+    let studio_root = tmp.path().join("miniapp-studio");
+    let scaffolded = scaffold_miniapp_project(
+        &studio_root,
+        &MiniAppScaffoldRequest {
+            slug: "checkpoint-demo".to_string(),
+            name: "Checkpoint Demo".to_string(),
+            description: "Local git checkpoint verification app".to_string(),
+            category: "tools".to_string(),
+            author_name: "Fabushi Dev".to_string(),
+            template: MiniAppTemplateKind::WebCanvas,
+            capabilities: vec!["storage.local".to_string()],
+            allow_hosts: Vec::new(),
+            app_id: None,
+            icon_emoji: Some("🧭".to_string()),
+        },
+    )
+    .expect("scaffold project");
+
+    // Mutate HTML and invoke `record_preview_git_checkpoint` -> saves a new checkpoint commit.
+    let index_path = scaffolded.project_dir.join("ui/web/index.html");
+    fs::write(&index_path, "<!doctype html><html><body>v1.0.0 edit</body></html>")
+        .expect("mutate index.html");
+    let note = record_preview_git_checkpoint(&scaffolded.project_dir, "checkpoint-demo", "1.0.0");
+    if let Some(msg) = note {
+        assert!(msg.contains("preview: checkpoint-demo v1.0.0"));
+        let tag = tag_published_git_release(
+            &scaffolded.project_dir,
+            "checkpoint-demo",
+            "1.0.0",
+            Some("First official release"),
+        );
+        assert_eq!(tag.as_deref(), Some("v1.0.0"));
+        let cps = list_git_checkpoints(&scaffolded.project_dir, 10).expect("list checkpoints");
+        assert!(cps.len() >= 2);
+        assert!(cps[0].tags.iter().any(|t| t == "v1.0.0"));
+    }
+}

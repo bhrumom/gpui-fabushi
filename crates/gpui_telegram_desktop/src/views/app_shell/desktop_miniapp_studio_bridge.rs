@@ -5,15 +5,17 @@
 //! (`FabushiStateDb` + `ApprovalLedger`), `DesktopFappHost` (`.fapp` preview & `hostedUrl`),
 //! authenticated `TelegramClient`, and the user's own local `ProviderRouter` quota.
 
-use std::future::Future;
-use std::path::Path;
-use std::pin::Pin;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
+use base64::Engine as _;
 use fabushi_harness::apps::{
-    AppReviewAiDriver, ReviewProgressEvent, SubmissionDraft, SubmissionService,
-    pack_miniapp_project_for_preview,
+    AppReviewAiDriver, MANIFEST_PATH, MiniAppRevisionTree, ReviewProgressEvent, SubmissionDraft,
+    SubmissionService, create_git_checkpoint, default_miniapp_studio_root, init_miniapp_git_repo,
+    pack_miniapp_project_for_preview, tag_git_release, unpack_tree_to_workspace,
 };
 use gpui_telegram_agent::fabushi_bot::FabushiBotHost;
 use gpui_telegram_agent::hermes::providers::ProviderRouter;
@@ -22,6 +24,13 @@ use gpui_telegram_agent::hermes::{
     ReviewQuotaProviderInfo, inspect_review_provider_info, review_consent_session_id,
 };
 use gpui_telegram_client::TelegramClient;
+use gpui_telegram_proto::miniapp_repo_contracts::{
+    MiniAppBumpVersionRequest, MiniAppBumpVersionResponse, MiniAppChannelUpdateRequest,
+    MiniAppChannelUpdateResponse, MiniAppCommitRequest, MiniAppCommitResponse, MiniAppDiffResponse,
+    MiniAppForkRequest, MiniAppForkResponse, MiniAppGitHubLinkRequest, MiniAppRepoInfoDto,
+    MiniAppRepoPreflightResponse, MiniAppRevertRequest, MiniAppRevisionsResponse,
+    MiniAppTreeResponse,
+};
 use gpui_telegram_proto::miniapp_submission_contracts::{
     ManageSubmissionStatusResponse, MyAppSubmissionsResponse, SubmitStoreAppRequest,
     SubmitStoreAppResponse,
@@ -32,10 +41,139 @@ use tokio::sync::oneshot;
 
 use crate::components::bots::fapp_host::DesktopFappHost;
 
-type StudioBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
 /// Default human confirmation wait timeout before declining a pending AI review quota consent.
 pub const DEFAULT_REVIEW_CONSENT_TIMEOUT_SECS: u64 = 300;
+
+/// Converts a wire [`MiniAppTreeResponse`] into a validated Layer-1 [`MiniAppRevisionTree`].
+pub fn tree_response_to_revision_tree(
+    tree_resp: &MiniAppTreeResponse,
+) -> Result<MiniAppRevisionTree, String> {
+    let mut raw_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for file in &tree_resp.files {
+        let bytes = if let Some(ref text) = file.text_content {
+            text.as_bytes().to_vec()
+        } else if let Some(ref b64) = file.base64_content {
+            base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|e| format!("invalid base64 payload for `{}`: {e}", file.path))?
+        } else if file.size_bytes == 0 {
+            Vec::new()
+        } else {
+            return Err(format!(
+                "missing file payload for `{}` (size_bytes={})",
+                file.path, file.size_bytes
+            ));
+        };
+        raw_files.insert(file.path.clone(), bytes);
+    }
+    if !raw_files.contains_key(MANIFEST_PATH) {
+        if let Some(ref manifest_json) = tree_resp.manifest_json {
+            raw_files.insert(MANIFEST_PATH.to_string(), manifest_json.as_bytes().to_vec());
+        }
+    }
+    MiniAppRevisionTree::new(raw_files).map_err(|e| e.to_string())
+}
+
+/// Pulls a MiniApp's cloud revision tree (or falls back to the latest published `.fapp` archive
+/// when the cloud repo is not yet hydrated) and unpacks it into `~/.fabushi/miniapp-studio/<slug>`
+/// with local Git initialization and a checkpoint commit.
+pub async fn pull_app_to_local_workspace_with_client(
+    client: &TelegramClient,
+    app_id: &str,
+    slug: &str,
+    fallback_version: Option<&str>,
+    rev_id: Option<&str>,
+) -> Result<(PathBuf, String), String> {
+    let clean_app_id = app_id.trim();
+    let clean_slug = slug.trim();
+    if clean_app_id.is_empty() || clean_slug.is_empty() {
+        return Err("app_id and slug must not be empty".to_string());
+    }
+
+    let (tree, source_desc) = match client.get_fapp_repo_tree(clean_app_id, rev_id).await {
+        Ok(tree_resp) if !tree_resp.files.is_empty() || tree_resp.manifest_json.is_some() => {
+            let parsed = tree_response_to_revision_tree(&tree_resp)?;
+            let short_rev: String = tree_resp.rev_id.chars().take(12).collect();
+            (parsed, format!("cloud revision {short_rev}"))
+        }
+        tree_outcome => {
+            let tree_err = match tree_outcome {
+                Ok(_) => "cloud repo tree is empty".to_string(),
+                Err(err) => err.to_string(),
+            };
+            let ver = fallback_version
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    format!("Failed fetching cloud repo tree for `{clean_app_id}`: {tree_err}")
+                })?;
+            let downloaded = client
+                .download_fapp_package(clean_app_id, ver)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Failed fetching cloud repo ({tree_err}) and fallback .fapp v{ver}: {e}"
+                    )
+                })?;
+            let parsed = MiniAppRevisionTree::from_fapp_bytes(&downloaded.bytes)
+                .map_err(|e| format!("Failed unpacking store .fapp v{ver}: {e}"))?;
+            (parsed, format!("store package v{ver}"))
+        }
+    };
+
+    let studio_root = default_miniapp_studio_root()
+        .map_err(|e| format!("Failed resolving ~/.fabushi/miniapp-studio: {e}"))?;
+    let slug_owned = clean_slug.to_string();
+    let commit_msg = format!("chore: pull {clean_app_id} ({source_desc})");
+    let project_dir = tokio::task::spawn_blocking(move || {
+        unpack_tree_to_workspace(&tree, &studio_root, &slug_owned, &commit_msg)
+            .map_err(|e| format!("Failed unpacking MiniApp workspace: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Workspace unpack task failed: {e}"))??;
+
+    Ok((project_dir, source_desc))
+}
+
+/// Best-effort local Git checkpoint created whenever a MiniApp project is previewed locally so
+/// creators can always roll back broken edits.
+pub(crate) fn record_preview_git_checkpoint(
+    project_dir: &Path,
+    slug: &str,
+    version: &str,
+) -> Option<String> {
+    if !project_dir.is_dir() {
+        return None;
+    }
+    if !project_dir.join(".git").exists() {
+        let _ = init_miniapp_git_repo(project_dir, version);
+    }
+    let msg = format!("preview: {slug} v{version}");
+    match create_git_checkpoint(project_dir, &msg) {
+        Ok(Some(cp)) => Some(format!(
+            "Saved local Git checkpoint {} ({})",
+            cp.short_id, cp.message
+        )),
+        _ => None,
+    }
+}
+
+/// Best-effort local Git release tag (`v{version}`) recorded on successful store publication.
+pub(crate) fn tag_published_git_release(
+    project_dir: &Path,
+    slug: &str,
+    version: &str,
+    release_notes: Option<&str>,
+) -> Option<String> {
+    if !project_dir.is_dir() {
+        return None;
+    }
+    if !project_dir.join(".git").exists() {
+        let _ = init_miniapp_git_repo(project_dir, version);
+    }
+    let _ = create_git_checkpoint(project_dir, &format!("release: {slug} v{version}"));
+    tag_git_release(project_dir, version, release_notes).ok()
+}
 
 /// Pending human confirmation request emitted when a Bot calls `miniapp_request_official_review`.
 ///
@@ -97,7 +235,7 @@ pub enum DesktopMiniAppStudioEvent {
     StorePublished {
         response: SubmitStoreAppResponse,
     },
-    /// User's submissions list or App Store catalog changed (publish/unpublish/republish).
+    /// User's submissions list or App Store catalog changed (publish/unpublish/republish/channel/fork).
     SubmissionsChanged,
 }
 
@@ -140,7 +278,8 @@ impl std::fmt::Debug for DesktopMiniAppStudioEvent {
 ///
 /// Connects local Bots and the Desktop Publish Studio UI to the single Layer-1
 /// [`SubmissionService`], [`DesktopFappHost`], authenticated [`TelegramClient`],
-/// and the user's own active local [`ProviderRouter`].
+/// local Git checkpoints (`fabushi_harness::apps::repo_git`), and the user's own active local
+/// [`ProviderRouter`].
 pub struct DesktopMiniAppStudioBridge {
     submission_service: Arc<SubmissionService>,
     fapp_host: Arc<DesktopFappHost>,
@@ -223,6 +362,76 @@ impl DesktopMiniAppStudioBridge {
             .resolve_providers(uid_str.as_deref())
     }
 
+    /// Locates the local project workspace directory for `(app_id, slug)` when present on disk.
+    pub fn resolve_local_project_dir(&self, app_id: &str, slug: &str) -> Option<PathBuf> {
+        let clean_app_id = app_id.trim();
+        if !clean_app_id.is_empty() {
+            if let Ok(drafts) = self.submission_service.store().list(None) {
+                if let Some(dir) = drafts
+                    .into_iter()
+                    .filter(|d| d.app_id == clean_app_id)
+                    .filter_map(|d| d.project_dir)
+                    .find(|p| p.is_dir() && p.join(MANIFEST_PATH).is_file())
+                {
+                    return Some(dir);
+                }
+            }
+        }
+        let clean_slug = slug.trim();
+        if !clean_slug.is_empty() {
+            if let Ok(root) = default_miniapp_studio_root() {
+                let candidate = root.join(clean_slug);
+                if candidate.is_dir() && candidate.join(MANIFEST_PATH).is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    /// Pulls `app_id`'s cloud revision tree (or fallback store `.fapp`) into
+    /// `~/.fabushi/miniapp-studio/<slug>` with local Git initialization.
+    pub async fn pull_app_to_local_workspace(
+        &self,
+        app_id: &str,
+        slug: &str,
+        fallback_version: Option<&str>,
+        rev_id: Option<&str>,
+    ) -> Result<(PathBuf, String), String> {
+        pull_app_to_local_workspace_with_client(
+            &self.client,
+            app_id,
+            slug,
+            fallback_version,
+            rev_id,
+        )
+        .await
+    }
+
+    /// Runs server-side Stage-1 preflight + upgrade diff on a cloud repository revision.
+    pub async fn preflight_repo(
+        &self,
+        app_id: &str,
+        rev_id: Option<&str>,
+    ) -> Result<MiniAppRepoPreflightResponse, String> {
+        self.client
+            .preflight_fapp_repo(app_id.trim(), rev_id)
+            .await
+            .map_err(|e| format!("Failed preflighting repo `{}`: {e}", app_id.trim()))
+    }
+
+    /// Downloads an on-the-fly deterministic `localDev` `.fapp` preview archive from the cloud repo.
+    pub async fn download_repo_preview(
+        &self,
+        app_id: &str,
+        rev_id: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        self.client
+            .download_fapp_repo_preview(app_id.trim(), rev_id)
+            .await
+            .map_err(|e| format!("Failed downloading preview .fapp for `{}`: {e}", app_id.trim()))
+    }
+
     /// Records value-bound `ApproveOnce` consent (when `approved == true`) and resolves a pending
     /// human consent prompt initiated by a Bot turn. Designed for 1-click UI confirmation in the
     /// Desktop Publish Studio modal.
@@ -249,6 +458,7 @@ impl DesktopMiniAppStudioBridge {
     }
 }
 
+#[async_trait]
 impl MiniAppStudioHostBridge for DesktopMiniAppStudioBridge {
     fn current_user_id(&self) -> String {
         self.user_id
@@ -283,57 +493,47 @@ impl MiniAppStudioHostBridge for DesktopMiniAppStudioBridge {
         Ok(Arc::new(HermesAppReviewAiDriver::new(router)))
     }
 
-    fn request_user_review_consent<'life0, 'life1, 'life2, 'async_trait>(
-        &'life0 self,
-        draft: &'life1 SubmissionDraft,
-        provider: &'life2 ReviewQuotaProviderInfo,
-    ) -> StudioBoxFuture<'async_trait, Result<bool, String>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        'life2: 'async_trait,
-        Self: 'async_trait,
-    {
-        let draft_owned = draft.clone();
-        let provider_owned = provider.clone();
-        Box::pin(async move {
-            let (tx, rx) = oneshot::channel::<bool>();
-            let reply = Arc::new(Mutex::new(Some(tx)));
-            let send_res = self
-                .event_tx
-                .send(DesktopMiniAppStudioEvent::ConsentRequested {
-                    draft_id: draft_owned.draft_id.clone(),
-                    draft: draft_owned.clone(),
-                    provider: provider_owned,
-                    reply,
-                });
-            if send_res.is_err() {
-                // Fail closed: never auto-approve if Desktop UI receiver is detached.
-                return Ok(false);
-            }
-            match tokio::time::timeout(self.consent_timeout, rx).await {
-                Ok(Ok(true)) => {
-                    // Record value-bound `ApproveOnce` strictly once even if the modal resolved
-                    // the oneshot directly without going through `confirm_and_resolve_consent`.
-                    let already_recorded = self.confirmed_consent_keys.lock().remove(&(
-                        draft_owned.draft_id.clone(),
-                        draft_owned.content_sha256.clone(),
-                    ));
-                    if !already_recorded {
-                        let consent_session = review_consent_session_id(&draft_owned.draft_id);
-                        self.submission_service
-                            .confirm_review_consent(
-                                &consent_session,
-                                &draft_owned.draft_id,
-                                &draft_owned.content_sha256,
-                            )
-                            .map_err(|e| e.to_string())?;
-                    }
-                    Ok(true)
+    async fn request_user_review_consent(
+        &self,
+        draft: &SubmissionDraft,
+        provider: &ReviewQuotaProviderInfo,
+    ) -> Result<bool, String> {
+        let (tx, rx) = oneshot::channel::<bool>();
+        let reply = Arc::new(Mutex::new(Some(tx)));
+        let send_res = self
+            .event_tx
+            .send(DesktopMiniAppStudioEvent::ConsentRequested {
+                draft_id: draft.draft_id.clone(),
+                draft: draft.clone(),
+                provider: provider.clone(),
+                reply,
+            });
+        if send_res.is_err() {
+            // Fail closed: never auto-approve if Desktop UI receiver is detached.
+            return Ok(false);
+        }
+        match tokio::time::timeout(self.consent_timeout, rx).await {
+            Ok(Ok(true)) => {
+                // Record value-bound `ApproveOnce` strictly once even if the modal resolved
+                // the oneshot directly without going through `confirm_and_resolve_consent`.
+                let already_recorded = self.confirmed_consent_keys.lock().remove(&(
+                    draft.draft_id.clone(),
+                    draft.content_sha256.clone(),
+                ));
+                if !already_recorded {
+                    let consent_session = review_consent_session_id(&draft.draft_id);
+                    self.submission_service
+                        .confirm_review_consent(
+                            &consent_session,
+                            &draft.draft_id,
+                            &draft.content_sha256,
+                        )
+                        .map_err(|e| e.to_string())?;
                 }
-                Ok(Ok(false)) | Ok(Err(_)) | Err(_) => Ok(false),
+                Ok(true)
             }
-        })
+            Ok(Ok(false)) | Ok(Err(_)) | Err(_) => Ok(false),
+        }
     }
 
     fn notify_review_progress(&self, draft_id: &str, event: &ReviewProgressEvent) {
@@ -345,138 +545,284 @@ impl MiniAppStudioHostBridge for DesktopMiniAppStudioBridge {
             });
     }
 
-    fn preview_install_fapp_project<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        project_dir: &'life1 str,
-    ) -> StudioBoxFuture<'async_trait, Result<MiniAppPreviewOutcome, String>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
+    async fn preview_install_fapp_project(
+        &self,
+        project_dir: &str,
+    ) -> Result<MiniAppPreviewOutcome, String> {
         let dir_owned = project_dir.trim().to_string();
-        Box::pin(async move {
-            if dir_owned.is_empty() {
-                return Err("project_dir must not be empty".to_string());
-            }
-            let (packed_bytes, _manifest) = pack_miniapp_project_for_preview(Path::new(&dir_owned))
-                .map_err(|e| format!("failed packing localDev preview .fapp: {e}"))?;
-            let outcome = self
-                .fapp_host
-                .install_local_dev_preview_package(&packed_bytes, false)
-                .map_err(|e| format!("failed installing localDev preview .fapp: {e}"))?;
-            let spec = self
-                .fapp_host
-                .prepare_offline_launch(&outcome.record.app_id)
-                .map_err(|e| format!("failed verifying extracted preview entrypoint: {e}"))?;
-            let diagnostics = vec![
-                format!("Packed localDev archive ({} bytes)", packed_bytes.len()),
-                format!(
-                    "Installed into local preview slot for `{}` v{}",
-                    spec.app_id, spec.version
-                ),
-                format!("Verified entry URI: {}", spec.entry_uri),
-            ];
-            let opened_in_desktop = self
-                .event_tx
-                .send(DesktopMiniAppStudioEvent::PreviewLaunched {
-                    app_id: spec.app_id.clone(),
-                    slug: spec.slug.clone(),
-                    launch_url: spec.entry_uri.clone(),
-                })
-                .is_ok();
-            Ok(MiniAppPreviewOutcome {
-                app_id: spec.app_id,
-                slug: spec.slug,
-                version: spec.version,
-                launch_url: spec.entry_uri,
-                opened_in_desktop,
-                diagnostics,
+        if dir_owned.is_empty() {
+            return Err("project_dir must not be empty".to_string());
+        }
+        let (packed_bytes, manifest) = pack_miniapp_project_for_preview(Path::new(&dir_owned))
+            .map_err(|e| format!("failed packing localDev preview .fapp: {e}"))?;
+
+        // Automatically capture a local Git checkpoint on every preview so creators can always
+        // undo broken edits without losing prior working states.
+        let cp_dir = PathBuf::from(&dir_owned);
+        let cp_slug = manifest.slug.clone();
+        let cp_ver = manifest.version.clone();
+        let checkpoint_note = tokio::task::spawn_blocking(move || {
+            record_preview_git_checkpoint(&cp_dir, &cp_slug, &cp_ver)
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let outcome = self
+            .fapp_host
+            .install_local_dev_preview_package(&packed_bytes, false)
+            .map_err(|e| format!("failed installing localDev preview .fapp: {e}"))?;
+        let spec = self
+            .fapp_host
+            .prepare_offline_launch(&outcome.record.app_id)
+            .map_err(|e| format!("failed verifying extracted preview entrypoint: {e}"))?;
+        let mut diagnostics = vec![
+            format!("Packed localDev archive ({} bytes)", packed_bytes.len()),
+            format!(
+                "Installed into local preview slot for `{}` v{}",
+                spec.app_id, spec.version
+            ),
+            format!("Verified entry URI: {}", spec.entry_uri),
+        ];
+        if let Some(note) = checkpoint_note {
+            diagnostics.push(note);
+        }
+        let opened_in_desktop = self
+            .event_tx
+            .send(DesktopMiniAppStudioEvent::PreviewLaunched {
+                app_id: spec.app_id.clone(),
+                slug: spec.slug.clone(),
+                launch_url: spec.entry_uri.clone(),
             })
+            .is_ok();
+        Ok(MiniAppPreviewOutcome {
+            app_id: spec.app_id,
+            slug: spec.slug,
+            version: spec.version,
+            launch_url: spec.entry_uri,
+            opened_in_desktop,
+            diagnostics,
         })
     }
 
-    fn submit_to_official_store<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        req: &'life1 SubmitStoreAppRequest,
-    ) -> StudioBoxFuture<'async_trait, Result<SubmitStoreAppResponse, String>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        let req_owned = req.clone();
-        Box::pin(async move {
-            let resp = self
+    async fn submit_to_official_store(
+        &self,
+        req: &SubmitStoreAppRequest,
+    ) -> Result<SubmitStoreAppResponse, String> {
+        let resp = self
+            .client
+            .submit_fapp_store_submission(req)
+            .await
+            .map_err(|e| format!("Official App Store submission failed: {e}"))?;
+
+        if let Some(local_dir) = self.resolve_local_project_dir(&resp.app_id, &resp.slug) {
+            let slug = resp.slug.clone();
+            let version = resp.version.clone();
+            let notes = req
+                .manifest
+                .listing
+                .as_ref()
+                .and_then(|l| l.release_notes.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                tag_published_git_release(&local_dir, &slug, &version, notes.as_deref())
+            })
+            .await;
+        }
+
+        let _ = self
+            .event_tx
+            .send(DesktopMiniAppStudioEvent::StorePublished {
+                response: resp.clone(),
+            });
+        let _ = self
+            .event_tx
+            .send(DesktopMiniAppStudioEvent::SubmissionsChanged);
+        Ok(resp)
+    }
+
+    async fn list_my_store_submissions(&self) -> Result<MyAppSubmissionsResponse, String> {
+        self.client
+            .list_my_fapp_submissions()
+            .await
+            .map_err(|e| format!("Failed listing store submissions: {e}"))
+    }
+
+    async fn manage_store_submission(
+        &self,
+        app_id: &str,
+        action: &str,
+        reason: Option<&str>,
+    ) -> Result<ManageSubmissionStatusResponse, String> {
+        let app_id_clean = app_id.trim();
+        let action_lower = action.trim().to_ascii_lowercase();
+        let resp = match action_lower.as_str() {
+            "unpublish" => self
                 .client
-                .submit_fapp_store_submission(&req_owned)
+                .unpublish_fapp_app(app_id_clean, reason)
                 .await
-                .map_err(|e| format!("Official App Store submission failed: {e}"))?;
-            let _ = self
-                .event_tx
-                .send(DesktopMiniAppStudioEvent::StorePublished {
-                    response: resp.clone(),
-                });
-            let _ = self
-                .event_tx
-                .send(DesktopMiniAppStudioEvent::SubmissionsChanged);
-            Ok(resp)
-        })
+                .map_err(|e| format!("Failed unpublishing app `{app_id_clean}`: {e}"))?,
+            "republish" => self
+                .client
+                .republish_fapp_app(app_id_clean)
+                .await
+                .map_err(|e| format!("Failed republishing app `{app_id_clean}`: {e}"))?,
+            other => {
+                return Err(format!(
+                    "unsupported store management action `{other}` (expected `unpublish` or `republish`)"
+                ));
+            }
+        };
+        let _ = self
+            .event_tx
+            .send(DesktopMiniAppStudioEvent::SubmissionsChanged);
+        Ok(resp)
     }
 
-    fn list_my_store_submissions<'life0, 'async_trait>(
-        &'life0 self,
-    ) -> StudioBoxFuture<'async_trait, Result<MyAppSubmissionsResponse, String>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            self.client
-                .list_my_fapp_submissions()
-                .await
-                .map_err(|e| format!("Failed listing store submissions: {e}"))
-        })
+    async fn get_repo_info(&self, app_id: &str) -> Result<MiniAppRepoInfoDto, String> {
+        let clean = app_id.trim();
+        self.client
+            .get_fapp_repo(clean)
+            .await
+            .map_err(|e| format!("Failed fetching MiniApp repo `{clean}`: {e}"))
     }
 
-    fn manage_store_submission<'life0, 'life1, 'life2, 'life3, 'async_trait>(
-        &'life0 self,
-        app_id: &'life1 str,
-        action: &'life2 str,
-        reason: Option<&'life3 str>,
-    ) -> StudioBoxFuture<'async_trait, Result<ManageSubmissionStatusResponse, String>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        'life2: 'async_trait,
-        'life3: 'async_trait,
-        Self: 'async_trait,
-    {
-        let app_id_owned = app_id.trim().to_string();
-        let action_owned = action.trim().to_ascii_lowercase();
-        let reason_owned = reason.map(str::to_string);
-        Box::pin(async move {
-            let resp = match action_owned.as_str() {
-                "unpublish" => self
-                    .client
-                    .unpublish_fapp_app(&app_id_owned, reason_owned.as_deref())
-                    .await
-                    .map_err(|e| format!("Failed unpublishing app `{app_id_owned}`: {e}"))?,
-                "republish" => self
-                    .client
-                    .republish_fapp_app(&app_id_owned)
-                    .await
-                    .map_err(|e| format!("Failed republishing app `{app_id_owned}`: {e}"))?,
-                other => {
-                    return Err(format!(
-                        "unsupported store management action `{other}` (expected `unpublish` or `republish`)"
-                    ));
-                }
-            };
-            let _ = self
-                .event_tx
-                .send(DesktopMiniAppStudioEvent::SubmissionsChanged);
-            Ok(resp)
-        })
+    async fn list_repo_revisions(&self, app_id: &str) -> Result<MiniAppRevisionsResponse, String> {
+        let clean = app_id.trim();
+        self.client
+            .list_fapp_repo_revisions(clean)
+            .await
+            .map_err(|e| format!("Failed listing revisions for `{clean}`: {e}"))
+    }
+
+    async fn get_repo_tree(
+        &self,
+        app_id: &str,
+        rev_id: Option<&str>,
+    ) -> Result<MiniAppTreeResponse, String> {
+        let clean = app_id.trim();
+        self.client
+            .get_fapp_repo_tree(clean, rev_id)
+            .await
+            .map_err(|e| format!("Failed fetching revision tree for `{clean}`: {e}"))
+    }
+
+    async fn get_repo_diff(
+        &self,
+        app_id: &str,
+        from_rev_id: Option<&str>,
+        to_rev_id: Option<&str>,
+    ) -> Result<MiniAppDiffResponse, String> {
+        let clean = app_id.trim();
+        self.client
+            .get_fapp_repo_diff(clean, from_rev_id, to_rev_id)
+            .await
+            .map_err(|e| format!("Failed computing repo diff for `{clean}`: {e}"))
+    }
+
+    async fn commit_repo_changes(
+        &self,
+        app_id: &str,
+        req: &MiniAppCommitRequest,
+    ) -> Result<MiniAppCommitResponse, String> {
+        let clean = app_id.trim();
+        let resp = self
+            .client
+            .commit_fapp_repo(clean, req)
+            .await
+            .map_err(|e| format!("Failed committing changes to `{clean}`: {e}"))?;
+        let _ = self
+            .event_tx
+            .send(DesktopMiniAppStudioEvent::SubmissionsChanged);
+        Ok(resp)
+    }
+
+    async fn revert_repo_revision(
+        &self,
+        app_id: &str,
+        req: &MiniAppRevertRequest,
+    ) -> Result<MiniAppCommitResponse, String> {
+        let clean = app_id.trim();
+        let resp = self
+            .client
+            .revert_fapp_repo(clean, req)
+            .await
+            .map_err(|e| format!("Failed reverting `{clean}` to `{}`: {e}", req.target_rev_id))?;
+        let _ = self
+            .event_tx
+            .send(DesktopMiniAppStudioEvent::SubmissionsChanged);
+        Ok(resp)
+    }
+
+    async fn bump_repo_version(
+        &self,
+        app_id: &str,
+        req: &MiniAppBumpVersionRequest,
+    ) -> Result<MiniAppBumpVersionResponse, String> {
+        let clean = app_id.trim();
+        let resp = self
+            .client
+            .bump_fapp_repo_version(clean, req)
+            .await
+            .map_err(|e| format!("Failed bumping version for `{clean}`: {e}"))?;
+        let _ = self
+            .event_tx
+            .send(DesktopMiniAppStudioEvent::SubmissionsChanged);
+        Ok(resp)
+    }
+
+    async fn update_app_channel(
+        &self,
+        app_id: &str,
+        req: &MiniAppChannelUpdateRequest,
+    ) -> Result<MiniAppChannelUpdateResponse, String> {
+        let clean = app_id.trim();
+        let resp = self
+            .client
+            .update_fapp_channel(clean, req)
+            .await
+            .map_err(|e| {
+                format!(
+                    "Failed updating `{}` channel for `{clean}` to v{}: {e}",
+                    req.channel, req.version
+                )
+            })?;
+        let _ = self
+            .event_tx
+            .send(DesktopMiniAppStudioEvent::SubmissionsChanged);
+        Ok(resp)
+    }
+
+    async fn update_repo_github_settings(
+        &self,
+        app_id: &str,
+        req: &MiniAppGitHubLinkRequest,
+    ) -> Result<MiniAppRepoInfoDto, String> {
+        let clean = app_id.trim();
+        let resp = self
+            .client
+            .update_fapp_github_settings(clean, req)
+            .await
+            .map_err(|e| format!("Failed updating GitHub/Remix settings for `{clean}`: {e}"))?;
+        let _ = self
+            .event_tx
+            .send(DesktopMiniAppStudioEvent::SubmissionsChanged);
+        Ok(resp)
+    }
+
+    async fn fork_store_app(
+        &self,
+        app_id: &str,
+        req: &MiniAppForkRequest,
+    ) -> Result<MiniAppForkResponse, String> {
+        let clean = app_id.trim();
+        let resp = self
+            .client
+            .fork_fapp_app(clean, req)
+            .await
+            .map_err(|e| format!("Failed forking MiniApp `{clean}`: {e}"))?;
+        let _ = self
+            .event_tx
+            .send(DesktopMiniAppStudioEvent::SubmissionsChanged);
+        Ok(resp)
     }
 }

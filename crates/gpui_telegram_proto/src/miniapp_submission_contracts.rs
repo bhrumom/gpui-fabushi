@@ -176,6 +176,27 @@ pub struct LocalAiReviewAttestationDto {
 // Store Submission, Management & Abuse Governance HTTP DTOs
 // ---------------------------------------------------------------------------
 
+/// Compact diff summary attached to upgrade submissions for diff-aware Official AI Review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradeDiffSummaryDto {
+    pub previous_version: String,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub added_files: Vec<String>,
+    #[serde(default)]
+    pub removed_files: Vec<String>,
+    #[serde(default)]
+    pub added_capabilities: Vec<String>,
+    #[serde(default)]
+    pub added_hosts: Vec<String>,
+    #[serde(default)]
+    pub lines_added: u32,
+    #[serde(default)]
+    pub lines_removed: u32,
+}
+
 /// Request body for `POST /api/v1/fabushi/apps/submissions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,6 +210,12 @@ pub struct SubmitStoreAppRequest {
     pub review_attestation: LocalAiReviewAttestationDto,
     #[serde(default)]
     pub source_track: AppSourceTrack,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_rev_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_diff_summary: Option<UpgradeDiffSummaryDto>,
 }
 
 /// Response body for `POST /api/v1/fabushi/apps/submissions`.
@@ -214,7 +241,7 @@ pub struct SubmitStoreAppResponse {
 }
 
 /// Single publisher submission entry returned by `GET /api/v1/fabushi/apps/submissions/mine`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MyAppSubmissionItemDto {
     pub app_id: String,
@@ -244,6 +271,18 @@ pub struct MyAppSubmissionItemDto {
     pub install_count: u64,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_stable_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_beta_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_rev_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_url: Option<String>,
+    #[serde(default)]
+    pub allow_remix: bool,
+    #[serde(default)]
+    pub versions: Vec<String>,
 }
 
 /// Response body for `GET /api/v1/fabushi/apps/submissions/mine`.
@@ -395,11 +434,27 @@ mod tests {
             preflight_report: preflight,
             review_attestation: attestation,
             source_track: AppSourceTrack::ThirdPartyUrl,
+            source_rev_id: Some("rev_01j8z".to_string()),
+            channel: Some("beta".to_string()),
+            upgrade_diff_summary: Some(UpgradeDiffSummaryDto {
+                previous_version: "0.9.0".to_string(),
+                changed_files: vec!["manifest.json".to_string()],
+                added_files: vec!["web/new.js".to_string()],
+                removed_files: Vec::new(),
+                added_capabilities: vec!["ui.haptics".to_string()],
+                added_hosts: Vec::new(),
+                lines_added: 18,
+                lines_removed: 4,
+            }),
         };
 
         let wire = serde_json::to_value(&req).expect("serialize submit req");
         assert_eq!(wire["distributionKind"], "hostedUrl");
         assert_eq!(wire["sourceTrack"], "thirdPartyUrl");
+        assert_eq!(wire["sourceRevId"], "rev_01j8z");
+        assert_eq!(wire["channel"], "beta");
+        assert_eq!(wire["upgradeDiffSummary"]["previousVersion"], "0.9.0");
+        assert_eq!(wire["upgradeDiffSummary"]["linesAdded"], 18);
         assert!(wire.get("fappPackageBase64").is_none());
         assert_eq!(wire["preflightReport"]["passed"], true);
         assert_eq!(wire["preflightReport"]["warnings"][0]["severity"], "warning");
@@ -412,8 +467,20 @@ mod tests {
         assert_eq!(wire["reviewAttestation"]["tokenUsage"]["totalTokens"], 2140);
 
         let decoded: SubmitStoreAppRequest =
-            serde_json::from_value(wire).expect("deserialize submit req");
+            serde_json::from_value(wire.clone()).expect("deserialize submit req");
         assert_eq!(decoded, req);
+
+        // Legacy SubmitStoreAppRequest JSON lacking additive repo/channel fields still deserializes.
+        let mut legacy_wire = wire;
+        let obj = legacy_wire.as_object_mut().expect("object");
+        obj.remove("sourceRevId");
+        obj.remove("channel");
+        obj.remove("upgradeDiffSummary");
+        let decoded_legacy: SubmitStoreAppRequest =
+            serde_json::from_value(legacy_wire).expect("legacy submit req");
+        assert!(decoded_legacy.source_rev_id.is_none());
+        assert!(decoded_legacy.channel.is_none());
+        assert!(decoded_legacy.upgrade_diff_summary.is_none());
 
         // Snake-case alias tolerance on ReviewDecisionDto::ChangesRequested.
         let alias_dec: ReviewDecisionDto =
@@ -468,13 +535,42 @@ mod tests {
                 install_count: 12,
                 created_at: "2026-12-06T18:12:00Z".to_string(),
                 updated_at: "2026-12-06T18:12:00Z".to_string(),
+                active_stable_version: Some("1.0.0".to_string()),
+                active_beta_version: Some("1.1.0".to_string()),
+                head_rev_id: Some("rev_01j8z".to_string()),
+                repository_url: Some("https://github.com/fabushi-labs/sarvakosa".to_string()),
+                allow_remix: true,
+                versions: vec!["1.0.0".to_string(), "1.1.0".to_string()],
             }],
         };
         let mine_json = serde_json::to_string(&mine).unwrap();
+        assert!(mine_json.contains("\"activeStableVersion\":\"1.0.0\""));
+        assert!(mine_json.contains("\"activeBetaVersion\":\"1.1.0\""));
+        assert!(mine_json.contains("\"headRevId\":\"rev_01j8z\""));
+        assert!(mine_json.contains("\"allowRemix\":true"));
         assert_eq!(
             serde_json::from_str::<MyAppSubmissionsResponse>(&mine_json).unwrap(),
             mine
         );
+
+        // Legacy MyAppSubmissionItemDto without additive fields deserializes cleanly.
+        let legacy_mine_json = r#"{
+            "appId": "web.thirdparty.com.sarvakosa",
+            "slug": "sarvakosa-com",
+            "name": "Sarvakosa",
+            "version": "1.0.0",
+            "status": "published",
+            "createdAt": "2026-12-06T18:12:00Z",
+            "updatedAt": "2026-12-06T18:12:00Z"
+        }"#;
+        let legacy_mine: MyAppSubmissionItemDto =
+            serde_json::from_str(legacy_mine_json).expect("legacy submission item");
+        assert!(legacy_mine.active_stable_version.is_none());
+        assert!(legacy_mine.active_beta_version.is_none());
+        assert!(legacy_mine.head_rev_id.is_none());
+        assert!(legacy_mine.repository_url.is_none());
+        assert!(!legacy_mine.allow_remix);
+        assert!(legacy_mine.versions.is_empty());
 
         let manage_req = ManageSubmissionStatusRequest {
             reason: Some("Maintainer pause".to_string()),

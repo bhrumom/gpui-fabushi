@@ -88,4 +88,33 @@ interface FabushiMobileAppCore {
 
   [Throws=MobileCoreError]
   string list_headless_tools(string app_id);
+
+  [Throws=MobileCoreError]
+  string install_preview_package(bytes fapp_bytes);
+
+  [Throws=MobileCoreError]
+  bytes build_and_sign_fapp_from_tree(
+    string files_json,
+    string? signing_key_hex,
+    boolean for_store
+  );
+
+  [Throws=MobileCoreError]
+  string compute_tree_diff_json(string old_files_json, string new_files_json);
+
+  [Throws=MobileCoreError]
+  string bump_manifest_version_json(
+    string manifest_json,
+    string bump_kind,
+    string? release_notes
+  );
+
+  [Throws=MobileCoreError]
+  string run_preflight_fapp_json(bytes fapp_bytes);
+
+  [Throws=MobileCoreError]
+  string generate_developer_signing_key_json();
+
+  [Throws=MobileCoreError]
+  string derive_developer_public_key_json(string signing_key_hex);
 };

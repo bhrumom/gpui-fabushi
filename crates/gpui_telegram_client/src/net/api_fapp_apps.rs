@@ -40,7 +40,7 @@ pub struct DownloadedFappPackage {
     pub content_type: Option<String>,
 }
 
-fn validate_fapp_app_id(raw: &str) -> Result<&str, HttpClientError> {
+pub(crate) fn validate_fapp_app_id(raw: &str) -> Result<&str, HttpClientError> {
     let app_id = raw.trim();
     let valid_len = (3..=96).contains(&app_id.len()) && !app_id.contains("..");
     let mut parts = app_id.split('.');
@@ -92,7 +92,7 @@ fn normalize_fapp_version(raw: &str) -> Result<&str, HttpClientError> {
     Ok(version)
 }
 
-fn digest_to_hex_lower(digest: &[u8]) -> String {
+pub(crate) fn digest_to_hex_lower(digest: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(digest.len() * 2);
     for &b in digest {
@@ -102,7 +102,7 @@ fn digest_to_hex_lower(digest: &[u8]) -> String {
     out
 }
 
-fn eq_hex_constant_time(a: &str, b: &str) -> bool {
+pub(crate) fn eq_hex_constant_time(a: &str, b: &str) -> bool {
     let a_lower = a.trim().to_ascii_lowercase();
     let b_lower = b.trim().to_ascii_lowercase();
     if a_lower.len() != b_lower.len() {
@@ -115,7 +115,7 @@ fn eq_hex_constant_time(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn parse_expected_package_sha256(
+pub(crate) fn parse_expected_package_sha256(
     headers: &header::HeaderMap,
 ) -> Result<Option<String>, HttpClientError> {
     let mut all = headers.get_all(HEADER_FABUSHI_PACKAGE_SHA256).iter();
@@ -1124,6 +1124,12 @@ mod tests {
                             install_count: 3,
                             created_at: "2026-12-06T18:20:00Z".to_string(),
                             updated_at: "2026-12-06T18:20:00Z".to_string(),
+                            active_stable_version: Some("1.0.0".to_string()),
+                            active_beta_version: None,
+                            head_rev_id: None,
+                            repository_url: None,
+                            allow_remix: false,
+                            versions: vec!["1.0.0".to_string()],
                         }],
                     })
                 }),
@@ -1260,6 +1266,9 @@ mod tests {
                 attestation_signature_hex: "e".repeat(128),
             },
             source_track: AppSourceTrack::ThirdPartyUrl,
+            source_rev_id: None,
+            channel: None,
+            upgrade_diff_summary: None,
         };
 
         let sub_resp = client

@@ -246,6 +246,16 @@ pub struct AppReviewBadgeSpec {
     pub reviewer_model: String,
 }
 
+/// Provenance metadata identifying the upstream MiniApp from which a listing was forked/remixed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppForkSourceSpec {
+    pub app_id: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+}
+
 /// Storefront listing metadata shared by both `fappBundle` and `hostedUrl` tracks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -264,6 +274,12 @@ pub struct AppStoreListingSpec {
     pub source_track: AppSourceTrack,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_badge: Option<AppReviewBadgeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_url: Option<String>,
+    #[serde(default)]
+    pub allow_remix: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<AppForkSourceSpec>,
 }
 
 /// Trust tier declared and cryptographically verified for a `.fapp` package.
@@ -1273,6 +1289,18 @@ pub struct AppCatalogItemDto {
     pub publisher_user_id: Option<i64>,
     #[serde(default = "default_catalog_status_published")]
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beta_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_url: Option<String>,
+    #[serde(default)]
+    pub allow_remix: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<AppForkSourceSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
 }
 
 impl Default for AppCatalogItemDto {
@@ -1298,6 +1326,12 @@ impl Default for AppCatalogItemDto {
             review_badge: None,
             publisher_user_id: None,
             status: default_catalog_status_published(),
+            active_channel: None,
+            beta_version: None,
+            repository_url: None,
+            allow_remix: false,
+            forked_from: None,
+            release_notes: None,
         }
     }
 }
@@ -1436,6 +1470,13 @@ mod tests {
                     reviewed_at: "2026-12-06T18:00:00Z".to_string(),
                     reviewer_model: "claude-sonnet-4".to_string(),
                 }),
+                repository_url: Some("https://github.com/fabushi-labs/sarvakosa".to_string()),
+                allow_remix: true,
+                forked_from: Some(AppForkSourceSpec {
+                    app_id: "com.fabushi.lexicon-template".to_string(),
+                    version: "1.0.0".to_string(),
+                    author_name: Some("Fabushi".to_string()),
+                }),
             }),
             ..FabushiAppManifestV1::default()
         };
@@ -1448,6 +1489,15 @@ mod tests {
         assert_eq!(wire["hostedWeb"]["embeddability"]["viewportResponsive"], true);
         assert_eq!(wire["listing"]["sourceTrack"], "thirdPartyUrl");
         assert_eq!(wire["listing"]["reviewBadge"]["overallScore"], 92);
+        assert_eq!(
+            wire["listing"]["repositoryUrl"],
+            "https://github.com/fabushi-labs/sarvakosa"
+        );
+        assert_eq!(wire["listing"]["allowRemix"], true);
+        assert_eq!(
+            wire["listing"]["forkedFrom"]["appId"],
+            "com.fabushi.lexicon-template"
+        );
 
         let decoded_hosted: FabushiAppManifestV1 =
             serde_json::from_value(wire).expect("deserialize hosted manifest");
@@ -1456,6 +1506,13 @@ mod tests {
             decoded_hosted.to_miniapp_manifest_dto(None).web_url,
             "https://sarvakosa.com/"
         );
+
+        // Legacy AppStoreListingSpec JSON lacking remix/repo fields defaults safely.
+        let legacy_listing: AppStoreListingSpec =
+            serde_json::from_str(r#"{"tagline":"Classic"}"#).expect("legacy listing");
+        assert!(legacy_listing.repository_url.is_none());
+        assert!(!legacy_listing.allow_remix);
+        assert!(legacy_listing.forked_from.is_none());
 
         // Legacy AppCatalogItemDto without additive fields deserializes with defaults.
         let legacy_catalog_json = r#"{
@@ -1474,6 +1531,43 @@ mod tests {
         assert!(parsed_item.listing.is_none());
         assert!(parsed_item.review_badge.is_none());
         assert!(parsed_item.publisher_user_id.is_none());
+        assert!(parsed_item.active_channel.is_none());
+        assert!(parsed_item.beta_version.is_none());
+        assert!(parsed_item.repository_url.is_none());
+        assert!(!parsed_item.allow_remix);
+        assert!(parsed_item.forked_from.is_none());
+        assert!(parsed_item.release_notes.is_none());
+
+        // Round-trip AppCatalogItemDto with new channel/remix/fork/releaseNotes fields.
+        let enriched_item = AppCatalogItemDto {
+            id: "com.fabushi.global-dharma".to_string(),
+            slug: "global-dharma".to_string(),
+            name: "Global Dharma".to_string(),
+            version: "1.4.0".to_string(),
+            sha256: "abc".to_string(),
+            download_url: "/api/v1/fabushi/apps/packages/com.fabushi.global-dharma/1.4.0.fapp"
+                .to_string(),
+            active_channel: Some("stable".to_string()),
+            beta_version: Some("1.5.0".to_string()),
+            repository_url: Some("https://github.com/fabushi-labs/global-dharma".to_string()),
+            allow_remix: true,
+            forked_from: Some(AppForkSourceSpec {
+                app_id: "com.fabushi.zen-base".to_string(),
+                version: "1.0.0".to_string(),
+                author_name: None,
+            }),
+            release_notes: Some("Improved chant timer accuracy.".to_string()),
+            ..AppCatalogItemDto::default()
+        };
+        let enriched_wire = serde_json::to_value(&enriched_item).expect("serialize enriched item");
+        assert_eq!(enriched_wire["activeChannel"], "stable");
+        assert_eq!(enriched_wire["betaVersion"], "1.5.0");
+        assert_eq!(enriched_wire["allowRemix"], true);
+        assert_eq!(enriched_wire["releaseNotes"], "Improved chant timer accuracy.");
+        assert_eq!(
+            serde_json::from_value::<AppCatalogItemDto>(enriched_wire).expect("roundtrip item"),
+            enriched_item
+        );
 
         // HostedWebEmbeddability defaults to true/true when omitted in JSON.
         let embed_default: HostedWebEmbeddability =

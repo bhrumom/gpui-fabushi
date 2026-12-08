@@ -63,17 +63,9 @@ pub const HIGH_RISK_CAPABILITIES: &[&str] = &[
     "ui.openExternal",
 ];
 
-fn default_schema_v1() -> String {
-    FABUSHI_APP_SCHEMA_V1.to_string()
-}
-
-fn default_host_api_v1() -> String {
-    FABUSHI_HOST_API_VERSION.to_string()
-}
-
-fn default_true() -> bool {
-    true
-}
+fn default_schema_v1() -> String { FABUSHI_APP_SCHEMA_V1.to_string() }
+fn default_host_api_v1() -> String { FABUSHI_HOST_API_VERSION.to_string() }
+fn default_true() -> bool { true }
 
 /// Errors produced when validating manifests, versions, or capability negotiation.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -617,6 +609,16 @@ pub struct AppReviewBadgeSpec {
     pub reviewer_model: String,
 }
 
+/// Provenance pointer identifying the upstream MiniApp from which a remix/fork was created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppForkSourceSpec {
+    pub app_id: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+}
+
 /// Optional store listing metadata shared across `.fapp` bundles and `hostedUrl` websites.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -635,6 +637,12 @@ pub struct AppStoreListingSpec {
     pub source_track: AppSourceTrack,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_badge: Option<AppReviewBadgeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_url: Option<String>,
+    #[serde(default)]
+    pub allow_remix: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<AppForkSourceSpec>,
 }
 
 /// Wire-identical `fabushi.app/v1` manifest parsed and validated by the Layer-1 kernel.

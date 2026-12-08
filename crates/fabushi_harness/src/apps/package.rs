@@ -311,6 +311,26 @@ impl FappPackageBuilder {
     }
 }
 
+/// Returns `true` if a file or directory name is VCS metadata, editor state, build cache,
+/// or OS junk that must never be bundled into `.fapp` packages or MiniApp revision trees.
+pub fn is_excluded_package_entry(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".gitignore"
+            | ".hg"
+            | ".svn"
+            | ".staged"
+            | ".vscode"
+            | ".idea"
+            | "node_modules"
+            | "target"
+            | "__pycache__"
+            | ".DS_Store"
+            | "Thumbs.db"
+    )
+}
+
 fn collect_dir_files(
     root: &Path,
     dir: &Path,
@@ -326,6 +346,13 @@ fn collect_dir_files(
                 path: path.display().to_string(),
                 reason: "symlinks are forbidden in .fapp packages".to_string(),
             });
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_excluded_package_entry)
+        {
+            continue;
         }
         if meta.is_dir() {
             collect_dir_files(root, &path, out)?;
@@ -357,6 +384,12 @@ fn collect_dir_files(
                     reason,
                 }
             })?;
+            if meta.len() > MAX_FAPP_SINGLE_FILE_BYTES as u64 {
+                return Err(PackageError::SingleFileTooLarge {
+                    path: clean,
+                    max: MAX_FAPP_SINGLE_FILE_BYTES,
+                });
+            }
             let bytes = fs::read(&path)?;
             if bytes.len() > MAX_FAPP_SINGLE_FILE_BYTES {
                 return Err(PackageError::SingleFileTooLarge {
@@ -455,12 +488,11 @@ pub fn sign_integrity_bytes(
     })
 }
 
-/// Inspects, unpacks safely in memory, verifies integrity & Ed25519 signature, and statically
-/// scans a `.fapp` archive before installation.
-pub fn inspect_and_verify_fapp(
+/// Safely unpacks a `.fapp` ZIP archive into memory, enforcing size limits, raw PKZIP
+/// central-directory Trojan-Zip checks, symlink rejection, zip-slip protection, and zip-bomb caps.
+pub(super) fn extract_safe_zip_entries(
     bytes: &[u8],
-    policy: &FappVerificationPolicy,
-) -> Result<VerifiedFappPackage, PackageError> {
+) -> Result<BTreeMap<String, Vec<u8>>, PackageError> {
     if bytes.len() > MAX_FAPP_COMPRESSED_BYTES {
         return Err(PackageError::ArchiveTooLarge {
             size: bytes.len(),
@@ -469,7 +501,6 @@ pub fn inspect_and_verify_fapp(
     }
 
     verify_raw_zip_central_directory(bytes)?;
-    let package_sha256 = sha256_hex(bytes);
     let mut archive =
         ZipArchive::new(Cursor::new(bytes)).map_err(|e| PackageError::Zip(e.to_string()))?;
     if archive.len() > MAX_FAPP_FILES {
@@ -566,6 +597,18 @@ pub fn inspect_and_verify_fapp(
         total_uncompressed = total_uncompressed.saturating_add(buf.len());
         files.insert(clean_path, buf);
     }
+
+    Ok(files)
+}
+
+/// Inspects, unpacks safely in memory, verifies integrity & Ed25519 signature, and statically
+/// scans a `.fapp` archive before installation.
+pub fn inspect_and_verify_fapp(
+    bytes: &[u8],
+    policy: &FappVerificationPolicy,
+) -> Result<VerifiedFappPackage, PackageError> {
+    let files = extract_safe_zip_entries(bytes)?;
+    let package_sha256 = sha256_hex(bytes);
 
     let manifest_bytes = files
         .get(MANIFEST_PATH)

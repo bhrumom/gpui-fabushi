@@ -2,7 +2,7 @@
 //! hero cards, Create / Work / Play / Develop / Categories / Installed tabs, 3-row shelves
 //! aggregating published `App` creations, `mini_apps`, and cross-vertical Books/Music/Games.
 
-use fabushi_harness::apps::HostedInstalledAppRecord;
+use fabushi_harness::apps::{HostedInstalledAppRecord, SemVer};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::creations::{
@@ -10,7 +10,7 @@ use gpui_telegram_proto::creations::{
     CreationReviewStatus, PublicCatalogItemDto, UpsertCreationStateRequest, UserCreationDto,
 };
 use gpui_telegram_proto::miniapp_package_contracts::{
-    AppCatalogItemDto, AppDistributionKind,
+    AppCatalogItemDto, AppDistributionKind, AppForkSourceSpec,
 };
 
 use crate::components::bots::fapp_host_ui::FappManageAction;
@@ -760,6 +760,85 @@ fn render_distribution_filter_pills(
         }))
 }
 
+/// Returns `true` when `item` (respecting the `stable` channel pointer `item.version`) has a
+/// strictly newer SemVer release than `installed_version`.
+pub fn is_catalog_upgrade_available(
+    item: &AppCatalogItemDto,
+    installed_version: Option<&str>,
+) -> bool {
+    if item.distribution_kind != AppDistributionKind::FappBundle {
+        return false;
+    }
+    if item
+        .active_channel
+        .as_deref()
+        .is_some_and(|ch| ch.trim().eq_ignore_ascii_case("beta"))
+    {
+        return false;
+    }
+    let Some(inst) = installed_version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let catalog_ver = item.version.trim();
+    match (SemVer::parse(catalog_ver), SemVer::parse(inst)) {
+        (Some(cat), Some(cur)) => cat > cur,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `item`'s active `stable` channel pointer was rolled back to a lower
+/// SemVer than the user's currently installed version.
+pub fn is_catalog_channel_rolled_back(
+    item: &AppCatalogItemDto,
+    installed_version: Option<&str>,
+) -> bool {
+    if item.distribution_kind != AppDistributionKind::FappBundle {
+        return false;
+    }
+    let Some(inst) = installed_version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let catalog_ver = item.version.trim();
+    match (SemVer::parse(catalog_ver), SemVer::parse(inst)) {
+        (Some(cat), Some(cur)) => cat < cur,
+        _ => false,
+    }
+}
+
+/// Resolves the trimmed non-empty release notes for a store catalog item.
+pub fn catalog_item_release_notes(item: &AppCatalogItemDto) -> Option<&str> {
+    item.release_notes
+        .as_deref()
+        .or_else(|| item.listing.as_ref().and_then(|l| l.release_notes.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolves the trimmed non-empty public GitHub/source repository URL for a store catalog item.
+pub fn catalog_item_repository_url(item: &AppCatalogItemDto) -> Option<&str> {
+    item.repository_url
+        .as_deref()
+        .or_else(|| {
+            item.listing
+                .as_ref()
+                .and_then(|l| l.repository_url.as_deref())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolves upstream remix/fork attribution metadata for a store catalog item, if present.
+pub fn catalog_item_forked_from(item: &AppCatalogItemDto) -> Option<&AppForkSourceSpec> {
+    item.forked_from
+        .as_ref()
+        .or_else(|| item.listing.as_ref().and_then(|l| l.forked_from.as_ref()))
+}
+
+/// Returns `true` when the author enabled community Remix/Fork for this store MiniApp.
+pub fn catalog_item_allows_remix(item: &AppCatalogItemDto) -> bool {
+    item.allow_remix || item.listing.as_ref().is_some_and(|l| l.allow_remix)
+}
+
 fn render_store_dual_track_card(
     item: &AppCatalogItemDto,
     installed_fapp_ver: Option<&str>,
@@ -770,7 +849,21 @@ fn render_store_dual_track_card(
 ) -> Div {
     let ob = pal.openbot_palette();
     let succ = ob.success();
+    let warn = ob.warning();
     let is_hosted = item.distribution_kind == AppDistributionKind::HostedUrl;
+    let upgrade_available = is_catalog_upgrade_available(item, installed_fapp_ver);
+    let channel_rolled_back = is_catalog_channel_rolled_back(item, installed_fapp_ver);
+    let release_notes = catalog_item_release_notes(item).map(str::to_string);
+    let repo_url = catalog_item_repository_url(item).map(str::to_string);
+    let forked_from = catalog_item_forked_from(item).cloned();
+    let allow_remix = catalog_item_allows_remix(item);
+    let beta_badge_ver = item
+        .beta_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|bv| !bv.is_empty() && *bv != item.version.trim())
+        .map(str::to_string);
+
     let icon_glyph = item
         .icon_emoji
         .as_deref()
@@ -789,9 +882,13 @@ fn render_store_dual_track_card(
         } else {
             tr_str(lang, "打开网站应用", "Open")
         }
+    } else if upgrade_available {
+        tr_str(lang, "升级", "Upgrade")
+    } else if channel_rolled_back {
+        tr_str(lang, "同步版本", "Sync Version")
     } else {
         match installed_fapp_ver {
-            Some(v) if v == item.version.as_str() => tr_str(lang, "打开", "Open"),
+            Some(v) if v.trim() == item.version.trim() => tr_str(lang, "打开", "Open"),
             Some(_) => tr_str(lang, "升级", "Upgrade"),
             None => tr_str(lang, "安装", "Install"),
         }
@@ -826,6 +923,10 @@ fn render_store_dual_track_card(
     let item_launch = item.clone();
     let report_app_id = item.id.clone();
     let report_app_name = item.name.clone();
+    let fork_app_id = item.id.clone();
+    let fork_slug = item.slug.clone();
+    let fork_name = item.name.clone();
+    let fork_version = item.version.clone();
     let hover_report = ob.bg_control_hover();
 
     apple_grouped_card(pal)
@@ -834,7 +935,7 @@ fn render_store_dual_track_card(
         .p(px(14.0))
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(9.0))
         .child(
             div()
                 .flex()
@@ -897,6 +998,59 @@ fn render_store_dual_track_card(
                                                 .text_color(ob.text_secondary())
                                                 .child(dist_label),
                                         )
+                                        .when(upgrade_available, |row| {
+                                            let badge_text = if lang.starts_with("zh") {
+                                                format!("有新版本可升级 · v{}", item.version)
+                                            } else {
+                                                format!("Update Available · v{}", item.version)
+                                            };
+                                            row.child(
+                                                div()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(Rgba { a: 0.16, ..warn })
+                                                    .border_1()
+                                                    .border_color(Rgba { a: 0.36, ..warn })
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(warn)
+                                                    .child(badge_text),
+                                            )
+                                        })
+                                        .when(channel_rolled_back, |row| {
+                                            row.child(
+                                                div()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(ob.bg_control_active())
+                                                    .border_1()
+                                                    .border_color(ob.border_hairline())
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ob.text_secondary())
+                                                    .child(tr_str(
+                                                        lang,
+                                                        "稳定版已切换",
+                                                        "Stable Switched",
+                                                    )),
+                                            )
+                                        })
+                                        .when_some(beta_badge_ver, |row, bv| {
+                                            row.child(
+                                                div()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(ob.bg_control())
+                                                    .border_1()
+                                                    .border_color(ob.border_hairline())
+                                                    .text_size(px(10.0))
+                                                    .text_color(ob.text_muted())
+                                                    .child(format!("beta v{bv}")),
+                                            )
+                                        })
                                         .when_some(item.review_badge.as_ref(), |row, badge| {
                                             row.child(
                                                 div()
@@ -914,6 +1068,52 @@ fn render_store_dual_track_card(
                                                     } else {
                                                         format!("AI Review {}", badge.overall_score)
                                                     }),
+                                            )
+                                        })
+                                        .when_some(repo_url, |row, url_str| {
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "appstore-repo-badge-{}",
+                                                        item.id
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(ob.bg_control_active())
+                                                    .border_1()
+                                                    .border_color(ob.border_strong_hairline())
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ob.text_primary())
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |_this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            cx.emit(
+                                                                ContentHubEvent::MarketplaceOpenExternalUrl {
+                                                                    url: url_str.clone(),
+                                                                },
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child("GitHub ↗"),
+                                            )
+                                        })
+                                        .when(allow_remix, |row| {
+                                            row.child(
+                                                div()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(Rgba { a: 0.12, ..succ })
+                                                    .border_1()
+                                                    .border_color(Rgba { a: 0.28, ..succ })
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(succ)
+                                                    .child(tr_str(lang, "允许二创", "Remixable")),
                                             )
                                         }),
                                 ),
@@ -947,6 +1147,71 @@ fn render_store_dual_track_card(
                     .text_color(ob.text_secondary())
                     .truncate()
                     .child(summary_text),
+            )
+        })
+        .when_some(release_notes, |card, notes| {
+            card.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .text_size(px(10.5))
+                    .text_color(ob.text_secondary())
+                    .truncate()
+                    .child(format!(
+                        "{}: {notes}",
+                        tr_str(lang, "更新日志", "What's New")
+                    )),
+            )
+        })
+        .when_some(forked_from, |card, src| {
+            let author_part = src
+                .author_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|a| format!(" ({a})"))
+                .unwrap_or_default();
+            card.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(ob.text_muted())
+                    .truncate()
+                    .child(format!(
+                        "↳ {}: {} v{}{author_part}",
+                        tr_str(lang, "二创自", "Forked from"),
+                        src.app_id,
+                        src.version
+                    )),
+            )
+        })
+        .when(allow_remix && !is_hosted, |card| {
+            card.child(
+                div().flex().items_center().justify_start().child(
+                    openbot_secondary_btn(
+                        SharedString::from(format!("appstore-fork-remix-{}", item.id)),
+                        tr_str(lang, "✦ Fork 并用 Bot 改造", "✦ Fork & Remix with Bot"),
+                        pal,
+                    )
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .text_size(px(11.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_this, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(ContentHubEvent::ForkStoreMiniAppWithBot {
+                                app_id: fork_app_id.clone(),
+                                slug: fork_slug.clone(),
+                                name: fork_name.clone(),
+                                version: fork_version.clone(),
+                            });
+                        }),
+                    ),
+                ),
             )
         })
         .child(
@@ -1702,7 +1967,18 @@ fn render_app_store_inner(
                                     .flex_col()
                                     .gap(px(8.0))
                                     .children(fapp_recs.iter().map(|rec| {
-                                        crate::components::bots::fapp_host_ui::render_installed_fapp_row(
+                                        let upgrade_cat = available_fapps
+                                            .iter()
+                                            .find(|cat| {
+                                                cat.id == rec.app_id
+                                                    && is_catalog_upgrade_available(
+                                                        cat,
+                                                        Some(&rec.version),
+                                                    )
+                                            })
+                                            .cloned();
+                                        let warn = ob.warning();
+                                        let row = crate::components::bots::fapp_host_ui::render_installed_fapp_row(
                                             rec,
                                             pal,
                                             &lang,
@@ -1710,7 +1986,87 @@ fn render_app_store_inner(
                                                 cx.emit(ContentHubEvent::FappManage(action));
                                             },
                                             cx,
-                                        )
+                                        );
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(row)
+                                            .when_some(upgrade_cat, |col, cat| {
+                                                let aid = cat.id.clone();
+                                                let ver = cat.version.clone();
+                                                let notes = catalog_item_release_notes(&cat)
+                                                    .map(str::to_string);
+                                                col.child(
+                                                    div()
+                                                        .px(px(12.0))
+                                                        .py(px(7.0))
+                                                        .rounded(px(10.0))
+                                                        .bg(Rgba { a: 0.12, ..warn })
+                                                        .border_1()
+                                                        .border_color(Rgba { a: 0.30, ..warn })
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(8.0))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w(px(180.0))
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(warn)
+                                                                .truncate()
+                                                                .child(match notes {
+                                                                    Some(n) => format!(
+                                                                        "{} v{} → v{} · {n}",
+                                                                        tr_str(
+                                                                            &lang,
+                                                                            "有新版本可升级",
+                                                                            "Update Available"
+                                                                        ),
+                                                                        rec.version,
+                                                                        cat.version
+                                                                    ),
+                                                                    None => format!(
+                                                                        "{} v{} → v{}",
+                                                                        tr_str(
+                                                                            &lang,
+                                                                            "有新版本可升级",
+                                                                            "Update Available"
+                                                                        ),
+                                                                        rec.version,
+                                                                        cat.version
+                                                                    ),
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            openbot_primary_cta_btn(
+                                                                SharedString::from(format!(
+                                                                    "appstore-installed-upgrade-{}",
+                                                                    cat.id
+                                                                )),
+                                                                tr_str(&lang, "立即升级", "Upgrade Now"),
+                                                                pal,
+                                                            )
+                                                            .px(px(10.0))
+                                                            .py(px(3.5))
+                                                            .text_size(px(11.0))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |_this, _, _, cx| {
+                                                                    cx.emit(
+                                                                        ContentHubEvent::InstallFappAndLaunch {
+                                                                            app_id: aid.clone(),
+                                                                            version: ver.clone(),
+                                                                        },
+                                                                    );
+                                                                }),
+                                                            ),
+                                                        ),
+                                                )
+                                            })
                                     }))
                                     .children(hosted_recs.iter().map(|rec| {
                                         render_installed_hosted_app_row(rec, pal, &lang, cx)

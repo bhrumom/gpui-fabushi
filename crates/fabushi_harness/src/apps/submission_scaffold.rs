@@ -240,6 +240,9 @@ pub fn scaffold_miniapp_project(
             ),
             source_track: AppSourceTrack::BotCoCreated,
             review_badge: None,
+            repository_url: None,
+            allow_remix: false,
+            forked_from: None,
         }),
     };
     validate_manifest(&manifest)?;
@@ -253,12 +256,16 @@ pub fn scaffold_miniapp_project(
     let svg_icon = render_starter_svg_icon(&manifest);
     let readme_content = render_starter_readme(&manifest);
 
-    let files_to_write: [(&str, Vec<u8>); 5] = [
+    let files_to_write: [(&str, Vec<u8>); 6] = [
         (MANIFEST_PATH, manifest_bytes),
         ("ui/web/index.html", html_content.into_bytes()),
         ("ui/schema.json", ui_schema_content.into_bytes()),
         ("assets/icon.svg", svg_icon.into_bytes()),
         ("README.md", readme_content.into_bytes()),
+        (
+            ".gitignore",
+            super::repo_git::MINIAPP_DEFAULT_GITIGNORE.as_bytes().to_vec(),
+        ),
     ];
 
     let mut created_files = Vec::with_capacity(files_to_write.len());
@@ -266,6 +273,14 @@ pub fn scaffold_miniapp_project(
         let dest = project_dir.join(rel);
         write_file_atomic(&dest, &bytes, false)?;
         created_files.push(rel.to_string());
+    }
+
+    if let Err(err) = super::repo_git::init_miniapp_git_repo(&project_dir, &manifest.version) {
+        tracing::debug!(
+            project_dir = %project_dir.display(),
+            error = %err,
+            "best-effort MiniApp local git checkpoint init skipped"
+        );
     }
 
     Ok(ScaffoldedMiniAppProject {

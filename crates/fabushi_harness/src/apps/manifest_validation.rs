@@ -558,6 +558,44 @@ fn validate_store_listing(
             });
         }
     }
+    if let Some(repo_url) = &listing.repository_url {
+        let trimmed = repo_url.trim();
+        if trimmed.len() > 2048 || trimmed.chars().any(char::is_whitespace) {
+            return Err(ManifestError::InvalidListing {
+                field: "listing.repositoryUrl",
+                reason: "repositoryUrl must be a compact URL without whitespace (<= 2048 chars)"
+                    .to_string(),
+            });
+        }
+        validate_strict_public_https_url("listing.repositoryUrl", trimmed).map_err(|err| {
+            ManifestError::InvalidListing {
+                field: "listing.repositoryUrl",
+                reason: err.to_string(),
+            }
+        })?;
+    }
+    if let Some(forked) = &listing.forked_from {
+        if !is_valid_app_id(&forked.app_id) {
+            return Err(ManifestError::InvalidListing {
+                field: "listing.forkedFrom.appId",
+                reason: format!("invalid upstream app id `{}`", forked.app_id),
+            });
+        }
+        if SemVer::parse(&forked.version).is_none() {
+            return Err(ManifestError::InvalidListing {
+                field: "listing.forkedFrom.version",
+                reason: format!("invalid upstream SemVer `{}`", forked.version),
+            });
+        }
+        if let Some(author) = &forked.author_name {
+            if author.chars().count() > 128 || contains_forbidden_invisible_or_control(author) {
+                return Err(ManifestError::InvalidListing {
+                    field: "listing.forkedFrom.authorName",
+                    reason: "invalid upstream authorName".to_string(),
+                });
+            }
+        }
+    }
     Ok(())
 }
 

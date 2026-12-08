@@ -11,6 +11,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use chrono::Utc;
+use gpui_telegram_proto::miniapp_repo_contracts::USER_VAULT_CATEGORY_DEVELOPER_KEYS;
 use gpui_telegram_proto::user_vault::{
     ApproveDeviceSyncRequest, Argon2KdfParamsDto, AuthCustodyUpdateResponse, ChangePasswordRequest,
     DEVICE_SYNC_CODE_DOMAIN_V1, DeviceSyncActionResponse, DeviceSyncRequestBody, KdfParamsResponse,
@@ -36,10 +37,11 @@ fn validate_category(category: &str) -> Result<&'static str, Response> {
         USER_VAULT_CATEGORY_PASSWORD => Ok(USER_VAULT_CATEGORY_PASSWORD),
         USER_VAULT_CATEGORY_BROWSER_COOKIE => Ok(USER_VAULT_CATEGORY_BROWSER_COOKIE),
         USER_VAULT_CATEGORY_AI_OAUTH => Ok(USER_VAULT_CATEGORY_AI_OAUTH),
+        USER_VAULT_CATEGORY_DEVELOPER_KEYS => Ok(USER_VAULT_CATEGORY_DEVELOPER_KEYS),
         _ => Err(err_resp(
             StatusCode::BAD_REQUEST,
             "invalid_category",
-            "category must be one of: password, browser_cookie, ai_oauth",
+            "category must be one of: password, browser_cookie, ai_oauth, developer_keys",
         )),
     }
 }

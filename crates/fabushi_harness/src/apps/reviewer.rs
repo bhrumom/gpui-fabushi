@@ -15,6 +15,9 @@ use thiserror::Error;
 use super::manifest::FabushiAppManifestV1;
 use super::package::{sha256_hex, verifying_key_from_hex};
 use super::preflight::{PreflightAnalysis, PreflightReport};
+pub use super::reviewer_diff::{
+    build_diff_aware_review_user_prompt, run_official_ai_review_with_diff,
+};
 pub use super::reviewer_keys::{
     DeveloperSigningKey, DeveloperSigningKeyStore, key_id_for_verifying_key,
 };

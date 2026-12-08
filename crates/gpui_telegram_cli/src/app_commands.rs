@@ -17,9 +17,9 @@ use fabushi_harness::apps::{
     HeadlessWasmOutcome, HostBridgeDispatcher, INTEGRITY_PATH, InstallOptions, InstalledAppStatus,
     InstallerError, MANIFEST_PATH, MAX_FAPP_COMPRESSED_BYTES, MAX_FAPP_FILES,
     MAX_FAPP_SINGLE_FILE_BYTES, MAX_FAPP_UNCOMPRESSED_BYTES, PackageError, SIGNATURE_PATH,
-    SlashCommandContribution, generate_ed25519_keypair, inspect_and_verify_fapp, sha256_hex,
-    signing_key_from_hex, validate_manifest, validate_safe_archive_rel_path,
-    verify_bytes_sha256_ct, verifying_key_from_hex,
+    SlashCommandContribution, generate_ed25519_keypair, init_miniapp_git_repo,
+    inspect_and_verify_fapp, sha256_hex, signing_key_from_hex, validate_manifest,
+    validate_safe_archive_rel_path, verify_bytes_sha256_ct, verifying_key_from_hex,
 };
 use fabushi_harness::miniapp::{
     DEFAULT_HEADLESS_MAX_FILE_BYTES, WebMcpFileResolutionPolicy,
@@ -380,6 +380,7 @@ pub async fn execute_fapp_op(
                 format!("# {display_name}\n\nStarter Fabushi Mini-App skill for `{id}`.\n");
             fs::write(root.join("skills/SKILL.md"), skill_md)
                 .map_err(|e| CliError::Execution(e.to_string()))?;
+            let git_commit = init_miniapp_git_repo(&root, &version).ok().flatten();
 
             render(
                 opts,
@@ -389,7 +390,8 @@ pub async fn execute_fapp_op(
                     "appId": id,
                     "slug": slug,
                     "version": version,
-                    "trustTier": trust_tier
+                    "trustTier": trust_tier,
+                    "gitCommit": git_commit
                 }),
             )
         }
@@ -888,6 +890,18 @@ pub async fn execute_fapp_op(
         | FappCliOp::Unpublish { .. }
         | FappCliOp::Republish { .. }) => {
             crate::app_store_commands::execute_app_store_op(opts, backend, store_op).await
+        }
+        repo_op @ (FappCliOp::Pull { .. }
+        | FappCliOp::Push { .. }
+        | FappCliOp::History { .. }
+        | FappCliOp::Diff { .. }
+        | FappCliOp::Revert { .. }
+        | FappCliOp::Bump { .. }
+        | FappCliOp::Channel { .. }
+        | FappCliOp::Fork { .. }
+        | FappCliOp::GithubInit { .. }
+        | FappCliOp::KeySync { .. }) => {
+            crate::app_repo_commands::execute_app_repo_op(opts, backend, repo_op).await
         }
     }
 }

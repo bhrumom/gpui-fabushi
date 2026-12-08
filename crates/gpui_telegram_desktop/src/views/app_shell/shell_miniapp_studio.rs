@@ -11,10 +11,14 @@ use std::sync::Arc;
 
 use fabushi_harness::apps::{
     AppDistributionKind as HarnessDistributionKind, AppSourceTrack, DeveloperSigningKeyStore,
-    FappVerificationPolicy, MAX_FAPP_COMPRESSED_BYTES, OFFICIAL_REVIEW_RUBRIC_VERSION,
-    ReviewDecision, ReviewProgressEvent, SubmissionDraft, SubmissionStatus,
-    default_miniapp_studio_root, inspect_website_url, pack_miniapp_project_for_preview,
-    pack_miniapp_project_for_store, sha256_hex,
+    DeveloperSigningKeyVaultRecord, FappVerificationPolicy, MANIFEST_PATH,
+    MAX_FAPP_COMPRESSED_BYTES, OFFICIAL_REVIEW_RUBRIC_VERSION, ReviewDecision,
+    ReviewProgressEvent, SubmissionDraft, SubmissionStatus, configure_and_push_github_remote,
+    create_git_checkpoint, default_miniapp_studio_root, export_developer_key_for_vault,
+    generate_github_publish_workflow, import_developer_key_from_vault, init_miniapp_git_repo,
+    inspect_website_url, list_git_checkpoints, pack_miniapp_project_for_preview,
+    pack_miniapp_project_for_store, revert_git_to_checkpoint, sha256_hex,
+    validate_github_https_repo_url,
 };
 use gpui::{
     AnyElement, AsyncApp, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton,
@@ -26,16 +30,28 @@ use gpui_telegram_agent::hermes::{
     approved_payload_to_submit_request, inspect_review_provider_info, review_consent_session_id,
 };
 use gpui_telegram_client::net::FappCatalogQuery;
-use gpui_telegram_proto::miniapp_package_contracts::AppPlatform;
+use gpui_telegram_proto::miniapp_package_contracts::{
+    AppDistributionKind as ProtoDistributionKind, AppPlatform,
+};
+use gpui_telegram_proto::miniapp_repo_contracts::{
+    DeveloperKeyVaultPayloadDto, MiniAppBumpVersionRequest, MiniAppChannelUpdateRequest,
+    MiniAppForkRequest, MiniAppGitHubLinkRequest, MiniAppReleaseChannel, MiniAppRevertRequest,
+    SemVerBumpKind,
+};
 use gpui_telegram_proto::miniapp_submission_contracts::{
     ReportAppRequest, SubmitStoreAppResponse,
 };
 
 use crate::i18n::tr_str;
+use crate::views::app_shell::desktop_miniapp_studio_bridge::{
+    pull_app_to_local_workspace_with_client, record_preview_git_checkpoint,
+    tag_published_git_release,
+};
 use crate::views::app_shell::modal_container::{macos_modal_backdrop_rgba, macos_modal_card};
 use crate::views::content_hub::{
-    ContentHubSection, MiniAppStudioTab, default_bot_cocreate_prompt,
-    render_miniapp_publish_modal_body, scan_local_miniapp_studio_projects,
+    ContentHubSection, MiniAppStudioTab, build_bot_iterate_prompt, build_bot_remix_prompt,
+    default_bot_cocreate_prompt, derive_fork_slug, render_miniapp_publish_modal_body,
+    scan_local_miniapp_studio_projects,
 };
 use crate::views::nav_rail::NavDestination;
 use crate::views::settings::settings_type::SettingsSectionType;
@@ -506,8 +522,13 @@ impl AppShell {
             let res = tokio_handle
                 .spawn_blocking(move || -> Result<(String, String), String> {
                     let bytes = if target.is_dir() {
-                        let (b, _) = pack_miniapp_project_for_preview(&target)
+                        let (b, manifest) = pack_miniapp_project_for_preview(&target)
                             .map_err(|e| format!("打包预览失败: {e}"))?;
+                        let _ = record_preview_git_checkpoint(
+                            &target,
+                            &manifest.slug,
+                            &manifest.version,
+                        );
                         b
                     } else if target.exists() {
                         read_bounded_fapp_bytes(&target)?
@@ -777,12 +798,14 @@ impl AppShell {
             return;
         }
 
-        let live_inspection = self
-            .content_hub
-            .read(cx)
-            .miniapp_publish_modal
-            .inspected_report
-            .clone();
+        let (live_inspection, target_channel, source_rev_id) = {
+            let m = &self.content_hub.read(cx).miniapp_publish_modal;
+            (
+                m.inspected_report.clone(),
+                m.pending_publish_channel,
+                m.pending_source_rev_id.clone(),
+            )
+        };
         let uid = self
             .session_sync
             .user_id
@@ -910,20 +933,39 @@ impl AppShell {
             // 3. Auto-publish approved payload to Official Fabushi App Store Server!
             let svc_submit = Arc::clone(&svc);
             let draft_id_sub = reviewed_draft.draft_id.clone();
+            let draft_project_dir = reviewed_draft.project_dir.clone();
             let submit_join = tokio_handle
                 .spawn(async move {
                     let payload = svc_submit
                         .get_approved_submission_payload(&draft_id_sub)
                         .map_err(|e| format!("Verification of approved draft failed: {e}"))?;
-                    let req = approved_payload_to_submit_request(&payload)?;
+                    let mut req = approved_payload_to_submit_request(&payload)?;
+                    req.channel = Some(target_channel.as_str().to_string());
+                    if req.source_rev_id.is_none() {
+                        req.source_rev_id = source_rev_id;
+                    }
                     let resp = if let Some(ref bridge) = bridge_opt {
                         MiniAppStudioHostBridge::submit_to_official_store(bridge.as_ref(), &req)
                             .await?
                     } else {
-                        client
+                        let r = client
                             .submit_fapp_store_submission(&req)
                             .await
-                            .map_err(|e| format!("Official App Store submission failed: {e}"))?
+                            .map_err(|e| format!("Official App Store submission failed: {e}"))?;
+                        if let Some(dir) = draft_project_dir {
+                            let slug = r.slug.clone();
+                            let ver = r.version.clone();
+                            let notes = req
+                                .manifest
+                                .listing
+                                .as_ref()
+                                .and_then(|l| l.release_notes.clone());
+                            let _ = tokio::task::spawn_blocking(move || {
+                                tag_published_git_release(&dir, &slug, &ver, notes.as_deref())
+                            })
+                            .await;
+                        }
+                        r
                     };
                     let next_status = if resp.status.eq_ignore_ascii_case("published") {
                         SubmissionStatus::Published
@@ -1318,4 +1360,1230 @@ impl AppShell {
         })
         .detach();
     }
+
+    /// Tab 3:「继续和 Bot 修改」— verifies `~/.fabushi/miniapp-studio/<slug>`, auto-pulls from
+    /// cloud repo (or latest store `.fapp`) when missing cross-machine, and opens Bot chat with a
+    /// rich iteration prompt!
+    #[allow(clippy::too_many_arguments)]
+    pub fn miniapp_studio_continue_with_bot(
+        &mut self,
+        app_id: String,
+        slug: String,
+        name: String,
+        version: String,
+        distribution_kind: ProtoDistributionKind,
+        head_rev_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
+        if distribution_kind == ProtoDistributionKind::HostedUrl {
+            let prompt = build_bot_iterate_prompt(
+                &name,
+                &app_id,
+                &slug,
+                &version,
+                None,
+                None,
+                false,
+                is_zh,
+            );
+            self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), cx);
+            return;
+        }
+
+        if let Some(existing_dir) = resolve_existing_local_workspace(&slug) {
+            let dir_str = existing_dir.to_string_lossy().into_owned();
+            let changelog = read_local_recent_changelog(&existing_dir);
+            let prompt = build_bot_iterate_prompt(
+                &name,
+                &app_id,
+                &slug,
+                &version,
+                Some(&dir_str),
+                changelog.as_deref(),
+                false,
+                is_zh,
+            );
+            self.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), cx);
+            return;
+        }
+
+        // Cross-machine pull: local workspace does not exist yet -> pull from cloud repo or store .fapp!
+        let pulling_msg = if is_zh {
+            format!("本机暂无「{name}」源码，正在从云端仓库自动拉取…")
+        } else {
+            format!("Pulling '{name}' from cloud repository into local workspace…")
+        };
+        self.show_non_chat_toast(pulling_msg, 3_500, cx);
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let aid = app_id.clone();
+            let sl = slug.clone();
+            let ver = version.clone();
+            let rev = head_rev_id.clone();
+            let pull_res = tokio_handle
+                .spawn(async move {
+                    pull_app_to_local_workspace_with_client(
+                        &client,
+                        &aid,
+                        &sl,
+                        Some(&ver),
+                        rev.as_deref(),
+                    )
+                    .await
+                })
+                .await;
+            let outcome = match pull_res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Cloud pull task failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                match outcome {
+                    Ok((project_dir, source)) => {
+                        let projects = scan_local_miniapp_studio_projects();
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.miniapp_publish_modal.studio_projects = projects;
+                            hcx.notify();
+                        });
+                        let dir_str = project_dir.to_string_lossy().into_owned();
+                        let changelog = read_local_recent_changelog(&project_dir);
+                        let toast = if is_zh {
+                            format!("已从云端拉取「{name}」（{source}），可直接在对话中继续修改")
+                        } else {
+                            format!("Pulled '{name}' ({source}) into local workspace")
+                        };
+                        shell.show_non_chat_toast(toast, 3_800, cx);
+                        let prompt = build_bot_iterate_prompt(
+                            &name,
+                            &app_id,
+                            &slug,
+                            &version,
+                            Some(&dir_str),
+                            changelog.as_deref(),
+                            true,
+                            is_zh,
+                        );
+                        shell.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), cx);
+                    }
+                    Err(err) => {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.miniapp_publish_modal.submissions_error = Some(err.clone());
+                            hcx.notify();
+                        });
+                        shell.show_non_chat_toast(format!("云端拉取失败: {err}"), 4_500, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Tab 3: Loads cloud repo metadata, revision timeline, local Git checkpoints, and local
+    /// Ed25519 developer key ID into the expandable「版本与发布管理」panel.
+    pub fn miniapp_studio_load_repo_panel(
+        &mut self,
+        app_id: String,
+        slug: String,
+        cx: &mut Context<Self>,
+    ) {
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        let is_auth = self.is_authenticated;
+        let uid = self
+            .session_sync
+            .user_id
+            .filter(|&u| u > 0)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| "desktop-local".to_string());
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let aid_task = app_id.clone();
+            let slug_task = slug.clone();
+            let res = tokio_handle
+                .spawn(async move {
+                    let (repo_res, rev_res) = if is_auth {
+                        let r = client.get_fapp_repo(&aid_task).await;
+                        let v = client.list_fapp_repo_revisions(&aid_task).await;
+                        (r.ok(), v.ok().map(|x| x.revisions).unwrap_or_default())
+                    } else {
+                        (None, Vec::new())
+                    };
+                    let (local_checkpoints, workspace_path, dev_key_id) =
+                        tokio::task::spawn_blocking(move || {
+                            let local_dir = resolve_existing_local_workspace(&slug_task);
+                            let checkpoints = local_dir
+                                .as_deref()
+                                .and_then(|d| list_git_checkpoints(d, 20).ok())
+                                .unwrap_or_default();
+                            let ws_str = local_dir.map(|d| d.to_string_lossy().into_owned());
+                            let key_id = DeveloperSigningKeyStore::open_default()
+                                .ok()
+                                .and_then(|st| st.load_or_create_signing_key(&uid).ok())
+                                .map(|k| k.key_id);
+                            (checkpoints, ws_str, key_id)
+                        })
+                        .await
+                        .unwrap_or_else(|_| (Vec::new(), None, None));
+                    (repo_res, rev_res, local_checkpoints, workspace_path, dev_key_id)
+                })
+                .await;
+
+            if let Ok((repo_opt, revisions, local_checkpoints, workspace_path, dev_key_id)) = res {
+                let _ = weak.update(app, |shell, cx| {
+                    shell.content_hub.update(cx, |h, hcx| {
+                        h.miniapp_publish_modal.repo_panel.apply_loaded_bundle(
+                            &app_id,
+                            repo_opt,
+                            revisions,
+                            local_checkpoints,
+                            workspace_path,
+                            dev_key_id,
+                        );
+                        hcx.notify();
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Tab 3: Pulls cloud repo (or fallback store `.fapp`) into `~/.fabushi/miniapp-studio/<slug>`.
+    pub fn miniapp_studio_pull_repo_to_local(
+        &mut self,
+        app_id: String,
+        slug: String,
+        fallback_version: Option<String>,
+        rev_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let aid = app_id.clone();
+            let sl = slug.clone();
+            let fv = fallback_version.clone();
+            let rv = rev_id.clone();
+            let res = tokio_handle
+                .spawn(async move {
+                    pull_app_to_local_workspace_with_client(
+                        &client,
+                        &aid,
+                        &sl,
+                        fv.as_deref(),
+                        rv.as_deref(),
+                    )
+                    .await
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Pull task failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                let projects = scan_local_miniapp_studio_projects();
+                shell.content_hub.update(cx, |h, hcx| {
+                    h.miniapp_publish_modal.studio_projects = projects;
+                    let rp = &mut h.miniapp_publish_modal.repo_panel;
+                    rp.busy_action = None;
+                    match &outcome {
+                        Ok((dir, src)) => {
+                            let dir_s = dir.to_string_lossy().into_owned();
+                            rp.local_workspace_path = Some(dir_s.clone());
+                            rp.status_notice = Some(format!("已拉取至 {dir_s} ({src})"));
+                            rp.error_message = None;
+                        }
+                        Err(err) => {
+                            rp.error_message = Some(err.clone());
+                        }
+                    }
+                    hcx.notify();
+                });
+                if outcome.is_ok() {
+                    shell.miniapp_studio_load_repo_panel(app_id, slug, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Tab 3: Fetches File Diff + Permission Diff between `from_rev_id` and `to_rev_id`.
+    pub fn miniapp_studio_load_repo_diff(
+        &mut self,
+        app_id: String,
+        from_rev_id: Option<String>,
+        to_rev_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let aid = app_id.clone();
+            let from = from_rev_id.clone();
+            let to = to_rev_id.clone();
+            let res = tokio_handle
+                .spawn(async move {
+                    client
+                        .get_fapp_repo_diff(&aid, from.as_deref(), Some(&to))
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Diff task failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                shell.content_hub.update(cx, |h, hcx| {
+                    let rp = &mut h.miniapp_publish_modal.repo_panel;
+                    rp.is_loading_diff = false;
+                    match outcome {
+                        Ok(diff) => {
+                            rp.apply_diff(&app_id, to_rev_id, diff);
+                            rp.error_message = None;
+                        }
+                        Err(err) => {
+                            rp.error_message = Some(err);
+                        }
+                    }
+                    hcx.notify();
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Tab 3: Non-destructively reverts a cloud MiniApp repo to `target_rev_id` and syncs local
+    /// workspace if present.
+    pub fn miniapp_studio_revert_revision(
+        &mut self,
+        app_id: String,
+        slug: String,
+        target_rev_id: String,
+        expected_parent_rev_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let aid = app_id.clone();
+            let sl = slug.clone();
+            let short_tgt: String = target_rev_id.chars().take(10).collect();
+            let req = MiniAppRevertRequest {
+                target_rev_id: target_rev_id.clone(),
+                expected_parent_rev_id,
+                message: Some(format!("revert: restore revision {short_tgt}")),
+            };
+            let res = tokio_handle
+                .spawn(async move {
+                    let resp = client
+                        .revert_fapp_repo(&aid, &req)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if resolve_existing_local_workspace(&sl).is_some() {
+                        let _ = pull_app_to_local_workspace_with_client(
+                            &client,
+                            &aid,
+                            &sl,
+                            None,
+                            Some(&resp.revision.rev_id),
+                        )
+                        .await;
+                    }
+                    Ok::<_, String>(resp)
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Revert task failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                shell.content_hub.update(cx, |h, hcx| {
+                    let rp = &mut h.miniapp_publish_modal.repo_panel;
+                    rp.busy_action = None;
+                    match &outcome {
+                        Ok(resp) => {
+                            let new_short: String = resp.revision.rev_id.chars().take(10).collect();
+                            rp.status_notice = Some(format!(
+                                "已非破坏性回退至修订 {short_tgt}（新 HEAD: {new_short}）"
+                            ));
+                            rp.error_message = None;
+                        }
+                        Err(err) => {
+                            rp.error_message = Some(err.clone());
+                        }
+                    }
+                    hcx.notify();
+                });
+                if outcome.is_ok() {
+                    shell.miniapp_studio_load_repo_panel(app_id, slug, cx);
+                    shell.miniapp_studio_refresh_submissions(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Tab 3: Restores the local `~/.fabushi/miniapp-studio/<slug>` Git working tree to an
+    /// earlier auto-saved preview checkpoint commit (non-destructive forward commit).
+    pub fn miniapp_studio_revert_local_checkpoint(
+        &mut self,
+        app_id: String,
+        slug: String,
+        commit_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let sl = slug.clone();
+            let cid = commit_id.clone();
+            let res = tokio_handle
+                .spawn_blocking(move || -> Result<String, String> {
+                    let dir = resolve_existing_local_workspace(&sl)
+                        .ok_or_else(|| format!("本地工作区 `{sl}` 不存在"))?;
+                    let cp = revert_git_to_checkpoint(&dir, &cid).map_err(|e| e.to_string())?;
+                    Ok(format!(
+                        "已恢复本地工作区至检查点 {}（新提交 {}）",
+                        &cid.chars().take(7).collect::<String>(),
+                        cp.short_id
+                    ))
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Local checkpoint revert failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                shell.content_hub.update(cx, |h, hcx| {
+                    let rp = &mut h.miniapp_publish_modal.repo_panel;
+                    rp.busy_action = None;
+                    match &outcome {
+                        Ok(msg) => {
+                            rp.status_notice = Some(msg.clone());
+                            rp.error_message = None;
+                        }
+                        Err(err) => {
+                            rp.error_message = Some(err.clone());
+                        }
+                    }
+                    hcx.notify();
+                });
+                if outcome.is_ok() {
+                    shell.miniapp_studio_load_repo_panel(app_id, slug, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Tab 3: Runs cloud SemVer auto-bump (`Patch`/`Minor`/`Major`) + auto-drafted `releaseNotes`,
+    /// syncs local workspace if present, and primes target release channel (`stable`/`beta`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn miniapp_studio_bump_version(
+        &mut self,
+        app_id: String,
+        slug: String,
+        bump: SemVerBumpKind,
+        release_notes: Option<String>,
+        channel: MiniAppReleaseChannel,
+        expected_parent_rev_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let aid = app_id.clone();
+            let sl = slug.clone();
+            let req = MiniAppBumpVersionRequest {
+                expected_parent_rev_id,
+                bump,
+                explicit_version: None,
+                release_notes,
+            };
+            let res = tokio_handle
+                .spawn(async move {
+                    let resp = client
+                        .bump_fapp_repo_version(&aid, &req)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if resolve_existing_local_workspace(&sl).is_some() {
+                        let _ = pull_app_to_local_workspace_with_client(
+                            &client,
+                            &aid,
+                            &sl,
+                            None,
+                            Some(&resp.revision.rev_id),
+                        )
+                        .await;
+                    }
+                    Ok::<_, String>(resp)
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Auto-bump task failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                shell.content_hub.update(cx, |h, hcx| {
+                    let m = &mut h.miniapp_publish_modal;
+                    m.repo_panel.busy_action = None;
+                    match &outcome {
+                        Ok(resp) => {
+                            m.pending_publish_channel = channel;
+                            m.pending_source_rev_id = Some(resp.revision.rev_id.clone());
+                            m.repo_panel.selected_version = resp.new_version.clone();
+                            if !resp.release_notes.trim().is_empty() {
+                                m.repo_panel
+                                    .release_notes
+                                    .set_text(resp.release_notes.clone());
+                            }
+                            m.repo_panel.status_notice = Some(format!(
+                                "已升版 v{} → v{}（目标通道: {}），可点击「打包预检并发布」完成审核上架",
+                                resp.previous_version,
+                                resp.new_version,
+                                channel.as_str()
+                            ));
+                            m.repo_panel.error_message = None;
+                        }
+                        Err(err) => {
+                            m.repo_panel.error_message = Some(err.clone());
+                        }
+                    }
+                    hcx.notify();
+                });
+                if outcome.is_ok() {
+                    shell.miniapp_studio_load_repo_panel(app_id, slug, cx);
+                    shell.miniapp_studio_refresh_submissions(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Tab 3 -> Tab 2: Ensures local workspace is synced (pulling if absent), sets the target
+    /// publish channel (`stable`/`beta`) and `source_rev_id`, switches to Tab 2 (`FappPackage`),
+    /// and starts Pack & Stage-1 Preflight!
+    pub fn miniapp_studio_prepare_repo_release(
+        &mut self,
+        app_id: String,
+        slug: String,
+        fallback_version: Option<String>,
+        channel: MiniAppReleaseChannel,
+        source_rev_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(local_dir) = resolve_existing_local_workspace(&slug) {
+            let path_str = local_dir.to_string_lossy().into_owned();
+            self.content_hub.update(cx, |h, hcx| {
+                let m = &mut h.miniapp_publish_modal;
+                m.repo_panel.busy_action = None;
+                m.pending_publish_channel = channel;
+                m.pending_source_rev_id = source_rev_id.clone();
+                m.active_tab = MiniAppStudioTab::FappPackage;
+                m.package_path.set_text(path_str.clone());
+                m.is_preparing_draft = true;
+                m.error_message = None;
+                hcx.notify();
+            });
+            self.miniapp_studio_prepare_fapp_draft(path_str, cx);
+            return;
+        }
+
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let aid = app_id.clone();
+            let sl = slug.clone();
+            let fv = fallback_version.clone();
+            let rv = source_rev_id.clone();
+            let res = tokio_handle
+                .spawn(async move {
+                    pull_app_to_local_workspace_with_client(
+                        &client,
+                        &aid,
+                        &sl,
+                        fv.as_deref(),
+                        rv.as_deref(),
+                    )
+                    .await
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Pull before release failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                match outcome {
+                    Ok((dir, _)) => {
+                        let path_str = dir.to_string_lossy().into_owned();
+                        shell.content_hub.update(cx, |h, hcx| {
+                            let m = &mut h.miniapp_publish_modal;
+                            m.repo_panel.busy_action = None;
+                            m.pending_publish_channel = channel;
+                            m.pending_source_rev_id = source_rev_id.clone();
+                            m.active_tab = MiniAppStudioTab::FappPackage;
+                            m.package_path.set_text(path_str.clone());
+                            m.is_preparing_draft = true;
+                            m.error_message = None;
+                            hcx.notify();
+                        });
+                        shell.miniapp_studio_prepare_fapp_draft(path_str, cx);
+                    }
+                    Err(err) => {
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.miniapp_publish_modal.repo_panel.busy_action = None;
+                            h.miniapp_publish_modal.repo_panel.error_message = Some(err);
+                            hcx.notify();
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Tab 3: Instant zero-re-review channel switch / rollback (`PUT /api/v1/fabushi/apps/{id}/channels`).
+    pub fn miniapp_studio_update_channel(
+        &mut self,
+        app_id: String,
+        channel: MiniAppReleaseChannel,
+        version: String,
+        reason: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let aid = app_id.clone();
+            let req = MiniAppChannelUpdateRequest {
+                channel,
+                version: version.clone(),
+                reason,
+            };
+            let res = tokio_handle
+                .spawn(async move {
+                    client
+                        .update_fapp_channel(&aid, &req)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Channel update task failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                let slug = shell
+                    .content_hub
+                    .read(cx)
+                    .miniapp_publish_modal
+                    .repo_panel
+                    .selected_slug
+                    .clone();
+                shell.content_hub.update(cx, |h, hcx| {
+                    let rp = &mut h.miniapp_publish_modal.repo_panel;
+                    rp.busy_action = None;
+                    match &outcome {
+                        Ok(resp) => {
+                            rp.status_notice = Some(format!(
+                                "已秒级切换 {} 通道至 v{}（免重审即时生效）",
+                                resp.channel.as_str(),
+                                resp.active_version
+                            ));
+                            rp.error_message = None;
+                        }
+                        Err(err) => {
+                            rp.error_message = Some(err.clone());
+                        }
+                    }
+                    hcx.notify();
+                });
+                match outcome {
+                    Ok(resp) => {
+                        shell.show_non_chat_toast(
+                            format!(
+                                "{} 通道已切换至 v{}",
+                                resp.channel.as_str(),
+                                resp.active_version
+                            ),
+                            3_200,
+                            cx,
+                        );
+                        shell.miniapp_studio_load_repo_panel(app_id, slug, cx);
+                        shell.miniapp_studio_refresh_submissions(cx);
+                        shell.refresh_content_hub_catalog(ContentHubSection::AppStore, cx);
+                    }
+                    Err(err) => {
+                        shell.show_non_chat_toast(format!("切换通道失败: {err}"), 4_000, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Tab 3: Saves `repositoryUrl` and `allowRemix` settings on the server.
+    pub fn miniapp_studio_save_github_settings(
+        &mut self,
+        app_id: String,
+        repository_url: Option<String>,
+        allow_remix: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let validated_url = match repository_url {
+            Some(ref raw) if !raw.trim().is_empty() => match validate_github_https_repo_url(raw) {
+                Ok(clean) => Some(clean),
+                Err(err) => {
+                    self.content_hub.update(cx, |h, hcx| {
+                        h.miniapp_publish_modal.repo_panel.busy_action = None;
+                        h.miniapp_publish_modal.repo_panel.error_message =
+                            Some(format!("GitHub 仓库地址校验失败: {err}"));
+                        hcx.notify();
+                    });
+                    return;
+                }
+            },
+            _ => None,
+        };
+
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let aid = app_id.clone();
+            let req = MiniAppGitHubLinkRequest {
+                repository_url: validated_url,
+                allow_remix: Some(allow_remix),
+            };
+            let res = tokio_handle
+                .spawn(async move {
+                    client
+                        .update_fapp_github_settings(&aid, &req)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("GitHub settings task failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                let slug = shell
+                    .content_hub
+                    .read(cx)
+                    .miniapp_publish_modal
+                    .repo_panel
+                    .selected_slug
+                    .clone();
+                shell.content_hub.update(cx, |h, hcx| {
+                    let rp = &mut h.miniapp_publish_modal.repo_panel;
+                    rp.busy_action = None;
+                    match &outcome {
+                        Ok(info) => {
+                            rp.repo_info = Some(info.clone());
+                            rp.allow_remix = info.allow_remix;
+                            rp.status_notice =
+                                Some("已保存 GitHub 仓库与二创 (Remix) 设置".to_string());
+                            rp.error_message = None;
+                        }
+                        Err(err) => {
+                            rp.error_message = Some(err.clone());
+                        }
+                    }
+                    hcx.notify();
+                });
+                if outcome.is_ok() {
+                    shell.miniapp_studio_load_repo_panel(app_id, slug, cx);
+                    shell.miniapp_studio_refresh_submissions(cx);
+                    shell.refresh_content_hub_catalog(ContentHubSection::AppStore, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Tab 3: Generates `.github/workflows/fabushi-publish.yml` into the local workspace, commits a
+    /// Git checkpoint, and when `push == true` pushes to the validated GitHub remote + saves URL!
+    pub fn miniapp_studio_setup_github_workflow(
+        &mut self,
+        app_id: String,
+        slug: String,
+        repository_url: Option<String>,
+        push: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let validated_url = if push {
+            let raw = repository_url.as_deref().unwrap_or("").trim();
+            if raw.is_empty() {
+                self.content_hub.update(cx, |h, hcx| {
+                    h.miniapp_publish_modal.repo_panel.busy_action = None;
+                    h.miniapp_publish_modal.repo_panel.error_message = Some(
+                        "请先填写 https://github.com/<owner>/<repo> 仓库地址后再推送。".to_string(),
+                    );
+                    hcx.notify();
+                });
+                return;
+            }
+            match validate_github_https_repo_url(raw) {
+                Ok(clean) => Some(clean),
+                Err(err) => {
+                    self.content_hub.update(cx, |h, hcx| {
+                        h.miniapp_publish_modal.repo_panel.busy_action = None;
+                        h.miniapp_publish_modal.repo_panel.error_message =
+                            Some(format!("GitHub 仓库地址无效: {err}"));
+                        hcx.notify();
+                    });
+                    return;
+                }
+            }
+        } else {
+            repository_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| validate_github_https_repo_url(s).ok())
+        };
+
+        let workflow_yaml = generate_github_publish_workflow(&slug, &app_id);
+        let fallback_ver = self
+            .content_hub
+            .read(cx)
+            .miniapp_publish_modal
+            .repo_panel
+            .selected_version
+            .clone();
+        let allow_remix = self
+            .content_hub
+            .read(cx)
+            .miniapp_publish_modal
+            .repo_panel
+            .allow_remix;
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let aid = app_id.clone();
+            let sl = slug.clone();
+            let yaml_for_task = workflow_yaml.clone();
+            let url_for_task = validated_url.clone();
+            let res = tokio_handle
+                .spawn(async move {
+                    let local_dir = if let Some(existing) = resolve_existing_local_workspace(&sl) {
+                        existing
+                    } else {
+                        let (pulled_dir, _) = pull_app_to_local_workspace_with_client(
+                            &client,
+                            &aid,
+                            &sl,
+                            (!fallback_ver.trim().is_empty()).then_some(fallback_ver.as_str()),
+                            None,
+                        )
+                        .await?;
+                        pulled_dir
+                    };
+
+                    let dir_write = local_dir.clone();
+                    let yaml_write = yaml_for_task.clone();
+                    let url_push = url_for_task.clone();
+                    let git_summary = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                        write_github_workflow_safely(&dir_write, &yaml_write)?;
+                        if !dir_write.join(".git").exists() {
+                            let _ = init_miniapp_git_repo(&dir_write, "0.1.0");
+                        }
+                        let _ = create_git_checkpoint(
+                            &dir_write,
+                            "chore: add Fabushi GitHub publish workflow",
+                        );
+                        if push {
+                            let url = url_push
+                                .as_deref()
+                                .ok_or_else(|| "Missing validated GitHub URL".to_string())?;
+                            let push_msg = configure_and_push_github_remote(&dir_write, url, true)
+                                .map_err(|e| format!("推送到 GitHub 失败: {e}"))?;
+                            Ok(format!(
+                                "已生成 .github/workflows/fabushi-publish.yml 并推送至 {url} ({push_msg})"
+                            ))
+                        } else {
+                            Ok(format!(
+                                "已写入 {}/.github/workflows/fabushi-publish.yml 并保存本地 Git 检查点",
+                                dir_write.display()
+                            ))
+                        }
+                    })
+                    .await
+                    .map_err(|e| format!("GitHub workflow task failed: {e}"))??;
+
+                    if let Some(ref url) = url_for_task {
+                        let _ = client
+                            .update_fapp_github_settings(
+                                &aid,
+                                &MiniAppGitHubLinkRequest {
+                                    repository_url: Some(url.clone()),
+                                    allow_remix: Some(allow_remix),
+                                },
+                            )
+                            .await;
+                    }
+                    Ok::<String, String>(git_summary)
+                })
+                .await;
+
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("GitHub setup task failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                shell.content_hub.update(cx, |h, hcx| {
+                    let rp = &mut h.miniapp_publish_modal.repo_panel;
+                    rp.busy_action = None;
+                    rp.generated_workflow_preview = Some(workflow_yaml);
+                    match &outcome {
+                        Ok(msg) => {
+                            rp.status_notice = Some(msg.clone());
+                            rp.error_message = None;
+                        }
+                        Err(err) => {
+                            rp.error_message = Some(err.clone());
+                        }
+                    }
+                    hcx.notify();
+                });
+                if outcome.is_ok() {
+                    shell.miniapp_studio_load_repo_panel(app_id, slug, cx);
+                    shell.miniapp_studio_refresh_submissions(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// App Store「Fork 并用 Bot 改造」: calls `fork_fapp_app`, unpacks forked repo into local
+    /// `~/.fabushi/miniapp-studio/<new_slug>`, and launches Bot co-creation chat!
+    pub fn miniapp_studio_fork_store_app(
+        &mut self,
+        source_app_id: String,
+        source_slug: String,
+        source_name: String,
+        source_version: String,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
+        if !self.is_authenticated {
+            self.show_non_chat_toast(
+                tr_str(
+                    self.active_lang_id(),
+                    "请先登录后再 Fork 并二创商店小程序。",
+                    "Sign in first to Fork & Remix store MiniApps.",
+                )
+                .to_string(),
+                3_500,
+                cx,
+            );
+            return;
+        }
+        let existing_slugs: Vec<String> = scan_local_miniapp_studio_projects()
+            .into_iter()
+            .map(|p| p.folder_name)
+            .collect();
+        let new_slug = derive_fork_slug(&source_slug, &existing_slugs);
+        let new_name = format!("{source_name} Remix");
+        self.show_non_chat_toast(
+            if is_zh {
+                format!("正在 Fork「{source_name}」并拉取到本地工作区…")
+            } else {
+                format!("Forking '{source_name}' into local workspace…")
+            },
+            3_500,
+            cx,
+        );
+
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let src_id = source_app_id.clone();
+            let req = MiniAppForkRequest {
+                new_slug: new_slug.clone(),
+                new_name: Some(new_name.clone()),
+                description: None,
+            };
+            let res = tokio_handle
+                .spawn(async move {
+                    let fork_resp = client
+                        .fork_fapp_app(&src_id, &req)
+                        .await
+                        .map_err(|e| format!("Fork 失败: {e}"))?;
+                    let (project_dir, _) = pull_app_to_local_workspace_with_client(
+                        &client,
+                        &fork_resp.new_app_id,
+                        &fork_resp.new_slug,
+                        None,
+                        Some(&fork_resp.head_rev_id),
+                    )
+                    .await?;
+                    Ok::<_, String>((fork_resp, project_dir))
+                })
+                .await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Fork task failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                match outcome {
+                    Ok((fork_resp, project_dir)) => {
+                        let projects = scan_local_miniapp_studio_projects();
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.miniapp_publish_modal.studio_projects = projects;
+                            hcx.notify();
+                        });
+                        shell.bot_browser.miniapp_studio_submissions_dirty = true;
+                        let dir_str = project_dir.to_string_lossy().into_owned();
+                        let toast = if is_zh {
+                            format!(
+                                "已 Fork 为「{new_name}」({}), 已准备 Bot 二创对话",
+                                fork_resp.new_app_id
+                            )
+                        } else {
+                            format!(
+                                "Forked as '{new_name}' ({}) — opening Bot co-creation chat",
+                                fork_resp.new_app_id
+                            )
+                        };
+                        shell.show_non_chat_toast(toast, 4_000, cx);
+                        let prompt = build_bot_remix_prompt(
+                            &new_name,
+                            &fork_resp.new_app_id,
+                            &fork_resp.new_slug,
+                            &source_app_id,
+                            &source_version,
+                            &dir_str,
+                            is_zh,
+                        );
+                        shell.miniapp_studio_open_bot_chat_with_prompt(Some(prompt), cx);
+                    }
+                    Err(err) => {
+                        shell.show_non_chat_toast(format!("Fork 改造失败: {err}"), 4_500, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Tab 3: E2EE Developer Ed25519 Signing Key Sync via `UserVault` (`developer_keys` /
+    /// `fabushi_miniapp_ed25519_v1`). Strictly fail-closed when UserVault is locked — zero server
+    /// plaintext ever leaves the device.
+    pub fn miniapp_studio_sync_developer_key(
+        &mut self,
+        direction: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(uid) = self.session_sync.user_id.filter(|&u| u > 0) else {
+            self.content_hub.update(cx, |h, hcx| {
+                h.miniapp_publish_modal.repo_panel.busy_action = None;
+                h.miniapp_publish_modal.repo_panel.error_message =
+                    Some("请先登录账号后再同步开发者签名密钥。".to_string());
+                hcx.notify();
+            });
+            return;
+        };
+        let Some(unlocked_key) = self.bot_browser.unlocked_vault_key.clone() else {
+            self.content_hub.update(cx, |h, hcx| {
+                h.miniapp_publish_modal.repo_panel.busy_action = None;
+                h.miniapp_publish_modal.repo_panel.error_message = Some(
+                    "云端端到端保险库 (UserVault) 尚未解锁，请先在「设置 → 隐私与安全」解锁保险库后再执行签名密钥同步。"
+                        .to_string(),
+                );
+                hcx.notify();
+            });
+            return;
+        };
+
+        let client = Arc::clone(&self.client);
+        let tokio_handle = self.client.runtime().handle().clone();
+        let dir_lower = direction.trim().to_ascii_lowercase();
+        let uid_str = uid.to_string();
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = tokio_handle
+                .spawn(async move {
+                    match dir_lower.as_str() {
+                        "push" | "backup" => {
+                            let uid_exp = uid_str.clone();
+                            let record = tokio::task::spawn_blocking(move || {
+                                let store = DeveloperSigningKeyStore::open_default()
+                                    .map_err(|e| format!("开发者密钥库不可用: {e}"))?;
+                                export_developer_key_for_vault(&store, &uid_exp)
+                                    .map_err(|e| format!("导出开发者签名密钥失败: {e}"))
+                            })
+                            .await
+                            .map_err(|e| format!("Key export task failed: {e}"))??;
+                            let mut dto = DeveloperKeyVaultPayloadDto {
+                                schema_version: record.schema_version,
+                                key_id: record.key_id.clone(),
+                                public_key_hex: record.public_key_hex.clone(),
+                                signing_key_hex: record.signing_key_hex.clone(),
+                                created_at: record.created_at.clone(),
+                            };
+                            let resp = client
+                                .backup_developer_signing_key_to_vault(
+                                    uid,
+                                    unlocked_key.as_bytes(),
+                                    &dto,
+                                )
+                                .await;
+                            use zeroize::Zeroize as _;
+                            dto.signing_key_hex.zeroize();
+                            let upserted = resp
+                                .map_err(|e| format!("端到端备份开发者签名密钥失败: {e}"))?;
+                            Ok::<(String, String), String>((
+                                record.key_id.clone(),
+                                format!(
+                                    "已端到端加密备份密钥 {} 至云端保险库 (rev {})",
+                                    record.key_id, upserted.revision
+                                ),
+                            ))
+                        }
+                        "pull" | "restore" => {
+                            let pulled = client
+                                .restore_developer_signing_key_from_vault(
+                                    uid,
+                                    unlocked_key.as_bytes(),
+                                )
+                                .await
+                                .map_err(|e| format!("从云端保险库恢复密钥失败: {e}"))?;
+                            let Some(mut dto) = pulled else {
+                                return Err(
+                                    "云端保险库中尚未找到开发者签名密钥备份，请先在原设备点击「端到端备份密钥」。"
+                                        .to_string(),
+                                );
+                            };
+                            let record = DeveloperSigningKeyVaultRecord {
+                                schema_version: dto.schema_version,
+                                key_id: dto.key_id.clone(),
+                                public_key_hex: dto.public_key_hex.clone(),
+                                signing_key_hex: std::mem::take(&mut dto.signing_key_hex),
+                                created_at: dto.created_at.clone(),
+                            };
+                            let uid_imp = uid_str.clone();
+                            let imported = tokio::task::spawn_blocking(move || {
+                                let store = DeveloperSigningKeyStore::open_default()
+                                    .map_err(|e| format!("开发者密钥库不可用: {e}"))?;
+                                import_developer_key_from_vault(&store, &uid_imp, &record)
+                                    .map_err(|e| format!("写入本地安全密钥库失败: {e}"))
+                            })
+                            .await
+                            .map_err(|e| format!("Key import task failed: {e}"))??;
+                            Ok((
+                                imported.key_id.clone(),
+                                format!(
+                                    "已从端到端保险库恢复并写入开发者签名密钥 {}（本地 OS Keyring / 0600 安全存储）",
+                                    imported.key_id
+                                ),
+                            ))
+                        }
+                        other => Err(format!("Unsupported developer key sync direction `{other}`")),
+                    }
+                })
+                .await;
+
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Developer key sync task failed: {e}")),
+            };
+            let _ = weak.update(app, |shell, cx| {
+                shell.content_hub.update(cx, |h, hcx| {
+                    let rp = &mut h.miniapp_publish_modal.repo_panel;
+                    rp.busy_action = None;
+                    match &outcome {
+                        Ok((key_id, msg)) => {
+                            rp.dev_key_id = Some(key_id.clone());
+                            rp.dev_key_sync_notice = Some(msg.clone());
+                            rp.status_notice = Some(msg.clone());
+                            rp.error_message = None;
+                        }
+                        Err(err) => {
+                            rp.error_message = Some(err.clone());
+                        }
+                    }
+                    hcx.notify();
+                });
+                if let Ok((_, msg)) = outcome {
+                    shell.show_non_chat_toast(msg, 3_800, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
+
+fn resolve_existing_local_workspace(slug: &str) -> Option<PathBuf> {
+    let clean = slug.trim();
+    if clean.is_empty() || clean.contains('/') || clean.contains('\\') || clean.contains("..") {
+        return None;
+    }
+    let root = default_miniapp_studio_root().ok()?;
+    let candidate = root.join(clean);
+    if candidate.is_dir() && candidate.join(MANIFEST_PATH).is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn read_local_recent_changelog(project_dir: &Path) -> Option<String> {
+    if let Ok(raw) = fs::read_to_string(project_dir.join(MANIFEST_PATH)) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(notes) = val
+                .get("listing")
+                .and_then(|l| l.get("releaseNotes"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(notes.to_string());
+            }
+        }
+    }
+    list_git_checkpoints(project_dir, 1)
+        .ok()
+        .and_then(|mut cps| cps.pop())
+        .map(|cp| format!("{} ({})", cp.message, cp.short_id))
+}
+
+fn write_github_workflow_safely(project_dir: &Path, yaml: &str) -> Result<PathBuf, String> {
+    let gh_dir = project_dir.join(".github");
+    let wf_dir = gh_dir.join("workflows");
+    if let Ok(meta) = fs::symlink_metadata(&gh_dir) {
+        if meta.file_type().is_symlink() {
+            return Err("拒绝写入符号链接目录 .github".to_string());
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&wf_dir) {
+        if meta.file_type().is_symlink() {
+            return Err("拒绝写入符号链接目录 .github/workflows".to_string());
+        }
+    }
+    fs::create_dir_all(&wf_dir)
+        .map_err(|e| format!("创建 .github/workflows 目录失败: {e}"))?;
+    let wf_path = wf_dir.join("fabushi-publish.yml");
+    if let Ok(meta) = fs::symlink_metadata(&wf_path) {
+        if meta.file_type().is_symlink() {
+            return Err("拒绝覆盖符号链接文件 fabushi-publish.yml".to_string());
+        }
+    }
+    fs::write(&wf_path, yaml).map_err(|e| format!("写入 fabushi-publish.yml 失败: {e}"))?;
+    Ok(wf_path)
+}
+

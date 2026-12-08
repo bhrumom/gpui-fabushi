@@ -12,6 +12,7 @@ pub mod commands;
 pub mod context;
 pub mod continuation;
 pub mod memory;
+pub mod miniapp_repo_tools;
 pub mod miniapp_studio_tools;
 pub mod progress;
 pub mod providers;
@@ -29,6 +30,10 @@ pub mod user_providers;
 pub mod watch_runtime;
 pub mod workflow_tools;
 
+pub use miniapp_repo_tools::{
+    MINIAPP_REPO_TOOL_NAMES, execute_miniapp_repo_tool, is_miniapp_repo_tool,
+    miniapp_repo_tool_specs,
+};
 pub use miniapp_studio_tools::{
     HermesAppReviewAiDriver, MINIAPP_STUDIO_TOOL_NAMES, MiniAppPreviewOutcome,
     MiniAppStudioHostBridge, ReviewQuotaProviderInfo, approved_payload_to_submit_request,

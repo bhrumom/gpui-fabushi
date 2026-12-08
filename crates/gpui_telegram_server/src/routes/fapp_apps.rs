@@ -46,6 +46,7 @@ use gpui_telegram_proto::miniapp_package_contracts::{
     FABUSHI_FAPP_MIME_TYPE, FABUSHI_HOST_API_VERSION, FabushiAppManifestV1,
     PublishAppPackageResponse, UpsertInstalledAppsRequest,
 };
+use gpui_telegram_proto::miniapp_repo_contracts::MiniAppReleaseChannel;
 use gpui_telegram_proto::miniapp_submission_contracts::{
     LocalAiReviewAttestationDto, ManageSubmissionStatusRequest, ManageSubmissionStatusResponse,
     MyAppSubmissionsResponse, ReportAppRequest, ReportAppResponse, SubmitStoreAppRequest,
@@ -54,6 +55,7 @@ use gpui_telegram_proto::miniapp_submission_contracts::{
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
+use crate::db::fapp_repo_store::AppRepoCatalogMetadata;
 use crate::db::fapp_store::{
     APP_STATUS_PENDING_ADMIN_REVIEW, APP_STATUS_PUBLISHED, APP_STATUS_QUARANTINED,
     APP_STATUS_UNPUBLISHED, FappPackageMeta, FappStoreError, MAX_DAILY_NEW_APP_SUBMISSIONS,
@@ -112,6 +114,13 @@ pub struct AppsCatalogQuery {
     pub trust_tier: Option<String>,
     #[serde(alias = "distributionKind", alias = "distribution_kind")]
     pub distribution_kind: Option<String>,
+    pub channel: Option<String>,
+}
+
+/// Query parameters accepted by `GET /api/v1/fabushi/apps/catalog/{app_id}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct AppCatalogDetailQuery {
+    pub channel: Option<String>,
 }
 
 /// Query parameters accepted by `GET /api/v1/fabushi/apps/{app_id}/sync`.
@@ -267,9 +276,18 @@ fn extract_review_badge(
     None
 }
 
+fn parse_catalog_channel(raw: Option<&str>) -> MiniAppReleaseChannel {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(val) => val.parse().unwrap_or(MiniAppReleaseChannel::Stable),
+        None => MiniAppReleaseChannel::Stable,
+    }
+}
+
 fn build_catalog_item(
     mut versions: Vec<FappPackageMeta>,
     include_details: bool,
+    repo_meta: Option<&AppRepoCatalogMetadata>,
+    requested_channel: MiniAppReleaseChannel,
 ) -> Option<AppCatalogItemDto> {
     if versions.is_empty() {
         return None;
@@ -278,7 +296,40 @@ fn build_catalog_item(
     let total_installs: u64 = versions
         .iter()
         .fold(0u64, |acc, v| acc.saturating_add(v.install_count));
-    let latest = &versions[0];
+
+    let active_stable = repo_meta
+        .and_then(|m| m.active_stable_version.as_deref())
+        .filter(|sv| versions.iter().any(|v| v.version == *sv));
+    let active_beta = repo_meta
+        .and_then(|m| m.active_beta_version.as_deref())
+        .filter(|bv| versions.iter().any(|v| v.version == *bv));
+
+    let (selected_idx, resolved_channel) = match requested_channel {
+        MiniAppReleaseChannel::Beta => {
+            if let Some(bv) = active_beta {
+                if let Some(idx) = versions.iter().position(|v| v.version == bv) {
+                    (idx, MiniAppReleaseChannel::Beta)
+                } else {
+                    (0, MiniAppReleaseChannel::Stable)
+                }
+            } else if let Some(sv) = active_stable {
+                let idx = versions.iter().position(|v| v.version == sv).unwrap_or(0);
+                (idx, MiniAppReleaseChannel::Stable)
+            } else {
+                (0, MiniAppReleaseChannel::Stable)
+            }
+        }
+        MiniAppReleaseChannel::Stable => {
+            if let Some(sv) = active_stable {
+                let idx = versions.iter().position(|v| v.version == sv).unwrap_or(0);
+                (idx, MiniAppReleaseChannel::Stable)
+            } else {
+                (0, MiniAppReleaseChannel::Stable)
+            }
+        }
+    };
+
+    let latest = &versions[selected_idx];
     let manifest: FabushiAppManifestV1 = serde_json::from_str(&latest.manifest_json).ok()?;
     let review_badge = extract_review_badge(latest, &manifest);
 
@@ -314,6 +365,26 @@ fn build_catalog_item(
         package_download_url(&latest.app_id, &latest.version)
     };
 
+    let repository_url = repo_meta
+        .and_then(|m| m.repository_url.clone())
+        .or_else(|| {
+            manifest
+                .listing
+                .as_ref()
+                .and_then(|l| l.repository_url.clone())
+        });
+    let allow_remix = match repo_meta {
+        Some(m) if m.has_repo_row => m.allow_remix,
+        _ => manifest.listing.as_ref().is_some_and(|l| l.allow_remix),
+    };
+    let forked_from = repo_meta
+        .and_then(|m| m.forked_from.clone())
+        .or_else(|| manifest.listing.as_ref().and_then(|l| l.forked_from.clone()));
+    let release_notes = manifest
+        .listing
+        .as_ref()
+        .and_then(|l| l.release_notes.clone());
+
     Some(AppCatalogItemDto {
         id: latest.app_id.clone(),
         slug: latest.slug.clone(),
@@ -335,15 +406,26 @@ fn build_catalog_item(
         distribution_kind: latest.distribution_kind,
         manifest: include_details.then_some(manifest),
         versions: version_summaries,
+        active_channel: Some(resolved_channel.as_str().to_string()),
+        beta_version: active_beta.map(ToOwned::to_owned),
+        repository_url,
+        allow_remix,
+        forked_from,
+        release_notes,
     })
 }
 
-fn map_store_err(err: FappStoreError) -> Response {
+pub(crate) fn map_store_err(err: FappStoreError) -> Response {
     match err {
-        FappStoreError::InvalidArgument(msg) => err_resp(StatusCode::BAD_REQUEST, "invalid_argument", &msg),
+        FappStoreError::InvalidArgument(msg) => {
+            err_resp(StatusCode::BAD_REQUEST, "invalid_argument", &msg)
+        }
         FappStoreError::Forbidden(msg) => err_resp(StatusCode::FORBIDDEN, "forbidden", &msg),
         FappStoreError::Conflict(msg) => err_resp(StatusCode::CONFLICT, "conflict", &msg),
         FappStoreError::NotFound(msg) => err_resp(StatusCode::NOT_FOUND, "not_found", &msg),
+        FappStoreError::Unprocessable(msg) => {
+            err_resp(StatusCode::UNPROCESSABLE_ENTITY, "unprocessable", &msg)
+        }
         FappStoreError::QuotaExceeded(msg) => {
             err_resp(StatusCode::PAYLOAD_TOO_LARGE, "quota_exceeded", &msg)
         }
@@ -543,9 +625,22 @@ pub async fn apps_catalog_list(
         None => None,
     };
 
+    let requested_channel = parse_catalog_channel(query.channel.as_deref());
+    let repo_meta_map = state
+        .db
+        .get_app_repo_catalog_metadata_map()
+        .unwrap_or_default();
+
     let mut items: Vec<AppCatalogItemDto> = grouped
-        .into_values()
-        .filter_map(|versions| build_catalog_item(versions, false))
+        .into_iter()
+        .filter_map(|(app_id, versions)| {
+            build_catalog_item(
+                versions,
+                false,
+                repo_meta_map.get(&app_id),
+                requested_channel,
+            )
+        })
         .filter(|item| {
             if let Some(ref cat) = cat_filter {
                 if item.category.to_ascii_lowercase() != *cat {
@@ -618,6 +713,14 @@ pub async fn apps_catalog_list(
         fp.push_str(item.distribution_kind.as_str());
         fp.push(':');
         fp.push_str(&item.status);
+        fp.push(':');
+        fp.push_str(item.active_channel.as_deref().unwrap_or(""));
+        fp.push(':');
+        fp.push_str(item.beta_version.as_deref().unwrap_or(""));
+        fp.push(':');
+        fp.push_str(item.repository_url.as_deref().unwrap_or(""));
+        fp.push(':');
+        fp.push_str(if item.allow_remix { "1" } else { "0" });
         if let Some(ref badge) = item.review_badge {
             fp.push(':');
             fp.push_str(&badge.overall_score.to_string());
@@ -654,6 +757,7 @@ pub async fn apps_catalog_get(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(app_id): Path<String>,
+    Query(query): Query<AppCatalogDetailQuery>,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return err_resp(
@@ -687,7 +791,12 @@ pub async fn apps_catalog_get(
             .collect()
     };
 
-    let Some(item) = build_catalog_item(versions, true) else {
+    let requested_channel = parse_catalog_channel(query.channel.as_deref());
+    let repo_meta = state
+        .db
+        .get_app_repo_catalog_metadata(&app_id)
+        .unwrap_or_default();
+    let Some(item) = build_catalog_item(versions, true, Some(&repo_meta), requested_channel) else {
         return err_resp(
             StatusCode::NOT_FOUND,
             "app_not_found",
@@ -702,7 +811,7 @@ pub async fn apps_catalog_get(
     };
 
     let mut fp = format!(
-        "{}@{}:{}:{}:{}:{}:{}\n",
+        "{}@{}:{}:{}:{}:{}:{}:{}:{}:{}:{}\n",
         item.id,
         item.version,
         item.sha256,
@@ -710,6 +819,10 @@ pub async fn apps_catalog_get(
         item.trust_tier.as_str(),
         item.distribution_kind.as_str(),
         item.status,
+        item.active_channel.as_deref().unwrap_or(""),
+        item.beta_version.as_deref().unwrap_or(""),
+        item.repository_url.as_deref().unwrap_or(""),
+        if item.allow_remix { "1" } else { "0" },
     );
     for v in &item.versions {
         fp.push_str(&v.version);
@@ -959,6 +1072,24 @@ pub async fn apps_packages_publish(
         Ok(m) => m,
         Err(err) => return map_store_err(err),
     };
+    if let Err(err) = state.db.record_submission_in_repo_and_channel(
+        &meta.app_id,
+        &meta.version,
+        &meta.slug,
+        auth.user_id.0 as i64,
+        meta.distribution_kind,
+        &meta.status,
+        MiniAppReleaseChannel::Stable,
+        &body,
+        None,
+    ) {
+        tracing::warn!(
+            app_id = %meta.app_id,
+            version = %meta.version,
+            error = %err,
+            "Failed auto-syncing published package into miniapp_repos/channel pointer"
+        );
+    }
 
     let out = PublishAppPackageResponse {
         download_url: package_download_url(&meta.app_id, &meta.version),
@@ -1161,40 +1292,72 @@ pub async fn apps_submissions_create(
         }
     };
 
+    let is_admin = caller_is_admin(&state, auth.user_id);
+    match execute_store_submission(&state.db, auth.user_id, is_admin, req).await {
+        Ok(resp) => (StatusCode::CREATED, Json(resp)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+/// Core server-verified dual-track submission executor shared by HTTP `POST /submissions`
+/// and in-process [`crate::cloud_miniapp_studio_bridge::CloudMiniAppStudioBridge`].
+pub(crate) async fn execute_store_submission(
+    db: &crate::db::ServerDatabase,
+    actor_user_id: gpui_telegram_core::types::UserId,
+    is_admin: bool,
+    req: SubmitStoreAppRequest,
+) -> Result<SubmitStoreAppResponse, Response> {
     if req.distribution_kind != req.manifest.distribution_kind {
-        return err_resp(
+        return Err(err_resp(
             StatusCode::BAD_REQUEST,
             "distribution_kind_mismatch",
             "Request distributionKind must match manifest.distributionKind",
-        );
+        ));
     }
 
-    let is_admin = caller_is_admin(&state, auth.user_id);
+    let target_channel = match req
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match raw.parse::<MiniAppReleaseChannel>() {
+            Ok(ch) => ch,
+            Err(_) => {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_channel",
+                    &format!("Unsupported release channel `{raw}` (expected `stable` or `beta`)"),
+                ));
+            }
+        },
+        None => MiniAppReleaseChannel::Stable,
+    };
 
     // 1. Namespace & trust tier authorization.
     if !is_admin
         && (req.manifest.id == "com.fabushi" || req.manifest.id.starts_with("com.fabushi."))
     {
-        return err_resp(
+        return Err(err_resp(
             StatusCode::FORBIDDEN,
             "reserved_namespace",
             "Only server administrators may submit apps under the reserved `com.fabushi.*` namespace",
-        );
+        ));
     }
     if req.manifest.trust_tier == AppTrustTier::LocalDev {
-        return err_resp(
+        return Err(err_resp(
             StatusCode::BAD_REQUEST,
             "invalid_trust_tier",
             "localDev apps cannot be submitted to the Fabushi App Store",
-        );
+        ));
     }
     if !is_admin && matches!(req.manifest.trust_tier, AppTrustTier::Official | AppTrustTier::Verified)
     {
-        return err_resp(
+        return Err(err_resp(
             StatusCode::FORBIDDEN,
             "forbidden_trust_tier",
             "Only administrators may submit official or verified apps; community submissions must use trustTier `community`",
-        );
+        ));
     }
     let effective_trust_tier = if is_admin {
         req.manifest.trust_tier
@@ -1204,11 +1367,11 @@ pub async fn apps_submissions_create(
 
     // 2. Reject client reports that failed preflight before doing expensive work.
     if !req.preflight_report.passed || !req.preflight_report.blockers.is_empty() {
-        return err_resp(
+        return Err(err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
             "preflight_not_passed",
             "Submission preflight report contains unresolved blockers",
-        );
+        ));
     }
 
     // 3. 1:1 serde conversion into authoritative Layer-1 fabushi_harness::apps types & manifest validation.
@@ -1217,42 +1380,42 @@ pub async fn apps_submissions_create(
     {
         Ok(m) => m,
         Err(err) => {
-            return err_resp(
+            return Err(err_resp(
                 StatusCode::BAD_REQUEST,
                 "invalid_manifest",
                 &format!("Failed to decode manifest into harness schema: {err}"),
-            );
+            ));
         }
     };
     if let Err(err) = validate_manifest(&harness_manifest) {
-        return err_resp(
+        return Err(err_resp(
             StatusCode::BAD_REQUEST,
             "invalid_manifest",
             &fabushi_harness::engine::p0::bounded_diag_snippet(&err.to_string(), 400),
-        );
+        ));
     }
 
     let harness_attestation: LocalAiReviewAttestation =
         match serde_json::to_value(&req.review_attestation).and_then(serde_json::from_value) {
             Ok(a) => a,
             Err(err) => {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::BAD_REQUEST,
                     "invalid_review_attestation",
                     &format!("Failed to decode reviewAttestation: {err}"),
-                );
+                ));
             }
         };
 
     if harness_attestation.verdict.decision != ReviewDecision::Approve {
-        return err_resp(
+        return Err(err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
             "review_not_approved",
             &format!(
                 "Submission requires an approved official AI review verdict (got `{}`)",
                 harness_attestation.verdict.decision.as_str()
             ),
-        );
+        ));
     }
     if !req.preflight_report.report_hash.trim().is_empty()
         && !ct_eq_hex_str(
@@ -1260,44 +1423,39 @@ pub async fn apps_submissions_create(
             &harness_attestation.stage1_report_hash,
         )
     {
-        return err_resp(
+        return Err(err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
             "preflight_hash_mismatch",
             "preflightReport.reportHash does not match signed attestation stage1ReportHash",
-        );
+        ));
     }
 
     // 4. Daily per-user rate limit (5 new apps/day, 20 updates/day; admins exempt).
     if !is_admin {
         let since_rfc3339 = (Utc::now() - Duration::hours(24)).to_rfc3339();
-        let counts = match state
-            .db
-            .count_user_submissions_since(auth.user_id.0 as i64, &since_rfc3339)
-        {
-            Ok(c) => c,
-            Err(err) => return map_store_err(err),
-        };
-        let is_existing_app = match state.db.fapp_app_exists(&harness_manifest.id) {
-            Ok(exists) => exists,
-            Err(err) => return map_store_err(err),
-        };
+        let counts = db
+            .count_user_submissions_since(actor_user_id.0 as i64, &since_rfc3339)
+            .map_err(map_store_err)?;
+        let is_existing_app = db
+            .fapp_app_exists(&harness_manifest.id)
+            .map_err(map_store_err)?;
         if !is_existing_app && counts.new_apps >= MAX_DAILY_NEW_APP_SUBMISSIONS {
-            return err_resp(
+            return Err(err_resp(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_exceeded",
                 &format!(
                     "Daily limit of {MAX_DAILY_NEW_APP_SUBMISSIONS} new app submissions per 24h reached"
                 ),
-            );
+            ));
         }
         if is_existing_app && counts.updates >= MAX_DAILY_UPDATE_SUBMISSIONS {
-            return err_resp(
+            return Err(err_resp(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_exceeded",
                 &format!(
                     "Daily limit of {MAX_DAILY_UPDATE_SUBMISSIONS} app version updates per 24h reached"
                 ),
-            );
+            ));
         }
     }
 
@@ -1316,47 +1474,46 @@ pub async fn apps_submissions_create(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::BAD_REQUEST,
                     "missing_fapp_package",
                     "fappBundle submission requires non-empty `fappPackageBase64`",
-                );
+                ));
             };
             if b64_raw.len() > MAX_BASE64_FAPP_LEN {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "archive_too_large",
                     &format!(
                         "Encoded .fapp submission exceeds limit of {MAX_FAPP_COMPRESSED_BYTES} raw bytes"
                     ),
-                );
+                ));
             }
-            let fapp_bytes = match base64::engine::general_purpose::STANDARD.decode(b64_raw) {
-                Ok(b) => b,
-                Err(err) => {
-                    return err_resp(
+            let fapp_bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64_raw)
+                .map_err(|err| {
+                    err_resp(
                         StatusCode::BAD_REQUEST,
                         "invalid_base64",
                         &format!("Invalid base64 in `fappPackageBase64`: {err}"),
-                    );
-                }
-            };
+                    )
+                })?;
             if fapp_bytes.is_empty() {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::BAD_REQUEST,
                     "empty_package",
                     "Decoded `.fapp` archive cannot be empty",
-                );
+                ));
             }
             if fapp_bytes.len() > MAX_FAPP_COMPRESSED_BYTES {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "archive_too_large",
                     &format!(
                         "Decoded `.fapp` archive ({} bytes) exceeds limit of {MAX_FAPP_COMPRESSED_BYTES} bytes",
                         fapp_bytes.len()
                     ),
-                );
+                ));
             }
 
             let expected_sha = sha256_hex(&fapp_bytes);
@@ -1365,11 +1522,11 @@ pub async fn apps_submissions_create(
                 &expected_sha,
                 Some(OFFICIAL_REVIEW_MAX_ATTESTATION_AGE_SECS),
             ) {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "invalid_review_attestation",
                     &fabushi_harness::engine::p0::bounded_diag_snippet(&err.to_string(), 400),
-                );
+                ));
             }
 
             let policy = build_publish_verification_policy(is_admin);
@@ -1377,51 +1534,47 @@ pub async fn apps_submissions_create(
                 effective_trust_tier,
                 AppTrustTier::Official | AppTrustTier::Verified
             ) {
-                let verified = match inspect_and_verify_fapp(&fapp_bytes, &policy) {
-                    Ok(v) => v,
-                    Err(err) => return map_package_err(err),
-                };
+                let verified =
+                    inspect_and_verify_fapp(&fapp_bytes, &policy).map_err(map_package_err)?;
                 if !is_admin || verified.verified_key_id.is_none() {
-                    return err_resp(
+                    return Err(err_resp(
                         StatusCode::FORBIDDEN,
                         "untrusted_publisher_key",
                         "Official and verified packages must be signed by a pinned trusted publisher key",
-                    );
+                    ));
                 }
             }
 
-            let analysis = match run_preflight_fapp(&fapp_bytes, &policy) {
-                Ok(a) => a,
-                Err(err) => return map_preflight_err(err),
-            };
+            let analysis =
+                run_preflight_fapp(&fapp_bytes, &policy).map_err(map_preflight_err)?;
             if !analysis.report.passed || !analysis.report.blockers.is_empty() {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "preflight_blocked",
                     &format!(
                         "Server-side preflight rejected `.fapp` archive: {}",
                         format_blocker_summary(&analysis.report.blockers)
                     ),
-                );
+                ));
             }
 
             if analysis.manifest.distribution_kind != HarnessDistributionKind::FappBundle {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::BAD_REQUEST,
                     "distribution_kind_mismatch",
                     "Verified `.fapp` archive manifest must declare distributionKind `fappBundle`",
-                );
+                ));
             }
             if analysis.manifest.id != harness_manifest.id
                 || analysis.manifest.version != harness_manifest.version
                 || analysis.manifest.slug != harness_manifest.slug
                 || analysis.manifest.trust_tier != harness_manifest.trust_tier
             {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::BAD_REQUEST,
                     "manifest_archive_mismatch",
                     "Request manifest (id, slug, version, trustTier) does not match signed `.fapp` archive manifest",
-                );
+                ));
             }
 
             let mut canonical_manifest = analysis.manifest;
@@ -1436,50 +1589,48 @@ pub async fn apps_submissions_create(
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
             {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::BAD_REQUEST,
                     "unexpected_fapp_package",
                     "hostedUrl submissions must not include `fappPackageBase64`",
-                );
+                ));
             }
             let Some(ref hosted_web) = harness_manifest.hosted_web else {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::BAD_REQUEST,
                     "missing_hosted_web",
                     "hostedUrl submissions require `manifest.hostedWeb`",
-                );
+                ));
             };
             if !is_admin && hosted_web.ownership_mode != HarnessOwnershipMode::ThirdPartyDirectory {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::FORBIDDEN,
                     "unverified_domain_ownership",
                     "Only verified administrators may submit `verifiedDomainOwner` hostedUrl apps; community website submissions must use `thirdPartyDirectory` with `bridgeInjection: none` and zero capabilities",
-                );
+                ));
             }
             if hosted_web.ownership_mode == HarnessOwnershipMode::ThirdPartyDirectory
                 && (hosted_web.bridge_injection != HarnessBridgeMode::None
                     || !harness_manifest.capabilities.required.is_empty()
                     || !harness_manifest.capabilities.optional.is_empty())
             {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::BAD_REQUEST,
                     "third_party_policy_violation",
                     "thirdPartyDirectory hostedUrl apps must use bridgeInjection `none` and declare zero capabilities",
-                );
+                ));
             }
-            let normalized = match normalize_public_https_url(&hosted_web.launch_url) {
-                Ok(n) => n,
-                Err(err) => return map_web_inspect_err(err),
-            };
+            let normalized =
+                normalize_public_https_url(&hosted_web.launch_url).map_err(map_web_inspect_err)?;
             if !normalized
                 .canonical_origin
                 .eq_ignore_ascii_case(&hosted_web.canonical_origin)
             {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::BAD_REQUEST,
                     "canonical_origin_mismatch",
                     "manifest.hostedWeb.canonicalOrigin must match normalized launchUrl origin",
-                );
+                ));
             }
 
             let expected_sha = compute_hosted_url_content_sha256(&harness_manifest);
@@ -1488,41 +1639,36 @@ pub async fn apps_submissions_create(
                 &expected_sha,
                 Some(OFFICIAL_REVIEW_MAX_ATTESTATION_AGE_SECS),
             ) {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "invalid_review_attestation",
                     &fabushi_harness::engine::p0::bounded_diag_snippet(&err.to_string(), 400),
-                );
+                ));
             }
 
             // Pre-check canonical-origin deduplication before issuing an outbound HTTP probe.
-            let existing_by_origin = match state
-                .db
+            let existing_by_origin = db
                 .find_published_hosted_app_by_origin(&hosted_web.canonical_origin)
-            {
-                Ok(v) => v,
-                Err(err) => return map_store_err(err),
-            };
+                .map_err(map_store_err)?;
             if let Some(existing) = existing_by_origin {
                 if existing.app_id != harness_manifest.id
-                    || (existing.publisher_user_id != auth.user_id.0 as i64 && !is_admin)
+                    || (existing.publisher_user_id != actor_user_id.0 as i64 && !is_admin)
                 {
-                    return err_resp(
+                    return Err(err_resp(
                         StatusCode::CONFLICT,
                         "duplicate_hosted_origin",
                         &format!(
                             "Website origin `{}` is already listed in the Fabushi App Store as `{}`",
                             hosted_web.canonical_origin, existing.app_id
                         ),
-                    );
+                    ));
                 }
             }
 
             // Independent live server-side HTTPS/SSRF/redirect inspection.
-            let live_inspection = match probe_hosted_website_live(&hosted_web.launch_url).await {
-                Ok(report) => report,
-                Err(err) => return map_web_inspect_err(err),
-            };
+            let live_inspection = probe_hosted_website_live(&hosted_web.launch_url)
+                .await
+                .map_err(map_web_inspect_err)?;
 
             let origin_matches = live_inspection
                 .final_origin
@@ -1536,14 +1682,14 @@ pub async fn apps_submissions_create(
                         &live_inspection.final_origin,
                     ));
             if !origin_matches {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "redirect_cloaking_blocked",
                     &format!(
                         "Live inspection resolved to origin `{}` which does not match declared canonicalOrigin `{}`",
                         live_inspection.final_origin, hosted_web.canonical_origin
                     ),
-                );
+                ));
             }
 
             // Also verify resolved final_origin does not collide with an existing listing.
@@ -1551,43 +1697,36 @@ pub async fn apps_submissions_create(
                 .final_origin
                 .eq_ignore_ascii_case(&hosted_web.canonical_origin)
             {
-                let existing_final = match state
-                    .db
+                let existing_final = db
                     .find_published_hosted_app_by_origin(&live_inspection.final_origin)
-                {
-                    Ok(v) => v,
-                    Err(err) => return map_store_err(err),
-                };
+                    .map_err(map_store_err)?;
                 if let Some(existing) = existing_final {
                     if existing.app_id != harness_manifest.id
-                        || (existing.publisher_user_id != auth.user_id.0 as i64 && !is_admin)
+                        || (existing.publisher_user_id != actor_user_id.0 as i64 && !is_admin)
                     {
-                        return err_resp(
+                        return Err(err_resp(
                             StatusCode::CONFLICT,
                             "duplicate_hosted_origin",
                             &format!(
                                 "Resolved website origin `{}` is already listed in the Fabushi App Store as `{}`",
                                 live_inspection.final_origin, existing.app_id
                             ),
-                        );
+                        ));
                     }
                 }
             }
 
-            let analysis = match run_preflight_hosted_url(&harness_manifest, Some(&live_inspection))
-            {
-                Ok(a) => a,
-                Err(err) => return map_preflight_err(err),
-            };
+            let analysis = run_preflight_hosted_url(&harness_manifest, Some(&live_inspection))
+                .map_err(map_preflight_err)?;
             if !analysis.report.passed || !analysis.report.blockers.is_empty() {
-                return err_resp(
+                return Err(err_resp(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "preflight_blocked",
                     &format!(
                         "Server-side hostedUrl preflight rejected submission: {}",
                         format_blocker_summary(&analysis.report.blockers)
                     ),
-                );
+                ));
             }
 
             let launch_url = hosted_web.launch_url.trim().to_string();
@@ -1630,39 +1769,30 @@ pub async fn apps_submissions_create(
         reviewer_model: harness_attestation.model_id.clone(),
     });
 
-    let manifest_json = match serde_json::to_string(&stored_manifest) {
-        Ok(j) => j,
-        Err(err) => {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "serialization_error",
-                &format!("Failed to serialize verified manifest: {err}"),
-            );
-        }
-    };
-    let attestation_json = match serde_json::to_string(&harness_attestation) {
-        Ok(j) => j,
-        Err(err) => {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "serialization_error",
-                &format!("Failed to serialize review attestation: {err}"),
-            );
-        }
-    };
-    let verdict_json = match serde_json::to_string(&harness_attestation.verdict) {
-        Ok(j) => j,
-        Err(err) => {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "serialization_error",
-                &format!("Failed to serialize review verdict: {err}"),
-            );
-        }
-    };
+    let manifest_json = serde_json::to_string(&stored_manifest).map_err(|err| {
+        err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "serialization_error",
+            &format!("Failed to serialize verified manifest: {err}"),
+        )
+    })?;
+    let attestation_json = serde_json::to_string(&harness_attestation).map_err(|err| {
+        err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "serialization_error",
+            &format!("Failed to serialize review attestation: {err}"),
+        )
+    })?;
+    let verdict_json = serde_json::to_string(&harness_attestation.verdict).map_err(|err| {
+        err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "serialization_error",
+            &format!("Failed to serialize review verdict: {err}"),
+        )
+    })?;
 
     if stored_manifest.id == FLAGSHIP_APP_ID {
-        let _ = state.db.seed_flagship_fapp_if_absent();
+        let _ = db.seed_flagship_fapp_if_absent();
     }
 
     let now = Utc::now();
@@ -1680,7 +1810,7 @@ pub async fn apps_submissions_create(
         sha256: &expected_content_sha256,
         manifest_json: &manifest_json,
         package_bytes: &package_bytes,
-        publisher_user_id: auth.user_id.0 as i64,
+        publisher_user_id: actor_user_id.0 as i64,
         published_at_ms: now_ms,
         distribution_kind: req.distribution_kind,
         launch_url: launch_url_opt.as_deref(),
@@ -1693,15 +1823,14 @@ pub async fn apps_submissions_create(
         updated_at: &now_rfc3339,
     };
 
-    let meta = match state.db.upsert_submission_package(&new_sub, is_admin) {
-        Ok(m) => m,
-        Err(err) => return map_store_err(err),
-    };
+    let meta = db
+        .upsert_submission_package(&new_sub, is_admin)
+        .map_err(map_store_err)?;
 
     let audit = NewReviewAudit {
         app_id: &meta.app_id,
         version: &meta.version,
-        publisher_user_id: auth.user_id.0 as i64,
+        publisher_user_id: actor_user_id.0 as i64,
         distribution_kind: meta.distribution_kind,
         content_sha256: &expected_content_sha256,
         rubric_version: &harness_attestation.rubric_version,
@@ -1715,19 +1844,31 @@ pub async fn apps_submissions_create(
         server_outcome: outcome_status,
         created_at: &now_rfc3339,
     };
-    let audit_id = match state.db.insert_review_audit(&audit) {
-        Ok(id) => id,
-        Err(err) => return map_store_err(err),
-    };
+    let audit_id = db.insert_review_audit(&audit).map_err(map_store_err)?;
+
+    db.record_submission_in_repo_and_channel(
+        &meta.app_id,
+        &meta.version,
+        &meta.slug,
+        actor_user_id.0 as i64,
+        meta.distribution_kind,
+        &meta.status,
+        target_channel,
+        &package_bytes,
+        req.source_rev_id.as_deref(),
+    )
+    .map_err(map_store_err)?;
 
     let message = if outcome_status == APP_STATUS_PENDING_ADMIN_REVIEW {
         "Submission verified and queued for administrator review due to high-risk capabilities"
             .to_string()
+    } else if target_channel == MiniAppReleaseChannel::Beta {
+        "Submission verified and published to the Fabushi App Store (beta channel)".to_string()
     } else {
         "Submission verified and published to the Fabushi App Store".to_string()
     };
 
-    let resp = SubmitStoreAppResponse {
+    Ok(SubmitStoreAppResponse {
         deep_link: format!("fabushi://apps/{}", meta.slug),
         app_id: meta.app_id,
         slug: meta.slug,
@@ -1741,8 +1882,7 @@ pub async fn apps_submissions_create(
         audit_id,
         published_at: now_rfc3339,
         message,
-    };
-    (StatusCode::CREATED, Json(resp)).into_response()
+    })
 }
 
 // ---------------------------------------------------------------------------

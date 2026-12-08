@@ -1422,6 +1422,20 @@ impl AppShell {
             ContentHubEvent::ReportStoreMiniApp { app_id, name } => {
                 self.miniapp_studio_report_app(app_id.clone(), name.clone(), cx);
             }
+            ContentHubEvent::ForkStoreMiniAppWithBot {
+                app_id,
+                slug,
+                name,
+                version,
+            } => {
+                self.miniapp_studio_fork_store_app(
+                    app_id.clone(),
+                    slug.clone(),
+                    name.clone(),
+                    version.clone(),
+                    cx,
+                );
+            }
             ContentHubEvent::OpenMiniAppPublishStudio { initial_tab } => {
                 self.open_miniapp_publish_modal(*initial_tab, cx);
             }
@@ -1469,6 +1483,156 @@ impl AppShell {
             }
             ContentHubEvent::MiniAppStudioCopyText { text, label } => {
                 self.miniapp_studio_copy_text(text.clone(), label.clone(), cx);
+            }
+            ContentHubEvent::MiniAppStudioContinueWithBot {
+                app_id,
+                slug,
+                name,
+                version,
+                distribution_kind,
+                head_rev_id,
+            } => {
+                self.miniapp_studio_continue_with_bot(
+                    app_id.clone(),
+                    slug.clone(),
+                    name.clone(),
+                    version.clone(),
+                    *distribution_kind,
+                    head_rev_id.clone(),
+                    cx,
+                );
+            }
+            ContentHubEvent::MiniAppStudioLoadRepoPanel { app_id, slug } => {
+                self.miniapp_studio_load_repo_panel(app_id.clone(), slug.clone(), cx);
+            }
+            ContentHubEvent::MiniAppStudioPullRepoToLocal {
+                app_id,
+                slug,
+                fallback_version,
+                rev_id,
+            } => {
+                self.miniapp_studio_pull_repo_to_local(
+                    app_id.clone(),
+                    slug.clone(),
+                    fallback_version.clone(),
+                    rev_id.clone(),
+                    cx,
+                );
+            }
+            ContentHubEvent::MiniAppStudioLoadRepoDiff {
+                app_id,
+                from_rev_id,
+                to_rev_id,
+            } => {
+                self.miniapp_studio_load_repo_diff(
+                    app_id.clone(),
+                    from_rev_id.clone(),
+                    to_rev_id.clone(),
+                    cx,
+                );
+            }
+            ContentHubEvent::MiniAppStudioRevertRevision {
+                app_id,
+                slug,
+                target_rev_id,
+                expected_parent_rev_id,
+            } => {
+                self.miniapp_studio_revert_revision(
+                    app_id.clone(),
+                    slug.clone(),
+                    target_rev_id.clone(),
+                    expected_parent_rev_id.clone(),
+                    cx,
+                );
+            }
+            ContentHubEvent::MiniAppStudioRevertLocalCheckpoint {
+                app_id,
+                slug,
+                commit_id,
+            } => {
+                self.miniapp_studio_revert_local_checkpoint(
+                    app_id.clone(),
+                    slug.clone(),
+                    commit_id.clone(),
+                    cx,
+                );
+            }
+            ContentHubEvent::MiniAppStudioBumpVersion {
+                app_id,
+                slug,
+                bump,
+                release_notes,
+                channel,
+                expected_parent_rev_id,
+            } => {
+                self.miniapp_studio_bump_version(
+                    app_id.clone(),
+                    slug.clone(),
+                    *bump,
+                    release_notes.clone(),
+                    *channel,
+                    expected_parent_rev_id.clone(),
+                    cx,
+                );
+            }
+            ContentHubEvent::MiniAppStudioPrepareRepoRelease {
+                app_id,
+                slug,
+                fallback_version,
+                channel,
+                source_rev_id,
+            } => {
+                self.miniapp_studio_prepare_repo_release(
+                    app_id.clone(),
+                    slug.clone(),
+                    fallback_version.clone(),
+                    *channel,
+                    source_rev_id.clone(),
+                    cx,
+                );
+            }
+            ContentHubEvent::MiniAppStudioUpdateChannel {
+                app_id,
+                channel,
+                version,
+                reason,
+            } => {
+                self.miniapp_studio_update_channel(
+                    app_id.clone(),
+                    *channel,
+                    version.clone(),
+                    reason.clone(),
+                    cx,
+                );
+            }
+            ContentHubEvent::MiniAppStudioSaveGitHubSettings {
+                app_id,
+                repository_url,
+                allow_remix,
+            } => {
+                self.miniapp_studio_save_github_settings(
+                    app_id.clone(),
+                    repository_url.clone(),
+                    *allow_remix,
+                    cx,
+                );
+            }
+            ContentHubEvent::MiniAppStudioSetupGitHubWorkflow {
+                app_id,
+                slug,
+                repository_url,
+                push,
+            } => {
+                self.miniapp_studio_setup_github_workflow(
+                    app_id.clone(),
+                    slug.clone(),
+                    repository_url.clone(),
+                    *push,
+                    cx,
+                );
+            }
+            ContentHubEvent::MiniAppStudioSyncDeveloperKey { direction } => {
+                self.miniapp_studio_sync_developer_key(direction.clone(), cx);
             }
             ContentHubEvent::MarketplaceConnectPlugin {
                 slug,

@@ -23,6 +23,9 @@ use super::package::{FappVerificationPolicy, verifying_key_from_hex};
 use super::runtime::{HostBridgeDispatcher, HostBridgeRequest};
 use super::sync_store::{AppStorageStore, AppSyncDeltaBatch};
 
+#[path = "mobile_ffi_authoring.rs"]
+mod authoring;
+
 /// Errors exposed cleanly across the UniFFI boundary to Swift / Kotlin hosts.
 #[derive(Debug, Error)]
 pub enum MobileCoreError {
@@ -79,6 +82,9 @@ pub struct FabushiMobileAppCore {
     installer: Arc<FabushiAppInstaller>,
     storage: Arc<AppStorageStore>,
     bridge: Arc<HostBridgeDispatcher>,
+    preview_installer: Arc<FabushiAppInstaller>,
+    preview_storage: Arc<AppStorageStore>,
+    preview_bridge: Arc<HostBridgeDispatcher>,
     policy: RwLock<FappVerificationPolicy>,
 }
 
@@ -109,13 +115,52 @@ impl FabushiMobileAppCore {
             Arc::clone(&storage),
             parsed_platform,
         ));
+        let preview_installer = Arc::new(FabushiAppInstaller::open(root.join("preview_apps"))?);
+        let preview_storage = Arc::new(
+            AppStorageStore::open(
+                root.join("preview_storage.db"),
+                format!("mobile-preview-{}", parsed_platform.as_str()),
+            )
+            .map_err(|e| MobileCoreError::StorageError(e.to_string()))?,
+        );
+        let preview_bridge = Arc::new(HostBridgeDispatcher::new(
+            Arc::clone(&preview_installer),
+            Arc::clone(&preview_storage),
+            parsed_platform,
+        ));
         Ok(Self {
             platform: parsed_platform,
             installer,
             storage,
             bridge,
+            preview_installer,
+            preview_storage,
+            preview_bridge,
             policy: RwLock::new(FappVerificationPolicy::default()),
         })
+    }
+
+    fn resolve_namespace<'a>(&self, app_id: &'a str) -> (bool, &'a str) {
+        if let Some(raw_id) = app_id.strip_prefix(authoring::PREVIEW_APP_ID_PREFIX) {
+            if self.preview_installer.get_installed(raw_id).is_some()
+                || self.installer.get_installed(app_id).is_none()
+            {
+                return (true, raw_id);
+            }
+        }
+        (false, app_id)
+    }
+
+    fn installer_for(&self, is_preview: bool) -> &Arc<FabushiAppInstaller> {
+        if is_preview { &self.preview_installer } else { &self.installer }
+    }
+
+    fn storage_for(&self, is_preview: bool) -> &Arc<AppStorageStore> {
+        if is_preview { &self.preview_storage } else { &self.storage }
+    }
+
+    fn bridge_for(&self, is_preview: bool) -> &Arc<HostBridgeDispatcher> {
+        if is_preview { &self.preview_bridge } else { &self.bridge }
     }
 
     /// Pins a trusted Ed25519 publisher public key (64-char hex) for signature verification.
@@ -138,6 +183,7 @@ impl FabushiMobileAppCore {
     /// Toggles host offline mode reflected in `host.getCapabilities` and `net.fetch`.
     pub fn set_offline_mode(&self, offline: bool) {
         self.bridge.set_offline_mode(offline);
+        self.preview_bridge.set_offline_mode(offline);
     }
 
     /// Verifies a `.fapp` archive in memory and returns JSON [`PackageInspectionReport`].
@@ -164,9 +210,7 @@ impl FabushiMobileAppCore {
             host_api_version: FABUSHI_HOST_API_VERSION.to_string(),
             pin_nav_rail: false,
         };
-        let outcome = self
-            .installer
-            .install_from_bytes(&fapp_bytes, &policy, &options)?;
+        let outcome = self.installer.install_from_bytes(&fapp_bytes, &policy, &options)?;
         serde_json::to_string(&outcome).map_err(|e| MobileCoreError::RuntimeError(e.to_string()))
     }
 
@@ -178,12 +222,13 @@ impl FabushiMobileAppCore {
 
     /// Uninstalls `app_id`, removing A/B slots and optionally purging its SQLite storage & `data/`.
     pub fn uninstall_app(&self, app_id: String, purge_data: bool) -> Result<bool, MobileCoreError> {
+        let (is_preview, resolved_id) = self.resolve_namespace(&app_id);
         if purge_data {
-            self.storage
-                .purge_app_data(&app_id)
+            self.storage_for(is_preview)
+                .purge_app_data(resolved_id)
                 .map_err(|e| MobileCoreError::StorageError(e.to_string()))?;
         }
-        Ok(self.installer.uninstall(&app_id, purge_data)?)
+        Ok(self.installer_for(is_preview).uninstall(resolved_id, purge_data)?)
     }
 
     /// Lists all installed `.fapp` records as a JSON array.
@@ -198,7 +243,10 @@ impl FabushiMobileAppCore {
         app_id: String,
         rel_path: String,
     ) -> Result<MobileAssetPayload, MobileCoreError> {
-        let verified = self.installer.resolve_verified_asset(&app_id, &rel_path)?;
+        let (is_preview, resolved_id) = self.resolve_namespace(&app_id);
+        let verified = self
+            .installer_for(is_preview)
+            .resolve_verified_asset(resolved_id, &rel_path)?;
         Ok(MobileAssetPayload {
             bytes: verified.bytes,
             mime_type: verified.mime_type,
@@ -215,10 +263,11 @@ impl FabushiMobileAppCore {
     ) -> Result<String, MobileCoreError> {
         let mut req: HostBridgeRequest = serde_json::from_str(&request_json)
             .map_err(|e| MobileCoreError::InvalidArgument(format!("invalid RPC JSON: {e}")))?;
+        let (is_preview, resolved_id) = self.resolve_namespace(&app_id);
         // Bind `app_id` authoritatively from the native host container (never trust WebView spoof).
-        req.app_id = app_id;
+        req.app_id = resolved_id.to_string();
 
-        let bridge = Arc::clone(&self.bridge);
+        let bridge = Arc::clone(self.bridge_for(is_preview));
         let resp = block_on_ffi(async move { bridge.dispatch(&req).await })?;
         serde_json::to_string(&resp).map_err(|e| MobileCoreError::RuntimeError(e.to_string()))
     }
@@ -234,10 +283,11 @@ impl FabushiMobileAppCore {
         pay_token: String,
         preferred_rail: Option<String>,
     ) -> Result<String, MobileCoreError> {
-        let app_id = app_id.trim();
-        if !super::manifest::is_valid_app_id(app_id) {
+        let trimmed_id = app_id.trim();
+        let (is_preview, resolved_id) = self.resolve_namespace(trimmed_id);
+        if !super::manifest::is_valid_app_id(resolved_id) {
             return Err(MobileCoreError::InvalidArgument(format!(
-                "invalid app_id `{app_id}`"
+                "invalid app_id `{trimmed_id}`"
             )));
         }
         let method = method.trim();
@@ -252,9 +302,7 @@ impl FabushiMobileAppCore {
         let pay_token = pay_token.trim();
         if pay_token.is_empty()
             || pay_token.len() > 4096
-            || pay_token
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
+            || pay_token.chars().any(|c| c.is_control() || c.is_whitespace())
         {
             return Err(MobileCoreError::InvalidArgument(
                 "pay_token must be a non-empty token without whitespace or control characters"
@@ -280,8 +328,8 @@ impl FabushiMobileAppCore {
             }
             None => None,
         };
-        Ok(self.bridge.approve_once_payment(
-            app_id,
+        Ok(self.bridge_for(is_preview).approve_once_payment(
+            resolved_id,
             method,
             pay_token,
             rail_clean.as_deref(),
@@ -298,10 +346,11 @@ impl FabushiMobileAppCore {
         method: String,
         params_json: String,
     ) -> Result<String, MobileCoreError> {
-        let app_id = app_id.trim();
-        if !super::manifest::is_valid_app_id(app_id) {
+        let trimmed_id = app_id.trim();
+        let (is_preview, resolved_id) = self.resolve_namespace(trimmed_id);
+        if !super::manifest::is_valid_app_id(resolved_id) {
             return Err(MobileCoreError::InvalidArgument(format!(
-                "invalid app_id `{app_id}`"
+                "invalid app_id `{trimmed_id}`"
             )));
         }
         let method = method.trim();
@@ -315,7 +364,7 @@ impl FabushiMobileAppCore {
         }
         let params: Value = serde_json::from_str(&params_json)
             .map_err(|e| MobileCoreError::InvalidArgument(format!("invalid params JSON: {e}")))?;
-        Ok(self.bridge.approve_once_rpc(app_id, method, &params))
+        Ok(self.bridge_for(is_preview).approve_once_rpc(resolved_id, method, &params))
     }
 
     #[cfg(test)]
@@ -325,23 +374,18 @@ impl FabushiMobileAppCore {
 
     /// Loads and returns the verified L1 `MiniAppUiSchema` JSON (`ui/schema.json`) for native SwiftUI/Compose.
     pub fn get_declarative_ui(&self, app_id: String) -> Result<String, MobileCoreError> {
-        let rec = self
-            .installer
-            .get_installed(&app_id)
+        let (is_preview, resolved_id) = self.resolve_namespace(&app_id);
+        let installer = self.installer_for(is_preview);
+        let rec = installer
+            .get_installed(resolved_id)
             .ok_or_else(|| MobileCoreError::AppNotFound(app_id.clone()))?;
-        let schema_path = rec
-            .manifest
-            .entry
-            .ui_schema
-            .as_deref()
-            .unwrap_or("ui/schema.json");
-        let asset = self
-            .installer
-            .resolve_verified_asset(&app_id, schema_path)?;
+        let schema_path = rec.manifest.entry.ui_schema.as_deref().unwrap_or("ui/schema.json");
+        let asset = installer.resolve_verified_asset(resolved_id, schema_path)?;
         let val: Value = serde_json::from_slice(&asset.bytes)
             .map_err(|e| MobileCoreError::IntegrityFailed(format!("invalid ui/schema.json: {e}")))?;
+        let exposed_app_id = if is_preview { &app_id } else { &rec.app_id };
         serde_json::to_string(&json!({
-            "appId": rec.app_id,
+            "appId": exposed_app_id,
             "version": rec.version,
             "sha256": asset.sha256,
             "schema": val,
@@ -355,9 +399,10 @@ impl FabushiMobileAppCore {
         app_id: String,
         since_rev: u64,
     ) -> Result<String, MobileCoreError> {
+        let (is_preview, resolved_id) = self.resolve_namespace(&app_id);
         let batch = self
-            .storage
-            .export_sync_deltas(&app_id, since_rev)
+            .storage_for(is_preview)
+            .export_sync_deltas(resolved_id, since_rev)
             .map_err(|e| MobileCoreError::StorageError(e.to_string()))?;
         serde_json::to_string(&batch).map_err(|e| MobileCoreError::RuntimeError(e.to_string()))
     }
@@ -370,9 +415,10 @@ impl FabushiMobileAppCore {
     ) -> Result<String, MobileCoreError> {
         let batch: AppSyncDeltaBatch = serde_json::from_str(&batch_json)
             .map_err(|e| MobileCoreError::InvalidArgument(format!("invalid sync batch JSON: {e}")))?;
+        let (is_preview, resolved_id) = self.resolve_namespace(&app_id);
         let report = self
-            .storage
-            .merge_sync_deltas(&app_id, &batch)
+            .storage_for(is_preview)
+            .merge_sync_deltas(resolved_id, &batch)
             .map_err(|e| MobileCoreError::StorageError(e.to_string()))?;
         serde_json::to_string(&report).map_err(|e| MobileCoreError::RuntimeError(e.to_string()))
     }
@@ -384,7 +430,10 @@ impl FabushiMobileAppCore {
         reason: String,
     ) -> Result<String, MobileCoreError> {
         let now_ms = Utc::now().timestamp_millis();
-        let decision = self.installer.record_crash(&app_id, &reason, now_ms)?;
+        let (is_preview, resolved_id) = self.resolve_namespace(&app_id);
+        let decision = self
+            .installer_for(is_preview)
+            .record_crash(resolved_id, &reason, now_ms)?;
         serde_json::to_string(&decision).map_err(|e| MobileCoreError::RuntimeError(e.to_string()))
     }
 
@@ -438,24 +487,28 @@ impl FabushiMobileAppCore {
                 .unwrap_or_else(|_| sandbox_root.to_path_buf());
             let mut policy = WebMcpFileResolutionPolicy::for_workspace(&canon_root);
             policy.max_file_bytes = DEFAULT_HEADLESS_MAX_FILE_BYTES;
-            policy.denied_paths = vec![
+            policy.denied_paths = [
+                "apps", "preview_apps", "app_storage.db", "app_storage.db-wal",
+                "app_storage.db-shm", "preview_storage.db", "preview_storage.db-wal",
+                "preview_storage.db-shm", "app_storage.sqlite3", "app_storage.sqlite3-wal",
+                "app_storage.sqlite3-shm",
+            ]
+            .into_iter()
+            .map(|rel| canon_root.join(rel))
+            .chain([
                 self.installer.apps_root().to_path_buf(),
-                canon_root.join("apps"),
-                canon_root.join("app_storage.db"),
-                canon_root.join("app_storage.db-wal"),
-                canon_root.join("app_storage.db-shm"),
-                canon_root.join("app_storage.sqlite3"),
-                canon_root.join("app_storage.sqlite3-wal"),
-                canon_root.join("app_storage.sqlite3-shm"),
-            ];
+                self.preview_installer.apps_root().to_path_buf(),
+            ])
+            .collect();
             let staged = resolve_webmcp_file_arguments_staged(&args_val, &policy)
                 .map_err(MobileCoreError::InvalidArgument)?;
             args_val = staged.sanitized_args;
             staged_files = staged.staged_files;
         }
 
-        let outcome = self.bridge.invoke_headless_request(HeadlessWasmToolRequest {
-            app_id,
+        let (is_preview, resolved_id) = self.resolve_namespace(&app_id);
+        let outcome = self.bridge_for(is_preview).invoke_headless_request(HeadlessWasmToolRequest {
+            app_id: resolved_id.to_string(),
             op: HeadlessWasmOp::AiTool,
             tool_name: trimmed_tool.to_string(),
             args: args_val,
@@ -497,8 +550,70 @@ impl FabushiMobileAppCore {
 
     /// Lists tools exported by an installed `.fapp`'s headless `logic/plugin.wasm`.
     pub fn list_headless_tools(&self, app_id: String) -> Result<String, MobileCoreError> {
-        let outcome = self.bridge.list_headless_tools(&app_id);
+        let (is_preview, resolved_id) = self.resolve_namespace(&app_id);
+        let outcome = self.bridge_for(is_preview).list_headless_tools(resolved_id);
         serde_json::to_string(&outcome).map_err(|e| MobileCoreError::RuntimeError(e.to_string()))
+    }
+
+    /// Installs a `localDev` draft `.fapp` into an isolated preview namespace (`preview.<app_id>`)
+    /// without overwriting production installs or storage.
+    pub fn install_preview_package(&self, fapp_bytes: Vec<u8>) -> Result<String, MobileCoreError> {
+        let policy = self.policy.read().clone();
+        authoring::install_preview_package_impl(
+            &self.preview_installer,
+            &policy,
+            self.platform,
+            fapp_bytes,
+        )
+    }
+
+    /// Deterministically packs and optionally Ed25519-signs a `.fapp` archive from a JSON file map
+    /// `{ path: { text?: string, base64?: string } }` with zero `git` binary dependency.
+    pub fn build_and_sign_fapp_from_tree(
+        &self,
+        files_json: String,
+        signing_key_hex: Option<String>,
+        for_store: bool,
+    ) -> Result<Vec<u8>, MobileCoreError> {
+        authoring::build_and_sign_fapp_from_tree_impl(files_json, signing_key_hex, for_store)
+    }
+
+    /// Computes an offline [`super::repo::MiniAppUpgradeDiffReport`] JSON between two file trees.
+    pub fn compute_tree_diff_json(
+        &self,
+        old_files_json: String,
+        new_files_json: String,
+    ) -> Result<String, MobileCoreError> {
+        authoring::compute_tree_diff_json_impl(old_files_json, new_files_json)
+    }
+
+    /// Bumps SemVer (`patch` | `minor` | `major`) on `manifest_json` and updates `listing.releaseNotes`.
+    pub fn bump_manifest_version_json(
+        &self,
+        manifest_json: String,
+        bump_kind: String,
+        release_notes: Option<String>,
+    ) -> Result<String, MobileCoreError> {
+        authoring::bump_manifest_version_json_impl(manifest_json, bump_kind, release_notes)
+    }
+
+    /// Runs deterministic Stage-1 SAST & package preflight on device and returns JSON `PreflightReport`.
+    pub fn run_preflight_fapp_json(&self, fapp_bytes: Vec<u8>) -> Result<String, MobileCoreError> {
+        let policy = self.policy.read().clone();
+        authoring::run_preflight_fapp_json_impl(&policy, fapp_bytes)
+    }
+
+    /// Generates a fresh CSPRNG Ed25519 developer signing key JSON for Keychain/Keystore & E2EE Vault.
+    pub fn generate_developer_signing_key_json(&self) -> Result<String, MobileCoreError> {
+        authoring::generate_developer_signing_key_json_impl()
+    }
+
+    /// Derives `{ keyId, publicKeyHex }` from a developer Ed25519 signing key seed hex.
+    pub fn derive_developer_public_key_json(
+        &self,
+        signing_key_hex: String,
+    ) -> Result<String, MobileCoreError> {
+        authoring::derive_developer_public_key_json_impl(signing_key_hex)
     }
 }
 

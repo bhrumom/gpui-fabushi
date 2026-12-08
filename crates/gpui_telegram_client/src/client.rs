@@ -2818,4 +2818,186 @@ impl TelegramClient {
             Err(other) => Err(other),
         }
     }
+
+    /// Fetches cloud repository metadata for `app_id` via `GET /api/v1/fabushi/apps/{app_id}/repo`.
+    pub async fn get_fapp_repo(
+        &self,
+        app_id: &str,
+    ) -> Result<gpui_telegram_proto::miniapp_repo_contracts::MiniAppRepoInfoDto> {
+        let tok = self.token();
+        Ok(self.http_client.get_fapp_repo(tok.as_deref(), app_id).await?)
+    }
+
+    /// Lists cloud repository revisions via `GET /api/v1/fabushi/apps/{app_id}/repo/revisions`.
+    pub async fn list_fapp_repo_revisions(
+        &self,
+        app_id: &str,
+    ) -> Result<gpui_telegram_proto::miniapp_repo_contracts::MiniAppRevisionsResponse> {
+        let tok = self.token();
+        Ok(self
+            .http_client
+            .list_fapp_repo_revisions(tok.as_deref(), app_id)
+            .await?)
+    }
+
+    /// Fetches cloud repository file tree and contents via `GET /api/v1/fabushi/apps/{app_id}/repo/tree`.
+    pub async fn get_fapp_repo_tree(
+        &self,
+        app_id: &str,
+        rev_id: Option<&str>,
+    ) -> Result<gpui_telegram_proto::miniapp_repo_contracts::MiniAppTreeResponse> {
+        let tok = self.token();
+        Ok(self
+            .http_client
+            .get_fapp_repo_tree(tok.as_deref(), app_id, rev_id)
+            .await?)
+    }
+
+    /// Computes cloud repository diff between revisions via `GET /api/v1/fabushi/apps/{app_id}/repo/diff`.
+    pub async fn get_fapp_repo_diff(
+        &self,
+        app_id: &str,
+        from_rev_id: Option<&str>,
+        to_rev_id: Option<&str>,
+    ) -> Result<gpui_telegram_proto::miniapp_repo_contracts::MiniAppDiffResponse> {
+        let tok = self.token();
+        Ok(self
+            .http_client
+            .get_fapp_repo_diff(tok.as_deref(), app_id, from_rev_id, to_rev_id)
+            .await?)
+    }
+
+    /// Commits file upserts/deletes via `POST /api/v1/fabushi/apps/{app_id}/repo/commits`.
+    pub async fn commit_fapp_repo(
+        &self,
+        app_id: &str,
+        req: &gpui_telegram_proto::miniapp_repo_contracts::MiniAppCommitRequest,
+    ) -> Result<gpui_telegram_proto::miniapp_repo_contracts::MiniAppCommitResponse> {
+        let token = self.require_token()?;
+        Ok(self
+            .http_client
+            .commit_fapp_repo(&token, app_id, req)
+            .await?)
+    }
+
+    /// Non-destructively reverts a cloud repository via `POST /api/v1/fabushi/apps/{app_id}/repo/revert`.
+    pub async fn revert_fapp_repo(
+        &self,
+        app_id: &str,
+        req: &gpui_telegram_proto::miniapp_repo_contracts::MiniAppRevertRequest,
+    ) -> Result<gpui_telegram_proto::miniapp_repo_contracts::MiniAppCommitResponse> {
+        let token = self.require_token()?;
+        Ok(self
+            .http_client
+            .revert_fapp_repo(&token, app_id, req)
+            .await?)
+    }
+
+    /// Bumps SemVer version & release notes via `POST /api/v1/fabushi/apps/{app_id}/repo/bump-version`.
+    pub async fn bump_fapp_repo_version(
+        &self,
+        app_id: &str,
+        req: &gpui_telegram_proto::miniapp_repo_contracts::MiniAppBumpVersionRequest,
+    ) -> Result<gpui_telegram_proto::miniapp_repo_contracts::MiniAppBumpVersionResponse> {
+        let token = self.require_token()?;
+        Ok(self
+            .http_client
+            .bump_fapp_repo_version(&token, app_id, req)
+            .await?)
+    }
+
+    /// Runs server-side Stage-1 preflight & upgrade diff via `POST /api/v1/fabushi/apps/{app_id}/repo/preflight`.
+    pub async fn preflight_fapp_repo(
+        &self,
+        app_id: &str,
+        rev_id: Option<&str>,
+    ) -> Result<gpui_telegram_proto::miniapp_repo_contracts::MiniAppRepoPreflightResponse> {
+        let token = self.require_token()?;
+        Ok(self
+            .http_client
+            .preflight_fapp_repo(&token, app_id, rev_id)
+            .await?)
+    }
+
+    /// Downloads an on-the-fly `localDev` `.fapp` preview archive via
+    /// `GET /api/v1/fabushi/apps/{app_id}/repo/preview.fapp`.
+    pub async fn download_fapp_repo_preview(
+        &self,
+        app_id: &str,
+        rev_id: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let token = self.require_token()?;
+        Ok(self
+            .http_client
+            .download_fapp_repo_preview(&token, app_id, rev_id)
+            .await?)
+    }
+
+    /// Updates `stable` or `beta` channel pointer (or performs instant rollback) via
+    /// `PUT /api/v1/fabushi/apps/{app_id}/channels`.
+    pub async fn update_fapp_channel(
+        &self,
+        app_id: &str,
+        req: &gpui_telegram_proto::miniapp_repo_contracts::MiniAppChannelUpdateRequest,
+    ) -> Result<gpui_telegram_proto::miniapp_repo_contracts::MiniAppChannelUpdateResponse> {
+        let token = self.require_token()?;
+        Ok(self
+            .http_client
+            .update_fapp_channel(&token, app_id, req)
+            .await?)
+    }
+
+    /// Links GitHub repository URL and/or `allowRemix` setting via
+    /// `PUT /api/v1/fabushi/apps/{app_id}/repo/github`.
+    pub async fn update_fapp_github_settings(
+        &self,
+        app_id: &str,
+        req: &gpui_telegram_proto::miniapp_repo_contracts::MiniAppGitHubLinkRequest,
+    ) -> Result<gpui_telegram_proto::miniapp_repo_contracts::MiniAppRepoInfoDto> {
+        let token = self.require_token()?;
+        Ok(self
+            .http_client
+            .update_fapp_github_settings(&token, app_id, req)
+            .await?)
+    }
+
+    /// Forks/remixes a store MiniApp via `POST /api/v1/fabushi/apps/{app_id}/fork`.
+    pub async fn fork_fapp_app(
+        &self,
+        app_id: &str,
+        req: &gpui_telegram_proto::miniapp_repo_contracts::MiniAppForkRequest,
+    ) -> Result<gpui_telegram_proto::miniapp_repo_contracts::MiniAppForkResponse> {
+        let token = self.require_token()?;
+        Ok(self.http_client.fork_fapp_app(&token, app_id, req).await?)
+    }
+
+    /// Client-side E2EE backups a developer Ed25519 signing key record into `UserVault`
+    /// (`developer_keys/fabushi_miniapp_ed25519_v1`).
+    pub async fn backup_developer_signing_key_to_vault(
+        &self,
+        user_id: u64,
+        vault_root_key: &[u8; 32],
+        payload: &gpui_telegram_proto::miniapp_repo_contracts::DeveloperKeyVaultPayloadDto,
+    ) -> Result<UpsertUserVaultItemResponse> {
+        let token = self.require_token()?;
+        Ok(self
+            .http_client
+            .backup_developer_signing_key_to_vault(&token, user_id, vault_root_key, payload)
+            .await?)
+    }
+
+    /// Pulls and E2EE-decrypts the developer Ed25519 signing key record from `UserVault`
+    /// (`developer_keys/fabushi_miniapp_ed25519_v1`).
+    pub async fn restore_developer_signing_key_from_vault(
+        &self,
+        user_id: u64,
+        vault_root_key: &[u8; 32],
+    ) -> Result<Option<gpui_telegram_proto::miniapp_repo_contracts::DeveloperKeyVaultPayloadDto>>
+    {
+        let token = self.require_token()?;
+        Ok(self
+            .http_client
+            .restore_developer_signing_key_from_vault(&token, user_id, vault_root_key)
+            .await?)
+    }
 }

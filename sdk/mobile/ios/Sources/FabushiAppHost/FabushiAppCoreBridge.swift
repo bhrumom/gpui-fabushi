@@ -214,6 +214,13 @@ public protocol FabushiMobileAppCoreProtocol: Sendable {
     func exportSyncDeltas(appId: String, sinceRev: UInt64) throws -> String
     func mergeSyncDeltas(appId: String, batchJson: String) throws -> String
     func recordAppCrash(appId: String, reason: String) throws -> String
+    func installPreviewPackage(fappBytes: Data) throws -> String
+    func buildAndSignFappFromTree(filesJson: String, signingKeyHex: String?, forStore: Bool) throws -> Data
+    func computeTreeDiffJson(oldFilesJson: String, newFilesJson: String) throws -> String
+    func bumpManifestVersionJson(manifestJson: String, bumpKind: String, releaseNotes: String?) throws -> String
+    func runPreflightFappJson(fappBytes: Data) throws -> String
+    func generateDeveloperSigningKeyJson() throws -> String
+    func deriveDeveloperPublicKeyJson(signingKeyHex: String) throws -> String
 }
 
 // MARK: - Production UniFFI Adapter (Fail-Closed when XCFramework is unlinked)
@@ -370,6 +377,91 @@ public final class FabushiUniFFIAppCoreAdapter: FabushiMobileAppCoreProtocol, @u
         #endif
     }
 
+    public func installPreviewPackage(fappBytes: Data) throws -> String {
+        #if canImport(FabushiAppCoreFFI)
+        do { return try core.installPreviewPackage(fappBytes: fappBytes) }
+        catch { throw Self.mapFfiError(error) }
+        #else
+        throw FabushiAppCoreError.ffiNotLinked
+        #endif
+    }
+
+    public func buildAndSignFappFromTree(
+        filesJson: String,
+        signingKeyHex: String?,
+        forStore: Bool
+    ) throws -> Data {
+        #if canImport(FabushiAppCoreFFI)
+        do {
+            return try core.buildAndSignFappFromTree(
+                filesJson: filesJson,
+                signingKeyHex: signingKeyHex,
+                forStore: forStore
+            )
+        } catch {
+            throw Self.mapFfiError(error)
+        }
+        #else
+        throw FabushiAppCoreError.ffiNotLinked
+        #endif
+    }
+
+    public func computeTreeDiffJson(oldFilesJson: String, newFilesJson: String) throws -> String {
+        #if canImport(FabushiAppCoreFFI)
+        do { return try core.computeTreeDiffJson(oldFilesJson: oldFilesJson, newFilesJson: newFilesJson) }
+        catch { throw Self.mapFfiError(error) }
+        #else
+        throw FabushiAppCoreError.ffiNotLinked
+        #endif
+    }
+
+    public func bumpManifestVersionJson(
+        manifestJson: String,
+        bumpKind: String,
+        releaseNotes: String?
+    ) throws -> String {
+        #if canImport(FabushiAppCoreFFI)
+        do {
+            return try core.bumpManifestVersionJson(
+                manifestJson: manifestJson,
+                bumpKind: bumpKind,
+                releaseNotes: releaseNotes
+            )
+        } catch {
+            throw Self.mapFfiError(error)
+        }
+        #else
+        throw FabushiAppCoreError.ffiNotLinked
+        #endif
+    }
+
+    public func runPreflightFappJson(fappBytes: Data) throws -> String {
+        #if canImport(FabushiAppCoreFFI)
+        do { return try core.runPreflightFappJson(fappBytes: fappBytes) }
+        catch { throw Self.mapFfiError(error) }
+        #else
+        throw FabushiAppCoreError.ffiNotLinked
+        #endif
+    }
+
+    public func generateDeveloperSigningKeyJson() throws -> String {
+        #if canImport(FabushiAppCoreFFI)
+        do { return try core.generateDeveloperSigningKeyJson() }
+        catch { throw Self.mapFfiError(error) }
+        #else
+        throw FabushiAppCoreError.ffiNotLinked
+        #endif
+    }
+
+    public func deriveDeveloperPublicKeyJson(signingKeyHex: String) throws -> String {
+        #if canImport(FabushiAppCoreFFI)
+        do { return try core.deriveDeveloperPublicKeyJson(signingKeyHex: signingKeyHex) }
+        catch { throw Self.mapFfiError(error) }
+        #else
+        throw FabushiAppCoreError.ffiNotLinked
+        #endif
+    }
+
     #if canImport(FabushiAppCoreFFI)
     private static func mapFfiError(_ error: Error) -> FabushiAppCoreError {
         guard let ffiErr = error as? MobileCoreError else {
@@ -404,9 +496,11 @@ public final class FabushiUniFFIAppCoreAdapter: FabushiMobileAppCoreProtocol, @u
 @MainActor
 public final class FabushiAppHostController: ObservableObject {
     public let core: any FabushiMobileAppCoreProtocol
+    public let studio: FabushiMiniAppStudioClient
 
     @Published public private(set) var installedApps: [FabushiInstalledAppRecord] = []
     @Published public var pendingPermissionDiff: FabushiPermissionDiffReport?
+    @Published public private(set) var activePreviewApp: FabushiPreviewInstallResult?
     @Published public private(set) var activeTakeoverAgent: String?
     @Published public private(set) var quarantinedAppIds: Set<String> = []
     @Published public var lastToastMessage: String?
@@ -417,6 +511,7 @@ public final class FabushiAppHostController: ObservableObject {
 
     public init(core: any FabushiMobileAppCoreProtocol) {
         self.core = core
+        self.studio = FabushiMiniAppStudioClient(core: core)
     }
 
     public func refreshInstalledApps() {
@@ -470,6 +565,25 @@ public final class FabushiAppHostController: ObservableObject {
     public func cancelPendingUpgrade() {
         self.pendingPackageBytes = nil
         self.pendingPermissionDiff = nil
+    }
+
+    @discardableResult
+    public func installPreview(fappBytes: Data) -> FabushiPreviewInstallResult? {
+        do {
+            let preview = try studio.installPreview(fappBytes: fappBytes)
+            self.activePreviewApp = preview
+            self.lastErrorMessage = nil
+            return preview
+        } catch {
+            self.lastErrorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func clearActivePreview(purgeData: Bool = true) {
+        guard let current = activePreviewApp else { return }
+        _ = try? core.uninstallApp(appId: current.appId, purgeData: purgeData)
+        self.activePreviewApp = nil
     }
 
     public func rollback(appId: String) {

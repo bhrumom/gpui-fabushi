@@ -368,6 +368,7 @@ impl AppState {
             Arc::clone(&self.mcp_registry),
         )?;
         engine.share_user_providers_from(&self.fabushi_core());
+        crate::routes::hermes::ensure_cloud_miniapp_studio_bridge_if_absent(self, &engine, user_id);
         Ok(engine)
     }
 
@@ -1640,6 +1641,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .merge(routes::community::router())
         .merge(routes::fabushi_harness_router())
         .merge(routes::fapp_apps::router())
+        .merge(routes::fapp_repo::router())
         .merge(routes::miniapp_auth::router())
         .merge(routes::miniapp_payments::router())
         .merge(routes::extension_sign_in::router())

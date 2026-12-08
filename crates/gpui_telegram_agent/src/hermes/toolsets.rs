@@ -4011,6 +4011,13 @@ fn prompt_mentions_miniapp_studio(prompt: &str, lower: &str) -> bool {
         "开发小程序",
         "创建小程序",
         "做个小程序",
+        "小程序版本",
+        "应用版本",
+        "回滚版本",
+        "版本回退",
+        "升版",
+        "发布通道",
+        "二创",
     ];
     if CN_KEYWORDS.iter().any(|kw| prompt.contains(kw)) {
         return true;
@@ -4027,6 +4034,11 @@ fn prompt_mentions_miniapp_studio(prompt: &str, lower: &str) -> bool {
         "submit app",
         "web app store",
         "hostedurl",
+        "fork app",
+        "remix app",
+        "release channel",
+        "miniapp repo",
+        "fabushi-publish",
     ];
     EN_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
@@ -4193,10 +4205,22 @@ pub fn build_progressive_tool_catalog(
                     "website",
                     "url",
                     "fapp",
+                    "repo",
+                    "version",
+                    "diff",
+                    "checkpoint",
+                    "rollback",
+                    "channel",
+                    "fork",
+                    "remix",
+                    "github",
                     "上架",
                     "小程序",
                     "商店",
                     "审核",
+                    "版本",
+                    "回滚",
+                    "二创",
                 ]
                 .into_iter()
                 .map(ToString::to_string),

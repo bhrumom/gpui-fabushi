@@ -256,6 +256,9 @@ fn build_valid_fapp_submission_request(
         preflight_report: to_proto_preflight(&analysis.report),
         review_attestation: to_proto_attestation(&att),
         source_track: AppSourceTrack::BotCoCreated,
+        source_rev_id: None,
+        channel: None,
+        upgrade_diff_summary: None,
     };
     (req, bytes, sk)
 }
@@ -346,6 +349,9 @@ fn build_hosted_submission_request(
         preflight_report: to_proto_preflight(&analysis.report),
         review_attestation: to_proto_attestation(&att),
         source_track: AppSourceTrack::ThirdPartyUrl,
+        source_rev_id: None,
+        channel: None,
+        upgrade_diff_summary: None,
     }
 }
 
@@ -900,6 +906,9 @@ async fn fapp_submission_rejects_forged_tampered_expired_low_score_wrong_rubric_
         preflight_report: to_proto_preflight(&fake_passed_report),
         review_attestation: to_proto_attestation(&evil_att),
         source_track: AppSourceTrack::SdkUploaded,
+        source_rev_id: None,
+        channel: None,
+        upgrade_diff_summary: None,
     };
     let (st_evil, _, evil_body) = send_json(
         &app,
@@ -956,6 +965,9 @@ async fn fapp_submission_enforces_namespace_trust_tier_and_high_risk_pending_adm
         preflight_report: to_proto_preflight(&reserved_report),
         review_attestation: to_proto_attestation(&reserved_att),
         source_track: AppSourceTrack::SdkUploaded,
+        source_rev_id: None,
+        channel: None,
+        upgrade_diff_summary: None,
     };
     let (st, _, body) = send_json(
         &app,

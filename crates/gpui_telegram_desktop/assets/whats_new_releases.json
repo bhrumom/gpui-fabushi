@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.22.0",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.22.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新推出跨平台小程序仓库与版本管理体系（MiniApp Repo & Versioning）：在 Layer-1 内核（`fabushi_harness::apps`）与服务端 SQLite Migration v61 新增内容寻址云端修订树、乐观并发锁（`409 Conflict` 防覆盖）、逐行 Unified Diff 与权限差分分析、非破坏性一键回退及沙盒热预览包（`/api/v1/fabushi/apps/{app_id}/repo/*`），同时在桌面端与 CLI 自动联动本地真 Git Checkpoint 与发布 Tag。",
+            "新增语义化版本自动升版（`patch` / `minor` / `major`）、`stable` / `beta` 双发布通道与零重审瞬时回滚：已发布版本字节级不可变，作者可通过 `PUT /api/v1/fabushi/apps/{app_id}/channels` 在毫秒级将 `stable` 通道切回任意已过审旧版本且消耗零 AI 配额；升级与回滚均自动校验 Permission Diff Gate，并支持基于 Diff 的增量 Stage-2 AI 复审以节省用户 Token 配额。",
+            "新增端到端加密开发者签名密钥跨端同步（`UserVault` `developer_keys` / `fabushi_miniapp_ed25519_v1`，服务端零明文、严格 fail-closed 密钥库）、GitHub 仓库绑定与 Actions 一键自动化发布工作流模板，以及社区开源小程序一键 Remix / Fork 二创与血统溯源（`forkedFrom`）。",
+            "全端统一创作闭环：桌面端新增集成版本树/Diff/通道回滚/GitHub 同步/Remix 的 `MiniAppRepoPanel`；Fabushi Agent 新增 7 个小程序仓库管理与增量审查工具；CLI 新增 `fabushi app pull/push/history/diff/revert/bump/channel/fork/github-init/key-sync` 全套子命令（零 Desktop 依赖）；移动端新增 UniFFI 7 个版本与 Diff 接口及 SwiftUI / Jetpack Compose 创作者视图；同步配套 Chrome MV3 扩展 `v0.3.0` 在线小程序代码编辑与沙盒热预览工作台。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "升级 `.fapp` 打包与预检管道：`FappPackageBuilder` 自动排除 `.git/`、`node_modules/`、`target/`、`__pycache__/`、`.DS_Store` 等构建垃圾与敏感元数据，并对恶意注入 `.git/` 或私钥文件的归档在预检和验证阶段严格 Fail-Closed 拦截。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced the Cross-Platform MiniApp Repository & Versioning ecosystem: added content-addressed cloud revision trees in Layer-1 (`fabushi_harness::apps`) and Server SQLite Migration v61 with optimistic concurrency locking (`409 Conflict`), line-by-line unified diff & permission-diff analysis, non-destructive one-click revert, and sandboxed preview `.fapp` generation (`/api/v1/fabushi/apps/{app_id}/repo/*`), paired with real local Git checkpoints and release tags on Desktop & CLI.",
+            "Added SemVer auto-bump (`patch` / `minor` / `major`), `stable` / `beta` release channels, and instant zero-re-review rollback: published package bytes remain strictly immutable while authors can switch `stable` back to any previously reviewed version in milliseconds via `PUT /api/v1/fabushi/apps/{app_id}/channels` at zero AI quota cost, backed by consumer Permission Diff Gates and diff-aware Stage-2 AI upgrade review.",
+            "Added E2EE cross-device developer Ed25519 signing key sync via `UserVault` (`developer_keys` / `fabushi_miniapp_ed25519_v1`, zero plaintext on server, fail-closed keyring), GitHub repository linking with copy-ready GitHub Actions CI/CD publish workflows, and one-click community Remix / Fork with preserved lineage attribution (`forkedFrom`).",
+            "Unified authoring across every Fabushi surface: Desktop `MiniAppRepoPanel` & upgraded Publish modal, 7 new Fabushi Agent repo & diff-review tools, zero-Desktop CLI commands (`fabushi app pull/push/history/diff/revert/bump/channel/fork/github-init/key-sync`), 7 new Mobile UniFFI authoring exports with iOS SwiftUI & Android Jetpack Compose sheets, and companion Chrome MV3 Extension `v0.3.0` online MiniApp Repo Studio with sandboxed live revision preview."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Hardened `.fapp` packaging and Stage-1 preflight: `FappPackageBuilder` automatically excludes `.git/`, `node_modules/`, `target/`, `__pycache__/`, and `.DS_Store`, while verification and preflight fail closed on archives smuggling `.git/` or private key material."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.21.0",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.21.0",

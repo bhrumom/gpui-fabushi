@@ -14,6 +14,7 @@ pub mod marketplace_state;
 pub mod marketplace_view;
 pub mod marketplace_wizard_modal;
 pub mod miniapp_publish_modal;
+pub mod miniapp_repo_panel;
 pub mod music_player_bar;
 pub mod music_view;
 pub mod publish_review_modal;
@@ -57,6 +58,10 @@ pub use miniapp_publish_modal::{
     LocalStudioProjectEntry, MiniAppPublishField, MiniAppPublishModalState, MiniAppStudioTab,
     build_bot_fix_prompt_for_draft, default_bot_cocreate_prompt, render_miniapp_publish_modal_body,
     scan_local_miniapp_studio_projects,
+};
+pub use miniapp_repo_panel::{
+    MiniAppRepoPanelState, MiniAppRepoSubTab, build_bot_iterate_prompt, build_bot_remix_prompt,
+    derive_fork_slug,
 };
 pub use music_player_bar::{build_music_track_entries_from_creation, synthesize_entry_from_track};
 pub use publish_review_modal::{
@@ -246,6 +251,12 @@ pub enum ContentHubEvent {
         app_id: String,
         name: String,
     },
+    ForkStoreMiniAppWithBot {
+        app_id: String,
+        slug: String,
+        name: String,
+        version: String,
+    },
     OpenMiniAppPublishStudio {
         initial_tab: MiniAppStudioTab,
     },
@@ -282,6 +293,75 @@ pub enum ContentHubEvent {
     MiniAppStudioCopyText {
         text: String,
         label: String,
+    },
+    MiniAppStudioContinueWithBot {
+        app_id: String,
+        slug: String,
+        name: String,
+        version: String,
+        distribution_kind: gpui_telegram_proto::miniapp_package_contracts::AppDistributionKind,
+        head_rev_id: Option<String>,
+    },
+    MiniAppStudioLoadRepoPanel {
+        app_id: String,
+        slug: String,
+    },
+    MiniAppStudioPullRepoToLocal {
+        app_id: String,
+        slug: String,
+        fallback_version: Option<String>,
+        rev_id: Option<String>,
+    },
+    MiniAppStudioLoadRepoDiff {
+        app_id: String,
+        from_rev_id: Option<String>,
+        to_rev_id: String,
+    },
+    MiniAppStudioRevertRevision {
+        app_id: String,
+        slug: String,
+        target_rev_id: String,
+        expected_parent_rev_id: Option<String>,
+    },
+    MiniAppStudioRevertLocalCheckpoint {
+        app_id: String,
+        slug: String,
+        commit_id: String,
+    },
+    MiniAppStudioBumpVersion {
+        app_id: String,
+        slug: String,
+        bump: gpui_telegram_proto::miniapp_repo_contracts::SemVerBumpKind,
+        release_notes: Option<String>,
+        channel: gpui_telegram_proto::miniapp_repo_contracts::MiniAppReleaseChannel,
+        expected_parent_rev_id: Option<String>,
+    },
+    MiniAppStudioPrepareRepoRelease {
+        app_id: String,
+        slug: String,
+        fallback_version: Option<String>,
+        channel: gpui_telegram_proto::miniapp_repo_contracts::MiniAppReleaseChannel,
+        source_rev_id: Option<String>,
+    },
+    MiniAppStudioUpdateChannel {
+        app_id: String,
+        channel: gpui_telegram_proto::miniapp_repo_contracts::MiniAppReleaseChannel,
+        version: String,
+        reason: Option<String>,
+    },
+    MiniAppStudioSaveGitHubSettings {
+        app_id: String,
+        repository_url: Option<String>,
+        allow_remix: bool,
+    },
+    MiniAppStudioSetupGitHubWorkflow {
+        app_id: String,
+        slug: String,
+        repository_url: Option<String>,
+        push: bool,
+    },
+    MiniAppStudioSyncDeveloperKey {
+        direction: String,
     },
     MarketplaceConnectPlugin {
         slug: String,

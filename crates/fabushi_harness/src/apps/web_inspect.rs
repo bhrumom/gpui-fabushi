@@ -548,6 +548,9 @@ pub fn build_hosted_web_manifest_from_metadata(
             ),
             source_track: AppSourceTrack::ThirdPartyUrl,
             review_badge: None,
+            repository_url: None,
+            allow_remix: false,
+            forked_from: None,
         }),
     };
 

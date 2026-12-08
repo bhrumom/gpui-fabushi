@@ -108,7 +108,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     let _ = writeln!(out, "  daemon status|start|stop|install-service");
     let _ = writeln!(
         out,
-        "  app open|permissions|init|pack|sign|verify|install|list|info|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish"
+        "  app open|permissions|init|pack|sign|verify|install|list|info|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish|pull|push|history|diff|revert|bump|channel|fork|github-init|key-sync"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "AUTH & ACCOUNT:");
@@ -406,6 +406,28 @@ DUAL-TRACK APP STORE PUBLISHING (Website URL & `.fapp`):\n\
       Unpublish one of your App Store MiniApps.\n\
   republish <APP_ID> [--server-url URL] [--token TOKEN] [--json]\n\
       Republish a previously unpublished App Store MiniApp.\n\
+\n\
+MINIAPP REPOSITORY, VERSIONING, CHANNELS, GITHUB & REMIX:\n\
+  pull <APP_ID> [--dir DIR] [--rev REV_ID]\n\
+      Pull a cloud revision tree (or latest store .fapp) into a local Git workspace.\n\
+  push <DIR> [-m MESSAGE] [--app-id APP_ID]\n\
+      Commit local MiniApp directory to cloud repo and record a local Git checkpoint.\n\
+  history <APP_ID> [--local DIR] [--limit N]\n\
+      List cloud revision history or local Git checkpoints (offline with --local).\n\
+  diff <APP_ID> [--from REV] [--to REV]\n\
+      Show file diffs, permission diff, and suggested release notes between revisions.\n\
+  revert <APP_ID> <REV_ID> [-m MESSAGE] [--local DIR]\n\
+      Non-destructively revert a cloud repository (or local Git workspace) to a prior revision.\n\
+  bump <DIR> --patch|--minor|--major [--version SEMVER] [--notes TEXT] [--tag]\n\
+      Bump SemVer & release notes in manifest.json and create a local Git checkpoint.\n\
+  channel <APP_ID> --channel stable|beta --version VER [--reason TEXT]\n\
+      Promote a published version or perform instant zero-re-review rollback on stable/beta.\n\
+  fork <APP_ID> --slug NEW_SLUG [--name NAME] [--pull-dir DIR]\n\
+      Fork/remix an allowRemix MiniApp and optionally pull it into a local Git workspace.\n\
+  github-init <DIR> [--repo HTTPS_URL] [--allow-remix] [--push]\n\
+      Write .github/workflows/fabushi-publish.yml, link GitHub/remix metadata, and optionally push.\n\
+  key-sync [--direction push|pull] [--vault-key HEX|FILE] [--data-dir DIR]\n\
+      End-to-end encrypted sync of your developer Ed25519 signing key via UserVault.\n\
 \n\
 DESKTOP & LOCAL `.fapp` LIFECYCLE:\n\
   open | permissions\n\

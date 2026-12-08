@@ -116,6 +116,23 @@ pub(crate) fn resolve_hermes_for_bot(state: &AppState, bot_id: Option<u64>) -> A
     state.fabushi_core()
 }
 
+pub(crate) fn ensure_cloud_miniapp_studio_bridge_if_absent(
+    state: &AppState,
+    engine: &Arc<HermesEngine>,
+    user_id: UserId,
+) {
+    if engine.miniapp_studio_bridge().is_some() {
+        return;
+    }
+    let providers = engine.resolve_providers(Some(&user_id.0.to_string()));
+    let bridge = Arc::new(
+        crate::cloud_miniapp_studio_bridge::CloudMiniAppStudioBridge::from_app_state(
+            state, user_id, providers,
+        ),
+    );
+    engine.set_miniapp_studio_bridge(bridge);
+}
+
 pub(crate) fn resolve_hermes_for_user_scope(
     state: &AppState,
     user_id: UserId,
@@ -123,7 +140,15 @@ pub(crate) fn resolve_hermes_for_user_scope(
 ) -> Result<Arc<HermesEngine>, Response> {
     if let Some(bid) = bot_id {
         caller_owns_bot_or_admin(state, user_id, bid)?;
-        return Ok(resolve_hermes_for_bot(state, Some(bid)));
+        let engine = resolve_hermes_for_bot(state, Some(bid));
+        let owner_is_caller = state
+            .fabushi_bots
+            .get_by_user_id(bid as i64)
+            .is_some_and(|inst| inst.settings().owner_user_id == user_id.0 as i64);
+        if owner_is_caller {
+            ensure_cloud_miniapp_studio_bridge_if_absent(state, &engine, user_id);
+        }
+        return Ok(engine);
     }
     state.try_harness_agent_for_user(user_id)
 }
@@ -3106,6 +3131,15 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
     let is_group_chat = chat_rec
         .as_ref()
         .is_some_and(|c| matches!(c.chat_type, 1 | 2));
+    if !is_group_chat {
+        let sender_owns_private_bot = bot_inst.as_ref().is_some_and(|inst| {
+            let owner = inst.settings().owner_user_id;
+            owner > 0 && owner == params.sender_id.0 as i64
+        });
+        if sender_owns_private_bot {
+            ensure_cloud_miniapp_studio_bridge_if_absent(state, &target_engine, params.sender_id);
+        }
+    }
     let agent_label = bot_inst
         .as_ref()
         .map(|i| i.agent_id.clone())

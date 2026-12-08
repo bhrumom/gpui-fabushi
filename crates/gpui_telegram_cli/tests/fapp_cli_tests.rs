@@ -676,6 +676,12 @@ async fn cli_publish_preflight_consent_review_and_store_management_e2e() {
                             install_count: 42,
                             created_at: "2026-12-07T02:00:00Z".to_string(),
                             updated_at: "2026-12-07T03:00:00Z".to_string(),
+                            active_stable_version: Some("1.0.0".to_string()),
+                            active_beta_version: None,
+                            head_rev_id: None,
+                            repository_url: None,
+                            allow_remix: false,
+                            versions: vec!["1.0.0".to_string()],
                         },
                     ],
                 })
@@ -1126,4 +1132,665 @@ fn cli_headless_app_tools_and_call_with_streaming_large_file_and_requires_ui() {
         !secret_out.status.success(),
         "secret .env file must be blocked fail-closed"
     );
+}
+
+#[test]
+fn cli_local_bump_github_init_and_history_local_flows() {
+    let tmp = TempDir::new().expect("tempdir");
+    let app_dir = tmp.path().join("lotus-timer");
+
+    // 1. `app init` creates scaffold + initializes local Git repo
+    let init = parse_ok_data(&run_cli(&[
+        "app",
+        "init",
+        app_dir.to_str().unwrap(),
+        "--id",
+        "community.demo.lotus-timer",
+        "--slug",
+        "lotus-timer",
+        "--name",
+        "Lotus Timer",
+        "--version",
+        "1.0.0",
+    ]));
+    assert_eq!(init["initialized"], true);
+    assert_eq!(init["version"], "1.0.0");
+
+    // 2. `app bump --minor --notes` bumps 1.0.0 -> 1.1.0, updates manifest.json, creates git checkpoint
+    let bumped = parse_ok_data(&run_cli(&[
+        "app",
+        "bump",
+        app_dir.to_str().unwrap(),
+        "--minor",
+        "--notes",
+        "Add meditation chime",
+        "--json",
+    ]));
+    assert_eq!(bumped["bumped"], true);
+    assert_eq!(bumped["previousVersion"], "1.0.0");
+    assert_eq!(bumped["newVersion"], "1.1.0");
+    assert_eq!(bumped["releaseNotes"], "Add meditation chime");
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(app_dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["version"], "1.1.0");
+    assert_eq!(manifest["listing"]["releaseNotes"], "Add meditation chime");
+
+    // 3. `app bump --version 2.0.0` sets explicit SemVer cleanly (not confused with CLI --version!)
+    let bumped_explicit = parse_ok_data(&run_cli(&[
+        "app",
+        "bump",
+        app_dir.to_str().unwrap(),
+        "--version",
+        "2.0.0",
+        "--json",
+    ]));
+    assert_eq!(bumped_explicit["previousVersion"], "1.1.0");
+    assert_eq!(bumped_explicit["newVersion"], "2.0.0");
+
+    // 4. `app github-init` writes `.github/workflows/fabushi-publish.yml` and updates manifest listing
+    let gh = parse_ok_data(&run_cli(&[
+        "app",
+        "github-init",
+        app_dir.to_str().unwrap(),
+        "--repo",
+        "https://github.com/alice/lotus-timer",
+        "--allow-remix",
+        "--json",
+    ]));
+    assert_eq!(gh["initialized"], true);
+    assert_eq!(gh["allowRemix"], true);
+    assert_eq!(gh["repositoryUrl"], "https://github.com/alice/lotus-timer");
+    let wf_path = app_dir.join(".github/workflows/fabushi-publish.yml");
+    assert!(wf_path.is_file(), "expected workflow YAML at {}", wf_path.display());
+    let wf_yaml = fs::read_to_string(&wf_path).unwrap();
+    assert!(wf_yaml.contains("fabushi app preflight ."));
+    assert!(wf_yaml.contains("fabushi app publish ."));
+    let manifest_after_gh: Value =
+        serde_json::from_str(&fs::read_to_string(app_dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(
+        manifest_after_gh["listing"]["repositoryUrl"],
+        "https://github.com/alice/lotus-timer"
+    );
+    assert_eq!(manifest_after_gh["listing"]["allowRemix"], true);
+
+    // 5. `app github-init` rejects non-GitHub / private SSRF URL fail-closed
+    let bad_gh = run_cli(&[
+        "app",
+        "github-init",
+        app_dir.to_str().unwrap(),
+        "--repo",
+        "http://127.0.0.1:8080/evil/repo",
+    ]);
+    assert!(
+        !bad_gh.status.success(),
+        "SSRF/non-HTTPS repo URL must fail closed"
+    );
+
+    // 6. `app history --local <DIR>` works offline and lists all local Git checkpoints
+    let hist = parse_ok_data(&run_cli(&[
+        "app",
+        "history",
+        "community.demo.lotus-timer",
+        "--local",
+        app_dir.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(hist["mode"], "local");
+    assert_eq!(hist["appId"], "community.demo.lotus-timer");
+    let count = hist["count"].as_u64().unwrap_or(0);
+    assert!(
+        count >= 3,
+        "expected >= 3 local git checkpoints (init + bumps + github-init), got {count}: {hist}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_cloud_repo_pull_push_diff_revert_channel_fork_and_e2ee_key_sync_e2e() {
+    use axum::{
+        Json, Router,
+        extract::{Path as AxumPath, Query, State},
+        http::{HeaderMap, StatusCode},
+        routing::{get, post, put},
+    };
+    use fabushi_harness::apps::{MiniAppRevisionTree, sha256_hex};
+    use gpui_telegram_proto::miniapp_package_contracts::AppForkSourceSpec;
+    use gpui_telegram_proto::miniapp_repo_contracts::{
+        MiniAppChannelUpdateRequest, MiniAppChannelUpdateResponse, MiniAppCommitRequest,
+        MiniAppCommitResponse, MiniAppDiffResponse, MiniAppFileChangeKind, MiniAppFileContentDto,
+        MiniAppFileDiffDto, MiniAppForkRequest, MiniAppForkResponse, MiniAppReleaseChannel,
+        MiniAppRepoAuthorKind, MiniAppRepoInfoDto, MiniAppRevertRequest, MiniAppRevisionDto,
+        MiniAppRevisionsResponse, MiniAppTreeEntryDto, MiniAppTreeResponse,
+        USER_VAULT_CATEGORY_DEVELOPER_KEYS, USER_VAULT_ITEM_DEVELOPER_SIGNING_KEY_V1,
+    };
+    use gpui_telegram_proto::user_vault::{
+        UpsertUserVaultItemRequest, UpsertUserVaultItemResponse, UserVaultItemDto,
+        UserVaultSyncPullResponse,
+    };
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    // Build a valid MiniApp tree to serve from the mock cloud repo.
+    let tmp = TempDir::new().expect("tempdir");
+    let seed_dir = tmp.path().join("seed-app");
+    let _ = parse_ok_data(&run_cli(&[
+        "app",
+        "init",
+        seed_dir.to_str().unwrap(),
+        "--id",
+        "community.demo.cloud-zen",
+        "--slug",
+        "cloud-zen",
+        "--name",
+        "Cloud Zen",
+        "--version",
+        "1.0.0",
+    ]));
+    let seed_tree = MiniAppRevisionTree::from_directory(&seed_dir).expect("seed tree");
+    let seed_entries: Vec<MiniAppTreeEntryDto> = seed_tree
+        .entries()
+        .into_iter()
+        .map(|e| MiniAppTreeEntryDto {
+            path: e.path,
+            sha256: e.sha256,
+            size_bytes: e.bytes.len() as u64,
+            mime_type: e.mime_type,
+            is_binary: e.is_binary,
+        })
+        .collect();
+    let seed_files: Vec<MiniAppFileContentDto> = seed_tree
+        .entries()
+        .into_iter()
+        .map(|e| MiniAppFileContentDto {
+            path: e.path,
+            sha256: e.sha256,
+            size_bytes: e.bytes.len() as u64,
+            is_binary: e.is_binary,
+            text_content: Some(String::from_utf8(e.bytes).unwrap()),
+            base64_content: None,
+        })
+        .collect();
+    let seed_tree_sha = seed_tree.tree_sha256();
+    let seed_manifest_json =
+        String::from_utf8(seed_tree.files["manifest.json"].clone()).unwrap();
+
+    #[derive(Clone)]
+    struct CloudMockState {
+        tree_entries: Vec<MiniAppTreeEntryDto>,
+        tree_files: Vec<MiniAppFileContentDto>,
+        tree_sha: String,
+        manifest_json: String,
+        vault_rev: Arc<Mutex<i64>>,
+        vault_items: Arc<Mutex<Vec<UserVaultItemDto>>>,
+        vault_raw_bodies: Arc<Mutex<Vec<String>>>,
+        commits_seen: Arc<Mutex<Vec<MiniAppCommitRequest>>>,
+    }
+
+    let state = CloudMockState {
+        tree_entries: seed_entries,
+        tree_files: seed_files,
+        tree_sha: seed_tree_sha,
+        manifest_json: seed_manifest_json,
+        vault_rev: Arc::new(Mutex::new(0)),
+        vault_items: Arc::new(Mutex::new(Vec::new())),
+        vault_raw_bodies: Arc::new(Mutex::new(Vec::new())),
+        commits_seen: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    fn sample_repo(app_id: &str, slug: &str) -> MiniAppRepoInfoDto {
+        MiniAppRepoInfoDto {
+            app_id: app_id.to_string(),
+            slug: slug.to_string(),
+            owner_user_id: 42,
+            default_branch: "main".to_string(),
+            head_rev_id: Some("rev_001".to_string()),
+            active_stable_version: Some("1.0.0".to_string()),
+            active_beta_version: Some("1.1.0".to_string()),
+            repository_url: None,
+            allow_remix: true,
+            forked_from: None,
+            revision_count: 1,
+            updated_at: "2026-12-08T03:00:00Z".to_string(),
+        }
+    }
+
+    let app = Router::new()
+        .route(
+            "/api/v1/fabushi/apps/{app_id}/repo",
+            get(move |AxumPath(app_id): AxumPath<String>| async move {
+                Json(sample_repo(&app_id, "cloud-zen"))
+            }),
+        )
+        .route(
+            "/api/v1/fabushi/apps/{app_id}/repo/revisions",
+            get(|AxumPath(app_id): AxumPath<String>| async move {
+                Json(MiniAppRevisionsResponse {
+                    app_id: app_id.clone(),
+                    head_rev_id: Some("rev_001".to_string()),
+                    revisions: vec![MiniAppRevisionDto {
+                        rev_id: "rev_001".to_string(),
+                        app_id,
+                        parent_rev_id: None,
+                        branch: "main".to_string(),
+                        message: "chore: initial cloud commit".to_string(),
+                        author_kind: MiniAppRepoAuthorKind::User,
+                        tree_sha256: "a".repeat(64),
+                        file_count: 4,
+                        release_version: Some("1.0.0".to_string()),
+                        release_channel: Some(MiniAppReleaseChannel::Stable),
+                        created_at: "2026-12-08T03:00:00Z".to_string(),
+                    }],
+                })
+            }),
+        )
+        .route(
+            "/api/v1/fabushi/apps/{app_id}/repo/tree",
+            get(
+                |State(st): State<CloudMockState>,
+                 AxumPath(app_id): AxumPath<String>,
+                 Query(q): Query<HashMap<String, String>>| async move {
+                    let rev_id = q
+                        .get("rev_id")
+                        .cloned()
+                        .unwrap_or_else(|| "rev_001".to_string());
+                    let mut files = st.tree_files.clone();
+                    let mut manifest_json = st.manifest_json.clone();
+                    if app_id.ends_with(".remixed-zen") {
+                        let mut mv: Value = serde_json::from_str(&manifest_json).unwrap();
+                        mv["id"] = Value::String(app_id.clone());
+                        mv["slug"] = Value::String("remixed-zen".to_string());
+                        manifest_json = serde_json::to_string_pretty(&mv).unwrap();
+                        if let Some(mf) = files.iter_mut().find(|f| f.path == "manifest.json") {
+                            mf.sha256 = sha256_hex(manifest_json.as_bytes());
+                            mf.size_bytes = manifest_json.len() as u64;
+                            mf.text_content = Some(manifest_json.clone());
+                        }
+                    }
+                    Json(MiniAppTreeResponse {
+                        app_id,
+                        rev_id,
+                        tree_sha256: st.tree_sha.clone(),
+                        manifest_json: Some(manifest_json),
+                        entries: st.tree_entries.clone(),
+                        files,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/fabushi/apps/{app_id}/repo/diff",
+            get(
+                |AxumPath(app_id): AxumPath<String>, Query(q): Query<HashMap<String, String>>| async move {
+                    Json(MiniAppDiffResponse {
+                        app_id,
+                        from_rev_id: q.get("from").cloned(),
+                        to_rev_id: q.get("to").cloned().unwrap_or_else(|| "rev_002".to_string()),
+                        files: vec![MiniAppFileDiffDto {
+                            path: "ui/web/index.html".to_string(),
+                            kind: MiniAppFileChangeKind::Modified,
+                            old_sha256: Some("1".repeat(64)),
+                            new_sha256: Some("2".repeat(64)),
+                            is_binary: false,
+                            unified_diff: Some("@@ -1 +1 @@\n-old\n+new".to_string()),
+                            lines_added: 1,
+                            lines_removed: 1,
+                        }],
+                        total_added: 1,
+                        total_removed: 1,
+                        added_capabilities: vec![],
+                        removed_capabilities: vec![],
+                        added_hosts: vec![],
+                        requires_permission_approval: false,
+                        suggested_release_notes: "Updated index.html".to_string(),
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/fabushi/apps/{app_id}/repo/commits",
+            post(
+                move |State(st): State<CloudMockState>,
+                      AxumPath(app_id): AxumPath<String>,
+                      headers: HeaderMap,
+                      Json(body): Json<MiniAppCommitRequest>| async move {
+                    assert_eq!(
+                        headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or(""),
+                        "Bearer cli-repo-tok"
+                    );
+                    st.commits_seen.lock().unwrap().push(body.clone());
+                    let mut repo = sample_repo(&app_id, "cloud-zen");
+                    repo.head_rev_id = Some("rev_002".to_string());
+                    (
+                        StatusCode::CREATED,
+                        Json(MiniAppCommitResponse {
+                            repo,
+                            revision: MiniAppRevisionDto {
+                                rev_id: "rev_002".to_string(),
+                                app_id,
+                                parent_rev_id: body.expected_parent_rev_id,
+                                branch: "main".to_string(),
+                                message: body.message,
+                                author_kind: body.author_kind,
+                                tree_sha256: "b".repeat(64),
+                                file_count: 4,
+                                release_version: None,
+                                release_channel: None,
+                                created_at: "2026-12-08T03:05:00Z".to_string(),
+                            },
+                            preview_url: "/api/v1/fabushi/apps/community.demo.cloud-zen/repo/preview.fapp?rev_id=rev_002".to_string(),
+                        }),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/fabushi/apps/{app_id}/repo/revert",
+            post(
+                move |AxumPath(app_id): AxumPath<String>, Json(body): Json<MiniAppRevertRequest>| async move {
+                    assert_eq!(body.target_rev_id, "rev_001");
+                    let mut repo = sample_repo(&app_id, "cloud-zen");
+                    repo.head_rev_id = Some("rev_003".to_string());
+                    (
+                        StatusCode::CREATED,
+                        Json(MiniAppCommitResponse {
+                            repo,
+                            revision: MiniAppRevisionDto {
+                                rev_id: "rev_003".to_string(),
+                                app_id,
+                                parent_rev_id: Some("rev_002".to_string()),
+                                branch: "main".to_string(),
+                                message: body.message.unwrap_or_else(|| "revert".to_string()),
+                                author_kind: MiniAppRepoAuthorKind::User,
+                                tree_sha256: "a".repeat(64),
+                                file_count: 4,
+                                release_version: None,
+                                release_channel: None,
+                                created_at: "2026-12-08T03:06:00Z".to_string(),
+                            },
+                            preview_url: "/api/v1/fabushi/apps/community.demo.cloud-zen/repo/preview.fapp?rev_id=rev_003".to_string(),
+                        }),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/fabushi/apps/{app_id}/channels",
+            put(
+                |AxumPath(app_id): AxumPath<String>, Json(body): Json<MiniAppChannelUpdateRequest>| async move {
+                    Json(MiniAppChannelUpdateResponse {
+                        app_id,
+                        channel: body.channel,
+                        active_version: body.version,
+                        previous_version: Some("1.1.0".to_string()),
+                        message: "Instant zero-re-review rollback complete".to_string(),
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/fabushi/apps/{app_id}/fork",
+            post(
+                move |AxumPath(app_id): AxumPath<String>, Json(body): Json<MiniAppForkRequest>| async move {
+                    let new_app_id = format!("community.fabushi-studio.{}", body.new_slug);
+                    let repo = sample_repo(&new_app_id, &body.new_slug);
+                    (
+                        StatusCode::CREATED,
+                        Json(MiniAppForkResponse {
+                            new_app_id,
+                            new_slug: body.new_slug,
+                            forked_from: AppForkSourceSpec {
+                                app_id,
+                                version: "1.0.0".to_string(),
+                                author_name: Some("Demo Author".to_string()),
+                            },
+                            repo,
+                            head_rev_id: "rev_fork_001".to_string(),
+                        }),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/user-vault/items",
+            get(
+                |State(st): State<CloudMockState>, Query(q): Query<HashMap<String, String>>| async move {
+                    let rev = *st.vault_rev.lock().unwrap();
+                    let cat = q.get("category").map(String::as_str);
+                    let items = st
+                        .vault_items
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|i| cat.is_none_or(|c| i.category == c))
+                        .cloned()
+                        .collect();
+                    Json(UserVaultSyncPullResponse {
+                        latest_revision: rev,
+                        items,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/user-vault/items/{category}/{item_key}",
+            put(
+                |State(st): State<CloudMockState>,
+                 AxumPath((category, item_key)): AxumPath<(String, String)>,
+                 body: String| async move {
+                    let req: UpsertUserVaultItemRequest = serde_json::from_str(&body).unwrap();
+                    st.vault_raw_bodies.lock().unwrap().push(body);
+                    let mut rev_guard = st.vault_rev.lock().unwrap();
+                    *rev_guard += 1;
+                    let rev = *rev_guard;
+                    drop(rev_guard);
+                    let mut items = st.vault_items.lock().unwrap();
+                    items.retain(|i| !(i.category == category && i.item_key == item_key));
+                    items.push(UserVaultItemDto {
+                        category: category.clone(),
+                        item_key: item_key.clone(),
+                        revision: rev,
+                        nonce_b64: req.nonce_b64,
+                        ciphertext_b64: req.ciphertext_b64,
+                        deleted: req.deleted,
+                        updated_at_ms: 1_765_162_900_000,
+                    });
+                    Json(UpsertUserVaultItemResponse {
+                        ok: true,
+                        category,
+                        item_key,
+                        revision: rev,
+                        updated_at_ms: 1_765_162_900_000,
+                    })
+                },
+            ),
+        )
+        .with_state(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let server_url = format!("http://{addr}");
+
+    // 1. `app pull` pulls cloud revision tree and unpacks into local Git workspace
+    let studio_root = tmp.path().join("studio");
+    let pulled = parse_ok_data(&run_cli(&[
+        "app",
+        "pull",
+        "community.demo.cloud-zen",
+        "--dir",
+        studio_root.to_str().unwrap(),
+        "--rev",
+        "rev_001",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-repo-tok",
+        "--json",
+    ]));
+    assert_eq!(pulled["pulled"], true);
+    assert_eq!(pulled["source"], "cloud_repo");
+    assert_eq!(pulled["slug"], "cloud-zen");
+    let pulled_project = studio_root.join("cloud-zen");
+    assert!(pulled_project.join("manifest.json").is_file());
+    assert!(pulled_project.join("ui/web/index.html").is_file());
+
+    // 2. Edit a file locally and `app push` to cloud repo
+    fs::write(
+        pulled_project.join("ui/web/index.html"),
+        "<!DOCTYPE html><html><body><h1>Cloud Zen v2</h1></body></html>\n",
+    )
+    .unwrap();
+    let pushed = parse_ok_data(&run_cli(&[
+        "app",
+        "push",
+        pulled_project.to_str().unwrap(),
+        "-m",
+        "feat: update heading",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-repo-tok",
+        "--json",
+    ]));
+    assert_eq!(pushed["pushed"], true);
+    assert_eq!(pushed["revision"]["revId"], "rev_002");
+    assert_eq!(state.commits_seen.lock().unwrap().len(), 1);
+
+    // 3. `app diff` + `app revert` + `app channel` + `app fork --pull-dir`
+    let diff = parse_ok_data(&run_cli(&[
+        "app",
+        "diff",
+        "community.demo.cloud-zen",
+        "--from",
+        "rev_001",
+        "--to",
+        "rev_002",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-repo-tok",
+        "--json",
+    ]));
+    assert_eq!(diff["totalAdded"], 1);
+
+    let reverted = parse_ok_data(&run_cli(&[
+        "app",
+        "revert",
+        "community.demo.cloud-zen",
+        "rev_001",
+        "-m",
+        "revert heading",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-repo-tok",
+        "--json",
+    ]));
+    assert_eq!(reverted["reverted"], true);
+    assert_eq!(reverted["revision"]["revId"], "rev_003");
+
+    let channel = parse_ok_data(&run_cli(&[
+        "app",
+        "channel",
+        "community.demo.cloud-zen",
+        "--channel",
+        "stable",
+        "--version",
+        "1.0.0",
+        "--reason",
+        "instant rollback",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-repo-tok",
+        "--json",
+    ]));
+    assert_eq!(channel["updated"], true);
+    assert_eq!(channel["activeVersion"], "1.0.0");
+
+    let fork_root = tmp.path().join("forks");
+    let forked = parse_ok_data(&run_cli(&[
+        "app",
+        "fork",
+        "community.demo.cloud-zen",
+        "--slug",
+        "remixed-zen",
+        "--name",
+        "Remixed Zen",
+        "--pull-dir",
+        fork_root.to_str().unwrap(),
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-repo-tok",
+        "--json",
+    ]));
+    assert_eq!(forked["forked"], true);
+    assert_eq!(forked["newAppId"], "community.fabushi-studio.remixed-zen");
+    assert!(fork_root.join("remixed-zen/manifest.json").is_file());
+
+    // 4. `app key-sync` push from device A -> pull onto device B (E2EE UserVault, zero plaintext!)
+    let dev_a_data = tmp.path().join("device-a");
+    let dev_b_data = tmp.path().join("device-b");
+    let vault_key_hex = "77".repeat(32);
+
+    let key_push = parse_ok_data(&run_cli(&[
+        "app",
+        "key-sync",
+        "--direction",
+        "push",
+        "--vault-key",
+        &vault_key_hex,
+        "--data-dir",
+        dev_a_data.to_str().unwrap(),
+        "--user-id",
+        "42",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-repo-tok",
+        "--json",
+    ]));
+    assert_eq!(key_push["synced"], true);
+    assert_eq!(key_push["direction"], "push");
+    assert_eq!(key_push["category"], USER_VAULT_CATEGORY_DEVELOPER_KEYS);
+    assert_eq!(key_push["itemKey"], USER_VAULT_ITEM_DEVELOPER_SIGNING_KEY_V1);
+    let pushed_key_id = key_push["keyId"].as_str().unwrap().to_string();
+    let pushed_pub_hex = key_push["publicKeyHex"].as_str().unwrap().to_string();
+    // Verify zero plaintext keyId / pubkey sent to server
+    {
+        let bodies = state.vault_raw_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!(!bodies[0].contains(&pushed_key_id));
+        assert!(!bodies[0].contains(&pushed_pub_hex));
+    }
+
+    let key_pull = parse_ok_data(&run_cli(&[
+        "app",
+        "key-sync",
+        "--direction",
+        "pull",
+        "--vault-key",
+        &vault_key_hex,
+        "--data-dir",
+        dev_b_data.to_str().unwrap(),
+        "--user-id",
+        "42",
+        "--server-url",
+        &server_url,
+        "--token",
+        "cli-repo-tok",
+        "--json",
+    ]));
+    assert_eq!(key_pull["synced"], true);
+    assert_eq!(key_pull["direction"], "pull");
+    assert_eq!(key_pull["keyId"], pushed_key_id);
+    assert_eq!(key_pull["publicKeyHex"], pushed_pub_hex);
+
+    server_handle.abort();
 }

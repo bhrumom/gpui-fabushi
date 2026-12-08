@@ -153,6 +153,36 @@ impl DeveloperSigningKeyStore {
         };
         load_or_create_keyfile_0600(keys_dir, &safe_uid)
     }
+
+    /// Persists an imported developer Ed25519 signing key for `user_id` into the OS Keyring
+    /// or explicit `0600` keyfile backend (strictly fail-closed, never in-memory).
+    pub fn import_signing_key(
+        &self,
+        user_id: &str,
+        signing_key: &SigningKey,
+    ) -> Result<DeveloperSigningKey, ReviewerError> {
+        let safe_uid = sanitize_user_id(user_id)?;
+        let service = format!("{DEVELOPER_KEYRING_SERVICE_PREFIX}.{safe_uid}");
+        let secret_hex = Zeroizing::new(hex::encode(signing_key.to_bytes()));
+
+        if self.use_os_keyring
+            && self
+                .os_keyring
+                .set_secret(&service, DEVELOPER_KEYRING_ACCOUNT, &secret_hex)
+                .is_ok()
+        {
+            return Ok(DeveloperSigningKey::from_signing_key(signing_key.clone()));
+        }
+
+        let Some(ref keys_dir) = self.fallback_keys_dir else {
+            return Err(ReviewerError::SigningKeyUnavailable(
+                "OS keyring is unavailable and no isolated 0600 keyfile directory is configured"
+                    .to_string(),
+            ));
+        };
+        write_keyfile_0600(keys_dir, &safe_uid, signing_key)?;
+        Ok(DeveloperSigningKey::from_signing_key(signing_key.clone()))
+    }
 }
 
 fn sanitize_user_id(raw: &str) -> Result<String, ReviewerError> {
@@ -169,10 +199,7 @@ fn sanitize_user_id(raw: &str) -> Result<String, ReviewerError> {
     Ok(cleaned)
 }
 
-fn load_or_create_keyfile_0600(
-    keys_dir: &Path,
-    safe_uid: &str,
-) -> Result<DeveloperSigningKey, ReviewerError> {
+fn ensure_keys_dir_0700(keys_dir: &Path) -> Result<(), ReviewerError> {
     fs::create_dir_all(keys_dir).map_err(|e| {
         ReviewerError::SigningKeyUnavailable(format!(
             "failed to create isolated keys directory `{}`: {e}",
@@ -184,6 +211,37 @@ fn load_or_create_keyfile_0600(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(keys_dir, fs::Permissions::from_mode(0o700));
     }
+    Ok(())
+}
+
+fn write_keyfile_0600(
+    keys_dir: &Path,
+    safe_uid: &str,
+    signing_key: &SigningKey,
+) -> Result<(), ReviewerError> {
+    ensure_keys_dir_0700(keys_dir)?;
+    let key_path = keys_dir.join(format!("developer-signing-{safe_uid}.ed25519.key"));
+    if let Ok(meta) = fs::symlink_metadata(&key_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(ReviewerError::SigningKeyUnavailable(
+                "developer keyfile path must be a regular non-symlink file".to_string(),
+            ));
+        }
+    }
+    let secret_hex = Zeroizing::new(hex::encode(signing_key.to_bytes()));
+    write_file_atomic(&key_path, secret_hex.as_bytes(), true).map_err(|e| {
+        ReviewerError::SigningKeyUnavailable(format!(
+            "failed to write 0600 developer keyfile `{}`: {e}",
+            key_path.display()
+        ))
+    })
+}
+
+fn load_or_create_keyfile_0600(
+    keys_dir: &Path,
+    safe_uid: &str,
+) -> Result<DeveloperSigningKey, ReviewerError> {
+    ensure_keys_dir_0700(keys_dir)?;
 
     let key_path = keys_dir.join(format!("developer-signing-{safe_uid}.ed25519.key"));
     if key_path.exists() {
@@ -216,12 +274,6 @@ fn load_or_create_keyfile_0600(
 
     let (sk, _) = generate_ed25519_keypair()
         .map_err(|e| ReviewerError::SigningKeyUnavailable(e.to_string()))?;
-    let secret_hex = Zeroizing::new(hex::encode(sk.to_bytes()));
-    write_file_atomic(&key_path, secret_hex.as_bytes(), true).map_err(|e| {
-        ReviewerError::SigningKeyUnavailable(format!(
-            "failed to write 0600 developer keyfile `{}`: {e}",
-            key_path.display()
-        ))
-    })?;
+    write_keyfile_0600(keys_dir, safe_uid, &sk)?;
     Ok(DeveloperSigningKey::from_signing_key(sk))
 }

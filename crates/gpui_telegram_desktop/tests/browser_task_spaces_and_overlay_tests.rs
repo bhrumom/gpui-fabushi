@@ -548,7 +548,10 @@ fn test_whats_new_releases_v2_20_0_present_and_branded_fabushi() {
     let entries = parsed.as_array().expect("root must be JSON array");
     assert!(!entries.is_empty());
 
-    let latest = &entries[0];
+    let latest = entries
+        .iter()
+        .find(|e| e["version"].as_str() == Some("2.20.0"))
+        .expect("v2.20.0 release entry must remain present in whats_new_releases.json");
     assert_eq!(latest["version"].as_str(), Some("2.20.0"));
     assert_eq!(
         latest["url"].as_str(),

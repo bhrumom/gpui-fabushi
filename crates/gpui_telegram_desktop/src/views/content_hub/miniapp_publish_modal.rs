@@ -30,6 +30,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_agent::hermes::ReviewQuotaProviderInfo;
 use gpui_telegram_proto::miniapp_package_contracts::AppDistributionKind as ProtoDistributionKind;
+use gpui_telegram_proto::miniapp_repo_contracts::MiniAppReleaseChannel;
 use gpui_telegram_proto::miniapp_submission_contracts::{
     MyAppSubmissionItemDto, SubmitStoreAppResponse,
 };
@@ -40,6 +41,9 @@ use crate::theme::{IconName, TdesktopThemePalette, tg_icon_rgba};
 use crate::views::content_hub::apple_primitives::{
     EditableFieldState, apple_grouped_card, filter_pill, openbot_primary_cta_btn,
     openbot_secondary_btn, render_editable_field_box,
+};
+use crate::views::content_hub::miniapp_repo_panel::{
+    MiniAppRepoPanelState, render_miniapp_repo_management_panel,
 };
 use crate::views::content_hub::{ContentHubEvent, ContentHubWorkspace};
 
@@ -64,6 +68,8 @@ pub enum MiniAppPublishField {
     SiteIconUrl,
     SiteAttribution,
     PackagePath,
+    RepoReleaseNotes,
+    RepoGitHubUrl,
 }
 
 impl MiniAppPublishField {
@@ -79,7 +85,7 @@ impl MiniAppPublishField {
     ];
 
     pub fn is_multiline(self) -> bool {
-        matches!(self, Self::SiteDescription)
+        matches!(self, Self::SiteDescription | Self::RepoReleaseNotes)
     }
 
     pub fn next_in_tab(self, tab: MiniAppStudioTab, reverse: bool) -> Self {
@@ -95,7 +101,11 @@ impl MiniAppPublishField {
                 list[next]
             }
             MiniAppStudioTab::FappPackage => Self::PackagePath,
-            MiniAppStudioTab::MySubmissions => self,
+            MiniAppStudioTab::MySubmissions => match self {
+                Self::RepoReleaseNotes => Self::RepoGitHubUrl,
+                Self::RepoGitHubUrl => Self::RepoReleaseNotes,
+                _ => Self::RepoReleaseNotes,
+            },
         }
     }
 }
@@ -305,16 +315,19 @@ pub struct MiniAppPublishModalState {
     pub is_previewing: bool,
     pub preview_notice: Option<String>,
 
-    // Tab 3: My Submissions
+    // Tab 3: My Submissions & Expandable Repo/Versioning Studio
     pub local_drafts: Vec<SubmissionDraft>,
     pub remote_submissions: Vec<MyAppSubmissionItemDto>,
     pub is_loading_submissions: bool,
     pub submissions_error: Option<String>,
     pub managing_app_id: Option<String>,
+    pub repo_panel: MiniAppRepoPanelState,
 
     // Shared Official Local AI Review & Consent Panel
     pub active_draft: Option<SubmissionDraft>,
     pub is_preparing_draft: bool,
+    pub pending_publish_channel: MiniAppReleaseChannel,
+    pub pending_source_rev_id: Option<String>,
     pub provider_info: Option<ReviewQuotaProviderInfo>,
     /// Set when the modal was opened by a Bot's `ConsentRequested` event and is awaiting user click.
     pub pending_bot_consent_draft_id: Option<String>,
@@ -487,6 +500,8 @@ impl MiniAppPublishModalState {
             || self.site_icon_url.ime_preedit.is_some()
             || self.site_attribution.ime_preedit.is_some()
             || self.package_path.ime_preedit.is_some()
+            || self.repo_panel.release_notes.ime_preedit.is_some()
+            || self.repo_panel.github_url.ime_preedit.is_some()
     }
 
     pub fn clear_all_preedits(&mut self) {
@@ -499,6 +514,8 @@ impl MiniAppPublishModalState {
         self.site_icon_url.set_ime_preedit(None);
         self.site_attribution.set_ime_preedit(None);
         self.package_path.set_ime_preedit(None);
+        self.repo_panel.release_notes.set_ime_preedit(None);
+        self.repo_panel.github_url.set_ime_preedit(None);
     }
 
     fn field(&self, target: MiniAppPublishField) -> &EditableFieldState {
@@ -512,6 +529,8 @@ impl MiniAppPublishModalState {
             MiniAppPublishField::SiteIconUrl => &self.site_icon_url,
             MiniAppPublishField::SiteAttribution => &self.site_attribution,
             MiniAppPublishField::PackagePath => &self.package_path,
+            MiniAppPublishField::RepoReleaseNotes => &self.repo_panel.release_notes,
+            MiniAppPublishField::RepoGitHubUrl => &self.repo_panel.github_url,
         }
     }
 
@@ -526,6 +545,8 @@ impl MiniAppPublishModalState {
             MiniAppPublishField::SiteIconUrl => &mut self.site_icon_url,
             MiniAppPublishField::SiteAttribution => &mut self.site_attribution,
             MiniAppPublishField::PackagePath => &mut self.package_path,
+            MiniAppPublishField::RepoReleaseNotes => &mut self.repo_panel.release_notes,
+            MiniAppPublishField::RepoGitHubUrl => &mut self.repo_panel.github_url,
         }
     }
 
@@ -576,7 +597,12 @@ impl MiniAppPublishModalState {
             let current = self.focused_field.unwrap_or(match self.active_tab {
                 MiniAppStudioTab::Website => MiniAppPublishField::WebsiteUrl,
                 MiniAppStudioTab::FappPackage => MiniAppPublishField::PackagePath,
-                MiniAppStudioTab::MySubmissions => return false,
+                MiniAppStudioTab::MySubmissions => {
+                    if !self.repo_panel.is_open() {
+                        return false;
+                    }
+                    MiniAppPublishField::RepoReleaseNotes
+                }
             });
             self.focused_field = Some(current.next_in_tab(self.active_tab, is_shift));
             return true;
@@ -619,7 +645,7 @@ impl MiniAppPublishModalState {
     }
 }
 
-fn render_studio_field(
+pub(crate) fn render_studio_field(
     id: &'static str,
     label: &str,
     placeholder: &str,
@@ -657,7 +683,7 @@ fn render_studio_field(
         )
 }
 
-fn badge_pill(label: impl Into<String>, fg: Rgba, bg: Rgba, border: Rgba) -> Div {
+pub(crate) fn badge_pill(label: impl Into<String>, fg: Rgba, bg: Rgba, border: Rgba) -> Div {
     div()
         .px(px(8.0))
         .py(px(2.5))
@@ -1578,59 +1604,117 @@ fn render_fapp_package_tab(
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .justify_end()
+                        .justify_between()
                         .gap(px(8.0))
+                        .child({
+                            let hub_ch_st = hub.clone();
+                            let hub_ch_bt = hub.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(ob.text_muted())
+                                        .child(tr_str(lang, "发布通道:", "Channel:")),
+                                )
+                                .child(
+                                    filter_pill(
+                                        "miniapp-fapp-tab-ch-stable",
+                                        "stable",
+                                        modal.pending_publish_channel
+                                            == MiniAppReleaseChannel::Stable,
+                                        pal,
+                                    )
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        hub_ch_st.update(cx, |h, hcx| {
+                                            h.miniapp_publish_modal.pending_publish_channel =
+                                                MiniAppReleaseChannel::Stable;
+                                            hcx.notify();
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    filter_pill(
+                                        "miniapp-fapp-tab-ch-beta",
+                                        "beta",
+                                        modal.pending_publish_channel
+                                            == MiniAppReleaseChannel::Beta,
+                                        pal,
+                                    )
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        hub_ch_bt.update(cx, |h, hcx| {
+                                            h.miniapp_publish_modal.pending_publish_channel =
+                                                MiniAppReleaseChannel::Beta;
+                                            hcx.notify();
+                                        });
+                                    }),
+                                )
+                        })
                         .child(
-                            openbot_secondary_btn(
-                                "miniapp-studio-preview-fapp-btn",
-                                if modal.is_previewing {
-                                    tr_str(lang, "启动预览中…", "Opening Preview…")
-                                } else {
-                                    tr_str(lang, "本地预览", "Preview Locally")
-                                },
-                                pal,
-                            )
-                            .when(!can_preview, |el| el.opacity(0.45))
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                if !can_preview {
-                                    return;
-                                }
-                                let p = path_val.clone();
-                                hub_preview.update(cx, |h, hcx| {
-                                    h.miniapp_publish_modal.is_previewing = true;
-                                    h.miniapp_publish_modal.error_message = None;
-                                    hcx.emit(ContentHubEvent::MiniAppStudioPreviewProject {
-                                        path: p.clone(),
-                                    });
-                                    hcx.notify();
-                                });
-                            }),
-                        )
-                        .child(
-                            openbot_primary_cta_btn(
-                                "miniapp-studio-pack-preflight-btn",
-                                if modal.is_preparing_draft {
-                                    tr_str(lang, "打包预检中…", "Packing & Preflighting…")
-                                } else {
-                                    tr_str(lang, "打包并预检", "Pack & Preflight")
-                                },
-                                pal,
-                            )
-                            .when(!can_pack, |el| el.opacity(0.45))
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                if !can_pack {
-                                    return;
-                                }
-                                hub_pack.update(cx, |h, hcx| {
-                                    let p = h.miniapp_publish_modal.package_path.text.clone();
-                                    h.miniapp_publish_modal.is_preparing_draft = true;
-                                    h.miniapp_publish_modal.error_message = None;
-                                    hcx.emit(ContentHubEvent::MiniAppStudioPrepareFappDraft {
-                                        path: p,
-                                    });
-                                    hcx.notify();
-                                });
-                            }),
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    openbot_secondary_btn(
+                                        "miniapp-studio-preview-fapp-btn",
+                                        if modal.is_previewing {
+                                            tr_str(lang, "启动预览中…", "Opening Preview…")
+                                        } else {
+                                            tr_str(lang, "本地预览", "Preview Locally")
+                                        },
+                                        pal,
+                                    )
+                                    .when(!can_preview, |el| el.opacity(0.45))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        if !can_preview {
+                                            return;
+                                        }
+                                        let p = path_val.clone();
+                                        hub_preview.update(cx, |h, hcx| {
+                                            h.miniapp_publish_modal.is_previewing = true;
+                                            h.miniapp_publish_modal.error_message = None;
+                                            hcx.emit(
+                                                ContentHubEvent::MiniAppStudioPreviewProject {
+                                                    path: p.clone(),
+                                                },
+                                            );
+                                            hcx.notify();
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    openbot_primary_cta_btn(
+                                        "miniapp-studio-pack-preflight-btn",
+                                        if modal.is_preparing_draft {
+                                            tr_str(lang, "打包预检中…", "Packing & Preflighting…")
+                                        } else {
+                                            tr_str(lang, "打包并预检", "Pack & Preflight")
+                                        },
+                                        pal,
+                                    )
+                                    .when(!can_pack, |el| el.opacity(0.45))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        if !can_pack {
+                                            return;
+                                        }
+                                        hub_pack.update(cx, |h, hcx| {
+                                            let p =
+                                                h.miniapp_publish_modal.package_path.text.clone();
+                                            h.miniapp_publish_modal.is_preparing_draft = true;
+                                            h.miniapp_publish_modal.error_message = None;
+                                            hcx.emit(
+                                                ContentHubEvent::MiniAppStudioPrepareFappDraft {
+                                                    path: p,
+                                                },
+                                            );
+                                            hcx.notify();
+                                        });
+                                    }),
+                                ),
                         ),
                 ),
         )
@@ -1792,9 +1876,11 @@ fn render_remote_submission_row(
     lang: &str,
 ) -> Div {
     let ob = pal.openbot_palette();
+    let succ = ob.success();
+    let warn = ob.warning();
     let (st_lbl, st_good, st_bad) = remote_status_label(&item.status, lang);
     let st_fg = if st_good {
-        ob.success()
+        succ
     } else if st_bad {
         ob.danger()
     } else {
@@ -1814,29 +1900,196 @@ fn render_remote_submission_row(
     let is_published = status_lower == "published";
     let is_unpublished = status_lower == "unpublished";
     let is_busy = modal.managing_app_id.as_deref() == Some(item.app_id.as_str());
+    let is_repo_open = modal.repo_panel.is_open_for(&item.app_id);
 
+    let stable_ver = item.active_stable_version.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let beta_ver = item.active_beta_version.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let repo_url = item.repository_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let rev_badge: Option<String> = if is_repo_open {
+        modal
+            .repo_panel
+            .repo_info
+            .as_ref()
+            .filter(|r| r.revision_count > 0)
+            .map(|r| format!("{} {}", r.revision_count, tr_str(lang, "个修订", "revs")))
+            .or_else(|| {
+                item.head_rev_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|h| format!("rev {}", h.chars().take(8).collect::<String>()))
+            })
+    } else {
+        item.head_rev_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|h| format!("rev {}", h.chars().take(8).collect::<String>()))
+    };
+    let version_count_label = if item.versions.len() > 1 {
+        Some(format!(
+            "{} {}",
+            item.versions.len(),
+            tr_str(lang, "个版本", "versions")
+        ))
+    } else {
+        None
+    };
+
+    let hub_continue = hub.clone();
+    let hub_repo = hub.clone();
+    let hub_gh = hub.clone();
     let hub_open = hub.clone();
     let hub_unpub = hub.clone();
     let hub_repub = hub.clone();
+    let item_for_repo = item.clone();
+    let aid_cont = item.app_id.clone();
+    let slug_cont = item.slug.clone();
+    let name_cont = item.name.clone();
+    let ver_cont = stable_ver.unwrap_or(&item.version).to_string();
+    let kind_cont = item.distribution_kind;
+    let head_cont = item.head_rev_id.clone();
     let aid_open = item.app_id.clone();
     let slug_open = item.slug.clone();
     let aid_unpub = item.app_id.clone();
     let aid_repub = item.app_id.clone();
 
-    apple_grouped_card(pal)
+    let row_card = apple_grouped_card(pal)
         .p(px(12.0))
         .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
+        .flex_col()
+        .gap(px(9.0))
         .child(
             div()
-                .flex_1()
-                .min_w(px(220.0))
                 .flex()
-                .flex_col()
-                .gap(px(4.0))
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ob.text_primary())
+                                        .child(format!("{} v{}", item.name, item.version)),
+                                )
+                                .child(badge_pill(
+                                    proto_distribution_badge_label(item.distribution_kind, lang),
+                                    ob.text_secondary(),
+                                    ob.bg_control_active(),
+                                    ob.border_hairline(),
+                                ))
+                                .child(badge_pill(st_lbl, st_fg, st_bg, st_bd))
+                                .when_some(stable_ver, |row, sv| {
+                                    row.child(badge_pill(
+                                        format!("stable v{sv}"),
+                                        succ,
+                                        Rgba { a: 0.14, ..succ },
+                                        Rgba { a: 0.28, ..succ },
+                                    ))
+                                })
+                                .when_some(beta_ver, |row, bv| {
+                                    row.child(badge_pill(
+                                        format!("beta v{bv}"),
+                                        warn,
+                                        Rgba { a: 0.14, ..warn },
+                                        Rgba { a: 0.28, ..warn },
+                                    ))
+                                })
+                                .when_some(rev_badge, |row, rlbl| {
+                                    row.child(badge_pill(
+                                        rlbl,
+                                        ob.text_secondary(),
+                                        ob.bg_control_active(),
+                                        ob.border_hairline(),
+                                    ))
+                                })
+                                .when_some(version_count_label, |row, vlbl| {
+                                    row.child(badge_pill(
+                                        vlbl,
+                                        ob.text_muted(),
+                                        ob.bg_control(),
+                                        ob.border_hairline(),
+                                    ))
+                                })
+                                .when_some(repo_url.map(str::to_string), |row, url_str| {
+                                    row.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "miniapp-mine-gh-{}",
+                                                item.app_id
+                                            )))
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                let u = url_str.clone();
+                                                hub_gh.update(cx, |_h, hcx| {
+                                                    hcx.emit(
+                                                        ContentHubEvent::MarketplaceOpenExternalUrl {
+                                                            url: u,
+                                                        },
+                                                    );
+                                                });
+                                            })
+                                            .child(badge_pill(
+                                                "GitHub ↗",
+                                                ob.text_primary(),
+                                                ob.bg_control_active(),
+                                                ob.border_strong_hairline(),
+                                            )),
+                                    )
+                                })
+                                .when(item.allow_remix, |row| {
+                                    row.child(badge_pill(
+                                        tr_str(lang, "Remix · 允许二创", "Remix"),
+                                        succ,
+                                        Rgba { a: 0.12, ..succ },
+                                        Rgba { a: 0.26, ..succ },
+                                    ))
+                                })
+                                .when_some(item.review_score, |row, score| {
+                                    row.child(badge_pill(
+                                        if lang.starts_with("zh") {
+                                            format!("AI 审核 {score}分")
+                                        } else {
+                                            format!("AI Review {score}")
+                                        },
+                                        succ,
+                                        Rgba { a: 0.14, ..succ },
+                                        Rgba { a: 0.28, ..succ },
+                                    ))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(ob.text_muted())
+                                .child(format!(
+                                    "{} · {} {}",
+                                    item.app_id,
+                                    item.install_count,
+                                    tr_str(lang, "次安装", "installs")
+                                )),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
                 .child(
                     div()
                         .flex()
@@ -1844,129 +2097,177 @@ fn render_remote_submission_row(
                         .items_center()
                         .gap(px(6.0))
                         .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ob.text_primary())
-                                .child(format!("{} v{}", item.name, item.version)),
+                            openbot_primary_cta_btn(
+                                SharedString::from(format!(
+                                    "miniapp-mine-continue-bot-{}",
+                                    item.app_id
+                                )),
+                                tr_str(lang, "✦ 继续和 Bot 修改", "✦ Continue with Bot"),
+                                pal,
+                            )
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .text_size(px(11.0))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let aid = aid_cont.clone();
+                                let sl = slug_cont.clone();
+                                let nm = name_cont.clone();
+                                let ver = ver_cont.clone();
+                                let head = head_cont.clone();
+                                hub_continue.update(cx, |_h, hcx| {
+                                    hcx.emit(ContentHubEvent::MiniAppStudioContinueWithBot {
+                                        app_id: aid,
+                                        slug: sl,
+                                        name: nm,
+                                        version: ver,
+                                        distribution_kind: kind_cont,
+                                        head_rev_id: head,
+                                    });
+                                });
+                            }),
                         )
-                        .child(badge_pill(
-                            proto_distribution_badge_label(item.distribution_kind, lang),
-                            ob.text_secondary(),
-                            ob.bg_control_active(),
-                            ob.border_hairline(),
-                        ))
-                        .child(badge_pill(st_lbl, st_fg, st_bg, st_bd))
-                        .when_some(item.review_score, |row, score| {
-                            let s_col = ob.success();
-                            row.child(badge_pill(
-                                if lang.starts_with("zh") {
-                                    format!("AI 审核 {score}分")
+                        .child(
+                            openbot_secondary_btn(
+                                SharedString::from(format!("miniapp-mine-repo-{}", item.app_id)),
+                                if is_repo_open {
+                                    tr_str(lang, "▾ 收起版本与发布管理", "▾ Hide Versions & Releases")
                                 } else {
-                                    format!("AI Review {score}")
+                                    tr_str(lang, "版本与发布管理", "Versions & Releases")
                                 },
-                                s_col,
-                                Rgba { a: 0.14, ..s_col },
-                                Rgba { a: 0.28, ..s_col },
-                            ))
-                        }),
+                                pal,
+                            )
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .text_size(px(11.0))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let snap = item_for_repo.clone();
+                                hub_repo.update(cx, |h, hcx| {
+                                    if h.miniapp_publish_modal.repo_panel.is_open_for(&snap.app_id)
+                                    {
+                                        h.miniapp_publish_modal.repo_panel.close();
+                                        h.miniapp_publish_modal.focused_field = None;
+                                    } else {
+                                        let aid = snap.app_id.clone();
+                                        let sl = snap.slug.clone();
+                                        h.miniapp_publish_modal
+                                            .repo_panel
+                                            .open_for_submission(&snap);
+                                        hcx.emit(ContentHubEvent::MiniAppStudioLoadRepoPanel {
+                                            app_id: aid,
+                                            slug: sl,
+                                        });
+                                    }
+                                    hcx.notify();
+                                });
+                            }),
+                        ),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
-                        .text_color(ob.text_muted())
-                        .child(format!(
-                            "{} · {} {}",
-                            item.app_id,
-                            item.install_count,
-                            tr_str(lang, "次安装", "installs")
-                        )),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(is_published, |row| {
+                            row.child(
+                                openbot_secondary_btn(
+                                    SharedString::from(format!(
+                                        "miniapp-mine-open-{}",
+                                        item.app_id
+                                    )),
+                                    tr_str(lang, "打开", "Open"),
+                                    pal,
+                                )
+                                .px(px(10.0))
+                                .py(px(4.5))
+                                .text_size(px(11.0))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let a = aid_open.clone();
+                                    let s = slug_open.clone();
+                                    hub_open.update(cx, |_h, hcx| {
+                                        hcx.emit(ContentHubEvent::MiniAppStudioOpenPublishedApp {
+                                            app_id: a,
+                                            slug: s,
+                                        });
+                                    });
+                                }),
+                            )
+                            .child(
+                                openbot_secondary_btn(
+                                    SharedString::from(format!(
+                                        "miniapp-mine-unpub-{}",
+                                        item.app_id
+                                    )),
+                                    if is_busy {
+                                        tr_str(lang, "处理中…", "Working…")
+                                    } else {
+                                        tr_str(lang, "下架", "Unpublish")
+                                    },
+                                    pal,
+                                )
+                                .px(px(10.0))
+                                .py(px(4.5))
+                                .text_size(px(11.0))
+                                .when(is_busy, |el| el.opacity(0.5))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    if is_busy {
+                                        return;
+                                    }
+                                    let a = aid_unpub.clone();
+                                    hub_unpub.update(cx, |_h, hcx| {
+                                        hcx.emit(ContentHubEvent::MiniAppStudioManageSubmission {
+                                            app_id: a,
+                                            action: "unpublish".to_string(),
+                                        });
+                                    });
+                                }),
+                            )
+                        })
+                        .when(is_unpublished, |row| {
+                            row.child(
+                                openbot_secondary_btn(
+                                    SharedString::from(format!(
+                                        "miniapp-mine-repub-{}",
+                                        item.app_id
+                                    )),
+                                    if is_busy {
+                                        tr_str(lang, "处理中…", "Working…")
+                                    } else {
+                                        tr_str(lang, "重新上架", "Republish")
+                                    },
+                                    pal,
+                                )
+                                .px(px(10.0))
+                                .py(px(4.5))
+                                .text_size(px(11.0))
+                                .when(is_busy, |el| el.opacity(0.5))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    if is_busy {
+                                        return;
+                                    }
+                                    let a = aid_repub.clone();
+                                    hub_repub.update(cx, |_h, hcx| {
+                                        hcx.emit(ContentHubEvent::MiniAppStudioManageSubmission {
+                                            app_id: a,
+                                            action: "republish".to_string(),
+                                        });
+                                    });
+                                }),
+                            )
+                        }),
                 ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .when(is_published, |row| {
-                    row.child(
-                        openbot_primary_cta_btn(
-                            SharedString::from(format!("miniapp-mine-open-{}", item.app_id)),
-                            tr_str(lang, "打开", "Open"),
-                            pal,
-                        )
-                        .px(px(10.0))
-                        .py(px(4.5))
-                        .text_size(px(11.5))
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let a = aid_open.clone();
-                            let s = slug_open.clone();
-                            hub_open.update(cx, |_h, hcx| {
-                                hcx.emit(ContentHubEvent::MiniAppStudioOpenPublishedApp {
-                                    app_id: a,
-                                    slug: s,
-                                });
-                            });
-                        }),
-                    )
-                    .child(
-                        openbot_secondary_btn(
-                            SharedString::from(format!("miniapp-mine-unpub-{}", item.app_id)),
-                            if is_busy {
-                                tr_str(lang, "处理中…", "Working…")
-                            } else {
-                                tr_str(lang, "下架", "Unpublish")
-                            },
-                            pal,
-                        )
-                        .px(px(10.0))
-                        .py(px(4.5))
-                        .text_size(px(11.5))
-                        .when(is_busy, |el| el.opacity(0.5))
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            if is_busy {
-                                return;
-                            }
-                            let a = aid_unpub.clone();
-                            hub_unpub.update(cx, |_h, hcx| {
-                                hcx.emit(ContentHubEvent::MiniAppStudioManageSubmission {
-                                    app_id: a,
-                                    action: "unpublish".to_string(),
-                                });
-                            });
-                        }),
-                    )
-                })
-                .when(is_unpublished, |row| {
-                    row.child(
-                        openbot_secondary_btn(
-                            SharedString::from(format!("miniapp-mine-repub-{}", item.app_id)),
-                            if is_busy {
-                                tr_str(lang, "处理中…", "Working…")
-                            } else {
-                                tr_str(lang, "重新上架", "Republish")
-                            },
-                            pal,
-                        )
-                        .px(px(10.0))
-                        .py(px(4.5))
-                        .text_size(px(11.5))
-                        .when(is_busy, |el| el.opacity(0.5))
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            if is_busy {
-                                return;
-                            }
-                            let a = aid_repub.clone();
-                            hub_repub.update(cx, |_h, hcx| {
-                                hcx.emit(ContentHubEvent::MiniAppStudioManageSubmission {
-                                    app_id: a,
-                                    action: "republish".to_string(),
-                                });
-                            });
-                        }),
-                    )
-                }),
-        )
+        );
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(row_card)
+        .when(is_repo_open, |col| {
+            col.child(render_miniapp_repo_management_panel(
+                hub, modal, item, pal, lang,
+            ))
+        })
 }
 
 fn render_local_draft_row(

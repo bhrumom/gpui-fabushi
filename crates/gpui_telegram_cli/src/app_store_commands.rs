@@ -19,14 +19,14 @@ use base64::Engine as _;
 use fabushi_harness::apps::manifest::FabushiAppManifestV1;
 use fabushi_harness::apps::{
     AppDistributionKind, AppReviewAiCompletion, AppReviewAiDriver, AppSourceTrack,
-    AppStoreListingSpec, AppTrustTier, DeveloperSigningKeyStore, FappPackageBuilder,
-    FappVerificationPolicy, INTEGRITY_PATH, MANIFEST_PATH, OFFICIAL_REVIEW_RUBRIC_VERSION,
-    PreflightAnalysis, PreflightFinding, PreflightReport, ReviewDecision, ReviewTokenUsage,
-    ReviewVerdict, ReviewerError, SIGNATURE_PATH, SubmissionDraft, SubmissionError,
-    SubmissionService, SubmissionStatus, WebInspectError, WebsiteDraftOverrides,
-    WebsiteInspectionReport, generate_ed25519_keypair, inspect_and_verify_fapp,
-    inspect_website_url, pack_miniapp_project_for_store, run_preflight_fapp,
-    run_preflight_hosted_url, validate_manifest,
+    AppStoreListingSpec, AppTrustTier, DeveloperSigningKey, DeveloperSigningKeyStore,
+    FappPackageBuilder, FappVerificationPolicy, INTEGRITY_PATH, MANIFEST_PATH,
+    OFFICIAL_REVIEW_RUBRIC_VERSION, PreflightAnalysis, PreflightFinding, PreflightReport,
+    ReviewDecision, ReviewTokenUsage, ReviewVerdict, ReviewerError, SIGNATURE_PATH,
+    SubmissionDraft, SubmissionError, SubmissionService, SubmissionStatus, WebInspectError,
+    WebsiteDraftOverrides, WebsiteInspectionReport, generate_ed25519_keypair,
+    inspect_and_verify_fapp, inspect_website_url, pack_miniapp_project_for_store,
+    run_preflight_fapp, run_preflight_hosted_url, signing_key_from_hex, validate_manifest,
 };
 use fabushi_harness::brand::{BrandConfigPaths, BrandEnvResolver};
 use fabushi_harness::gateway::{
@@ -663,6 +663,8 @@ pub async fn execute_app_store_op(
             tagline,
             privacy_disclosure,
             release_notes,
+            channel,
+            source_rev_id,
             confirm_review_quota,
             provider,
             model,
@@ -690,6 +692,8 @@ pub async fn execute_app_store_op(
                 backend,
                 &target,
                 overrides,
+                channel,
+                source_rev_id,
                 confirm_review_quota,
                 provider_overrides,
                 data_dir.as_deref(),
@@ -792,10 +796,30 @@ async fn execute_publish(
     backend: &FabushiBackendClient,
     target: &str,
     overrides: WebsiteDraftOverrides,
+    channel: Option<String>,
+    source_rev_id: Option<String>,
     confirm_review_quota: bool,
     provider_overrides: CliReviewProviderOverrides,
     explicit_data_dir: Option<&str>,
 ) -> Result<CliOutcome, CliError> {
+    let normalized_channel = match channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "stable" | "beta") {
+                return Err(CliError::Validation(format!(
+                    "Invalid --channel '{raw}' (expected: stable or beta)"
+                )));
+            }
+            Some(lower)
+        }
+        None => None,
+    };
+    let normalized_source_rev_id = source_rev_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     // 1. Validate authentication BEFORE running AI review so user quota is never wasted on 401.
     let token = backend.require_token()?.to_string();
     let server_url = backend.server_url().to_string();
@@ -976,7 +1000,12 @@ async fn execute_publish(
     let approved = service
         .get_approved_submission_payload(&reviewed.draft_id)
         .map_err(map_submission_err)?;
-    let submit_req = build_submit_store_request(&approved, fapp_bytes_opt.as_deref())?;
+    let submit_req = build_submit_store_request(
+        &approved,
+        fapp_bytes_opt.as_deref(),
+        normalized_source_rev_id,
+        normalized_channel,
+    )?;
 
     let http = HttpClient::new_with_timeout(
         server_url,
@@ -1302,6 +1331,8 @@ fn apply_cli_overrides_to_manifest(
 fn build_submit_store_request(
     approved: &fabushi_harness::apps::ApprovedSubmissionPayload,
     fapp_bytes: Option<&[u8]>,
+    source_rev_id: Option<String>,
+    channel: Option<String>,
 ) -> Result<SubmitStoreAppRequest, CliError> {
     let manifest: ProtoFabushiAppManifestV1 = serde_json::from_value(
         serde_json::to_value(&approved.manifest)
@@ -1339,10 +1370,13 @@ fn build_submit_store_request(
         preflight_report,
         review_attestation,
         source_track,
+        source_rev_id,
+        channel,
+        upgrade_diff_summary: None,
     })
 }
 
-fn validate_server_http_url(raw: &str) -> Result<(), CliError> {
+pub(crate) fn validate_server_http_url(raw: &str) -> Result<(), CliError> {
     let trimmed = raw.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
         || trimmed.len() <= "http://".len()
@@ -1354,7 +1388,7 @@ fn validate_server_http_url(raw: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-fn resolve_cli_data_dir(explicit: Option<&str>) -> Result<PathBuf, CliError> {
+pub(crate) fn resolve_cli_data_dir(explicit: Option<&str>) -> Result<PathBuf, CliError> {
     if let Some(dir) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
@@ -1370,7 +1404,10 @@ fn resolve_cli_data_dir(explicit: Option<&str>) -> Result<PathBuf, CliError> {
     Ok(std::env::temp_dir().join(".fabushi"))
 }
 
-fn resolve_developer_user_id(opts: &GlobalOptions, backend: &FabushiBackendClient) -> String {
+pub(crate) fn resolve_developer_user_id(
+    opts: &GlobalOptions,
+    backend: &FabushiBackendClient,
+) -> String {
     if let Some(uid) = opts.user_id {
         return format!("u{uid}");
     }
@@ -1395,7 +1432,16 @@ fn load_developer_signing_key(
     isolated_data_dir: bool,
     data_dir: &Path,
     user_id: &str,
-) -> Result<fabushi_harness::apps::DeveloperSigningKey, CliError> {
+) -> Result<DeveloperSigningKey, CliError> {
+    if let Some(env_hex) = non_empty_env(&["FABUSHI_DEV_SIGNING_KEY_HEX", "FABUSHI_DEV_SIGNING_KEY"])
+    {
+        let sk = signing_key_from_hex(&env_hex).map_err(|e| {
+            CliError::Validation(format!(
+                "Invalid FABUSHI_DEV_SIGNING_KEY_HEX / FABUSHI_DEV_SIGNING_KEY: {e}"
+            ))
+        })?;
+        return Ok(DeveloperSigningKey::from_signing_key(sk));
+    }
     let store = if isolated_data_dir {
         DeveloperSigningKeyStore::with_isolated_keyfile_dir(data_dir.join("keys"))
     } else {
@@ -1449,7 +1495,7 @@ fn map_submission_err(err: SubmissionError) -> CliError {
     }
 }
 
-fn map_store_http_err(err: HttpClientError) -> CliError {
+pub(crate) fn map_store_http_err(err: HttpClientError) -> CliError {
     match err {
         HttpClientError::Unauthorized(msg) => CliError::Unauthorized(msg),
         HttpClientError::Conflict(msg) => CliError::ServerError {
@@ -1470,7 +1516,7 @@ fn map_store_http_err(err: HttpClientError) -> CliError {
     }
 }
 
-fn render_store_outcome(
+pub(crate) fn render_store_outcome(
     opts: &GlobalOptions,
     data: Value,
     exit_code: i32,
@@ -2059,7 +2105,7 @@ mod tests {
         let approved = service
             .get_approved_submission_payload(&reviewed.draft_id)
             .expect("approved payload");
-        let req = build_submit_store_request(&approved, None).expect("build submit dto");
+        let req = build_submit_store_request(&approved, None, None, None).expect("build submit dto");
         assert_eq!(req.distribution_kind, ProtoAppDistributionKind::HostedUrl);
         assert!(req.fapp_package_base64.is_none());
         assert_eq!(req.manifest.id, "web.thirdparty.com.sarvakosa");

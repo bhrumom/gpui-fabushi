@@ -29,7 +29,12 @@ pub mod package;
 mod package_verify;
 pub mod preflight;
 mod preflight_scan;
+pub mod repo;
+mod repo_diff;
+pub mod repo_git;
+pub mod repo_vault;
 pub mod reviewer;
+mod reviewer_diff;
 mod reviewer_keys;
 pub mod runtime;
 mod runtime_auth_payments;
@@ -53,6 +58,8 @@ mod tests_auth_payments;
 #[cfg(test)]
 mod tests_ecosystem;
 #[cfg(test)]
+mod tests_repo;
+#[cfg(test)]
 mod tests_security;
 #[cfg(test)]
 mod tests_wasm_headless;
@@ -68,18 +75,18 @@ pub use installer::{
 };
 pub use manifest::{
     AiToolContribution, AiToolExecutionMode, AppAuthorSpec, AppCapabilitiesSpec, AppCompatSpec,
-    AppContributions, AppDistributionKind, AppEntrypointsSpec, AppLocalizedStrings,
-    AppNetworkPolicy, AppPlatform, AppReviewBadgeSpec, AppSourceTrack, AppStoreListingSpec,
-    AppTrustTier, CANONICAL_APP_CAPABILITIES, ContextInspectorContribution, FABUSHI_APP_SCHEMA_V1,
-    FABUSHI_APP_URI_SCHEME, FABUSHI_FAPP_MIME_TYPE, FABUSHI_HOST_API_VERSION,
-    FABUSHI_HOST_PROTOCOL_V1, FabushiAppManifestV1, FappSignatureEnvelope, FloatingPipContribution,
-    HIGH_RISK_CAPABILITIES, HookContribution, HostedWebAppSpec, HostedWebBridgeMode,
-    HostedWebEmbeddability, HostedWebOwnershipMode, ManifestError, MessageCardContribution,
-    NavRailContribution, NegotiatedCapabilities, PermissionDiffReport, SemVer, SkillContribution,
-    SlashCommandContribution, TrustTierChange, WorkflowContribution, check_host_api_compatibility,
-    compute_permission_diff, default_host_capabilities, is_valid_app_id, is_valid_app_slug,
-    negotiate_capabilities, validate_manifest, validate_network_host,
-    validate_safe_archive_rel_path,
+    AppContributions, AppDistributionKind, AppEntrypointsSpec, AppForkSourceSpec,
+    AppLocalizedStrings, AppNetworkPolicy, AppPlatform, AppReviewBadgeSpec, AppSourceTrack,
+    AppStoreListingSpec, AppTrustTier, CANONICAL_APP_CAPABILITIES, ContextInspectorContribution,
+    FABUSHI_APP_SCHEMA_V1, FABUSHI_APP_URI_SCHEME, FABUSHI_FAPP_MIME_TYPE,
+    FABUSHI_HOST_API_VERSION, FABUSHI_HOST_PROTOCOL_V1, FabushiAppManifestV1,
+    FappSignatureEnvelope, FloatingPipContribution, HIGH_RISK_CAPABILITIES, HookContribution,
+    HostedWebAppSpec, HostedWebBridgeMode, HostedWebEmbeddability, HostedWebOwnershipMode,
+    ManifestError, MessageCardContribution, NavRailContribution, NegotiatedCapabilities,
+    PermissionDiffReport, SemVer, SkillContribution, SlashCommandContribution, TrustTierChange,
+    WorkflowContribution, check_host_api_compatibility, compute_permission_diff,
+    default_host_capabilities, is_valid_app_id, is_valid_app_slug, negotiate_capabilities,
+    validate_manifest, validate_network_host, validate_safe_archive_rel_path,
 };
 pub use mobile_ffi::{FabushiMobileAppCore, MobileAssetPayload, MobileCoreError};
 pub use package::{
@@ -87,14 +94,32 @@ pub use package::{
     MAX_FAPP_COMPRESSED_BYTES, MAX_FAPP_COMPRESSION_RATIO, MAX_FAPP_FILES,
     MAX_FAPP_SINGLE_FILE_BYTES, MAX_FAPP_UNCOMPRESSED_BYTES, PackageError, PackageSecurityFinding,
     PackageSecurityReport, SIGNATURE_PATH, VerifiedFappPackage, build_integrity_manifest,
-    generate_ed25519_keypair, inspect_and_verify_fapp, is_host_allowed_by_policy, sha256_hex,
-    sign_integrity_bytes, signing_key_from_hex, verify_bytes_sha256_ct, verifying_key_from_hex,
+    generate_ed25519_keypair, inspect_and_verify_fapp, is_excluded_package_entry,
+    is_host_allowed_by_policy, sha256_hex, sign_integrity_bytes, signing_key_from_hex,
+    verify_bytes_sha256_ct, verifying_key_from_hex,
 };
 pub use preflight::{
     MAX_FAPP_REVIEW_EXCERPT_BYTES, MAX_HOSTED_REVIEW_EXCERPT_BYTES, PreflightAnalysis,
     PreflightError, PreflightFinding, PreflightFindingSeverity, PreflightReport,
     ReviewSourceExcerpt, compute_hosted_url_content_sha256, compute_preflight_report_hash,
     run_preflight_fapp, run_preflight_hosted_url,
+};
+pub use repo::{
+    MiniAppFileChangeKind, MiniAppFileDiff, MiniAppFileEntry, MiniAppRevisionTree,
+    MiniAppUpgradeDiffReport, RepoError, SemVerBumpKind, bump_semver, compute_tree_diff,
+    draft_release_notes, is_likely_binary,
+};
+pub use repo_git::{
+    GitCheckpointEntry, MINIAPP_DEFAULT_GITIGNORE, configure_and_push_github_remote,
+    create_git_checkpoint, generate_github_publish_workflow, init_miniapp_git_repo,
+    list_git_checkpoints, revert_git_to_checkpoint, tag_git_release, unpack_tree_to_workspace,
+    validate_github_https_repo_url,
+};
+pub use repo_vault::{
+    DEVELOPER_KEY_VAULT_SCHEMA_VERSION, DeveloperSigningKeyVaultRecord,
+    USER_VAULT_DEVELOPER_KEY_CATEGORY, USER_VAULT_DEVELOPER_KEY_NAME,
+    export_developer_key_for_vault, import_developer_key_from_vault,
+    validate_developer_key_vault_record,
 };
 pub use reviewer::{
     AppReviewAiCompletion, AppReviewAiDriver, DeveloperSigningKey, DeveloperSigningKeyStore,
@@ -103,8 +128,9 @@ pub use reviewer::{
     OFFICIAL_REVIEW_MIN_PRIVACY_SCORE, OFFICIAL_REVIEW_MIN_SECURITY_SCORE,
     OFFICIAL_REVIEW_RUBRIC_VERSION, OFFICIAL_REVIEW_SYSTEM_PROMPT, ReviewDecision,
     ReviewDimensionScores, ReviewIssue, ReviewProgressEvent, ReviewTokenUsage, ReviewVerdict,
-    ReviewerError, build_fenced_review_prompt, canonical_attestation_signing_payload,
-    key_id_for_verifying_key, official_rubric_prompt_sha256, parse_and_enforce_verdict,
+    ReviewerError, build_diff_aware_review_user_prompt, build_fenced_review_prompt,
+    canonical_attestation_signing_payload, key_id_for_verifying_key,
+    official_rubric_prompt_sha256, parse_and_enforce_verdict, run_official_ai_review_with_diff,
     run_official_local_ai_review, sign_review_attestation, verify_review_attestation,
 };
 pub use runtime::{

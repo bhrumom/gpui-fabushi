@@ -1209,6 +1209,12 @@ pub fn builtin_flagship_catalog_item(
             ]
         });
 
+    let listing_ref = manifest.as_ref().and_then(|m| m.listing.as_ref());
+    let release_notes = listing_ref.and_then(|l| l.release_notes.clone());
+    let repository_url = listing_ref.and_then(|l| l.repository_url.clone());
+    let allow_remix = listing_ref.is_some_and(|l| l.allow_remix);
+    let forked_from = listing_ref.and_then(|l| l.forked_from.clone());
+
     AppCatalogItemDto {
         id: fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID.to_string(),
         slug: fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_SLUG.to_string(),
@@ -1228,6 +1234,12 @@ pub fn builtin_flagship_catalog_item(
         install_count: 0,
         manifest,
         versions: Vec::new(),
+        active_channel: Some("stable".to_string()),
+        beta_version: None,
+        repository_url,
+        allow_remix,
+        forked_from,
+        release_notes,
         ..Default::default()
     }
 }

@@ -2,6 +2,7 @@ pub mod actions;
 pub mod atproto_bridge;
 pub mod auth;
 pub mod bus;
+pub mod cloud_miniapp_studio_bridge;
 pub mod coding_agent_broker;
 pub mod config;
 pub mod db;

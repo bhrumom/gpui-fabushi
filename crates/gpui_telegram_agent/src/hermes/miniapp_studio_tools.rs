@@ -14,44 +14,62 @@
 //! - `miniapp_publish_submission` reads ONLY the kernel-persisted signed attestation from
 //!   `SubmissionService::get_approved_submission_payload`, re-verifying SHA-256 and Ed25519 signature.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use base64::Engine as _;
+use chrono::Utc;
 use fabushi_harness::apps::{
-    AppDistributionKind, AppReviewAiCompletion, AppReviewAiDriver, AppSourceTrack,
-    ApprovedSubmissionPayload, DeveloperSigningKey, DeveloperSigningKeyStore,
-    FabushiAppManifestV1, FappVerificationPolicy, MANIFEST_PATH, MAX_FAPP_COMPRESSED_BYTES,
-    MiniAppScaffoldRequest, MiniAppTemplateKind, OFFICIAL_REVIEW_RUBRIC_VERSION, ReviewDecision,
+    AppDistributionKind, AppReviewAiCompletion, AppReviewAiDriver, AppReviewBadgeSpec,
+    AppSourceTrack, AppStoreListingSpec, ApprovedSubmissionPayload, DeveloperSigningKey,
+    DeveloperSigningKeyStore, FabushiAppManifestV1, FappVerificationPolicy, MANIFEST_PATH,
+    MAX_FAPP_COMPRESSED_BYTES, MiniAppFileChangeKind as HarnessMiniAppFileChangeKind,
+    MiniAppFileDiff as HarnessMiniAppFileDiff, MiniAppRevisionTree, MiniAppScaffoldRequest,
+    MiniAppTemplateKind, MiniAppUpgradeDiffReport, OFFICIAL_REVIEW_RUBRIC_VERSION,
+    PermissionDiffReport, PreflightAnalysis, REVIEW_CONSENT_TOOL_NAME, ReviewDecision,
     ReviewProgressEvent, ReviewTokenUsage, ReviewerError, SubmissionDraft, SubmissionService,
     SubmissionStatus, WebInspectError, WebsiteDraftOverrides, WebsiteInspectionReport,
-    default_miniapp_studio_root, inspect_website_url, normalize_public_https_url,
-    pack_miniapp_project_for_store, scaffold_miniapp_project, sha256_hex, validate_manifest,
+    compute_tree_diff, default_miniapp_studio_root, inspect_website_url, normalize_public_https_url,
+    pack_miniapp_project_for_store, run_official_ai_review_with_diff, run_preflight_fapp,
+    run_preflight_hosted_url, scaffold_miniapp_project, sha256_hex, validate_manifest,
 };
 use fabushi_harness::brand::BrandConfigPaths;
-use fabushi_harness::security::approval::sanitize_tool_arguments;
+use fabushi_harness::security::approval::{
+    ApprovalCheckResult, canonical_args_sha256, sanitize_tool_arguments,
+};
 use gpui_telegram_proto::miniapp_package_contracts::{
     AppDistributionKind as ProtoAppDistributionKind, AppSourceTrack as ProtoAppSourceTrack,
     FabushiAppManifestV1 as ProtoFabushiAppManifestV1,
 };
+use gpui_telegram_proto::miniapp_repo_contracts::{
+    MiniAppBumpVersionRequest, MiniAppBumpVersionResponse, MiniAppChannelUpdateRequest,
+    MiniAppChannelUpdateResponse, MiniAppCommitRequest, MiniAppCommitResponse, MiniAppDiffResponse,
+    MiniAppFileChangeKind as ProtoMiniAppFileChangeKind, MiniAppForkRequest, MiniAppForkResponse,
+    MiniAppGitHubLinkRequest, MiniAppReleaseChannel, MiniAppRepoInfoDto, MiniAppRevertRequest,
+    MiniAppRevisionsResponse, MiniAppTreeResponse,
+};
 use gpui_telegram_proto::miniapp_submission_contracts::{
     LocalAiReviewAttestationDto, ManageSubmissionStatusResponse, MyAppSubmissionsResponse,
-    PreflightReportDto, SubmitStoreAppRequest, SubmitStoreAppResponse,
+    PreflightReportDto, SubmitStoreAppRequest, SubmitStoreAppResponse, UpgradeDiffSummaryDto,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::mcp::ToolRiskLevel;
 
+use super::miniapp_repo_tools::{
+    execute_miniapp_repo_tool, is_miniapp_repo_tool, miniapp_repo_tool_specs,
+};
 use super::providers::{
     ApiMode, ProviderChatMessage, ProviderError, ProviderRequest, ProviderRouter, SystemPromptTier,
 };
 use super::toolsets::{HermesToolContext, HermesToolResult, HermesToolSpec, ToolsetId};
 
-/// All 8 progressive Bot MiniApp Studio & Official Store Publishing tool names.
+/// All 15 progressive Bot MiniApp Studio, Official Store Publishing & Repo/Lifecycle tool names.
 pub const MINIAPP_STUDIO_TOOL_NAMES: &[&str] = &[
     "miniapp_inspect_website",
     "miniapp_scaffold_project",
@@ -61,9 +79,16 @@ pub const MINIAPP_STUDIO_TOOL_NAMES: &[&str] = &[
     "miniapp_publish_submission",
     "miniapp_list_my_submissions",
     "miniapp_manage_submission",
+    "miniapp_repo_history",
+    "miniapp_repo_diff",
+    "miniapp_repo_checkpoint",
+    "miniapp_bump_version",
+    "miniapp_manage_channels",
+    "miniapp_fork_app",
+    "miniapp_github_sync",
 ];
 
-/// Returns `true` if `name` is one of the 8 built-in MiniApp Studio & App Store tools.
+/// Returns `true` if `name` is one of the 15 built-in MiniApp Studio, Store & Repo tools.
 pub fn is_miniapp_studio_tool(name: &str) -> bool {
     MINIAPP_STUDIO_TOOL_NAMES.contains(&name)
 }
@@ -76,7 +101,7 @@ pub fn review_consent_session_id(draft_id: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Canonical Host Bridge Contract (locked 1:1 with `desktop-runtime`)
+// Canonical Host Bridge Contract (locked 1:1 with `desktop-studio` & `server-repo`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +165,92 @@ pub trait MiniAppStudioHostBridge: Send + Sync {
         action: &str,
         reason: Option<&str>,
     ) -> Result<ManageSubmissionStatusResponse, String>;
+
+    // --- Cloud MiniApp Repo, Versioning, Channels, GitHub Sync & Fork ---
+
+    /// Fetch cloud repository summary metadata for `app_id`.
+    async fn get_repo_info(&self, app_id: &str) -> Result<MiniAppRepoInfoDto, String> {
+        let _ = app_id;
+        Err("MiniApp repo operation not supported on this host".to_string())
+    }
+    /// List cloud revision history for `app_id`.
+    async fn list_repo_revisions(&self, app_id: &str) -> Result<MiniAppRevisionsResponse, String> {
+        let _ = app_id;
+        Err("MiniApp repo operation not supported on this host".to_string())
+    }
+    /// Fetch cloud file tree & contents for `app_id` at `rev_id` (or `HEAD` when `None`).
+    async fn get_repo_tree(
+        &self,
+        app_id: &str,
+        rev_id: Option<&str>,
+    ) -> Result<MiniAppTreeResponse, String> {
+        let _ = (app_id, rev_id);
+        Err("MiniApp repo operation not supported on this host".to_string())
+    }
+    /// Compute file diffs, permission diff, and suggested release notes between two cloud revisions.
+    async fn get_repo_diff(
+        &self,
+        app_id: &str,
+        from_rev_id: Option<&str>,
+        to_rev_id: Option<&str>,
+    ) -> Result<MiniAppDiffResponse, String> {
+        let _ = (app_id, from_rev_id, to_rev_id);
+        Err("MiniApp repo operation not supported on this host".to_string())
+    }
+    /// Commit file upserts and deletes to `app_id`'s cloud repository.
+    async fn commit_repo_changes(
+        &self,
+        app_id: &str,
+        req: &MiniAppCommitRequest,
+    ) -> Result<MiniAppCommitResponse, String> {
+        let _ = (app_id, req);
+        Err("MiniApp repo operation not supported on this host".to_string())
+    }
+    /// Non-destructively revert `app_id`'s cloud repository to an earlier revision.
+    async fn revert_repo_revision(
+        &self,
+        app_id: &str,
+        req: &MiniAppRevertRequest,
+    ) -> Result<MiniAppCommitResponse, String> {
+        let _ = (app_id, req);
+        Err("MiniApp repo operation not supported on this host".to_string())
+    }
+    /// Bump SemVer & release notes on `app_id`'s cloud repository.
+    async fn bump_repo_version(
+        &self,
+        app_id: &str,
+        req: &MiniAppBumpVersionRequest,
+    ) -> Result<MiniAppBumpVersionResponse, String> {
+        let _ = (app_id, req);
+        Err("MiniApp repo operation not supported on this host".to_string())
+    }
+    /// Update `stable` or `beta` channel pointer to a verified published version (supports instant rollback).
+    async fn update_app_channel(
+        &self,
+        app_id: &str,
+        req: &MiniAppChannelUpdateRequest,
+    ) -> Result<MiniAppChannelUpdateResponse, String> {
+        let _ = (app_id, req);
+        Err("MiniApp repo operation not supported on this host".to_string())
+    }
+    /// Link/update GitHub `repositoryUrl` and `allowRemix` settings on `app_id`'s cloud repository.
+    async fn update_repo_github_settings(
+        &self,
+        app_id: &str,
+        req: &MiniAppGitHubLinkRequest,
+    ) -> Result<MiniAppRepoInfoDto, String> {
+        let _ = (app_id, req);
+        Err("MiniApp repo operation not supported on this host".to_string())
+    }
+    /// Fork/remix an `allowRemix: true` Store app into a new user-owned MiniApp repository.
+    async fn fork_store_app(
+        &self,
+        app_id: &str,
+        req: &MiniAppForkRequest,
+    ) -> Result<MiniAppForkResponse, String> {
+        let _ = (app_id, req);
+        Err("MiniApp repo operation not supported on this host".to_string())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -318,12 +429,13 @@ impl AppReviewAiDriver for HermesAppReviewAiDriver {
 // Tool Specs (8 Progressive MiniApp Studio Tools — ZERO Trust/Verdict Fields)
 // ---------------------------------------------------------------------------
 
-/// Returns the 8 built-in `HermesToolSpec` definitions for Fabushi MiniApp Studio & Official Store Publishing.
+/// Returns all 15 built-in `HermesToolSpec` definitions for Fabushi MiniApp Studio, Official Store
+/// Publishing, and Cloud/Local Repo Lifecycle management.
 ///
 /// Registered under `ToolsetId::Core` (so Desktop Bots are never blocked by server-only `PlatformIm`
 /// restrictions) and exposed progressively via the `"miniapp_studio"` scene.
 pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
-    vec![
+    let mut specs = vec![
         HermesToolSpec::new(
             "miniapp_inspect_website",
             ToolsetId::Core,
@@ -412,7 +524,7 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_prepare_submission",
             ToolsetId::Core,
-            "Prepare a dual-track Official Fabushi App Store submission draft (Track A 'hostedUrl' public HTTPS website OR Track B 'fappBundle' local project directory/.fapp archive), run Stage-1 deterministic Preflight & SAST (0 LLM tokens), and return draft_id, content_sha256, preflight_report, estimated review tokens, and active local AI provider readiness.",
+            "Prepare a dual-track Official Fabushi App Store submission draft (Track A 'hostedUrl' public HTTPS website OR Track B 'fappBundle' local project directory/.fapp archive), run Stage-1 deterministic Preflight & SAST (0 LLM tokens), optionally bind source_rev_id/channel and upgrade diff context, and return draft_id, content_sha256, preflight_report, estimated review tokens, and active local AI provider readiness.",
             json!({
                 "type": "object",
                 "properties": {
@@ -441,6 +553,15 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
                         "type": "string",
                         "enum": ["thirdPartyUrl", "botCoCreated", "sdkUploaded"],
                         "description": "Optional source track tag."
+                    },
+                    "source_rev_id": {
+                        "type": "string",
+                        "description": "Optional cloud repository revision ID associated with this submission."
+                    },
+                    "channel": {
+                        "type": "string",
+                        "enum": ["stable", "beta"],
+                        "description": "Optional target release channel pointer ('stable' or 'beta', defaults to 'stable')."
                     }
                 },
                 "required": ["kind", "target"],
@@ -452,13 +573,22 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_request_official_review",
             ToolsetId::Core,
-            "Request explicit user confirmation in Desktop UI to spend their own local AI quota, then execute the isolated zero-tool Official Fabushi AI Reviewer Bot against a prepared draft_id, sign the Ed25519 attestation, and return the full 6-dimension verdict, scores, blockingIssues, warnings, fixHints, and tokenUsage.",
+            "Request explicit user confirmation in Desktop UI to spend their own local AI quota, then execute the isolated zero-tool Official Fabushi AI Reviewer Bot (automatically using diff-aware upgrade review when upgrading an existing app_id with a repo diff available), sign the Ed25519 attestation, and return the full 6-dimension verdict, scores, blockingIssues, warnings, fixHints, and tokenUsage.",
             json!({
                 "type": "object",
                 "properties": {
                     "draft_id": {
                         "type": "string",
                         "description": "Submission draft ID returned by miniapp_prepare_submission."
+                    },
+                    "source_rev_id": {
+                        "type": "string",
+                        "description": "Optional cloud repository revision ID associated with this review."
+                    },
+                    "channel": {
+                        "type": "string",
+                        "enum": ["stable", "beta"],
+                        "description": "Optional target release channel pointer ('stable' or 'beta')."
                     }
                 },
                 "required": ["draft_id"],
@@ -470,13 +600,22 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "miniapp_publish_submission",
             ToolsetId::Core,
-            "Publish an Official-AI-Review-approved draft_id to the Official Fabushi App Store Server using ONLY the kernel-persisted signed attestation from SQLite, and return app_id, status, deep_link, review_score, and message.",
+            "Publish an Official-AI-Review-approved draft_id to the Official Fabushi App Store Server using ONLY the kernel-persisted signed attestation from SQLite, optionally targeting a specific source_rev_id and release channel ('stable' or 'beta'), and return app_id, status, deep_link, review_score, and message.",
             json!({
                 "type": "object",
                 "properties": {
                     "draft_id": {
                         "type": "string",
                         "description": "Submission draft ID that passed Official Local AI Review with decision 'approve'."
+                    },
+                    "source_rev_id": {
+                        "type": "string",
+                        "description": "Optional cloud repository revision ID to associate with this published version."
+                    },
+                    "channel": {
+                        "type": "string",
+                        "enum": ["stable", "beta"],
+                        "description": "Optional target release channel pointer ('stable' or 'beta', defaults to 'stable')."
                     }
                 },
                 "required": ["draft_id"],
@@ -529,7 +668,9 @@ pub fn miniapp_studio_tool_specs() -> Vec<HermesToolSpec> {
             ToolRiskLevel::Medium,
             false,
         ),
-    ]
+    ];
+    specs.extend(miniapp_repo_tool_specs());
+    specs
 }
 
 // ---------------------------------------------------------------------------
@@ -600,14 +741,25 @@ pub fn approved_payload_to_submit_request(
         preflight_report,
         review_attestation,
         source_track,
+        source_rev_id: None,
+        channel: None,
+        upgrade_diff_summary: None,
     })
 }
 
 // ---------------------------------------------------------------------------
-// Bounded Inspection Cache & Test-Only Scoped Overrides
+// Bounded Inspection / Release-Context Caches & Test-Only Scoped Overrides
 // ---------------------------------------------------------------------------
 
 const MAX_CACHED_INSPECTIONS: usize = 64;
+
+#[derive(Debug, Clone, Default)]
+struct DraftReleaseContext {
+    source_rev_id: Option<String>,
+    channel: Option<MiniAppReleaseChannel>,
+    previous_version: Option<String>,
+    upgrade_diff: Option<MiniAppUpgradeDiffReport>,
+}
 
 fn inspection_cache() -> &'static Mutex<HashMap<String, WebsiteInspectionReport>> {
     static CACHE: OnceLock<Mutex<HashMap<String, WebsiteInspectionReport>>> = OnceLock::new();
@@ -632,14 +784,398 @@ fn get_cached_website_inspection(draft_id: &str) -> Option<WebsiteInspectionRepo
         .and_then(|guard| guard.get(draft_id).cloned())
 }
 
+fn release_context_cache() -> &'static Mutex<HashMap<String, DraftReleaseContext>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, DraftReleaseContext>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_draft_release_context(draft_id: &str, ctx: DraftReleaseContext) {
+    if let Ok(mut guard) = release_context_cache().lock() {
+        if guard.len() >= MAX_CACHED_INSPECTIONS && !guard.contains_key(draft_id) {
+            if let Some(first_key) = guard.keys().next().cloned() {
+                guard.remove(&first_key);
+            }
+        }
+        guard.insert(draft_id.to_string(), ctx);
+    }
+}
+
+fn get_cached_draft_release_context(draft_id: &str) -> Option<DraftReleaseContext> {
+    release_context_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(draft_id).cloned())
+}
+
+pub(super) fn tree_from_proto_response(
+    resp: &MiniAppTreeResponse,
+) -> Result<MiniAppRevisionTree, String> {
+    let mut files = BTreeMap::new();
+    for item in &resp.files {
+        let bytes = if let Some(ref b64) = item.base64_content {
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("Invalid base64 content for '{}': {e}", item.path))?
+        } else if let Some(ref text) = item.text_content {
+            text.as_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        files.insert(item.path.clone(), bytes);
+    }
+    if !files.contains_key(MANIFEST_PATH) {
+        if let Some(ref manifest_json) = resp.manifest_json {
+            files.insert(MANIFEST_PATH.to_string(), manifest_json.as_bytes().to_vec());
+        }
+    }
+    MiniAppRevisionTree::new(files).map_err(|e| e.to_string())
+}
+
+fn proto_diff_to_upgrade_report(
+    resp: &MiniAppDiffResponse,
+    from_version: Option<String>,
+    to_version: &str,
+) -> MiniAppUpgradeDiffReport {
+    let mut files = Vec::with_capacity(resp.files.len());
+    let mut added_files = Vec::new();
+    let mut modified_files = Vec::new();
+    let mut removed_files = Vec::new();
+
+    for f in &resp.files {
+        let kind = match f.kind {
+            ProtoMiniAppFileChangeKind::Added => {
+                added_files.push(f.path.clone());
+                HarnessMiniAppFileChangeKind::Added
+            }
+            ProtoMiniAppFileChangeKind::Modified => {
+                modified_files.push(f.path.clone());
+                HarnessMiniAppFileChangeKind::Modified
+            }
+            ProtoMiniAppFileChangeKind::Removed => {
+                removed_files.push(f.path.clone());
+                HarnessMiniAppFileChangeKind::Removed
+            }
+        };
+        files.push(HarnessMiniAppFileDiff {
+            path: f.path.clone(),
+            kind,
+            old_sha256: f.old_sha256.clone(),
+            new_sha256: f.new_sha256.clone(),
+            is_binary: f.is_binary,
+            unified_diff: f.unified_diff.clone(),
+            lines_added: f.lines_added,
+            lines_removed: f.lines_removed,
+        });
+    }
+
+    let has_perm_changes = !resp.added_capabilities.is_empty()
+        || !resp.removed_capabilities.is_empty()
+        || !resp.added_hosts.is_empty()
+        || resp.requires_permission_approval;
+    let permission_diff = has_perm_changes.then(|| PermissionDiffReport {
+        app_id: resp.app_id.clone(),
+        from_version: from_version.unwrap_or_default(),
+        to_version: to_version.to_string(),
+        added_required: resp.added_capabilities.clone(),
+        added_optional: Vec::new(),
+        removed_capabilities: resp.removed_capabilities.clone(),
+        added_hosts: resp.added_hosts.clone(),
+        removed_hosts: Vec::new(),
+        trust_tier_changed: None,
+        requires_user_approval: resp.requires_permission_approval,
+    });
+
+    MiniAppUpgradeDiffReport {
+        old_tree_sha256: resp.from_rev_id.clone().unwrap_or_default(),
+        new_tree_sha256: resp.to_rev_id.clone(),
+        files,
+        added_files,
+        modified_files,
+        removed_files,
+        total_lines_added: resp.total_added,
+        total_lines_removed: resp.total_removed,
+        permission_diff,
+        suggested_release_notes: resp.suggested_release_notes.clone(),
+    }
+}
+
+fn upgrade_report_to_summary_dto(
+    report: &MiniAppUpgradeDiffReport,
+    previous_version: Option<&str>,
+) -> UpgradeDiffSummaryDto {
+    let added_capabilities: Vec<String> = report
+        .permission_diff
+        .as_ref()
+        .map(|p| {
+            p.added_required
+                .iter()
+                .chain(p.added_optional.iter())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let added_hosts: Vec<String> = report
+        .permission_diff
+        .as_ref()
+        .map(|p| p.added_hosts.clone())
+        .unwrap_or_default();
+    UpgradeDiffSummaryDto {
+        previous_version: previous_version.unwrap_or_default().to_string(),
+        changed_files: report.modified_files.clone(),
+        added_files: report.added_files.clone(),
+        removed_files: report.removed_files.clone(),
+        added_capabilities,
+        added_hosts,
+        lines_added: report.total_lines_added,
+        lines_removed: report.total_lines_removed,
+    }
+}
+
+async fn resolve_upgrade_diff_for_draft(
+    bridge: &dyn MiniAppStudioHostBridge,
+    draft: &SubmissionDraft,
+    fapp_bytes: Option<&[u8]>,
+    source_rev_id: Option<&str>,
+) -> Option<(MiniAppUpgradeDiffReport, Option<String>)> {
+    if draft.distribution_kind != AppDistributionKind::FappBundle {
+        return None;
+    }
+    let repo = bridge.get_repo_info(&draft.app_id).await.ok()?;
+    let prev_ver_hint = repo
+        .active_stable_version
+        .clone()
+        .or_else(|| repo.active_beta_version.clone());
+
+    let candidate_tree = fapp_bytes.and_then(|b| MiniAppRevisionTree::from_fapp_bytes(b).ok());
+    let candidate_sha = candidate_tree.as_ref().map(MiniAppRevisionTree::tree_sha256);
+
+    let revs_resp = bridge.list_repo_revisions(&draft.app_id).await.ok();
+    let baseline_rev_id = revs_resp
+        .as_ref()
+        .and_then(|resp| {
+            resp.revisions
+                .iter()
+                .find(|r| {
+                    r.release_version.is_some()
+                        && source_rev_id != Some(r.rev_id.as_str())
+                        && candidate_sha.as_deref() != Some(r.tree_sha256.as_str())
+                })
+                .map(|r| r.rev_id.clone())
+                .or_else(|| {
+                    source_rev_id.and_then(|sr| {
+                        resp.revisions
+                            .iter()
+                            .find(|r| r.rev_id == sr)
+                            .and_then(|r| r.parent_rev_id.clone())
+                    })
+                })
+        })
+        .or_else(|| {
+            repo.head_rev_id
+                .clone()
+                .filter(|h| source_rev_id != Some(h.as_str()))
+        });
+
+    if let (Some(cand_tree), Some(base_rev)) = (candidate_tree.as_ref(), baseline_rev_id.as_deref())
+    {
+        if let Ok(old_tree_resp) = bridge.get_repo_tree(&draft.app_id, Some(base_rev)).await {
+            if let Ok(old_tree) = tree_from_proto_response(&old_tree_resp) {
+                let report = compute_tree_diff(&old_tree, cand_tree);
+                if !report.files.is_empty() {
+                    let prev_ver = old_tree
+                        .manifest()
+                        .ok()
+                        .map(|m| m.version)
+                        .or(prev_ver_hint);
+                    return Some((report, prev_ver));
+                }
+            }
+        }
+    }
+
+    if let Ok(diff_resp) = bridge
+        .get_repo_diff(&draft.app_id, baseline_rev_id.as_deref(), source_rev_id)
+        .await
+    {
+        if !diff_resp.files.is_empty() {
+            let report = proto_diff_to_upgrade_report(
+                &diff_resp,
+                prev_ver_hint.clone(),
+                &draft.manifest.version,
+            );
+            return Some((report, prev_ver_hint));
+        }
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_diff_aware_official_review_for_draft(
+    svc: &SubmissionService,
+    session_id: &str,
+    draft_id: &str,
+    driver: &dyn AppReviewAiDriver,
+    dev_key: &DeveloperSigningKey,
+    client_version: &str,
+    fapp_bytes: Option<&[u8]>,
+    policy: &FappVerificationPolicy,
+    live_inspection: Option<&WebsiteInspectionReport>,
+    upgrade_diff: &MiniAppUpgradeDiffReport,
+) -> Result<SubmissionDraft, String> {
+    let mut draft = svc
+        .store()
+        .get(draft_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Submission draft '{draft_id}' not found"))?;
+
+    if !draft.preflight_report.passed {
+        return Err(format!(
+            "Draft '{}' has failing Stage-1 preflight ({} blocker(s))",
+            draft.draft_id,
+            draft.preflight_report.blockers.len().max(1)
+        ));
+    }
+    if !matches!(
+        draft.status,
+        SubmissionStatus::ReadyForReview | SubmissionStatus::ReviewChangesRequested
+    ) {
+        return Err(format!(
+            "Draft '{}' is in status '{:?}' and cannot run diff-aware official review",
+            draft.draft_id, draft.status
+        ));
+    }
+
+    // Re-run FULL Stage-1 preflight & SAST to detect artifact tampering and enforce all blockers.
+    let analysis: PreflightAnalysis = match draft.distribution_kind {
+        AppDistributionKind::FappBundle => {
+            let bytes = fapp_bytes.ok_or_else(|| {
+                "fapp_bytes must be supplied when reviewing a fappBundle draft".to_string()
+            })?;
+            run_preflight_fapp(bytes, policy).map_err(|e| e.to_string())?
+        }
+        AppDistributionKind::HostedUrl => {
+            run_preflight_hosted_url(&draft.manifest, live_inspection)
+                .map_err(|e| e.to_string())?
+        }
+    };
+
+    if !ct_eq_hex(&analysis.report.content_sha256, &draft.content_sha256) {
+        return Err(format!(
+            "Content SHA-256 mismatch for draft '{}': artifact changed after preparation",
+            draft.draft_id
+        ));
+    }
+    if !analysis.report.passed {
+        draft.status = SubmissionStatus::PreflightFailed;
+        draft.preflight_report = analysis.report;
+        draft.updated_at_ms = Utc::now().timestamp_millis();
+        let _ = svc.store().upsert(&draft);
+        return Err(format!(
+            "Draft '{}' failed Stage-1 preflight with {} blocker(s)",
+            draft.draft_id,
+            draft.preflight_report.blockers.len().max(1)
+        ));
+    }
+
+    // Atomically consume explicit human single-use ApproveOnce consent bound to (draftId, contentSha256, rubricVersion).
+    let consent_args = json!({
+        "draftId": draft.draft_id,
+        "contentSha256": draft.content_sha256,
+        "rubricVersion": OFFICIAL_REVIEW_RUBRIC_VERSION,
+    });
+    match svc.approvals().check_and_consume(
+        session_id,
+        REVIEW_CONSENT_TOOL_NAME,
+        &consent_args,
+        None,
+    ) {
+        ApprovalCheckResult::ApprovedOnceConsumed { .. } => {}
+        ApprovalCheckResult::RequiresApproval { args_sha256, .. } => {
+            return Err(format!(
+                "Explicit user ApproveOnce consent is required for draft '{}' (argsSha256={args_sha256})",
+                draft.draft_id
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "Explicit user ApproveOnce consent is required for draft '{}' (argsSha256={})",
+                draft.draft_id,
+                canonical_args_sha256(&consent_args)
+            ));
+        }
+    }
+
+    draft.status = SubmissionStatus::AiReviewing;
+    draft.last_error = None;
+    draft.updated_at_ms = Utc::now().timestamp_millis();
+    svc.store().upsert(&draft).map_err(|e| e.to_string())?;
+
+    match run_official_ai_review_with_diff(
+        driver,
+        &draft.manifest,
+        &analysis,
+        upgrade_diff,
+        dev_key.signing_key(),
+        client_version,
+    )
+    .await
+    {
+        Ok(attestation) => {
+            let approved = attestation.verdict.decision == ReviewDecision::Approve;
+            draft.preflight_report = analysis.report;
+            draft.status = if approved {
+                let listing = draft
+                    .manifest
+                    .listing
+                    .get_or_insert_with(AppStoreListingSpec::default);
+                listing.review_badge = Some(AppReviewBadgeSpec {
+                    rubric_version: attestation.rubric_version.clone(),
+                    overall_score: attestation.verdict.overall_score,
+                    reviewed_at: attestation.reviewed_at.clone(),
+                    reviewer_model: attestation.model_id.clone(),
+                });
+                SubmissionStatus::ReviewApproved
+            } else {
+                SubmissionStatus::ReviewChangesRequested
+            };
+            draft.attestation = Some(attestation);
+            draft.last_error = None;
+            draft.updated_at_ms = Utc::now().timestamp_millis();
+            svc.store().upsert(&draft).map_err(|e| e.to_string())?;
+            Ok(draft)
+        }
+        Err(err) => {
+            draft.status = SubmissionStatus::ReadyForReview;
+            draft.last_error = Some(err.to_string());
+            draft.updated_at_ms = Utc::now().timestamp_millis();
+            let _ = svc.store().upsert(&draft);
+            Err(err.to_string())
+        }
+    }
+}
+
+fn ct_eq_hex(a: &str, b: &str) -> bool {
+    let al = a.trim().to_ascii_lowercase();
+    let bl = b.trim().to_ascii_lowercase();
+    if al.len() != bl.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in al.bytes().zip(bl.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[cfg(test)]
 type TestWebsiteInspectorFn =
     Arc<dyn Fn(&str) -> Result<WebsiteInspectionReport, WebInspectError> + Send + Sync>;
 
 #[cfg(test)]
 tokio::task_local! {
-    static TEST_STUDIO_ROOT_OVERRIDE: PathBuf;
-    static TEST_KEYS_DIR_OVERRIDE: PathBuf;
+    pub(super) static TEST_STUDIO_ROOT_OVERRIDE: PathBuf;
+    pub(super) static TEST_KEYS_DIR_OVERRIDE: PathBuf;
     static TEST_WEBSITE_INSPECTOR_OVERRIDE: TestWebsiteInspectorFn;
 }
 
@@ -651,7 +1187,7 @@ async fn inspect_website_for_tool(url: &str) -> Result<WebsiteInspectionReport, 
     inspect_website_url(url).await
 }
 
-fn resolve_studio_root() -> Result<PathBuf, String> {
+pub(super) fn resolve_studio_root() -> Result<PathBuf, String> {
     #[cfg(test)]
     if let Ok(override_root) = TEST_STUDIO_ROOT_OVERRIDE.try_with(Clone::clone) {
         return Ok(override_root);
@@ -674,7 +1210,7 @@ fn load_developer_signing_key(user_id: &str) -> Result<DeveloperSigningKey, Stri
 }
 
 // ---------------------------------------------------------------------------
-// Central Dispatcher for All 8 MiniApp Studio Tools
+// Central Dispatcher for All 15 MiniApp Studio & Repo Tools
 // ---------------------------------------------------------------------------
 
 pub async fn execute_miniapp_studio_tool(
@@ -695,6 +1231,7 @@ pub async fn execute_miniapp_studio_tool(
         "miniapp_publish_submission" => tool_publish_submission(clean_args, ctx).await,
         "miniapp_list_my_submissions" => tool_list_my_submissions(clean_args, ctx).await,
         "miniapp_manage_submission" => tool_manage_submission(clean_args, ctx).await,
+        _ if is_miniapp_repo_tool(name) => execute_miniapp_repo_tool(name, clean_args, ctx).await,
         _ => HermesToolResult::err(name, format!("Unknown MiniApp Studio tool '{name}'")),
     }
 }
@@ -937,6 +1474,15 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
         );
     };
 
+    let source_rev_id_ov = get_non_empty_str(&args, "source_rev_id").map(ToOwned::to_owned);
+    let channel_ov = match get_non_empty_str(&args, "channel") {
+        Some(raw) => match MiniAppReleaseChannel::from_str(raw) {
+            Ok(ch) => Some(ch),
+            Err(err) => return HermesToolResult::err("miniapp_prepare_submission", err),
+        },
+        None => None,
+    };
+
     let bridge = match require_bridge("miniapp_prepare_submission", ctx) {
         Ok(b) => b,
         Err(err_res) => return err_res,
@@ -975,7 +1521,7 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
         None => None,
     };
 
-    let draft = match kind {
+    let (draft, prepared_fapp_bytes) = match kind {
         AppDistributionKind::HostedUrl => {
             let mut inspection = match inspect_website_for_tool(target).await {
                 Ok(r) => r,
@@ -1022,7 +1568,7 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
             match svc.prepare_website_draft(&inspection, Some(overrides)) {
                 Ok(draft) => {
                     cache_website_inspection(&draft.draft_id, inspection);
-                    draft
+                    (draft, None)
                 }
                 Err(err) => {
                     return HermesToolResult::err("miniapp_prepare_submission", err.to_string());
@@ -1116,13 +1662,40 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
                 source_track,
                 &policy,
             ) {
-                Ok(draft) => draft,
+                Ok(draft) => (draft, Some(fapp_bytes)),
                 Err(err) => {
                     return HermesToolResult::err("miniapp_prepare_submission", err.to_string());
                 }
             }
         }
     };
+
+    let (upgrade_diff, previous_version) = match resolve_upgrade_diff_for_draft(
+        bridge.as_ref(),
+        &draft,
+        prepared_fapp_bytes.as_deref(),
+        source_rev_id_ov.as_deref(),
+    )
+    .await
+    {
+        Some((diff, prev)) => (Some(diff), prev),
+        None => (None, None),
+    };
+    let upgrade_diff_summary = upgrade_diff
+        .as_ref()
+        .map(|d| upgrade_report_to_summary_dto(d, previous_version.as_deref()));
+
+    if source_rev_id_ov.is_some() || channel_ov.is_some() || upgrade_diff.is_some() {
+        cache_draft_release_context(
+            &draft.draft_id,
+            DraftReleaseContext {
+                source_rev_id: source_rev_id_ov.clone(),
+                channel: channel_ov,
+                previous_version,
+                upgrade_diff,
+            },
+        );
+    }
 
     bridge.notify_review_progress(
         &draft.draft_id,
@@ -1149,6 +1722,10 @@ async fn tool_prepare_submission(args: Value, ctx: &HermesToolContext) -> Hermes
         "slug": draft.slug,
         "distributionKind": draft.distribution_kind,
         "sourceTrack": draft.source_track,
+        "sourceRevId": source_rev_id_ov,
+        "channel": channel_ov.map(MiniAppReleaseChannel::as_str),
+        "upgradeDiffAvailable": upgrade_diff_summary.is_some(),
+        "upgradeDiffSummary": upgrade_diff_summary,
         "status": draft.status,
         "contentSha256": draft.content_sha256,
         "preflightReport": draft.preflight_report,
@@ -1182,6 +1759,15 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
             "Missing required parameter 'draft_id'",
         );
     };
+    let source_rev_id_arg = get_non_empty_str(&args, "source_rev_id").map(ToOwned::to_owned);
+    let channel_arg = match get_non_empty_str(&args, "channel") {
+        Some(raw) => match MiniAppReleaseChannel::from_str(raw) {
+            Ok(ch) => Some(ch),
+            Err(err) => return HermesToolResult::err("miniapp_request_official_review", err),
+        },
+        None => None,
+    };
+
     let bridge = match require_bridge("miniapp_request_official_review", ctx) {
         Ok(b) => b,
         Err(err_res) => return err_res,
@@ -1356,6 +1942,35 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         AppDistributionKind::FappBundle => None,
     };
 
+    let mut release_ctx = get_cached_draft_release_context(&draft.draft_id).unwrap_or_default();
+    if source_rev_id_arg.is_some() {
+        release_ctx.source_rev_id = source_rev_id_arg;
+    }
+    if channel_arg.is_some() {
+        release_ctx.channel = channel_arg;
+    }
+    if release_ctx.upgrade_diff.is_none() {
+        if let Some((diff, prev_ver)) = resolve_upgrade_diff_for_draft(
+            bridge.as_ref(),
+            &draft,
+            fapp_bytes.as_deref(),
+            release_ctx.source_rev_id.as_deref(),
+        )
+        .await
+        {
+            release_ctx.upgrade_diff = Some(diff);
+            if release_ctx.previous_version.is_none() {
+                release_ctx.previous_version = prev_ver;
+            }
+        }
+    }
+    if release_ctx.source_rev_id.is_some()
+        || release_ctx.channel.is_some()
+        || release_ctx.upgrade_diff.is_some()
+    {
+        cache_draft_release_context(&draft.draft_id, release_ctx.clone());
+    }
+
     bridge.notify_review_progress(
         &draft.draft_id,
         &ReviewProgressEvent::AiReviewStarted {
@@ -1365,29 +1980,57 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
     );
 
     let policy = FappVerificationPolicy::default().allow_self_signed_community(true);
-    let updated = match svc
-        .run_official_review_for_draft(
+    let (updated, review_mode) = if let Some(ref upgrade_diff) = release_ctx.upgrade_diff {
+        match run_diff_aware_official_review_for_draft(
+            &svc,
             &consent_session_id,
             &draft.draft_id,
             driver.as_ref(),
-            dev_key.signing_key(),
+            &dev_key,
             &bridge.client_version(),
             fapp_bytes.as_deref(),
-            Some(&policy),
+            &policy,
             live_inspection.as_ref(),
+            upgrade_diff,
         )
         .await
-    {
-        Ok(d) => d,
-        Err(err) => {
-            let reason = err.to_string();
-            bridge.notify_review_progress(
+        {
+            Ok(d) => (d, "diffAwareUpgrade"),
+            Err(reason) => {
+                bridge.notify_review_progress(
+                    &draft.draft_id,
+                    &ReviewProgressEvent::ReviewFailed {
+                        reason: reason.clone(),
+                    },
+                );
+                return HermesToolResult::err("miniapp_request_official_review", reason);
+            }
+        }
+    } else {
+        match svc
+            .run_official_review_for_draft(
+                &consent_session_id,
                 &draft.draft_id,
-                &ReviewProgressEvent::ReviewFailed {
-                    reason: reason.clone(),
-                },
-            );
-            return HermesToolResult::err("miniapp_request_official_review", reason);
+                driver.as_ref(),
+                dev_key.signing_key(),
+                &bridge.client_version(),
+                fapp_bytes.as_deref(),
+                Some(&policy),
+                live_inspection.as_ref(),
+            )
+            .await
+        {
+            Ok(d) => (d, "full"),
+            Err(err) => {
+                let reason = err.to_string();
+                bridge.notify_review_progress(
+                    &draft.draft_id,
+                    &ReviewProgressEvent::ReviewFailed {
+                        reason: reason.clone(),
+                    },
+                );
+                return HermesToolResult::err("miniapp_request_official_review", reason);
+            }
         }
     };
 
@@ -1437,6 +2080,9 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         "appId": updated.app_id,
         "slug": updated.slug,
         "status": updated.status,
+        "reviewMode": review_mode,
+        "sourceRevId": release_ctx.source_rev_id,
+        "channel": release_ctx.channel.map(MiniAppReleaseChannel::as_str),
         "contentSha256": updated.content_sha256,
         "rubricVersion": attestation.rubric_version,
         "providerName": attestation.provider_name,
@@ -1456,7 +2102,7 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
 
     let summary = if can_publish {
         format!(
-            "Official Local AI Review APPROVED draft '{}' (score={}/100, model={}/{}, tokens={}). Call miniapp_publish_submission(draft_id=\"{}\") to publish to the Official Fabushi App Store.",
+            "Official Local AI Review ({review_mode}) APPROVED draft '{}' (score={}/100, model={}/{}, tokens={}). Call miniapp_publish_submission(draft_id=\"{}\") to publish to the Official Fabushi App Store.",
             updated.draft_id,
             attestation.verdict.overall_score,
             attestation.provider_name,
@@ -1466,7 +2112,7 @@ async fn tool_request_official_review(args: Value, ctx: &HermesToolContext) -> H
         )
     } else {
         format!(
-            "Official Local AI Review returned '{}' for draft '{}' (score={}/100, blocking_issues={}, fix_hints={}). Address fixHints, re-prepare, and re-submit for review.",
+            "Official Local AI Review ({review_mode}) returned '{}' for draft '{}' (score={}/100, blocking_issues={}, fix_hints={}). Address fixHints, re-prepare, and re-submit for review.",
             attestation.verdict.decision.as_str(),
             updated.draft_id,
             attestation.verdict.overall_score,
@@ -1484,6 +2130,15 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
             "Missing required parameter 'draft_id'",
         );
     };
+    let source_rev_id_arg = get_non_empty_str(&args, "source_rev_id").map(ToOwned::to_owned);
+    let channel_arg = match get_non_empty_str(&args, "channel") {
+        Some(raw) => match MiniAppReleaseChannel::from_str(raw) {
+            Ok(ch) => Some(ch),
+            Err(err) => return HermesToolResult::err("miniapp_publish_submission", err),
+        },
+        None => None,
+    };
+
     let bridge = match require_bridge("miniapp_publish_submission", ctx) {
         Ok(b) => b,
         Err(err_res) => return err_res,
@@ -1498,10 +2153,26 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
         }
     };
 
-    let submit_req = match approved_payload_to_submit_request(&approved) {
+    let mut submit_req = match approved_payload_to_submit_request(&approved) {
         Ok(req) => req,
         Err(err) => return HermesToolResult::err("miniapp_publish_submission", err),
     };
+
+    let cached_ctx = get_cached_draft_release_context(draft_id);
+    let effective_source_rev_id = source_rev_id_arg
+        .or_else(|| cached_ctx.as_ref().and_then(|c| c.source_rev_id.clone()));
+    let effective_channel = channel_arg
+        .or_else(|| cached_ctx.as_ref().and_then(|c| c.channel))
+        .map(|ch| ch.as_str().to_string());
+    let upgrade_diff_summary = cached_ctx.as_ref().and_then(|c| {
+        c.upgrade_diff
+            .as_ref()
+            .map(|d| upgrade_report_to_summary_dto(d, c.previous_version.as_deref()))
+    });
+
+    submit_req.source_rev_id = effective_source_rev_id.clone();
+    submit_req.channel = effective_channel.clone();
+    submit_req.upgrade_diff_summary = upgrade_diff_summary;
 
     match bridge.submit_to_official_store(&submit_req).await {
         Ok(resp) => {
@@ -1518,6 +2189,8 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
                 "slug": resp.slug,
                 "version": resp.version,
                 "distributionKind": resp.distribution_kind,
+                "sourceRevId": effective_source_rev_id,
+                "channel": effective_channel,
                 "status": resp.status,
                 "trustTier": resp.trust_tier,
                 "contentSha256": resp.content_sha256,
@@ -1529,10 +2202,11 @@ async fn tool_publish_submission(args: Value, ctx: &HermesToolContext) -> Hermes
                 "message": resp.message,
             });
             let summary = format!(
-                "Published '{}' (app_id={}, version={}) to Official Fabushi App Store: status={}, review_score={}/100, deep_link={}. {}",
+                "Published '{}' (app_id={}, version={}, channel={}) to Official Fabushi App Store: status={}, review_score={}/100, deep_link={}. {}",
                 resp.slug,
                 resp.app_id,
                 resp.version,
+                effective_channel.as_deref().unwrap_or("stable"),
                 resp.status,
                 resp.review_score,
                 resp.deep_link,
@@ -1699,7 +2373,7 @@ async fn tool_manage_submission(args: Value, ctx: &HermesToolContext) -> HermesT
 // Internal Helpers
 // ---------------------------------------------------------------------------
 
-fn require_bridge(
+pub(super) fn require_bridge(
     tool_name: &str,
     ctx: &HermesToolContext,
 ) -> Result<Arc<dyn MiniAppStudioHostBridge>, HermesToolResult> {
@@ -1711,14 +2385,14 @@ fn require_bridge(
     })
 }
 
-fn get_non_empty_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn get_non_empty_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
-fn parse_string_array(val: Option<&Value>) -> Vec<String> {
+pub(super) fn parse_string_array(val: Option<&Value>) -> Vec<String> {
     val.and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
@@ -1807,7 +2481,7 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
 /// Strictly confines MiniApp project / `.fapp` paths to either `~/.fabushi/miniapp-studio/`
 /// or `ctx.workspace_root` via `browser_policy::verify_within_root`, and rejects OS credential
 /// and explicitly denied paths configured on `ctx.security`.
-fn resolve_confined_studio_or_workspace_path(
+pub(super) fn resolve_confined_studio_or_workspace_path(
     raw: &str,
     ctx: &HermesToolContext,
 ) -> Result<PathBuf, String> {
@@ -1878,7 +2552,7 @@ fn resolve_confined_studio_or_workspace_path(
     ))
 }
 
-fn read_bounded_fapp_bytes(path: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn read_bounded_fapp_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("Failed inspecting .fapp file '{}': {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -2166,24 +2840,44 @@ mod tests {
                 .unwrap_or_default();
             let items = submitted
                 .into_iter()
-                .map(|req| MyAppSubmissionItemDto {
-                    app_id: req.manifest.id,
-                    slug: req.manifest.slug,
-                    name: req.manifest.name,
-                    description: req.manifest.description,
-                    version: req.manifest.version,
-                    category: req.manifest.category,
-                    distribution_kind: req.distribution_kind,
-                    trust_tier: ProtoAppTrustTier::Community,
-                    status: "published".to_string(),
-                    launch_url: req.manifest.hosted_web.map(|h| h.launch_url),
-                    icon_url: None,
-                    review_score: Some(req.review_attestation.verdict.overall_score),
-                    rubric_version: Some(req.review_attestation.rubric_version),
-                    review_summary: Some(req.review_attestation.verdict.summary),
-                    install_count: 1,
-                    created_at: "2026-12-07T03:00:00Z".to_string(),
-                    updated_at: "2026-12-07T03:00:00Z".to_string(),
+                .map(|req| {
+                    let version = req.manifest.version;
+                    let repository_url = req
+                        .manifest
+                        .listing
+                        .as_ref()
+                        .and_then(|l| l.repository_url.clone());
+                    let allow_remix = req
+                        .manifest
+                        .listing
+                        .as_ref()
+                        .is_some_and(|l| l.allow_remix);
+                    let is_beta = req.channel.as_deref() == Some("beta");
+                    MyAppSubmissionItemDto {
+                        app_id: req.manifest.id,
+                        slug: req.manifest.slug,
+                        name: req.manifest.name,
+                        description: req.manifest.description,
+                        version: version.clone(),
+                        category: req.manifest.category,
+                        distribution_kind: req.distribution_kind,
+                        trust_tier: ProtoAppTrustTier::Community,
+                        status: "published".to_string(),
+                        launch_url: req.manifest.hosted_web.map(|h| h.launch_url),
+                        icon_url: None,
+                        review_score: Some(req.review_attestation.verdict.overall_score),
+                        rubric_version: Some(req.review_attestation.rubric_version),
+                        review_summary: Some(req.review_attestation.verdict.summary),
+                        install_count: 1,
+                        created_at: "2026-12-07T03:00:00Z".to_string(),
+                        updated_at: "2026-12-07T03:00:00Z".to_string(),
+                        active_stable_version: (!is_beta).then(|| version.clone()),
+                        active_beta_version: is_beta.then(|| version.clone()),
+                        head_rev_id: req.source_rev_id,
+                        repository_url,
+                        allow_remix,
+                        versions: vec![version],
+                    }
                 })
                 .collect();
             Ok(MyAppSubmissionsResponse { items })

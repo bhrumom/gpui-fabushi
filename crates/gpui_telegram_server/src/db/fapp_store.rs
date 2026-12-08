@@ -199,6 +199,8 @@ pub enum FappStoreError {
     Conflict(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("unprocessable: {0}")]
+    Unprocessable(String),
     #[error("storage quota exceeded: {0}")]
     QuotaExceeded(String),
     #[error("database error: {0}")]
@@ -1287,12 +1289,15 @@ impl ServerDatabase {
             })
             .map_err(|e| FappStoreError::Database(e.to_string()))?;
 
+        let repo_meta_map = self.get_app_repo_catalog_metadata_map().unwrap_or_default();
+        let draft_repos = self.list_owned_draft_repos(user_id).unwrap_or_default();
+
         let mut grouped: BTreeMap<String, Vec<FappPackageMeta>> = BTreeMap::new();
         for row in rows {
             grouped.entry(row.app_id.clone()).or_default().push(row);
         }
 
-        let mut items = Vec::with_capacity(grouped.len());
+        let mut items = Vec::with_capacity(grouped.len() + draft_repos.len());
         for (_, mut versions) in grouped {
             versions.sort_by(|a, b| {
                 let va = SemVer::parse(&a.version);
@@ -1310,7 +1315,8 @@ impl ServerDatabase {
                 .min()
                 .unwrap_or(0);
             let latest = &versions[0];
-            let manifest_opt = serde_json::from_str::<FabushiAppManifestV1>(&latest.manifest_json).ok();
+            let manifest_opt =
+                serde_json::from_str::<FabushiAppManifestV1>(&latest.manifest_json).ok();
             let icon_url = manifest_opt
                 .as_ref()
                 .and_then(|m| m.hosted_web.as_ref())
@@ -1321,6 +1327,37 @@ impl ServerDatabase {
                 .and_then(|raw| serde_json::from_str::<LocalAiReviewAttestationDto>(raw).ok())
                 .map(|att| att.verdict.summary)
                 .filter(|s| !s.trim().is_empty());
+
+            let published_versions: Vec<&str> = versions
+                .iter()
+                .filter(|v| v.status == APP_STATUS_PUBLISHED)
+                .map(|v| v.version.as_str())
+                .collect();
+            let repo_meta = repo_meta_map.get(&latest.app_id);
+            let active_stable_version = repo_meta
+                .and_then(|m| m.active_stable_version.clone())
+                .filter(|sv| published_versions.contains(&sv.as_str()))
+                .or_else(|| published_versions.first().map(|s| (*s).to_string()));
+            let active_beta_version = repo_meta
+                .and_then(|m| m.active_beta_version.clone())
+                .filter(|bv| published_versions.contains(&bv.as_str()));
+            let head_rev_id = repo_meta.and_then(|m| m.head_rev_id.clone());
+            let repository_url = repo_meta
+                .and_then(|m| m.repository_url.clone())
+                .or_else(|| {
+                    manifest_opt
+                        .as_ref()
+                        .and_then(|m| m.listing.as_ref())
+                        .and_then(|l| l.repository_url.clone())
+                });
+            let allow_remix = match repo_meta {
+                Some(m) if m.has_repo_row => m.allow_remix,
+                _ => manifest_opt
+                    .as_ref()
+                    .and_then(|m| m.listing.as_ref())
+                    .is_some_and(|l| l.allow_remix),
+            };
+            let version_list: Vec<String> = versions.iter().map(|v| v.version.clone()).collect();
 
             items.push(MyAppSubmissionItemDto {
                 app_id: latest.app_id.clone(),
@@ -1340,6 +1377,50 @@ impl ServerDatabase {
                 install_count: total_installs,
                 created_at: ms_to_rfc3339(earliest_ms),
                 updated_at: latest.updated_at.clone(),
+                active_stable_version,
+                active_beta_version,
+                head_rev_id,
+                repository_url,
+                allow_remix,
+                versions: version_list,
+            });
+        }
+
+        for draft in draft_repos {
+            let m = draft.manifest.as_ref();
+            items.push(MyAppSubmissionItemDto {
+                app_id: draft.app_id.clone(),
+                slug: draft.slug.clone(),
+                name: m
+                    .map(|man| man.name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| draft.slug.clone()),
+                description: m.map(|man| man.description.clone()).unwrap_or_default(),
+                version: m
+                    .map(|man| man.version.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "0.1.0".to_string()),
+                category: m
+                    .map(|man| man.category.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "productivity".to_string()),
+                distribution_kind: AppDistributionKind::FappBundle,
+                trust_tier: AppTrustTier::LocalDev,
+                status: "draft".to_string(),
+                launch_url: None,
+                icon_url: None,
+                review_score: None,
+                rubric_version: None,
+                review_summary: None,
+                install_count: 0,
+                created_at: ms_to_rfc3339(draft.created_at_ms),
+                updated_at: ms_to_rfc3339(draft.updated_at_ms),
+                active_stable_version: None,
+                active_beta_version: None,
+                head_rev_id: draft.head_rev_id,
+                repository_url: draft.repository_url,
+                allow_remix: draft.allow_remix,
+                versions: Vec::new(),
             });
         }
 

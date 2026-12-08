@@ -11,7 +11,7 @@ use crate::cli_parser::{
 use crate::error::CliError;
 use crate::unified_parser::{AppOp, UnifiedCommand, UnifiedParseOutcome};
 
-const ALL_APP_SUBS: &str = "open|permissions|init|pack|sign|verify|install|list|info|tools|call|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish";
+const ALL_APP_SUBS: &str = "open|permissions|init|pack|sign|verify|install|list|info|tools|call|rollback|uninstall|pack-flagship|inspect-url|preflight|publish|submissions|unpublish|republish|pull|push|history|diff|revert|bump|channel|fork|github-init|key-sync";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FappCliOp {
@@ -104,6 +104,8 @@ pub enum FappCliOp {
         tagline: Option<String>,
         privacy_disclosure: Option<String>,
         release_notes: Option<String>,
+        channel: Option<String>,
+        source_rev_id: Option<String>,
         confirm_review_quota: bool,
         provider: Option<String>,
         model: Option<String>,
@@ -118,6 +120,65 @@ pub enum FappCliOp {
     },
     Republish {
         app_id: String,
+    },
+    Pull {
+        app_id: String,
+        dir: Option<String>,
+        rev: Option<String>,
+    },
+    Push {
+        dir: String,
+        message: Option<String>,
+        app_id: Option<String>,
+        expected_parent: Option<String>,
+    },
+    History {
+        app_id: Option<String>,
+        local_dir: Option<String>,
+        limit: usize,
+    },
+    Diff {
+        app_id: String,
+        from: Option<String>,
+        to: Option<String>,
+    },
+    Revert {
+        app_id: String,
+        rev_id: String,
+        message: Option<String>,
+        expected_parent: Option<String>,
+        local_dir: Option<String>,
+    },
+    Bump {
+        dir: String,
+        bump: Option<String>,
+        version: Option<String>,
+        notes: Option<String>,
+        tag: bool,
+    },
+    Channel {
+        app_id: String,
+        channel: String,
+        version: String,
+        reason: Option<String>,
+    },
+    Fork {
+        app_id: String,
+        slug: String,
+        name: Option<String>,
+        description: Option<String>,
+        pull_dir: Option<String>,
+    },
+    GithubInit {
+        dir: String,
+        repo: Option<String>,
+        allow_remix: bool,
+        push: bool,
+    },
+    KeySync {
+        direction: String,
+        vault_key: Option<String>,
+        data_dir: Option<String>,
     },
 }
 
@@ -227,6 +288,16 @@ pub fn parse_app_command(
         "submissions" => parse_submissions(args, idx, opts, help),
         "unpublish" => parse_unpublish(args, idx, opts, help),
         "republish" => parse_republish(args, idx, opts, help),
+        "pull" => parse_pull(args, idx, opts, help),
+        "push" => parse_push(args, idx, opts, help),
+        "history" => parse_history(args, idx, opts, help),
+        "diff" => parse_diff(args, idx, opts, help),
+        "revert" => parse_revert(args, idx, opts, help),
+        "bump" => parse_bump(args, idx, opts, help),
+        "channel" => parse_channel(args, idx, opts, help),
+        "fork" => parse_fork(args, idx, opts, help),
+        "github-init" => parse_github_init(args, idx, opts, help),
+        "key-sync" => parse_key_sync(args, idx, opts, help),
         other => Err(CliError::UnknownCommand(format!(
             "Unknown app subcommand '{other}' (expected: {ALL_APP_SUBS}). Run 'fabushi app --help' for usage."
         ))),
@@ -927,6 +998,8 @@ fn parse_publish(
     let mut tagline = None;
     let mut privacy_disclosure = None;
     let mut release_notes = None;
+    let mut channel = None;
+    let mut source_rev_id = None;
     let mut confirm_review_quota = false;
     let mut provider = None;
     let mut model = None;
@@ -962,6 +1035,10 @@ fn parse_publish(
                 }
                 "--release-notes" => {
                     release_notes = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                }
+                "--channel" => channel = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--source-rev-id" | "--rev" => {
+                    source_rev_id = Some(take_flag_val(args, &mut idx, flag, eq)?)
                 }
                 "--confirm-review-quota" if eq.is_none() => confirm_review_quota = true,
                 "--provider" => provider = Some(take_flag_val(args, &mut idx, flag, eq)?),
@@ -1006,6 +1083,8 @@ fn parse_publish(
             tagline,
             privacy_disclosure,
             release_notes,
+            channel,
+            source_rev_id,
             confirm_review_quota,
             provider,
             model,
@@ -1134,5 +1213,640 @@ fn parse_republish(
         app_id.ok_or_else(|| CliError::Usage("'app republish' requires <APP_ID>".into()))?;
     Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
         op: AppOp::Fapp(FappCliOp::Republish { app_id }),
+    }))
+}
+
+fn parse_pull(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut app_id = None;
+    let mut dir = None;
+    let mut rev = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            match flag {
+                "--dir" => dir = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--rev" | "--rev-id" => rev = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app pull'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if app_id.is_none() {
+            app_id = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app pull'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let app_id = app_id.ok_or_else(|| CliError::Usage("'app pull' requires <APP_ID>".into()))?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Pull { app_id, dir, rev }),
+    }))
+}
+
+fn parse_push(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut dir = None;
+    let mut message = None;
+    let mut app_id = None;
+    let mut expected_parent = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            match flag {
+                "-m" | "--message" => message = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--app-id" => app_id = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--expected-parent" => {
+                    expected_parent = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                }
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app push'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if dir.is_none() {
+            dir = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app push'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let dir = dir.ok_or_else(|| CliError::Usage("'app push' requires <DIR>".into()))?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Push {
+            dir,
+            message,
+            app_id,
+            expected_parent,
+        }),
+    }))
+}
+
+fn parse_history(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut app_id = None;
+    let mut local_dir = None;
+    let mut limit: usize = 50;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            // Intercept `--local <DIR>` BEFORE consume_global (which treats `--local` as a boolean flag).
+            if flag == "--local" {
+                local_dir = Some(take_flag_val(args, &mut idx, flag, eq)?);
+                idx += 1;
+                continue;
+            }
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            match flag {
+                "--limit" => {
+                    let raw = take_flag_val(args, &mut idx, flag, eq)?;
+                    limit = raw.trim().parse::<usize>().map_err(|_| {
+                        CliError::Validation(format!(
+                            "Invalid --limit '{raw}' for 'app history' (expected positive integer)"
+                        ))
+                    })?;
+                }
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app history'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if app_id.is_none() {
+            app_id = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app history'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    if app_id.is_none() && local_dir.is_none() {
+        return Err(CliError::Usage(
+            "'app history' requires <APP_ID> or --local <DIR>".into(),
+        ));
+    }
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::History {
+            app_id,
+            local_dir,
+            limit,
+        }),
+    }))
+}
+
+fn parse_diff(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut app_id = None;
+    let mut from = None;
+    let mut to = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            match flag {
+                "--from" => from = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--to" => to = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app diff'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if app_id.is_none() {
+            app_id = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app diff'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let app_id = app_id.ok_or_else(|| CliError::Usage("'app diff' requires <APP_ID>".into()))?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Diff { app_id, from, to }),
+    }))
+}
+
+fn parse_revert(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut app_id = None;
+    let mut rev_id = None;
+    let mut message = None;
+    let mut expected_parent = None;
+    let mut local_dir = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            if flag == "--local" {
+                local_dir = Some(take_flag_val(args, &mut idx, flag, eq)?);
+                idx += 1;
+                continue;
+            }
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            match flag {
+                "-m" | "--message" => message = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--expected-parent" => {
+                    expected_parent = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                }
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app revert'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if app_id.is_none() {
+            app_id = Some(args[idx].clone());
+            idx += 1;
+        } else if rev_id.is_none() {
+            rev_id = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app revert'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let app_id =
+        app_id.ok_or_else(|| CliError::Usage("'app revert' requires <APP_ID> <REV_ID>".into()))?;
+    let rev_id =
+        rev_id.ok_or_else(|| CliError::Usage("'app revert' requires <APP_ID> <REV_ID>".into()))?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Revert {
+            app_id,
+            rev_id,
+            message,
+            expected_parent,
+            local_dir,
+        }),
+    }))
+}
+
+fn parse_bump(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut cli_version = false;
+    let mut dir = None;
+    let mut bump: Option<String> = None;
+    let mut target_version = None;
+    let mut notes = None;
+    let mut tag = false;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            // Intercept `--version <SEMVER>` BEFORE consume_global!
+            if matches!(flag, "--version" | "--app-version") {
+                target_version = Some(take_flag_val(args, &mut idx, flag, eq)?);
+                idx += 1;
+                continue;
+            }
+            if consume_global(args, &mut idx, opts, &mut help, &mut cli_version)? {
+                continue;
+            }
+            match flag {
+                "--patch" if eq.is_none() => {
+                    if bump.replace("patch".to_string()).is_some() {
+                        return Err(CliError::Usage(
+                            "Specify only one of --patch, --minor, or --major for 'app bump'"
+                                .into(),
+                        ));
+                    }
+                }
+                "--minor" if eq.is_none() => {
+                    if bump.replace("minor".to_string()).is_some() {
+                        return Err(CliError::Usage(
+                            "Specify only one of --patch, --minor, or --major for 'app bump'"
+                                .into(),
+                        ));
+                    }
+                }
+                "--major" if eq.is_none() => {
+                    if bump.replace("major".to_string()).is_some() {
+                        return Err(CliError::Usage(
+                            "Specify only one of --patch, --minor, or --major for 'app bump'"
+                                .into(),
+                        ));
+                    }
+                }
+                "--bump" => bump = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--notes" | "--release-notes" => {
+                    notes = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                }
+                "--tag" if eq.is_none() => tag = true,
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app bump'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if dir.is_none() {
+            dir = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app bump'",
+                args[idx]
+            )));
+        }
+    }
+    if cli_version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let dir = dir.ok_or_else(|| CliError::Usage("'app bump' requires <DIR>".into()))?;
+    if bump.is_none() && target_version.is_none() {
+        return Err(CliError::Usage(
+            "'app bump' requires --patch, --minor, --major, or --version <SEMVER>".into(),
+        ));
+    }
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Bump {
+            dir,
+            bump,
+            version: target_version,
+            notes,
+            tag,
+        }),
+    }))
+}
+
+fn parse_channel(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut cli_version = false;
+    let mut app_id = None;
+    let mut channel = None;
+    let mut target_version = None;
+    let mut reason = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            // Intercept `--version <VER>` BEFORE consume_global!
+            if matches!(flag, "--version" | "--app-version") {
+                target_version = Some(take_flag_val(args, &mut idx, flag, eq)?);
+                idx += 1;
+                continue;
+            }
+            if consume_global(args, &mut idx, opts, &mut help, &mut cli_version)? {
+                continue;
+            }
+            match flag {
+                "--channel" => channel = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--reason" => reason = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app channel'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if app_id.is_none() {
+            app_id = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app channel'",
+                args[idx]
+            )));
+        }
+    }
+    if cli_version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let app_id =
+        app_id.ok_or_else(|| CliError::Usage("'app channel' requires <APP_ID>".into()))?;
+    let channel = channel.ok_or_else(|| {
+        CliError::Usage("'app channel' requires --channel stable|beta".into())
+    })?;
+    let version = target_version
+        .ok_or_else(|| CliError::Usage("'app channel' requires --version <VER>".into()))?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Channel {
+            app_id,
+            channel,
+            version,
+            reason,
+        }),
+    }))
+}
+
+fn parse_fork(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut app_id = None;
+    let mut slug = None;
+    let mut name = None;
+    let mut description = None;
+    let mut pull_dir = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            match flag {
+                "--slug" => slug = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--name" => name = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--description" | "--desc" => {
+                    description = Some(take_flag_val(args, &mut idx, flag, eq)?)
+                }
+                "--pull-dir" => pull_dir = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app fork'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if app_id.is_none() {
+            app_id = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app fork'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let app_id = app_id.ok_or_else(|| CliError::Usage("'app fork' requires <APP_ID>".into()))?;
+    let slug = slug.ok_or_else(|| CliError::Usage("'app fork' requires --slug <NEW_SLUG>".into()))?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::Fork {
+            app_id,
+            slug,
+            name,
+            description,
+            pull_dir,
+        }),
+    }))
+}
+
+fn parse_github_init(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut dir = None;
+    let mut repo = None;
+    let mut allow_remix = false;
+    let mut push = false;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            match flag {
+                "--repo" => repo = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--allow-remix" if eq.is_none() => allow_remix = true,
+                "--push" if eq.is_none() => push = true,
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app github-init'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if dir.is_none() {
+            dir = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app github-init'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let dir = dir.ok_or_else(|| CliError::Usage("'app github-init' requires <DIR>".into()))?;
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::GithubInit {
+            dir,
+            repo,
+            allow_remix,
+            push,
+        }),
+    }))
+}
+
+fn parse_key_sync(
+    args: &[String],
+    mut idx: usize,
+    opts: &mut GlobalOptions,
+    mut help: bool,
+) -> Result<UnifiedParseOutcome, CliError> {
+    let mut version = false;
+    let mut direction: Option<String> = None;
+    let mut vault_key = None;
+    let mut data_dir = None;
+    while idx < args.len() {
+        if args[idx].starts_with('-') {
+            if consume_global(args, &mut idx, opts, &mut help, &mut version)? {
+                continue;
+            }
+            let (flag, eq) = split_flag_eq(&args[idx]);
+            match flag {
+                "--direction" => direction = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--vault-key" => vault_key = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                "--data-dir" => data_dir = Some(take_flag_val(args, &mut idx, flag, eq)?),
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "Unknown flag '{}' for 'app key-sync'",
+                        args[idx]
+                    )));
+                }
+            }
+            idx += 1;
+        } else if direction.is_none() {
+            direction = Some(args[idx].clone());
+            idx += 1;
+        } else {
+            return Err(CliError::Usage(format!(
+                "Unexpected argument '{}' for 'app key-sync'",
+                args[idx]
+            )));
+        }
+    }
+    if version {
+        return Ok(UnifiedParseOutcome::Version);
+    }
+    if help {
+        return Ok(UnifiedParseOutcome::Help("app".into()));
+    }
+    let direction = direction.unwrap_or_else(|| "push".to_string());
+    let dir_norm = direction.trim().to_ascii_lowercase();
+    if !matches!(dir_norm.as_str(), "push" | "pull") {
+        return Err(CliError::Usage(format!(
+            "Invalid direction '{direction}' for 'app key-sync' (expected: push or pull)"
+        )));
+    }
+    Ok(UnifiedParseOutcome::Command(UnifiedCommand::App {
+        op: AppOp::Fapp(FappCliOp::KeySync {
+            direction: dir_norm,
+            vault_key,
+            data_dir,
+        }),
     }))
 }

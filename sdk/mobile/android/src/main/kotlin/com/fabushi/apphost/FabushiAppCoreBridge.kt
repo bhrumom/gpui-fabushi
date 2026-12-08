@@ -158,6 +158,27 @@ interface FabushiMobileAppCoreBridge : AutoCloseable {
 
     @Throws(FabushiAppCoreException::class)
     fun recordAppCrash(appId: String, reason: String): String
+
+    @Throws(FabushiAppCoreException::class)
+    fun installPreviewPackage(fappBytes: ByteArray): String
+
+    @Throws(FabushiAppCoreException::class)
+    fun buildAndSignFappFromTree(filesJson: String, signingKeyHex: String?, forStore: Boolean): ByteArray
+
+    @Throws(FabushiAppCoreException::class)
+    fun computeTreeDiffJson(oldFilesJson: String, newFilesJson: String): String
+
+    @Throws(FabushiAppCoreException::class)
+    fun bumpManifestVersionJson(manifestJson: String, bumpKind: String, releaseNotes: String?): String
+
+    @Throws(FabushiAppCoreException::class)
+    fun runPreflightFappJson(fappBytes: ByteArray): String
+
+    @Throws(FabushiAppCoreException::class)
+    fun generateDeveloperSigningKeyJson(): String
+
+    @Throws(FabushiAppCoreException::class)
+    fun deriveDeveloperPublicKeyJson(signingKeyHex: String): String
 }
 
 /**
@@ -260,6 +281,50 @@ class UniFFIFabushiAppCoreAdapter(
     override fun recordAppCrash(appId: String, reason: String): String =
         invokeUniFFI("recordAppCrash", arrayOf(String::class.java, String::class.java), appId, reason) as String
 
+    override fun installPreviewPackage(fappBytes: ByteArray): String =
+        invokeUniFFI("installPreviewPackage", arrayOf(ByteArray::class.java), fappBytes) as String
+
+    override fun buildAndSignFappFromTree(
+        filesJson: String,
+        signingKeyHex: String?,
+        forStore: Boolean,
+    ): ByteArray = invokeUniFFI(
+        "buildAndSignFappFromTree",
+        arrayOf(String::class.java, String::class.java, Boolean::class.javaPrimitiveType!!),
+        filesJson,
+        signingKeyHex,
+        forStore,
+    ) as ByteArray
+
+    override fun computeTreeDiffJson(oldFilesJson: String, newFilesJson: String): String =
+        invokeUniFFI(
+            "computeTreeDiffJson",
+            arrayOf(String::class.java, String::class.java),
+            oldFilesJson,
+            newFilesJson,
+        ) as String
+
+    override fun bumpManifestVersionJson(
+        manifestJson: String,
+        bumpKind: String,
+        releaseNotes: String?,
+    ): String = invokeUniFFI(
+        "bumpManifestVersionJson",
+        arrayOf(String::class.java, String::class.java, String::class.java),
+        manifestJson,
+        bumpKind,
+        releaseNotes,
+    ) as String
+
+    override fun runPreflightFappJson(fappBytes: ByteArray): String =
+        invokeUniFFI("runPreflightFappJson", arrayOf(ByteArray::class.java), fappBytes) as String
+
+    override fun generateDeveloperSigningKeyJson(): String =
+        invokeUniFFI("generateDeveloperSigningKeyJson", emptyArray()) as String
+
+    override fun deriveDeveloperPublicKeyJson(signingKeyHex: String): String =
+        invokeUniFFI("deriveDeveloperPublicKeyJson", arrayOf(String::class.java), signingKeyHex) as String
+
     override fun close() {
         runCatching { handleClass.getMethod("close").invoke(handleInstance) }
     }
@@ -311,6 +376,7 @@ class UniFFIFabushiAppCoreAdapter(
 data class FabushiHostUiState(
     val installedApps: List<FabushiInstalledAppRecord> = emptyList(),
     val pendingPermissionDiff: FabushiPermissionDiffReport? = null,
+    val activePreview: FabushiPreviewInstallResult? = null,
     val activeTakeoverAgent: String? = null,
     val quarantinedAppIds: Set<String> = emptySet(),
     val lastToastMessage: String? = null,
@@ -320,6 +386,7 @@ data class FabushiHostUiState(
 class FabushiAppHostStateHolder(
     val core: FabushiMobileAppCoreBridge,
 ) {
+    val studio: FabushiMiniAppStudioClient = FabushiMiniAppStudioClient(core)
     private val json = Json { ignoreUnknownKeys = true }
     private val _state = MutableStateFlow(FabushiHostUiState())
     val state: StateFlow<FabushiHostUiState> = _state.asStateFlow()
@@ -377,6 +444,22 @@ class FabushiAppHostStateHolder(
     fun cancelPendingUpgrade() {
         pendingPackageBytes = null
         _state.value = _state.value.copy(pendingPermissionDiff = null)
+    }
+
+    fun installPreview(fappBytes: ByteArray): FabushiPreviewInstallResult? {
+        return runCatching {
+            studio.installPreview(fappBytes)
+        }.onSuccess { preview ->
+            _state.value = _state.value.copy(activePreview = preview, lastErrorMessage = null)
+        }.onFailure { err ->
+            _state.value = _state.value.copy(lastErrorMessage = err.message ?: err.toString())
+        }.getOrNull()
+    }
+
+    fun clearActivePreview(purgeData: Boolean = true) {
+        val current = _state.value.activePreview ?: return
+        runCatching { core.uninstallApp(current.appId, purgeData) }
+        _state.value = _state.value.copy(activePreview = null)
     }
 
     fun rollback(appId: String) {

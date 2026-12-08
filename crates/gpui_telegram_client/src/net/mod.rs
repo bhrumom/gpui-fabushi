@@ -8,6 +8,7 @@ pub mod api_computers;
 pub mod api_creations;
 pub mod api_e2ee;
 pub mod api_fapp_apps;
+pub mod api_fapp_repo;
 pub mod api_features;
 pub mod api_marketplace;
 pub mod api_miniapps;
@@ -104,11 +105,22 @@ pub use gpui_telegram_proto::computer_contracts::{
 pub use api_fapp_apps::{
     DownloadedFappPackage, FappCatalogQuery, HEADER_FABUSHI_PACKAGE_SHA256, MAX_FAPP_PACKAGE_BYTES,
 };
+pub use api_fapp_repo::{open_developer_key_vault_payload, seal_developer_key_vault_payload};
 pub use gpui_telegram_proto::miniapp_package_contracts::{
-    AppCatalogItemDto, AppCatalogResponse, AppCatalogVersionSummary, AppPlatform,
-    AppSyncDeltaBatch, AppSyncEntry, AppTrustTier, FABUSHI_FAPP_MIME_TYPE, FabushiAppManifestV1,
-    InstalledAppDesiredState, InstalledAppsStateResponse, PublishAppPackageResponse,
-    UpsertInstalledAppsRequest,
+    AppCatalogItemDto, AppCatalogResponse, AppCatalogVersionSummary, AppForkSourceSpec,
+    AppPlatform, AppSyncDeltaBatch, AppSyncEntry, AppTrustTier, FABUSHI_FAPP_MIME_TYPE,
+    FabushiAppManifestV1, InstalledAppDesiredState, InstalledAppsStateResponse,
+    PublishAppPackageResponse, UpsertInstalledAppsRequest,
+};
+pub use gpui_telegram_proto::miniapp_repo_contracts::{
+    DEVELOPER_KEY_VAULT_SCHEMA_V1, DeveloperKeyVaultPayloadDto, MiniAppBumpVersionRequest,
+    MiniAppBumpVersionResponse, MiniAppChannelUpdateRequest, MiniAppChannelUpdateResponse,
+    MiniAppCommitRequest, MiniAppCommitResponse, MiniAppDiffResponse, MiniAppFileChangeKind,
+    MiniAppFileContentDto, MiniAppFileDiffDto, MiniAppFileUpsertDto, MiniAppForkRequest,
+    MiniAppForkResponse, MiniAppGitHubLinkRequest, MiniAppReleaseChannel, MiniAppRepoAuthorKind,
+    MiniAppRepoInfoDto, MiniAppRepoPreflightResponse, MiniAppRevertRequest, MiniAppRevisionDto,
+    MiniAppRevisionsResponse, MiniAppTreeEntryDto, MiniAppTreeResponse, SemVerBumpKind,
+    USER_VAULT_CATEGORY_DEVELOPER_KEYS, USER_VAULT_ITEM_DEVELOPER_SIGNING_KEY_V1,
 };
 pub use gpui_telegram_proto::miniapp_contracts::{
     BotCommandSpec, BotRegistryEntry, BotTokenResponse, ChatCallbackRequest, CloudStorageItem,

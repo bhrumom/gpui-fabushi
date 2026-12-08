@@ -616,8 +616,6 @@ def build_macos_app_bundle(
     <dict>
         <key>NSAllowsArbitraryLoads</key>
         <true/>
-        <key>NSAllowsArbitraryLoadsInWebContent</key>
-        <true/>
     </dict>
     <key>NSMicrophoneUsageDescription</key>
     <string>Fabushi needs microphone access for voice messages and calls.</string>

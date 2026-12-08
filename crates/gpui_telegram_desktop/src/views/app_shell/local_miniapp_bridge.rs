@@ -713,6 +713,152 @@ pub(crate) fn enforce_tier2_webmcp_file_size_limit(tool_args: &Value) -> Result<
     Ok(())
 }
 
+/// Parsed offline/online launch routing intent derived from LLM tool arguments
+/// (`launch_miniapp`, `webmcp_discover`, `webmcp_call_tool`, `webmcp_read_resource`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MiniAppLaunchModeIntent {
+    pub prefer_offline: bool,
+    pub explicit_offline: bool,
+    pub explicit_online: bool,
+    pub launch_mode: &'static str,
+    pub explicit_app_id: bool,
+}
+
+/// Returns `true` when a `start_param` string carries an explicit offline-mode token
+/// (e.g. `offline=true`, `offlineMode=true`, `mode=offline`, `prefer_offline=true`).
+pub(crate) fn start_param_requests_offline(raw: &str) -> bool {
+    raw.split(['&', ';', ',', ' ', '\t', '\n'])
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "offline"
+                    | "offline=true"
+                    | "offline=1"
+                    | "offlinemode=true"
+                    | "offlinemode=1"
+                    | "offline_mode=true"
+                    | "offline_mode=1"
+                    | "mode=offline"
+                    | "mode=offline_fapp"
+                    | "mode=fapp"
+                    | "prefer_offline=true"
+                    | "prefer_offline=1"
+            )
+        })
+}
+
+/// Extracts the bare `<app_id>` authority from a `fabushi-app://<app_id>[/path][?query][#frag]`
+/// URI (case-insensitive scheme), or returns `raw.trim()` unchanged if it is not a `fabushi-app://` URI.
+pub(crate) fn strip_fabushi_app_uri_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if is_fabushi_app_uri(trimmed) {
+        let rest = trimmed.get("fabushi-app://".len()..).unwrap_or("");
+        rest.split(['/', '?', '#']).next().unwrap_or("").trim()
+    } else {
+        trimmed
+    }
+}
+
+/// Parses the shared offline/online wire contract from outer tool arguments.
+pub(crate) fn parse_miniapp_launch_mode_intent(args: &Value) -> MiniAppLaunchModeIntent {
+    let explicit_offline_bool = args
+        .get("offline")
+        .or_else(|| args.get("prefer_offline"))
+        .and_then(Value::as_bool);
+    let mode_raw = args
+        .get("mode")
+        .or_else(|| args.get("launch_mode"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mode_offline = mode_raw.is_some_and(|m| {
+        m.eq_ignore_ascii_case("offline")
+            || m.eq_ignore_ascii_case("offline_fapp")
+            || m.eq_ignore_ascii_case("fapp")
+    });
+    let mode_online = mode_raw.is_some_and(|m| {
+        m.eq_ignore_ascii_case("online")
+            || m.eq_ignore_ascii_case("online_web")
+            || m.eq_ignore_ascii_case("web")
+    });
+    let raw_app_id = args
+        .get("app_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let app_id_is_fapp_uri = raw_app_id.is_some_and(is_fabushi_app_uri);
+    let explicit_app_id = raw_app_id
+        .map(strip_fabushi_app_uri_prefix)
+        .is_some_and(|aid| aid.contains('.') && fabushi_harness::apps::is_valid_app_id(aid));
+    let short_is_fapp_uri = args
+        .get("short_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(is_fabushi_app_uri);
+    let sp_offline = args
+        .get("start_param")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(start_param_requests_offline);
+
+    let explicit_online = mode_online || explicit_offline_bool == Some(false);
+    let explicit_offline = !explicit_online
+        && (explicit_offline_bool == Some(true)
+            || mode_offline
+            || short_is_fapp_uri
+            || app_id_is_fapp_uri
+            || sp_offline);
+    let prefer_offline = !explicit_online && (explicit_offline || explicit_app_id);
+    let launch_mode = if explicit_online {
+        "online"
+    } else if prefer_offline {
+        "offline"
+    } else {
+        "auto"
+    };
+
+    MiniAppLaunchModeIntent {
+        prefer_offline,
+        explicit_offline,
+        explicit_online,
+        launch_mode,
+        explicit_app_id,
+    }
+}
+
+/// Injects the shared offline/online launch routing wire fields into a `MiniAppWebMcpCommand`
+/// arguments JSON object.
+pub(crate) fn inject_webmcp_launch_mode_meta(
+    cmd_args: &mut Value,
+    intent: MiniAppLaunchModeIntent,
+) {
+    if let Some(obj) = cmd_args.as_object_mut() {
+        obj.insert("prefer_offline".to_string(), json!(intent.prefer_offline));
+        obj.insert(
+            "explicit_offline".to_string(),
+            json!(intent.explicit_offline),
+        );
+        obj.insert("launch_mode".to_string(), json!(intent.launch_mode));
+        obj.insert("explicit_app_id".to_string(), json!(intent.explicit_app_id));
+    }
+}
+
+/// Strips Desktop/Server WebMCP routing-only metadata keys before forwarding `call_tool`
+/// arguments to a MiniApp's JS handler or Headless WASM plugin (preserving any app-owned
+/// parameters such as `mode`).
+pub(crate) fn strip_webmcp_routing_meta_keys(val: &mut Value) {
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("prefer_offline");
+        obj.remove("explicit_offline");
+        obj.remove("launch_mode");
+        obj.remove("explicit_app_id");
+        obj.remove("open_in_ui");
+    }
+}
+
 /// In-process `PlatformImBridge` wired into `FabushiBotHost` on Desktop so local Fabushi bots
 /// execute WebMCP tools, read resources, and request human takeover through `AppShell`'s live
 /// PiP `BotAttachWebView` without requiring server-side bot execution.
@@ -723,6 +869,30 @@ pub struct LocalDesktopMiniAppBridge {
 impl LocalDesktopMiniAppBridge {
     pub fn new_shared(state: Arc<SyncRwLock<LocalMiniAppBridgeState>>) -> Self {
         Self { state }
+    }
+
+    fn is_verified_flagship_entry(
+        app: &MiniAppEntry,
+        key: &str,
+        guard: &LocalMiniAppBridgeState,
+    ) -> bool {
+        let fapp_id = guard
+            .open_offline_fapp_ids
+            .get(key)
+            .cloned()
+            .or_else(|| guard.installed_fapp_ids.get(key).cloned())
+            .or_else(|| extract_fapp_app_id_from_entry(app));
+        if let Some(ref fid) = fapp_id {
+            if !fid.eq_ignore_ascii_case(fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID) {
+                return false;
+            }
+            return true;
+        }
+        let clean_bot = app.bot_username.trim().trim_start_matches('@');
+        let clean_short = app.short_name.trim();
+        clean_bot.eq_ignore_ascii_case("fabushi_bot")
+            && (clean_short.eq_ignore_ascii_case("fabushi")
+                || clean_short.eq_ignore_ascii_case("global-dharma"))
     }
 
     fn is_standalone_offline_fapp_for_first_party(
@@ -753,6 +923,15 @@ impl LocalDesktopMiniAppBridge {
         if caller_bot_id.is_some_and(|bid| app.bot_user_id > 0 && app.bot_user_id == bid) {
             return true;
         }
+        // The verified official flagship (`com.fabushi.global-dharma` / `@fabushi_bot/fabushi`)
+        // is accessible to BOTH its server-assigned companion `@fabushi_bot` (`app.bot_user_id`)
+        // AND the primary first-party assistant (`OFFICIAL_DEFAULT_BOT_USER_ID == 777_000`),
+        // while ALL third-party / custom bots remain strictly isolated unless dragged into chat.
+        if caller_bot_id == Some(OFFICIAL_DEFAULT_BOT_USER_ID)
+            && Self::is_verified_flagship_entry(app, key, guard)
+        {
+            return true;
+        }
         if let Some(cid) = caller_chat_id {
             if guard
                 .floating_miniapps_by_chat
@@ -762,10 +941,10 @@ impl LocalDesktopMiniAppBridge {
                 return true;
             }
         }
-        // Primary first-party assistant (`@fabushi_bot`) may discover & control locally installed
-        // standalone offline `.fapp` packages (`bot_user_id == 0`, unbound to any third-party bot),
-        // matching `build_bound_miniapp_contexts_for_bot`, while third-party bot MiniApps with
-        // `bot_user_id > 0` remain strictly gated on drag-to-share into the current chat.
+        // Primary first-party assistant (`OFFICIAL_DEFAULT_BOT_USER_ID`) may discover & control
+        // locally installed standalone offline `.fapp` packages (`bot_user_id == 0`, unbound to
+        // any third-party bot), matching `build_bound_miniapp_contexts_for_bot`, while third-party
+        // bot MiniApps with `bot_user_id > 0` remain strictly gated on drag-to-share into the chat.
         if Self::is_standalone_offline_fapp_for_first_party(app, key, guard, caller_bot_id) {
             return true;
         }
@@ -847,7 +1026,7 @@ impl LocalDesktopMiniAppBridge {
         guard: &LocalMiniAppBridgeState,
         target_app_id: &str,
     ) -> Option<MiniAppEntry> {
-        let needle = target_app_id.trim();
+        let needle = strip_fabushi_app_uri_prefix(target_app_id);
         if needle.is_empty() {
             return None;
         }
@@ -885,7 +1064,11 @@ impl LocalDesktopMiniAppBridge {
         let app_bot = app.bot_username.trim().trim_start_matches('@');
         let app_short = app.short_name.trim();
         let app_fapp_id = Self::resolve_fapp_id_for_entry(guard, app);
-        if let Some(bot) = req_bot {
+        let norm_req_bot = req_bot.map(strip_fabushi_app_uri_prefix);
+        if let Some(bot) = norm_req_bot {
+            if bot.is_empty() {
+                return false;
+            }
             let bot_matches = (!app_bot.is_empty() && app_bot.eq_ignore_ascii_case(bot))
                 || app.app_id.trim().eq_ignore_ascii_case(bot)
                 || app_fapp_id
@@ -896,6 +1079,10 @@ impl LocalDesktopMiniAppBridge {
             }
         }
         if let Some(short) = req_short {
+            let short = strip_fabushi_app_uri_prefix(short);
+            if short.is_empty() {
+                return false;
+            }
             let is_flagship_alias = app_bot.eq_ignore_ascii_case("fabushi_bot")
                 && app_short.eq_ignore_ascii_case("fabushi")
                 && (short.eq_ignore_ascii_case("global-dharma")
@@ -910,7 +1097,7 @@ impl LocalDesktopMiniAppBridge {
                             fid,
                             (!app_bot.is_empty()).then_some(app_bot),
                             (!app_short.is_empty()).then_some(app_short),
-                            req_bot.unwrap_or(app_bot),
+                            norm_req_bot.unwrap_or(app_bot),
                             short,
                         )
                 });
@@ -926,6 +1113,10 @@ impl LocalDesktopMiniAppBridge {
         bot: &str,
         short: &str,
     ) -> Option<MiniAppEntry> {
+        let short = strip_fabushi_app_uri_prefix(short);
+        if short.is_empty() {
+            return None;
+        }
         if let Some(found) = guard.miniapps.iter().find(|a| {
             a.bot_username
                 .trim_start_matches('@')
@@ -995,13 +1186,25 @@ impl LocalDesktopMiniAppBridge {
             || (caller_chat_id.is_none() && caller_bot_id.is_none());
 
         if let Some(aid) = req_app_id {
-            let by_id = Self::find_app_by_fapp_id(&guard, aid);
+            let aid_norm = strip_fabushi_app_uri_prefix(aid);
+            if aid_norm.is_empty() {
+                return Err(format!("Unknown or invalid Mini App app_id '{aid}'"));
+            }
+            let by_id = Self::find_app_by_fapp_id(&guard, aid_norm);
             let by_bs = match (req_bot, req_short) {
                 (Some(b), Some(s)) => Self::find_app_by_bot_short(&guard, b, s),
-                (None, Some(s)) => apps
-                    .iter()
-                    .find(|a| a.short_name.eq_ignore_ascii_case(s))
-                    .cloned(),
+                (None, Some(s)) => {
+                    let s_norm = strip_fabushi_app_uri_prefix(s);
+                    (!s_norm.is_empty()).then(|| {
+                        apps.iter()
+                            .find(|a| {
+                                a.short_name.eq_ignore_ascii_case(s_norm)
+                                    || a.app_id.trim().eq_ignore_ascii_case(s_norm)
+                            })
+                            .cloned()
+                    })
+                    .flatten()
+                }
                 (Some(b), None) => apps
                     .iter()
                     .filter(|a| {
@@ -1042,21 +1245,21 @@ impl LocalDesktopMiniAppBridge {
                 ));
             }
             if req_bot.is_some()
-                || req_short.is_some_and(|s| !s.eq_ignore_ascii_case(aid))
+                || req_short.is_some_and(|s| !strip_fabushi_app_uri_prefix(s).eq_ignore_ascii_case(aid_norm))
             {
                 return Err(format!(
                     "Mini App target conflict: unknown app_id '{aid}' cannot be combined with a different bot_username/short_name"
                 ));
             }
-            if fabushi_harness::apps::is_valid_app_id(aid) {
+            if fabushi_harness::apps::is_valid_app_id(aid_norm) {
                 if allow_uninstalled_fapp_probe {
                     return Ok(MiniAppEntry {
-                        app_id: aid.to_string(),
+                        app_id: aid_norm.to_string(),
                         bot_user_id: 0,
                         bot_username: String::new(),
-                        short_name: aid.to_string(),
-                        title: aid.to_string(),
-                        web_url: fabushi_app_entry_uri(aid, None),
+                        short_name: aid_norm.to_string(),
+                        title: aid_norm.to_string(),
+                        web_url: fabushi_app_entry_uri(aid_norm, None),
                         is_installed: true,
                         ..Default::default()
                     });
@@ -1070,36 +1273,46 @@ impl LocalDesktopMiniAppBridge {
         }
 
         if let (Some(bot), Some(short)) = (req_bot, req_short) {
-            if let Some(found) = Self::find_app_by_fapp_id(&guard, short) {
-                if !Self::app_matches_explicit_bot_short(&guard, &found, Some(bot), Some(short)) {
-                    return Err(format!(
-                        "Mini App target conflict: short_name '{short}' targets app '{}' which conflicts with bot_username '{bot}'",
-                        found.app_id
-                    ));
+            let short_norm = strip_fabushi_app_uri_prefix(short);
+            let bot_norm = strip_fabushi_app_uri_prefix(bot);
+            if !short_norm.is_empty() {
+                if let Some(found) = Self::find_app_by_fapp_id(&guard, short_norm) {
+                    if !Self::app_matches_explicit_bot_short(&guard, &found, Some(bot), Some(short))
+                    {
+                        return Err(format!(
+                            "Mini App target conflict: short_name '{short}' targets app '{}' which conflicts with bot_username '{bot}'",
+                            found.app_id
+                        ));
+                    }
+                    return Self::require_visible_for_caller(found, &guard, caller);
                 }
+            }
+            if let Some(found) = Self::find_app_by_bot_short(&guard, bot, short_norm) {
                 return Self::require_visible_for_caller(found, &guard, caller);
             }
-            if let Some(found) = Self::find_app_by_bot_short(&guard, bot, short) {
-                return Self::require_visible_for_caller(found, &guard, caller);
-            }
-            if fabushi_harness::apps::is_valid_app_id(short)
+            if fabushi_harness::apps::is_valid_app_id(short_norm)
                 && crate::components::bots::fapp_host::is_reserved_first_party_bot_username(bot)
-                && !short.eq_ignore_ascii_case(fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID)
+                && !short_norm.eq_ignore_ascii_case(fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID)
             {
                 return Err(format!(
                     "Mini App target conflict: non-flagship app_id '{short}' cannot be combined with reserved bot_username '{bot}'"
                 ));
             }
-            let key = miniapp_cache_key(bot, short);
+            let eff_short = if short_norm.is_empty() {
+                short
+            } else {
+                short_norm
+            };
+            let key = miniapp_cache_key(bot, eff_short);
             let explicitly_floated = caller_chat_id.is_some_and(|cid| {
                 guard
                     .floating_miniapps_by_chat
                     .get(&cid)
                     .is_some_and(|set| set.contains(&key))
             });
-            let synth_fapp = fabushi_harness::apps::is_valid_app_id(short)
-                .then_some(short)
-                .or_else(|| fabushi_harness::apps::is_valid_app_id(bot).then_some(bot));
+            let synth_fapp = fabushi_harness::apps::is_valid_app_id(short_norm)
+                .then_some(short_norm)
+                .or_else(|| fabushi_harness::apps::is_valid_app_id(bot_norm).then_some(bot_norm));
             if explicitly_floated
                 || (synth_fapp.is_some() && allow_uninstalled_fapp_probe)
                 || (caller_chat_id.is_none() && caller_bot_id.is_none())
@@ -1114,8 +1327,8 @@ impl LocalDesktopMiniAppBridge {
                         caller.bot_id.unwrap_or(0)
                     },
                     bot_username: bot.to_string(),
-                    short_name: short.to_string(),
-                    title: short.to_string(),
+                    short_name: eff_short.to_string(),
+                    title: eff_short.to_string(),
                     web_url: synth_fapp
                         .map(|aid| fabushi_app_entry_uri(aid, None))
                         .unwrap_or_default(),
@@ -1129,57 +1342,60 @@ impl LocalDesktopMiniAppBridge {
         }
 
         if let Some(short) = req_short {
-            if let Some(bid) = caller_bot_id {
-                if let Some(found) = apps
-                    .iter()
-                    .find(|a| a.bot_user_id == bid && a.short_name.eq_ignore_ascii_case(short))
-                {
+            let short_norm = strip_fabushi_app_uri_prefix(short);
+            if !short_norm.is_empty() {
+                if let Some(bid) = caller_bot_id {
+                    if let Some(found) = apps.iter().find(|a| {
+                        a.bot_user_id == bid && a.short_name.eq_ignore_ascii_case(short_norm)
+                    }) {
+                        return Ok(found.clone());
+                    }
+                }
+                if let Some(found) = Self::find_app_by_fapp_id(&guard, short_norm) {
+                    return Self::require_visible_for_caller(found, &guard, caller);
+                }
+                if let Some(found) = apps.iter().find(|a| {
+                    a.short_name.eq_ignore_ascii_case(short_norm)
+                        && Self::is_miniapp_visible_to_caller(
+                            a,
+                            &miniapp_cache_key(&a.bot_username, &a.short_name),
+                            &guard,
+                            caller,
+                        )
+                }) {
                     return Ok(found.clone());
                 }
-            }
-            if let Some(found) = Self::find_app_by_fapp_id(&guard, short) {
-                return Self::require_visible_for_caller(found, &guard, caller);
-            }
-            if let Some(found) = apps.iter().find(|a| {
-                a.short_name.eq_ignore_ascii_case(short)
-                    && Self::is_miniapp_visible_to_caller(
+                if let Some(found) = apps.iter().find(|a| {
+                    Self::is_miniapp_visible_to_caller(
                         a,
                         &miniapp_cache_key(&a.bot_username, &a.short_name),
                         &guard,
                         caller,
-                    )
-            }) {
-                return Ok(found.clone());
-            }
-            if let Some(found) = apps.iter().find(|a| {
-                Self::is_miniapp_visible_to_caller(
-                    a,
-                    &miniapp_cache_key(&a.bot_username, &a.short_name),
-                    &guard,
-                    caller,
-                ) && Self::resolve_fapp_id_for_entry(&guard, a).is_some_and(|fid| {
-                    fapp_matches_miniapp(
-                        &fid,
-                        Some(a.bot_username.trim().trim_start_matches('@')),
-                        Some(a.short_name.trim()),
-                        "",
-                        short,
-                    )
-                })
-            }) {
-                return Ok(found.clone());
-            }
-            if fabushi_harness::apps::is_valid_app_id(short) && allow_uninstalled_fapp_probe {
-                return Ok(MiniAppEntry {
-                    app_id: short.to_string(),
-                    bot_user_id: 0,
-                    bot_username: String::new(),
-                    short_name: short.to_string(),
-                    title: short.to_string(),
-                    web_url: fabushi_app_entry_uri(short, None),
-                    is_installed: true,
-                    ..Default::default()
-                });
+                    ) && Self::resolve_fapp_id_for_entry(&guard, a).is_some_and(|fid| {
+                        fapp_matches_miniapp(
+                            &fid,
+                            Some(a.bot_username.trim().trim_start_matches('@')),
+                            Some(a.short_name.trim()),
+                            "",
+                            short_norm,
+                        )
+                    })
+                }) {
+                    return Ok(found.clone());
+                }
+                if fabushi_harness::apps::is_valid_app_id(short_norm) && allow_uninstalled_fapp_probe
+                {
+                    return Ok(MiniAppEntry {
+                        app_id: short_norm.to_string(),
+                        bot_user_id: 0,
+                        bot_username: String::new(),
+                        short_name: short_norm.to_string(),
+                        title: short_norm.to_string(),
+                        web_url: fabushi_app_entry_uri(short_norm, None),
+                        is_installed: true,
+                        ..Default::default()
+                    });
+                }
             }
         }
 
@@ -1225,6 +1441,14 @@ impl LocalDesktopMiniAppBridge {
                 .max_by_key(|a| a.is_main_app)
             {
                 return Ok(found.clone());
+            }
+            if bid == OFFICIAL_DEFAULT_BOT_USER_ID {
+                if let Some(found) = apps.iter().find(|a| {
+                    let key = miniapp_cache_key(&a.bot_username, &a.short_name);
+                    Self::is_verified_flagship_entry(a, &key, &guard)
+                }) {
+                    return Ok(found.clone());
+                }
             }
         }
 
@@ -1305,7 +1529,11 @@ impl LocalDesktopMiniAppBridge {
         &self,
         app: &MiniAppEntry,
         caller_chat_id: Option<u64>,
+        intent: MiniAppLaunchModeIntent,
     ) -> Option<(Arc<DesktopFappHost>, String)> {
+        if intent.explicit_online {
+            return None;
+        }
         let guard = self.state.read();
         let host = guard.fapp_host.clone()?;
         let key = miniapp_cache_key(&app.bot_username, &app.short_name);
@@ -1333,8 +1561,13 @@ impl LocalDesktopMiniAppBridge {
             }
         };
         // If the user explicitly has this Mini App open in online web mode for this chat,
-        // keep routing to Tier-2 live WebMCP so the visible online WebView stays authoritative.
-        if is_open_for_chat && open_fapp.is_none() && !is_fabushi_app_uri(&app.web_url) {
+        // keep routing to Tier-2 live WebMCP so the visible online WebView stays authoritative
+        // UNLESS the caller explicitly requested offline execution (`offline: true` / `mode: "offline"`).
+        if is_open_for_chat
+            && open_fapp.is_none()
+            && !is_fabushi_app_uri(&app.web_url)
+            && !intent.explicit_offline
+        {
             return None;
         }
         let fapp_id = open_fapp
@@ -1354,6 +1587,43 @@ impl LocalDesktopMiniAppBridge {
             return None;
         }
         Some((host, fapp_id))
+    }
+
+    fn resolve_runtime_meta_with_origin(
+        &self,
+        app: &MiniAppEntry,
+        caller_chat_id: Option<u64>,
+        observed_origin: Option<&str>,
+    ) -> (Option<String>, &'static str) {
+        let (fapp_app_id, mut runtime_mode) = self.resolve_runtime_meta(app, caller_chat_id);
+        // Never invent or overwrite `fapp_app_id` from `observed_origin` (P0): an online 3P
+        // WebView spoofing `fabushi-app://...` must never promote `fapp_app_id` or `runtime_mode`.
+        // Only allow `observed_origin` to promote `runtime_mode` to `"offline_fapp"` when the host
+        // already tracks that exact `app_id` as installed or open offline for this MiniApp entry.
+        if runtime_mode != "offline_fapp" {
+            if let Some(obs_fapp) = observed_origin
+                .map(str::trim)
+                .filter(|o| is_fabushi_app_uri(o))
+                .map(strip_fabushi_app_uri_prefix)
+                .filter(|id| !id.is_empty())
+            {
+                let guard = self.state.read();
+                let key = miniapp_cache_key(&app.bot_username, &app.short_name);
+                let host_known_fapp =
+                    Self::resolve_open_offline_fapp_id(&guard, &key, caller_chat_id)
+                        .or_else(|| guard.installed_fapp_ids.get(&key).cloned());
+                if host_known_fapp
+                    .as_deref()
+                    .is_some_and(|hid| hid.eq_ignore_ascii_case(obs_fapp))
+                    && fapp_app_id
+                        .as_deref()
+                        .is_some_and(|fid| fid.eq_ignore_ascii_case(obs_fapp))
+                {
+                    runtime_mode = "offline_fapp";
+                }
+            }
+        }
+        (fapp_app_id, runtime_mode)
     }
 
     fn emit_headless_state_invalidation(
@@ -1440,6 +1710,12 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                     let has_live_client = guard.webmcp_tx.is_some();
                     let caller_bot_id = caller.bot_id.filter(|&id| id > 0);
                     let has_per_chat_open_map = !guard.open_miniapps_by_chat.is_empty();
+                    let query_filter = args
+                        .get("query")
+                        .or_else(|| args.get("q"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
                     let mut seen = HashSet::new();
                     let mut items = Vec::new();
                     for app in &guard.miniapps {
@@ -1450,8 +1726,11 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         if !Self::is_miniapp_visible_to_caller(app, &key, &guard, &caller) {
                             continue;
                         }
-                        let is_companion =
-                            caller_bot_id.is_some_and(|bid| app.bot_user_id == bid);
+                        let is_companion = caller_bot_id.is_some_and(|bid| {
+                            (app.bot_user_id > 0 && app.bot_user_id == bid)
+                                || (bid == OFFICIAL_DEFAULT_BOT_USER_ID
+                                    && Self::is_verified_flagship_entry(app, &key, &guard))
+                        });
                         let is_standalone_first_party =
                             Self::is_standalone_offline_fapp_for_first_party(
                                 app,
@@ -1503,6 +1782,27 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                             "online_web"
                         };
                         let fapp_app_id = open_fapp_id.or(installed_fapp_id);
+                        if let Some(ref q) = query_filter {
+                            let matches_query = app.title.to_ascii_lowercase().contains(q)
+                                || app.short_name.to_ascii_lowercase().contains(q)
+                                || app.bot_username.to_ascii_lowercase().contains(q)
+                                || app.app_id.to_ascii_lowercase().contains(q)
+                                || app.description.to_ascii_lowercase().contains(q)
+                                || fapp_app_id
+                                    .as_deref()
+                                    .is_some_and(|fid| fid.to_ascii_lowercase().contains(q));
+                            if !matches_query {
+                                continue;
+                            }
+                        }
+                        let offline_uri = fapp_app_id
+                            .as_deref()
+                            .map(|fid| format!("fabushi-app://{fid}"));
+                        let offline_launch_hint = fapp_app_id.as_deref().map(|fid| {
+                            format!(
+                                "调用 launch_miniapp({{ \"app_id\": \"{fid}\", \"offline\": true }}) 或 mode=\"offline\" 可直接打开/切换至本地离线版"
+                            )
+                        });
                         items.push(json!({
                             "app_id": app.app_id,
                             "fapp_app_id": fapp_app_id,
@@ -1512,6 +1812,8 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                             "description": app.description,
                             "web_url": app.web_url,
                             "offline_installed": offline_installed,
+                            "offline_uri": offline_uri,
+                            "offline_launch_hint": offline_launch_hint,
                             "runtime_mode": runtime_mode,
                             "companion": is_companion,
                             "attached_in_chat": attached_in_chat,
@@ -1528,14 +1830,15 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                 "launch_miniapp" | "webmcp_discover" => {
                     let is_launch = tool_name == "launch_miniapp";
                     let app = self.resolve_target_miniapp(args, &caller)?;
+                    let intent = parse_miniapp_launch_mode_intent(args);
                     let open_in_ui = is_launch
                         || args.get("open_in_ui").and_then(Value::as_bool) == Some(true);
 
-                    // `launch_miniapp` ALWAYS opens the live WebView UI (`v2.13.1`).
+                    // `launch_miniapp` ALWAYS opens/switches the live WebView UI (`v2.13.1`).
                     // `webmcp_discover` without `open_in_ui: true` tries Tier-1 Headless WASM first.
                     if !open_in_ui {
                         if let Some((host, fapp_id)) =
-                            self.resolve_headless_fapp_candidate(&app, caller_chat_id)
+                            self.resolve_headless_fapp_candidate(&app, caller_chat_id, intent)
                         {
                             let fid_for_task = fapp_id.clone();
                             let outcome = tokio::task::spawn_blocking(move || {
@@ -1600,6 +1903,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
                     let mut cmd_args = json!({ "open_in_ui": true });
+                    inject_webmcp_launch_mode_meta(&mut cmd_args, intent);
                     if let Some(sp) = start_param {
                         if let Some(obj) = cmd_args.as_object_mut() {
                             obj.insert("start_param".to_string(), json!(sp));
@@ -1617,7 +1921,11 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         tool_name: None,
                         arguments: cmd_args,
                         status_message: Some(if is_launch {
-                            format!("正在为您打开「{}」小程序...", app.title)
+                            if intent.prefer_offline {
+                                format!("正在为您打开「{}」离线版小程序...", app.title)
+                            } else {
+                                format!("正在为您打开「{}」小程序...", app.title)
+                            }
                         } else {
                             format!("正在发现 {} 的 WebMCP 工具...", app.title)
                         }),
@@ -1633,8 +1941,11 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                             }
                         }));
                     }
-                    let (fapp_app_id, runtime_mode) =
-                        self.resolve_runtime_meta(&app, caller_chat_id);
+                    let (fapp_app_id, runtime_mode) = self.resolve_runtime_meta_with_origin(
+                        &app,
+                        caller_chat_id,
+                        resp.observed_origin.as_deref(),
+                    );
                     let page_error = extract_webmcp_page_error(resp.state_summary.as_ref());
                     let mut payload = json!({
                         "success": true,
@@ -1677,6 +1988,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| "'tool_name' is required".to_string())?;
+                    let intent = parse_miniapp_launch_mode_intent(args);
                     // Preserve legitimate app tool arguments (including host-injected `_fabushi_files`),
                     // while ALWAYS extracting & stripping internal `_fabushi_host_file_leases` and
                     // stripping any LLM-injected host-privileged auth/payment/approval fields first.
@@ -1714,7 +2026,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                     // <5ms, zero-copy streaming file handles with no 4 MiB base64 ceiling).
                     if !Self::tool_explicitly_requires_ui(&app, tool, &tool_args, args) {
                         if let Some((host, fapp_id)) =
-                            self.resolve_headless_fapp_candidate(&app, caller_chat_id)
+                            self.resolve_headless_fapp_candidate(&app, caller_chat_id, intent)
                         {
                             if host.can_invoke_headless_wasm(&fapp_id, tool) {
                                 let req = HeadlessWasmToolRequest {
@@ -1779,10 +2091,14 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                     // browser upload bounds, and dispatch over live WebMCP WebView.
                     drop(staged_files);
                     Self::enforce_tier2_file_size_limit(&tool_args)?;
-                    let tier2_args = strip_oversized_inline_content(
+                    let mut tier2_args = strip_oversized_inline_content(
                         &tool_args,
                         DEFAULT_LOCAL_MAX_INLINE_FILE_BYTES,
                     );
+                    if !tier2_args.is_object() {
+                        tier2_args = json!({});
+                    }
+                    inject_webmcp_launch_mode_meta(&mut tier2_args, intent);
                     let cmd = MiniAppWebMcpCommand {
                         request_id: format!("local_wmcp_{}", Uuid::new_v4().simple()),
                         app_id: (!app.app_id.trim().is_empty()).then(|| app.app_id.clone()),
@@ -1808,8 +2124,11 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         }
                         return Err(err_msg);
                     }
-                    let (fapp_app_id, runtime_mode) =
-                        self.resolve_runtime_meta(&app, caller_chat_id);
+                    let (fapp_app_id, runtime_mode) = self.resolve_runtime_meta_with_origin(
+                        &app,
+                        caller_chat_id,
+                        resp.observed_origin.as_deref(),
+                    );
                     let mut payload = json!({
                         "success": true,
                         "mode": "live_webmcp",
@@ -1851,11 +2170,12 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| "'resource_uri' is required".to_string())?;
                     let app = self.resolve_target_miniapp(args, &caller)?;
+                    let intent = parse_miniapp_launch_mode_intent(args);
                     let open_in_ui =
                         args.get("open_in_ui").and_then(Value::as_bool) == Some(true);
                     if !open_in_ui {
                         if let Some((host, fapp_id)) =
-                            self.resolve_headless_fapp_candidate(&app, caller_chat_id)
+                            self.resolve_headless_fapp_candidate(&app, caller_chat_id, intent)
                         {
                             let fid_for_task = fapp_id.clone();
                             let uri_for_task = uri.to_string();
@@ -1898,6 +2218,8 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         }
                     }
 
+                    let mut cmd_args = json!({ "resource_uri": uri });
+                    inject_webmcp_launch_mode_meta(&mut cmd_args, intent);
                     let cmd = MiniAppWebMcpCommand {
                         request_id: format!("local_wmcp_{}", Uuid::new_v4().simple()),
                         app_id: (!app.app_id.trim().is_empty()).then(|| app.app_id.clone()),
@@ -1908,7 +2230,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         app_title: app.title.clone(),
                         operation: "read_resource".to_string(),
                         tool_name: None,
-                        arguments: json!({ "resource_uri": uri }),
+                        arguments: cmd_args,
                         status_message: Some(format!("正在读取 {} 资源: {uri}", app.title)),
                         resource_uri: Some(uri.to_string()),
                     };
@@ -1918,8 +2240,11 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                             .error
                             .unwrap_or_else(|| format!("WebMCP resource '{uri}' read failed")));
                     }
-                    let (fapp_app_id, runtime_mode) =
-                        self.resolve_runtime_meta(&app, caller_chat_id);
+                    let (fapp_app_id, runtime_mode) = self.resolve_runtime_meta_with_origin(
+                        &app,
+                        caller_chat_id,
+                        resp.observed_origin.as_deref(),
+                    );
                     Ok(json!({
                         "success": true,
                         "mode": "live_webmcp",
@@ -3940,5 +4265,771 @@ mod tests {
         let err = enforce_tier2_webmcp_file_size_limit(&too_big_30mb)
             .expect_err("30 MiB attachment must fail closed before Tier-2 WebMCP fallback");
         assert!(err.contains("huge_30mb.pdf"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_launch_miniapp_offline_mode_forwarding_and_list_query_filter() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+                MiniAppWebMcpCommand,
+                tokio::sync::oneshot::Sender<MiniAppWebMcpResponse>,
+            )>();
+
+            let mut installed_fapp_ids = HashMap::new();
+            installed_fapp_ids.insert(
+                miniapp_cache_key("fabushi_bot", "fabushi"),
+                "com.fabushi.global-dharma".to_string(),
+            );
+            installed_fapp_ids.insert(
+                miniapp_cache_key("zen-timer", "zen-timer"),
+                "com.example.zen-timer".to_string(),
+            );
+            let state = Arc::new(SyncRwLock::new(LocalMiniAppBridgeState {
+                miniapps: vec![
+                    MiniAppEntry {
+                        app_id: "com.fabushi.global-dharma".to_string(),
+                        bot_user_id: OFFICIAL_DEFAULT_BOT_USER_ID,
+                        bot_username: "fabushi_bot".to_string(),
+                        short_name: "fabushi".to_string(),
+                        title: "全球法布施".to_string(),
+                        description: "全球法布施与净心禅室".to_string(),
+                        web_url: "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi"
+                            .to_string(),
+                        is_installed: true,
+                        is_main_app: true,
+                        ..Default::default()
+                    },
+                    MiniAppEntry {
+                        app_id: "com.example.zen-timer".to_string(),
+                        bot_user_id: 0,
+                        bot_username: "zen-timer".to_string(),
+                        short_name: "zen-timer".to_string(),
+                        title: "静心计时器".to_string(),
+                        description: "离线冥想倒计时".to_string(),
+                        web_url: "fabushi-app://com.example.zen-timer/ui/web/index.html"
+                            .to_string(),
+                        is_installed: true,
+                        ..Default::default()
+                    },
+                ],
+                installed_fapp_ids,
+                webmcp_tx: Some(tx),
+                ..Default::default()
+            }));
+            let bridge = LocalDesktopMiniAppBridge::new_shared(state);
+            let caller = PlatformImCaller {
+                user_id: Some(100_001),
+                chat_id: Some(700_000_001),
+                bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+                bound_agent_id: None,
+                session_id: "sess_offline_launch_wire".to_string(),
+            };
+
+            // 1. `webmcp_list_miniapps` supports case-insensitive `query` filter and offline metadata.
+            let filtered = bridge
+                .execute_im_tool(
+                    "webmcp_list_miniapps",
+                    &json!({ "query": "global-dharma" }),
+                    caller.clone(),
+                )
+                .await
+                .expect("filtered list");
+            assert_eq!(filtered["count"], 1);
+            let first = &filtered["miniapps"][0];
+            assert_eq!(first["fapp_app_id"], "com.fabushi.global-dharma");
+            assert_eq!(first["offline_installed"], true);
+            assert_eq!(first["offline_uri"], "fabushi-app://com.fabushi.global-dharma");
+            assert!(
+                first["offline_launch_hint"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("offline"))
+            );
+
+            let filtered_zh = bridge
+                .execute_im_tool(
+                    "webmcp_list_miniapps",
+                    &json!({ "query": "计时器" }),
+                    caller.clone(),
+                )
+                .await
+                .expect("filtered zh list");
+            assert_eq!(filtered_zh["count"], 1);
+            assert_eq!(filtered_zh["miniapps"][0]["short_name"], "zen-timer");
+
+            // 2. Responder records forwarded wire contract fields on `launch_miniapp`.
+            let responder = tokio::spawn(async move {
+                let mut seen = Vec::new();
+                while let Some((cmd, resp_tx)) = rx.recv().await {
+                    let req_id = cmd.request_id.clone();
+                    let prefer_offline = cmd
+                        .arguments
+                        .get("prefer_offline")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let origin = if prefer_offline {
+                        "fabushi-app://com.fabushi.global-dharma"
+                    } else {
+                        "https://connect.ombhrum.com"
+                    };
+                    seen.push(cmd);
+                    let _ = resp_tx.send(MiniAppWebMcpResponse {
+                        request_id: req_id,
+                        ok: true,
+                        result: json!({ "ok": true }),
+                        observed_origin: Some(origin.to_string()),
+                        app_ready: true,
+                        control_mode: MiniAppControlMode::AiControlling,
+                        ..Default::default()
+                    });
+                }
+                seen
+            });
+
+            // 2a. `offline: true`
+            let r1 = bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({
+                        "bot_username": "fabushi_bot",
+                        "short_name": "fabushi",
+                        "offline": true
+                    }),
+                    caller.clone(),
+                )
+                .await
+                .expect("launch offline=true");
+            assert_eq!(r1["runtime_mode"], "offline_fapp");
+            assert_eq!(r1["observed_origin"], "fabushi-app://com.fabushi.global-dharma");
+
+            // 2b. `mode: "offline"`
+            let _ = bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({
+                        "bot_username": "fabushi_bot",
+                        "short_name": "fabushi",
+                        "mode": "offline"
+                    }),
+                    caller.clone(),
+                )
+                .await
+                .expect("launch mode=offline");
+
+            // 2c. Explicit reverse-DNS `app_id` (no `mode`) -> `prefer_offline=true`, `explicit_app_id=true`.
+            let _ = bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({ "app_id": "com.fabushi.global-dharma" }),
+                    caller.clone(),
+                )
+                .await
+                .expect("launch explicit app_id");
+
+            // 2d. Explicit `app_id` WITH `mode: "online"` -> explicit online wins.
+            let r4 = bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({
+                        "app_id": "com.fabushi.global-dharma",
+                        "mode": "online"
+                    }),
+                    caller.clone(),
+                )
+                .await
+                .expect("launch mode=online");
+            assert_eq!(r4["runtime_mode"], "online_web");
+
+            // 2e. Legacy `start_param: "offline=true&offlineMode=true"` fallback.
+            let r5 = bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({
+                        "bot_username": "fabushi_bot",
+                        "short_name": "fabushi",
+                        "start_param": "offline=true&offlineMode=true"
+                    }),
+                    caller.clone(),
+                )
+                .await
+                .expect("launch start_param offline");
+            assert_eq!(r5["runtime_mode"], "offline_fapp");
+
+            // 2f. Plain default `launch_miniapp({})` -> `launch_mode="auto"`, `prefer_offline=false`.
+            let _ = bridge
+                .execute_im_tool("launch_miniapp", &json!({}), caller)
+                .await
+                .expect("launch auto");
+
+            drop(bridge);
+            let seen = responder.await.expect("responder join");
+            assert_eq!(seen.len(), 6);
+            assert_eq!(seen[0].arguments["prefer_offline"], true);
+            assert_eq!(seen[0].arguments["launch_mode"], "offline");
+            assert_eq!(seen[0].arguments["explicit_app_id"], false);
+
+            assert_eq!(seen[1].arguments["prefer_offline"], true);
+            assert_eq!(seen[1].arguments["launch_mode"], "offline");
+
+            assert_eq!(seen[2].arguments["prefer_offline"], true);
+            assert_eq!(seen[2].arguments["launch_mode"], "offline");
+            assert_eq!(seen[2].arguments["explicit_app_id"], true);
+
+            assert_eq!(seen[3].arguments["prefer_offline"], false);
+            assert_eq!(seen[3].arguments["launch_mode"], "online");
+            assert_eq!(seen[3].arguments["explicit_app_id"], true);
+
+            assert_eq!(seen[4].arguments["prefer_offline"], true);
+            assert_eq!(seen[4].arguments["launch_mode"], "offline");
+
+            assert_eq!(seen[5].arguments["prefer_offline"], false);
+            assert_eq!(seen[5].arguments["launch_mode"], "auto");
+            assert_eq!(seen[5].arguments["explicit_app_id"], false);
+        });
+    }
+
+    #[test]
+    fn test_flagship_dual_bot_id_auth_preserves_3p_isolation() {
+        use crate::views::app_shell::shell_miniapp_catalog::is_server_webmcp_fapp_authorized_for_chat_with_companion;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let real_fabushi_bot_id: i64 = 100_050;
+            let third_party_bot_id: i64 = 888_777;
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+                MiniAppWebMcpCommand,
+                tokio::sync::oneshot::Sender<MiniAppWebMcpResponse>,
+            )>();
+            let responder = tokio::spawn(async move {
+                while let Some((cmd, resp_tx)) = rx.recv().await {
+                    let _ = resp_tx.send(MiniAppWebMcpResponse {
+                        request_id: cmd.request_id,
+                        ok: true,
+                        result: json!({ "ok": true }),
+                        observed_origin: Some("fabushi-app://com.fabushi.global-dharma".to_string()),
+                        app_ready: true,
+                        control_mode: MiniAppControlMode::AiControlling,
+                        ..Default::default()
+                    });
+                }
+            });
+
+            let mut installed_fapp_ids = HashMap::new();
+            installed_fapp_ids.insert(
+                miniapp_cache_key("fabushi_bot", "fabushi"),
+                "com.fabushi.global-dharma".to_string(),
+            );
+            let state = Arc::new(SyncRwLock::new(LocalMiniAppBridgeState {
+                miniapps: vec![MiniAppEntry {
+                    app_id: "com.fabushi.global-dharma".to_string(),
+                    bot_user_id: real_fabushi_bot_id,
+                    bot_username: "fabushi_bot".to_string(),
+                    short_name: "fabushi".to_string(),
+                    title: "全球法布施".to_string(),
+                    web_url: "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi".to_string(),
+                    is_installed: true,
+                    is_main_app: true,
+                    ..Default::default()
+                }],
+                installed_fapp_ids,
+                webmcp_tx: Some(tx),
+                ..Default::default()
+            }));
+            let bridge = LocalDesktopMiniAppBridge::new_shared(Arc::clone(&state));
+
+            // 1. Companion `@fabushi_bot` (real DB ID 100_050 != 777_000) CAN access its own flagship MiniApp.
+            let companion_caller = PlatformImCaller {
+                user_id: Some(100_001),
+                chat_id: Some(900_001),
+                bot_id: Some(real_fabushi_bot_id),
+                bound_agent_id: None,
+                session_id: "sess_companion".to_string(),
+            };
+            let ok_comp = bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({ "app_id": "com.fabushi.global-dharma", "offline": true }),
+                    companion_caller,
+                )
+                .await
+                .expect("companion @fabushi_bot must access flagship");
+            assert_eq!(ok_comp["success"], true);
+
+            // 2. Official default bot (`777_000`) CAN ALSO access verified flagship even when
+            //    `app.bot_user_id` holds `@fabushi_bot`'s real server DB ID (`100_050`), including `{}`.
+            let default_caller = PlatformImCaller {
+                user_id: Some(100_001),
+                chat_id: Some(700_000_001),
+                bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+                bound_agent_id: None,
+                session_id: "sess_default_777000".to_string(),
+            };
+            let ok_default = bridge
+                .execute_im_tool("launch_miniapp", &json!({ "offline": true }), default_caller)
+                .await
+                .expect("OFFICIAL_DEFAULT_BOT_USER_ID must access verified flagship");
+            assert_eq!(ok_default["success"], true);
+
+            // 3. Third-party bot (`888_777`) MUST remain strictly blocked until dragged into chat!
+            let third_party_caller = PlatformImCaller {
+                user_id: Some(100_001),
+                chat_id: Some(999_001),
+                bot_id: Some(third_party_bot_id),
+                bound_agent_id: None,
+                session_id: "sess_3p".to_string(),
+            };
+            let err_3p = bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({ "app_id": "com.fabushi.global-dharma", "offline": true }),
+                    third_party_caller.clone(),
+                )
+                .await
+                .expect_err("3P bot must remain blocked without drag-to-share");
+            assert!(err_3p.contains("拖入当前对话"), "unexpected err: {err_3p}");
+
+            // 4. Dragging flagship into chat 999_001 grants access to that chat's 3P bot.
+            state
+                .write()
+                .floating_miniapps_by_chat
+                .entry(999_001)
+                .or_default()
+                .insert(miniapp_cache_key("fabushi_bot", "fabushi"));
+            let ok_dragged = bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({ "app_id": "com.fabushi.global-dharma", "offline": true }),
+                    third_party_caller,
+                )
+                .await
+                .expect("3P bot may access flagship once dragged into chat");
+            assert_eq!(ok_dragged["success"], true);
+
+            // 5. Server-driven `.fapp` authorization helper authorizes BOTH `777_000` and
+            //    companion `100_050`, while still rejecting 3P bot `888_777` unless dragged.
+            let first_party = OFFICIAL_DEFAULT_BOT_USER_ID as u64;
+            let comp_u64 = real_fabushi_bot_id as u64;
+            let third_u64 = third_party_bot_id as u64;
+            assert!(is_server_webmcp_fapp_authorized_for_chat_with_companion(
+                Some(900_001),
+                Some(comp_u64),
+                Some(first_party),
+                Some(comp_u64),
+                false,
+            ));
+            assert!(is_server_webmcp_fapp_authorized_for_chat_with_companion(
+                Some(700_001),
+                Some(first_party),
+                Some(first_party),
+                Some(comp_u64),
+                false,
+            ));
+            assert!(!is_server_webmcp_fapp_authorized_for_chat_with_companion(
+                Some(999_001),
+                Some(third_u64),
+                Some(first_party),
+                Some(comp_u64),
+                false,
+            ));
+            assert!(is_server_webmcp_fapp_authorized_for_chat_with_companion(
+                Some(999_001),
+                Some(third_u64),
+                Some(first_party),
+                Some(comp_u64),
+                true,
+            ));
+
+            drop(bridge);
+            drop(state);
+            let _ = responder.await;
+        });
+    }
+
+    #[test]
+    fn test_offline_call_tool_override_and_wrapper_url_sanitization() {
+        use crate::views::app_shell::shell_miniapp_catalog::sanitize_non_wrapper_webapp_custom_url;
+        use tempfile::TempDir;
+
+        // 1. Canonical wrapper URLs and dead `dharma.fabushi.app` are stripped; real deep links survive.
+        assert_eq!(
+            sanitize_non_wrapper_webapp_custom_url(
+                "/miniapps/fabushi_bot/fabushi",
+                "fabushi_bot",
+                "fabushi"
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_non_wrapper_webapp_custom_url(
+                "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi?startapp=zen",
+                "fabushi_bot",
+                "fabushi"
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_non_wrapper_webapp_custom_url(
+                "https://dharma.fabushi.app/",
+                "fabushi_bot",
+                "fabushi"
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_non_wrapper_webapp_custom_url(
+                "https://example.com/custom/page?tab=2",
+                "other_bot",
+                "app"
+            ),
+            Some("https://example.com/custom/page?tab=2".to_string())
+        );
+
+        // 2. Routing-meta stripping removes routing keys without touching app-owned `mode`.
+        let mut tool_args = json!({
+            "mode": "3d",
+            "prefer_offline": true,
+            "explicit_offline": true,
+            "launch_mode": "offline",
+            "explicit_app_id": true,
+            "open_in_ui": false
+        });
+        strip_webmcp_routing_meta_keys(&mut tool_args);
+        assert_eq!(tool_args, json!({ "mode": "3d" }));
+
+        // 3. Explicit `offline: true` on `webmcp_call_tool` runs Tier-1 Headless WASM even when
+        //    an online tab is open for this chat!
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let tmp = TempDir::new().expect("tempdir");
+            let host = Arc::new(
+                DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop")
+                    .expect("open DesktopFappHost"),
+            );
+            host.ensure_flagship_installed().expect("install flagship");
+
+            let mut entries = host.installed_as_miniapp_entries();
+            if let Some(flagship) = entries
+                .iter_mut()
+                .find(|e| e.app_id == "com.fabushi.global-dharma")
+            {
+                flagship.web_url =
+                    "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi".to_string();
+            }
+            let mut installed_fapp_ids = HashMap::new();
+            installed_fapp_ids.insert(
+                miniapp_cache_key("fabushi_bot", "fabushi"),
+                "com.fabushi.global-dharma".to_string(),
+            );
+            let mut open_by_chat = HashMap::new();
+            open_by_chat.insert(
+                700_000_001u64,
+                HashSet::from([miniapp_cache_key("fabushi_bot", "fabushi")]),
+            );
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let state = Arc::new(SyncRwLock::new(LocalMiniAppBridgeState {
+                miniapps: entries,
+                open_miniapps_by_chat: open_by_chat,
+                installed_fapp_ids,
+                fapp_host: Some(host),
+                webmcp_tx: Some(tx),
+                ..Default::default()
+            }));
+            let bridge = LocalDesktopMiniAppBridge::new_shared(state);
+            let caller = PlatformImCaller {
+                user_id: Some(100_001),
+                chat_id: Some(700_000_001),
+                bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+                bound_agent_id: None,
+                session_id: "sess_offline_override".to_string(),
+            };
+            let res = bridge
+                .execute_im_tool(
+                    "webmcp_call_tool",
+                    &json!({
+                        "bot_username": "fabushi_bot",
+                        "short_name": "fabushi",
+                        "offline": true,
+                        "tool_name": "fabushi_get_status",
+                        "arguments": {}
+                    }),
+                    caller,
+                )
+                .await
+                .expect("explicit offline call_tool should run Tier-1 Headless WASM");
+            assert_eq!(res["execution_surface"], "headless_wasm");
+            assert_eq!(res["runtime_mode"], "offline_fapp");
+            assert!(
+                rx.try_recv().is_err(),
+                "Tier-1 Headless WASM must not dispatch to online WebView when offline=true"
+            );
+        });
+    }
+
+    #[test]
+    fn test_fabushi_app_uri_target_lookup_and_explicit_offline_forwarding() {
+        use crate::views::app_shell::shell_miniapp_catalog::resolve_webmcp_launch_mode_flags;
+
+        // 1. URI prefix stripping handles bare IDs, scheme URIs, uppercase scheme, paths/queries/fragments.
+        assert_eq!(
+            strip_fabushi_app_uri_prefix("fabushi-app://com.fabushi.global-dharma"),
+            "com.fabushi.global-dharma"
+        );
+        assert_eq!(
+            strip_fabushi_app_uri_prefix(
+                "FABUSHI-APP://com.fabushi.global-dharma/ui/web/index.html?tab=1#top"
+            ),
+            "com.fabushi.global-dharma"
+        );
+        assert_eq!(
+            strip_fabushi_app_uri_prefix("fabushi-app://com.fabushi.global-dharma/"),
+            "com.fabushi.global-dharma"
+        );
+        assert_eq!(strip_fabushi_app_uri_prefix("fabushi-app:///"), "");
+        assert_eq!(
+            strip_fabushi_app_uri_prefix("com.fabushi.global-dharma"),
+            "com.fabushi.global-dharma"
+        );
+
+        // 2. End-to-end target resolution and `explicit_offline` wire forwarding.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+                MiniAppWebMcpCommand,
+                tokio::sync::oneshot::Sender<MiniAppWebMcpResponse>,
+            )>();
+            let responder = tokio::spawn(async move {
+                let mut seen = Vec::new();
+                while let Some((cmd, resp_tx)) = rx.recv().await {
+                    let req_id = cmd.request_id.clone();
+                    seen.push(cmd);
+                    let _ = resp_tx.send(MiniAppWebMcpResponse {
+                        request_id: req_id,
+                        ok: true,
+                        result: json!({ "ok": true }),
+                        observed_origin: Some(
+                            "fabushi-app://com.fabushi.global-dharma".to_string(),
+                        ),
+                        app_ready: true,
+                        control_mode: MiniAppControlMode::AiControlling,
+                        ..Default::default()
+                    });
+                }
+                seen
+            });
+
+            let mut installed_fapp_ids = HashMap::new();
+            installed_fapp_ids.insert(
+                miniapp_cache_key("fabushi_bot", "fabushi"),
+                "com.fabushi.global-dharma".to_string(),
+            );
+            let state = Arc::new(SyncRwLock::new(LocalMiniAppBridgeState {
+                miniapps: vec![MiniAppEntry {
+                    app_id: "com.fabushi.global-dharma".to_string(),
+                    bot_user_id: OFFICIAL_DEFAULT_BOT_USER_ID,
+                    bot_username: "fabushi_bot".to_string(),
+                    short_name: "fabushi".to_string(),
+                    title: "全球法布施".to_string(),
+                    web_url: "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi".to_string(),
+                    is_installed: true,
+                    is_main_app: true,
+                    ..Default::default()
+                }],
+                installed_fapp_ids,
+                webmcp_tx: Some(tx),
+                ..Default::default()
+            }));
+            let bridge = LocalDesktopMiniAppBridge::new_shared(state);
+            let caller = PlatformImCaller {
+                user_id: Some(100_001),
+                chat_id: Some(700_000_001),
+                bot_id: Some(OFFICIAL_DEFAULT_BOT_USER_ID),
+                bound_agent_id: None,
+                session_id: "sess_fapp_uri".to_string(),
+            };
+
+            // 2a. `short_name: "fabushi-app://com.fabushi.global-dharma"` -> resolves & sets `explicit_offline=true`.
+            bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({ "short_name": "fabushi-app://com.fabushi.global-dharma" }),
+                    caller.clone(),
+                )
+                .await
+                .expect("short_name fabushi-app:// URI should resolve");
+
+            // 2b. `bot_username` + `short_name: "fabushi-app://com.fabushi.global-dharma/ui/web/index.html?x=1"`
+            bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({
+                        "bot_username": "fabushi_bot",
+                        "short_name": "fabushi-app://com.fabushi.global-dharma/ui/web/index.html?x=1"
+                    }),
+                    caller.clone(),
+                )
+                .await
+                .expect("bot_username + fabushi-app:// short_name with path should resolve");
+
+            // 2c. `app_id: "fabushi-app://com.fabushi.global-dharma/"` -> resolves & sets `explicit_offline=true`, `explicit_app_id=true`.
+            bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({ "app_id": "fabushi-app://com.fabushi.global-dharma/" }),
+                    caller.clone(),
+                )
+                .await
+                .expect("app_id fabushi-app:// URI should resolve");
+
+            // 2d. Bare `app_id` ONLY -> `prefer_offline=true`, `explicit_offline=false`, `explicit_app_id=true`.
+            bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({ "app_id": "com.fabushi.global-dharma" }),
+                    caller.clone(),
+                )
+                .await
+                .expect("bare app_id should resolve");
+
+            // 2e. BOTH `app_id` AND `offline: true` -> `prefer_offline=true`, `explicit_offline=true`, `explicit_app_id=true`.
+            bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({
+                        "app_id": "com.fabushi.global-dharma",
+                        "offline": true
+                    }),
+                    caller.clone(),
+                )
+                .await
+                .expect("app_id + offline=true should resolve");
+
+            // 2f. BOTH `app_id` AND `mode: "offline"` -> `explicit_offline=true`, `explicit_app_id=true`.
+            bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({
+                        "app_id": "com.fabushi.global-dharma",
+                        "mode": "offline"
+                    }),
+                    caller.clone(),
+                )
+                .await
+                .expect("app_id + mode=offline should resolve");
+
+            // 2g. Conflicting non-flagship `fabushi-app://` URI paired with reserved `fabushi_bot` MUST fail closed.
+            let conflict_err = bridge
+                .execute_im_tool(
+                    "launch_miniapp",
+                    &json!({
+                        "bot_username": "fabushi_bot",
+                        "short_name": "fabushi-app://com.thirdparty.evil"
+                    }),
+                    caller,
+                )
+                .await
+                .expect_err("non-flagship fabushi-app:// paired with fabushi_bot must conflict");
+            assert!(conflict_err.contains("target conflict"));
+
+            drop(bridge);
+            let seen = responder.await.expect("responder join");
+            assert_eq!(seen.len(), 6);
+
+            // 2a: short_name fabushi-app://
+            assert_eq!(seen[0].app_id.as_deref(), Some("com.fabushi.global-dharma"));
+            assert_eq!(seen[0].arguments["prefer_offline"], true);
+            assert_eq!(seen[0].arguments["explicit_offline"], true);
+            assert_eq!(seen[0].arguments["explicit_app_id"], false);
+
+            // 2b: bot + short_name fabushi-app:// with path/query
+            assert_eq!(seen[1].app_id.as_deref(), Some("com.fabushi.global-dharma"));
+            assert_eq!(seen[1].arguments["prefer_offline"], true);
+            assert_eq!(seen[1].arguments["explicit_offline"], true);
+
+            // 2c: app_id fabushi-app://
+            assert_eq!(seen[2].app_id.as_deref(), Some("com.fabushi.global-dharma"));
+            assert_eq!(seen[2].arguments["prefer_offline"], true);
+            assert_eq!(seen[2].arguments["explicit_offline"], true);
+            assert_eq!(seen[2].arguments["explicit_app_id"], true);
+
+            // 2d: bare reverse-DNS app_id only (inferred prefer_offline, NOT explicit_offline)
+            assert_eq!(seen[3].arguments["prefer_offline"], true);
+            assert_eq!(seen[3].arguments["explicit_offline"], false);
+            assert_eq!(seen[3].arguments["explicit_app_id"], true);
+
+            // 2e: app_id + offline=true -> explicit_offline=true!
+            assert_eq!(seen[4].arguments["prefer_offline"], true);
+            assert_eq!(seen[4].arguments["explicit_offline"], true);
+            assert_eq!(seen[4].arguments["explicit_app_id"], true);
+
+            // 2f: app_id + mode="offline" -> explicit_offline=true!
+            assert_eq!(seen[5].arguments["prefer_offline"], true);
+            assert_eq!(seen[5].arguments["explicit_offline"], true);
+            assert_eq!(seen[5].arguments["explicit_app_id"], true);
+
+            // 3. `resolve_webmcp_launch_mode_flags` (P1 #2) honors `explicit_offline` so passing
+            //    BOTH `app_id` AND `offline: true` / `mode: "offline"` fails fast when uninstalled,
+            //    while bare `app_id` alone keeps `explicit_offline_requested == false`.
+            assert_eq!(
+                resolve_webmcp_launch_mode_flags(
+                    &seen[4].arguments,
+                    "fabushi",
+                    Some("com.fabushi.global-dharma"),
+                    None,
+                ),
+                (true, true, false)
+            );
+            assert_eq!(
+                resolve_webmcp_launch_mode_flags(
+                    &seen[3].arguments,
+                    "fabushi",
+                    Some("com.fabushi.global-dharma"),
+                    None,
+                ),
+                (true, false, false)
+            );
+            // Legacy sender without `explicit_offline` key still works via fallback heuristic.
+            assert_eq!(
+                resolve_webmcp_launch_mode_flags(
+                    &json!({ "launch_mode": "offline", "explicit_app_id": false }),
+                    "fabushi",
+                    None,
+                    None,
+                ),
+                (true, true, false)
+            );
+            assert_eq!(
+                resolve_webmcp_launch_mode_flags(
+                    &json!({ "launch_mode": "offline", "explicit_app_id": true }),
+                    "fabushi",
+                    Some("com.example.uninstalled"),
+                    None,
+                ),
+                (true, false, false)
+            );
+            assert_eq!(
+                resolve_webmcp_launch_mode_flags(
+                    &json!({ "launch_mode": "online", "explicit_offline": true }),
+                    "fabushi",
+                    Some("com.fabushi.global-dharma"),
+                    None,
+                ),
+                (false, false, true)
+            );
+        });
     }
 }

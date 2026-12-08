@@ -59,7 +59,19 @@ pub fn render_iframe_host_relay_js(expected_origin: &str) -> String {
     return act.host.length > exp.host.length + 1 && act.host.slice(-(exp.host.length + 1)) === '.' + exp.host;
   }}
   var baseFrameSrc = String(frame.getAttribute('src') || frame.src || '').split('#')[0];
+  var isMixedContentBlocked = false;
+  try {{
+    isMixedContentBlocked = !!(
+      window.location &&
+      window.location.protocol === 'https:' &&
+      /^http:\/\//i.test(baseFrameSrc)
+    );
+  }} catch (_) {{}}
+  var mixedContentErrorMsg = isMixedContentBlocked
+    ? ('mixed_content_blocked: 当前 HTTPS 页面无法内嵌加载明文 HTTP 小程序 (' + baseFrameSrc + ')，请改用 HTTPS 或切换离线版 (.fapp)')
+    : '';
   function syncHashToFrame() {{
+    if (isMixedContentBlocked) return;
     try {{
       var rawHash = String(window.location.hash || '');
       if (!rawHash || (rawHash.indexOf('tgWebAppData=') === -1 && rawHash.indexOf('init_data=') === -1)) return;
@@ -124,6 +136,62 @@ pub fn render_iframe_host_relay_js(expected_origin: &str) -> String {
       }}
     }} catch (_) {{}}
   }}
+  function renderMixedContentBanner() {{
+    if (!isMixedContentBlocked) return;
+    try {{
+      frame.style.display = 'none';
+      if (document.getElementById('fabushi-mixed-content-banner')) return;
+      var wrap = document.createElement('div');
+      wrap.id = 'fabushi-mixed-content-banner';
+      wrap.style.cssText = 'position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:#0B0E14;color:#E8EAF6;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;z-index:9999;';
+      var card = document.createElement('div');
+      card.style.cssText = 'max-width:440px;width:100%;padding:22px;border-radius:16px;background:#161B26;border:1px solid rgba(255,255,255,.14);box-shadow:0 12px 32px rgba(0,0,0,.45);';
+      var title = document.createElement('div');
+      title.style.cssText = 'font-size:15px;font-weight:700;margin-bottom:8px;color:#F8FAFC;';
+      title.textContent = '无法内嵌加载明文 HTTP 小程序';
+      var desc = document.createElement('div');
+      desc.style.cssText = 'font-size:13px;line-height:1.55;color:#94A3B8;margin-bottom:12px;';
+      desc.textContent = '浏览器安全策略拦截了 HTTPS 页面内嵌 HTTP 内容 (mixed_content_blocked)。请使用 HTTPS 地址、直接打开目标链接或切换离线版 (.fapp)。';
+      var urlBox = document.createElement('div');
+      urlBox.style.cssText = 'font-size:12px;word-break:break-all;padding:8px 10px;border-radius:8px;background:rgba(0,0,0,.35);color:#CBD5E1;margin-bottom:14px;';
+      urlBox.textContent = baseFrameSrc;
+      var link = document.createElement('a');
+      link.href = baseFrameSrc;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.style.cssText = 'display:inline-block;padding:8px 14px;border-radius:10px;background:#D4AF37;color:#0B0E14;font-size:13px;font-weight:700;text-decoration:none;';
+      link.textContent = '直接打开链接';
+      card.appendChild(title);
+      card.appendChild(desc);
+      card.appendChild(urlBox);
+      card.appendChild(link);
+      wrap.appendChild(card);
+      document.body.appendChild(wrap);
+    }} catch (_) {{}}
+  }}
+  function emitMixedContentHostError() {{
+    if (!isMixedContentBlocked) return;
+    postBridge('__gpui_webmcp_host_error', {{
+      code: 'mixed_content_blocked',
+      reason: 'mixed_content_blocked',
+      error: mixedContentErrorMsg,
+      url: baseFrameSrc,
+      observed_origin: hostOrigin(),
+      iframe_origin: EXPECTED_ORIGIN || null
+    }});
+  }}
+  if (isMixedContentBlocked) {{
+    iframeStateSummary = {{
+      kind: 'iframe_host',
+      iframe_ready: false,
+      url: baseFrameSrc,
+      error_code: 'mixed_content_blocked',
+      reason: 'mixed_content_blocked',
+      error: mixedContentErrorMsg
+    }};
+    renderMixedContentBanner();
+    emitMixedContentHostError();
+  }}
   function postToFrame(msg) {{
     if (!frame.contentWindow) return false;
     try {{ frame.contentWindow.postMessage(msg, TARGET_ORIGIN); return true; }} catch (_) {{ return false; }}
@@ -167,6 +235,7 @@ pub fn render_iframe_host_relay_js(expected_origin: &str) -> String {
     }}
   }}
   frame.addEventListener('load', function () {{
+    if (isMixedContentBlocked) return;
     iframeUrl = String(frame.src || iframeUrl || '');
     if (fallbackTimer) clearTimeout(fallbackTimer);
     fallbackTimer = setTimeout(function () {{
@@ -186,6 +255,11 @@ pub fn render_iframe_host_relay_js(expected_origin: &str) -> String {
       return iframeStateSummary || {{ kind: 'iframe_host', iframe_ready: iframeReady, url: iframeUrl }};
     }},
     checkReady: function () {{
+      if (isMixedContentBlocked) {{
+        renderMixedContentBanner();
+        emitMixedContentHostError();
+        return false;
+      }}
       if (iframeReady) {{
         postBridge('__gpui_webmcp_page_ready', {{
           url: iframeUrl, in_iframe: true, observed_origin: hostOrigin(),
@@ -201,6 +275,21 @@ pub fn render_iframe_host_relay_js(expected_origin: &str) -> String {
       var reqId = String(requestId || ('wmcp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)));
       var op = String(operation || 'call_tool');
       var safeArgs = (args && typeof args === 'object') ? args : {{}};
+      if (isMixedContentBlocked) {{
+        renderMixedContentBanner();
+        emitMixedContentHostError();
+        var mixedPayload = {{
+          request_id: reqId, ok: false, error_code: 'mixed_content_blocked',
+          result: {{ reason: 'mixed_content_blocked' }},
+          error: mixedContentErrorMsg,
+          tools: [], resources: [],
+          state_summary: iframeStateSummary || {{ kind: 'iframe_host', iframe_ready: false, url: baseFrameSrc, error_code: 'mixed_content_blocked', reason: 'mixed_content_blocked', error: mixedContentErrorMsg }},
+          observed_origin: hostOrigin(), iframe_origin: EXPECTED_ORIGIN || null,
+          app_ready: false, control_mode: 'ai_controlling'
+        }};
+        postBridge('webmcp_response', mixedPayload);
+        return Promise.resolve(mixedPayload);
+      }}
       if (!iframeReady && iframeOriginMismatch) {{
         var mismatchPayload = {{
           request_id: reqId, ok: false, result: {{}},
@@ -373,5 +462,20 @@ mod tests {
         assert!(js.contains("isAllowedRedirectOrigin(EXPECTED_ORIGIN, ev.origin)"));
         assert!(js.contains("iframeOriginMismatch"));
         assert!(!js.contains("frame.contentWindow.postMessage(msg, '*')"));
+    }
+
+    #[test]
+    fn iframe_relay_detects_https_to_http_mixed_content_and_fast_fails_invoke() {
+        let js = render_iframe_host_relay_js("http://34.46.77.133/");
+        assert!(js.contains("window.location.protocol === 'https:'"));
+        assert!(js.contains("/^http:\\/\\//i.test(baseFrameSrc)"));
+        assert!(js.contains("fabushi-mixed-content-banner"));
+        assert!(js.contains("postBridge('__gpui_webmcp_host_error'"));
+        assert!(js.contains("code: 'mixed_content_blocked'"));
+        assert!(js.contains("reason: 'mixed_content_blocked'"));
+        assert!(js.contains("error_code: 'mixed_content_blocked'"));
+        assert!(js.contains("result: { reason: 'mixed_content_blocked' }"));
+        assert!(js.contains("postBridge('webmcp_response', mixedPayload)"));
+        assert!(!js.contains("innerHTML"));
     }
 }

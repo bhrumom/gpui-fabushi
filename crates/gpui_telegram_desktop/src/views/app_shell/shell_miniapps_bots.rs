@@ -1836,8 +1836,14 @@ impl AppShell {
                     );
                 }
                 BotWebViewPendingAction::SwitchToOfflineFapp { app_id } => {
-                    self.close_miniapp_entity(overlay, cx);
-                    let _ = self.launch_installed_fapp_offline(&app_id, cx);
+                    // `launch_installed_fapp_offline` transitions any matching online tab (docked
+                    // or floating) in-place, preserving floating window state and chat attachment.
+                    // Only close `overlay` afterwards if a separate tab was activated/spawned so
+                    // we never leave a duplicate online tab behind.
+                    let switched = self.launch_installed_fapp_offline(&app_id, cx);
+                    if switched && !overlay.read(cx).fapp_offline_mode {
+                        self.close_miniapp_entity(overlay, cx);
+                    }
                 }
                 BotWebViewPendingAction::InstallAndSwitchOfflineFapp { app_id, version } => {
                     self.close_miniapp_entity(overlay, cx);

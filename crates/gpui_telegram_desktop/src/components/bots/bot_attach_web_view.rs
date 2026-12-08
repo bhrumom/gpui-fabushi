@@ -394,6 +394,11 @@ pub const WEBMCP_READY_RECOVERY_REPROBE_MS: u64 = 1_000;
 /// so commands never stay stranded in `pending_webmcp_queue` until the 30s server RPC timeout.
 pub const WEBMCP_READY_RECOVERY_GRACE_MS: u64 = 2_500;
 
+/// Bounded watchdog timeout (seconds) for an online Mini App `WKWebView` initial navigation so
+/// unreachable/stalled hosts surface an actionable error card (Retry + Switch to Offline `.fapp`)
+/// instead of remaining indefinitely on a blank `#0B0E14` canvas.
+pub const MINIAPP_ONLINE_LOAD_WATCHDOG_SECS: u64 = 15;
+
 /// Expected native `WKWebView` bridge, host-RPC, and storage-isolation posture for a
 /// [`BotAttachWebView`]. Comparing the live attached WebView posture against this contract
 /// prevents a bridgeless `hostedUrl` WebView from ever being reused for a bridge-enabled Mini App.
@@ -589,6 +594,14 @@ pub struct BotAttachWebView {
     pub(crate) webmcp_ready_fallback_gen: u64,
     /// `true` while a bounded one-shot WebMCP ready-recovery timer is armed for the current page.
     pub(crate) webmcp_ready_fallback_armed: bool,
+    /// `true` while the native `WKWebView` has a page navigation actively in flight.
+    pub native_nav_in_flight: bool,
+    /// `true` once the current native `WKWebView` page has completed initial load or signaled ready.
+    pub native_initial_load_settled: bool,
+    /// Generation fence for the bounded one-shot online load watchdog timer.
+    pub(crate) online_load_watchdog_gen: u64,
+    /// `true` while a bounded one-shot online load watchdog timer is armed for the current page.
+    pub(crate) online_load_watchdog_armed: bool,
     #[cfg(target_os = "macos")]
     pub(crate) macos_webview: Option<MacOsWkWebView>,
     #[cfg(target_os = "macos")]
@@ -716,6 +729,10 @@ impl BotAttachWebView {
             attached_webview_posture: None,
             webmcp_ready_fallback_gen: 0,
             webmcp_ready_fallback_armed: false,
+            native_nav_in_flight: false,
+            native_initial_load_settled: false,
+            online_load_watchdog_gen: 0,
+            online_load_watchdog_armed: false,
             #[cfg(target_os = "macos")]
             macos_webview: None,
             #[cfg(target_os = "macos")]
@@ -1066,11 +1083,28 @@ impl BotAttachWebView {
         self.disclaimer_accepted = true;
         self.is_open = true;
         self.is_loading = false;
+        self.native_nav_in_flight = true;
+        self.native_initial_load_settled = false;
+        self.online_load_watchdog_armed = false;
+        self.online_load_watchdog_gen = self.online_load_watchdog_gen.wrapping_add(1);
         self.last_load_error = None;
         self.status_toast = None;
         self.last_active_ts = ts;
         self.updated_at = ts;
         self.ensure_native_webview_posture_matches();
+    }
+
+    /// Explicitly binds a companion `bot_id` (e.g. `@fabushi_bot`'s server DB user ID) onto this
+    /// offline `.fapp` WebView container so online->offline transitions retain bot identity.
+    pub fn set_fapp_companion_bot_id(&mut self, bot_id: i64) {
+        if bot_id <= 0 {
+            return;
+        }
+        let bid = bot_id as u64;
+        self.bot_id = bid;
+        if let Some(ref mut entry) = self.active_bot {
+            entry.bot_id = bid;
+        }
     }
 
     /// Returns the host-authoritative `fabushi-app://<app_id>` origin when this WebView is running
@@ -1095,8 +1129,31 @@ impl BotAttachWebView {
     ) -> Result<DesktopFappLaunchSpec, InstallerError> {
         let spec = host.prepare_offline_launch(app_id)?;
         set_active_desktop_fapp_host(Some(Arc::clone(&host)));
+        let same_app_transition = self
+            .paired_fapp_app_id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&spec.app_id))
+            || self
+                .active_fapp_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&spec.app_id))
+            || self
+                .app_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&spec.app_id))
+            || (!spec.compat_bot_username.trim().is_empty()
+                && self
+                    .bot_username
+                    .trim()
+                    .trim_start_matches('@')
+                    .eq_ignore_ascii_case(spec.compat_bot_username.trim().trim_start_matches('@')));
+        let preserved_bot_id = if same_app_transition && self.bot_id > 0 {
+            self.bot_id
+        } else {
+            0
+        };
         let entry = AttachBotEntry {
-            bot_id: 0,
+            bot_id: preserved_bot_id,
             name: spec.name.clone(),
             short_name: spec.compat_short_name.clone(),
             allowed_peer_types: peer_types::SAME_BOT
@@ -1145,6 +1202,10 @@ impl BotAttachWebView {
         self.launch(entry, spec.entry_uri.clone());
         self.disclaimer_accepted = true;
         self.is_loading = false;
+        self.native_nav_in_flight = false;
+        self.native_initial_load_settled = false;
+        self.online_load_watchdog_armed = false;
+        self.online_load_watchdog_gen = self.online_load_watchdog_gen.wrapping_add(1);
         self.status_toast = None;
         self.ensure_native_webview_posture_matches();
         Ok(spec)
@@ -1850,6 +1911,10 @@ impl BotAttachWebView {
         self.allow_write_access_checked = true;
         self.is_dirty = false;
         self.is_loading = false;
+        self.native_nav_in_flight = true;
+        self.native_initial_load_settled = false;
+        self.online_load_watchdog_gen = self.online_load_watchdog_gen.wrapping_add(1);
+        self.online_load_watchdog_armed = false;
         self.status_toast = None;
         self.last_load_error = None;
         self.webmcp_page_ready = false;
@@ -1879,6 +1944,10 @@ impl BotAttachWebView {
         self.destroy_native_webview();
         self.is_open = false;
         self.is_loading = false;
+        self.native_nav_in_flight = false;
+        self.native_initial_load_settled = false;
+        self.online_load_watchdog_gen = self.online_load_watchdog_gen.wrapping_add(1);
+        self.online_load_watchdog_armed = false;
         self.is_floating_pip = false;
         self.pip_live_preview = true;
         self.control_mode = MiniAppControlMode::Idle;
@@ -2009,6 +2078,10 @@ impl BotAttachWebView {
         self.native_surface_hidden = false;
         self.host_power_mode = MiniAppHostPowerMode::Suspended;
         self.last_emitted_host_lifecycle = None;
+        self.native_nav_in_flight = false;
+        self.native_initial_load_settled = false;
+        self.online_load_watchdog_gen = self.online_load_watchdog_gen.wrapping_add(1);
+        self.online_load_watchdog_armed = false;
     }
 
     pub fn minimize(&mut self) {
@@ -2704,6 +2777,10 @@ impl BotAttachWebView {
             format!("{msg} ({})", url.trim())
         };
         self.is_loading = false;
+        self.native_nav_in_flight = false;
+        self.native_initial_load_settled = false;
+        self.online_load_watchdog_armed = false;
+        self.online_load_watchdog_gen = self.online_load_watchdog_gen.wrapping_add(1);
         self.webmcp_page_ready = false;
         self.webmcp_iframe_ready = false;
         self.webmcp_ready_probe_sent = false;
@@ -2727,6 +2804,72 @@ impl BotAttachWebView {
                         ..Default::default()
                     },
                 ));
+        }
+    }
+
+    /// Returns `true` when an online/hosted Mini App WebView is still waiting for its initial
+    /// native navigation to settle (eligible for the bounded online load watchdog).
+    pub fn should_arm_online_load_watchdog(&self) -> bool {
+        !self.fapp_offline_mode
+            && !self.is_loading
+            && self.native_nav_in_flight
+            && !self.native_initial_load_settled
+            && !self.webmcp_page_ready
+            && self.last_load_error.is_none()
+            && self.is_open
+            && self.disclaimer_accepted
+    }
+
+    /// Arms a single bounded one-shot watchdog (`MINIAPP_ONLINE_LOAD_WATCHDOG_SECS`) for initial
+    /// online Mini App loads so stalled/unreachable HTTP hosts surface an actionable error card
+    /// (with Retry and Switch to Offline `.fapp`) instead of remaining a blank `#0B0E14` canvas.
+    pub fn schedule_online_load_watchdog(&mut self, cx: &mut Context<Self>) {
+        if !self.should_arm_online_load_watchdog() || self.online_load_watchdog_armed {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if MacOsWkWebView::is_headless_or_offline_test_env() || self.macos_webview.is_none() {
+                return;
+            }
+            self.online_load_watchdog_armed = true;
+            self.online_load_watchdog_gen = self.online_load_watchdog_gen.wrapping_add(1);
+            let expected_gen = self.online_load_watchdog_gen;
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                app.background_executor()
+                    .timer(std::time::Duration::from_secs(
+                        MINIAPP_ONLINE_LOAD_WATCHDOG_SECS,
+                    ))
+                    .await;
+                let _ = weak.update(app, |this, cx| {
+                    if this.online_load_watchdog_gen != expected_gen {
+                        return;
+                    }
+                    this.online_load_watchdog_armed = false;
+                    if !this.should_arm_online_load_watchdog() {
+                        return;
+                    }
+                    let target_url = this.resolved_webview_url();
+                    let display_url = target_url
+                        .split('#')
+                        .next()
+                        .unwrap_or(&target_url)
+                        .to_string();
+                    this.handle_native_navigation_failed(
+                        &display_url,
+                        &format!(
+                            "在线小程序加载超时（>{MINIAPP_ONLINE_LOAD_WATCHDOG_SECS}s 未响应），请重试或切换离线版 (.fapp)"
+                        ),
+                    );
+                    this.sync_host_lifecycle_state();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cx;
         }
     }
 
@@ -3298,6 +3441,10 @@ impl BotAttachWebView {
         self.attached_webview_posture = None;
         self.webmcp_ready_fallback_armed = false;
         self.webmcp_ready_fallback_gen = self.webmcp_ready_fallback_gen.wrapping_add(1);
+        self.native_nav_in_flight = false;
+        self.native_initial_load_settled = false;
+        self.online_load_watchdog_armed = false;
+        self.online_load_watchdog_gen = self.online_load_watchdog_gen.wrapping_add(1);
         #[cfg(target_os = "macos")]
         {
             if let Some(mut wv) = self.macos_webview.take() {
@@ -3322,6 +3469,8 @@ impl BotAttachWebView {
         self.webmcp_ready_probe_sent = false;
         self.webmcp_ready_fallback_armed = false;
         self.webmcp_ready_fallback_gen = self.webmcp_ready_fallback_gen.wrapping_add(1);
+        self.online_load_watchdog_armed = false;
+        self.online_load_watchdog_gen = self.online_load_watchdog_gen.wrapping_add(1);
         self.webmcp_discovered_tools.clear();
         self.snapshot_dirty = true;
         self.last_emitted_host_lifecycle = None;
@@ -3338,14 +3487,24 @@ impl BotAttachWebView {
                 && (resolved_url.starts_with("http://")
                     || resolved_url.starts_with("https://")
                     || is_fabushi_app_uri(&resolved_url));
-            if let Some(ref mut wv) = self.macos_webview {
+            let started = if let Some(ref mut wv) = self.macos_webview {
                 if can_load_url {
-                    wv.reload_or_load_url(&resolved_url);
+                    wv.reload_or_load_url(&resolved_url)
                 } else {
                     wv.reload();
+                    true
                 }
-            }
+            } else {
+                false
+            };
             self.is_loading = false;
+            if started && !self.fapp_offline_mode {
+                self.native_nav_in_flight = true;
+                self.native_initial_load_settled = false;
+            } else if !started {
+                self.native_nav_in_flight = false;
+                let _ = self.drain_native_bridge_events();
+            }
             return;
         }
         // Offline `.fapp` containers reload locally via `load_fapp_offline` (never legacy online RPC).
@@ -3364,6 +3523,8 @@ impl BotAttachWebView {
         // `/api/v1/miniapps/{bot}/{short}/launch` reload RPCs.
         if self.hosted_url_mode {
             self.is_loading = false;
+            self.native_nav_in_flight = true;
+            self.native_initial_load_settled = false;
             return;
         }
         // If we just tore down a posture-mismatched WebView while already holding a valid
@@ -3371,9 +3532,13 @@ impl BotAttachWebView {
         // config instead of discarding launch state via a redundant HTTP reload.
         if tore_down_mismatched && (self.launch_context.is_some() || self.active_bot.is_some()) {
             self.is_loading = false;
+            self.native_nav_in_flight = !self.fapp_offline_mode;
+            self.native_initial_load_settled = false;
             return;
         }
         self.is_loading = true;
+        self.native_nav_in_flight = false;
+        self.native_initial_load_settled = false;
         self.pending_actions.push_back(BotWebViewPendingAction::Reload {
             bot_username: self.bot_username.clone(),
             short_name: self.current_short_name(),
@@ -3474,6 +3639,8 @@ impl BotAttachWebView {
         self.pending_native_focus_claim.hash(&mut h);
         self.is_open.hash(&mut h);
         self.is_loading.hash(&mut h);
+        self.native_nav_in_flight.hash(&mut h);
+        self.native_initial_load_settled.hash(&mut h);
         self.last_load_error.hash(&mut h);
         self.status_toast.hash(&mut h);
         self.header_color_override.hash(&mut h);
@@ -3592,7 +3759,22 @@ impl BotAttachWebView {
                         changed = true;
                     }
                     WkWebViewEvent::LoadingChanged { is_loading } => {
-                        if !is_loading {
+                        if is_loading {
+                            if !self.native_nav_in_flight {
+                                self.native_nav_in_flight = true;
+                                changed = true;
+                            }
+                        } else {
+                            let was_in_flight = self.native_nav_in_flight;
+                            let was_settled = self.native_initial_load_settled;
+                            self.native_nav_in_flight = false;
+                            self.native_initial_load_settled = true;
+                            self.online_load_watchdog_armed = false;
+                            self.online_load_watchdog_gen =
+                                self.online_load_watchdog_gen.wrapping_add(1);
+                            if was_in_flight || !was_settled {
+                                changed = true;
+                            }
                             self.snapshot_dirty = true;
                             self.last_emitted_host_lifecycle = None;
                             self.sync_host_lifecycle_state();
@@ -3764,12 +3946,18 @@ impl BotAttachWebView {
                                         if !was_ready && this.webmcp_page_ready {
                                             this.schedule_post_load_snapshot_refreshes(cx);
                                         }
+                                        if this.should_arm_online_load_watchdog()
+                                            && !this.online_load_watchdog_armed
+                                        {
+                                            this.schedule_online_load_watchdog(cx);
+                                        }
                                         if this.should_force_flush_unready_webmcp_queue()
                                             && !this.webmcp_ready_fallback_armed
                                         {
                                             this.schedule_webmcp_ready_recovery(cx);
                                         }
                                         if this.snapshot_dirty
+                                            && !this.native_nav_in_flight
                                             && !this.external_modal_occluding
                                             && this.host_window_active
                                             && (this.cached_occlusion_snapshot.is_none()
@@ -3793,12 +3981,13 @@ impl BotAttachWebView {
                     }
                 }
             }
-            let had_events = self.drain_native_bridge_events();
+            let mut had_events = self.drain_native_bridge_events();
             let can_load = self.should_load_native_webview_url();
             let resolved_url_opt = can_load.then(|| self.resolved_webview_url());
             let allow_bridge_js = self.should_inject_webview_bridge();
             let allow_focus = self.allows_native_webview_keyboard_focus() && effective_visible;
             let mut loaded_new_url = false;
+            let mut load_url_rejected = false;
             if let Some(ref mut wv) = self.macos_webview {
                 if self.last_synced_drag_passthrough != Some(self.drag_passthrough) {
                     wv.set_drag_passthrough(self.drag_passthrough);
@@ -3814,8 +4003,9 @@ impl BotAttachWebView {
                         || is_fabushi_app_uri(resolved_url)
                     {
                         let same_url = wv.loaded_url() == resolved_url.as_str();
-                        if !same_url {
-                            if is_fabushi_app_uri(resolved_url) {
+                        if !same_url && !has_load_error {
+                            let is_fapp = is_fabushi_app_uri(resolved_url);
+                            if is_fapp {
                                 if let Some(ref host) = self.fapp_host {
                                     set_active_desktop_fapp_host(Some(Arc::clone(host)));
                                 }
@@ -3824,12 +4014,26 @@ impl BotAttachWebView {
                             self.webmcp_ready_fallback_armed = false;
                             self.webmcp_ready_fallback_gen =
                                 self.webmcp_ready_fallback_gen.wrapping_add(1);
+                            self.online_load_watchdog_armed = false;
+                            self.online_load_watchdog_gen =
+                                self.online_load_watchdog_gen.wrapping_add(1);
                             self.last_load_error = None;
                             self.snapshot_dirty = true;
                             self.last_emitted_host_lifecycle = None;
-                            loaded_new_url = true;
-                            wv.load_url(resolved_url);
-                        } else if allow_bridge_js
+                            if wv.load_url(resolved_url) {
+                                loaded_new_url = true;
+                                if !is_fapp {
+                                    self.native_nav_in_flight = true;
+                                    self.native_initial_load_settled = false;
+                                } else {
+                                    self.native_nav_in_flight = false;
+                                }
+                            } else {
+                                self.native_nav_in_flight = false;
+                                load_url_rejected = true;
+                            }
+                        } else if same_url
+                            && allow_bridge_js
                             && !has_load_error
                             && !self.webmcp_page_ready
                             && !self.webmcp_ready_probe_sent
@@ -3841,7 +4045,8 @@ impl BotAttachWebView {
                         }
                     }
                 }
-                if effective_visible {
+                let effective_visible_now = effective_visible && !load_url_rejected;
+                if effective_visible_now {
                     let zoom = if self.is_floating_pip && !self.is_open {
                         0.78
                     } else {
@@ -3849,7 +4054,7 @@ impl BotAttachWebView {
                     };
                     wv.set_page_zoom(zoom);
                     wv.sync_bounds(bounds, true);
-                } else if self.is_floating_pip && !has_load_error {
+                } else if self.is_floating_pip && !has_load_error && !load_url_rejected {
                     wv.park_for_pip();
                     self.last_synced_allow_focus = Some(false);
                 } else {
@@ -3865,11 +4070,18 @@ impl BotAttachWebView {
                     self.last_synced_allow_focus = Some(effective_allow_focus);
                 }
             }
+            if load_url_rejected {
+                had_events = self.drain_native_bridge_events() || had_events;
+            }
             self.sync_host_lifecycle_state();
+            if self.should_arm_online_load_watchdog() && !self.online_load_watchdog_armed {
+                self.schedule_online_load_watchdog(cx);
+            }
             if loaded_new_url {
                 self.schedule_post_load_snapshot_refreshes(cx);
             } else if effective_visible
                 && !self.is_loading
+                && !self.native_nav_in_flight
                 && self.host_window_active
                 && (self.cached_occlusion_snapshot.is_none() || self.snapshot_dirty)
             {
@@ -4145,6 +4357,10 @@ impl BotAttachWebView {
             }
             "web_app_ready" => {
                 self.last_load_error = None;
+                self.native_nav_in_flight = false;
+                self.native_initial_load_settled = true;
+                self.online_load_watchdog_armed = false;
+                self.online_load_watchdog_gen = self.online_load_watchdog_gen.wrapping_add(1);
                 self.snapshot_dirty = true;
                 self.request_page_text_snapshot();
             }
@@ -4201,6 +4417,64 @@ impl BotAttachWebView {
                     self.cached_page_text_snapshot = Some(text.chars().take(3500).collect());
                 }
             }
+            "__gpui_webmcp_host_error" | "gpui_webmcp_host_error" | "mixed_content_blocked" => {
+                let is_mixed_content = event_type
+                    .trim()
+                    .eq_ignore_ascii_case("mixed_content_blocked")
+                    || is_mixed_content_blocked_value(&parsed);
+                let failed_url = parsed
+                    .get("iframe_url")
+                    .or_else(|| parsed.get("iframeUrl"))
+                    .or_else(|| parsed.get("url"))
+                    .or_else(|| parsed.get("state_summary").and_then(|s| s.get("url")))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.url.as_str())
+                    .to_string();
+                let msg = parsed
+                    .get("error")
+                    .or_else(|| parsed.get("message"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        if is_mixed_content {
+                            "HTTPS 页面无法加载明文 HTTP 内嵌小程序（Mixed Content 被拦截），请切换离线版 (.fapp) 或升级为 HTTPS"
+                                .to_string()
+                        } else {
+                            "小程序宿主容器加载失败".to_string()
+                        }
+                    });
+                self.handle_native_navigation_failed(&failed_url, &msg);
+            }
+            "switch_to_offline_mode" => {
+                if !self.fapp_offline_mode && !self.hosted_url_mode && self.paired_fapp_installed {
+                    if let Some(paired_id) = self
+                        .paired_fapp_app_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                    {
+                        let requested_field = parsed.get("app_id").or_else(|| parsed.get("appId"));
+                        let requested_matches = match requested_field {
+                            None | Some(serde_json::Value::Null) => true,
+                            Some(serde_json::Value::String(s)) => {
+                                let trimmed = s.trim();
+                                trimmed.is_empty() || trimmed.eq_ignore_ascii_case(&paired_id)
+                            }
+                            Some(_) => false,
+                        };
+                        if requested_matches {
+                            self.pending_actions.push_back(
+                                BotWebViewPendingAction::SwitchToOfflineFapp { app_id: paired_id },
+                            );
+                        }
+                    }
+                }
+            }
             "__gpui_webmcp_page_ready" | "gpui_webmcp_ready" | "iframe_ready" => {
                 if parsed
                     .get("host_wrapper_only")
@@ -4210,6 +4484,10 @@ impl BotAttachWebView {
                     return;
                 }
                 self.last_load_error = None;
+                self.native_nav_in_flight = false;
+                self.native_initial_load_settled = true;
+                self.online_load_watchdog_armed = false;
+                self.online_load_watchdog_gen = self.online_load_watchdog_gen.wrapping_add(1);
                 self.webmcp_page_ready = true;
                 self.webmcp_iframe_ready = true;
                 self.webmcp_ready_probe_sent = false;
@@ -4319,6 +4597,10 @@ impl BotAttachWebView {
                 if let Some(summary) = parsed.get("state_summary").filter(|v| v.is_object()) {
                     self.last_webmcp_state_summary = Some(summary.clone());
                 }
+                self.native_nav_in_flight = false;
+                self.native_initial_load_settled = true;
+                self.online_load_watchdog_armed = false;
+                self.online_load_watchdog_gen = self.online_load_watchdog_gen.wrapping_add(1);
                 self.webmcp_page_ready = true;
                 self.webmcp_iframe_ready = true;
                 self.webmcp_ready_fallback_armed = false;
@@ -4460,8 +4742,48 @@ impl BotAttachWebView {
                         if let Some(ref summary) = resp.state_summary {
                             self.last_webmcp_state_summary = Some(summary.clone());
                         }
+                        let is_mixed_content = !resp.ok
+                            && (is_mixed_content_blocked_value(&parsed)
+                                || json_field_is_mixed_content_blocked(&resp.result, "reason")
+                                || json_field_is_mixed_content_blocked(&resp.result, "error_code")
+                                || json_field_is_mixed_content_blocked(&resp.result, "code")
+                                || resp.state_summary.as_ref().is_some_and(|s| {
+                                    json_field_is_mixed_content_blocked(s, "error_code")
+                                        || json_field_is_mixed_content_blocked(s, "reason")
+                                        || json_field_is_mixed_content_blocked(s, "code")
+                                })
+                                || resp
+                                    .error
+                                    .as_deref()
+                                    .is_some_and(str_contains_mixed_content_blocked));
+                        let mixed_content_err = is_mixed_content.then(|| {
+                            let err = resp
+                                .error
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    "HTTPS 页面无法加载明文 HTTP 内嵌小程序（Mixed Content 被拦截）"
+                                        .to_string()
+                                });
+                            let failed_url = parsed
+                                .get("iframe_url")
+                                .or_else(|| parsed.get("iframeUrl"))
+                                .or_else(|| parsed.get("url"))
+                                .or_else(|| {
+                                    resp.state_summary.as_ref().and_then(|s| s.get("url"))
+                                })
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(self.url.as_str())
+                                .to_string();
+                            (failed_url, err)
+                        });
                         self.maybe_queue_capabilities_sync();
                         if resp.request_id.starts_with("__gpui_internal_discover_") {
+                            if let Some((failed_url, err)) = mixed_content_err {
+                                self.handle_native_navigation_failed(&failed_url, &err);
+                            }
                             return;
                         }
                         self.active_webmcp_tool = None;
@@ -4472,6 +4794,9 @@ impl BotAttachWebView {
                         }
                         self.pending_actions
                             .push_back(BotWebViewPendingAction::WebMcpResponseReady(resp));
+                        if let Some((failed_url, err)) = mixed_content_err {
+                            self.handle_native_navigation_failed(&failed_url, &err);
+                        }
                     }
                     Err(err) => {
                         eprintln!(
@@ -4535,6 +4860,38 @@ impl BotAttachWebView {
             _ => {}
         }
     }
+}
+
+fn json_field_is_mixed_content_blocked(val: &serde_json::Value, key: &str) -> bool {
+    val.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("mixed_content_blocked"))
+}
+
+fn str_contains_mixed_content_blocked(raw: &str) -> bool {
+    raw.to_ascii_lowercase().contains("mixed_content_blocked")
+}
+
+fn is_mixed_content_blocked_value(val: &serde_json::Value) -> bool {
+    json_field_is_mixed_content_blocked(val, "code")
+        || json_field_is_mixed_content_blocked(val, "reason")
+        || json_field_is_mixed_content_blocked(val, "error_code")
+        || val.get("state_summary").is_some_and(|s| {
+            json_field_is_mixed_content_blocked(s, "error_code")
+                || json_field_is_mixed_content_blocked(s, "reason")
+                || json_field_is_mixed_content_blocked(s, "code")
+        })
+        || val.get("result").is_some_and(|r| {
+            json_field_is_mixed_content_blocked(r, "reason")
+                || json_field_is_mixed_content_blocked(r, "error_code")
+                || json_field_is_mixed_content_blocked(r, "code")
+        })
+        || val
+            .get("error")
+            .or_else(|| val.get("message"))
+            .and_then(|v| v.as_str())
+            .is_some_and(str_contains_mixed_content_blocked)
 }
 
 fn is_reserved_fapp_scheme_origin(raw: &str) -> bool {
@@ -5209,5 +5566,248 @@ mod tests {
             ..Default::default()
         });
         assert!(js.contains("webkit.messageHandlers.telegramWebviewProxy.postMessage"));
+    }
+
+    #[test]
+    fn test_online_native_nav_watchdog_and_mixed_content_host_error_recovery() {
+        let mut wv = BotAttachWebView::new();
+        wv.is_open = true;
+        wv.bridge_injection = HostedWebBridgeMode::CompatReadOnly;
+        wv.paired_fapp_app_id = Some("com.fabushi.global-dharma".to_string());
+        wv.paired_fapp_installed = true;
+
+        let ctx = MiniAppLaunchContext {
+            app: gpui_telegram_proto::miniapp_contracts::MiniAppEntry {
+                app_id: "com.fabushi.global-dharma".to_string(),
+                bot_user_id: 600_001,
+                bot_username: "fabushi_bot".to_string(),
+                short_name: "fabushi".to_string(),
+                title: "全球法布施".to_string(),
+                web_url: "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi".to_string(),
+                app_tos_accepted: true,
+                ..Default::default()
+            },
+            companion_chat_id: 42,
+            source_chat_id: Some(42),
+            ..Default::default()
+        };
+        wv.load_context(ctx);
+        assert!(!wv.is_loading);
+        assert!(wv.native_nav_in_flight);
+        assert!(!wv.native_initial_load_settled);
+        assert!(wv.should_arm_online_load_watchdog());
+
+        // `web_app_ready` settles initial load and disarms the online load watchdog.
+        wv.handle_bridge_event("web_app_ready", "{}");
+        assert!(!wv.native_nav_in_flight);
+        assert!(wv.native_initial_load_settled);
+        assert!(!wv.should_arm_online_load_watchdog());
+
+        // Simulated HTTPS->HTTP mixed-content host error immediately surfaces load error and
+        // fails queued WebMCP commands instead of hanging on a blank canvas.
+        wv.pending_webmcp_queue.push_back(MiniAppWebMcpCommand {
+            request_id: "wmcp_mc_1".to_string(),
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            operation: "discover".to_string(),
+            ..Default::default()
+        });
+        wv.handle_bridge_event(
+            "__gpui_webmcp_host_error",
+            r#"{"reason":"mixed_content_blocked","iframe_url":"http://34.46.77.133"}"#,
+        );
+        assert!(!wv.native_nav_in_flight);
+        assert!(!wv.should_arm_online_load_watchdog());
+        assert!(wv
+            .last_load_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Mixed Content") && e.contains("34.46.77.133")));
+        let actions = wv.take_pending_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            BotWebViewPendingAction::WebMcpResponseReady(r)
+                if r.request_id == "wmcp_mc_1" && !r.ok
+        )));
+
+        // Also verify `webmcp_response` with `result.reason == "mixed_content_blocked"` surfaces
+        // the viewport load error alongside delivering the structured response.
+        wv.last_load_error = None;
+        wv.handle_bridge_event(
+            "webmcp_response",
+            r#"{"request_id":"wmcp_mc_2","ok":false,"result":{"reason":"mixed_content_blocked"},"error":"Blocked insecure HTTP iframe"}"#,
+        );
+        assert!(wv
+            .last_load_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Blocked insecure HTTP iframe")));
+        let actions2 = wv.take_pending_actions();
+        assert!(actions2.iter().any(|a| matches!(
+            a,
+            BotWebViewPendingAction::WebMcpResponseReady(r)
+                if r.request_id == "wmcp_mc_2"
+                    && !r.ok
+                    && r.result["reason"] == "mixed_content_blocked"
+        )));
+    }
+
+    #[test]
+    fn test_load_fapp_offline_preserves_same_app_bot_id_and_companion_setter() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let host = Arc::new(
+            DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open host"),
+        );
+        host.ensure_flagship_installed().expect("install flagship");
+
+        let mut wv = BotAttachWebView::new();
+        wv.bot_id = 600_001;
+        wv.bot_username = "fabushi_bot".to_string();
+        wv.paired_fapp_app_id = Some("com.fabushi.global-dharma".to_string());
+        wv.paired_fapp_installed = true;
+
+        // Same-app online->offline transition preserves non-zero companion `bot_id`.
+        wv.load_fapp_offline(Arc::clone(&host), "com.fabushi.global-dharma")
+            .expect("load offline flagship");
+        assert!(wv.fapp_offline_mode);
+        assert!(!wv.native_nav_in_flight);
+        assert!(!wv.should_arm_online_load_watchdog());
+        assert_eq!(wv.bot_id, 600_001);
+        assert_eq!(wv.active_bot.as_ref().map(|b| b.bot_id), Some(600_001));
+
+        // Explicit companion setter updates both `bot_id` and `active_bot.bot_id`.
+        wv.set_fapp_companion_bot_id(600_099);
+        assert_eq!(wv.bot_id, 600_099);
+        assert_eq!(wv.active_bot.as_ref().map(|b| b.bot_id), Some(600_099));
+        // Non-positive IDs are ignored.
+        wv.set_fapp_companion_bot_id(0);
+        assert_eq!(wv.bot_id, 600_099);
+
+        // Unrelated previous bot does NOT leak `bot_id` into flagship offline launch.
+        let mut other_wv = BotAttachWebView::new();
+        other_wv.bot_id = 999_888;
+        other_wv.bot_username = "third_party_bot".to_string();
+        other_wv
+            .load_fapp_offline(Arc::clone(&host), "com.fabushi.global-dharma")
+            .expect("load offline flagship from unrelated view");
+        assert_eq!(other_wv.bot_id, 0);
+        assert_eq!(other_wv.active_bot.as_ref().map(|b| b.bot_id), Some(0));
+    }
+
+    #[test]
+    fn test_mixed_content_all_schema_fields_and_gated_switch_to_offline_mode() {
+        let mut wv = BotAttachWebView::new();
+        wv.is_open = true;
+        wv.disclaimer_accepted = true;
+        wv.bridge_injection = HostedWebBridgeMode::CompatReadOnly;
+        wv.bot_username = "fabushi_bot".to_string();
+        wv.launching_short_name = "fabushi".to_string();
+        wv.url = "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi".to_string();
+        wv.paired_fapp_app_id = Some("com.fabushi.global-dharma".to_string());
+        wv.paired_fapp_installed = true;
+
+        // 1. `__gpui_webmcp_host_error` with `code == "mixed_content_blocked"` (sdk_relay_js / bots_miniapps)
+        //    and no `error` string must still synthesize the Mixed Content diagnostic.
+        wv.handle_bridge_event(
+            "__gpui_webmcp_host_error",
+            r#"{"code":"mixed_content_blocked","url":"http://34.46.77.133"}"#,
+        );
+        assert!(wv
+            .last_load_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Mixed Content") && e.contains("34.46.77.133")));
+        let _ = wv.take_pending_actions();
+
+        // 2. `webmcp_response` emitted by `sdk_relay_js.rs` / `bots_miniapps.rs` (`result: {}`,
+        //    top-level `error_code: "mixed_content_blocked"`, `state_summary.error_code`).
+        wv.last_load_error = None;
+        wv.handle_bridge_event(
+            "webmcp_response",
+            r#"{"request_id":"wmcp_mc_code","ok":false,"error_code":"mixed_content_blocked","result":{},"error":"Blocked by mixed content policy","state_summary":{"kind":"iframe_host","iframe_ready":false,"url":"http://34.46.77.133","error_code":"mixed_content_blocked"}}"#,
+        );
+        assert!(wv
+            .last_load_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Blocked by mixed content policy") && e.contains("34.46.77.133")));
+        let _ = wv.take_pending_actions();
+
+        // 3. `webmcp_response` with ONLY `state_summary.error_code == "mixed_content_blocked"` and empty `result`.
+        wv.last_load_error = None;
+        wv.handle_bridge_event(
+            "webmcp_response",
+            r#"{"request_id":"wmcp_mc_summary","ok":false,"result":{},"state_summary":{"error_code":"mixed_content_blocked","url":"http://34.46.77.133"}}"#,
+        );
+        assert!(wv
+            .last_load_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Mixed Content") && e.contains("34.46.77.133")));
+        let _ = wv.take_pending_actions();
+
+        // 4. `webmcp_response` with ONLY `error` containing `"mixed_content_blocked"` and empty `result`.
+        wv.last_load_error = None;
+        wv.handle_bridge_event(
+            "webmcp_response",
+            r#"{"request_id":"wmcp_mc_errstr","ok":false,"result":{},"error":"mixed_content_blocked: HTTP iframe denied"}"#,
+        );
+        assert!(wv
+            .last_load_error
+            .as_deref()
+            .is_some_and(|e| e.contains("mixed_content_blocked: HTTP iframe denied")));
+        let _ = wv.take_pending_actions();
+
+        // 5. `switch_to_offline_mode` MUST strictly enforce `paired_fapp_installed` and `app_id` match.
+        // 5a. Matching `app_id` emits SwitchToOfflineFapp with host-authoritative `paired_fapp_app_id`.
+        wv.handle_bridge_event(
+            "switch_to_offline_mode",
+            r#"{"app_id":"COM.FABUSHI.GLOBAL-DHARMA"}"#,
+        );
+        let actions = wv.take_pending_actions();
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            &actions[0],
+            BotWebViewPendingAction::SwitchToOfflineFapp { app_id }
+                if app_id == "com.fabushi.global-dharma"
+        ));
+
+        // 5b. Omitted or empty `app_id` defaults to `self.paired_fapp_app_id`.
+        wv.handle_bridge_event("switch_to_offline_mode", r#"{}"#);
+        wv.handle_bridge_event("switch_to_offline_mode", r#"{"app_id":"   "}"#);
+        let actions_default = wv.take_pending_actions();
+        assert_eq!(actions_default.len(), 2);
+        assert!(actions_default.iter().all(|a| matches!(
+            a,
+            BotWebViewPendingAction::SwitchToOfflineFapp { app_id }
+                if app_id == "com.fabushi.global-dharma"
+        )));
+
+        // 5c. Mismatched non-empty `app_id` or non-string `app_id` MUST be rejected (prevents guest
+        //     from launching arbitrary `.fapp` packages).
+        wv.handle_bridge_event(
+            "switch_to_offline_mode",
+            r#"{"app_id":"com.evil.arbitrary-fapp"}"#,
+        );
+        wv.handle_bridge_event("switch_to_offline_mode", r#"{"app_id":12345}"#);
+        assert!(
+            wv.take_pending_actions().is_empty(),
+            "mismatched or non-string app_id must be rejected"
+        );
+
+        // 5d. Rejected when `paired_fapp_installed == false`.
+        wv.paired_fapp_installed = false;
+        wv.handle_bridge_event(
+            "switch_to_offline_mode",
+            r#"{"app_id":"com.fabushi.global-dharma"}"#,
+        );
+        assert!(
+            wv.take_pending_actions().is_empty(),
+            "switch_to_offline_mode must be ignored when paired_fapp_installed is false"
+        );
+
+        // 5e. Ignored when already in offline mode.
+        wv.paired_fapp_installed = true;
+        wv.fapp_offline_mode = true;
+        wv.handle_bridge_event(
+            "switch_to_offline_mode",
+            r#"{"app_id":"com.fabushi.global-dharma"}"#,
+        );
+        assert!(wv.take_pending_actions().is_empty());
     }
 }

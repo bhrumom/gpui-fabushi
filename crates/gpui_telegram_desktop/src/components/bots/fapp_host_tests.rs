@@ -1376,7 +1376,7 @@ fn dual_mode_catalog_merge_and_matcher_pair_flagship_online_and_offline() {
     assert_eq!(short_nm, "fabushi");
     assert_eq!(
         fallback_url.as_deref(),
-        Some("https://dharma.fabushi.app")
+        Some("https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi")
     );
 }
 
@@ -1422,7 +1422,7 @@ fn installed_fapp_entries_hydrate_flagship_and_generic_famap_manifests() {
     );
     assert_eq!(
         flagship_manifest.server_action_url.as_deref(),
-        Some("https://dharma.fabushi.app/api/v1/fabushi-miniapp/agent-action")
+        Some("https://connect.ombhrum.com/api/v1/fabushi-miniapp/agent-action")
     );
     assert!(
         flagship_manifest

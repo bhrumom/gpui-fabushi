@@ -2735,6 +2735,18 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             get(routes::bots_miniapps::serve_miniapp_html),
         )
         .route(
+            "/.well-known/fabushi-miniapp.json",
+            get(routes::fabushi_miniapp_proxy::proxy_well_known_manifest),
+        )
+        .route(
+            "/api/v1/fabushi-miniapp/{*path}",
+            axum::routing::any(routes::fabushi_miniapp_proxy::proxy_api_path).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    routes::fabushi_miniapp_proxy::MAX_PROXY_REQUEST_BODY_BYTES,
+                ),
+            ),
+        )
+        .route(
             "/js/telegram-web-app.js",
             get(routes::telegram_bot_api::serve_telegram_web_app_js),
         )

@@ -9075,11 +9075,11 @@ impl AppShell {
                 }
             }
             if premul_owned.is_none() {
-                let plush_px = 44.0 * 1.28 * 1.15;
+                let plush_px: f32 = 44.0_f32 * 1.28_f32 * 1.15_f32;
                 let px_sz = ((plush_px * scale).round() as u32).clamp(64, 192);
                 let (buf, pw, ph, sig) =
                     rasterize_fallback_plush_bgra(fallback_seed, None, None, mood, px_sz);
-                let off = (44.0 - plush_px) * 0.5;
+                let off = (44.0_f32 - plush_px) * 0.5_f32;
                 sprite_ox = off;
                 sprite_oy = off;
                 sprite_dw = plush_px;
@@ -9088,13 +9088,14 @@ impl AppShell {
                 premul_owned = Some((buf, pw, ph));
             }
         } else {
-            let px_sz = ((44.0 * scale).round() as u32).clamp(44, 160);
+            let px_sz = ((44.0_f32 * scale).round() as u32).clamp(44, 160);
             let (buf, pw, ph, sig) =
                 rasterize_peer_gradient_circle_bgra(grad_top, grad_bot, px_sz);
             image_sig = sig;
             premul_owned = Some((buf, pw, ph));
             if !bot_initials.trim().is_empty() {
-                peer_initials_opt = Some((bot_initials.trim(), (44.0 * 0.44).max(9.0)));
+                peer_initials_opt =
+                    Some((bot_initials.trim(), (44.0_f32 * 0.44_f32).max(9.0_f32)));
             }
         }
 

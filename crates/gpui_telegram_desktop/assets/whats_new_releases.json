@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.19.1",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.19.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复在线小程序打开白屏与混合内容拦截问题：彻底消除 HTTPS 包装页嵌套 HTTP `iframe` 导致的主动混合内容（Active Mixed Content）阻断，在 `https://connect.ombhrum.com` 上提供同源 HTTPS 承载与 `/api/v1/fabushi-miniapp/*` 反向代理（含旗舰资产零停机回退与 `agent-action` 鉴权头透传）；同步在桌面端原生 `WKWebView` 新增加载态指示、有界超时/网络错误恢复界面与一键切换离线 `.fapp` 回退，并修复失效的 `dharma.fabushi.app` 兜底链接及 macOS ATS `Info.plist` 配置。",
+            "修复 AI 无法打开离线 `.fapp` 小程序的问题：在 `launch_miniapp`、`webmcp_discover` 与 `webmcp_call_tool` 工具入参中新增显式 `offline` / `mode` 模式控制，打通服务端与桌面端双模式路由、`fabushi-app://` URI 解析与在线→离线原地标签页切换（保留浮窗/停靠状态且零重复标签）；完善已安装离线 `.fapp` 的 Tier-1 无头 WASM 执行、`webmcp_list_miniapps` 关键词筛选与离线元数据展示，以及 `@fabushi_bot` / `777_000` 旗舰授权，同时严格维持第三方 Bot 拖拽共享隔离策略。",
+            "修复 macOS arm64 正式发布构建编译失败问题（为 `shell_bot_fusion.rs` 中的 `#[cfg(target_os = \"macos\")]` 浮点表达式补充显式 `f32` 类型标注）。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed online MiniApp blank screens and active mixed-content blocking: eliminated HTTPS-to-HTTP nested `iframe` blocking by serving flagship MiniApps same-origin over HTTPS with a `/api/v1/fabushi-miniapp/*` reverse proxy on `https://connect.ombhrum.com` (including zero-downtime compiled-in fallback assets and `agent-action` auth header forwarding); added a desktop `WKWebView` loading indicator, bounded timeout/error recovery UI with one-click offline `.fapp` fallback, and fixed the dead `dharma.fabushi.app` fallback URL and macOS ATS `Info.plist` override.",
+            "Fixed AI being unable to open offline `.fapp` MiniApps: added explicit `offline` and `mode` parameters to `launch_miniapp`, `webmcp_discover`, and `webmcp_call_tool`; fixed dual-mode server and desktop routing, `fabushi-app://` URI resolution, and in-place online-to-offline tab transitions preserving floating/docked host state with zero duplicate tabs; improved Tier-1 Headless WASM execution, `webmcp_list_miniapps` query filtering and offline metadata, and flagship `@fabushi_bot` / `777_000` authorization while preserving strict third-party drag-to-share isolation.",
+            "Fixed macOS arm64 release build compilation (`shell_bot_fusion.rs` explicit `f32` type annotation under `#[cfg(target_os = \"macos\")]`)."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.19.0",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.19.0",

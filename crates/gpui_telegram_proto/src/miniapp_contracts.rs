@@ -1595,11 +1595,90 @@ pub fn parse_miniapp_uri(raw: &str) -> Option<(String, String, Option<String>)> 
     Some((bot, short, start_param))
 }
 
+/// Returns `true` when `raw` targets a known retired/dead Mini App placeholder host
+/// (such as `dharma.fabushi.app`, which has no live DNS record).
+pub fn is_dead_placeholder_miniapp_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port.split(':').next().unwrap_or("");
+    host == "dharma.fabushi.app"
+}
+
+/// Returns `true` when `raw` is the server's own canonical Mini App wrapper endpoint
+/// (`/miniapps/{bot_username}/{short_name}` or `http(s)://<host>/miniapps/{bot_username}/{short_name}`,
+/// ignoring trailing slashes, query parameters, and fragments, and requiring no extra subpath).
+pub fn is_canonical_miniapp_wrapper_url(
+    raw: &str,
+    bot_username: &str,
+    short_name: &str,
+) -> bool {
+    let clean_bot = bot_username.trim().trim_start_matches('@');
+    let clean_short = short_name.trim();
+    if clean_bot.is_empty() || clean_short.is_empty() {
+        return false;
+    }
+    let trimmed = raw.trim();
+    let before_frag = trimmed.split('#').next().unwrap_or("");
+    let before_query = before_frag.split('?').next().unwrap_or("");
+    let lower = before_query.to_ascii_lowercase();
+    let path = if lower.starts_with("https://") {
+        let after = &before_query[8..];
+        let Some(slash) = after.find('/') else {
+            return false;
+        };
+        &after[slash..]
+    } else if lower.starts_with("http://") {
+        let after = &before_query[7..];
+        let Some(slash) = after.find('/') else {
+            return false;
+        };
+        &after[slash..]
+    } else if before_query.starts_with('/') {
+        before_query
+    } else {
+        return false;
+    };
+
+    let trimmed_path = path.trim_end_matches('/');
+    let prefix = "/miniapps/";
+    if trimmed_path.len() <= prefix.len()
+        || !trimmed_path[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        return false;
+    }
+    let mut segments = trimmed_path[prefix.len()..].split('/');
+    let Some(seg_bot) = segments.next() else {
+        return false;
+    };
+    let Some(seg_short) = segments.next() else {
+        return false;
+    };
+    if segments.next().is_some() {
+        return false;
+    }
+    seg_bot
+        .trim_start_matches('@')
+        .eq_ignore_ascii_case(clean_bot)
+        && seg_short.eq_ignore_ascii_case(clean_short)
+}
+
 /// Validates a concrete Mini App `web_app.url` deep-link override (`http(s)://...` or `/path...`),
-/// rejecting wrapper URIs (`gpui-miniapp://`, `tg://`, `t.me/`) and unsafe schemes (`javascript:`, `data:`, `file:`, `//`).
+/// rejecting wrapper URIs (`gpui-miniapp://`, `tg://`, `t.me/`), retired dead placeholder hosts
+/// (`dharma.fabushi.app`), and unsafe schemes (`javascript:`, `data:`, `file:`, `//`).
 pub fn sanitize_webapp_custom_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) || trimmed.contains('\\') {
+        return None;
+    }
+    if is_dead_placeholder_miniapp_url(trimmed) {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -2062,6 +2141,50 @@ mod tests {
             sanitize_webapp_custom_url("https://connect.ombhrum.com/app/home"),
             Some("https://connect.ombhrum.com/app/home".to_string())
         );
+        assert_eq!(sanitize_webapp_custom_url("https://dharma.fabushi.app"), None);
+        assert_eq!(sanitize_webapp_custom_url("https://dharma.fabushi.app/miniapp?v=1"), None);
+        assert_eq!(sanitize_webapp_custom_url("http://DHARMA.FABUSHI.APP:80/"), None);
+    }
+
+    #[test]
+    fn test_is_dead_placeholder_and_canonical_wrapper_urls() {
+        assert!(is_dead_placeholder_miniapp_url("https://dharma.fabushi.app"));
+        assert!(is_dead_placeholder_miniapp_url("http://dharma.fabushi.app/app"));
+        assert!(!is_dead_placeholder_miniapp_url("https://dharma.fabushi.app.example.com"));
+        assert!(!is_dead_placeholder_miniapp_url(
+            "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi"
+        ));
+
+        assert!(is_canonical_miniapp_wrapper_url(
+            "/miniapps/fabushi_bot/fabushi",
+            "fabushi_bot",
+            "fabushi"
+        ));
+        assert!(is_canonical_miniapp_wrapper_url(
+            "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi/?startapp=zen#tgWebAppData=1",
+            "@fabushi_bot",
+            "fabushi"
+        ));
+        assert!(is_canonical_miniapp_wrapper_url(
+            "http://127.0.0.1:8080/miniapps/FABUSHI_BOT/FABUSHI",
+            "fabushi_bot",
+            "fabushi"
+        ));
+        assert!(!is_canonical_miniapp_wrapper_url(
+            "/miniapps/fabushi_bot/fabushi/subpage",
+            "fabushi_bot",
+            "fabushi"
+        ));
+        assert!(!is_canonical_miniapp_wrapper_url(
+            "/miniapps/other_bot/fabushi",
+            "fabushi_bot",
+            "fabushi"
+        ));
+        assert!(!is_canonical_miniapp_wrapper_url(
+            "http://34.46.77.133/",
+            "fabushi_bot",
+            "fabushi"
+        ));
     }
 
     #[test]

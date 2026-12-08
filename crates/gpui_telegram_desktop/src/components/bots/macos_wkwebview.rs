@@ -1007,6 +1007,7 @@ pub struct WkWebViewBgraSnapshot {
 pub struct SharedWebViewState {
     pub id: u64,
     pub alive: AtomicBool,
+    pub is_miniapp_surface: bool,
     pub current_url: RwLock<String>,
     pub page_title: RwLock<String>,
     pub is_loading: AtomicBool,
@@ -1041,6 +1042,7 @@ impl SharedWebViewState {
         Self {
             id,
             alive: AtomicBool::new(true),
+            is_miniapp_surface: config.inject_telegram_proxy || config.require_isolated_data_store,
             current_url: RwLock::new(String::new()),
             page_title: RwLock::new(String::new()),
             is_loading: AtomicBool::new(false),
@@ -1089,6 +1091,18 @@ impl SharedWebViewState {
             q.push_back(ev);
         }
         let _ = self.wakeup_tx.send(());
+    }
+
+    fn emit_navigation_failed(&self, url: &str, error: String) {
+        *self.last_nav_error.write() = Some(error.clone());
+        self.is_loading.store(false, Ordering::Release);
+        self.nav_seq.fetch_add(1, Ordering::AcqRel);
+        self.nav_notify.notify_waiters();
+        self.push_event(WkWebViewEvent::NavigationFailed {
+            url: url.to_string(),
+            error,
+        });
+        self.push_event(WkWebViewEvent::LoadingChanged { is_loading: false });
     }
 }
 
@@ -2744,8 +2758,37 @@ extern "C" fn nav_decide_policy(
     }
 }
 
+const MINIAPP_URL_REQUEST_TIMEOUT_SECS: f64 = 15.0_f64;
+const BROWSER_URL_REQUEST_TIMEOUT_SECS: f64 = 60.0_f64;
+
+fn miniapp_http_response_error(
+    is_miniapp_surface: bool,
+    is_main_frame: bool,
+    status_code: isize,
+    expected_content_length: i64,
+) -> Option<String> {
+    if !is_miniapp_surface || !is_main_frame || status_code < 400 {
+        return None;
+    }
+    if status_code >= 500 || status_code == 404 || expected_content_length == 0 {
+        let reason = match status_code {
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            504 => "Gateway Timeout",
+            _ => "HTTP Error",
+        };
+        Some(format!(
+            "Mini App server returned HTTP {status_code} ({reason})"
+        ))
+    } else {
+        None
+    }
+}
+
 extern "C" fn nav_decide_policy_response(
-    _this: &Object,
+    this: &Object,
     _cmd: Sel,
     _webview: *mut Object,
     navigation_response: *mut Object,
@@ -2757,10 +2800,25 @@ extern "C" fn nav_decide_policy_response(
             let is_main: BOOL = msg_send![navigation_response, isForMainFrame];
             let can_show: BOOL = msg_send![navigation_response, canShowMIMEType];
             let mut is_attachment = false;
+            let mut fatal_http_err: Option<(String, String)> = None;
             let resp: *mut Object = msg_send![navigation_response, response];
             if !resp.is_null() {
                 let is_http: BOOL = msg_send![resp, isKindOfClass: class!(NSHTTPURLResponse)];
                 if is_http != NO {
+                    let status_code: isize = msg_send![resp, statusCode];
+                    let expected_len: i64 = msg_send![resp, expectedContentLength];
+                    let is_miniapp_surface = get_shared_from_ivar(this)
+                        .is_some_and(|s| s.alive.load(Ordering::Acquire) && s.is_miniapp_surface);
+                    if let Some(err_msg) = miniapp_http_response_error(
+                        is_miniapp_surface,
+                        is_main != NO,
+                        status_code,
+                        expected_len,
+                    ) {
+                        let resp_ns_url: *mut Object = msg_send![resp, URL];
+                        let resp_url = nsurl_to_rust(resp_ns_url);
+                        fatal_http_err = Some((resp_url, err_msg));
+                    }
                     let headers: *mut Object = msg_send![resp, allHeaderFields];
                     if !headers.is_null() {
                         for key_name in ["Content-Disposition", "content-disposition"] {
@@ -2778,7 +2836,19 @@ extern "C" fn nav_decide_policy_response(
                     }
                 }
             }
-            if is_main != NO && (can_show == NO || is_attachment) {
+            if let Some((failed_url, err_msg)) = fatal_http_err {
+                if let Some(shared) = get_shared_from_ivar(this) {
+                    if shared.alive.load(Ordering::Acquire) {
+                        let effective_url = if failed_url.trim().is_empty() {
+                            shared.current_url.read().clone()
+                        } else {
+                            failed_url
+                        };
+                        shared.emit_navigation_failed(&effective_url, err_msg);
+                    }
+                }
+                policy = 0; // WKNavigationResponsePolicyCancel
+            } else if is_main != NO && (can_show == NO || is_attachment) {
                 policy = 2; // WKNavigationResponsePolicyDownload
             }
         }
@@ -4912,19 +4982,29 @@ impl EmbeddedWkWebView {
         }
     }
 
-    fn load_url_internal(&mut self, url: &str, force_reload: bool) {
+    fn load_url_internal(&mut self, url: &str, force_reload: bool) -> bool {
         let trimmed = url.trim();
         if trimmed.is_empty() || self.webview.is_null() {
-            return;
+            return false;
         }
         let allow_file = self.shared.allow_file_urls.load(Ordering::Acquire);
-        if validate_wk_navigation_url(trimmed, allow_file).is_err() {
-            return;
+        if let Err(err) = validate_wk_navigation_url(trimmed, allow_file) {
+            self.shared.emit_navigation_failed(
+                trimmed,
+                format!("Blocked Mini App navigation URL: {err}"),
+            );
+            return false;
         }
         let next_pinned = if super::fapp_host::is_fabushi_app_uri(trimmed) {
             match super::fapp_host::parse_desktop_fapp_uri(trimmed) {
                 Ok((app_id, _)) => Some(app_id),
-                Err(_) => return,
+                Err(err) => {
+                    self.shared.emit_navigation_failed(
+                        trimmed,
+                        format!("Invalid offline app URI: {err}"),
+                    );
+                    return false;
+                }
             }
         } else {
             None
@@ -4944,52 +5024,72 @@ impl EmbeddedWkWebView {
                     let js = format!(
                         "(function(){{try{{window.location.replace({url_lit});window.location.reload();}}catch(_){{}}}})();"
                     );
+                    self.shared.is_loading.store(true, Ordering::Release);
+                    self.shared
+                        .push_event(WkWebViewEvent::LoadingChanged { is_loading: true });
                     self.evaluate_js(&js);
                     self.loaded_url = trimmed.to_string();
                     *self.shared.current_url.write() = trimmed.to_string();
-                    return;
+                    return true;
                 }
             }
             let ns_url_str = alloc_nsstring(trimmed);
             let ns_url: *mut Object = msg_send![class!(NSURL), URLWithString: ns_url_str];
             let _: () = msg_send![ns_url_str, release];
             if ns_url.is_null() {
-                return;
+                self.shared.emit_navigation_failed(
+                    trimmed,
+                    format!("Invalid URL syntax for WKWebView: {trimmed}"),
+                );
+                return false;
             }
-            let req: *mut Object = if force_reload {
-                let cache_policy: usize = 1; // NSURLRequestReloadIgnoringLocalCacheData
-                let timeout: f64 = 60.0;
-                msg_send![
-                    class!(NSURLRequest),
-                    requestWithURL: ns_url
-                    cachePolicy: cache_policy
-                    timeoutInterval: timeout
-                ]
+            let cache_policy: usize = if force_reload {
+                1usize // NSURLRequestReloadIgnoringLocalCacheData
             } else {
-                msg_send![class!(NSURLRequest), requestWithURL: ns_url]
+                0usize // NSURLRequestUseProtocolCachePolicy
             };
-            if !req.is_null() {
-                let _: *mut Object = msg_send![self.webview, loadRequest: req];
-                self.loaded_url = trimmed.to_string();
-                *self.shared.current_url.write() = trimmed.to_string();
+            let timeout: f64 = if self.is_miniapp || self.is_hosted_url_isolated {
+                MINIAPP_URL_REQUEST_TIMEOUT_SECS
+            } else {
+                BROWSER_URL_REQUEST_TIMEOUT_SECS
+            };
+            let req: *mut Object = msg_send![
+                class!(NSURLRequest),
+                requestWithURL: ns_url
+                cachePolicy: cache_policy
+                timeoutInterval: timeout
+            ];
+            if req.is_null() {
+                self.shared.emit_navigation_failed(
+                    trimmed,
+                    format!("Failed to construct NSURLRequest for {trimmed}"),
+                );
+                return false;
             }
+            self.shared.is_loading.store(true, Ordering::Release);
+            self.shared
+                .push_event(WkWebViewEvent::LoadingChanged { is_loading: true });
+            let _: *mut Object = msg_send![self.webview, loadRequest: req];
+            self.loaded_url = trimmed.to_string();
+            *self.shared.current_url.write() = trimmed.to_string();
+            true
         }
     }
 
-    pub fn load_url(&mut self, url: &str) {
-        self.load_url_internal(url, false);
+    pub fn load_url(&mut self, url: &str) -> bool {
+        self.load_url_internal(url, false)
     }
 
-    pub fn load_url_force(&mut self, url: &str) {
-        self.load_url_internal(url, true);
+    pub fn load_url_force(&mut self, url: &str) -> bool {
+        self.load_url_internal(url, true)
     }
 
-    pub fn load_url_if_changed(&mut self, url: &str) {
+    pub fn load_url_if_changed(&mut self, url: &str) -> bool {
         let trimmed = url.trim();
         if trimmed.is_empty() || self.loaded_url == trimmed {
-            return;
+            return false;
         }
-        self.load_url(trimmed);
+        self.load_url(trimmed)
     }
 
     pub fn loaded_url(&self) -> &str {
@@ -5800,13 +5900,17 @@ impl MacOsWkWebView {
         self.inner.profile_id()
     }
 
-    pub fn load_url(&mut self, url: &str) {
+    pub fn load_url(&mut self, url: &str) -> bool {
         let trimmed = url.trim();
         if trimmed.is_empty() || self.legacy_loaded_url == trimmed {
-            return;
+            return false;
         }
-        self.inner.load_url(trimmed);
-        self.legacy_loaded_url = trimmed.to_string();
+        if self.inner.load_url(trimmed) {
+            self.legacy_loaded_url = trimmed.to_string();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn loaded_url(&self) -> &str {
@@ -5819,14 +5923,18 @@ impl MacOsWkWebView {
 
     /// Forces a cache-bypassing reload of `url` (handling both initial provisional load failures
     /// where `WKWebView.URL` is `nil` and same-document `#tgWebAppData` fragment refreshes).
-    pub fn reload_or_load_url(&mut self, url: &str) {
+    pub fn reload_or_load_url(&mut self, url: &str) -> bool {
         let trimmed = url.trim();
         if trimmed.is_empty() {
             self.inner.reload();
-            return;
+            return true;
         }
-        self.inner.load_url_force(trimmed);
-        self.legacy_loaded_url = trimmed.to_string();
+        if self.inner.load_url_force(trimmed) {
+            self.legacy_loaded_url = trimmed.to_string();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn is_hidden(&self) -> bool {
@@ -8588,5 +8696,59 @@ impl BrowserSessionBackend for WkWebViewBackend {
         self.shared.nav_notify.notify_waiters();
         Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn miniapp_http_response_error_flags_gateway_and_empty_failures_only_for_miniapp_main_frame() {
+        assert!(miniapp_http_response_error(true, true, 200, 1024).is_none());
+        assert!(miniapp_http_response_error(true, true, 302, 0).is_none());
+        assert!(miniapp_http_response_error(true, false, 502, 0).is_none());
+        assert!(miniapp_http_response_error(false, true, 502, 0).is_none());
+        assert!(miniapp_http_response_error(false, true, 404, 0).is_none());
+        // Interactive 401/403 HTML pages with non-empty or chunked (-1) bodies remain visible.
+        assert!(miniapp_http_response_error(true, true, 403, -1).is_none());
+        assert!(miniapp_http_response_error(true, true, 401, 512).is_none());
+        // Empty 4xx, 404, and all 5xx main-frame MiniApp responses fail fast with HTTP diagnostics.
+        assert!(miniapp_http_response_error(true, true, 403, 0)
+            .is_some_and(|e| e.contains("HTTP 403")));
+        assert!(miniapp_http_response_error(true, true, 404, 256)
+            .is_some_and(|e| e.contains("HTTP 404")));
+        assert!(miniapp_http_response_error(true, true, 502, -1)
+            .is_some_and(|e| e.contains("HTTP 502") && e.contains("Bad Gateway")));
+        assert!(miniapp_http_response_error(true, true, 504, 0)
+            .is_some_and(|e| e.contains("HTTP 504") && e.contains("Gateway Timeout")));
+    }
+
+    #[test]
+    fn shared_state_emit_navigation_failed_queues_error_and_clears_loading() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let state = SharedWebViewState::new(999, &WkWebViewConfig::miniapp_default(), tx);
+        assert!(state.is_miniapp_surface);
+        state.is_loading.store(true, Ordering::Release);
+        state.emit_navigation_failed("http://34.46.77.133", "timed out".to_string());
+        assert!(!state.is_loading.load(Ordering::Acquire));
+        assert_eq!(state.last_nav_error.read().as_deref(), Some("timed out"));
+        assert!(rx.try_recv().is_ok());
+        let events: Vec<WkWebViewEvent> = state
+            .event_queue
+            .lock()
+            .expect("lock queue")
+            .drain(..)
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            WkWebViewEvent::NavigationFailed { url, error }
+                if url == "http://34.46.77.133" && error == "timed out"
+        ));
+        assert!(matches!(
+            &events[1],
+            WkWebViewEvent::LoadingChanged { is_loading: false }
+        ));
     }
 }

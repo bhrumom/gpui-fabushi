@@ -277,6 +277,67 @@ pub fn is_first_party_fabushi_miniapp(app: &MiniAppRecord) -> bool {
                     .eq_ignore_ascii_case(fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_SLUG)))
 }
 
+/// Returns `true` when `raw_url` points to the legacy cleartext HTTP flagship Mini App host
+/// (`http://34.46.77.133...` or local `fabushi_miniapp_server` on `:18090`).
+pub fn is_legacy_flagship_http_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if !parsed.scheme().eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host == "34.46.77.133"
+        || ((host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
+            && parsed.port() == Some(18090))
+}
+
+/// Upgrades a flagship `@fabushi_bot/fabushi` URL stored as cleartext IP/loopback, dead
+/// placeholder (`dharma.fabushi.app`), wrapper path, or empty string into the server's
+/// canonical same-origin HTTPS entry URL (`{public_base}/miniapps/{bot}/{short}`) while
+/// preserving any original query string.
+pub fn canonical_flagship_public_web_url(
+    app: &MiniAppRecord,
+    public_base_url: &str,
+) -> Option<String> {
+    if !is_first_party_fabushi_miniapp(app) {
+        return None;
+    }
+    let base = public_base_url.trim().trim_end_matches('/');
+    if !base.to_ascii_lowercase().starts_with("https://") {
+        return None;
+    }
+    let raw = app.web_url.trim();
+    let should_upgrade = raw.is_empty()
+        || is_legacy_flagship_http_url(raw)
+        || proto::is_dead_placeholder_miniapp_url(raw)
+        || proto::is_canonical_miniapp_wrapper_url(raw, &app.bot_username, &app.short_name);
+    if !should_upgrade {
+        return None;
+    }
+    let preserved_query = url::Url::parse(raw)
+        .ok()
+        .and_then(|u| u.query().filter(|q| !q.is_empty()).map(str::to_string))
+        .or_else(|| {
+            raw.split('#')
+                .next()
+                .and_then(|before_hash| before_hash.split_once('?').map(|(_, q)| q))
+                .filter(|q| !q.is_empty())
+                .map(str::to_string)
+        });
+    let clean_bot = app.bot_username.trim().trim_start_matches('@');
+    let clean_short = app.short_name.trim();
+    let mut upgraded = format!("{base}/miniapps/{clean_bot}/{clean_short}");
+    if let Some(q) = preserved_query {
+        upgraded.push('?');
+        upgraded.push_str(&q);
+    }
+    Some(upgraded)
+}
+
 /// Auto-hydrates the canonical FAMAP v1 manifest for legacy (pre-v2.8.0) first-party
 /// `@fabushi_bot/fabushi` DB rows whose `capability_manifest_json` column is still empty,
 /// inferring `server_action_url` from an external `app.web_url` origin when present.
@@ -532,12 +593,16 @@ pub fn resolve_paired_fapp_app_id(db: &ServerDatabase, app: &MiniAppRecord) -> O
     match_fapp_meta_for_miniapp(db, &packages, app)
 }
 
-/// Looks up a registered `MiniAppRecord` legitimately paired with a `.fapp` reverse-DNS `app_id`.
+/// Looks up a registered `MiniAppRecord` legitimately paired with a `.fapp` reverse-DNS `app_id`
+/// (or a canonical `fabushi-app://<app_id>` URI).
 pub fn find_miniapp_by_fapp_app_id(db: &ServerDatabase, fapp_app_id: &str) -> Option<MiniAppRecord> {
-    let want = fapp_app_id.trim();
-    if want.is_empty() {
+    let raw = fapp_app_id.trim();
+    if raw.is_empty() {
         return None;
     }
+    let normalized_uri_id = hm::extract_canonical_fapp_origin(raw)
+        .and_then(|origin| origin.strip_prefix("fabushi-app://").map(str::to_string));
+    let want = normalized_uri_id.as_deref().unwrap_or(raw);
     if want.eq_ignore_ascii_case(fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID) {
         if let Ok(Some(rec)) = db.get_mini_app("fabushi_bot", "fabushi") {
             return Some(rec);
@@ -721,9 +786,31 @@ pub fn verify_sync_origin_with_fapp(
     }
 
     let reg_opt = (!app.web_url.trim().is_empty()).then_some(app.web_url.as_str());
-    hm::validate_miniapp_origin_with_fapp(reg_opt, effective_fapp_id.as_deref(), Some(obs))
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    match hm::validate_miniapp_origin_with_fapp(reg_opt, effective_fapp_id.as_deref(), Some(obs)) {
+        Ok(_) => Ok(()),
+        Err(orig_err) => {
+            if is_first_party_fabushi_miniapp(app)
+                && (is_legacy_flagship_http_url(&app.web_url)
+                    || proto::is_dead_placeholder_miniapp_url(&app.web_url))
+            {
+                let public_base = std::env::var("PUBLIC_BASE_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| crate::config::DEFAULT_PUBLIC_BASE_URL.to_string());
+                if hm::validate_miniapp_origin_with_fapp(
+                    Some(&public_base),
+                    effective_fapp_id.as_deref(),
+                    Some(obs),
+                )
+                .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+            Err(orig_err.to_string())
+        }
+    }
 }
 
 /// Validates sync origin using both the `MiniAppRecord` and paired `.fapp` store lookup.
@@ -1350,4 +1437,100 @@ pub fn is_desktop_webmcp_fallbackable_error(err: Option<&str>) -> bool {
         || lower.contains("小程序内嵌页面尚未就绪")
         || lower.contains("桌面窗口已关闭")
         || lower.contains("webview closed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_miniapp_record(bot_username: &str, short_name: &str, web_url: &str) -> MiniAppRecord {
+        MiniAppRecord {
+            app_id: format!("app_{bot_username}_{short_name}"),
+            bot_user_id: 600_001,
+            bot_username: bot_username.to_string(),
+            short_name: short_name.to_string(),
+            title: "Test MiniApp".to_string(),
+            description: "Desc".to_string(),
+            category: "tools".to_string(),
+            icon_emoji: "🪷".to_string(),
+            web_url: web_url.to_string(),
+            ui_schema_json: "{}".to_string(),
+            peer_types_json: "[]".to_string(),
+            is_published: true,
+            is_attach_enabled: true,
+            install_count: 0,
+            created_by_nl: false,
+            created_at: 0,
+            updated_at: 0,
+            header_color: String::new(),
+            background_color: String::new(),
+            capability_manifest_json: String::new(),
+            manifest_url: String::new(),
+            discovered_tools_json: "[]".to_string(),
+            discovered_resources_json: "[]".to_string(),
+            capabilities_updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn verify_sync_origin_allows_public_origin_for_first_party_dead_placeholder_and_legacy_http() {
+        let public_base = std::env::var("PUBLIC_BASE_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| crate::config::DEFAULT_PUBLIC_BASE_URL.to_string());
+        let expected_public_origin =
+            hm::extract_canonical_origin(&public_base).expect("valid public base origin");
+
+        for legacy_url in [
+            "https://dharma.fabushi.app",
+            "http://dharma.fabushi.app/app",
+            "http://34.46.77.133/",
+        ] {
+            let flagship = test_miniapp_record("fabushi_bot", "fabushi", legacy_url);
+            assert!(
+                verify_sync_origin_with_fapp(
+                    &flagship,
+                    Some("com.fabushi.global-dharma"),
+                    Some(&expected_public_origin),
+                    None,
+                )
+                .is_ok(),
+                "first-party flagship with legacy/dead URL {legacy_url} should accept canonical public origin {expected_public_origin}"
+            );
+            assert!(
+                verify_sync_origin_with_fapp(
+                    &flagship,
+                    Some("com.fabushi.global-dharma"),
+                    Some("fabushi-app://com.fabushi.global-dharma"),
+                    None,
+                )
+                .is_ok(),
+                "first-party flagship with legacy/dead URL {legacy_url} should accept fabushi-app:// origin"
+            );
+            assert!(
+                verify_sync_origin_with_fapp(
+                    &flagship,
+                    Some("com.fabushi.global-dharma"),
+                    Some("https://evil.example"),
+                    None,
+                )
+                .is_err(),
+                "spoofed origin must still be rejected for {legacy_url}"
+            );
+        }
+
+        let third_party =
+            test_miniapp_record("partner_bot", "notes", "https://dharma.fabushi.app/app");
+        assert!(
+            verify_sync_origin_with_fapp(
+                &third_party,
+                None,
+                Some(&expected_public_origin),
+                None,
+            )
+            .is_err(),
+            "non-first-party miniapp with dead placeholder URL must NOT inherit canonical public origin"
+        );
+    }
 }

@@ -3693,3 +3693,30 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, 3,354 files scanned, 9/9 R5 layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict; 216 files scanned, max `799` LOC; all new `computer_use/*.rs <= 786` LOC).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 1,897 symbols, 0 boilerplate/forensic, **0 non-dist Gate 6.7 violations**).
+
+---
+
+### 2026-12-08 — Fabushi v2.19.1: Online MiniApp HTTPS Same-Origin Fix, AI Offline `.fapp` Launch & macOS arm64 Release Build Fix (Append-Only)
+
+- **Scope & Architectural Delivery (cleanly rebased atop `v2.19.0` `c6b9f432`, preserving 100% of CUA 2.0, Feed v2, and Fullscreen Bot Avatar)**:
+  1. **Online MiniApp Blank-Screen & Active Mixed-Content Fix (`crates/gpui_telegram_server/src/{routes/fabushi_miniapp_proxy.rs, routes/bots_miniapps.rs, routes/mod.rs, server.rs, miniapp_famap.rs}`, `crates/fabushi_harness/src/miniapp/sdk_relay_js.rs`, `crates/gpui_telegram_proto/src/miniapp_contracts.rs`, `crates/fabushi_miniapp/{fapp/manifest.json, src/bin/publish_fabushi_miniapp.rs}`, `crates/gpui_telegram_desktop/src/components/bots/{macos_wkwebview.rs, bot_attach_web_view.rs, webview_chrome_render.rs}`, `scripts/package_release.py`, `.github/workflows/deploy-backend.yml`)**:
+     - Eliminated HTTPS→HTTP active mixed-content nested `iframe` blocking by serving flagship MiniApps same-origin over HTTPS via `/api/v1/fabushi-miniapp/*` reverse proxy (`fabushi_miniapp_proxy.rs`, host-configured loopback upstream, bounded 8/16 MiB I/O, allowlisted `x-fabushi-bot-token`/`x-fabushi-user-id`/`x-fabushi-username`/`x-fabushi-display-name` `agent-action` auth headers, zero-downtime compiled-in flagship HTML/WASM/asset fallback) and removing dead `dharma.fabushi.app` fallback URLs.
+     - Added symmetric `mixed_content_blocked` host-error/WebMCP detection (`code`/`reason`/`error_code`/`result.reason`/`state_summary.{error_code,reason}`), host-authoritative gated `switch_to_offline_mode`, desktop `WKWebView` loading indicator, bounded timeout/network-error recovery overlay with Retry + one-click offline `.fapp` fallback, macOS ATS `Info.plist` fix (removed `NSAllowsArbitraryLoadsInWebContent` override), and live HTTPS `VERIFY_LIVE` checks in `deploy-backend.yml`.
+  2. **AI Offline `.fapp` Launch, Dual-Mode Routing & Isolation Parity (`crates/gpui_telegram_agent/src/hermes/{toolsets.rs, context.rs}`, `crates/gpui_telegram_server/src/hermes_im_bridge.rs`, `crates/gpui_telegram_desktop/src/{components/bots/{fapp_host.rs, fapp_host_tests.rs}, views/app_shell/{local_miniapp_bridge.rs, shell_fapp_host.rs, shell_floating_tabs.rs, shell_miniapp_catalog.rs, shell_miniapps_bots.rs}}`)**:
+     - Added explicit `offline` / `mode` parameters on `launch_miniapp`, `webmcp_discover`, and `webmcp_call_tool` with `explicit_offline` forwarding across both local Desktop and server IM bridges; added `fabushi-app://` URI prefix normalization, in-place online→offline tab transitions preserving floating/docked host state & queued WebMCP commands with zero duplicates, Tier-1 Headless WASM resolution, `webmcp_list_miniapps` query filtering & offline metadata (`app_id`, `fapp_app_id`, `web_url`, `offline_available`, `offline_uri`), and flagship `@fabushi_bot` / `777_000` authorization while preserving strict `v2.12.0` third-party drag-to-share isolation and spoofed-origin defenses.
+  3. **macOS arm64 Release Build Fix (`crates/gpui_telegram_desktop/src/views/app_shell/shell_bot_fusion.rs`)**:
+     - Added explicit `f32` type annotations under `#[cfg(target_os = "macos")]` resolving `error[E0689]` ambiguous `{float}` `.max(...)` compilation failure that blocked `v2.17.1` / `v2.18.0` / `v2.19.0` macOS release builds.
+- **Automated Verification Results (`--locked --offline` at `v2.19.1` atop `c6b9f432`, `0` failures, `0` new warnings)**:
+  - `cargo check --offline --locked --all-targets -p fabushi_harness -p gpui_telegram_proto -p gpui_telegram_agent -p fabushi_miniapp -p gpui_telegram_server -p gpui_telegram_desktop`: **PASS**.
+  - `fabushi_harness --lib miniapp`: **24 / 24 PASS**.
+  - `gpui_telegram_proto --lib miniapp_contracts`: **9 / 9 PASS**.
+  - `gpui_telegram_agent --lib hermes`: **PASS** (incl. CUA 2.0 + `offline`/`mode` MiniApp tool validation).
+  - `fabushi_miniapp`: **23 / 23 PASS**.
+  - `gpui_telegram_server --lib`: **9 / 9 PASS** (`bots_miniapps` 1, `fabushi_miniapp_proxy` 4, `hermes_im_bridge` 3, `miniapp_famap` 1).
+  - `gpui_telegram_desktop --lib`: **69 / 69 PASS** (`local_miniapp_bridge` 17, `fapp_host` 29, `bot_attach_web_view` 15, `shell_floating_tabs` 8) + `macos_wkwebview` (**1 / 1 PASS**).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.19.1` across `Cargo.toml`, `Cargo.lock` (28/28 workspace crates only; zero third-party crate drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (valid JSON, `2.19.1` at index `0`, `2.19.0` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched).

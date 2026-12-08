@@ -146,6 +146,135 @@ fn extract_webmcp_page_error(summary: Option<&Value>) -> Option<String> {
     None
 }
 
+fn strip_fabushi_app_uri_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let prefix = trimmed.get(..14)?;
+    if !prefix.eq_ignore_ascii_case("fabushi-app://") {
+        return None;
+    }
+    let rest = trimmed[14..].trim_start_matches('/');
+    let id = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    (!id.is_empty()).then_some(id)
+}
+
+fn start_param_requests_offline(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let normalized = lower.replace("%3d", "=").replace("%26", "&");
+    normalized
+        .trim_start_matches(['?', '#'])
+        .split(['&', ';', ',', ' '])
+        .any(|part| {
+            matches!(
+                part.trim(),
+                "offline"
+                    | "offline=true"
+                    | "offline=1"
+                    | "offlinemode=true"
+                    | "offlinemode=1"
+                    | "offline_mode=true"
+                    | "offline_mode=1"
+                    | "mode=offline"
+                    | "mode=offline_fapp"
+                    | "mode=fapp"
+                    | "prefer_offline=true"
+                    | "prefer_offline=1"
+            )
+        })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MiniAppLaunchModeContract {
+    pub(crate) launch_mode: &'static str,
+    pub(crate) prefer_offline: bool,
+    pub(crate) explicit_offline: bool,
+    pub(crate) explicit_app_id: bool,
+}
+
+/// Computes the shared `(launch_mode, prefer_offline, explicit_offline, explicit_app_id)` wire
+/// contract injected into `MiniAppWebMcpCommand.arguments` for `launch_miniapp`,
+/// `webmcp_discover`, and `webmcp_call_tool`.
+pub(crate) fn resolve_miniapp_launch_mode_contract(args: &Value) -> MiniAppLaunchModeContract {
+    let raw_mode = args
+        .get("mode")
+        .or_else(|| args.get("launch_mode"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mode_offline = matches!(
+        raw_mode.as_deref(),
+        Some("offline" | "offline_fapp" | "fapp")
+    );
+    let mode_online = matches!(
+        raw_mode.as_deref(),
+        Some("online" | "online_web" | "web")
+    );
+    let raw_offline = args
+        .get("offline")
+        .or_else(|| args.get("prefer_offline"))
+        .and_then(Value::as_bool);
+    let raw_short = args
+        .get("short_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let short_is_fapp_uri = strip_fabushi_app_uri_prefix(raw_short).is_some();
+    let raw_app_id = args
+        .get("app_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let app_id_is_fapp_uri = strip_fabushi_app_uri_prefix(raw_app_id).is_some();
+    let normalized_app_id = strip_fabushi_app_uri_prefix(raw_app_id).unwrap_or(raw_app_id);
+    let explicit_app_id = normalized_app_id.contains('.')
+        && fabushi_harness::apps::is_valid_app_id(&normalized_app_id.to_ascii_lowercase());
+    let start_param_offline = args
+        .get("start_param")
+        .and_then(Value::as_str)
+        .is_some_and(start_param_requests_offline);
+
+    let explicit_online = mode_online || (raw_offline == Some(false) && !mode_offline);
+    let explicit_offline = !explicit_online
+        && (raw_offline == Some(true)
+            || mode_offline
+            || short_is_fapp_uri
+            || app_id_is_fapp_uri
+            || start_param_offline);
+    let prefer_offline = !explicit_online && (explicit_offline || explicit_app_id);
+    let launch_mode = if explicit_online {
+        "online"
+    } else if prefer_offline {
+        "offline"
+    } else {
+        "auto"
+    };
+
+    MiniAppLaunchModeContract {
+        launch_mode,
+        prefer_offline,
+        explicit_offline,
+        explicit_app_id,
+    }
+}
+
+fn inject_miniapp_launch_mode_args(args: &Value, cmd_args: &mut Value) {
+    let contract = resolve_miniapp_launch_mode_contract(args);
+    if let Some(obj) = cmd_args.as_object_mut() {
+        obj.insert("prefer_offline".to_string(), json!(contract.prefer_offline));
+        obj.insert(
+            "explicit_offline".to_string(),
+            json!(contract.explicit_offline),
+        );
+        obj.insert("launch_mode".to_string(), json!(contract.launch_mode));
+        obj.insert(
+            "explicit_app_id".to_string(),
+            json!(contract.explicit_app_id),
+        );
+    }
+}
+
 pub struct ServerPlatformImBridge {
     db: Arc<ServerDatabase>,
     pipeline: Arc<MessagePipeline>,
@@ -364,12 +493,16 @@ impl ServerPlatformImBridge {
         let explicit_short = args
             .get("short_name")
             .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| strip_fabushi_app_uri_prefix(s).unwrap_or(s).to_string())
             .filter(|s| !s.is_empty());
         let explicit_app_id = args
             .get("app_id")
             .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| strip_fabushi_app_uri_prefix(s).unwrap_or(s).to_string())
             .filter(|s| !s.is_empty());
 
         let app_from_id = if let Some(app_id) = &explicit_app_id {
@@ -402,6 +535,11 @@ impl ServerPlatformImBridge {
                     .get_mini_app(bot_un, "fabushi")
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("MiniApp '{bot_un}/{short}' not found"))?
+            } else if let Some(by_fapp) =
+                crate::miniapp_famap::find_miniapp_by_fapp_app_id(&self.db, short)
+                    .filter(|rec| rec.bot_username.eq_ignore_ascii_case(bot_un))
+            {
+                by_fapp
             } else {
                 return Err(format!("MiniApp '{bot_un}/{short}' not found"));
             }
@@ -2481,6 +2619,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                 obj.insert("start_param".to_string(), json!(start_param));
                             }
                         }
+                        inject_miniapp_launch_mode_args(args, &mut cmd_args);
                         let cmd = MiniAppWebMcpCommand {
                             request_id: format!("wmcp_{}", Uuid::new_v4().simple()),
                             bot_username: app.bot_username.clone(),
@@ -2770,20 +2909,73 @@ impl PlatformImBridge for ServerPlatformImBridge {
                         .webmcp_broker
                         .upgrade()
                         .is_some_and(|b| b.has_connected_client(caller_uid));
+                    let query_filter = args
+                        .get("query")
+                        .or_else(|| args.get("q"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_lowercase())
+                        .filter(|s| !s.is_empty());
+                    let public_base = self
+                        .state_weak
+                        .get()
+                        .and_then(Weak::upgrade)
+                        .map(|s| s.config.normalized_public_base_url().to_string())
+                        .unwrap_or_else(|| crate::config::DEFAULT_PUBLIC_BASE_URL.to_string());
+                    let mut push_item = |app: MiniAppRecord, is_companion: bool| {
+                        let dedup_key = format!(
+                            "{}/{}",
+                            app.bot_username.to_ascii_lowercase(),
+                            app.short_name.to_ascii_lowercase()
+                        );
+                        if !seen.insert(dedup_key) {
+                            return;
+                        }
+                        let fapp_app_id =
+                            crate::miniapp_famap::resolve_paired_fapp_app_id(&self.db, &app);
+                        if let Some(ref q) = query_filter {
+                            let matches_query = app.title.to_lowercase().contains(q)
+                                || app.short_name.to_lowercase().contains(q)
+                                || app.bot_username.to_lowercase().contains(q)
+                                || app.app_id.to_lowercase().contains(q)
+                                || fapp_app_id
+                                    .as_deref()
+                                    .is_some_and(|fid| fid.to_lowercase().contains(q));
+                            if !matches_query {
+                                return;
+                            }
+                        }
+                        let web_url = crate::miniapp_famap::canonical_flagship_public_web_url(
+                            &app,
+                            &public_base,
+                        )
+                        .unwrap_or_else(|| app.web_url.clone());
+                        let offline_available = fapp_app_id.is_some();
+                        let offline_uri = fapp_app_id
+                            .as_deref()
+                            .map(|fid| format!("fabushi-app://{fid}"));
+                        let mut entry = json!({
+                            "app_id": app.app_id,
+                            "fapp_app_id": fapp_app_id,
+                            "bot_username": app.bot_username,
+                            "short_name": app.short_name,
+                            "title": app.title,
+                            "description": app.description,
+                            "web_url": web_url,
+                            "offline_available": offline_available,
+                            "companion": is_companion,
+                            "has_live_client": has_live_client,
+                        });
+                        if let Some(uri) = offline_uri {
+                            if let Some(obj) = entry.as_object_mut() {
+                                obj.insert("offline_uri".to_string(), json!(uri));
+                            }
+                        }
+                        items.push(entry);
+                    };
                     if let Some(bid) = caller.bot_id.filter(|&id| id > 0) {
                         if let Ok(companion_apps) = self.db.list_mini_apps_for_bot(bid) {
                             for app in companion_apps {
-                                let k = format!("{}/{}", app.bot_username, app.short_name);
-                                if seen.insert(k) {
-                                    items.push(json!({
-                                        "bot_username": app.bot_username,
-                                        "short_name": app.short_name,
-                                        "title": app.title,
-                                        "description": app.description,
-                                        "companion": true,
-                                        "has_live_client": has_live_client,
-                                    }));
-                                }
+                                push_item(app, true);
                             }
                         }
                     }
@@ -2792,34 +2984,14 @@ impl PlatformImBridge for ServerPlatformImBridge {
                         .list_user_installed_mini_apps(uid)
                         .unwrap_or_default()
                     {
-                        let k = format!("{}/{}", app.bot_username, app.short_name);
-                        if seen.insert(k) {
-                            items.push(json!({
-                                "bot_username": app.bot_username,
-                                "short_name": app.short_name,
-                                "title": app.title,
-                                "description": app.description,
-                                "companion": false,
-                                "has_live_client": has_live_client,
-                            }));
-                        }
+                        push_item(app, false);
                     }
                     for app in self
                         .db
                         .search_published_mini_apps("", None)
                         .unwrap_or_default()
                     {
-                        let k = format!("{}/{}", app.bot_username, app.short_name);
-                        if seen.insert(k) {
-                            items.push(json!({
-                                "bot_username": app.bot_username,
-                                "short_name": app.short_name,
-                                "title": app.title,
-                                "description": app.description,
-                                "companion": false,
-                                "has_live_client": has_live_client,
-                            }));
-                        }
+                        push_item(app, false);
                     }
                     Ok(
                         json!({ "miniapps": items, "count": items.len(), "has_live_client": has_live_client, }),
@@ -2842,6 +3014,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                 obj.insert("start_param".to_string(), json!(sp));
                             }
                         }
+                        inject_miniapp_launch_mode_args(args, &mut cmd_args);
                         let cmd = MiniAppWebMcpCommand {
                             request_id: format!("wmcp_{}", Uuid::new_v4().simple()),
                             bot_username: app.bot_username.clone(),
@@ -3014,6 +3187,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                     obj.entry("open_in_ui".to_string()).or_insert(json!(true));
                                 }
                             }
+                            inject_miniapp_launch_mode_args(args, &mut dispatch_tool_args);
                             let cmd = MiniAppWebMcpCommand {
                                 request_id: format!("wmcp_{}", Uuid::new_v4().simple()),
                                 bot_username: app.bot_username.clone(),
@@ -3469,5 +3643,571 @@ impl PlatformImBridge for ServerPlatformImBridge {
                 other => Err(format!("Unsupported PlatformIm tool '{other}'")),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::UserRecord;
+    use crate::messaging::dedup::MessageNonceDedup;
+    use gpui_telegram_proto::miniapp_contracts::{MiniAppControlMode, MiniAppWebMcpResponse};
+    use std::time::Duration;
+
+    fn test_user_record(uid: u64, username: &str) -> UserRecord {
+        UserRecord {
+            user_id: UserId(uid),
+            username: Some(username.to_string()),
+            phone: None,
+            first_name: "Test".to_string(),
+            last_name: None,
+            bio: None,
+            password_hash: None,
+            is_bot: false,
+            is_verified: false,
+            is_support: false,
+            is_scam: false,
+            is_fake: false,
+            profile_photo_file_id: None,
+            account_generation: 1,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    fn build_test_bridge(
+        db: Arc<ServerDatabase>,
+        gateway_hub: &Arc<GatewayHub>,
+        webmcp_broker: &Arc<MiniAppWebMcpBroker>,
+    ) -> ServerPlatformImBridge {
+        let pts_engine = Arc::new(PtsEngine::new(db.clone()));
+        let pipeline = Arc::new(MessagePipeline::new(
+            MessageNonceDedup::default(),
+            (*pts_engine).clone(),
+        ));
+        ServerPlatformImBridge::new(
+            db,
+            pipeline,
+            pts_engine,
+            Arc::downgrade(gateway_hub),
+            Weak::new(),
+            Weak::new(),
+            Arc::downgrade(webmcp_broker),
+            Weak::new(),
+            Weak::new(),
+            Arc::new(OnceLock::new()),
+        )
+        .with_webmcp_rpc_timeout(Duration::from_secs(5))
+    }
+
+    #[test]
+    fn offline_launch_mode_contract_and_fapp_uri_stripping() {
+        assert_eq!(
+            strip_fabushi_app_uri_prefix("fabushi-app://com.fabushi.global-dharma"),
+            Some("com.fabushi.global-dharma")
+        );
+        assert_eq!(
+            strip_fabushi_app_uri_prefix(
+                "FABUSHI-APP://com.fabushi.global-dharma/ui/web/index.html?tab=zen#top"
+            ),
+            Some("com.fabushi.global-dharma")
+        );
+        assert_eq!(strip_fabushi_app_uri_prefix("fabushi-app://"), None);
+        assert_eq!(
+            strip_fabushi_app_uri_prefix("com.fabushi.global-dharma"),
+            None
+        );
+        assert_eq!(strip_fabushi_app_uri_prefix("全球法布施"), None);
+
+        assert_eq!(
+            resolve_miniapp_launch_mode_contract(&json!({})),
+            MiniAppLaunchModeContract {
+                launch_mode: "auto",
+                prefer_offline: false,
+                explicit_offline: false,
+                explicit_app_id: false,
+            }
+        );
+
+        assert_eq!(
+            resolve_miniapp_launch_mode_contract(&json!({ "offline": true })),
+            MiniAppLaunchModeContract {
+                launch_mode: "offline",
+                prefer_offline: true,
+                explicit_offline: true,
+                explicit_app_id: false,
+            }
+        );
+
+        assert_eq!(
+            resolve_miniapp_launch_mode_contract(&json!({ "mode": "offline" })),
+            MiniAppLaunchModeContract {
+                launch_mode: "offline",
+                prefer_offline: true,
+                explicit_offline: true,
+                explicit_app_id: false,
+            }
+        );
+
+        assert_eq!(
+            resolve_miniapp_launch_mode_contract(&json!({
+                "bot_username": "fabushi_bot",
+                "short_name": "fabushi-app://com.fabushi.global-dharma"
+            })),
+            MiniAppLaunchModeContract {
+                launch_mode: "offline",
+                prefer_offline: true,
+                explicit_offline: true,
+                explicit_app_id: false,
+            }
+        );
+
+        assert_eq!(
+            resolve_miniapp_launch_mode_contract(&json!({
+                "start_param": "tab=zen&offline=true"
+            })),
+            MiniAppLaunchModeContract {
+                launch_mode: "offline",
+                prefer_offline: true,
+                explicit_offline: true,
+                explicit_app_id: false,
+            }
+        );
+
+        assert_eq!(
+            resolve_miniapp_launch_mode_contract(&json!({
+                "start_param": "mode%3Doffline"
+            })),
+            MiniAppLaunchModeContract {
+                launch_mode: "offline",
+                prefer_offline: true,
+                explicit_offline: true,
+                explicit_app_id: false,
+            }
+        );
+
+        // Bare reverse-DNS app_id infers prefer_offline without setting explicit_offline.
+        assert_eq!(
+            resolve_miniapp_launch_mode_contract(&json!({
+                "app_id": "com.fabushi.global-dharma"
+            })),
+            MiniAppLaunchModeContract {
+                launch_mode: "offline",
+                prefer_offline: true,
+                explicit_offline: false,
+                explicit_app_id: true,
+            }
+        );
+
+        // Explicit offline + app_id MUST set both explicit_offline and explicit_app_id.
+        assert_eq!(
+            resolve_miniapp_launch_mode_contract(&json!({
+                "app_id": "com.fabushi.global-dharma",
+                "offline": true
+            })),
+            MiniAppLaunchModeContract {
+                launch_mode: "offline",
+                prefer_offline: true,
+                explicit_offline: true,
+                explicit_app_id: true,
+            }
+        );
+
+        assert_eq!(
+            resolve_miniapp_launch_mode_contract(&json!({
+                "app_id": "com.fabushi.global-dharma",
+                "mode": "online"
+            })),
+            MiniAppLaunchModeContract {
+                launch_mode: "online",
+                prefer_offline: false,
+                explicit_offline: false,
+                explicit_app_id: true,
+            }
+        );
+
+        // Non-reverse-DNS DB app_id does not trigger offline preference.
+        assert_eq!(
+            resolve_miniapp_launch_mode_contract(&json!({ "app_id": "ma_plain_id" })),
+            MiniAppLaunchModeContract {
+                launch_mode: "auto",
+                prefer_offline: false,
+                explicit_offline: false,
+                explicit_app_id: false,
+            }
+        );
+
+        let mut cmd_args = json!({ "open_in_ui": true });
+        inject_miniapp_launch_mode_args(
+            &json!({ "app_id": "com.fabushi.global-dharma", "mode": "offline" }),
+            &mut cmd_args,
+        );
+        assert_eq!(cmd_args["open_in_ui"], true);
+        assert_eq!(cmd_args["prefer_offline"], true);
+        assert_eq!(cmd_args["explicit_offline"], true);
+        assert_eq!(cmd_args["launch_mode"], "offline");
+        assert_eq!(cmd_args["explicit_app_id"], true);
+    }
+
+    #[tokio::test]
+    async fn bridge_forwards_offline_contract_and_strips_fabushi_app_uri_across_webmcp_tools() {
+        let db = Arc::new(ServerDatabase::open_in_memory().expect("in-memory db"));
+        let uid = 42_001u64;
+        let user_id = UserId(uid);
+        db.create_user(&test_user_record(uid, "offline_tester"))
+            .expect("create user");
+        let bot = db
+            .create_registered_bot(
+                uid as i64,
+                "fabushi_bot",
+                "全球法布施",
+                "Global Dharma Bot",
+                "About",
+                "Persona",
+                "",
+                "",
+                "[]",
+                false,
+                true,
+            )
+            .expect("create fabushi_bot");
+        db.create_or_upsert_mini_app_with_options(
+            bot.bot_user_id,
+            "fabushi_bot",
+            "fabushi",
+            "全球法布施",
+            "Global Dharma Mini App",
+            "community",
+            "🪷",
+            Some("https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi"),
+            "{}",
+            true,
+            true,
+            false,
+            "",
+            "",
+            None,
+            false,
+        )
+        .expect("seed flagship miniapp");
+
+        let gateway_hub = Arc::new(GatewayHub::new());
+        let webmcp_broker = Arc::new(MiniAppWebMcpBroker::new(
+            Arc::downgrade(&gateway_hub),
+            Arc::new(OnceLock::new()),
+        ));
+        let bridge = build_test_bridge(db, &gateway_hub, &webmcp_broker);
+        let caller = PlatformImCaller {
+            user_id: Some(uid),
+            chat_id: None,
+            bot_id: Some(bot.bot_user_id),
+            bound_agent_id: None,
+            session_id: "sess_offline_contract".to_string(),
+        };
+
+        let (live_tx, mut live_rx) = tokio::sync::mpsc::unbounded_channel();
+        gateway_hub.register(user_id, live_tx);
+        let broker_for_client = webmcp_broker.clone();
+        let responder = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            while let Some(frame) = live_rx.recv().await {
+                if let WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)) = frame {
+                    let req_id = cmd.request_id.clone();
+                    captured.push(cmd);
+                    let resp = MiniAppWebMcpResponse {
+                        request_id: req_id,
+                        ok: true,
+                        result: json!({ "ok": true }),
+                        tools: vec![WebMcpToolDescriptor::basic(
+                            "fabushi_get_status",
+                            "读取状态",
+                            json!({ "type": "object" }),
+                            true,
+                        )],
+                        state_summary: Some(json!({ "mode": "offline_fapp" })),
+                        observed_origin: Some("fabushi-app://com.fabushi.global-dharma".to_string()),
+                        app_ready: true,
+                        control_mode: MiniAppControlMode::AiControlling,
+                        ..Default::default()
+                    };
+                    assert!(broker_for_client.resolve_rpc_response(user_id, resp));
+                    if captured.len() == 4 {
+                        break;
+                    }
+                }
+            }
+            captured
+        });
+
+        // 1. launch_miniapp with bot_username + fabushi-app:// short_name prefix.
+        let r1 = bridge
+            .execute_im_tool(
+                "launch_miniapp",
+                &json!({
+                    "bot_username": "fabushi_bot",
+                    "short_name": "fabushi-app://com.fabushi.global-dharma"
+                }),
+                caller.clone(),
+            )
+            .await
+            .expect("launch_miniapp with fabushi-app:// short_name resolves and dispatches");
+        assert_eq!(r1["success"], true);
+        assert_eq!(r1["bot_username"], "fabushi_bot");
+        assert_eq!(r1["short_name"], "fabushi");
+
+        // 2. launch_miniapp with bare reverse-DNS app_id -> explicit_offline == false.
+        let r2 = bridge
+            .execute_im_tool(
+                "launch_miniapp",
+                &json!({ "app_id": "com.fabushi.global-dharma" }),
+                caller.clone(),
+            )
+            .await
+            .expect("launch_miniapp with bare app_id succeeds");
+        assert_eq!(r2["success"], true);
+
+        // 3. webmcp_discover with app_id + mode="offline" -> explicit_offline == true.
+        let r3 = bridge
+            .execute_im_tool(
+                "webmcp_discover",
+                &json!({
+                    "app_id": "com.fabushi.global-dharma",
+                    "mode": "offline"
+                }),
+                caller.clone(),
+            )
+            .await
+            .expect("webmcp_discover offline succeeds");
+        assert_eq!(r3["success"], true);
+
+        // 4. webmcp_call_tool with bot_username + fabushi-app:// short_name + offline: true.
+        let r4 = bridge
+            .execute_im_tool(
+                "webmcp_call_tool",
+                &json!({
+                    "bot_username": "fabushi_bot",
+                    "short_name": "fabushi-app://com.fabushi.global-dharma",
+                    "tool_name": "fabushi_get_status",
+                    "offline": true,
+                    "arguments": { "include_counts": true }
+                }),
+                caller,
+            )
+            .await
+            .expect("webmcp_call_tool offline succeeds");
+        assert_eq!(r4["success"], true);
+
+        let cmds = responder.await.expect("responder finished");
+        assert_eq!(cmds.len(), 4);
+
+        assert_eq!(cmds[0].operation, "discover");
+        assert_eq!(
+            cmds[0].app_id.as_deref(),
+            Some("com.fabushi.global-dharma")
+        );
+        assert_eq!(cmds[0].arguments["prefer_offline"], true);
+        assert_eq!(cmds[0].arguments["explicit_offline"], true);
+        assert_eq!(cmds[0].arguments["launch_mode"], "offline");
+        assert_eq!(cmds[0].arguments["explicit_app_id"], false);
+
+        assert_eq!(cmds[1].operation, "discover");
+        assert_eq!(cmds[1].arguments["prefer_offline"], true);
+        assert_eq!(cmds[1].arguments["explicit_offline"], false);
+        assert_eq!(cmds[1].arguments["launch_mode"], "offline");
+        assert_eq!(cmds[1].arguments["explicit_app_id"], true);
+
+        assert_eq!(cmds[2].operation, "discover");
+        assert_eq!(cmds[2].arguments["prefer_offline"], true);
+        assert_eq!(cmds[2].arguments["explicit_offline"], true);
+        assert_eq!(cmds[2].arguments["launch_mode"], "offline");
+        assert_eq!(cmds[2].arguments["explicit_app_id"], true);
+
+        assert_eq!(cmds[3].operation, "call_tool");
+        assert_eq!(cmds[3].tool_name.as_deref(), Some("fabushi_get_status"));
+        assert_eq!(cmds[3].arguments["include_counts"], true);
+        assert_eq!(cmds[3].arguments["prefer_offline"], true);
+        assert_eq!(cmds[3].arguments["explicit_offline"], true);
+        assert_eq!(cmds[3].arguments["launch_mode"], "offline");
+    }
+
+    #[tokio::test]
+    async fn webmcp_list_miniapps_filters_by_query_and_emits_offline_metadata() {
+        let db = Arc::new(ServerDatabase::open_in_memory().expect("in-memory db"));
+        let uid = 42_002u64;
+        db.create_user(&test_user_record(uid, "list_tester"))
+            .expect("create user");
+        let flagship_bot = db
+            .create_registered_bot(
+                uid as i64,
+                "fabushi_bot",
+                "全球法布施",
+                "Global Dharma Bot",
+                "About",
+                "Persona",
+                "",
+                "",
+                "[]",
+                false,
+                true,
+            )
+            .expect("create fabushi_bot");
+        let flagship_app = db
+            .create_or_upsert_mini_app_with_options(
+                flagship_bot.bot_user_id,
+                "fabushi_bot",
+                "fabushi",
+                "全球法布施",
+                "Global Dharma Mini App",
+                "community",
+                "🪷",
+                Some("http://34.46.77.133/"),
+                "{}",
+                true,
+                true,
+                false,
+                "",
+                "",
+                None,
+                false,
+            )
+            .expect("seed flagship miniapp");
+
+        let notes_bot = db
+            .create_registered_bot(
+                uid as i64,
+                "partner_notes_bot",
+                "Partner Notes Bot",
+                "Notes bot",
+                "About",
+                "Persona",
+                "",
+                "",
+                "[]",
+                false,
+                true,
+            )
+            .expect("create notes bot");
+        let notes_app = db
+            .create_or_upsert_mini_app_with_options(
+                notes_bot.bot_user_id,
+                "partner_notes_bot",
+                "notes",
+                "Partner Notes",
+                "Online-only notes",
+                "productivity",
+                "📝",
+                Some("https://notes.partner.example/app"),
+                "{}",
+                true,
+                true,
+                false,
+                "",
+                "",
+                None,
+                false,
+            )
+            .expect("seed notes miniapp");
+
+        let gateway_hub = Arc::new(GatewayHub::new());
+        let webmcp_broker = Arc::new(MiniAppWebMcpBroker::new(
+            Arc::downgrade(&gateway_hub),
+            Arc::new(OnceLock::new()),
+        ));
+        let bridge = build_test_bridge(db, &gateway_hub, &webmcp_broker);
+        let caller = PlatformImCaller {
+            user_id: Some(uid),
+            chat_id: None,
+            bot_id: Some(flagship_bot.bot_user_id),
+            bound_agent_id: None,
+            session_id: "sess_list_test".to_string(),
+        };
+
+        // 1. Unfiltered listing includes both apps with full metadata.
+        let all = bridge
+            .execute_im_tool("webmcp_list_miniapps", &json!({}), caller.clone())
+            .await
+            .expect("list all miniapps");
+        assert_eq!(all["count"], 2);
+        let list = all["miniapps"].as_array().expect("miniapps array");
+        let flagship_entry = list
+            .iter()
+            .find(|item| item["bot_username"] == "fabushi_bot")
+            .expect("flagship entry present");
+        assert_eq!(flagship_entry["app_id"], flagship_app.app_id);
+        assert_eq!(flagship_entry["fapp_app_id"], "com.fabushi.global-dharma");
+        assert_eq!(flagship_entry["offline_available"], true);
+        assert_eq!(
+            flagship_entry["offline_uri"],
+            "fabushi-app://com.fabushi.global-dharma"
+        );
+        assert_eq!(
+            flagship_entry["web_url"],
+            format!(
+                "{}/miniapps/fabushi_bot/fabushi",
+                crate::config::DEFAULT_PUBLIC_BASE_URL.trim_end_matches('/')
+            )
+        );
+        assert_eq!(flagship_entry["companion"], true);
+
+        let notes_entry = list
+            .iter()
+            .find(|item| item["bot_username"] == "partner_notes_bot")
+            .expect("notes entry present");
+        assert_eq!(notes_entry["app_id"], notes_app.app_id);
+        assert!(notes_entry["fapp_app_id"].is_null());
+        assert_eq!(notes_entry["offline_available"], false);
+        assert!(notes_entry.get("offline_uri").is_none());
+        assert_eq!(notes_entry["web_url"], "https://notes.partner.example/app");
+        assert_eq!(notes_entry["companion"], false);
+
+        // 2. Case-insensitive query matches fapp_app_id.
+        let by_fapp = bridge
+            .execute_im_tool(
+                "webmcp_list_miniapps",
+                &json!({ "query": "GLOBAL-DHARMA" }),
+                caller.clone(),
+            )
+            .await
+            .expect("filter by fapp_app_id");
+        assert_eq!(by_fapp["count"], 1);
+        assert_eq!(by_fapp["miniapps"][0]["bot_username"], "fabushi_bot");
+
+        // 3. Case-insensitive query matches title / bot_username / short_name / app_id.
+        let by_notes = bridge
+            .execute_im_tool(
+                "webmcp_list_miniapps",
+                &json!({ "query": "PARTNER NOTES" }),
+                caller.clone(),
+            )
+            .await
+            .expect("filter by title");
+        assert_eq!(by_notes["count"], 1);
+        assert_eq!(by_notes["miniapps"][0]["bot_username"], "partner_notes_bot");
+
+        let by_app_id = bridge
+            .execute_im_tool(
+                "webmcp_list_miniapps",
+                &json!({ "query": notes_app.app_id.to_uppercase() }),
+                caller.clone(),
+            )
+            .await
+            .expect("filter by app_id");
+        assert_eq!(by_app_id["count"], 1);
+        assert_eq!(
+            by_app_id["miniapps"][0]["bot_username"],
+            "partner_notes_bot"
+        );
+
+        // 4. Non-matching query returns empty list.
+        let none = bridge
+            .execute_im_tool(
+                "webmcp_list_miniapps",
+                &json!({ "query": "no_such_miniapp_xyz" }),
+                caller,
+            )
+            .await
+            .expect("filter with no matches");
+        assert_eq!(none["count"], 0);
+        assert_eq!(none["miniapps"].as_array().map(Vec::len), Some(0));
     }
 }

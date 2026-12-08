@@ -126,6 +126,10 @@ impl Render for BotAttachWebView {
                                 )
                             })
                             .when_some(load_err, |el, err_msg| {
+                                let pip_offline_aid = (!self.fapp_offline_mode
+                                    && self.paired_fapp_installed)
+                                    .then(|| self.paired_fapp_app_id.clone())
+                                    .flatten();
                                 el.child(
                                     div()
                                         .id("miniapp-pip-load-error")
@@ -156,24 +160,63 @@ impl Render for BotAttachWebView {
                                         )
                                         .child(
                                             div()
-                                                .id("miniapp-pip-reload-btn")
-                                                .cursor_pointer()
-                                                .px(px(12.0))
-                                                .py(px(5.0))
-                                                .rounded(px(8.0))
-                                                .bg(rgb(pal.accent))
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xFFFFFF))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.reload_webview();
-                                                        cx.notify();
-                                                    }),
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("miniapp-pip-reload-btn")
+                                                        .cursor_pointer()
+                                                        .px(px(12.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(rgb(pal.accent))
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0xFFFFFF))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.reload_webview();
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(tr_str(lang, "重新加载", "Reload")),
                                                 )
-                                                .child(tr_str(lang, "重新加载", "Reload")),
+                                                .when_some(pip_offline_aid, |row, offline_aid| {
+                                                    row.child(
+                                                        div()
+                                                            .id("miniapp-pip-switch-offline-btn")
+                                                            .cursor_pointer()
+                                                            .px(px(12.0))
+                                                            .py(px(5.0))
+                                                            .rounded(px(8.0))
+                                                            .bg(rgb(0x16A34A))
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0xFFFFFF))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.pending_actions.push_back(
+                                                                        BotWebViewPendingAction::SwitchToOfflineFapp {
+                                                                            app_id: offline_aid.clone(),
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                            .child(tr_str(
+                                                                lang,
+                                                                "切换离线版",
+                                                                "Offline (.fapp)",
+                                                            )),
+                                                    )
+                                                }),
                                         ),
                                 )
                             })
@@ -335,8 +378,27 @@ impl Render for BotAttachWebView {
             } else {
                 None
             };
-            let show_native_loading =
-                !use_headless_fallback && self.is_loading && sheet_load_err.is_none();
+            let initial_native_loading = !self.fapp_offline_mode
+                && self.native_nav_in_flight
+                && !self.native_initial_load_settled
+                && !self.webmcp_page_ready;
+            let show_native_loading = !use_headless_fallback
+                && (self.is_loading || initial_native_loading)
+                && sheet_load_err.is_none();
+            let loading_target_hint = (!self.fapp_offline_mode)
+                .then(|| {
+                    self.url
+                        .trim()
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty() && !s.starts_with("gpui-miniapp://"));
+            let error_switch_offline_id = (!self.fapp_offline_mode && self.paired_fapp_installed)
+                .then(|| self.paired_fapp_app_id.clone())
+                .flatten();
             let show_occlusion_freeze_frame =
                 !use_headless_fallback && !native_visible && !show_native_loading && sheet_load_err.is_none();
             let freeze_frame_img = if show_occlusion_freeze_frame {
@@ -412,18 +474,34 @@ impl Render for BotAttachWebView {
                             .id("miniapp-sheet-loading")
                             .absolute()
                             .inset_0()
+                            .px(px(20.0))
                             .flex()
                             .flex_col()
                             .items_center()
                             .justify_center()
-                            .gap(px(8.0))
-                            .text_size(px(13.0))
-                            .text_color(rgb(pal.text_secondary))
-                            .child(tr_str(
-                                lang,
-                                "正在加载小程序...",
-                                "Loading Mini App...",
-                            )),
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(tr_str(
+                                        lang,
+                                        "正在加载小程序...",
+                                        "Loading Mini App...",
+                                    )),
+                            )
+                            .when_some(loading_target_hint, |col, target_url| {
+                                col.child(
+                                    div()
+                                        .max_w(px(340.0))
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(pal.text_secondary))
+                                        .opacity(0.75)
+                                        .child(target_url),
+                                )
+                            }),
                     )
                 })
                 .when_some(sheet_load_err, |el, err_msg| {
@@ -451,30 +529,71 @@ impl Render for BotAttachWebView {
                             )
                             .child(
                                 div()
+                                    .max_w(px(360.0))
                                     .text_size(px(12.0))
                                     .text_color(rgb(pal.text_secondary))
                                     .child(err_msg),
                             )
                             .child(
                                 div()
-                                    .id("miniapp-sheet-reload-btn")
-                                    .cursor_pointer()
-                                    .px(px(16.0))
-                                    .py(px(7.0))
-                                    .rounded(px(10.0))
-                                    .bg(rgb(pal.accent))
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.reload_webview();
-                                            cx.notify();
-                                        }),
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("miniapp-sheet-reload-btn")
+                                            .cursor_pointer()
+                                            .px(px(16.0))
+                                            .py(px(7.0))
+                                            .rounded(px(10.0))
+                                            .bg(rgb(pal.accent))
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xFFFFFF))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.reload_webview();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(tr_str(lang, "重新加载", "Reload")),
                                     )
-                                    .child(tr_str(lang, "重新加载", "Reload")),
+                                    .when_some(error_switch_offline_id, |row, offline_aid| {
+                                        row.child(
+                                            div()
+                                                .id("miniapp-sheet-error-switch-offline-btn")
+                                                .cursor_pointer()
+                                                .px(px(16.0))
+                                                .py(px(7.0))
+                                                .rounded(px(10.0))
+                                                .bg(rgb(0x16A34A))
+                                                .hover(|s| s.opacity(0.92))
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.pending_actions.push_back(
+                                                            BotWebViewPendingAction::SwitchToOfflineFapp {
+                                                                app_id: offline_aid.clone(),
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(tr_str(
+                                                    lang,
+                                                    "切换离线版 (.fapp)",
+                                                    "Switch to Offline (.fapp)",
+                                                )),
+                                        )
+                                    }),
                             ),
                     )
                 })
@@ -680,6 +799,30 @@ impl Render for BotAttachWebView {
                                         .child(tr_str(lang, "离线 .fapp", "Offline .fapp")),
                                 )
                             })
+                            .when(
+                                !self.fapp_offline_mode
+                                    && self.last_load_error.is_none()
+                                    && (self.is_loading
+                                        || (self.native_nav_in_flight
+                                            && !self.native_initial_load_settled
+                                            && !self.webmcp_page_ready)),
+                                |row| {
+                                    row.child(
+                                        div()
+                                            .id("miniapp-header-loading-pill")
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(pal.composer_bg))
+                                            .border_1()
+                                            .border_color(rgb(pal.border_fg))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(pal.text_secondary))
+                                            .child(tr_str(lang, "加载中…", "Loading…")),
+                                    )
+                                },
+                            )
                             .when(is_embedded && !self.hosted_url_mode, |row| {
                                 row.child(
                                     div()
@@ -1234,10 +1377,17 @@ impl Render for BotAttachWebView {
                     && (!self.bot_username.trim().is_empty()
                         || self.online_fallback_url.is_some()))
                 .then(|| {
+                    let clean_bot = self.bot_username.trim().trim_start_matches('@');
+                    let clean_short = short_name.trim();
+                    let fallback_url = if !clean_bot.is_empty() && !clean_short.is_empty() {
+                        None
+                    } else {
+                        self.online_fallback_url.clone()
+                    };
                     (
                         self.bot_username.clone(),
                         short_name.clone(),
-                        self.online_fallback_url.clone(),
+                        fallback_url,
                     )
                 });
                 let switch_offline_target = (!self.fapp_offline_mode)

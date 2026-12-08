@@ -381,7 +381,32 @@ jobs:
               jq -e '.status == "ready"' >/dev/null
             curl -fsS --max-time 10 https://connect.ombhrum.com/oauth/mcp-client.json |
               jq -e '.client_name == "Fabushi"' >/dev/null
-            echo "Verified public backend version $expected_version and /ready status"
+            miniapp_html="$ssh_dir/flagship-miniapp.html"
+            miniapp_http_code="$(curl -fsS --max-time 15 --retry 3 --retry-delay 2 -H 'Cache-Control: no-cache' -o "$miniapp_html" -w '%{http_code}' "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi")"
+            if [ "$miniapp_http_code" != "200" ]; then
+              echo "::error::Expected HTTP 200 for /miniapps/fabushi_bot/fabushi, got $miniapp_http_code"
+              exit 1
+            fi
+            if ! grep -Fq 'com.fabushi.global-dharma' "$miniapp_html" || ! grep -Fq '/api/v1/fabushi-miniapp/app.wasm' "$miniapp_html"; then
+              echo "::error::/miniapps/fabushi_bot/fabushi did not return expected flagship app HTML"
+              exit 1
+            fi
+            if grep -Fqi '<iframe src="http://' "$miniapp_html" || grep -Eiq "<iframe[^>]*src=[\"']http://" "$miniapp_html"; then
+              echo "::error::/miniapps/fabushi_bot/fabushi returned a cleartext HTTP iframe (mixed content regression)"
+              exit 1
+            fi
+            miniapp_wasm="$ssh_dir/flagship-app.wasm"
+            wasm_http_code="$(curl -fsS --max-time 20 --retry 3 --retry-delay 2 -H 'Cache-Control: no-cache' -o "$miniapp_wasm" -w '%{http_code}' "https://connect.ombhrum.com/api/v1/fabushi-miniapp/app.wasm")"
+            if [ "$wasm_http_code" != "200" ] || [ ! -s "$miniapp_wasm" ]; then
+              echo "::error::Expected non-empty HTTP 200 for /api/v1/fabushi-miniapp/app.wasm, got $wasm_http_code"
+              exit 1
+            fi
+            wasm_magic="$(head -c 4 "$miniapp_wasm" | od -An -tx1 | tr -d ' \n')"
+            if [ "$wasm_magic" != "0061736d" ]; then
+              echo "::error::/api/v1/fabushi-miniapp/app.wasm did not start with WASM magic header (got $wasm_magic)"
+              exit 1
+            fi
+            echo "Verified public backend version $expected_version, /ready status, flagship Mini App HTML, and app.wasm"
           fi
 
       - name: Configure SSH Credentials from GitHub Secrets

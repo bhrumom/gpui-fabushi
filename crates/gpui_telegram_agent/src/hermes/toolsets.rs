@@ -2849,8 +2849,8 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "launch_miniapp",
             ToolsetId::PlatformIm,
-            "Launch a MiniApp session, open it live in the user's desktop window when connected (online or installed offline .fapp), and retrieve its live WebMCP tools, state & AgentManifest.",
-            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID."}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}}),
+            "Launch a MiniApp session, open it live in the user's desktop window when connected (online or installed offline .fapp), and retrieve its live WebMCP tools, state & AgentManifest. Pass `offline: true` or `mode: \"offline\"` (or an installed `.fapp` `app_id` like `com.fabushi.global-dharma`) to open or switch directly to the local offline `fabushi-app://` `.fapp` version.",
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, `fabushi-app://<app_id>`, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID. Passing a reverse-DNS `.fapp` app_id opens the offline `.fapp` version unless `mode: \"online\"` is explicitly set."}, "offline": {"type": "boolean", "description": "Set `offline: true` (or `mode: \"offline\"`) to open or switch to the local offline `fabushi-app://` `.fapp` version; set `false` to prefer the online web version."}, "mode": {"type": "string", "enum": ["auto", "offline", "online"], "description": "Launch runtime mode: `\"offline\"` opens/switches to the local offline `fabushi-app://` `.fapp` version, `\"online\"` forces the hosted web version, `\"auto\"` uses default routing."}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2865,24 +2865,24 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "webmcp_list_miniapps",
             ToolsetId::PlatformIm,
-            "List available or published Mini Apps across the platform (not limited to the current bot) with bot_username, short_name, title, and web_url.",
-            json!({"type": "object", "properties": {"query": {"type": "string", "description": "Optional search keyword to filter Mini Apps."}}}),
+            "List available or published Mini Apps across the platform (not limited to the current bot) with app_id, fapp_app_id, bot_username, short_name, title, web_url, offline_available, and offline_uri.",
+            json!({"type": "object", "properties": {"query": {"type": "string", "description": "Optional search keyword to filter Mini Apps (matches title, short_name, bot_username, app_id, or fapp_app_id)."}}}),
             ToolRiskLevel::Low,
             false,
         ),
         HermesToolSpec::new(
             "webmcp_discover",
             ToolsetId::PlatformIm,
-            "Open or attach any online or installed offline .fapp Mini App in the user's real-time floating window, discover all live WebMCP tools (navigator.modelContext + universal page controls including page_upload_file), and read its current live state.",
-            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID."}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}}),
+            "Open or attach any online or installed offline .fapp Mini App in the user's real-time floating window, discover all live WebMCP tools (navigator.modelContext + universal page controls including page_upload_file), and read its current live state. Pass `offline: true` or `mode: \"offline\"` (or an installed `.fapp` `app_id` like `com.fabushi.global-dharma`) to target/switch to the local offline `fabushi-app://` `.fapp` version.",
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, `fabushi-app://<app_id>`, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID."}, "offline": {"type": "boolean", "description": "Set `offline: true` (or `mode: \"offline\"`) to open/switch to or discover tools on the local offline `fabushi-app://` `.fapp` version."}, "mode": {"type": "string", "enum": ["auto", "offline", "online"], "description": "Runtime mode: `\"offline\"` targets/switches to the local offline `fabushi-app://` `.fapp` version, `\"online\"` targets the hosted web version, `\"auto\"` uses default routing."}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}}),
             ToolRiskLevel::Low,
             false,
         ),
         HermesToolSpec::new(
             "webmcp_call_tool",
             ToolsetId::PlatformIm,
-            "Execute a WebMCP tool in real time on an online or installed offline .fapp Mini App (live floating WebView or server fallback), returning verified execution output and live state. Supports direct local/generated file sending without OS File Picker restrictions: pass `file_path` or `file_name` + `file_text`/`file_base64` inside `arguments`, or invoke the universal `page_upload_file` tool. Target offline .fapp Mini Apps by `app_id`, `short_name`, or slug.",
-            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID."}, "tool_name": {"type": "string", "description": "WebMCP tool name to invoke (declared domain tool such as `fabushi_send_dharma`, or universal DOM builtin such as `get_state`, `page_inspect`, `page_click`, `page_fill`, `page_upload_file`)."}, "arguments": {"type": "object", "description": "Tool arguments object. For file-capable tools or `page_upload_file`, pass `file_path` (host resolves securely without exposing raw paths to JS) or `file_name` + `file_text`/`file_base64` (optional `file_mime_type` or `files` array)."}, "status_message": {"type": "string", "description": "Short Chinese/user-language progress status displayed in the Mini App floating window."}, "chat_id": {"type": "integer"}}, "required": ["tool_name"]}),
+            "Execute a WebMCP tool in real time on an online or installed offline .fapp Mini App (live floating WebView, local Headless WASM, or server fallback), returning verified execution output and live state. Supports direct local/generated file sending without OS File Picker restrictions: pass `file_path` or `file_name` + `file_text`/`file_base64` inside `arguments`, or invoke the universal `page_upload_file` tool. Pass `offline: true` or `mode: \"offline\"` (or an installed `.fapp` `app_id` like `com.fabushi.global-dharma`) to run against or switch to the local offline `fabushi-app://` `.fapp` version.",
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name, .fapp slug, `fabushi-app://<app_id>`, or .fapp app_id; defaults to the bot's primary Mini App."}, "app_id": {"type": "string", "description": "Optional installed offline .fapp reverse-DNS app_id (e.g. `com.fabushi.global-dharma`) or Mini App ID."}, "offline": {"type": "boolean", "description": "Set `offline: true` (or `mode: \"offline\"`) to execute on or switch to the local offline `fabushi-app://` `.fapp` version."}, "mode": {"type": "string", "enum": ["auto", "offline", "online"], "description": "Runtime mode: `\"offline\"` executes on/switches to the local offline `fabushi-app://` `.fapp` version, `\"online\"` targets the hosted web version, `\"auto\"` uses default routing."}, "tool_name": {"type": "string", "description": "WebMCP tool name to invoke (declared domain tool such as `fabushi_send_dharma`, or universal DOM builtin such as `get_state`, `page_inspect`, `page_click`, `page_fill`, `page_upload_file`)."}, "arguments": {"type": "object", "description": "Tool arguments object. For file-capable tools or `page_upload_file`, pass `file_path` (host resolves securely without exposing raw paths to JS) or `file_name` + `file_text`/`file_base64` (optional `file_mime_type` or `files` array)."}, "status_message": {"type": "string", "description": "Short Chinese/user-language progress status displayed in the Mini App floating window."}, "chat_id": {"type": "integer"}}, "required": ["tool_name"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -5255,7 +5255,8 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
                 );
             }
         }
-        "webmcp_discover"
+        "launch_miniapp"
+        | "webmcp_discover"
         | "webmcp_call_tool"
         | "webmcp_read_resource"
         | "miniapp_request_takeover" => {
@@ -5270,6 +5271,27 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
                 if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
                     if !val.as_str().is_some_and(|s| !s.trim().is_empty()) {
                         return Err(format!("{spec_name} '{key}' must be a non-empty string"));
+                    }
+                }
+            }
+            if matches!(
+                spec_name,
+                "launch_miniapp" | "webmcp_discover" | "webmcp_call_tool"
+            ) {
+                if let Some(offline_val) = obj.get("offline").filter(|v| !v.is_null()) {
+                    if !offline_val.is_boolean() {
+                        return Err(format!("{spec_name} 'offline' must be a boolean"));
+                    }
+                }
+                if let Some(mode_val) = obj.get("mode").filter(|v| !v.is_null()) {
+                    let valid_mode = mode_val
+                        .as_str()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .is_some_and(|m| matches!(m.as_str(), "auto" | "offline" | "online"));
+                    if !valid_mode {
+                        return Err(format!(
+                            "{spec_name} 'mode' must be one of 'auto', 'offline', or 'online'"
+                        ));
                     }
                 }
             }
@@ -6511,5 +6533,72 @@ mod tests {
         assert_ne!(fp1, fp2);
         reg.enable(ToolsetId::Kanban);
         assert_eq!(reg.fingerprint(), fp1);
+    }
+
+    #[test]
+    fn test_miniapp_tools_expose_and_validate_offline_and_mode_args() {
+        for tool_name in ["launch_miniapp", "webmcp_discover", "webmcp_call_tool"] {
+            let spec = find_tool_spec_ref(tool_name).expect("miniapp tool spec exists");
+            let props = spec
+                .parameters_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .expect("properties object");
+            assert_eq!(
+                props.get("offline").and_then(|v| v.get("type")).and_then(Value::as_str),
+                Some("boolean"),
+                "{tool_name} must expose boolean 'offline'"
+            );
+            let mode_enum: Vec<&str> = props
+                .get("mode")
+                .and_then(|v| v.get("enum"))
+                .and_then(Value::as_array)
+                .expect("mode enum array")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(mode_enum, vec!["auto", "offline", "online"]);
+        }
+
+        // Valid invocations
+        assert!(
+            validate_platform_im_args(
+                "launch_miniapp",
+                &json!({ "app_id": "com.fabushi.global-dharma", "offline": true, "mode": "offline" })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_platform_im_args(
+                "webmcp_discover",
+                &json!({ "bot_username": "fabushi_bot", "mode": "online", "offline": false })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_platform_im_args(
+                "webmcp_call_tool",
+                &json!({ "tool_name": "fabushi_get_status", "mode": "auto", "offline": true })
+            )
+            .is_ok()
+        );
+
+        // Invalid offline / mode values rejected
+        assert!(
+            validate_platform_im_args("launch_miniapp", &json!({ "offline": "yes" })).is_err()
+        );
+        assert!(
+            validate_platform_im_args("launch_miniapp", &json!({ "mode": "hybrid" })).is_err()
+        );
+        assert!(
+            validate_platform_im_args("webmcp_discover", &json!({ "mode": "invalid" })).is_err()
+        );
+        assert!(
+            validate_platform_im_args(
+                "webmcp_call_tool",
+                &json!({ "tool_name": "get_state", "mode": "desktop" })
+            )
+            .is_err()
+        );
     }
 }

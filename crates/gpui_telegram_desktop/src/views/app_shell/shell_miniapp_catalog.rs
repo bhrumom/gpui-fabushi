@@ -68,6 +68,146 @@ pub(crate) fn is_server_webmcp_fapp_authorized_for_chat(
     }
 }
 
+/// Companion-aware extension of [`is_server_webmcp_fapp_authorized_for_chat`]: authorizes the
+/// verified official flagship `.fapp` for BOTH `OFFICIAL_DEFAULT_BOT_USER_ID` (`777_000`) AND
+/// `@fabushi_bot`'s server-assigned companion `bot_user_id`, while preserving fail-closed
+/// drag-to-share isolation for every third-party / custom bot.
+pub(crate) fn is_server_webmcp_fapp_authorized_for_chat_with_companion(
+    chat_id: Option<u64>,
+    caller_peer_bot_id: Option<u64>,
+    target_owner_bot_id: Option<u64>,
+    companion_bot_id: Option<u64>,
+    is_floated_in_chat: bool,
+) -> bool {
+    if is_server_webmcp_fapp_authorized_for_chat(
+        chat_id,
+        caller_peer_bot_id,
+        target_owner_bot_id,
+        is_floated_in_chat,
+    ) {
+        return true;
+    }
+    if let (Some(_cid), Some(peer_uid), Some(comp_uid)) = (
+        chat_id,
+        caller_peer_bot_id.filter(|&id| id > 0),
+        companion_bot_id.filter(|&id| id > 0),
+    ) {
+        return peer_uid == comp_uid;
+    }
+    false
+}
+
+/// Strips canonical `/miniapps/{bot}/{short}` wrapper URLs (without custom subpath overrides)
+/// and the deprecated placeholder `https://dharma.fabushi.app` so `/launch` uses the server's
+/// authoritative registered `web_url` instead of overwriting it with a broken wrapper.
+pub(crate) fn sanitize_non_wrapper_webapp_custom_url(
+    raw_uri: &str,
+    bot_username: &str,
+    short_name: &str,
+) -> Option<String> {
+    let custom = sanitize_webapp_custom_url(raw_uri)?;
+    let lower = custom.trim().to_ascii_lowercase();
+    if lower.starts_with("https://dharma.fabushi.app")
+        || lower.starts_with("http://dharma.fabushi.app")
+    {
+        return None;
+    }
+    let clean_bot = bot_username.trim().trim_start_matches('@');
+    let clean_short = short_name.trim();
+    if !clean_bot.is_empty() && !clean_short.is_empty() {
+        let canonical_suffix = format!(
+            "/miniapps/{}/{}",
+            clean_bot.to_ascii_lowercase(),
+            clean_short.to_ascii_lowercase()
+        );
+        let path_only = if let Some((_, rest)) = lower.split_once("://") {
+            rest.find('/').map(|idx| &rest[idx..]).unwrap_or("")
+        } else {
+            lower.as_str()
+        };
+        let path_no_qf = path_only
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(path_only)
+            .trim_end_matches('/');
+        if path_no_qf == canonical_suffix {
+            return None;
+        }
+    }
+    Some(custom)
+}
+
+/// Resolves `(want_offline, explicit_offline_requested, want_online)` from a WebMCP command's
+/// routing wire contract.
+///
+/// Checks `cmd_args["explicit_offline"]` first (falling back to the legacy heuristic
+/// `offline == true || (mode_offline && !explicit_app_id) || is_fabushi_app_uri(...) || sp_offline`)
+/// so passing BOTH `app_id` AND `offline: true` / `mode: "offline"` for an uninstalled `.fapp`
+/// fails fast cleanly instead of falling back online.
+pub(crate) fn resolve_webmcp_launch_mode_flags(
+    cmd_args: &serde_json::Value,
+    short_name: &str,
+    cmd_app_id: Option<&str>,
+    start_param: Option<&str>,
+) -> (bool, bool, bool) {
+    let prefer_offline_flag = cmd_args
+        .get("prefer_offline")
+        .and_then(serde_json::Value::as_bool);
+    let explicit_offline_flag = cmd_args
+        .get("explicit_offline")
+        .and_then(serde_json::Value::as_bool);
+    let offline_flag = cmd_args
+        .get("offline")
+        .and_then(serde_json::Value::as_bool);
+    let explicit_app_id_flag = cmd_args
+        .get("explicit_app_id")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let launch_mode_str = cmd_args
+        .get("launch_mode")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim);
+    let mode_offline = launch_mode_str.is_some_and(|m| {
+        m.eq_ignore_ascii_case("offline")
+            || m.eq_ignore_ascii_case("offline_fapp")
+            || m.eq_ignore_ascii_case("fapp")
+    });
+    let mode_online = launch_mode_str.is_some_and(|m| {
+        m.eq_ignore_ascii_case("online")
+            || m.eq_ignore_ascii_case("online_web")
+            || m.eq_ignore_ascii_case("web")
+    });
+    let sp_offline = start_param.is_some_and(
+        crate::views::app_shell::local_miniapp_bridge::start_param_requests_offline,
+    );
+    let short_is_fapp_uri = is_fabushi_app_uri(short_name);
+    let app_id_is_fapp_uri = cmd_app_id.is_some_and(is_fabushi_app_uri);
+    let want_online = mode_online || offline_flag == Some(false);
+    let explicit_offline_requested = !want_online
+        && match explicit_offline_flag {
+            Some(v) => {
+                v || offline_flag == Some(true)
+                    || short_is_fapp_uri
+                    || app_id_is_fapp_uri
+                    || sp_offline
+            }
+            None => {
+                offline_flag == Some(true)
+                    || (mode_offline && !explicit_app_id_flag)
+                    || (prefer_offline_flag == Some(true) && !explicit_app_id_flag)
+                    || short_is_fapp_uri
+                    || app_id_is_fapp_uri
+                    || sp_offline
+            }
+        };
+    let want_offline = !want_online
+        && (explicit_offline_requested
+            || prefer_offline_flag == Some(true)
+            || mode_offline
+            || explicit_app_id_flag);
+    (want_offline, explicit_offline_requested, want_online)
+}
+
 fn preserve_cached_miniapp_capabilities(incoming: &mut [MiniAppEntry], existing: &[MiniAppEntry]) {
     if existing.is_empty() || incoming.is_empty() {
         return;
@@ -1506,7 +1646,9 @@ impl AppShell {
         if bot_un.is_empty() || short.is_empty() {
             return;
         }
-        let clean_custom_url = custom_url.as_deref().and_then(sanitize_webapp_custom_url);
+        let clean_custom_url = custom_url
+            .as_deref()
+            .and_then(|u| sanitize_non_wrapper_webapp_custom_url(u, &bot_un, &short));
         if self.try_restore_running_miniapp(
             &bot_un,
             &short,
@@ -1810,10 +1952,61 @@ impl AppShell {
         self.sync_local_miniapp_bridge_snapshot(cx);
     }
 
+    /// Resolves the real server-assigned `bot_user_id` of the official companion `@fabushi_bot`
+    /// when it differs from `OFFICIAL_DEFAULT_BOT_USER_ID` (`777_000`).
+    pub(crate) fn resolve_flagship_companion_bot_id(&self) -> Option<u64> {
+        let default_id = gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
+        self.miniapps
+            .catalog_miniapps
+            .iter()
+            .chain(self.miniapps.installed_miniapps.iter())
+            .find(|e| {
+                e.bot_user_id > 0
+                    && e.bot_user_id != default_id
+                    && e.bot_username
+                        .trim()
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case("fabushi_bot")
+            })
+            .map(|e| e.bot_user_id as u64)
+            .or_else(|| {
+                self.miniapps
+                    .fabushi_bots
+                    .iter()
+                    .find(|fb| {
+                        fb.bot_user_id > 0
+                            && fb.bot_user_id != default_id
+                            && fb
+                                .username
+                                .trim()
+                                .trim_start_matches('@')
+                                .eq_ignore_ascii_case("fabushi_bot")
+                    })
+                    .map(|fb| fb.bot_user_id as u64)
+            })
+            .or_else(|| {
+                self.miniapps
+                    .attach_menu_bots
+                    .iter()
+                    .chain(self.miniapps.my_bots.iter())
+                    .find(|b| {
+                        b.bot_user_id > 0
+                            && b.bot_user_id != default_id
+                            && b.username
+                                .trim()
+                                .trim_start_matches('@')
+                                .eq_ignore_ascii_case("fabushi_bot")
+                    })
+                    .map(|b| b.bot_user_id as u64)
+            })
+    }
+
     /// Publishes the latest cached Mini Apps, live state summaries, observed origins, open overlay
     /// keys, and installed/active offline `.fapp` IDs into `self.miniapps.local_bridge_state` for
     /// in-process Local Fabushi Bots.
     pub fn sync_local_miniapp_bridge_snapshot(&self, cx: &gpui::App) {
+        let default_bot_id = gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
+        let flagship_companion_id = self.resolve_flagship_companion_bot_id().map(|id| id as i64);
         let mut merged: Vec<MiniAppEntry> = Vec::new();
         let mut by_key: HashMap<String, usize> = HashMap::new();
         for entry in self
@@ -1826,6 +2019,13 @@ impl AppShell {
             let key = miniapp_cache_key(&entry.bot_username, &entry.short_name);
             if let Some(&idx) = by_key.get(&key) {
                 let dst = &mut merged[idx];
+                if entry.bot_user_id > 0
+                    && (dst.bot_user_id <= 0
+                        || (dst.bot_user_id == default_bot_id
+                            && entry.bot_user_id != default_bot_id))
+                {
+                    dst.bot_user_id = entry.bot_user_id;
+                }
                 if dst.capability_manifest.is_none() && entry.capability_manifest.is_some() {
                     dst.capability_manifest = entry.capability_manifest.clone();
                 }
@@ -1850,6 +2050,21 @@ impl AppShell {
             } else {
                 by_key.insert(key, merged.len());
                 merged.push(entry.clone());
+            }
+        }
+        if let Some(comp_id) = flagship_companion_id {
+            for entry in &mut merged {
+                let is_flagship = entry.app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID
+                    || (entry
+                        .bot_username
+                        .trim()
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case("fabushi_bot")
+                        && (entry.short_name.trim().eq_ignore_ascii_case("fabushi")
+                            || entry.short_name.trim().eq_ignore_ascii_case("global-dharma")));
+                if is_flagship && (entry.bot_user_id <= 0 || entry.bot_user_id == default_bot_id) {
+                    entry.bot_user_id = comp_id;
+                }
             }
         }
         let extract_tab_meta = |tab: &SidePanelMiniAppTab| -> Option<(String, Option<String>)> {
@@ -2191,8 +2406,11 @@ impl AppShell {
         bot_username: &str,
         short_name: &str,
     ) -> Option<(String, bool)> {
-        let bot_un = bot_username.trim().trim_start_matches('@');
-        let short = short_name.trim();
+        let bot_un = crate::views::app_shell::local_miniapp_bridge::strip_fabushi_app_uri_prefix(
+            bot_username.trim().trim_start_matches('@'),
+        );
+        let short =
+            crate::views::app_shell::local_miniapp_bridge::strip_fabushi_app_uri_prefix(short_name);
         if bot_un.is_empty() && short.is_empty() {
             return None;
         }
@@ -2304,21 +2522,41 @@ impl AppShell {
         // closed immediately so they neither mutate SQLite headlessly nor pop open a WebView.
         let preferred_chat = (cmd.chat_id > 0).then_some(cmd.chat_id as u64);
         let caller_peer_bot_id = preferred_chat.and_then(|cid| self.resolve_chat_peer_bot_id(cid));
-        let target_owner_bot_id: Option<u64> =
-            if crate::components::bots::fapp_host::is_official_flagship_record(&rec) {
-                Some(gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID as u64)
-            } else {
-                self.miniapps
-                    .installed_miniapps
-                    .iter()
-                    .chain(self.miniapps.catalog_miniapps.iter())
-                    .find(|e| {
-                        e.bot_user_id > 0
-                            && (e.app_id.eq_ignore_ascii_case(&fapp_id)
-                                || fapp_record_matches_miniapp(&rec, &e.bot_username, &e.short_name))
-                    })
-                    .map(|e| e.bot_user_id as u64)
-            };
+        let is_official_flagship =
+            crate::components::bots::fapp_host::is_official_flagship_record(&rec);
+        let target_owner_bot_id: Option<u64> = if is_official_flagship {
+            Some(gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID as u64)
+        } else {
+            self.miniapps
+                .installed_miniapps
+                .iter()
+                .chain(self.miniapps.catalog_miniapps.iter())
+                .find(|e| {
+                    e.bot_user_id > 0
+                        && (e.app_id.eq_ignore_ascii_case(&fapp_id)
+                            || fapp_record_matches_miniapp(&rec, &e.bot_username, &e.short_name))
+                })
+                .map(|e| e.bot_user_id as u64)
+        };
+        let flagship_companion_bot_id: Option<u64> = if is_official_flagship {
+            self.resolve_flagship_companion_bot_id().or_else(|| {
+                preferred_chat.and_then(|cid| {
+                    let rc = self.session_sync.rich_chats_by_id.get(&cid)?;
+                    let uname = rc
+                        .peer_username
+                        .as_deref()
+                        .or(rc.username.as_deref())
+                        .map(|u| u.trim().trim_start_matches('@'))?;
+                    if uname.eq_ignore_ascii_case("fabushi_bot") {
+                        rc.peer_user_id.filter(|&id| id > 0)
+                    } else {
+                        None
+                    }
+                })
+            })
+        } else {
+            None
+        };
         let is_floated_in_chat = preferred_chat.is_some_and(|cid| {
             let floated_window = self
                 .floating_tabs
@@ -2351,10 +2589,11 @@ impl AppShell {
                 .is_some_and(|set| set.contains(&cmd_key) || set.contains(&rec_key))
         });
 
-        if !is_server_webmcp_fapp_authorized_for_chat(
+        if !is_server_webmcp_fapp_authorized_for_chat_with_companion(
             preferred_chat,
             caller_peer_bot_id,
             target_owner_bot_id,
+            flagship_companion_bot_id,
             is_floated_in_chat,
         ) {
             let _ = self.client.send_webmcp_result(MiniAppWebMcpResponse {
@@ -2370,6 +2609,17 @@ impl AppShell {
             return true;
         }
 
+        let (_want_offline, explicit_offline, explicit_online) = resolve_webmcp_launch_mode_flags(
+            &cmd.arguments,
+            &cmd.short_name,
+            cmd.app_id.as_deref(),
+            cmd.arguments
+                .get("start_param")
+                .and_then(serde_json::Value::as_str),
+        );
+        if explicit_online {
+            return false;
+        }
         if cmd
             .arguments
             .get("open_in_ui")
@@ -2378,14 +2628,16 @@ impl AppShell {
         {
             return false;
         }
-        if let Some(ov) = self.find_miniapp_entity_for_target(
-            preferred_chat,
-            &cmd.bot_username,
-            &cmd.short_name,
-            cx,
-        ) {
-            if !ov.read(cx).fapp_offline_mode {
-                return false;
+        if !explicit_offline {
+            if let Some(ov) = self.find_miniapp_entity_for_target(
+                preferred_chat,
+                &cmd.bot_username,
+                &cmd.short_name,
+                cx,
+            ) {
+                if !ov.read(cx).fapp_offline_mode {
+                    return false;
+                }
             }
         }
 
@@ -2441,11 +2693,15 @@ impl AppShell {
             if manifest_requires_webmcp || !host.can_invoke_headless_wasm(&fapp_id, tool_name) {
                 return false;
             }
+            let mut wasm_args = cmd_owned.arguments.clone();
+            crate::views::app_shell::local_miniapp_bridge::strip_webmcp_routing_meta_keys(
+                &mut wasm_args,
+            );
             fabushi_harness::apps::HeadlessWasmToolRequest {
                 app_id: fapp_id.clone(),
                 op: fabushi_harness::apps::HeadlessWasmOp::AiTool,
                 tool_name: tool_name.to_string(),
-                args: cmd_owned.arguments.clone(),
+                args: wasm_args,
                 staged_files: Vec::new(),
                 limits: None,
             }
@@ -2579,9 +2835,35 @@ impl AppShell {
         true
     }
 
+    fn fail_pending_webmcp_commands_all(
+        &mut self,
+        cmds: &[gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand],
+        error: &str,
+    ) {
+        for cmd in cmds {
+            if let Some(waiter) = self.miniapps.local_webmcp_waiters.remove(&cmd.request_id) {
+                let _ = waiter.send(MiniAppWebMcpResponse {
+                    request_id: cmd.request_id.clone(),
+                    ok: false,
+                    error: Some(error.to_string()),
+                    control_mode: MiniAppControlMode::Idle,
+                    ..Default::default()
+                });
+            } else if self.is_authenticated {
+                let _ = self.client.send_webmcp_result(MiniAppWebMcpResponse {
+                    request_id: cmd.request_id.clone(),
+                    ok: false,
+                    error: Some(error.to_string()),
+                    control_mode: MiniAppControlMode::Idle,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
     pub fn launch_miniapp_for_webmcp(
         &mut self,
-        cmd: gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand,
+        mut cmd: gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand,
         cx: &mut Context<Self>,
     ) {
         let want_takeover = cmd.operation == "request_takeover";
@@ -2628,10 +2910,13 @@ impl AppShell {
 
         self.ensure_active_side_panel_chat_bound(cx);
         let preferred_chat = (cmd.chat_id > 0).then_some(cmd.chat_id as u64);
-        let cmd_app_id = cmd
+        let raw_cmd_app_id = cmd
             .app_id
             .as_deref()
             .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cmd_app_id = raw_cmd_app_id
+            .map(crate::views::app_shell::local_miniapp_bridge::strip_fabushi_app_uri_prefix)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let start_param = cmd
@@ -2641,6 +2926,30 @@ impl AppShell {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+
+        // Parse the shared offline/online launch routing wire contract BEFORE matching an open tab
+        // so an already-open online tab never hijacks an explicit request to open/switch offline.
+        let (want_offline, explicit_offline_requested, want_online) =
+            resolve_webmcp_launch_mode_flags(
+                &cmd.arguments,
+                &cmd.short_name,
+                raw_cmd_app_id,
+                start_param.as_deref(),
+            );
+        if cmd.operation == "call_tool" {
+            crate::views::app_shell::local_miniapp_bridge::strip_webmcp_routing_meta_keys(
+                &mut cmd.arguments,
+            );
+        }
+
+        let installed_fapp = self
+            .resolve_installed_fapp_for_webmcp(&cmd.bot_username, &cmd.short_name)
+            .or_else(|| {
+                cmd_app_id
+                    .as_deref()
+                    .and_then(|aid| self.resolve_installed_fapp_for_webmcp(aid, aid))
+            });
+
         let matched_ov = self.find_miniapp_entity_for_target_with_app_id(
             preferred_chat,
             &cmd.bot_username,
@@ -2651,7 +2960,13 @@ impl AppShell {
         );
 
         if let Some(ov) = matched_ov {
-            let (has_ctx, is_loading, current_start_param, can_reload_for_start_param) = {
+            let (
+                has_ctx,
+                is_loading,
+                current_start_param,
+                can_reload_for_start_param,
+                is_currently_offline,
+            ) = {
                 let w = ov.read(cx);
                 let has_ctx = w.active_bot.is_some()
                     || w.launch_context.is_some()
@@ -2666,8 +2981,73 @@ impl AppShell {
                 let can_reload_sp = !w.fapp_offline_mode
                     && !w.hosted_url_mode
                     && !w.has_active_background_work();
-                (has_ctx, w.is_loading, cur_sp, can_reload_sp)
+                (
+                    has_ctx,
+                    w.is_loading,
+                    cur_sp,
+                    can_reload_sp,
+                    w.fapp_offline_mode,
+                )
             };
+
+            // If caller requested OFFLINE mode while the matching tab is currently ONLINE,
+            // transition that existing tab in-place to the verified offline `.fapp` instead of
+            // reusing the online WebView.
+            if want_offline && !is_currently_offline {
+                if let Some((ref fapp_id, _)) = installed_fapp {
+                    let bot_un = cmd.bot_username.clone();
+                    let short = cmd.short_name.clone();
+                    self.miniapps.pending_webmcp_commands.push_back(cmd);
+                    if self.launch_installed_fapp_offline_for_chat(
+                        fapp_id,
+                        preferred_chat,
+                        false,
+                        cx,
+                    ) {
+                        return;
+                    }
+                    let dropped = self.take_matching_pending_webmcp_commands_for_fapp(
+                        &bot_un, &short, fapp_id, &short,
+                    );
+                    self.fail_pending_webmcp_commands_all(
+                        &dropped,
+                        &format!("无法切换至离线小程序 {fapp_id}"),
+                    );
+                    cx.notify();
+                    return;
+                } else if explicit_offline_requested {
+                    self.fail_pending_webmcp_commands_all(
+                        &[cmd],
+                        "该小程序尚未安装本地离线版 (.fapp)，无法以离线模式打开",
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+
+            // Symmetrically, if caller explicitly requested ONLINE mode while the tab is offline,
+            // switch the existing tab in-place to online mode.
+            if want_online && is_currently_offline {
+                let bot_un = cmd.bot_username.clone();
+                let short = cmd.short_name.clone();
+                if !bot_un.trim().trim_start_matches('@').is_empty() && !short.trim().is_empty() {
+                    self.miniapps.pending_webmcp_commands.push_back(cmd);
+                    self.launch_miniapp_with_url_inner(
+                        &bot_un,
+                        &short,
+                        preferred_chat,
+                        MiniAppLaunchMode::CompactSheet,
+                        start_param,
+                        None,
+                        true,
+                        true,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+
             let target_eid = ov.entity_id();
             let active_chat_id = resolve_active_target_chat_id(
                 self.stage.read(cx).active_chat_id,
@@ -2801,15 +3181,9 @@ impl AppShell {
         let src_chat = (cmd.chat_id > 0).then_some(cmd.chat_id as u64);
         self.miniapps.pending_webmcp_commands.push_back(cmd);
 
-        let installed_fapp = self
-            .resolve_installed_fapp_for_webmcp(&bot_un, &short)
-            .or_else(|| {
-                cmd_app_id
-                    .as_deref()
-                    .and_then(|aid| self.resolve_installed_fapp_for_webmcp(aid, aid))
-            });
         if let Some((fapp_id, is_offline_only)) = installed_fapp {
-            let explicit_fapp_target = short.trim().eq_ignore_ascii_case(&fapp_id)
+            let explicit_fapp_target = want_offline
+                || short.trim().eq_ignore_ascii_case(&fapp_id)
                 || bot_un
                     .trim()
                     .trim_start_matches('@')
@@ -2825,15 +3199,17 @@ impl AppShell {
                 .as_ref()
                 .is_some_and(|h| h.is_offline_mode());
             let no_server_session = !self.is_authenticated || self.capture_client_fence().is_none();
-            if is_offline_only || explicit_fapp_target || host_offline || no_server_session {
+            if !want_online
+                && (is_offline_only || explicit_fapp_target || host_offline || no_server_session)
+            {
                 if self.launch_installed_fapp_offline_for_chat(&fapp_id, src_chat, false, cx) {
                     return;
                 }
-                if is_offline_only || no_server_session {
+                if is_offline_only || no_server_session || explicit_offline_requested {
                     let dropped = self.take_matching_pending_webmcp_commands_for_fapp(
                         &bot_un, &short, &fapp_id, &short,
                     );
-                    self.fail_local_webmcp_waiters_for_commands(
+                    self.fail_pending_webmcp_commands_all(
                         &dropped,
                         &format!("无法启动离线小程序 {fapp_id}"),
                     );
@@ -2841,13 +3217,25 @@ impl AppShell {
                     return;
                 }
             }
+        } else if explicit_offline_requested {
+            let dropped = self.take_matching_pending_webmcp_commands_with_app_id(
+                &bot_un,
+                &short,
+                cmd_app_id.as_deref(),
+            );
+            self.fail_pending_webmcp_commands_all(
+                &dropped,
+                "未找到本地已安装的离线版 .fapp 小程序，无法以离线模式打开",
+            );
+            cx.notify();
+            return;
         } else if !self.is_authenticated || self.capture_client_fence().is_none() {
             let dropped = self.take_matching_pending_webmcp_commands_with_app_id(
                 &bot_un,
                 &short,
                 cmd_app_id.as_deref(),
             );
-            self.fail_local_webmcp_waiters_for_commands(
+            self.fail_pending_webmcp_commands_all(
                 &dropped,
                 "离线模式下未找到对应的已安装 .fapp 小程序",
             );
@@ -2859,7 +3247,7 @@ impl AppShell {
                 &short,
                 cmd_app_id.as_deref(),
             );
-            self.fail_local_webmcp_waiters_for_commands(
+            self.fail_pending_webmcp_commands_all(
                 &dropped,
                 &format!(
                     "未找到本地已安装的 .fapp 小程序「{}」，且缺少在线 bot_username/short_name",
@@ -3319,7 +3707,9 @@ impl AppShell {
             && source_chat_id.is_some()
             && captured_active_chat.is_some()
             && source_chat_id != captured_active_chat;
-        let clean_custom_url = custom_url.as_deref().and_then(sanitize_webapp_custom_url);
+        let clean_custom_url = custom_url
+            .as_deref()
+            .and_then(|u| sanitize_non_wrapper_webapp_custom_url(u, &bot_un, &short));
         if !force_reload
             && !start_minimized
             && self.try_restore_running_miniapp(
@@ -3845,8 +4235,8 @@ impl AppShell {
         if self.try_handle_or_swallow_apple_deep_link(raw_uri, false, cx) {
             return true;
         }
-        let custom_url = sanitize_webapp_custom_url(raw_uri);
         if let Some((bot_un, short_name, start_param)) = parse_miniapp_uri(raw_uri) {
+            let custom_url = sanitize_non_wrapper_webapp_custom_url(raw_uri, &bot_un, &short_name);
             self.dispatch_miniapp_launch_target(
                 &bot_un,
                 &short_name,
@@ -3858,6 +4248,7 @@ impl AppShell {
             );
             return true;
         }
+        let custom_url = sanitize_non_wrapper_webapp_custom_url(raw_uri, "", "");
         let Some(valid_url) = custom_url else {
             return self.launch_miniapp_from_uri(raw_uri, source_chat_id, launch_mode, cx);
         };
@@ -3996,7 +4387,7 @@ impl AppShell {
             return true;
         }
         if let Some((bot_un, short_name, start_param)) = parse_miniapp_uri(raw_uri) {
-            let custom_url = sanitize_webapp_custom_url(raw_uri);
+            let custom_url = sanitize_non_wrapper_webapp_custom_url(raw_uri, &bot_un, &short_name);
             self.dispatch_miniapp_launch_target(
                 &bot_un,
                 &short_name,
@@ -4059,9 +4450,9 @@ impl AppShell {
             self.stage.read(cx).active_chat_id,
             self.sidebar.read(cx).active_chat_id,
         );
-        let custom_url = sanitize_webapp_custom_url(url);
+        let raw_custom_url = sanitize_webapp_custom_url(url);
         let mode = if (!short_name.trim().is_empty() && url.contains("gpui-miniapp://"))
-            || (short_name.trim().is_empty() && custom_url.is_some())
+            || (short_name.trim().is_empty() && raw_custom_url.is_some())
         {
             MiniAppLaunchMode::MenuButton
         } else {
@@ -4080,6 +4471,7 @@ impl AppShell {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
         if !bot_username.trim().is_empty() && short_is_valid_slug {
+            let custom_url = sanitize_non_wrapper_webapp_custom_url(url, bot_username, short_trimmed);
             self.request_launch_miniapp_with_confirm_and_url(
                 bot_username,
                 short_trimmed,
@@ -4103,6 +4495,8 @@ impl AppShell {
             })
             .cloned()
         {
+            let custom_url =
+                sanitize_non_wrapper_webapp_custom_url(url, &app.bot_username, &app.short_name);
             self.request_launch_miniapp_with_confirm_and_url(
                 &app.bot_username,
                 &app.short_name,
@@ -4114,7 +4508,10 @@ impl AppShell {
             );
             return;
         }
-        if let Some(valid_url) = custom_url {
+        if let Some(valid_url) = raw_custom_url
+            .as_deref()
+            .and_then(|u| sanitize_non_wrapper_webapp_custom_url(u, target_un, ""))
+        {
             let bot_target = if !target_un.is_empty() {
                 Some(target_un.to_string())
             } else if bot_id > 0 {

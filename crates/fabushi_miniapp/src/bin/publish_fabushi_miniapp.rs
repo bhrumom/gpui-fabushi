@@ -9,6 +9,7 @@ use std::time::Duration;
 
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:18080";
 const DEFAULT_MINIAPP_URL: &str = "http://127.0.0.1:18090";
+const CANONICAL_PUBLIC_MINIAPP_URL: &str = "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi";
 const PUBLISHER_USERNAME: &str = "fabushi_official_publisher";
 const BOT_USERNAME: &str = "fabushi_bot";
 const BOT_DISPLAY_NAME: &str = "全球法布施";
@@ -17,6 +18,36 @@ const MINIAPP_TITLE: &str = "全球法布施";
 const MINIAPP_DESC: &str =
     "全球法布施与净心禅室 — 3D/2D地球弘法传递、八部经典诵读、禅坐敲木鱼与全球修行榜单";
 const BOTFATHER_USER_ID: i64 = 777_001;
+
+fn normalize_miniapp_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    let is_dead_placeholder = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .and_then(|auth| auth.rsplit('@').next())
+        .and_then(|hp| hp.split(':').next())
+        == Some("dharma.fabushi.app");
+    if is_dead_placeholder {
+        CANONICAL_PUBLIC_MINIAPP_URL.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn extract_origin_base(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str() {
+            return match parsed.port() {
+                Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+                None => format!("{}://{}", parsed.scheme(), host),
+            };
+        }
+    }
+    trimmed.to_string()
+}
 
 struct Config {
     server_url: String,
@@ -82,7 +113,7 @@ fn parse_args() -> Result<Config, String> {
 
     Ok(Config {
         server_url: server_url.trim_end_matches('/').to_string(),
-        miniapp_url: miniapp_url.trim_end_matches('/').to_string(),
+        miniapp_url: normalize_miniapp_url(&miniapp_url),
         password,
         write_bot_token,
         skip_miniapp_health_check,
@@ -470,10 +501,10 @@ async fn publish_and_configure_bot_api(
         return Err(format!("setMyCommands rejected: {txt}"));
     }
 
-    let public_url = miniapp_url.trim_end_matches('/');
-    let manifest_url = format!("{public_url}/.well-known/fabushi-miniapp.json");
+    let origin_base = extract_origin_base(miniapp_url);
+    let manifest_url = format!("{origin_base}/.well-known/fabushi-miniapp.json");
     let capability_manifest =
-        fabushi_miniapp::manifest::fabushi_miniapp_capability_manifest(Some(public_url));
+        fabushi_miniapp::manifest::fabushi_miniapp_capability_manifest(Some(&origin_base));
 
     let publish_res = client
         .post(format!("{base}/bot{bot_token}/publishMiniApp"))
@@ -608,14 +639,17 @@ async fn verify_published_endpoints(
         .text()
         .await
         .map_err(|e| format!("read {im_entry_url} body: {e}"))?;
-    if !im_html.contains(miniapp_url) {
+    let serves_flagship_directly = im_html.contains("com.fabushi.global-dharma")
+        || im_html.contains("/api/v1/fabushi-miniapp/app.wasm");
+    if !serves_flagship_directly && !im_html.contains(miniapp_url) {
         return Err(format!(
-            "{im_entry_url} did not reference external URL {miniapp_url}"
+            "{im_entry_url} did not serve flagship HTML or reference {miniapp_url}"
         ));
     }
 
     if !skip_miniapp_health_check {
-        let health_url = format!("{miniapp_url}/health");
+        let origin_base = extract_origin_base(miniapp_url);
+        let health_url = format!("{origin_base}/health");
         let h_res = client
             .get(&health_url)
             .send()
@@ -625,19 +659,24 @@ async fn verify_published_endpoints(
             return Err(format!("{health_url} returned {}", h_res.status()));
         }
 
+        let entry_probe_url = if miniapp_url == origin_base {
+            format!("{miniapp_url}/")
+        } else {
+            miniapp_url.to_string()
+        };
         let ext_html_res = client
-            .get(format!("{miniapp_url}/"))
+            .get(&entry_probe_url)
             .send()
             .await
-            .map_err(|e| format!("GET {miniapp_url}/ failed: {e}"))?;
+            .map_err(|e| format!("GET {entry_probe_url} failed: {e}"))?;
         if ext_html_res.status() != reqwest::StatusCode::OK {
             return Err(format!(
-                "{miniapp_url}/ returned {}",
+                "{entry_probe_url} returned {}",
                 ext_html_res.status()
             ));
         }
 
-        let wasm_url = format!("{miniapp_url}/api/v1/fabushi-miniapp/app.wasm");
+        let wasm_url = format!("{origin_base}/api/v1/fabushi-miniapp/app.wasm");
         let res4 = client
             .get(&wasm_url)
             .send()
@@ -654,7 +693,7 @@ async fn verify_published_endpoints(
             return Err(format!("{wasm_url} did not return valid WASM magic header"));
         }
 
-        let manifest_url = format!("{miniapp_url}/.well-known/fabushi-miniapp.json");
+        let manifest_url = format!("{origin_base}/.well-known/fabushi-miniapp.json");
         let res5 = client
             .get(&manifest_url)
             .send()
@@ -765,5 +804,25 @@ mod tests {
             .collect();
         assert_eq!(opts, canonical);
         assert!(fabushi_ai_persona().contains("fabushi_send_dharma"));
+    }
+
+    #[test]
+    fn normalizes_dead_placeholder_and_extracts_origin_root() {
+        assert_eq!(
+            normalize_miniapp_url("https://dharma.fabushi.app/"),
+            CANONICAL_PUBLIC_MINIAPP_URL
+        );
+        assert_eq!(
+            normalize_miniapp_url("https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi/"),
+            "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi"
+        );
+        assert_eq!(
+            extract_origin_base("https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi"),
+            "https://connect.ombhrum.com"
+        );
+        assert_eq!(
+            extract_origin_base("http://127.0.0.1:18090/"),
+            "http://127.0.0.1:18090"
+        );
     }
 }

@@ -39,7 +39,7 @@
     "uiSchema": "ui/schema.json",
     "webDir": "ui/web",
     "webIndex": "ui/web/index.html",
-    "fallbackWebUrl": "https://dharma.fabushi.app"
+    "fallbackWebUrl": "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi"
   },
   "capabilities": {
     "required": [
@@ -62,7 +62,7 @@
   },
   "network": {
     "allowHosts": [
-      "dharma.fabushi.app",
+      "connect.ombhrum.com",
       "api.fabushi.app"
     ],
     "allowSubdomains": false,

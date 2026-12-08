@@ -478,6 +478,11 @@ pub fn miniapp_record_to_entry(
 
     let peer_types: Vec<String> =
         serde_json::from_str(&app.peer_types_json).unwrap_or_else(|_| vec!["users".into()]);
+    let resolved_web_url = crate::miniapp_famap::canonical_flagship_public_web_url(
+        app,
+        state.config.normalized_public_base_url(),
+    )
+    .unwrap_or_else(|| app.web_url.clone());
 
     MiniAppEntry {
         app_id: app.app_id.clone(),
@@ -489,7 +494,7 @@ pub fn miniapp_record_to_entry(
         description: app.description.clone(),
         category: app.category.clone(),
         icon_emoji: app.icon_emoji.clone(),
-        web_url: app.web_url.clone(),
+        web_url: resolved_web_url,
         ui_schema,
         peer_types,
         install_count: app.install_count,
@@ -7194,7 +7199,25 @@ pub async fn miniapps_launch(
         .as_deref()
         .and_then(gpui_telegram_proto::miniapp_contracts::sanitize_webapp_custom_url)
     {
-        app_entry.web_url = override_url;
+        let is_canonical_wrapper =
+            gpui_telegram_proto::miniapp_contracts::is_canonical_miniapp_wrapper_url(
+                &override_url,
+                &bot.username,
+                &updated_app.short_name,
+            );
+        let has_existing_url = !app_entry.web_url.trim().is_empty();
+        if !(is_canonical_wrapper && has_existing_url) {
+            app_entry.web_url = override_url;
+        }
+    }
+    if let Some(upgraded_flagship) = crate::miniapp_famap::canonical_flagship_public_web_url(
+        &MiniAppRecord {
+            web_url: app_entry.web_url.clone(),
+            ..updated_app.clone()
+        },
+        state.config.normalized_public_base_url(),
+    ) {
+        app_entry.web_url = upgraded_flagship;
     }
     let cloud_storage = state
         .db
@@ -7817,9 +7840,12 @@ pub async fn miniapps_storage_delete(
 
 pub(crate) fn is_external_miniapp_url(web_url: &str, bot_username: &str, short_name: &str) -> bool {
     let trimmed = web_url.trim();
-    let self_suffix = format!("/miniapps/{}/{}", bot_username, short_name);
     (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-        && !trimmed.ends_with(&self_suffix)
+        && !gpui_telegram_proto::miniapp_contracts::is_canonical_miniapp_wrapper_url(
+            trimmed,
+            bot_username,
+            short_name,
+        )
 }
 
 pub(crate) fn app_uses_schema_state_patch(state: &AppState, app: &MiniAppRecord) -> bool {
@@ -7834,11 +7860,211 @@ pub(crate) fn app_uses_schema_state_patch(state: &AppState, app: &MiniAppRecord)
         .is_none()
 }
 
+fn should_serve_flagship_directly(app: &MiniAppRecord, bot: &BotRegistryRecord) -> bool {
+    if crate::miniapp_famap::is_first_party_fabushi_miniapp(app) {
+        return true;
+    }
+    if bot.username.trim().eq_ignore_ascii_case("fabushi_bot")
+        && (app.short_name.trim().eq_ignore_ascii_case("fabushi")
+            || app.short_name.trim().eq_ignore_ascii_case("global-dharma"))
+    {
+        return true;
+    }
+    crate::miniapp_famap::is_legacy_flagship_http_url(&app.web_url)
+}
+
+fn request_is_https(headers: &axum::http::HeaderMap, public_base_url: &str) -> bool {
+    for key in ["x-fabushi-forwarded-proto", "x-forwarded-proto"] {
+        if let Some(val) = headers.get(key).and_then(|v| v.to_str().ok()) {
+            let first = val.split(',').next().unwrap_or("").trim();
+            if first.eq_ignore_ascii_case("https") {
+                return true;
+            }
+            if first.eq_ignore_ascii_case("http") {
+                return false;
+            }
+        }
+    }
+    if let Some(host) = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(axum::http::header::HOST))
+        .and_then(|v| v.to_str().ok())
+    {
+        let h = host.trim().to_ascii_lowercase();
+        if h.starts_with("127.0.0.1") || h.starts_with("localhost") || h.starts_with("[::1]") {
+            return false;
+        }
+    }
+    public_base_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+}
+
+fn inject_miniapp_boot_scripts(html: &str, init_data: &str, bot_user_id: i64) -> String {
+    let init_escaped = escape_json_for_inline_script(
+        &serde_json::to_string(init_data).unwrap_or_else(|_| "\"\"".into()),
+    );
+    let has_literal_sdk_tag = html.contains("<script src=\"/js/telegram-web-app.js\"")
+        || html.contains("<script src='/js/telegram-web-app.js'");
+    let inject_init = format!(
+        r#"<script>window.__TG_INIT_DATA__ = {}; window.__TG_BOT_ID__ = {};</script>"#,
+        init_escaped, bot_user_id
+    );
+    let inject_full = if has_literal_sdk_tag {
+        inject_init.clone()
+    } else {
+        format!(r#"{inject_init}<script src="/js/telegram-web-app.js"></script>"#)
+    };
+    if has_literal_sdk_tag {
+        if let Some(idx) = html
+            .find("<script src=\"/js/telegram-web-app.js\"")
+            .or_else(|| html.find("<script src='/js/telegram-web-app.js'"))
+        {
+            let mut s = String::with_capacity(html.len() + inject_init.len() + 1);
+            s.push_str(&html[..idx]);
+            s.push_str(&inject_init);
+            s.push_str(&html[idx..]);
+            return s;
+        }
+    }
+    if let Some(idx) = html.find("</head>") {
+        let mut s = String::with_capacity(html.len() + inject_full.len() + 1);
+        s.push_str(&html[..idx]);
+        s.push_str(&inject_full);
+        s.push_str(&html[idx..]);
+        s
+    } else {
+        format!("{}\n{}", inject_full, html)
+    }
+}
+
+fn render_mixed_content_fallback_html(
+    app: &MiniAppRecord,
+    bot: &BotRegistryRecord,
+    init_data: &str,
+    target_url: &str,
+    open_href: &str,
+    paired_fapp_id: Option<&str>,
+) -> String {
+    let title = html_escape(&app.title);
+    let bot_un = html_escape(&bot.username);
+    let bg = sanitize_css_color(&app.background_color).unwrap_or_else(|| "#0B0E14".to_string());
+    let init_escaped = escape_json_for_inline_script(
+        &serde_json::to_string(init_data).unwrap_or_else(|_| "\"\"".into()),
+    );
+    let target_json = escape_json_for_inline_script(
+        &serde_json::to_string(target_url).unwrap_or_else(|_| "\"\"".into()),
+    );
+    let fapp_json = escape_json_for_inline_script(
+        &serde_json::to_string(&paired_fapp_id).unwrap_or_else(|_| "null".into()),
+    );
+    let offline_button = if let Some(fid) = paired_fapp_id {
+        format!(
+            r#"<button id="fabushi-switch-offline-btn" type="button" class="btn btn-secondary" data-fapp-id="{}">切换离线版 (.fapp)</button>"#,
+            html_escape(fid)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>{title} — @{bot_un}</title>
+  <script>window.__TG_INIT_DATA__ = {init_escaped}; window.__TG_BOT_ID__ = {bot_uid};</script>
+  <script src="/js/telegram-web-app.js"></script>
+  <style>
+    html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: {bg}; color: #E8EAF6; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif; display: flex; align-items: center; justify-content: center; }}
+    .card {{ max-width: 440px; width: calc(100% - 32px); padding: 24px; border-radius: 18px; background: #161B26; border: 1px solid rgba(255,255,255,.14); box-shadow: 0 12px 32px rgba(0,0,0,.45); box-sizing: border-box; }}
+    .badge {{ display: inline-block; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: rgba(239,68,68,.18); color: #FCA5A5; border: 1px solid rgba(239,68,68,.35); margin-bottom: 12px; }}
+    h1 {{ margin: 0 0 8px; font-size: 17px; font-weight: 700; color: #F8FAFC; }}
+    p {{ margin: 0 0 12px; font-size: 13px; line-height: 1.6; color: #94A3B8; }}
+    .url {{ font-size: 12px; word-break: break-all; padding: 9px 11px; border-radius: 10px; background: rgba(0,0,0,.35); color: #CBD5E1; margin-bottom: 16px; border: 1px solid rgba(255,255,255,.08); }}
+    .actions {{ display: flex; flex-wrap: wrap; gap: 10px; }}
+    .btn {{ display: inline-flex; align-items: center; justify-content: center; padding: 9px 15px; border-radius: 10px; font-size: 13px; font-weight: 700; text-decoration: none; cursor: pointer; border: 0; }}
+    .btn-primary {{ background: #D4AF37; color: #0B0E14; }}
+    .btn-secondary {{ background: rgba(255,255,255,.10); color: #E8EAF6; border: 1px solid rgba(255,255,255,.18); }}
+  </style>
+</head>
+<body>
+  <div class="card" id="fabushi-mixed-content-fallback">
+    <div class="badge">HTTPS Mixed Content Blocked</div>
+    <h1>无法在 HTTPS 页面内嵌加载明文 HTTP 小程序</h1>
+    <p>「{title}」当前注册为明文 HTTP 地址，浏览器安全策略会阻止在 HTTPS 宿主页面中以 iframe 方式加载（mixed_content_blocked）。请联系开发者升级为 HTTPS，或直接打开目标链接。</p>
+    <div class="url">{target_escaped}</div>
+    <div class="actions">
+      <a class="btn btn-primary" href="{open_href}" target="_blank" rel="noopener noreferrer">直接打开链接 / Open Directly</a>
+      {offline_button}
+    </div>
+  </div>
+  <script>
+  (function () {{
+    var targetUrl = {target_json};
+    var fappId = {fapp_json};
+    var errMsg = 'mixed_content_blocked: 当前 HTTPS 页面无法内嵌加载明文 HTTP 小程序 (' + targetUrl + ')';
+    function postBridge(eventType, data) {{
+      try {{
+        var serialized = typeof data === 'string' ? data : JSON.stringify(data == null ? {{}} : data);
+        if (window.TelegramWebviewProxy && typeof window.TelegramWebviewProxy.postEvent === 'function') {{
+          window.TelegramWebviewProxy.postEvent(String(eventType || ''), serialized);
+          return;
+        }}
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.telegramWebviewProxy && typeof window.webkit.messageHandlers.telegramWebviewProxy.postMessage === 'function') {{
+          window.webkit.messageHandlers.telegramWebviewProxy.postMessage({{ eventType: String(eventType || ''), eventData: serialized }});
+        }}
+      }} catch (_) {{}}
+    }}
+    var hostOrigin = '';
+    try {{ hostOrigin = String((window.location && window.location.origin) || ''); }} catch (_) {{}}
+    var errPayload = {{ code: 'mixed_content_blocked', reason: 'mixed_content_blocked', error: errMsg, url: targetUrl, observed_origin: hostOrigin, fapp_app_id: fappId }};
+    postBridge('__gpui_webmcp_host_error', errPayload);
+    var offlineBtn = document.getElementById('fabushi-switch-offline-btn');
+    if (offlineBtn && fappId) {{
+      offlineBtn.addEventListener('click', function () {{
+        postBridge('__gpui_webmcp_host_error', errPayload);
+        postBridge('switch_to_offline_mode', {{ app_id: fappId }});
+      }});
+    }}
+    window.__GPUI_WEBMCP__ = {{
+      _version: 2,
+      _isHostWrapper: true,
+      discover: function () {{ return []; }},
+      listResources: function () {{ return []; }},
+      readState: function () {{ return {{ kind: 'mixed_content_blocked', iframe_ready: false, url: targetUrl, error_code: 'mixed_content_blocked', reason: 'mixed_content_blocked', error: errMsg }}; }},
+      checkReady: function () {{ postBridge('__gpui_webmcp_host_error', errPayload); return false; }},
+      invoke: function (requestId) {{
+        var reqId = String(requestId || ('wmcp_' + Date.now()));
+        var resp = {{ request_id: reqId, ok: false, error_code: 'mixed_content_blocked', result: {{ reason: 'mixed_content_blocked' }}, error: errMsg, tools: [], resources: [], state_summary: {{ kind: 'mixed_content_blocked', iframe_ready: false, url: targetUrl, error_code: 'mixed_content_blocked', reason: 'mixed_content_blocked', error: errMsg }}, observed_origin: hostOrigin, iframe_origin: null, app_ready: false, control_mode: 'ai_controlling' }};
+        postBridge('webmcp_response', resp);
+        return Promise.resolve(resp);
+      }}
+    }};
+  }})();
+  </script>
+</body>
+</html>"#,
+        title = title,
+        bot_un = bot_un,
+        init_escaped = init_escaped,
+        bot_uid = bot.bot_user_id,
+        bg = bg,
+        target_escaped = html_escape(target_url),
+        open_href = html_escape(open_href),
+        offline_button = offline_button,
+        target_json = target_json,
+        fapp_json = fapp_json,
+    )
+}
+
 /// GET /miniapps/{bot_username}/{short_name}
 pub async fn serve_miniapp_html(
     State(state): State<Arc<AppState>>,
     Path((bot_username, short_name)): Path<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     let custom_hint = params.get("url").map(String::as_str);
     let Some((app, bot)) =
@@ -7851,6 +8077,23 @@ pub async fn serve_miniapp_html(
             .into_response();
     };
     let init_data = params.get("init_data").cloned().unwrap_or_default();
+
+    // Serve the official flagship (@fabushi_bot/fabushi or legacy raw-HTTP flagship target)
+    // directly over the same-origin HTTPS response (fetching live HTML from local
+    // fabushi_miniapp_server and falling back cleanly to the compiled-in flagship HTML)
+    // so WebKit NEVER hits an HTTPS -> HTTP active mixed-content iframe block.
+    if should_serve_flagship_directly(&app, &bot) {
+        let upstream = crate::routes::fabushi_miniapp_proxy::resolve_fabushi_miniapp_upstream_url();
+        let raw_html =
+            crate::routes::fabushi_miniapp_proxy::fetch_flagship_index_html_with_fallback(
+                &upstream,
+                &headers,
+                state.config.normalized_public_base_url(),
+            )
+            .await;
+        let final_html = inject_miniapp_boot_scripts(&raw_html, &init_data, bot.bot_user_id);
+        return (StatusCode::OK, Html(final_html)).into_response();
+    }
 
     let trimmed_url = app.web_url.trim();
     if is_external_miniapp_url(trimmed_url, &bot.username, &app.short_name) {
@@ -7865,6 +8108,20 @@ pub async fn serve_miniapp_html(
                 crate::db::miniapp_store::percent_encode_component(&init_data)
             )
         };
+        if trimmed_url.to_ascii_lowercase().starts_with("http://")
+            && request_is_https(&headers, state.config.normalized_public_base_url())
+        {
+            let paired_fapp_id = crate::miniapp_famap::resolve_paired_fapp_app_id(&state.db, &app);
+            let html = render_mixed_content_fallback_html(
+                &app,
+                &bot,
+                &init_data,
+                trimmed_url,
+                &iframe_src,
+                paired_fapp_id.as_deref(),
+            );
+            return (StatusCode::OK, Html(html)).into_response();
+        }
         let expected_origin =
             fabushi_harness::miniapp::extract_canonical_origin(trimmed_url).unwrap_or_default();
         let relay_js = fabushi_harness::miniapp::render_iframe_host_relay_js(&expected_origin);
@@ -7908,44 +8165,7 @@ pub async fn serve_miniapp_html(
         .ok()
         .flatten();
     if let Some(bundle_html) = hosted_bundle {
-        let init_escaped = escape_json_for_inline_script(
-            &serde_json::to_string(&init_data).unwrap_or_else(|_| "\"\"".into()),
-        );
-        let has_tg_sdk = bundle_html.contains("/js/telegram-web-app.js");
-        let inject_init = format!(
-            r#"<script>window.__TG_INIT_DATA__ = {}; window.__TG_BOT_ID__ = {};</script>"#,
-            init_escaped, bot.bot_user_id
-        );
-        let inject_full = if has_tg_sdk {
-            inject_init.clone()
-        } else {
-            format!(r#"{inject_init}<script src="/js/telegram-web-app.js"></script>"#)
-        };
-        let final_html = if has_tg_sdk {
-            if let Some(idx) = bundle_html.find("<script src=\"/js/telegram-web-app.js\"") {
-                let mut s = String::with_capacity(bundle_html.len() + inject_init.len() + 1);
-                s.push_str(&bundle_html[..idx]);
-                s.push_str(&inject_init);
-                s.push_str(&bundle_html[idx..]);
-                s
-            } else if let Some(idx) = bundle_html.find("</head>") {
-                let mut s = String::with_capacity(bundle_html.len() + inject_init.len() + 1);
-                s.push_str(&bundle_html[..idx]);
-                s.push_str(&inject_init);
-                s.push_str(&bundle_html[idx..]);
-                s
-            } else {
-                format!("{}\n{}", inject_init, bundle_html)
-            }
-        } else if let Some(idx) = bundle_html.find("</head>") {
-            let mut s = String::with_capacity(bundle_html.len() + inject_full.len() + 1);
-            s.push_str(&bundle_html[..idx]);
-            s.push_str(&inject_full);
-            s.push_str(&bundle_html[idx..]);
-            s
-        } else {
-            format!("{}\n{}", inject_full, bundle_html)
-        };
+        let final_html = inject_miniapp_boot_scripts(&bundle_html, &init_data, bot.bot_user_id);
         return (StatusCode::OK, Html(final_html)).into_response();
     }
 
@@ -8937,5 +9157,67 @@ pub async fn bots_transfer_ownership(
         )
             .into_response(),
         Err(e) => map_telegram_err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_content_fallback_html_populates_both_code_and_reason_fields() {
+        let db = ServerDatabase::open_in_memory().expect("in-memory db");
+        let bot = db
+            .create_registered_bot(
+                1001,
+                "legacy_http_bot",
+                "Legacy HTTP Bot",
+                "Legacy bot",
+                "About",
+                "Persona",
+                "",
+                "",
+                "[]",
+                false,
+                true,
+            )
+            .expect("create bot");
+        let app = db
+            .create_or_upsert_mini_app_with_options(
+                bot.bot_user_id,
+                "legacy_http_bot",
+                "legacy",
+                "Legacy App",
+                "Plain HTTP app",
+                "tools",
+                "🧩",
+                Some("http://legacy.example.com/app"),
+                "{}",
+                true,
+                true,
+                false,
+                "",
+                "",
+                None,
+                false,
+            )
+            .expect("create miniapp");
+
+        let html = render_mixed_content_fallback_html(
+            &app,
+            &bot,
+            "auth_date=1",
+            "http://legacy.example.com/app",
+            "http://legacy.example.com/app#tgWebAppData=auth_date%3D1",
+            Some("com.legacy.app"),
+        );
+
+        assert!(html.contains("code: 'mixed_content_blocked'"));
+        assert!(html.contains("reason: 'mixed_content_blocked'"));
+        assert!(html.contains("error_code: 'mixed_content_blocked'"));
+        assert!(html.contains("result: { reason: 'mixed_content_blocked' }"));
+        assert!(html.contains("postBridge('__gpui_webmcp_host_error', errPayload)"));
+        assert!(html.contains("postBridge('webmcp_response', resp)"));
+        assert!(html.contains("postBridge('switch_to_offline_mode', { app_id: fappId })"));
     }
 }

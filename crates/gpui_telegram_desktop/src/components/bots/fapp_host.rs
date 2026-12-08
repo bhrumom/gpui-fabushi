@@ -1392,7 +1392,9 @@ pub fn fapp_record_online_target(rec: &InstalledAppRecord) -> Option<(String, St
         _ if rec.app_id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID => Some((
             "fabushi_bot".to_string(),
             "fabushi".to_string(),
-            fallback.or_else(|| Some("https://dharma.fabushi.app".to_string())),
+            fallback.or_else(|| {
+                Some("https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi".to_string())
+            }),
         )),
         _ => None,
     }
@@ -1426,7 +1428,9 @@ pub fn fapp_catalog_item_online_target(
         _ if item.id == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID => Some((
             "fabushi_bot".to_string(),
             "fabushi".to_string(),
-            fallback.or_else(|| Some("https://dharma.fabushi.app".to_string())),
+            fallback.or_else(|| {
+                Some("https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi".to_string())
+            }),
         )),
         _ => None,
     }

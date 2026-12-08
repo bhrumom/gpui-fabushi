@@ -844,7 +844,15 @@ impl AppShell {
                 }
             }
             if let Some(sp) = self.bot_fusion.side_panel_for_chat(cid) {
-                for tab in &sp.miniapp_tabs {
+                if let Some(active_tab) = sp.active_miniapp_tab() {
+                    if matches_tab(active_tab) {
+                        return Some(active_tab.webview.clone());
+                    }
+                }
+                for tab in sp.miniapp_tabs.iter().rev() {
+                    if sp.active_miniapp_tab_id.as_deref() == Some(tab.instance_id.as_str()) {
+                        continue;
+                    }
                     if matches_tab(tab) {
                         return Some(tab.webview.clone());
                     }
@@ -863,12 +871,22 @@ impl AppShell {
             return None;
         }
 
-        for tab in &self.bot_fusion.side_panel.miniapp_tabs {
+        if let Some(active_tab) = self.bot_fusion.side_panel.active_miniapp_tab() {
+            if matches_tab(active_tab) {
+                return Some(active_tab.webview.clone());
+            }
+        }
+        for tab in self.bot_fusion.side_panel.miniapp_tabs.iter().rev() {
+            if self.bot_fusion.side_panel.active_miniapp_tab_id.as_deref()
+                == Some(tab.instance_id.as_str())
+            {
+                continue;
+            }
             if matches_tab(tab) {
                 return Some(tab.webview.clone());
             }
         }
-        for fw in &self.floating_tabs.windows {
+        for fw in self.floating_tabs.windows.iter().rev() {
             if let FloatingTabContent::MiniApp(ref tab) = fw.content {
                 if matches_tab(tab) {
                     return Some(tab.webview.clone());
@@ -919,7 +937,15 @@ impl AppShell {
                 }
             }
             if let Some(sp) = self.bot_fusion.side_panel_for_chat(cid) {
-                for tab in &sp.miniapp_tabs {
+                if let Some(active_tab) = sp.active_miniapp_tab() {
+                    if matches_tab(active_tab) {
+                        return Some(active_tab.webview.clone());
+                    }
+                }
+                for tab in sp.miniapp_tabs.iter().rev() {
+                    if sp.active_miniapp_tab_id.as_deref() == Some(tab.instance_id.as_str()) {
+                        continue;
+                    }
                     if matches_tab(tab) {
                         return Some(tab.webview.clone());
                     }
@@ -927,12 +953,22 @@ impl AppShell {
             }
             return None;
         }
-        for tab in &self.bot_fusion.side_panel.miniapp_tabs {
+        if let Some(active_tab) = self.bot_fusion.side_panel.active_miniapp_tab() {
+            if matches_tab(active_tab) {
+                return Some(active_tab.webview.clone());
+            }
+        }
+        for tab in self.bot_fusion.side_panel.miniapp_tabs.iter().rev() {
+            if self.bot_fusion.side_panel.active_miniapp_tab_id.as_deref()
+                == Some(tab.instance_id.as_str())
+            {
+                continue;
+            }
             if matches_tab(tab) {
                 return Some(tab.webview.clone());
             }
         }
-        for fw in &self.floating_tabs.windows {
+        for fw in self.floating_tabs.windows.iter().rev() {
             if let FloatingTabContent::MiniApp(ref tab) = fw.content {
                 if matches_tab(tab) {
                     return Some(tab.webview.clone());

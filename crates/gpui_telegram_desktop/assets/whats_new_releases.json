@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.26.5",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.26.5",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复市场（Marketplace）连接器详情页顶部操作区按钮错位与遮挡问题：移除 `header_actions` 与状态胶囊外层多余的 `Display::Block` 包裹层，并将顶部「复制链接 / 连接 / 编辑」操作组及已连接 GitHub 的「管理授权 / 切换账号」「刷新 / 选择仓库」按钮组统一调整为不折行的水平弹性行（`flex_row()`），由外层容器在窄屏时整体换行，彻底消除 GPUI 0.2.2 / Taffy 0.9.0 在 `MinContent` 测量阶段将按钮强制纵向堆叠并导致「连接」按钮被下方配对卡片截断遮挡的缺陷。",
+            "加固市场连接器列表「+ 连接 / 已连接 / 连接中…」按钮防折行（`whitespace_nowrap()`）、异常提示卡片自动换行约束（`min_w(0)`）以及自定义 MCP 服务器表单底栏在窄屏下的自适应换行布局。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Marketplace connector detail header action buttons stacking vertically and getting clipped behind the setup card below: removed the redundant `Display::Block` wrapper around `header_actions` and the status pill, and switched the header (`Copy link` / `Connect` / `Edit`) and connected GitHub (`Manage on GitHub` / `Switch account`, `Refresh` / `Choose repositories`) button clusters to non-wrapping horizontal flex rows (`flex_row()`), preventing GPUI 0.2.2 / Taffy 0.9.0 `MinContent` block layout clobbering while preserving clean whole-group wrapping on narrow viewports.",
+            "Hardened Marketplace connector list action pills/buttons with `whitespace_nowrap()`, added `min_w(0)` wrapping constraints to connector error banners, and made the custom MCP server form footer wrap cleanly at narrow window widths."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.26.4",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.26.4",

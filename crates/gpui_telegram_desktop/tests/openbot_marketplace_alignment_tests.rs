@@ -229,3 +229,57 @@ fn test_fabushi_marketplace_catalog_exact_266_connectors_29_agents_40_skills_and
     assert!(figma.is_healthy());
     assert_eq!(figma.tool_names, vec!["figma_get_node".to_string()]);
 }
+
+#[test]
+fn test_connector_detail_hero_and_action_groups_avoid_taffy_block_wrap_overlap() {
+    // Verify Telegram & GitHub connector detail routes hydrate cleanly.
+    let mut ws = ContentHubWorkspace::new(TdesktopThemePalette::default(), "zh-CN");
+    let tg = ws
+        .marketplace
+        .find_app("connector:telegram")
+        .expect("telegram connector must exist in catalog");
+    assert_eq!(tg.name(), "Telegram");
+    assert!(!ws.marketplace.is_app_connected("connector:telegram"));
+    ws.marketplace.open_setup_for_app("connector:telegram");
+    ws.marketplace.push_route(MarketplaceRoute::AppDetail {
+        app_id: "connector:telegram".to_string(),
+    });
+    assert_eq!(
+        ws.marketplace.current_route(),
+        &MarketplaceRoute::AppDetail {
+            app_id: "connector:telegram".to_string(),
+        }
+    );
+
+    // Source-level layout invariants guarding against GPUI 0.2.2 / Taffy 0.9.0
+    // `block::determine_content_based_container_width` MinContent layout clobbering,
+    // which previously stacked "复制链接" above "连接" and overlapped the setup card below.
+    let src = include_str!("../src/views/content_hub/marketplace_view.rs");
+    assert!(
+        !src.contains(".child(div().flex_shrink_0().child(header_actions))"),
+        "header_actions must be a direct flex item of the hero row, never wrapped in a Display::Block div"
+    );
+    assert!(
+        !src.contains(".child(div().flex_shrink_0().child(status_pill))"),
+        "status_pill already has flex_shrink_0 and must not be wrapped in a Display::Block div"
+    );
+    assert!(
+        src.contains(".child(header_actions)"),
+        "hero row must mount header_actions directly"
+    );
+
+    // Ensure no `.flex_shrink_0()` compact action button cluster in marketplace_view.rs uses `.flex_wrap()`.
+    let lines: Vec<&str> = src.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if line.contains(".flex_wrap()") {
+            let start = idx.saturating_sub(3);
+            let window = lines[start..=idx].join("\n");
+            assert!(
+                !window.contains(".flex_shrink_0()"),
+                "compact flex_shrink_0() button cluster near marketplace_view.rs:{} must not use .flex_wrap() (let the enclosing full-width row wrap instead)",
+                idx + 1
+            );
+        }
+    }
+}
+

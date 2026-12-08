@@ -731,6 +731,7 @@ fn render_app_row(
     let action_el: AnyElement = if connecting {
         div()
             .flex_shrink_0()
+            .whitespace_nowrap()
             .px(px(10.0))
             .py(px(5.0))
             .text_size(px(12.0))
@@ -740,6 +741,7 @@ fn render_app_row(
     } else if connected {
         div()
             .flex_shrink_0()
+            .whitespace_nowrap()
             .px(px(10.0))
             .py(px(5.0))
             .flex()
@@ -754,6 +756,7 @@ fn render_app_row(
         div()
             .id(SharedString::from(format!("mkt-app-connect-{app_id_btn}")))
             .flex_shrink_0()
+            .whitespace_nowrap()
             .cursor_pointer()
             .px(px(11.0))
             .py(px(5.0))
@@ -1283,11 +1286,16 @@ fn render_app_detail_page(
         MarketplaceAppEntry::Custom(s) => format!("fabushi://mcp/{}", s.id),
     };
 
-    // Hero header
+    // Hero header: keep `header_actions` a direct non-wrapping `flex_row()` child of the outer
+    // `.flex().flex_wrap()` hero row (no intermediate `Display::Block` wrapper). In GPUI 0.2.2 /
+    // Taffy 0.9.0, wrapping a `flex_wrap()` container in a `Display::Block` flex item causes
+    // `block::determine_content_based_container_width` to run `perform_child_layout` under
+    // `MinContent`, stacking "复制链接" / "连接" vertically while keeping the single-line wrapper
+    // height so the second button overflows behind the card below.
     let mut header_actions = div()
         .flex_shrink_0()
         .flex()
-        .flex_wrap()
+        .flex_row()
         .items_center()
         .gap(px(8.0))
         .child(
@@ -1392,7 +1400,7 @@ fn render_app_detail_page(
                                                 .text_color(ob.text_primary())
                                                 .child(app_name.clone()),
                                         )
-                                        .child(div().flex_shrink_0().child(status_pill)),
+                                        .child(status_pill),
                                 )
                                 .child(
                                     div()
@@ -1404,7 +1412,7 @@ fn render_app_detail_page(
                                 ),
                         ),
                 )
-                .child(div().flex_shrink_0().child(header_actions)),
+                .child(header_actions),
         );
 
     if !connected {
@@ -1413,6 +1421,7 @@ fn render_app_detail_page(
                 page = page.child(
                     div()
                         .w_full()
+                        .min_w(px(0.0))
                         .px(px(14.0))
                         .py(px(10.0))
                         .rounded(px(10.0))
@@ -1424,6 +1433,8 @@ fn render_app_detail_page(
                         .gap(px(4.0))
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ob.warning())
@@ -1435,6 +1446,8 @@ fn render_app_detail_page(
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .text_size(px(12.0))
                                 .text_color(ob.text_secondary())
                                 .child(err_msg.clone()),
@@ -2300,7 +2313,7 @@ fn render_native_connector_setup_card(
                         div()
                             .flex_shrink_0()
                             .flex()
-                            .flex_wrap()
+                            .flex_row()
                             .items_center()
                             .gap(px(8.0))
                             .child(
@@ -2385,7 +2398,7 @@ fn render_native_connector_setup_card(
                         div()
                             .flex_shrink_0()
                             .flex()
-                            .flex_wrap()
+                            .flex_row()
                             .items_center()
                             .gap(px(8.0))
                             .child(
@@ -3559,7 +3572,10 @@ fn render_custom_server_form_page(
 
     page = page.child(
         div()
+            .w_full()
+            .min_w(px(0.0))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(10.0))
@@ -3588,7 +3604,9 @@ fn render_custom_server_form_page(
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
+                    .flex_row()
                     .items_center()
                     .gap(px(8.0))
                     .child(

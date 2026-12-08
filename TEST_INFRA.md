@@ -4069,3 +4069,25 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+---
+
+### 2026-12-08 — Fabushi v2.26.5: Marketplace Connector Detail Hero Action Alignment & GPUI 0.2.2 / Taffy 0.9.0 Block-Wrap Overlap Fix (Append-Only)
+
+- **Root Cause & Layout Fixes (`crates/gpui_telegram_desktop/src/views/content_hub/marketplace_view.rs`)**:
+  - **Root Cause (Reproduced 72/72 in Standalone Taffy 0.9.0 Harness)**: In `render_app_detail_page`, `header_actions` (`Display::Flex`, `FlexWrap::Wrap`) was wrapped inside a default `Display::Block` container (`div().flex_shrink_0().child(header_actions)`) inside the outer `.flex().flex_wrap()` hero row. During `determine_flex_base_size` automatic-minimum-size measurement (`AvailableSpace::MinContent`, `RunMode::ComputeSize`), Taffy 0.9.0's `block::determine_content_based_container_width` called `tree.perform_child_layout` on `header_actions` under `MinContent`, wrapping `复制链接` and `连接` into two vertical lines (`76×70`) while leaving the outer `Block` wrapper's single-line cached layout (`137×31`) intact — causing `连接` to overflow vertically behind the `一键配对 Telegram` card below.
+  - **Hero Header & Connected GitHub Action Clusters**: Removed the redundant intermediate `Display::Block` wrappers around `header_actions` and `status_pill` in `render_app_detail_page`, and switched `header_actions` plus both connected GitHub action clusters in `render_native_connector_setup_card` (`管理授权 ↗` + `切换账号`, `刷新` + `选择仓库 ↗`) from `.flex_shrink_0().flex().flex_wrap()` to `.flex_shrink_0().flex().flex_row()` so buttons stay side-by-side while the enclosing full-width `.flex().flex_wrap()` row wraps cleanly on narrow viewports (72/72 PASS across `520..1440` widths and `1.0x/1.5x/2.0x` scale factors).
+  - **Additional Connector UI Hardening**: Added `.whitespace_nowrap()` to `render_app_row` action pills/buttons (`connecting`, `connected`, `+ 连接`), `.min_w(px(0.0))` wrapping constraints to the disconnected error banner box and inner text nodes, and `.w_full().min_w(px(0.0)).flex_wrap()` + `.flex_shrink_0().flex_row()` to `render_custom_server_form_page` footer controls.
+- **Automated Verification Results (`--offline --locked`, `CARGO_BUILD_JOBS=2` at `v2.26.5` atop `v2.26.4` `a7a167eb`, `38 / 38` tests PASS, `0` failures)**:
+  - `gpui_telegram_desktop --test openbot_marketplace_alignment_tests`: **4 / 4 PASS** (including new regression test `test_connector_detail_hero_and_action_groups_avoid_taffy_block_wrap_overlap`).
+  - `gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS** (at `v2.26.5`).
+  - `gpui_telegram_desktop --test desktop_views_tests`: **18 / 18 PASS**.
+  - `gpui_telegram_desktop --test hermes_desktop_bugfix_tests`: **11 / 11 PASS**.
+  - `cargo check --locked -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`0` errors).
+  - Standalone Taffy 0.9.0 layout verification matrix (widths `520..1440`, scale factors `1.0/1.5/2.0`): **72 / 72 PASS** (vs `72 / 72 FAIL` before fix).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.26.5` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates, 0 third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (121 entries, `2.26.5` at index `0`, `2.26.4` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

@@ -619,6 +619,8 @@ async fn nodes_handler(State(state): State<Arc<MiniAppApiState>>) -> Response {
         Json(json!({
             "ok": true,
             "nodes": nodes,
+            "global_country_count": crate::countries::all_countries().len(),
+            "direct_transports": ["https_no_cors", "udp_direct"],
             "payload": HttpResponsePayload::NodesLoaded { nodes: state.active_nodes() },
         })),
     )
@@ -1232,11 +1234,172 @@ async fn cancel_broadcast_session_handler(
         .into_response()
 }
 
+const DIRECT_RECEIPT_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+pub struct DirectBroadcastReceiptRequest {
+    pub receipt_id: String,
+    pub transport: String,
+    pub content_title: String,
+    #[serde(default = "default_content_kind")]
+    pub content_kind: String,
+    pub content_sha256: String,
+    pub content_bytes: u64,
+    pub delivered_bytes: u64,
+    #[serde(default)]
+    pub delivered_countries: Vec<String>,
+    #[serde(default)]
+    pub target_countries: Vec<String>,
+}
+
+async fn record_direct_broadcast_receipt_handler(
+    auth: MiniAppAuth,
+    State(state): State<Arc<MiniAppApiState>>,
+    Json(req): Json<DirectBroadcastReceiptRequest>,
+) -> Response {
+    let receipt_id = req.receipt_id.trim();
+    if receipt_id.is_empty()
+        || receipt_id.len() > 128
+        || !receipt_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+    {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_receipt_id",
+            "receipt_id must be 1..=128 safe ASCII characters",
+        );
+    }
+    let transport = req.transport.trim().to_ascii_lowercase();
+    if !matches!(transport.as_str(), "https_no_cors" | "udp_direct") {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_transport",
+            "transport must be `https_no_cors` or `udp_direct`",
+        );
+    }
+    let title = req.content_title.trim();
+    if title.is_empty() {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_content_title",
+            "content_title must not be empty",
+        );
+    }
+    let sha_clean = req.content_sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&sha_clean) {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_content_sha256",
+            "content_sha256 must be a 64-character hex string",
+        );
+    }
+    if req.content_bytes == 0 || req.content_bytes > BROADCAST_MAX_TOTAL_BYTES {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_content_bytes",
+            &format!(
+                "content_bytes must be between 1 and {} bytes",
+                BROADCAST_MAX_TOTAL_BYTES
+            ),
+        );
+    }
+    let mut delivered_countries: Vec<String> = Vec::new();
+    let mut seen_countries = std::collections::HashSet::new();
+    for raw in &req.delivered_countries {
+        let code = raw.trim().to_ascii_uppercase();
+        if crate::countries::country_name_zh_fast(&code).is_some()
+            && seen_countries.insert(code.clone())
+        {
+            delivered_countries.push(code);
+        }
+    }
+    if delivered_countries.is_empty() || delivered_countries.len() > 260 {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_delivered_countries",
+            "delivered_countries must contain 1..=260 valid ISO country codes",
+        );
+    }
+    let max_allowed = req
+        .content_bytes
+        .saturating_mul(delivered_countries.len() as u64)
+        .min(DIRECT_RECEIPT_MAX_BYTES);
+    if req.delivered_bytes == 0 || req.delivered_bytes > max_allowed {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_delivered_bytes",
+            &format!("delivered_bytes must be between 1 and {max_allowed} bytes"),
+        );
+    }
+    let target_countries = if req.target_countries.is_empty() {
+        delivered_countries.clone()
+    } else {
+        let joined = req.target_countries.join(",");
+        resolve_country_targets(&joined).unwrap_or_else(|_| delivered_countries.clone())
+    };
+    let content_kind = if req.content_kind.trim().is_empty() {
+        default_content_kind()
+    } else {
+        req.content_kind.trim().to_string()
+    };
+    let session_id = format!("direct:{transport}:{receipt_id}");
+
+    let recorded = {
+        let conn = state.storage.conn();
+        storage::record_verified_transfer(
+            &conn,
+            auth.user_id,
+            &session_id,
+            title,
+            &content_kind,
+            &target_countries,
+            &delivered_countries,
+            req.delivered_bytes,
+            &sha_clean,
+        )
+    };
+
+    match recorded {
+        Ok(tr) => {
+            let receipt = BroadcastCommitReceipt {
+                session_id: tr.session_id.clone(),
+                content_title: title.to_string(),
+                content_kind,
+                verified_bytes: tr.verified_bytes,
+                sha256: tr.sha256.clone(),
+                delivered_nodes: tr.delivered_nodes.clone(),
+                target_countries,
+                committed_at: tr.committed_at.clone(),
+            };
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "transport": transport,
+                    "receipt": receipt,
+                    "total_transfer_bytes": tr.total_transfer_bytes,
+                    "total_transfer_count": tr.total_transfer_count,
+                    "profile": tr.profile,
+                    "leaderboard": tr.leaderboard.clone(),
+                    "payload": HttpResponsePayload::TransferRecorded {
+                        total_transfer_bytes: tr.total_transfer_bytes,
+                        total_transfer_count: tr.total_transfer_count,
+                        leaderboard: Some(tr.leaderboard),
+                    },
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, "db_error", &e.to_string()),
+    }
+}
+
 async fn legacy_unverified_transfer_disabled() -> Response {
     err_response(
         StatusCode::GONE,
         "legacy_unverified_transfer_disabled",
-        "Blind transfer telemetry is disabled; stream real bytes through /api/v1/fabushi-miniapp/broadcast/sessions",
+        "Blind transfer telemetry is disabled; use direct global HTTPS/UDP delivery with /api/v1/fabushi-miniapp/broadcast/direct-receipt or stream bytes via /api/v1/fabushi-miniapp/broadcast/sessions",
     )
 }
 
@@ -2863,6 +3026,10 @@ pub fn build_miniapp_api_router(
             "/api/v1/fabushi-miniapp/broadcast/sessions/{session_id}",
             delete(cancel_broadcast_session_handler),
         )
+        .route(
+            "/api/v1/fabushi-miniapp/broadcast/direct-receipt",
+            post(record_direct_broadcast_receipt_handler),
+        )
         .route("/api/v1/fabushi-miniapp/payments/plans", get(payment_plans_handler))
         .route(
             "/api/v1/fabushi-miniapp/payments/orders",
@@ -3430,5 +3597,129 @@ mod tests {
         assert!(select_verified_public_addr(&[private_10]).is_none());
         assert!(select_verified_public_addr(&[imds]).is_none());
         assert!(select_verified_public_addr(&[pub_addr, loopback]).is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_global_broadcast_receipt_syncs_merit_idempotently_without_uploading_file_chunks()
+    {
+        let bridge = Arc::new(TestPlatformBridge::new());
+        let (base, server_task) = spawn_test_server(bridge.clone()).await;
+        let client = reqwest::Client::new();
+
+        // /nodes advertises 249+ global countries and both direct transports
+        let nodes_resp = client
+            .get(format!("{base}/api/v1/fabushi-miniapp/nodes"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(nodes_resp.status().as_u16(), 200);
+        let nodes_body: Value = nodes_resp.json().await.unwrap();
+        assert!(nodes_body["global_country_count"].as_u64().unwrap() >= 249);
+        assert_eq!(
+            nodes_body["direct_transports"],
+            json!(["https_no_cors", "udp_direct"])
+        );
+
+        let sha = "a".repeat(64);
+        let payload = json!({
+            "receipt_id": "gd_round_1_abc",
+            "transport": "udp_direct",
+            "content_title": "僧伽吒经.txt",
+            "content_kind": "本机文件",
+            "content_sha256": sha,
+            "content_bytes": 80_691,
+            "delivered_bytes": 80_691 * 3,
+            "delivered_countries": ["CN", "JP", "US"],
+            "target_countries": ["ALL"]
+        });
+
+        // Unauthenticated caller -> 401
+        let unauth = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/broadcast/direct-receipt"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // Authenticate
+        let auth_resp = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/auth/session"))
+            .json(&json!({ "init_data": "valid_alice_init_data" }))
+            .send()
+            .await
+            .unwrap();
+        let token = auth_resp.json::<Value>().await.unwrap()["session_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Reject invalid transport or overstated delivered_bytes
+        let bad_transport = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/broadcast/direct-receipt"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "receipt_id": "bad_1",
+                "transport": "fake_timer",
+                "content_title": "心经",
+                "content_sha256": sha,
+                "content_bytes": 1000,
+                "delivered_bytes": 1000,
+                "delivered_countries": ["CN"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_transport.status().as_u16(), 400);
+
+        let overstated = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/broadcast/direct-receipt"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "receipt_id": "bad_2",
+                "transport": "https_no_cors",
+                "content_title": "心经",
+                "content_sha256": sha,
+                "content_bytes": 1000,
+                "delivered_bytes": 999_999,
+                "delivered_countries": ["CN", "JP"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(overstated.status().as_u16(), 400);
+
+        // Valid UDP direct receipt -> 200 & credits exact delivered_bytes
+        let ok_resp = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/broadcast/direct-receipt"))
+            .bearer_auth(&token)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status().as_u16(), 200);
+        let ok_body: Value = ok_resp.json().await.unwrap();
+        assert_eq!(ok_body["transport"], "udp_direct");
+        assert_eq!(ok_body["total_transfer_bytes"], 80_691 * 3);
+        assert_eq!(ok_body["total_transfer_count"], 1);
+        assert_eq!(
+            ok_body["receipt"]["delivered_nodes"],
+            json!(["CN", "JP", "US"])
+        );
+
+        // Idempotent replay with same receipt_id must NOT double-credit
+        let replay = client
+            .post(format!("{base}/api/v1/fabushi-miniapp/broadcast/direct-receipt"))
+            .bearer_auth(&token)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status().as_u16(), 200);
+        let replay_body: Value = replay.json().await.unwrap();
+        assert_eq!(replay_body["total_transfer_bytes"], 80_691 * 3);
+        assert_eq!(replay_body["total_transfer_count"], 1);
+
+        server_task.abort();
     }
 }

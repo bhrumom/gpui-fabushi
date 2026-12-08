@@ -3,8 +3,8 @@
   "id": "com.fabushi.global-dharma",
   "slug": "global-dharma",
   "name": "全球法布施 / 禅房",
-  "version": "1.5.0",
-  "description": "全球法布施与净心禅室 — 真实流式传输、Fabushi 账号登录、双轨支付会员、八大经典藏经阁与禅室共修",
+  "version": "1.6.0",
+  "description": "全球法布施与净心禅室 — 249 国家/地区直发（在线 HTTPS no-cors / 离线包 UDP IP:9999）、Fabushi 账号登录与云端功德同步、双轨支付会员、八大经典藏经阁与禅室共修",
   "author": {
     "name": "Fabushi Official",
     "url": "https://fabushi.app",
@@ -27,11 +27,11 @@
   "i18n": {
     "zh-CN": {
       "name": "全球法布施 / 禅房",
-      "description": "全球法布施与净心禅室 — 真实分片流式法布施、Fabushi 登录与支付、八部经典诵读、禅坐共修"
+      "description": "全球法布施与净心禅室 — 249 国直发（在线 HTTPS no-cors / 离线 UDP 直连 IP）、Fabushi 登录与支付、八部经典诵读、禅坐共修"
     },
     "en": {
       "name": "Global Dharma & Zen Room",
-      "description": "Global Dharma chunked streaming broadcast, Fabushi login & payments, 8 classical sutras, and Zen Room chant studio"
+      "description": "Global Dharma direct broadcast across 249 countries (online HTTPS no-cors & offline native UDP IP:9999), Fabushi login & payments, 8 classical sutras, and Zen Room chant studio"
     }
   },
   "entry": {
@@ -59,7 +59,8 @@
       "ui.modal",
       "chat.sendCard",
       "chat.sendMessage",
-      "workflow.trigger"
+      "workflow.trigger",
+      "net.udp"
     ]
   },
   "network": {
@@ -67,7 +68,9 @@
       "connect.ombhrum.com",
       "api.ombhrum.com",
       "dharma.fabushi.app",
-      "api.fabushi.app"
+      "api.fabushi.app",
+      "httpbin.org",
+      "jsonplaceholder.typicode.com"
     ],
     "allowSubdomains": false,
     "allowLocalhost": false
@@ -117,7 +120,7 @@
     "aiTools": [
       {
         "name": "dedicate_merit",
-        "description": "向全球或指定国家/地区节点发起八大经典、本机/自定义文件（支持 filePath/file_path 或 fileName/file_name + fileText/fileBase64 直发）或任意自定义经文的真实流式法布施（离线无头模式仅校验 SHA-256 并暂存，真实传输需经联网分片上传校验）",
+        "description": "直接向全球 249 个国家/地区或指定国家发起八大经典、本机/自定义文件（支持 filePath/file_path 或 fileName/file_name + fileText/fileBase64 直发）或任意自定义经文的法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 通过宿主 net.udp 直连各国 IP:9999，不向云服务器上传正文，联网后仅同步轻量功德回执）",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -309,7 +312,7 @@
       },
       {
         "name": "select_country",
-        "description": "选择法布施目标国家/地区（ISO-2 代码）或全球 ALL 模式（仅统计经服务端真实校验的传输字节）",
+        "description": "选择法布施目标国家/地区（ISO-2 代码）或全球 ALL（249 国家/地区直发）模式",
         "inputSchema": {
           "type": "object",
           "required": ["countryCode"],

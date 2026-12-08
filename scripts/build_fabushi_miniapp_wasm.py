@@ -36,6 +36,7 @@ REQUIRED_EXPORTS = (
     "fabushi_wasm_export_ui_schema",
     "fabushi_wasm_export_storage_state",
     "fabushi_wasm_hydrate_storage_state",
+    "fabushi_wasm_global_targets",
 )
 
 

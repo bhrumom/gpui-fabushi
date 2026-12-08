@@ -584,6 +584,8 @@ pub enum UiCommand {
         received_bytes: u64,
         total_bytes: u64,
         throughput_bps: u64,
+        #[serde(default)]
+        country_code: Option<String>,
     },
     TransferCompleted {
         session_id: String,
@@ -1920,6 +1922,7 @@ impl FabushiClientState {
                 received_bytes,
                 total_bytes,
                 throughput_bps,
+                country_code,
             } => {
                 let Some(ref mut sess) = self.transfer_session else {
                     return effects;
@@ -1941,7 +1944,16 @@ impl FabushiClientState {
                 };
                 self.current_country_progress = progress;
                 self.global_data_sent_bytes = received_bytes;
-                self.spawn_visual_beam_for_chunk(chunk_index as usize);
+                self.global_sent_count = sess.chunks_acked as u64;
+                if let Some(code) = country_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.spawn_visual_beam_for_country(code, chunk_index as usize);
+                } else {
+                    self.spawn_visual_beam_for_chunk(chunk_index as usize);
+                }
             }
             UiCommand::TransferCompleted {
                 session_id,
@@ -1981,8 +1993,16 @@ impl FabushiClientState {
                 }
                 self.globe_scene.clear_beams();
                 let short_sha: String = sha256.chars().take(12).collect();
+                let node_unit = if delivered_nodes
+                    .iter()
+                    .any(|n| country_name_zh_fast(n).is_some())
+                {
+                    "个国家/地区"
+                } else {
+                    "个节点"
+                };
                 self.toast_message = Some(format!(
-                    "✅ 已完成真实传输《{title}》 · {} · SHA-256 {short_sha}… · 送达 {} 个节点",
+                    "✅ 已完成全球法布施《{title}》 · {} · SHA-256 {short_sha}… · 送达 {} {node_unit}",
                     format_file_size(verified_bytes),
                     delivered_nodes.len().max(1)
                 ));
@@ -2499,12 +2519,6 @@ impl FabushiClientState {
             return;
         }
 
-        if !self.authenticated {
-            self.toast_message =
-                Some("请先登录 Fabushi 账号后再发起真实流式法布施。".to_string());
-            return;
-        }
-
         let target_countries: Vec<String> = if self.country_list.iter().any(|c| c == "ALL") {
             vec!["ALL".to_string()]
         } else {
@@ -2562,6 +2576,23 @@ impl FabushiClientState {
                 })
             })
             .collect()
+    }
+
+    fn spawn_visual_beam_for_country(&mut self, country_code: &str, fallback_idx: usize) {
+        if let Some(c) = country_by_code(country_code) {
+            self.current_sending_country = c.name_zh.clone();
+            self.globe_scene.add_beam(
+                self.user_lat,
+                self.user_lng,
+                c.latitude,
+                c.longitude,
+                Some(c.name_zh.clone()),
+                self.now_ms,
+                1200.0,
+            );
+            return;
+        }
+        self.spawn_visual_beam_for_chunk(fallback_idx);
     }
 
     fn spawn_visual_beam_for_chunk(&mut self, chunk_idx: usize) {
@@ -2875,16 +2906,8 @@ mod tests {
             preview_text: None,
         });
 
-        // Unauthenticated submit is blocked.
-        let blocked = st.dispatch(UiCommand::SubmitComposer);
-        assert!(!blocked.snapshot.is_transferring);
-        assert!(blocked.effects.is_empty());
-
-        // Authenticate and submit -> emits StartRealBroadcast, NOT transferring yet.
-        st.dispatch(UiCommand::AuthSessionUpdated {
-            profile: authed_profile(false),
-            openid: "oid_test_001".to_string(),
-        });
+        // Direct global HTTPS (no-cors) / offline UDP send works even before cloud login,
+        // emitting StartRealBroadcast without fabricating any transfer progress.
         let req = st.dispatch(UiCommand::SubmitComposer);
         assert!(req.snapshot.is_preparing_send);
         assert!(!req.snapshot.is_transferring);
@@ -2896,14 +2919,18 @@ mod tests {
             } if *size_bytes == 47 * 1024 * 1024
         )));
 
-        // Ticking 10 seconds with NO server ACKs must NOT fabricate any bytes or countries!
+        // Ticking 10 seconds with NO real delivery ACKs must NOT fabricate any bytes or countries!
         for step in 1..=6 {
             let t = st.tick(1700.0, 10_000.0 + (step as f64) * 1700.0, 420.0, 780.0);
             assert_eq!(t.snapshot.verified_bytes_sent, 0);
             assert_eq!(t.snapshot.global_sent_count, 0);
         }
 
-        // Server starts real session & acknowledges chunks.
+        // Authenticate for optional cloud leaderboard sync, then start real session & ack per-country deliveries.
+        st.dispatch(UiCommand::AuthSessionUpdated {
+            profile: authed_profile(false),
+            openid: "oid_test_001".to_string(),
+        });
         let started = st.dispatch(UiCommand::TransferSessionStarted {
             session_id: "bs_1".into(),
             content_title: "video.mp4".into(),
@@ -2923,15 +2950,18 @@ mod tests {
             received_bytes: 524_288,
             total_bytes: 1_048_576,
             throughput_bps: 4_000_000,
+            country_code: Some("JP".into()),
         });
         assert_eq!(ack0.snapshot.verified_bytes_sent, 524_288);
         assert!((ack0.snapshot.current_country_progress - 0.5).abs() < 1e-6);
+        assert_eq!(ack0.snapshot.current_sending_country, "日本");
+        assert_eq!(ack0.snapshot.global_sent_count, 1);
 
         let done = st.dispatch(UiCommand::TransferCompleted {
             session_id: "bs_1".into(),
             verified_bytes: 1_048_576,
             sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into(),
-            delivered_nodes: vec!["primary".into()],
+            delivered_nodes: vec!["CN".into(), "JP".into()],
             total_transfer_bytes: 1_048_576,
             total_transfer_count: 1,
             leaderboard: None,
@@ -2939,7 +2969,8 @@ mod tests {
         assert!(!done.snapshot.is_transferring);
         assert_eq!(done.snapshot.verified_bytes_sent, 1_048_576);
         assert_eq!(done.snapshot.profile.total_transfer_bytes, 1_048_576);
-        assert_eq!(done.snapshot.global_sent_count, 1);
+        assert_eq!(done.snapshot.global_sent_count, 2);
+        assert!(done.snapshot.toast_message.as_deref().unwrap_or("").contains("2 个国家/地区"));
     }
 
     #[test]

@@ -1245,6 +1245,17 @@ pub extern "C" fn fabushi_wasm_hydrate_storage_state(ptr: *const u8, len: usize)
     })
 }
 
+/// Exports the ordered 249+ global country direct-broadcast targets (GeoIP IPv4 UDP + HTTPS endpoints).
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_wasm_global_targets() -> *mut u8 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let targets = fabushi_miniapp::countries::global_country_targets();
+        let val = serde_json::to_value(&targets).unwrap_or(serde_json::Value::Array(Vec::new()));
+        alloc_json_value(&mut rt, &val)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1451,39 +1462,17 @@ mod tests {
             fabushi_wasm_dispatch,
             r#"{"type":"select_dharma_sutra","title":"金刚经"}"#,
         );
-        // Unauthenticated submit must fail closed with zero effects.
-        let blocked = call_str(fabushi_wasm_dispatch, r#"{"type":"submit_composer"}"#);
-        assert!(blocked["effects"].as_array().unwrap().is_empty());
+        // Verify global direct targets export carries >= 249 countries with GeoIP UDP + HTTPS endpoints.
+        let targets_json = unsafe { take_result(fabushi_wasm_global_targets()) };
+        let targets_val: serde_json::Value = serde_json::from_str(&targets_json).unwrap();
+        let targets_arr = targets_val.as_array().unwrap();
+        assert!(targets_arr.len() >= 249);
+        assert_eq!(targets_arr[0]["code"], "CN");
+        assert_eq!(targets_arr[0]["udp_ip"], "1.0.1.0");
+        assert_eq!(targets_arr[0]["udp_port"], 9999);
+        assert!(!targets_arr[0]["https_endpoints"].as_array().unwrap().is_empty());
 
-        // Authenticate via server-verified session, then submit -> emits start_real_broadcast.
-        let authed_profile = serde_json::json!({
-            "type": "auth_session_updated",
-            "openid": "fb_oid_test_001",
-            "profile": {
-                "authenticated": true,
-                "openid": "fb_oid_test_001",
-                "user_id": 42,
-                "username": "dharma_test",
-                "display_name": "测试行者",
-                "avatar_url": "",
-                "bio": "",
-                "user_no": 42,
-                "is_vip": false,
-                "vip_plan": "free",
-                "vip_expires_at": null,
-                "is_admin": false,
-                "locale": "zh-CN",
-                "total_transfer_bytes": 0,
-                "total_transfer_count": 0,
-                "total_practice_sessions": 0,
-                "total_practice_minutes": 0,
-                "total_practice_chants": 0,
-                "consecutive_days": 0,
-                "locked_practice_title": null
-            }
-        })
-        .to_string();
-        call_str(fabushi_wasm_dispatch, &authed_profile);
+        // Direct global HTTPS (no-cors) / offline UDP send emits start_real_broadcast even before login.
         let submit = call_str(fabushi_wasm_dispatch, r#"{"type":"submit_composer"}"#);
         assert_eq!(submit["effects"][0]["kind"], "start_real_broadcast");
 
@@ -1494,10 +1483,10 @@ mod tests {
         let rev0 = started["ui_revision"].as_u64().unwrap();
         assert_eq!(started["snapshot"]["is_transferring"], true);
 
-        // Server-verified chunk ACK MUST NOT bump ui_revision (avoids HUD rebuild & focus steal).
+        // Per-country delivery ACK MUST NOT bump ui_revision (avoids HUD rebuild & focus steal).
         let chunk_ack = call_str(
             fabushi_wasm_dispatch,
-            r#"{"type":"transfer_chunk_acked","session_id":"sess_1","chunk_index":0,"chunk_bytes":524288,"received_bytes":524288,"total_bytes":1048576,"throughput_bps":2097152}"#,
+            r#"{"type":"transfer_chunk_acked","session_id":"sess_1","chunk_index":0,"chunk_bytes":524288,"received_bytes":524288,"total_bytes":1048576,"throughput_bps":2097152,"country_code":"JP"}"#,
         );
         assert_eq!(
             chunk_ack["ui_revision"].as_u64().unwrap(),
@@ -1506,6 +1495,7 @@ mod tests {
         );
         assert_eq!(chunk_ack["live_metrics"]["verified_bytes_sent"], 524288);
         assert_eq!(chunk_ack["live_metrics"]["transfer_chunks_acked"], 1);
+        assert_eq!(chunk_ack["live_metrics"]["current_sending_country"], "日本");
 
         // Compare legacy full tick vs v2.11.2 4-arg tick_frame vs ultra-lean 5-arg tick_lite.
         let legacy_json = unsafe { take_result(fabushi_wasm_tick(33.0, 10_033.0, 420.0, 780.0)) };

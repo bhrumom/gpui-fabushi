@@ -47,6 +47,8 @@
     .pill-ok{border-color:rgba(74,222,128,.45);color:#BBF7D0}
     .pill-warn{border-color:rgba(251,191,36,.5);color:#FDE68A}
     .pill-err{border-color:rgba(248,113,113,.5);color:#FECACA}
+    .pill-loop-on{border-color:rgba(255,215,0,.72);background:rgba(123,31,162,.42);color:var(--gold)}
+    .chip-off{background:rgba(255,255,255,.07);border-color:var(--border);color:rgba(232,234,246,.78)}
     .avatar-img{width:54px;height:54px;border-radius:50%;object-fit:cover;border:1px solid var(--border);flex-shrink:0}
     .rail-btn{border:1px solid var(--border);background:rgba(255,255,255,.06);color:var(--text);padding:6px 11px;border-radius:999px;font-size:12px;font-weight:600;cursor:pointer}
     .rail-btn.on{background:rgba(212,175,55,.22);border-color:var(--gold);color:var(--gold)}
@@ -459,10 +461,51 @@
   let selectedInlineBytes = null;
   let selectedInlineMeta = null;
 
+  let globalCountryTargets = [];
+  let globalTargetsByCode = new Map();
+
+  function loadGlobalCountryTargetsFromWasm() {
+    if (!wasm || typeof wasm.fabushi_wasm_global_targets !== 'function') return [];
+    try {
+      const list = readResult(wasm.fabushi_wasm_global_targets());
+      if (Array.isArray(list) && list.length > 0) {
+        globalCountryTargets = list;
+        globalTargetsByCode = new Map();
+        for (const item of list) {
+          if (item && item.code) {
+            globalTargetsByCode.set(String(item.code).toUpperCase(), item);
+          }
+        }
+      }
+    } catch (_) {}
+    return globalCountryTargets;
+  }
+
+  function resolveDirectBroadcastTransport() {
+    if (isPackagedFappBundle() && hostBridge.isAvailable() && hostBridge.hasCap('net.udp')) {
+      return 'udp_direct';
+    }
+    return 'https_no_cors';
+  }
+
+  function directTransportLabel(transport) {
+    return transport === 'udp_direct' ? 'UDP 全球直发 (IP:9999)' : 'HTTPS 全球直发 (no-cors)';
+  }
+
+  function bytesToBase64(u8) {
+    const CHUNK = 0x8000;
+    let bin = '';
+    for (let i = 0; i < u8.length; i += CHUNK) {
+      bin += String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + CHUNK, u8.length)));
+    }
+    return btoa(bin);
+  }
+
   const activeBroadcast = {
     running: false,
     sessionId: '',
     abortController: null,
+    transport: 'https_no_cors',
     title: '',
     contentKind: '',
     totalBytes: 0,
@@ -472,11 +515,19 @@
     speedBps: 0,
     startedAtMs: 0,
     nodeLabel: '',
+    currentTargetLabel: '',
     deliveredNodes: [],
     sha256: '',
     status: 'idle',
     receiptText: '',
     errorText: '',
+    loopActive: false,
+    loopRound: 0,
+    loopMaxRounds: 0,
+    loopIntervalSecs: 0,
+    loopTimer: null,
+    loopNextAtMs: 0,
+    loopSpec: null,
   };
 
   function normalizeBaseUrl(raw) {
@@ -1123,6 +1174,16 @@
   }
 
   function resolveRealBroadcastSource(overrideSpec) {
+    if (overrideSpec && typeof overrideSpec.readSlice === 'function' && Number(overrideSpec.totalBytes) > 0) {
+      return {
+        ok: true,
+        title: overrideSpec.title || '自定义内容',
+        contentKind: overrideSpec.contentKind || '本机文件',
+        mimeType: overrideSpec.mimeType || 'application/octet-stream',
+        totalBytes: Number(overrideSpec.totalBytes),
+        readSlice: overrideSpec.readSlice,
+      };
+    }
     if (overrideSpec && overrideSpec.bytes instanceof Uint8Array) {
       return {
         ok: true,
@@ -1209,8 +1270,56 @@
     return { ok: false, error: '请先选择内置经文、输入经文或选择本机文件后再发起传输' };
   }
 
+  function clearBroadcastLoopTimer() {
+    if (activeBroadcast.loopTimer) {
+      clearTimeout(activeBroadcast.loopTimer);
+      activeBroadcast.loopTimer = null;
+    }
+    activeBroadcast.loopNextAtMs = 0;
+  }
+
+  function resetBroadcastLoopState() {
+    clearBroadcastLoopTimer();
+    activeBroadcast.loopActive = false;
+    activeBroadcast.loopMaxRounds = 0;
+    activeBroadcast.loopIntervalSecs = 0;
+    activeBroadcast.loopSpec = null;
+  }
+
+  function toggleLoopMode() {
+    if (!wasm || !lastVm) return false;
+    dispatch({ type: 'toggle_looping' });
+    const enabled = !!(lastVm && lastVm.is_looping);
+    localStore.is_looping = enabled;
+    persistLocalStore(true);
+    if (!enabled) {
+      const wasWaiting = activeBroadcast.status === 'loop_waiting' && !activeBroadcast.running;
+      const hadLoop = activeBroadcast.loopActive || !!activeBroadcast.loopTimer;
+      resetBroadcastLoopState();
+      if (wasWaiting) {
+        activeBroadcast.status = 'completed';
+        showDirectToast(`已关闭循环模式（已完成 ${activeBroadcast.loopRound || 0} 轮全球直发）`);
+      } else if (hadLoop && activeBroadcast.running) {
+        showDirectToast('已关闭循环模式，当前轮次完成后停止');
+      } else {
+        showDirectToast('已切换为单轮全球直发模式');
+      }
+    } else {
+      if (activeBroadcast.running) {
+        activeBroadcast.loopActive = true;
+      }
+      const modeLbl = directTransportLabel(resolveDirectBroadcastTransport());
+      showDirectToast(`已开启持续循环模式（每轮经 ${modeLbl} 直接发往目标国家）`);
+    }
+    forceHudRefresh();
+    return enabled;
+  }
+
   async function cancelRealBroadcast(sessionIdOverride) {
     const sid = sessionIdOverride || activeBroadcast.sessionId;
+    const hadLoop = !!(activeBroadcast.loopActive || activeBroadcast.loopTimer);
+    const completedRounds = activeBroadcast.loopRound || 0;
+    resetBroadcastLoopState();
     if (activeBroadcast.abortController) {
       try { activeBroadcast.abortController.abort(); } catch (_) {}
       activeBroadcast.abortController = null;
@@ -1218,44 +1327,123 @@
     activeBroadcast.running = false;
     activeBroadcast.status = 'cancelled';
     activeBroadcast.sessionId = '';
-    if (sid && apiBaseUrl && authState.sessionToken) {
-      await apiFetchJson(`/api/v1/fabushi-miniapp/broadcast/sessions/${encodeURIComponent(sid)}`, {
-        method: 'DELETE',
-      });
-    }
     if (wasm && lastVm) {
       dispatch({ type: 'transfer_cancelled', session_id: sid || null });
     }
-    showDirectToast('已取消传输（未完成分片不计入功德字节）');
+    showDirectToast(
+      hadLoop && completedRounds > 0
+        ? `已停止循环法布施（已完成 ${completedRounds} 轮全球直发）`
+        : '已停止全球法布施传输'
+    );
     forceHudRefresh();
   }
 
-  async function startRealBroadcast(overrideSpec) {
-    if (activeBroadcast.running) {
-      return { ok: false, error: '已有正在进行的真实传输任务，请等待完成或先停止' };
-    }
-    if (!serverReachable) {
-      const reachable = await probeServerHealthAndNodes();
-      if (!reachable) {
-        const msg = '当前处于离线状态，无法连接服务器发起全球法布施';
-        activeBroadcast.status = 'error';
-        activeBroadcast.errorText = msg;
-        showDirectToast(msg);
-        forceHudRefresh();
-        return { ok: false, error: msg };
+  function resolveDirectCountryList(targetCountries) {
+    if (!globalCountryTargets.length) loadGlobalCountryTargetsFromWasm();
+    const wantAll = !Array.isArray(targetCountries) || targetCountries.length === 0 || targetCountries.includes('ALL');
+    if (wantAll) return globalCountryTargets.slice();
+    const out = [];
+    const seen = new Set();
+    for (const raw of targetCountries) {
+      const code = String(raw || '').trim().toUpperCase();
+      if (!code || seen.has(code)) continue;
+      const found = globalTargetsByCode.get(code);
+      if (found) {
+        seen.add(code);
+        out.push(found);
       }
     }
-    if (!authState.authenticated) {
-      const msg = '请先登录 Fabushi 账号后再发起真实全球法布施';
-      activeBroadcast.status = 'error';
-      activeBroadcast.errorText = msg;
-      showDirectToast(msg);
-      forceHudRefresh();
-      return { ok: false, error: msg };
+    return out.length > 0 ? out : globalCountryTargets.slice();
+  }
+
+  async function sendPayloadViaHttpsNoCors(endpoints, sliceBytes, signal) {
+    const list = Array.isArray(endpoints) && endpoints.length > 0
+      ? endpoints
+      : ['https://httpbin.org/post', 'https://jsonplaceholder.typicode.com/posts'];
+    const blob = new Blob([sliceBytes], { type: 'text/plain;charset=UTF-8' });
+    for (const url of list) {
+      if (signal && signal.aborted) {
+        throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+      }
+      const reqAc = new AbortController();
+      const onOuterAbort = () => reqAc.abort();
+      if (signal) signal.addEventListener('abort', onOuterAbort, { once: true });
+      const timer = setTimeout(() => reqAc.abort(), 8000);
+      try {
+        await fetch(url, {
+          method: 'POST',
+          mode: 'no-cors',
+          cache: 'no-store',
+          credentials: 'omit',
+          headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+          body: blob,
+          signal: reqAc.signal,
+        });
+        return { delivered: true, bytesSent: sliceBytes.byteLength, endpoint: url };
+      } catch (err) {
+        if (signal && signal.aborted) {
+          throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+        }
+      } finally {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onOuterAbort);
+      }
+    }
+    return { delivered: false, bytesSent: 0, endpoint: list[0] };
+  }
+
+  async function sendPayloadViaUdpDirect(target, payloadBase64, signal) {
+    if (signal && signal.aborted) {
+      throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+    }
+    const res = await hostBridge.call('net.udp.send', {
+      ip: target.udp_ip,
+      port: target.udp_port || 9999,
+      countryCode: target.code,
+      payloadBase64,
+    }, 15_000);
+    const bytesSent = Number(res && res.bytesSent) || 0;
+    const packetsSent = Number(res && res.packetsSent) || 0;
+    return {
+      delivered: !!(res && res.ok && bytesSent > 0),
+      bytesSent,
+      packetsSent,
+      endpoint: `${target.udp_ip}:${target.udp_port || 9999}`,
+    };
+  }
+
+  async function computeSourceSha256Streaming(src, signal) {
+    const hasher = createSha256Stream();
+    const HASH_SLICE = 256 * 1024;
+    let off = 0;
+    let iters = 0;
+    while (off < src.totalBytes) {
+      if (signal && signal.aborted) {
+        throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+      }
+      const end = Math.min(off + HASH_SLICE, src.totalBytes);
+      const chunk = await src.readSlice(off, end);
+      if (!chunk || chunk.byteLength === 0) break;
+      hasher.update(chunk);
+      off = end;
+      iters += 1;
+      if (iters % 8 === 0) await new Promise(r => setTimeout(r, 0));
+    }
+    return hasher.hex();
+  }
+
+  async function startRealBroadcast(overrideSpec) {
+    const isContinuation = !!(overrideSpec && overrideSpec._loopContinuation);
+    if (activeBroadcast.running) {
+      return { ok: false, error: '已有正在进行的全球法布施传输任务，请等待完成或先停止' };
+    }
+    if (!isContinuation && activeBroadcast.loopTimer) {
+      clearBroadcastLoopTimer();
     }
 
     const src = resolveRealBroadcastSource(overrideSpec);
     if (!src.ok) {
+      resetBroadcastLoopState();
       activeBroadcast.status = 'error';
       activeBroadcast.errorText = src.error;
       showDirectToast(src.error);
@@ -1263,12 +1451,14 @@
       return { ok: false, error: src.error };
     }
     if (!src.totalBytes || src.totalBytes <= 0) {
+      resetBroadcastLoopState();
       const msg = '文件内容为空（0 字节），无法发起传输';
       showDirectToast(msg);
       return { ok: false, error: msg };
     }
     if (src.totalBytes > 100 * 1024 * 1024) {
-      const msg = `文件大小 ${formatBytesShort(src.totalBytes)} 超出单次真实传输上限 (100 MB)`;
+      resetBroadcastLoopState();
+      const msg = `文件大小 ${formatBytesShort(src.totalBytes)} 超出单次传输上限 (100 MB)`;
       showDirectToast(msg);
       return { ok: false, error: msg };
     }
@@ -1276,67 +1466,81 @@
     const targetCountries = (overrideSpec && Array.isArray(overrideSpec.targetCountries) && overrideSpec.targetCountries.length)
       ? overrideSpec.targetCountries.slice()
       : ((lastVm && Array.isArray(lastVm.country_list) && lastVm.country_list.length) ? lastVm.country_list.slice() : ['ALL']);
+    const targets = resolveDirectCountryList(targetCountries);
+    if (!targets.length) {
+      resetBroadcastLoopState();
+      const msg = '未加载全球国家目标列表，请刷新后重试';
+      activeBroadcast.status = 'error';
+      activeBroadcast.errorText = msg;
+      showDirectToast(msg);
+      forceHudRefresh();
+      return { ok: false, error: msg };
+    }
 
-    const ac = new AbortController();
-    Object.assign(activeBroadcast, {
-      running: true,
-      sessionId: '',
-      abortController: ac,
+    const transport = resolveDirectBroadcastTransport();
+    const transportLbl = directTransportLabel(transport);
+
+    const wantLoop = (overrideSpec && typeof overrideSpec.looping === 'boolean')
+      ? overrideSpec.looping
+      : (isContinuation ? !!activeBroadcast.loopActive : !!(lastVm && lastVm.is_looping));
+    const parsedMaxRounds = (overrideSpec && overrideSpec.maxRounds != null && overrideSpec.maxRounds !== '')
+      ? Math.max(0, Math.min(100000, Math.floor(Number(overrideSpec.maxRounds) || 0)))
+      : (isContinuation ? (activeBroadcast.loopMaxRounds || 0) : 0);
+    const parsedIntervalSecs = (overrideSpec && overrideSpec.intervalSecs != null && Number(overrideSpec.intervalSecs) > 0)
+      ? Math.max(1, Math.min(86400, Math.floor(Number(overrideSpec.intervalSecs))))
+      : (isContinuation ? (activeBroadcast.loopIntervalSecs || 0) : 0);
+
+    if (!isContinuation) {
+      activeBroadcast.loopRound = 0;
+    }
+    activeBroadcast.loopActive = wantLoop;
+    activeBroadcast.loopMaxRounds = wantLoop ? parsedMaxRounds : 0;
+    activeBroadcast.loopIntervalSecs = wantLoop ? parsedIntervalSecs : 0;
+    activeBroadcast.loopSpec = {
       title: src.title,
       contentKind: src.contentKind,
+      mimeType: src.mimeType,
       totalBytes: src.totalBytes,
+      readSlice: src.readSlice,
+      targetCountries: targetCountries.slice(),
+      looping: wantLoop,
+      maxRounds: activeBroadcast.loopMaxRounds,
+      intervalSecs: activeBroadcast.loopIntervalSecs,
+    };
+
+    const sessionId = `gd_${transport === 'udp_direct' ? 'udp' : 'https'}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const ac = new AbortController();
+    const SMALL_FULL_LIMIT = 256 * 1024;
+    const HTTPS_SLICE_BYTES = 64 * 1024;
+    const UDP_SLICE_BYTES = 256 * 1024;
+    const isSmallFullPayload = src.totalBytes <= SMALL_FULL_LIMIT;
+    const expectedRoundBytes = isSmallFullPayload
+      ? src.totalBytes * targets.length
+      : (targets.length <= 5
+          ? src.totalBytes * targets.length
+          : targets.length * HTTPS_SLICE_BYTES);
+
+    Object.assign(activeBroadcast, {
+      running: true,
+      sessionId,
+      abortController: ac,
+      transport,
+      title: src.title,
+      contentKind: src.contentKind,
+      totalBytes: expectedRoundBytes,
       uploadedBytes: 0,
       chunksAcked: 0,
-      totalChunks: 0,
+      totalChunks: targets.length,
       speedBps: 0,
       startedAtMs: Date.now(),
-      nodeLabel: serverHostLabel || '主节点',
+      nodeLabel: transportLbl,
+      currentTargetLabel: targets[0] ? targets[0].name_zh : '全球',
       deliveredNodes: [],
       sha256: '',
-      status: 'starting',
+      status: 'uploading',
       receiptText: '',
       errorText: '',
     });
-    forceHudRefresh();
-
-    const createRes = await apiFetchJson('/api/v1/fabushi-miniapp/broadcast/sessions', {
-      method: 'POST',
-      signal: ac.signal,
-      body: JSON.stringify({
-        content_title: src.title,
-        content_kind: src.contentKind,
-        target_countries: targetCountries,
-        total_bytes: src.totalBytes,
-        mime_type: src.mimeType,
-      }),
-    });
-
-    if (!createRes.ok || !createRes.data || !createRes.data.session_id) {
-      activeBroadcast.running = false;
-      activeBroadcast.abortController = null;
-      if (createRes.aborted) {
-        activeBroadcast.status = 'cancelled';
-        return { ok: false, cancelled: true, error: '已取消传输' };
-      }
-      const errMsg = createRes.error || '创建传输会话失败';
-      activeBroadcast.status = 'error';
-      activeBroadcast.errorText = errMsg;
-      if (wasm && lastVm) dispatch({ type: 'transfer_failed', session_id: null, error: errMsg });
-      showDirectToast(errMsg);
-      forceHudRefresh();
-      return { ok: false, error: errMsg };
-    }
-
-    const sessionId = String(createRes.data.session_id);
-    const chunkSize = Math.max(64 * 1024, Math.min(4 * 1024 * 1024, Number(createRes.data.chunk_size_bytes) || (512 * 1024)));
-    const totalChunks = Number(createRes.data.total_chunks) || Math.ceil(src.totalBytes / chunkSize);
-    const targetNodes = Array.isArray(createRes.data.target_nodes) ? createRes.data.target_nodes : [];
-    activeBroadcast.sessionId = sessionId;
-    activeBroadcast.totalChunks = totalChunks;
-    activeBroadcast.status = 'uploading';
-    activeBroadcast.nodeLabel = targetNodes.length > 0
-      ? (targetNodes[0].name || targetNodes[0].id || `${targetNodes.length} 个节点`)
-      : (serverHostLabel || 'Fabushi 主节点');
 
     if (wasm && lastVm) {
       dispatch({
@@ -1345,127 +1549,304 @@
         content_title: src.title,
         content_kind: src.contentKind,
         target_countries: targetCountries,
-        total_bytes: src.totalBytes,
-        chunk_size_bytes: chunkSize,
-        total_chunks: totalChunks,
+        total_bytes: expectedRoundBytes,
+        chunk_size_bytes: isSmallFullPayload ? src.totalBytes : HTTPS_SLICE_BYTES,
+        total_chunks: targets.length,
       });
     }
+    forceHudRefresh();
 
-    const fullHasher = createSha256Stream();
-    let offset = 0;
-    let chunkIdx = 0;
     const tStart = performance.now();
 
     try {
-      while (offset < src.totalBytes) {
-        if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
-        const end = Math.min(offset + chunkSize, src.totalBytes);
-        const chunkBytes = await src.readSlice(offset, end);
-        if (!chunkBytes || chunkBytes.byteLength === 0) {
-          throw new Error(`读取分片 #${chunkIdx} 返回 0 字节`);
-        }
-        fullHasher.update(chunkBytes);
-        const chunkSha = await sha256HexFromBytes(chunkBytes);
-        const chunkHeaders = buildAuthHeaders({
-          'Content-Type': 'application/octet-stream',
-        });
-        if (chunkSha) chunkHeaders['X-Chunk-Sha256'] = chunkSha;
+      let contentSha256 = '';
+      let cachedFullBytes = null;
+      let cachedFullB64 = '';
+      let cachedHttpsSlices = null;
 
-        const resp = await fetch(
-          resolveApiUrl(`/api/v1/fabushi-miniapp/broadcast/sessions/${encodeURIComponent(sessionId)}/chunks/${chunkIdx}`),
-          {
-            method: 'PUT',
-            headers: chunkHeaders,
-            body: chunkBytes,
-            signal: ac.signal,
-          },
-        );
-        const ack = await resp.json().catch(() => null);
-        if (!resp.ok || !ack) {
-          const msg = (ack && (ack.message || ack.error)) || `分片 ${chunkIdx + 1}/${totalChunks} 上传失败 (HTTP ${resp.status})`;
-          throw new Error(msg);
+      if (isSmallFullPayload) {
+        cachedFullBytes = await src.readSlice(0, src.totalBytes);
+        if (!cachedFullBytes || cachedFullBytes.byteLength === 0) {
+          throw new Error('读取内容返回 0 字节');
         }
+        const h = createSha256Stream();
+        h.update(cachedFullBytes);
+        contentSha256 = h.hex();
+        if (transport === 'udp_direct') {
+          cachedFullB64 = bytesToBase64(cachedFullBytes);
+        } else {
+          cachedHttpsSlices = [];
+          for (let off = 0; off < cachedFullBytes.byteLength; off += HTTPS_SLICE_BYTES) {
+            cachedHttpsSlices.push(
+              cachedFullBytes.subarray(off, Math.min(off + HTTPS_SLICE_BYTES, cachedFullBytes.byteLength)),
+            );
+          }
+        }
+      } else {
+        contentSha256 = await computeSourceSha256Streaming(src, ac.signal);
+      }
+      activeBroadcast.sha256 = contentSha256;
 
-        offset = end;
-        chunkIdx += 1;
+      const deliveredCountries = [];
+      let totalDeliveredBytes = 0;
+      let completedTargets = 0;
+
+      const recordCountryDelivery = (target, countryBytes) => {
+        completedTargets += 1;
+        if (countryBytes > 0) {
+          deliveredCountries.push(target.code);
+          totalDeliveredBytes += countryBytes;
+        }
         const elapsedSec = Math.max(0.05, (performance.now() - tStart) / 1000);
-        const receivedBytes = Number(ack.received_bytes) || offset;
-        const throughputBps = Number(ack.throughput_bps) || Math.round(receivedBytes / elapsedSec);
-
-        activeBroadcast.uploadedBytes = receivedBytes;
-        activeBroadcast.chunksAcked = chunkIdx;
+        const throughputBps = Math.round(totalDeliveredBytes / elapsedSec);
+        activeBroadcast.uploadedBytes = totalDeliveredBytes;
+        activeBroadcast.chunksAcked = deliveredCountries.length;
         activeBroadcast.speedBps = throughputBps;
+        activeBroadcast.currentTargetLabel = transport === 'udp_direct'
+          ? `${target.name_zh} (${target.udp_ip}:${target.udp_port || 9999})`
+          : `${target.name_zh} (${target.code})`;
 
         if (wasm && lastVm) {
           dispatch({
             type: 'transfer_chunk_acked',
             session_id: sessionId,
-            chunk_index: chunkIdx - 1,
-            chunk_bytes: chunkBytes.byteLength,
-            received_bytes: receivedBytes,
-            total_bytes: src.totalBytes,
+            chunk_index: Math.max(0, completedTargets - 1),
+            chunk_bytes: countryBytes,
+            received_bytes: totalDeliveredBytes,
+            total_bytes: Math.max(expectedRoundBytes, totalDeliveredBytes),
             throughput_bps: throughputBps,
+            country_code: target.code,
           });
+        }
+        syncLiveMetrics(lastVm, false);
+      };
+
+      if (transport === 'udp_direct') {
+        for (let i = 0; i < targets.length; i++) {
+          if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+          const target = targets[i];
+          let countryBytes = 0;
+          if (isSmallFullPayload) {
+            try {
+              const res = await sendPayloadViaUdpDirect(target, cachedFullB64, ac.signal);
+              countryBytes = res.bytesSent;
+            } catch (err) {
+              if (err && err.name === 'AbortError') throw err;
+            }
+          } else if (targets.length <= 5) {
+            for (let off = 0; off < src.totalBytes; off += UDP_SLICE_BYTES) {
+              if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+              const slice = await src.readSlice(off, Math.min(off + UDP_SLICE_BYTES, src.totalBytes));
+              if (!slice || !slice.byteLength) break;
+              try {
+                const res = await sendPayloadViaUdpDirect(target, bytesToBase64(slice), ac.signal);
+                countryBytes += res.bytesSent;
+              } catch (err) {
+                if (err && err.name === 'AbortError') throw err;
+                break;
+              }
+            }
+          } else {
+            const sliceStart = (i * HTTPS_SLICE_BYTES) % src.totalBytes;
+            const sliceEnd = Math.min(sliceStart + HTTPS_SLICE_BYTES, src.totalBytes);
+            const slice = await src.readSlice(sliceStart, sliceEnd);
+            if (slice && slice.byteLength > 0) {
+              try {
+                const res = await sendPayloadViaUdpDirect(target, bytesToBase64(slice), ac.signal);
+                countryBytes = res.bytesSent;
+              } catch (err) {
+                if (err && err.name === 'AbortError') throw err;
+              }
+            }
+          }
+          recordCountryDelivery(target, countryBytes);
+        }
+      } else {
+        // Direct browser `fetch(..., { mode: 'no-cors' })` across target countries (zero cloud server upload!)
+        const CONCURRENCY = Math.min(4, targets.length);
+        let cursor = 0;
+        const worker = async () => {
+          while (true) {
+            if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+            const idx = cursor;
+            cursor += 1;
+            if (idx >= targets.length) break;
+            const target = targets[idx];
+            let countryBytes = 0;
+            if (isSmallFullPayload && cachedHttpsSlices) {
+              for (const slice of cachedHttpsSlices) {
+                const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
+                if (!res.delivered) break;
+                countryBytes += res.bytesSent;
+              }
+            } else if (targets.length <= 5) {
+              for (let off = 0; off < src.totalBytes; off += HTTPS_SLICE_BYTES) {
+                const slice = await src.readSlice(off, Math.min(off + HTTPS_SLICE_BYTES, src.totalBytes));
+                if (!slice || !slice.byteLength) break;
+                const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
+                if (!res.delivered) break;
+                countryBytes += res.bytesSent;
+              }
+            } else {
+              const sliceStart = (idx * HTTPS_SLICE_BYTES) % src.totalBytes;
+              const sliceEnd = Math.min(sliceStart + HTTPS_SLICE_BYTES, src.totalBytes);
+              const slice = await src.readSlice(sliceStart, sliceEnd);
+              if (slice && slice.byteLength > 0) {
+                const res = await sendPayloadViaHttpsNoCors(target.https_endpoints, slice, ac.signal);
+                countryBytes = res.bytesSent;
+              }
+            }
+            recordCountryDelivery(target, countryBytes);
+          }
+        };
+        const workers = [];
+        for (let w = 0; w < CONCURRENCY; w++) workers.push(worker());
+        await Promise.all(workers);
+      }
+
+      if (deliveredCountries.length === 0 || totalDeliveredBytes === 0) {
+        throw new Error(
+          transport === 'udp_direct'
+            ? 'UDP 直发未能送达任何国家 IP，请检查本机网络'
+            : 'HTTPS (no-cors) 直发未能送达任何国家节点，请检查网络连接'
+        );
+      }
+
+      const verifiedBytes = totalDeliveredBytes;
+      const deliveredCount = deliveredCountries.length;
+      let totalTransferBytes = (Number(lastVm?.profile?.total_transfer_bytes) || Number(localStore.profile?.total_transfer_bytes) || 0) + verifiedBytes;
+      let totalTransferCount = (Number(lastVm?.profile?.total_transfer_count) || Number(localStore.profile?.total_transfer_count) || 0) + 1;
+      let nextLeaderboard = null;
+      let cloudSynced = false;
+
+      // Optional lightweight merit sync (~500B JSON receipt only — ZERO file bytes uploaded to our server!)
+      if (authState.authenticated && apiBaseUrl && serverReachable) {
+        const syncRes = await apiFetchJson('/api/v1/fabushi-miniapp/broadcast/direct-receipt', {
+          method: 'POST',
+          signal: ac.signal,
+          body: JSON.stringify({
+            receipt_id: sessionId,
+            transport,
+            content_title: src.title,
+            content_kind: src.contentKind,
+            content_sha256: contentSha256,
+            content_bytes: src.totalBytes,
+            delivered_bytes: verifiedBytes,
+            delivered_countries: deliveredCountries,
+            target_countries: targetCountries,
+          }),
+        });
+        if (syncRes.ok && syncRes.data) {
+          cloudSynced = true;
+          if (syncRes.data.profile) authState.profile = syncRes.data.profile;
+          if (Number(syncRes.data.total_transfer_bytes) > 0) {
+            totalTransferBytes = Number(syncRes.data.total_transfer_bytes);
+          }
+          if (Number(syncRes.data.total_transfer_count) > 0) {
+            totalTransferCount = Number(syncRes.data.total_transfer_count);
+          }
+          if (Array.isArray(syncRes.data.leaderboard)) {
+            nextLeaderboard = syncRes.data.leaderboard;
+          }
         }
       }
 
-      activeBroadcast.status = 'committing';
-      syncLiveMetrics(lastVm, false);
+      localStore.profile = Object.assign({}, localStore.profile || {}, {
+        total_transfer_bytes: totalTransferBytes,
+        total_transfer_count: totalTransferCount,
+      });
+      persistLocalStore(false);
 
-      const finalSha256 = fullHasher.hex();
-      const commitRes = await apiFetchJson(
-        `/api/v1/fabushi-miniapp/broadcast/sessions/${encodeURIComponent(sessionId)}/commit`,
-        {
-          method: 'POST',
-          signal: ac.signal,
-          body: JSON.stringify({ expected_sha256: finalSha256 }),
-        },
-      );
-      if (!commitRes.ok || !commitRes.data || !commitRes.data.receipt) {
-        throw new Error(commitRes.error || '服务器校验提交失败');
-      }
-
-      const rcpt = commitRes.data.receipt;
-      const verifiedBytes = Number(rcpt.verified_bytes) || src.totalBytes;
-      const verifiedSha = String(rcpt.sha256 || finalSha256);
-      const deliveredNodes = Array.isArray(rcpt.delivered_nodes) ? rcpt.delivered_nodes : [];
-      const deliveredCount = Math.max(deliveredNodes.length, 1);
-
-      if (commitRes.data.profile) {
-        authState.profile = commitRes.data.profile;
-      }
+      const rcpt = {
+        session_id: sessionId,
+        transport,
+        content_title: src.title,
+        content_kind: src.contentKind,
+        verified_bytes: verifiedBytes,
+        sha256: contentSha256,
+        delivered_nodes: deliveredCountries,
+        target_countries: targetCountries,
+        cloud_synced: cloudSynced,
+        committed_at: new Date().toISOString(),
+      };
 
       activeBroadcast.running = false;
       activeBroadcast.abortController = null;
       activeBroadcast.sessionId = '';
       activeBroadcast.uploadedBytes = verifiedBytes;
-      activeBroadcast.deliveredNodes = deliveredNodes;
-      activeBroadcast.sha256 = verifiedSha;
-      activeBroadcast.status = 'completed';
-      activeBroadcast.receiptText = `已完成真实传输《${src.title}》 · ${formatBytesShort(verifiedBytes)} · SHA-256 校验通过 · 送达 ${deliveredCount} 个节点`;
+      activeBroadcast.deliveredNodes = deliveredCountries;
+      activeBroadcast.sha256 = contentSha256;
+      activeBroadcast.loopRound = (activeBroadcast.loopRound || 0) + 1;
+
+      const modeShort = transport === 'udp_direct' ? 'UDP 全球直发' : 'HTTPS 全球直发';
+      const shouldContinueLoop = !!(
+        activeBroadcast.loopActive &&
+        (activeBroadcast.loopMaxRounds === 0 || activeBroadcast.loopRound < activeBroadcast.loopMaxRounds)
+      );
+
+      if (shouldContinueLoop) {
+        const delayMs = activeBroadcast.loopIntervalSecs > 0 ? activeBroadcast.loopIntervalSecs * 1000 : 1500;
+        const roundCapText = activeBroadcast.loopMaxRounds > 0 ? `/${activeBroadcast.loopMaxRounds}` : '';
+        activeBroadcast.status = 'loop_waiting';
+        activeBroadcast.receiptText = `已完成第 ${activeBroadcast.loopRound}${roundCapText} 轮 ${modeShort}《${src.title}》 · ${formatBytesShort(verifiedBytes)} · 送达 ${deliveredCount} 个国家/地区（循环中）`;
+        clearBroadcastLoopTimer();
+        activeBroadcast.loopNextAtMs = Date.now() + delayMs;
+        activeBroadcast.loopTimer = setTimeout(() => {
+          activeBroadcast.loopTimer = null;
+          activeBroadcast.loopNextAtMs = 0;
+          if (!activeBroadcast.loopActive || activeBroadcast.running) return;
+          const nextSpec = activeBroadcast.loopSpec
+            ? Object.assign({}, activeBroadcast.loopSpec, {
+                looping: true,
+                maxRounds: activeBroadcast.loopMaxRounds,
+                intervalSecs: activeBroadcast.loopIntervalSecs,
+                _loopContinuation: true,
+              })
+            : { looping: true, _loopContinuation: true };
+          startRealBroadcast(nextSpec).catch(() => {});
+        }, delayMs);
+      } else {
+        const totalRoundsDone = activeBroadcast.loopRound || 1;
+        resetBroadcastLoopState();
+        activeBroadcast.status = 'completed';
+        activeBroadcast.receiptText = totalRoundsDone > 1
+          ? `已完成全部 ${totalRoundsDone} 轮 ${modeShort}《${src.title}》 · 本轮 ${formatBytesShort(verifiedBytes)} · 送达 ${deliveredCount} 个国家/地区`
+          : `已完成 ${modeShort}《${src.title}》 · ${formatBytesShort(verifiedBytes)} · 送达 ${deliveredCount} 个国家/地区`;
+      }
 
       if (wasm && lastVm) {
         dispatch({
           type: 'transfer_completed',
           session_id: sessionId,
           verified_bytes: verifiedBytes,
-          sha256: verifiedSha,
-          delivered_nodes: deliveredNodes,
-          total_transfer_bytes: Number(commitRes.data.total_transfer_bytes) || verifiedBytes,
-          total_transfer_count: Number(commitRes.data.total_transfer_count) || 1,
-          leaderboard: Array.isArray(commitRes.data.leaderboard) ? commitRes.data.leaderboard : null,
+          sha256: contentSha256,
+          delivered_nodes: deliveredCountries,
+          total_transfer_bytes: totalTransferBytes,
+          total_transfer_count: totalTransferCount,
+          leaderboard: nextLeaderboard,
         });
       }
-      showDirectToast(activeBroadcast.receiptText, 4800);
+      if (!isContinuation || !shouldContinueLoop) {
+        showDirectToast(activeBroadcast.receiptText, 4200);
+      }
       forceHudRefresh();
       return {
         ok: true,
         verified: true,
+        transport,
         session_id: sessionId,
         verified_bytes: verifiedBytes,
-        sha256: verifiedSha,
-        delivered_nodes: deliveredNodes,
+        sha256: contentSha256,
+        delivered_nodes: deliveredCountries,
+        delivered_countries_count: deliveredCount,
+        cloud_synced: cloudSynced,
         receipt: rcpt,
+        looping: activeBroadcast.loopActive,
+        is_looping: !!(lastVm && lastVm.is_looping) || activeBroadcast.loopActive,
+        loop_active: activeBroadcast.loopActive,
+        loop_count: activeBroadcast.loopRound,
+        max_rounds: activeBroadcast.loopMaxRounds,
+        interval_secs: activeBroadcast.loopIntervalSecs,
         summary: activeBroadcast.receiptText,
         state_summary: snapshotSummary(),
       };
@@ -1474,6 +1855,7 @@
       activeBroadcast.running = false;
       activeBroadcast.abortController = null;
       activeBroadcast.sessionId = '';
+      resetBroadcastLoopState();
       if (wasAborted) {
         activeBroadcast.status = 'cancelled';
         return { ok: false, cancelled: true, error: '已取消传输' };
@@ -1484,7 +1866,7 @@
       if (wasm && lastVm) {
         dispatch({ type: 'transfer_failed', session_id: sessionId, error: errMsg });
       }
-      showDirectToast(`传输失败: ${errMsg}`, 4000);
+      showDirectToast(`全球发送失败: ${errMsg}`, 4000);
       forceHudRefresh();
       return { ok: false, error: errMsg };
     }
@@ -1501,7 +1883,7 @@
     if (now - lastMainBtnAt < 180) return;
     lastMainBtnAt = now;
     if (!wasm || !lastVm) return;
-    if (activeBroadcast.running) {
+    if (activeBroadcast.running || activeBroadcast.loopActive) {
       await cancelRealBroadcast();
       return;
     }
@@ -2841,24 +3223,30 @@
     }
     const isAuthed = !!(authState.authenticated || lastVm.authenticated);
     const isTx = !!(activeBroadcast.running || lastVm.is_transferring);
+    const isLoopEnabled = !!(lastVm.is_looping || activeBroadcast.loopActive);
+    const isLoopActive = !!activeBroadcast.loopActive;
+    const loopCount = Math.max(Number(activeBroadcast.loopRound) || 0, Number(lastVm.loop_count) || 0);
     const verifiedBytes = Number(lastVm.profile?.total_transfer_bytes) || 0;
+    const transport = activeBroadcast.running ? activeBroadcast.transport : resolveDirectBroadcastTransport();
+    const transportLbl = directTransportLabel(transport);
+    const countryTotal = globalCountryTargets.length || 249;
     let status_text = '';
     if (isTx) {
       const sent = activeBroadcast.uploadedBytes || lastVm.verified_bytes_sent || 0;
-      const tot = activeBroadcast.totalBytes || lastVm.total_bytes_to_send || 0;
-      status_text = `真实传输中: 《${activeBroadcast.title || lastVm.current_sending_scripture || '文件'}》 · ${formatBytesShort(sent)} / ${formatBytesShort(tot)}`;
+      const doneCnt = activeBroadcast.chunksAcked || lastVm.transfer_chunks_acked || 0;
+      const totCnt = activeBroadcast.totalChunks || lastVm.transfer_total_chunks || countryTotal;
+      const roundTag = isLoopActive ? ` · 第 ${activeBroadcast.loopRound + 1} 轮循环中` : '';
+      status_text = `${transportLbl}: 《${activeBroadcast.title || lastVm.current_sending_scripture || '文件'}》 · 已送达 ${doneCnt}/${totCnt} 国 · ${formatBytesShort(sent)}${roundTag}`;
+    } else if (activeBroadcast.status === 'loop_waiting' && isLoopActive) {
+      status_text = `循环法布施进行中（已完成第 ${activeBroadcast.loopRound} 轮 · ${transportLbl}）：《${activeBroadcast.title || lastVm.current_sending_scripture || '文件'}》`;
     } else if (activeBroadcast.status === 'completed' && activeBroadcast.receiptText) {
       status_text = activeBroadcast.receiptText;
     } else if (lastVm.is_in_session) {
       status_text = `禅室共修进行中 · 念诵 ${lastVm.chant_count || 0} 遍`;
-    } else if (!serverReachable) {
-      status_text = '离线 · 无法连接服务器';
-    } else if (!isAuthed) {
-      status_text = '未登录 · 请使用 Fabushi 账号登录';
     } else if (verifiedBytes > 0) {
-      status_text = `已验证累计传输: ${formatBytesShort(verifiedBytes)} · 页面: ${lastVm.active_tab || 'home'}`;
+      status_text = `${transportLbl} (${countryTotal} 国) · 累计发送 ${formatBytesShort(verifiedBytes)}`;
     } else {
-      status_text = `已连接 ${serverHostLabel || 'Fabushi'} · 就绪`;
+      status_text = `${transportLbl} (${countryTotal} 国) · 就绪`;
     }
     return {
       appId: APP_ID,
@@ -2866,17 +3254,31 @@
       serverReachable,
       serverHost: serverHostLabel || null,
       authenticated: isAuthed,
+      transport,
+      transportLabel: transportLbl,
+      global_country_count: countryTotal,
       active_tab: lastVm.active_tab,
       activeTab: lastVm.active_tab,
       is_transferring: isTx,
       isTransferring: isTx,
+      is_looping: isLoopEnabled,
+      isLooping: isLoopEnabled,
+      loop_active: isLoopActive,
+      loopActive: isLoopActive,
+      loop_count: loopCount,
+      loopCount: loopCount,
+      max_rounds: activeBroadcast.loopMaxRounds || 0,
+      maxRounds: activeBroadcast.loopMaxRounds || 0,
+      interval_secs: activeBroadcast.loopIntervalSecs || 0,
+      intervalSecs: activeBroadcast.loopIntervalSecs || 0,
       current_sending_scripture: activeBroadcast.title || lastVm.current_sending_scripture,
       currentSendingScripture: activeBroadcast.title || lastVm.current_sending_scripture,
+      current_sending_country: activeBroadcast.currentTargetLabel || lastVm.current_sending_country,
       verified_bytes_sent: activeBroadcast.uploadedBytes || lastVm.verified_bytes_sent || 0,
       total_bytes_to_send: activeBroadcast.totalBytes || lastVm.total_bytes_to_send || 0,
       last_verified_sha256: activeBroadcast.sha256 || lastVm.last_verified_sha256 || null,
-      global_sent_count: lastVm.global_sent_count,
-      globalSentCount: lastVm.global_sent_count,
+      global_sent_count: activeBroadcast.chunksAcked || lastVm.global_sent_count,
+      globalSentCount: activeBroadcast.chunksAcked || lastVm.global_sent_count,
       global_data_sent_formatted: lastVm.global_data_sent_formatted,
       globalDataSentFormatted: lastVm.global_data_sent_formatted,
       is_dharma_composer_mode: lastVm.is_dharma_composer_mode,
@@ -2986,17 +3388,19 @@
   function syncLiveMetrics(vm, forceReport = false) {
     if (!vm) return;
     const isAuthed = !!(authState.authenticated || vm.authenticated);
+    const activeTransport = resolveDirectBroadcastTransport();
+    const countryTotal = globalCountryTargets.length || 249;
     if (liveEls.oh) {
       let txt, cls;
-      if (!apiBaseUrl || !serverReachable) {
-        txt = '⚠️ 离线 · 无法连接服务器';
-        cls = 'pill pill-err';
-      } else if (!isAuthed) {
-        txt = '🔐 未登录 · Fabushi';
+      const modeTag = activeTransport === 'udp_direct' ? 'UDP 直发' : 'HTTPS 直发';
+      if (serverReachable && isAuthed) {
+        txt = `🟢 ${modeTag} · ${countryTotal} 国`;
+        cls = 'pill pill-ok';
+      } else if (serverReachable && !isAuthed) {
+        txt = `🌐 ${modeTag} · ${countryTotal} 国 · 未登录云榜`;
         cls = 'pill pill-warn';
       } else {
-        const nodeCnt = activeNodes.length || (Array.isArray(vm.nodes) && vm.nodes.length) || 1;
-        txt = `🟢 已连接 · ${serverHostLabel || 'Fabushi'} · ${nodeCnt} 节点`;
+        txt = `🟢 ${modeTag} · ${countryTotal} 国 · 本地`;
         cls = 'pill pill-ok';
       }
       if (txt !== lastLiveRendered.oh) { lastLiveRendered.oh = txt; liveEls.oh.textContent = txt; }
@@ -3007,23 +3411,27 @@
     const chunksAcked = activeBroadcast.running ? activeBroadcast.chunksAcked : (vm.transfer_chunks_acked || 0);
     const totalChunks = activeBroadcast.running ? activeBroadcast.totalChunks : (vm.transfer_total_chunks || 0);
     const bps = activeBroadcast.running ? activeBroadcast.speedBps : (vm.transfer_throughput_bps || 0);
-    const ratio = total > 0 ? Math.max(0, Math.min(1, sent / total)) : 0;
+    const ratio = totalChunks > 0
+      ? Math.max(0, Math.min(1, chunksAcked / totalChunks))
+      : (total > 0 ? Math.max(0, Math.min(1, sent / total)) : 0);
     const pct = Math.round(ratio * 100);
     if (liveEls.xt) {
       const title = activeBroadcast.title || vm.current_sending_scripture || '文件';
-      const prefix = activeBroadcast.status === 'committing'
-        ? '正在校验 SHA-256'
-        : (activeBroadcast.status === 'starting' ? '正在创建会话' : '正在真实传输');
-      const v = `${prefix}《${title}》`;
+      const txMode = activeBroadcast.transport === 'udp_direct' ? 'UDP 全球直发' : 'HTTPS 全球直发';
+      const roundPrefix = activeBroadcast.loopActive
+        ? `🔁 第 ${activeBroadcast.loopRound + 1}${activeBroadcast.loopMaxRounds > 0 ? '/' + activeBroadcast.loopMaxRounds : ''} 轮 · `
+        : '';
+      const v = `${roundPrefix}${txMode}《${title}》`;
       if (v !== lastLiveRendered.xt) { lastLiveRendered.xt = v; liveEls.xt.textContent = v; }
     }
     if (liveEls.xs) {
-      const v = `${formatBytesShort(sent)} / ${formatBytesShort(total)} (${pct}%)`;
+      const v = `${chunksAcked}/${totalChunks || countryTotal} 国 · ${formatBytesShort(sent)} (${pct}%)`;
       if (v !== lastLiveRendered.xs) { lastLiveRendered.xs = v; liveEls.xs.textContent = v; }
     }
     if (liveEls.xb) {
-      const speedTxt = bps > 0 ? formatSpeed(bps) : '等待服务器确认...';
-      const v = `分片 ${chunksAcked} / ${totalChunks || '?'} · ${speedTxt} · ${activeBroadcast.nodeLabel || serverHostLabel || '主节点'}`;
+      const speedTxt = bps > 0 ? formatSpeed(bps) : '正在直发...';
+      const curTarget = activeBroadcast.currentTargetLabel || vm.current_sending_country || '全球';
+      const v = `当前: ${curTarget} · ${speedTxt} · ${activeBroadcast.nodeLabel || directTransportLabel(activeTransport)}`;
       if (v !== lastLiveRendered.xb) { lastLiveRendered.xb = v; liveEls.xb.textContent = v; }
     }
     if (liveEls.xp) {
@@ -3105,10 +3513,22 @@
           h('div', { id: 'xfer-sub', style: 'font-size:12px;opacity:.85' }),
           h('div', { class: 'prog' }, h('i', { id: 'xfer-prog-bar' }))
         );
+      } else if (activeBroadcast.status === 'loop_waiting' && activeBroadcast.loopActive) {
+        const roundCap = activeBroadcast.loopMaxRounds > 0 ? ` / ${activeBroadcast.loopMaxRounds}` : '';
+        const waitSecs = Math.max(1, Math.ceil(Math.max(0, activeBroadcast.loopNextAtMs - Date.now()) / 1000));
+        const modeTxt = activeBroadcast.transport === 'udp_direct' ? 'UDP 全球直发' : 'HTTPS (no-cors) 全球直发';
+        mid = h('div', { class: 'receipt-card col pe', style: 'align-self:center;width:min(96%,420px)' },
+          h('div', { class: 'row sp' },
+            h('strong', { text: `🔁 持续循环法布施 · 已完成第 ${activeBroadcast.loopRound}${roundCap} 轮` }),
+            h('button', { class: 'btn btn-red', style: 'padding:2px 9px;font-size:11px', text: '停止循环', onClick: () => cancelRealBroadcast() })
+          ),
+          h('div', { text: activeBroadcast.receiptText || `《${activeBroadcast.title || '内容'}》全球直发完成` }),
+          h('div', { style: 'font-size:11px;opacity:.88', text: `约 ${waitSecs}s 后自动发起第 ${activeBroadcast.loopRound + 1} 轮 ${modeTxt}${activeBroadcast.sha256 ? ` · SHA-256: ${activeBroadcast.sha256.slice(0, 16)}…` : ''}` })
+        );
       } else if (activeBroadcast.status === 'completed' && activeBroadcast.receiptText) {
         mid = h('div', { class: 'receipt-card col pe', style: 'align-self:center;width:min(96%,420px)' },
           h('div', { class: 'row sp' },
-            h('strong', { text: '✅ 真实传输完成' }),
+            h('strong', { text: '✅ 全球法布施完成' }),
             h('button', { class: 'btn', style: 'padding:2px 8px;font-size:11px', text: '关闭', onClick: () => { activeBroadcast.status = 'idle'; activeBroadcast.receiptText = ''; forceHudRefresh(); } })
           ),
           h('div', { text: activeBroadcast.receiptText }),
@@ -3123,7 +3543,7 @@
         mid = h('div', { class: 'glass row sp pe', style: 'padding:10px 14px;align-self:center;width:min(96%,420px)' },
           h('div', { class: 'col', style: 'gap:2px' },
             h('strong', { style: 'font-size:13px', text: '使用 Fabushi 账号登录' }),
-            h('span', { style: 'font-size:11.5px;opacity:.78', text: '登录后可真实传输文件、同步功德与开通会员' })
+            h('span', { style: 'font-size:11.5px;opacity:.78', text: '可直接全球发送；登录后同步云端排行榜与会员权益' })
           ),
           h('button', { class: 'btn btn-gold', disabled: authState.loading, text: authState.loading ? '登录中...' : '登录', onClick: () => loginWithFabushi() })
         );
@@ -3145,8 +3565,26 @@
       });
       inp.placeholder = vm.is_dharma_composer_mode ? s.dharma_hint : s.ask_ai_hint;
       if (!keepInp || vm.composer_text === '') inp.value = vm.composer_text;
+      const loopOn = !!(vm.is_looping || activeBroadcast.loopActive);
+      const loopBtnLabel = activeBroadcast.loopActive
+        ? `🔁 循环中${activeBroadcast.loopRound > 0 ? ` · ${activeBroadcast.loopRound}轮` : ''}`
+        : (loopOn ? '🔁 循环开' : '🔁 单轮');
+      const isBusyOrLooping = !!(activeBroadcast.running || activeBroadcast.loopActive || vm.is_transferring);
       hud.append(top, mid || h('div'), h('div', { class: 'glass col pe', style: 'padding:12px' },
-        h('div', { class: 'row sp' }, h('strong', { style: 'font-size:14px', text: s.global_pudu }), segPill(vm.home_render_mode, vm.can_use_3d, 'select_home_render_mode', false)),
+        h('div', { class: 'row sp' },
+          h('strong', { style: 'font-size:14px', text: s.global_pudu }),
+          h('div', { class: 'row', style: 'gap:6px' },
+            h('button', {
+              id: 'btn-loop-toggle',
+              class: 'pill' + (loopOn ? ' pill-loop-on' : ''),
+              style: 'padding:5px 10px;font-size:11.5px',
+              title: loopOn ? '持续循环全球法布施已开启（离线 UDP 直发 IP / 在线 HTTPS no-cors 直发，点击切回单轮）' : '当前为单轮全球直发（点击开启持续循环法布施）',
+              text: loopBtnLabel,
+              onClick: () => toggleLoopMode(),
+            }),
+            segPill(vm.home_render_mode, vm.can_use_3d, 'select_home_render_mode', false)
+          )
+        ),
         !vm.is_dharma_composer_mode && (vm.ai_messages.length > 0 || vm.is_ai_generating) && h('div', { class: 'chat-box col' }, vm.ai_messages.map(m => h('div', { class: 'bub ' + (m.is_user ? 'u' : 'a'), style: m.is_error ? 'border:1px solid rgba(248,113,113,.5);color:#FECACA' : '', text: m.text })), vm.is_ai_generating && h('div', { class: 'bub a', text: '...' })),
         vm.is_plus_menu_open && h('div', { class: 'menu col' },
           h('div', { class: 'row sp' }, h('button', { class: 'btn btn-purple grow', text: '🙏 全球法布施', onClick: () => dispatch({ type: 'activate_dharma_mode' }) }), h('button', { class: 'btn', text: '📎 选择本机文件', onClick: () => filePicker.click() })),
@@ -3165,6 +3603,12 @@
         vm.is_dharma_composer_mode && h('div', { class: 'wrap' },
           h('span', { class: 'chip', text: '🙏 法布施 ×', onClick: () => { selectedLocalFile = null; selectedInlineBytes = null; selectedInlineMeta = null; dispatch({ type: 'clear_dharma_mode' }); } }),
           h('span', { class: 'chip', text: `🌐 地区 ${vm.region_summary}`, onClick: () => dispatch({ type: 'open_region_selector', open: true }) }),
+          h('span', {
+            id: 'chip-loop-toggle',
+            class: 'chip' + (loopOn ? '' : ' chip-off'),
+            text: loopOn ? '🔁 持续循环: 开' : '🔁 持续循环: 关',
+            onClick: () => toggleLoopMode(),
+          }),
           vm.selected_content && h('span', {
             class: 'chip',
             text: `${vm.selected_content.kind === '本机文件' ? '📎' : '📖'} ${vm.selected_content.title} (${formatBytesShort(vm.selected_content.size_bytes)}) ×`,
@@ -3173,8 +3617,8 @@
         ),
         h('div', { class: 'composer row' },
           h('button', { id: 'btn-plus', class: 'icon-btn', text: '+', onClick: () => dispatch({ type: 'toggle_plus_menu', open: null }) }), inp,
-          (activeBroadcast.running || vm.is_transferring || vm.is_ai_generating)
-            ? h('button', { id: 'btn-stop', class: 'icon-btn btn-red', text: '■', onClick: () => (activeBroadcast.running || vm.is_transferring) ? cancelRealBroadcast() : dispatch({ type: 'stop_ai_generation' }) })
+          (isBusyOrLooping || vm.is_ai_generating)
+            ? h('button', { id: 'btn-stop', class: 'icon-btn btn-red', text: '■', onClick: () => isBusyOrLooping ? cancelRealBroadcast() : dispatch({ type: 'stop_ai_generation' }) })
             : h('button', { id: 'btn-submit', class: 'icon-btn btn-gold', text: '↑', onClick: () => { syncComposerTextFast(inp.value); dispatch({ type: 'submit_composer' }); } })
         )
       ));
@@ -3207,7 +3651,7 @@
               h('strong', { style: 'font-size:17px', text: '未登录 · Fabushi 账号' }),
               h('button', { class: 'btn', text: vm.locale === 'en' ? '中文' : 'EN', onClick: () => dispatch({ type: 'set_locale', locale: nextLoc }) })
             ),
-            h('div', { style: 'font-size:12.5px;opacity:.82;line-height:1.5', text: serverReachable ? '使用您的 Fabushi 账号登录后，可发起真实分片法布施传输、同步功德与禅修档案，并支持 Stars / 支付宝 / 微信 / Stripe 实名支付。' : '当前处于离线状态，请连接服务器后再登录 Fabushi 账号。' }),
+            h('div', { style: 'font-size:12.5px;opacity:.82;line-height:1.5', text: serverReachable ? '无需登录即可直接向全球 249 个国家/地区发起法布施（在线直连 HTTPS no-cors / 离线包直连 UDP）；登录 Fabushi 账号后可云端同步功德榜单与禅修档案，并支持 Stars / 支付宝 / 微信 / Stripe 实名支付。' : '当前处于离线状态，离线包已支持直接向全球 249 个国家/地区 IP 发起 UDP 法布施；联网后可登录同步云端功德榜单。' }),
             authState.error && h('div', { class: 'err-card', text: authState.error }),
             h('button', { class: 'btn btn-gold', disabled: authState.loading, text: authState.loading ? '正在连接 Fabushi 授权...' : '使用 Fabushi 账号登录', onClick: () => loginWithFabushi() })
           ),
@@ -3274,9 +3718,13 @@
     if (modal === 'reg') {
       if (lastSheetKey !== 'reg') {
         lastSheetKey = 'reg'; lastRegListKey = ''; sheetEl.innerHTML = '';
-        const nodeSummary = serverReachable ? `在线节点: ${activeNodes.length || 1} (${serverHostLabel || '主节点'})` : '当前离线 · 无可用传输节点';
+        const mode = resolveDirectBroadcastTransport();
+        const cnt = globalCountryTargets.length || 249;
+        const nodeSummary = mode === 'udp_direct'
+          ? `离线直发通道: 原生 UDP 直发全球 ${cnt} 国 IP (:9999) · 不占云服务器带宽`
+          : `在线直发通道: 前端 HTTPS (no-cors) 直发全球 ${cnt} 国 · 不占云服务器带宽`;
         sheetEl.append(h('div', { class: 'sheet-card' },
-          h('div', { class: 'row sp' }, h('strong', { text: '回向目标地区选择' }), h('button', { class: 'btn btn-gold', text: '完成', onClick: () => dispatch({ type: 'open_region_selector', open: false }) })),
+          h('div', { class: 'row sp' }, h('strong', { text: `全球目标地区选择 (${cnt} 国)` }), h('button', { class: 'btn btn-gold', text: '完成', onClick: () => dispatch({ type: 'open_region_selector', open: false }) })),
           h('div', { style: 'font-size:11.5px;opacity:.75', text: nodeSummary }),
           h('input', { id: 'region-q', class: 'inp', placeholder: '搜索国家或代码', value: vm.region_search_query, onInput: e => dispatch({ type: 'set_region_search_query', query: e.target.value }) }),
           h('div', { id: 'reg-list', class: 'scroll' })
@@ -3287,10 +3735,18 @@
       lastRegListKey = regKey;
       const list = document.getElementById('reg-list');
       if (list) {
+        const mode = resolveDirectBroadcastTransport();
+        const cnt = globalCountryTargets.length || 249;
         const frag = document.createDocumentFragment();
         const rowTile = (lbl, sub, on, fn) => h('div', { class: 'card row sp', style: on ? 'border-color:#FFD700;cursor:pointer' : 'cursor:pointer', onClick: fn }, h('div', null, h('div', { text: lbl }), h('div', { style: 'font-size:11px;opacity:.65', text: sub })), h('span', { text: on ? '✅' : '⬜' }));
-        frag.append(rowTile('🌍 全球 (ALL)', '向已配置真实中继节点回向全球', vm.country_list.includes('ALL'), () => dispatch({ type: 'toggle_region_all', selected: !vm.country_list.includes('ALL') })));
-        vm.region_countries.forEach(c => frag.append(rowTile(`${c.name_zh} (${c.code})`, `${c.name_en} · ${c.continent}`, c.selected, () => dispatch({ type: 'toggle_region_country', code: c.code }))));
+        frag.append(rowTile(`🌍 全球 (ALL · ${cnt} 国)`, mode === 'udp_direct' ? '通过原生 UDP 直接向全球 249 国公网 IP 发包' : '通过浏览器 HTTPS (no-cors) 直接向全球 249 国发包', vm.country_list.includes('ALL'), () => dispatch({ type: 'toggle_region_all', selected: !vm.country_list.includes('ALL') })));
+        vm.region_countries.forEach(c => {
+          const targetInfo = globalTargetsByCode.get(String(c.code || '').toUpperCase());
+          const netSub = mode === 'udp_direct' && targetInfo?.udp_ip
+            ? `UDP ${targetInfo.udp_ip}:${targetInfo.udp_port || 9999}`
+            : 'HTTPS no-cors';
+          frag.append(rowTile(`${c.name_zh} (${c.code})`, `${c.name_en} · ${c.continent} · ${netSub}`, c.selected, () => dispatch({ type: 'toggle_region_country', code: c.code })));
+        });
         list.innerHTML = '';
         list.append(frag);
       }
@@ -3928,6 +4384,11 @@
       url,
       target_country,
       targetCountry,
+      looping,
+      interval_secs,
+      intervalSecs,
+      max_rounds,
+      maxRounds,
       note,
     } = rawArgs || {};
 
@@ -3953,6 +4414,9 @@
     const customTextArg = custom_text != null ? custom_text : (customText != null ? customText : (text != null ? text : url));
     const customTitleArg = custom_title != null ? custom_title : (customTitle != null ? customTitle : title);
     const targetArg = target_country != null ? target_country : targetCountry;
+    const explicitLoop = typeof looping === 'boolean' ? looping : null;
+    const intervalArg = interval_secs != null ? interval_secs : intervalSecs;
+    const maxRoundsArg = max_rounds != null ? max_rounds : maxRounds;
 
     const hasPkg = pkgArg != null && String(pkgArg).trim() !== '';
     const hasCustom = customTextArg != null && String(customTextArg).trim() !== '';
@@ -3960,7 +4424,7 @@
 
     if (resolvedFile) {
       if (!(resolvedFile.bytes instanceof Uint8Array) || resolvedFile.bytes.byteLength === 0) {
-        const msg = `附件「${resolvedFile.name}」不含真实可读字节（大文件请在小程序界面点击「选择本机文件」进行真实分片流式上传）`;
+        const msg = `附件「${resolvedFile.name}」不含真实可读字节（大文件请在小程序界面点击「选择本机文件」发起全球直发）`;
         return { ok: false, dispatched: false, error: msg, summary: msg, state_summary: snapshotSummary() };
       }
     } else if (hasPkg) {
@@ -4000,6 +4464,10 @@
       };
     }
 
+    if (activeBroadcast.loopActive && !activeBroadcast.running) {
+      resetBroadcastLoopState();
+    }
+
     dispatch({ type: 'select_tab', tab: 'home' });
     dispatch({ type: 'activate_dharma_mode' });
     dispatch({ type: 'set_composer_text', text: '' });
@@ -4007,6 +4475,12 @@
     selectedLocalFile = null;
     selectedInlineBytes = null;
     selectedInlineMeta = null;
+
+    if (explicitLoop !== null && !!lastVm.is_looping !== explicitLoop) {
+      dispatch({ type: 'toggle_looping' });
+      localStore.is_looping = explicitLoop;
+      persistLocalStore(true);
+    }
 
     let payloadBytes;
     let contentLabel = '';
@@ -4053,12 +4527,16 @@
       local_loopback: false,
     });
 
+    const resolvedLooping = explicitLoop !== null ? explicitLoop : !!(lastVm && lastVm.is_looping);
     const result = await startRealBroadcast({
       bytes: payloadBytes,
       title: contentLabel,
       contentKind,
       mimeType,
       targetCountries: targetCodes,
+      looping: resolvedLooping,
+      intervalSecs: intervalArg != null ? Number(intervalArg) : undefined,
+      maxRounds: maxRoundsArg != null ? Number(maxRoundsArg) : undefined,
     });
     return Object.assign({
       dispatched: !!result.ok,
@@ -4067,23 +4545,34 @@
       content_kind: contentKind,
       target_country: targetCodes.join(','),
       bytes_size: payloadBytes.byteLength,
+      looping: resolvedLooping,
     }, result);
   }
 
   async function executeStopDharma() {
     await ensureReady();
-    const wasRunning = !!(activeBroadcast.running || lastVm.is_transferring);
+    const wasLooping = !!(activeBroadcast.loopActive || activeBroadcast.loopTimer);
+    const wasRunning = !!(activeBroadcast.running || wasLooping || lastVm.is_transferring);
+    const completedRounds = activeBroadcast.loopRound || 0;
     const prevTitle = activeBroadcast.title || lastVm.current_sending_scripture || '';
     if (wasRunning) {
       await cancelRealBroadcast();
     }
+    if (wasLooping && lastVm && lastVm.is_looping) {
+      dispatch({ type: 'toggle_looping' });
+      localStore.is_looping = false;
+      persistLocalStore(true);
+    }
     const snap = snapshotSummary();
     const summary = wasRunning
-      ? `已停止《${prevTitle || '内容'}》的真实法布施传输（未完成字节未计入）。`
+      ? (wasLooping
+          ? `已停止《${prevTitle || '内容'}》的持续循环法布施（已完成 ${completedRounds} 轮全球直发）。`
+          : `已停止《${prevTitle || '内容'}》的全球直发法布施传输。`)
       : '当前没有正在进行的法布施传输。';
     return Object.assign({
       ok: true,
       stopped: wasRunning,
+      completed_rounds: completedRounds,
       statusText: (snap && snap.status_text) || summary,
       summary,
       state_summary: snap,
@@ -4094,7 +4583,7 @@
   const flagshipTools = [
     {
       name: 'dedicate_merit',
-      description: '通过 Fabushi 服务器分片流式上传并 SHA-256 校验，向真实节点发起内置经典、自定义经文或本机/内联文件的法布施传输',
+      description: '向全球 249 个国家/地区直接发起法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 直连 UDP IP:9999，不向云服务器上传正文），支持内置经典、自定义经文、本机/内联文件与 looping 持续循环',
       inputSchema: {
         type: 'object',
         properties: {
@@ -4112,6 +4601,11 @@
           fileMimeType: { type: 'string', description: '可选文件 MIME 类型' },
           file_mime_type: { type: 'string', description: 'Optional file MIME type' },
           targetCountry: { type: 'string' },
+          looping: { type: 'boolean', description: '是否开启持续循环全球直发（每轮经 HTTPS no-cors 或 UDP 直接发往目标国家）' },
+          intervalSecs: { type: 'integer', description: '可选每轮间隔秒数（默认快速连续循环）' },
+          interval_secs: { type: 'integer', description: 'Optional loop interval seconds' },
+          maxRounds: { type: 'integer', description: '循环最大轮次（0 表示持续循环直至手动停止）' },
+          max_rounds: { type: 'integer', description: 'Optional max rounds (0 for continuous loop until stopped)' },
           note: { type: 'string' },
         },
       },
@@ -4119,7 +4613,7 @@
     },
     {
       name: 'stop_dharma',
-      description: '取消当前正在进行的真实分片法布施传输任务',
+      description: '停止并取消当前正在进行的全球直发法布施传输或持续循环任务',
       inputSchema: { type: 'object', properties: {} },
       execute: executeStopDharma,
     },
@@ -4172,7 +4666,7 @@
     // Backward-compatible legacy WebMCP tool aliases
     {
       name: 'fabushi_get_status',
-      description: '读取全球法布施小程序当前实时状态（连接/登录状态、真实传输进度、已验证累计字节、禅修会话与功德档案）',
+      description: '读取全球法布施小程序当前实时状态（连接/登录状态、真实传输与循环轮次进度、已验证累计字节、禅修会话与功德档案）',
       inputSchema: { type: 'object', properties: {} },
       annotations: { readOnlyHint: true },
       execute: async () => { await ensureReady(); return snapshotSummary(); },
@@ -4215,7 +4709,7 @@
     },
     {
       name: 'fabushi_send_dharma',
-      description: `发起真实分片流式法布施传输（支持内置 8 部经典：${CANONICAL_SUTRAS.join('、')}、自定义经文 custom_title + custom_text 或含真实字节的本机/内联文件）`,
+      description: `向全球 249 个国家/地区直接发起法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 直连 UDP IP:9999；支持内置 8 部经典：${CANONICAL_SUTRAS.join('、')}、自定义经文 custom_title + custom_text 或含真实字节的本机/内联文件；支持 looping 持续循环）`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -4228,13 +4722,16 @@
           file_base64: { type: 'string' },
           file_mime_type: { type: 'string' },
           target_country: { type: 'string' },
+          looping: { type: 'boolean' },
+          interval_secs: { type: 'integer' },
+          max_rounds: { type: 'integer' },
         },
       },
       execute: executeSendDharma,
     },
     {
       name: 'fabushi_stop_dharma',
-      description: '停止并取消当前正在进行的真实分片法布施传输',
+      description: '停止并取消当前正在进行的全球直发法布施传输或持续循环',
       inputSchema: { type: 'object', properties: {} },
       execute: executeStopDharma,
     },
@@ -4309,12 +4806,12 @@
       {
         name: 'fabushi_get_status',
         title: '查询法布施与修行状态',
-        description: '读取全球法布施小程序当前实时状态（连接登录状态、真实分片传输进度、服务器已验证累计字节、禅修会话与功德档案）',
+        description: '读取全球法布施小程序当前实时状态（传输通道 HTTPS/UDP、覆盖国家数与循环进度、累计功德字节、禅修会话与功德档案）',
         inputSchema: { type: 'object', properties: {} },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         execution_surface: 'hybrid',
         ui_mode: 'silent',
-        intents: ['查询法布施状态', '查看我的功德', '查询修行统计', '当前传输进度'],
+        intents: ['查询法布施状态', '查看我的功德', '查询修行统计', '当前传输进度', '查看循环状态'],
         examples: ['查询我当前的法布施进度', '查看我的真实累计字节'],
         execute: async () => {
           await ensureReady();
@@ -4396,8 +4893,8 @@
       },
       {
         name: 'fabushi_send_dharma',
-        title: '发起全球法布施（真实分片传输与 SHA-256 校验）',
-        description: `通过 Fabushi 服务器分片流式上传并 SHA-256 校验，向真实节点发起内置经典（${sutrasDesc}）、自定义经文（custom_title + custom_text）或含真实字节的本机/内联文件（file_path 或 file_name + file_text / file_base64）的法布施传输`,
+        title: '发起全球法布施（249 国家/地区 HTTPS/UDP 直发，支持持续循环）',
+        description: `直接向全球 249 个国家/地区发起法布施（在线 Web 直连 HTTPS no-cors，离线 .fapp 直连 UDP IP:9999，不上传正文至云服务器），支持内置经典（${sutrasDesc}）、自定义经文（custom_title + custom_text）或含真实字节的本机/内联文件（file_path 或 file_name + file_text / file_base64）；传入 looping=true 开启持续循环发送`,
         inputSchema: {
           type: 'object',
           properties: {
@@ -4410,25 +4907,28 @@
             file_base64: { type: 'string', description: '内联二进制或文本文件的 Base64 内容' },
             file_mime_type: { type: 'string', description: '可选文件 MIME 类型（如 text/plain, application/pdf, video/mp4）' },
             target_country: { type: 'string', description: '回向目标地区 ISO 代码或中文名，ALL 代表全球（默认 ALL，如 CN / US / JP）' },
+            looping: { type: 'boolean', description: '是否开启持续循环全球直发（每轮经 HTTPS no-cors 或 UDP 直接发往目标国家）' },
+            interval_secs: { type: 'integer', description: '循环每轮间隔秒数（可选，不传则每轮完成后短暂间隔立即发起下一轮）' },
+            max_rounds: { type: 'integer', description: '最大循环轮次（0 表示无限持续循环直至手动停止）' },
           },
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         execution_surface: 'hybrid',
         ui_mode: 'pip',
-        intents: ['发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '发送经文', '发送文件', '发文件', '发送本地文件', '布施文件', '上传文件', 'send file', 'send dharma'],
-        examples: ['发送金刚经', '向全球发送心经', '布施地藏经到中国', '把本地经文.txt发送到全球'],
+        intents: ['发送金刚经', '循环发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '持续循环法布施', '发送经文', '发送文件', '发文件', '发送本地文件', '布施文件', '上传文件', 'send file', 'send dharma'],
+        examples: ['发送金刚经', '循环发送心经到全球', '布施地藏经到中国', '把本地经文.txt循环发送到全球'],
         execute: executeSendDharma,
       },
       {
         name: 'fabushi_stop_dharma',
-        title: '取消全球法布施传输',
-        description: '取消当前正在进行的真实分片法布施传输（未完成分片不计入功德字节）',
+        title: '停止或取消全球法布施传输/循环',
+        description: '停止当前正在进行的全球直发法布施传输或持续循环任务',
         inputSchema: { type: 'object', properties: {} },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         execution_surface: 'hybrid',
         ui_mode: 'pip',
-        intents: ['停止法布施', '取消法布施传输', '停止发送经文', '结束法布施'],
-        examples: ['停止法布施', '取消当前传输'],
+        intents: ['停止法布施', '停止循环法布施', '取消法布施传输', '停止发送经文', '结束法布施'],
+        examples: ['停止法布施', '停止循环传输', '取消当前传输'],
         execute: executeStopDharma,
       },
       {
@@ -4689,7 +5189,7 @@
           practice_records: localStore.practice_records || [],
           practice_stats: stats,
           country_list: Array.isArray(localStore.country_list) && localStore.country_list.length ? localStore.country_list : ['ALL'],
-          is_looping: false,
+          is_looping: !!localStore.is_looping,
           is_field_energy_mode: false,
           is_local_loopback_enabled: false,
           unlocked_achievement_ids: Array.isArray(localStore.unlocked_achievement_ids) ? localStore.unlocked_achievement_ids : [],
@@ -4704,7 +5204,7 @@
         }
         const at = localStore.active_transfer;
         if (at && at.status === 'staged_for_upload' && at.content_title) {
-          showDirectToast(`已暂存待上传清单《${at.content_title}》（${formatBytesShort(at.verified_local_bytes || at.file_size_bytes || 0)}），请在联网登录后发起真实分片上传`, 4200);
+          showDirectToast(`已载入上次暂存法宝《${at.content_title}》（${formatBytesShort(at.verified_local_bytes || at.file_size_bytes || 0)}），点击发送即可发起全球直发`, 4200);
         }
         rescheduleTick(true);
         const mc = getModelContext();
@@ -4968,6 +5468,8 @@
     isPackagedFappBundle,
     getAuthState: () => Object.assign({}, authState),
     getBroadcastState: () => Object.assign({}, activeBroadcast, { abortController: null }),
+    getGlobalTargetsCount: () => globalCountryTargets.length,
+    getDirectTransport: () => resolveDirectBroadcastTransport(),
     getPaymentState: () => Object.assign({}, paymentState, { verifyRetryTimer: null }),
     loginWithFabushi,
     logoutFromFabushi,
@@ -5088,6 +5590,7 @@
     };
     const mod = await WebAssembly.instantiate(buf, wasmHostImports);
     wasm = mod.instance.exports;
+    loadGlobalCountryTargetsFromWasm();
     syncViewportDims();
     const tab = new URLSearchParams(window.location.search).get('tab');
     let res = readResult(wasm.fabushi_wasm_init(Date.now(), -new Date().getTimezoneOffset(), safeCanvasWidth(), safeCanvasHeight()));

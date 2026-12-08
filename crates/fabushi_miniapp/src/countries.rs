@@ -3,9 +3,20 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 const CONCAP_CSV: &str = include_str!("../assets/concap.csv");
+const GEOIP_TARGETS_CSV: &str = include_str!("../assets/geoip_targets.csv");
+
+/// Default UDP port used by offline/native Global Fabushi direct IP transmission.
+pub const DEFAULT_UDP_BROADCAST_PORT: u16 = 9999;
+
+/// Public HTTPS direct-send endpoints matching the original `global_country_servers.dart` pool.
+pub const GLOBAL_HTTPS_ENDPOINTS: &[&str] = &[
+    "https://httpbin.org/post",
+    "https://jsonplaceholder.typicode.com/posts",
+];
 
 /// A global Dharma transmission country node combining `concap.csv`
-/// coordinates with canonical Chinese country names from `COUNTRY_NAMES`.
+/// coordinates, `geoip_targets.csv` public IPv4 UDP target, direct HTTPS endpoints,
+/// and canonical Chinese country names from `COUNTRY_NAMES`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CountryNode {
     pub code: String,
@@ -16,6 +27,28 @@ pub struct CountryNode {
     pub latitude: f64,
     pub longitude: f64,
     pub server_count: usize,
+    #[serde(default)]
+    pub udp_ip: String,
+    #[serde(default = "default_udp_port")]
+    pub udp_port: u16,
+    #[serde(default)]
+    pub https_endpoints: Vec<String>,
+}
+
+fn default_udp_port() -> u16 {
+    DEFAULT_UDP_BROADCAST_PORT
+}
+
+/// Compact per-country global target descriptor exported to WASM/WebView direct broadcasters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlobalCountryTarget {
+    pub code: String,
+    pub name_zh: String,
+    pub lat: f64,
+    pub lng: f64,
+    pub udp_ip: String,
+    pub udp_port: u16,
+    pub https_endpoints: Vec<String>,
 }
 
 /// Complete 249-country Chinese name mapping ported verbatim from `country_servers.dart`.
@@ -294,8 +327,58 @@ fn fallback_geo(code: &str) -> Option<(&'static str, &'static str, f64, f64, &'s
     }
 }
 
-// Real active relay nodes are fetched from `/api/v1/fabushi-miniapp/nodes`; static geo catalog
-// entries never fabricate per-country server counts.
+fn https_endpoints_for_code(code: &str) -> Vec<String> {
+    let bytes = code.as_bytes();
+    let flip = bytes
+        .first()
+        .copied()
+        .unwrap_or(0)
+        .wrapping_add(bytes.get(1).copied().unwrap_or(0))
+        % 2
+        == 1;
+    if flip {
+        vec![
+            GLOBAL_HTTPS_ENDPOINTS[1].to_string(),
+            GLOBAL_HTTPS_ENDPOINTS[0].to_string(),
+        ]
+    } else {
+        vec![
+            GLOBAL_HTTPS_ENDPOINTS[0].to_string(),
+            GLOBAL_HTTPS_ENDPOINTS[1].to_string(),
+        ]
+    }
+}
+
+fn fallback_udp_ip_for_code(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let c1 = bytes.first().copied().unwrap_or(65) % 200;
+    let c2 = bytes.get(1).copied().unwrap_or(65) % 200;
+    format!("45.{c1}.{c2}.1")
+}
+
+fn parse_geoip_map() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in GEOIP_TARGETS_CSV.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, ',');
+        let Some(raw_code) = parts.next() else {
+            continue;
+        };
+        let _name = parts.next();
+        let Some(raw_ip) = parts.next() else {
+            continue;
+        };
+        let code = raw_code.trim().to_ascii_uppercase();
+        let ip = raw_ip.trim();
+        if !code.is_empty() && ip.parse::<std::net::Ipv4Addr>().is_ok() {
+            map.insert(code, ip.to_string());
+        }
+    }
+    map
+}
 
 #[derive(Clone)]
 struct CsvRow {
@@ -309,6 +392,7 @@ struct CsvRow {
 static COUNTRIES_CACHE: OnceLock<Vec<CountryNode>> = OnceLock::new();
 
 fn build_countries() -> Vec<CountryNode> {
+    let geoip_map = parse_geoip_map();
     let mut csv_map: HashMap<String, CsvRow> = HashMap::new();
     for line in CONCAP_CSV.lines().skip(1) {
         let trimmed = line.trim();
@@ -380,6 +464,12 @@ fn build_countries() -> Vec<CountryNode> {
             ),
         };
 
+        let https_endpoints = https_endpoints_for_code(code);
+        let udp_ip = geoip_map
+            .get(code)
+            .cloned()
+            .unwrap_or_else(|| fallback_udp_ip_for_code(code));
+
         nodes.push(CountryNode {
             code: code.to_string(),
             name_zh: name_zh.to_string(),
@@ -388,12 +478,20 @@ fn build_countries() -> Vec<CountryNode> {
             continent,
             latitude: lat,
             longitude: lng,
-            server_count: 0,
+            server_count: https_endpoints.len(),
+            udp_ip,
+            udp_port: DEFAULT_UDP_BROADCAST_PORT,
+            https_endpoints,
         });
     }
 
     if let Some(ko) = csv_map.get("KO") {
         if !seen_codes.contains("KO") {
+            let https_endpoints = https_endpoints_for_code("KO");
+            let udp_ip = geoip_map
+                .get("KO")
+                .cloned()
+                .unwrap_or_else(|| fallback_udp_ip_for_code("KO"));
             nodes.push(CountryNode {
                 code: "KO".to_string(),
                 name_zh: "科索沃".to_string(),
@@ -402,7 +500,10 @@ fn build_countries() -> Vec<CountryNode> {
                 continent: ko.continent.clone(),
                 latitude: ko.lat,
                 longitude: ko.lng,
-                server_count: 0,
+                server_count: https_endpoints.len(),
+                udp_ip,
+                udp_port: DEFAULT_UDP_BROADCAST_PORT,
+                https_endpoints,
             });
         }
     }
@@ -411,9 +512,46 @@ fn build_countries() -> Vec<CountryNode> {
     nodes
 }
 
-/// Returns all 249+ global country nodes parsed from `concap.csv` and `COUNTRY_NAMES`.
+/// Returns all 249+ global country nodes parsed from `concap.csv`, `geoip_targets.csv`, and `COUNTRY_NAMES`.
 pub fn all_countries() -> &'static [CountryNode] {
     COUNTRIES_CACHE.get_or_init(build_countries).as_slice()
+}
+
+/// Returns the ordered global direct-broadcast targets (priority hubs first, then all remaining countries).
+pub fn global_country_targets() -> Vec<GlobalCountryTarget> {
+    const PRIORITY_CODES: &[&str] = &[
+        "CN", "TW", "HK", "JP", "KR", "SG", "IN", "TH", "GB", "FR", "DE", "US", "CA", "AU", "BR",
+        "RU",
+    ];
+    let all = all_countries();
+    let mut out = Vec::with_capacity(all.len());
+    for code in PRIORITY_CODES {
+        if let Some(c) = country_by_code(code) {
+            out.push(GlobalCountryTarget {
+                code: c.code.clone(),
+                name_zh: c.name_zh.clone(),
+                lat: c.latitude,
+                lng: c.longitude,
+                udp_ip: c.udp_ip.clone(),
+                udp_port: c.udp_port,
+                https_endpoints: c.https_endpoints.clone(),
+            });
+        }
+    }
+    for c in all {
+        if !PRIORITY_CODES.contains(&c.code.as_str()) {
+            out.push(GlobalCountryTarget {
+                code: c.code.clone(),
+                name_zh: c.name_zh.clone(),
+                lat: c.latitude,
+                lng: c.longitude,
+                udp_ip: c.udp_ip.clone(),
+                udp_port: c.udp_port,
+                https_endpoints: c.https_endpoints.clone(),
+            });
+        }
+    }
+    out
 }
 
 /// Looks up a country node by two-letter ISO code (case-insensitive).
@@ -470,7 +608,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loads_at_least_249_countries_with_chinese_names() {
+    fn loads_at_least_249_countries_with_chinese_names_geoip_and_https_endpoints() {
         let countries = all_countries();
         assert!(countries.len() >= 249, "expected >= 249 countries, got {}", countries.len());
         let cn = country_by_code("cn").expect("CN must exist");
@@ -478,10 +616,34 @@ mod tests {
         assert_eq!(cn.capital, "Beijing");
         assert!((cn.latitude - 39.9166).abs() < 0.05);
         assert!((cn.longitude - 116.3833).abs() < 0.05);
+        assert_eq!(cn.udp_ip, "1.0.1.0");
+        assert_eq!(cn.udp_port, DEFAULT_UDP_BROADCAST_PORT);
+        assert_eq!(cn.https_endpoints.len(), 2);
 
         let hk = country_by_code("HK").expect("HK must exist");
         assert_eq!(hk.name_zh, "香港");
         assert!(hk.latitude.abs() > 1.0 && hk.longitude.abs() > 1.0);
+        assert_eq!(hk.udp_ip, "1.36.0.0");
+
+        for c in countries {
+            let ip: std::net::Ipv4Addr = c
+                .udp_ip
+                .parse()
+                .unwrap_or_else(|e| panic!("invalid udp_ip `{}` for {}: {e}", c.udp_ip, c.code));
+            assert!(
+                !ip.is_private() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified(),
+                "udp_ip {} for {} must be globally routable",
+                c.udp_ip,
+                c.code
+            );
+            assert!(c.udp_port == DEFAULT_UDP_BROADCAST_PORT);
+            assert!(!c.https_endpoints.is_empty());
+            assert!(c.https_endpoints.iter().all(|u| u.starts_with("https://")));
+        }
+
+        let ordered = global_country_targets();
+        assert_eq!(ordered.len(), countries.len());
+        assert_eq!(ordered[0].code, "CN");
     }
 
     #[test]

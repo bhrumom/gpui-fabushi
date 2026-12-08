@@ -788,6 +788,7 @@ pub fn default_host_capabilities(platform: AppPlatform) -> BTreeSet<String> {
     if matches!(platform, AppPlatform::Web | AppPlatform::Extension) {
         caps.remove("ui.haptics");
         caps.remove("vault.secrets");
+        caps.remove("net.udp");
     }
     caps
 }

@@ -39,6 +39,7 @@ pub const CANONICAL_APP_CAPABILITIES: &[&str] = &[
     "storage.sync",
     "vault.secrets",
     "net.fetch",
+    "net.udp",
     "chat.readContext",
     "chat.sendCard",
     "chat.sendMessage",

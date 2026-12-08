@@ -431,6 +431,16 @@ impl HostBridgeDispatcher {
                 }
                 self.handle_net_fetch(req, &rec, &sanitized_params).await
             }
+            "net.udp.send" | "net.udp.sendBatch" => {
+                if let Some(err) = require_cap(req, &cap_token, "net.udp") {
+                    return err;
+                }
+                if req.method == "net.udp.sendBatch" {
+                    self.handle_net_udp_send_batch(req, &sanitized_params).await
+                } else {
+                    self.handle_net_udp_send(req, &sanitized_params).await
+                }
+            }
             "ui.toast" => self.handle_ui_action(req, &cap_token, "ui.toast", &sanitized_params),
             "ui.modal" => self.handle_ui_action(req, &cap_token, "ui.modal", &sanitized_params),
             "ui.setChrome" => {

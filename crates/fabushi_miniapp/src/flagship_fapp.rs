@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub const FLAGSHIP_APP_ID: &str = "com.fabushi.global-dharma";
 pub const FLAGSHIP_APP_SLUG: &str = "global-dharma";
-pub const FLAGSHIP_APP_VERSION: &str = "1.5.0";
+pub const FLAGSHIP_APP_VERSION: &str = "1.6.0";
 pub const FLAGSHIP_BUILTIN_KEY_ID: &str = "fabushi-official-v1";
 pub const FLAGSHIP_DEFAULT_SIGNED_AT: &str = "2026-12-08T00:00:00Z";
 
@@ -149,6 +149,10 @@ pub fn flagship_payload_files() -> BTreeMap<String, Vec<u8>> {
     files.insert(
         "assets/concap.csv".to_string(),
         include_bytes!("../assets/concap.csv").to_vec(),
+    );
+    files.insert(
+        "assets/geoip_targets.csv".to_string(),
+        include_bytes!("../assets/geoip_targets.csv").to_vec(),
     );
     files.insert(
         "assets/r2-files-list.json".to_string(),
@@ -598,6 +602,63 @@ mod tests {
             assert!(
                 app_js.contains(required),
                 "flagship ui/web/app.js missing required loop toggle/orchestration hook `{required}`"
+            );
+        }
+    }
+
+    #[test]
+    fn flagship_v1_6_bundles_global_249_targets_https_no_cors_and_offline_udp() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(flagship_manifest_json()).expect("valid manifest.json");
+        let opt_caps = manifest["capabilities"]["optional"]
+            .as_array()
+            .expect("optional capabilities array");
+        assert!(
+            opt_caps.iter().any(|c| c == "net.udp"),
+            "manifest.json must declare optional net.udp capability for offline .fapp UDP broadcast"
+        );
+        let allow_hosts = manifest["network"]["allowHosts"]
+            .as_array()
+            .expect("allowHosts array");
+        for host in ["httpbin.org", "jsonplaceholder.typicode.com"] {
+            assert!(
+                allow_hosts.iter().any(|h| h == host),
+                "manifest.json allowHosts must include `{host}`"
+            );
+        }
+
+        let files = flagship_payload_files();
+        assert!(
+            files.contains_key("assets/geoip_targets.csv"),
+            "flagship .fapp must include assets/geoip_targets.csv"
+        );
+        let csv_str = std::str::from_utf8(&files["assets/geoip_targets.csv"]).expect("utf8 csv");
+        assert!(
+            csv_str.lines().count() >= 250,
+            "geoip_targets.csv must include header + >=249 country IPs"
+        );
+
+        let wasm_bytes = &files["logic/plugin.wasm"];
+        assert!(
+            wasm_bytes
+                .windows(b"fabushi_wasm_global_targets".len())
+                .any(|w| w == b"fabushi_wasm_global_targets"),
+            "logic/plugin.wasm must export fabushi_wasm_global_targets"
+        );
+
+        let app_js = std::str::from_utf8(&files["ui/web/app.js"]).expect("utf8 app.js");
+        for required in [
+            "fabushi_wasm_global_targets",
+            "mode: 'no-cors'",
+            "net.udp.send",
+            "resolveDirectBroadcastTransport",
+            "broadcast/direct-receipt",
+            "getGlobalTargetsCount",
+            "getDirectTransport",
+        ] {
+            assert!(
+                app_js.contains(required),
+                "flagship ui/web/app.js missing global direct broadcast symbol `{required}`"
             );
         }
     }

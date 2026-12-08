@@ -614,3 +614,99 @@ fn review_pass_2_hardening_rollback_pin_headers_slash_and_diff_parity() {
     assert!(diff.added_hosts.contains(&"localhost".to_string()));
 }
 
+#[tokio::test]
+async fn net_udp_bridge_enforces_capability_and_blocks_ssrf_private_and_amplification_ports() {
+    let tmp = TempDir::new().unwrap();
+    let (sk, vk) = generate_ed25519_keypair().unwrap();
+    let policy = FappVerificationPolicy::default().with_trusted_key("fabushi-test-key-1", vk);
+    let installer = Arc::new(FabushiAppInstaller::open(tmp.path().join("apps")).unwrap());
+    let storage = Arc::new(AppStorageStore::open(tmp.path().join("s.db"), "dev-1").unwrap());
+    let bridge = HostBridgeDispatcher::new(
+        Arc::clone(&installer),
+        Arc::clone(&storage),
+        AppPlatform::Desktop,
+    );
+
+    // 1. App WITHOUT net.udp capability is denied with PERMISSION_DENIED.
+    let pkg_no_udp = build_sample_signed_fapp(
+        sample_manifest("com.fabushi.noudp", "noudp", "1.0.0"),
+        "<html>no-udp</html>",
+        &sk,
+        "fabushi-test-key-1",
+    );
+    installer
+        .install_from_bytes(&pkg_no_udp, &policy, &InstallOptions::default())
+        .unwrap();
+    let denied = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "u1".to_string(),
+            app_id: "com.fabushi.noudp".to_string(),
+            method: "net.udp.send".to_string(),
+            params: json!({
+                "ip": "8.8.8.8",
+                "port": 9999,
+                "payloadBase64": "aGVsbG8="
+            }),
+        })
+        .await;
+    assert!(!denied.ok);
+    assert_eq!(denied.error.unwrap().code, RPC_ERR_PERMISSION_DENIED);
+
+    // 2. App WITH optional net.udp capability on Desktop gets net.udp granted,
+    //    but loopback, cloud IMDS, private subnets, DNS/amplification ports, and hostnames are blocked.
+    let mut m_udp = sample_manifest("com.fabushi.withudp", "withudp", "1.0.0");
+    m_udp.capabilities.optional.push("net.udp".to_string());
+    let pkg_udp = build_sample_signed_fapp(m_udp.clone(), "<html>udp</html>", &sk, "fabushi-test-key-1");
+    let installed = installer
+        .install_from_bytes(&pkg_udp, &policy, &InstallOptions::default())
+        .unwrap();
+    assert!(installed
+        .record
+        .granted_capabilities
+        .iter()
+        .any(|c| c == "net.udp"));
+
+    for (id, ip, port) in [
+        ("u-loopback", "127.0.0.1", 9999u16),
+        ("u-imds", "169.254.169.254", 9999u16),
+        ("u-rfc1918", "10.0.0.1", 9999u16),
+        ("u-dns-amp", "8.8.8.8", 53u16),
+        ("u-ssdp-amp", "8.8.8.8", 1900u16),
+        ("u-mdns-amp", "8.8.8.8", 5353u16),
+        ("u-hostname", "example.com", 9999u16),
+    ] {
+        let resp = bridge
+            .dispatch(&HostBridgeRequest {
+                protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+                id: id.to_string(),
+                app_id: "com.fabushi.withudp".to_string(),
+                method: "net.udp.send".to_string(),
+                params: json!({
+                    "ip": ip,
+                    "port": port,
+                    "payloadBase64": "aGVsbG8="
+                }),
+            })
+            .await;
+        assert!(!resp.ok, "target {ip}:{port} must be blocked");
+        assert_eq!(
+            resp.error.unwrap().code,
+            RPC_ERR_NETWORK_BLOCKED,
+            "target {ip}:{port} must return NETWORK_BLOCKED"
+        );
+    }
+
+    // 3. On Web platform, optional net.udp gracefully degrades and is NOT granted.
+    let web_host = default_host_capabilities(AppPlatform::Web);
+    assert!(!web_host.contains("net.udp"));
+    let mut grants: std::collections::BTreeSet<String> =
+        m_udp.capabilities.required.iter().cloned().collect();
+    grants.insert("net.udp".to_string());
+    let negotiated = negotiate_capabilities(&m_udp, AppPlatform::Web, "1.0.0", &web_host, &grants)
+        .expect("web negotiation with optional net.udp succeeds");
+    assert!(!negotiated.granted.contains("net.udp"));
+    assert!(negotiated.degraded_optional.contains("net.udp"));
+}
+
+

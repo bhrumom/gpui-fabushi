@@ -4114,3 +4114,35 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, zero `#![allow(dead_code|unused)]`, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+### 2026-12-08 — Fabushi v2.28.0: Global Dharma MiniApp (`v1.6.0`) Direct 249-Country HTTPS `no-cors` & Offline `.fapp` Native UDP IP Broadcast (Append-Only)
+
+- **Architecture Restoration Scope (`crates/fabushi_miniapp/{assets/geoip_targets.csv, src/countries.rs, src/lib.rs, src/state.rs, src/web_server.rs, src/flagship_fapp.rs, fapp/manifest.json, fapp/skills/SKILL.md}`, `crates/fabushi_miniapp_wasm/{src/lib.rs, host_shell.html}`, `crates/fabushi_harness/src/apps/{runtime_udp.rs, runtime.rs, manifest.rs, manifest_validation.rs, mod.rs, tests_security.rs}`)**:
+  - **249-Country GeoIP & Dual-Transport Catalog**:
+    - Embedded `assets/geoip_targets.csv` (249 verified globally routable public IPv4 targets matching `COUNTRY_NAMES` 1:1, default port `:9999`) alongside the global HTTPS endpoint pool (`https://httpbin.org/post`, `https://jsonplaceholder.typicode.com/posts`), exported to JS via new WASM C-ABI `fabushi_wasm_global_targets`.
+    - Extended `UiCommand::TransferChunkAcked` with `country_code: Option<String>` and `spawn_visual_beam_for_country` so per-country deliveries fire golden beams to exact country coordinates without bumping `ui_revision`, and removed the unauthenticated hard block on direct global broadcast while keeping zero fabricated timer bytes.
+  - **Online Web MiniApp — Direct Browser HTTPS `no-cors` (Zero Cloud Server Payload Upload)**:
+    - Rewrote `startRealBroadcast` in `host_shell.html` (synced with `assets/hosted_bundle.html` via `scripts/build_fabushi_miniapp_wasm.py`, preserving `v2.26.4` loop switch & low-power invariants) to send directly across all selected target countries (up to 249) via `fetch(url, { method: 'POST', mode: 'no-cors', cache: 'no-store', credentials: 'omit', headers: { 'Content-Type': 'text/plain;charset=UTF-8' }, body })` with `CONCURRENCY = 4`, `O(1)`-RAM streaming SHA-256, and continuous loop support — requiring zero host bridge and uploading zero file bytes to `connect.ombhrum.com`.
+  - **Offline `.fapp` Package — Controlled Native OS UDP Direct-to-IP (`net.udp`)**:
+    - Added controlled `fabushi.host.v1` optional capability `net.udp` (`net.udp.send` / `net.udp.sendBatch`) in `crates/fabushi_harness/src/apps/runtime_udp.rs` (`495` lines, `<= 800` `H1`): parses strict `IpAddr` literals validated by `browser_policy::is_public_ip`, blocks ports `< 1024` and reflection/amplification ports (`1900`, `5353`, `11211`), fragments payloads into MTU-safe `<= 1400`-byte datagrams over real `tokio::net::UdpSocket`, and gracefully degrades `net.udp` out of `Web` / `Extension` host capabilities.
+    - Upgraded flagship `.fapp` (`com.fabushi.global-dharma`) to `v1.6.0` declaring optional `net.udp`, bundling `assets/geoip_targets.csv`, and adding `httpbin.org` + `jsonplaceholder.typicode.com` to `network.allowHosts` for strict-CSP parity and automatic SemVer upgrade from `v1.5.0`.
+  - **Cloud Server Lightweight Merit Sync**:
+    - Added `POST /api/v1/fabushi-miniapp/broadcast/direct-receipt` (~500 B JSON receipt only, `MiniAppAuth`, transport enum validation, 64-hex SHA-256 check, ISO country deduplication, `delivered_bytes <= min(content_bytes * countries, 512 MiB)` cap, idempotent persistence) and enriched `GET /api/v1/fabushi-miniapp/nodes` with `global_country_count` and `direct_transports: ["https_no_cors", "udp_direct"]`, while keeping legacy `/transfer` `410 Gone` and `/broadcast/sessions` intact.
+- **Automated Verification Results (`--locked`)**:
+  - `python3 scripts/build_fabushi_miniapp_wasm.py`: **PASS** (`1,357,185` bytes, `27` exports verified incl. `fabushi_wasm_global_targets`); extracted JS `node --check` + zero forbidden primitives: **PASS**.
+  - `cargo test --manifest-path crates/fabushi_miniapp_wasm/Cargo.toml`: **14 / 14 PASS**.
+  - `cargo test -p fabushi_miniapp --all-features`: **35 / 35 PASS** (`33` unit + `2` integration, incl. `direct_global_broadcast_receipt_syncs_merit_idempotently_without_uploading_file_chunks` and `flagship_v1_6_bundles_global_249_targets_https_no_cors_and_offline_udp`).
+  - `cargo test --locked -p fabushi_harness --lib apps::`: **54 / 54 PASS** (incl. `udp_target_validator_enforces_public_ip_and_safe_ports`, `udp_datagram_fragmentation_delivers_exact_bytes_over_real_os_socket`, and `net_udp_bridge_enforces_capability_and_blocks_ssrf_private_and_amplification_ports`).
+  - `cargo test --offline --locked -p gpui_telegram_server --test fabushi_miniapp_mount_e2e_tests --test fapp_apps_routes_tests`: **7 / 7 PASS** (`1` + `6`).
+  - `cargo test --locked -p gpui_telegram_agent --test miniapp_famap_tests`: **15 / 15 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS** (at `v2.28.0`).
+  - `cargo test --offline --locked -p gpui_telegram_desktop --lib components::bots::fapp_host::tests::`: **34 / 34 PASS** (incl. SemVer auto-upgrade & strict CSP).
+  - `cargo check --locked -p gpui_telegram_server -p gpui_telegram_cli` & `cargo check --locked -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`0` warnings in modified crates).
+  - **Total Verified: 164 / 164 PASS (`0` failures)**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.28.0` across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.27.0 -> 2.28.0` + `fabushi_miniapp` `1.5.0 -> 1.6.0`, 0 third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (123 entries, `2.28.0` at index `0`, `2.27.0` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

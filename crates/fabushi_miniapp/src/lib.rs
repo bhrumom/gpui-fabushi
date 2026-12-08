@@ -66,6 +66,10 @@ pub fn asset_bytes(name: &str) -> Option<(&'static [u8], &'static str)> {
             include_bytes!("../assets/concap.csv"),
             "text/csv; charset=utf-8",
         )),
+        "geoip_targets.csv" | "data/geoip_targets.csv" => Some((
+            include_bytes!("../assets/geoip_targets.csv"),
+            "text/csv; charset=utf-8",
+        )),
         "r2-files-list.json" | "data/r2-files-list.json" => Some((
             include_bytes!("../assets/r2-files-list.json"),
             "application/json",

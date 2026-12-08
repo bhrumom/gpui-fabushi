@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.28.0",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.28.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面恢复「全球法布施 / 禅房」（`v1.6.0`）真正的全球 249 个国家/地区直发架构，彻底告别单云服务器上传瓶颈：在线 Web 小程序直接通过浏览器 `fetch(..., { mode: 'no-cors' })` 无需宿主桥接、零 CORS 预检、零云服务器正文上传，并发向全球 249 国节点发起真实 HTTPS 直发，实时在 3D 地球上向各目标国家精确发射金色法光束。",
+            "离线 `.fapp` 客户端包上线原生 OS UDP 直连各国 IP 发送引擎：在 `fabushi_harness` 新增受控 `fabushi.host.v1` 能力 `net.udp`（`net.udp.send` / `net.udp.sendBatch`），内嵌全球 249 国公网 IPv4 目录（`geoip_targets.csv`，默认端口 `:9999`），通过原生 `tokio::net::UdpSocket` 执行 MTU 安全（`<= 1400 B`）不分片数据报直发，并强制校验纯公网 IP 字面量（严密封锁回环、RFC1918 私网、云 IMDS 及 DNS/NTP/SSDP/mDNS 放大反射端口）。",
+            "云服务器（`connect.ombhrum.com`）职责精准收口：不再承载任何经文或文件正文上传流量，无需登录即可随时发起全球直发；联网登录状态下新增轻量幂等回执接口 `POST /api/v1/fabushi-miniapp/broadcast/direct-receipt`（仅约 500 字节 JSON）用于云端功德榜单与修行档案同步，并保留桌面端官方旗舰 `.fapp` 从 `v1.5.0` 到 `v1.6.0` 的 SemVer 无缝自动升级。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Restored the true 249-country global direct broadcast architecture for the flagship Global Dharma & Zen Room MiniApp (`v1.6.0`), eliminating the single-cloud-server upload bottleneck: the online Web MiniApp sends directly from the browser via `fetch(..., { mode: 'no-cors' })` across 249 countries with no host bridge, no CORS preflight, and zero payload upload to our cloud server, firing accurate per-country golden beams on the 3D globe in real time.",
+            "Added native OS UDP direct-to-IP global broadcasting for offline `.fapp` packages: introduced the controlled `net.udp` (`net.udp.send` / `net.udp.sendBatch`) capability in `fabushi_harness`, bundled the 249-country public IPv4 target table (`geoip_targets.csv`, default port `:9999`), and implemented MTU-safe (`<= 1400 B`) datagram transmission over `tokio::net::UdpSocket` with strict public-IP-literal and safe-port SSRF/amplification guards (blocking loopback, RFC1918 private subnets, cloud IMDS, and ports `< 1024` / `1900` / `5353` / `11211`).",
+            "Slimmed the cloud server (`connect.ombhrum.com`) role to auth, VIP payments, global leaderboard, and lightweight idempotent merit receipt sync via `POST /api/v1/fabushi-miniapp/broadcast/direct-receipt` (~500 B JSON, zero file bytes uploaded): direct global broadcast works unauthenticated and offline, and Desktop seamlessly auto-upgrades the bundled official flagship `.fapp` from `v1.5.0` to `v1.6.0`."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.27.0",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.27.0",

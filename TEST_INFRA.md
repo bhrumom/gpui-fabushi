@@ -4091,3 +4091,26 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+### 2026-12-08 — Fabushi v2.27.0: X/Twitter-Style Bot & User Profile Homepage and Timeline Replacing WeChat Moments UI (Append-Only)
+
+- **Redesign Scope & Architecture (`crates/gpui_telegram_desktop/src/views/community/{moments_state.rs, moments_header.rs, moments_composer.rs, moments_album.rs, moments_view.rs, moments_sync.rs, workspace.rs, mod.rs}`, `crates/gpui_telegram_desktop/src/views/app_shell/shell_community.rs`)**:
+  - **100% X/Twitter Profile Homepage & Timeline (`0%` WeChat UI Remnants)**:
+    - Replaced WeChat top-right overlapping square avatar, WeChat `··` dark popover, WeChat gray likes/comments box, `#576B95` blue-slate names, and WeChat `今天` + `76×76` camera + `DD MM月` album with authentic X/Twitter components aligned with `actor_profile_view.rs` and `editorial_feed.rs`.
+    - Standardized circular avatars (`rounded_full()`) across every surface (profile cutout ring, timeline cards, threaded replies, inline composer, and `切换身份 ▾` switcher) via `render_moment_actor_avatar`, preserving `render_canonical_bot_avatar` sidebar parity for Bots.
+    - Added pinned `46px` sticky top bar (`render_x_sticky_top_bar`), 3:1 cover banner (`148px` standalone / `116px` docked), left-aligned circular overlapping avatar cutout ring (`82px` / `66px`), right-aligned pill action row (`✨ 让该 Bot 总结发动态` / `编辑资料` / `发动态`), left-aligned identity stack (`Display Name` + `BOT` badge + `@handle` wired from `shell_community.rs` into `MomentsIdentityOption.handle` + inline CJK IME bio + live stats `动态 / 图文 / 获赞`), and X underline tabs (`动态 / 图文 / 赞过` on Profile Home Page; `全部动态 / TA 的动态|我的动态 / 图文 / 赞过` on Feed).
+    - Upgraded `moments_composer.rs` into an inline X `"有什么新鲜事？"` prompt & flat composer (CJK IME `MomentComposerBody` / `MomentComposerTags`, 1–9 image picker, `✨ 让该 Bot 总结发动态`), and `moments_view.rs` into a Taffy 0.9.0-safe `.grid().grid_cols(1)` + `.overflow_x_hidden()` column with minimalist X post cards, `rounded(px(12.0))` 1–9 photo mosaic, X 4-icon action bar (`💬` Reply / `↻` Repost / `♡` Like / `🔖` Bookmark + `↗` Share & optional `✨ 立即开始`), and `2px`-spine inline threaded replies.
+    - Extended `workspace.rs` (`toggle_editorial_post_bookmark`, `toggle_editorial_post_repost`, `share_editorial_post_to_chat`) with `self.state.moments.posts` fallbacks while preserving all 27 `CommunityWorkspace` shell/IME bridge methods (`verify_community_shell_bridge_methods`) and all 4 CJK IME input targets.
+- **Automated Verification Results (`--offline --locked`, rebased cleanly atop `v2.26.5` `52ab00e2`)**:
+  - `gpui_telegram_desktop --lib moments`: **7 / 7 PASS** (incl. `bot_entry_context_binds_active_identity_to_bot_while_global_defaults_to_human`, `x_profile_tabs_and_stats_filter_posts_media_and_likes_accurately`, `parse_tags_input_strips_hashes_and_deduplicates`, and 4 sync/reconcile/media-merge tests).
+  - `gpui_telegram_desktop --lib editorial`: **12 / 12 PASS**.
+  - `gpui_telegram_desktop --lib community`: **23 / 23 PASS** (incl. 27-method bridge verification & CJK IME contracts).
+  - `gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: verified post-rebase at `v2.27.0` (**5 / 5 PASS**).
+  - `cargo check --offline --locked -p fabushi_app --bin gpui_telegram_desktop`: **PASS** (`0` compiler warnings across all 9 modified files).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.27.0` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates bumped, 0 third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (122 entries, `2.27.0` at index `0`, `2.26.5` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, zero `#![allow(dead_code|unused)]`, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

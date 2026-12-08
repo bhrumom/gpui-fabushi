@@ -1,10 +1,9 @@
-//! State models, cover presets, identity resolution, and chronological date grouping
-//! for the WeChat-Moments-style Fabushi Social Moments ("动态") workspace.
+//! State models, cover presets, identity resolution, stats, and tab filtering
+//! for the X/Twitter-style Fabushi Moments ("动态") workspace.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use chrono::{Datelike, Local};
 use fabushi_harness::feed::{
     DEFAULT_COVER_PRESET, FeedAuthorKind, FeedMomentComment, FeedMomentProfile, FeedPost,
     MAX_MOMENT_TAGS, MomentActorIdentity,
@@ -15,22 +14,52 @@ use fabushi_harness::feed::{
 pub enum MomentsEntryContext {
     /// Global entry (left sidebar `动态` row / `+`, far-left `AppleAppSidebar` `动态` icon,
     /// or right-sidebar `动态` inside a non-bot chat). Defaults to the current human user
-    /// with an explicit `切换身份 ▾` switcher across self and all Bots.
+    /// with an explicit X-style `切换身份 ▾` switcher across self and all Bots.
     #[default]
     Global,
     /// Per-Bot entry (right-sidebar `动态` tab inside a Bot chat). Immediately binds the
-    /// cover header, avatar, display name, and posting/album actions to that specific Bot.
+    /// X/Twitter profile header, avatar, display name, `@handle`, bio, and posting actions
+    /// to that specific Bot.
     Bot { chat_id: u64, bot_user_id: i64 },
 }
 
 /// Active screen within the Moments surface.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum MomentsSubView {
-    /// Unified timeline displaying Moments from self, other users, Bots, and curated briefings.
+    /// Unified X/Twitter timeline displaying posts from self, other users, Bots, and curated briefings.
     #[default]
     Feed,
-    /// WeChat-style personal/bot chronological Profile Album (`今天` + camera tile, `DD MM月` groups).
+    /// X/Twitter Profile Home Page for a specific Human or Bot actor (`动态` / `图文` / `赞过`).
     ProfileAlbum { actor_id: String },
+}
+
+/// Active underline tab on an actor's X/Twitter Profile Home Page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MomentsProfileTab {
+    #[default]
+    Posts,
+    Media,
+    Likes,
+}
+
+/// Active underline tab on the main X/Twitter Moments timeline (Global or Per-Bot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MomentsFeedTab {
+    /// Unified stream across self, other users, Bots, and curated briefings.
+    #[default]
+    All,
+    /// Posts authored specifically by the active/bound identity.
+    ActorPosts,
+    /// Posts containing image attachments (1–9 photos).
+    Media,
+    /// Posts liked by the active/bound identity.
+    Liked,
+}
+
+/// Cleans a raw username/handle string by trimming whitespace and leading `@`.
+pub fn clean_moment_handle(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().trim_start_matches('@').trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
 }
 
 /// Switchable Human or Bot identity resolved from live `AppShell` session + `FabushiBotHost` data.
@@ -39,6 +68,7 @@ pub struct MomentsIdentityOption {
     pub actor_id: String,
     pub actor_kind: FeedAuthorKind,
     pub display_name: String,
+    pub handle: Option<String>,
     pub bio: String,
     pub bot_id: Option<i64>,
     pub chat_id: Option<u64>,
@@ -51,6 +81,43 @@ pub struct MomentsIdentityOption {
 impl MomentsIdentityOption {
     pub fn is_bot(&self) -> bool {
         self.actor_kind == FeedAuthorKind::Bot
+    }
+
+    /// Formats a clean `@handle` for X/Twitter headers and post cards, deriving a deterministic
+    /// fallback from `bot_id` / `actor_id` when no explicit username is available.
+    pub fn display_handle(&self) -> String {
+        if let Some(h) = self.handle.as_deref().and_then(clean_moment_handle) {
+            return format!("@{h}");
+        }
+        if self.actor_id == "system:fabushi" {
+            return "@fabushi".to_string();
+        }
+        if let Some(bid) = self.bot_id.filter(|&id| id > 0) {
+            return format!("@bot_{bid}");
+        }
+        if let Some(rest) = self.actor_id.strip_prefix("user:") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return format!("@user_{trimmed}");
+            }
+        }
+        let safe: String = self
+            .actor_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let trimmed = safe.trim_matches('_');
+        if trimmed.is_empty() {
+            "@fabushi".to_string()
+        } else {
+            format!("@{trimmed}")
+        }
     }
 
     pub fn to_moment_actor_identity(&self) -> MomentActorIdentity {
@@ -74,6 +141,7 @@ impl MomentsIdentityOption {
             } else {
                 "Me".to_string()
             },
+            handle: None,
             bio: String::new(),
             bot_id: None,
             chat_id: None,
@@ -106,7 +174,7 @@ pub struct MomentCoverPreset {
     pub accent_hex: u32,
 }
 
-/// Curated WeChat-inspired dark cover banner themes (`cosmic_nebula` is the default).
+/// Curated cover banner themes (`cosmic_nebula` is the default).
 pub const MOMENT_COVER_PRESETS: [MomentCoverPreset; 5] = [
     MomentCoverPreset {
         id: DEFAULT_COVER_PRESET,
@@ -168,22 +236,13 @@ pub fn resolve_cover_preset(id: &str) -> &'static MomentCoverPreset {
         .unwrap_or(&MOMENT_COVER_PRESETS[0])
 }
 
-/// Chronological local-date group rendered in the WeChat Profile Album view.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MomentAlbumDateGroup {
-    pub year: i32,
-    pub month: u32,
-    pub day: u32,
-    pub is_today: bool,
-    pub is_yesterday: bool,
-    pub post_indices: Vec<usize>,
-}
-
-/// Complete client-side UI state for the WeChat-Moments-style `动态` surface.
+/// Complete client-side UI state for the X/Twitter-style `动态` surface.
 #[derive(Debug, Clone, Default)]
 pub struct MomentsUiState {
     pub entry_context: MomentsEntryContext,
     pub sub_view: MomentsSubView,
+    pub feed_tab: MomentsFeedTab,
+    pub profile_tab: MomentsProfileTab,
     pub human_identity: Option<MomentsIdentityOption>,
     pub identities: Vec<MomentsIdentityOption>,
     pub active_identity_id: String,
@@ -206,7 +265,6 @@ pub struct MomentsUiState {
     pub bio_draft: String,
     pub expanded_body_post_ids: HashSet<String>,
     pub expanded_comments_post_ids: HashSet<String>,
-    pub expanded_album_post_id: Option<String>,
     pub is_syncing: bool,
     pub last_sync_ms: i64,
     pub sync_error: Option<String>,
@@ -248,7 +306,7 @@ impl MomentsUiState {
         MomentsIdentityOption::fallback_human(is_zh)
     }
 
-    /// Returns the actor displayed in the top cover banner + overlapping avatar seam.
+    /// Returns the actor displayed in the X/Twitter Profile Header.
     pub fn header_actor(&self, is_zh: bool) -> MomentsIdentityOption {
         match &self.sub_view {
             MomentsSubView::Feed => self.active_identity(is_zh),
@@ -272,11 +330,18 @@ impl MomentsUiState {
                 return human.clone();
             }
         }
+        let post_handle = self
+            .posts
+            .iter()
+            .find(|p| is_actor_post(p, trimmed))
+            .and_then(|p| p.author_handle.as_deref())
+            .and_then(clean_moment_handle);
         if let Some(prof) = self.profiles.get(trimmed) {
             return MomentsIdentityOption {
                 actor_id: prof.actor_id.clone(),
                 actor_kind: prof.actor_kind,
                 display_name: prof.display_name.clone(),
+                handle: post_handle,
                 bio: prof.bio.clone(),
                 bot_id: prof.bot_id,
                 chat_id: None,
@@ -304,6 +369,7 @@ impl MomentsUiState {
                         .unwrap_or_else(|| trimmed.to_string()),
                     actor_kind: post.author_kind,
                     display_name: name,
+                    handle: post.author_handle.as_deref().and_then(clean_moment_handle),
                     bio: String::new(),
                     bot_id: post.author_bot_id,
                     chat_id: None,
@@ -322,6 +388,7 @@ impl MomentsUiState {
                         actor_id: like.actor_id.clone(),
                         actor_kind: like.actor_kind,
                         display_name: like.actor_name.clone(),
+                        handle: None,
                         bio: String::new(),
                         bot_id: parse_bot_id_from_actor_id(&like.actor_id),
                         chat_id: None,
@@ -338,6 +405,7 @@ impl MomentsUiState {
                         actor_id: cmt.author_id.clone(),
                         actor_kind: cmt.author_kind,
                         display_name: cmt.author_name.clone(),
+                        handle: None,
                         bio: String::new(),
                         bot_id: parse_bot_id_from_actor_id(&cmt.author_id),
                         chat_id: None,
@@ -354,6 +422,7 @@ impl MomentsUiState {
                 actor_id: "system:fabushi".to_string(),
                 actor_kind: FeedAuthorKind::SystemEditorial,
                 display_name: "Fabushi".to_string(),
+                handle: Some("fabushi".to_string()),
                 bio: if is_zh {
                     "个人精选与智能动态".to_string()
                 } else {
@@ -376,6 +445,7 @@ impl MomentsUiState {
             actor_id: trimmed.to_string(),
             actor_kind: kind,
             display_name: trimmed.to_string(),
+            handle: None,
             bio: String::new(),
             bot_id: parse_bot_id_from_actor_id(trimmed),
             chat_id: None,
@@ -412,6 +482,47 @@ impl MomentsUiState {
             }
         }
         fallback_bio.trim().to_string()
+    }
+
+    /// Computes live honest profile metrics `(posts_count, media_posts_count, likes_received)`
+    /// for `actor_id` from currently loaded non-dismissed posts.
+    pub fn actor_stats(&self, actor_id: &str) -> (usize, usize, usize) {
+        let mut posts_count = 0usize;
+        let mut media_count = 0usize;
+        let mut likes_received = 0usize;
+        for post in &self.posts {
+            if post.dismissed || !is_actor_post(post, actor_id) {
+                continue;
+            }
+            posts_count += 1;
+            if !post.media.is_empty() {
+                media_count += 1;
+            }
+            let effective_likes = post.likes.len().max(post.like_count as usize);
+            likes_received = likes_received.saturating_add(effective_likes);
+        }
+        (posts_count, media_count, likes_received)
+    }
+
+    /// Filters posts for an actor's X/Twitter Profile Home Page tabs (`动态` / `图文` / `赞过`)
+    /// in reverse-chronological order.
+    pub fn filter_profile_posts(&self, actor_id: &str, tab: MomentsProfileTab) -> Vec<&FeedPost> {
+        let mut matched: Vec<&FeedPost> = self
+            .posts
+            .iter()
+            .filter(|p| {
+                if p.dismissed {
+                    return false;
+                }
+                match tab {
+                    MomentsProfileTab::Posts => is_actor_post(p, actor_id),
+                    MomentsProfileTab::Media => is_actor_post(p, actor_id) && !p.media.is_empty(),
+                    MomentsProfileTab::Likes => self.is_post_liked_by(p, actor_id),
+                }
+            })
+            .collect();
+        matched.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        matched
     }
 
     /// Returns `true` if the current local user controls `actor_id` (self or one of their Bots).
@@ -528,51 +639,6 @@ pub fn is_actor_post(post: &FeedPost, actor_id: &str) -> bool {
     false
 }
 
-/// Groups an actor's posts into reverse-chronological local calendar date buckets for the Profile Album.
-pub fn group_album_posts_by_date(
-    posts: &[FeedPost],
-    actor_id: &str,
-    now_ms: i64,
-) -> Vec<MomentAlbumDateGroup> {
-    let now_local = chrono::DateTime::from_timestamp_millis(now_ms)
-        .map(|dt| dt.with_timezone(&Local))
-        .unwrap_or_else(Local::now);
-    let today_date = now_local.date_naive();
-    let yesterday_date = today_date.pred_opt();
-
-    let mut matched: Vec<(usize, i64)> = posts
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| !p.dismissed && is_actor_post(p, actor_id))
-        .map(|(idx, p)| (idx, p.created_at_ms))
-        .collect();
-    matched.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let mut groups: Vec<MomentAlbumDateGroup> = Vec::new();
-    for (idx, created_at_ms) in matched {
-        let dt = chrono::DateTime::from_timestamp_millis(created_at_ms)
-            .map(|d| d.with_timezone(&Local))
-            .unwrap_or(now_local);
-        let date = dt.date_naive();
-        let (year, month, day) = (date.year(), date.month(), date.day());
-        if let Some(last) = groups.last_mut() {
-            if last.year == year && last.month == month && last.day == day {
-                last.post_indices.push(idx);
-                continue;
-            }
-        }
-        groups.push(MomentAlbumDateGroup {
-            year,
-            month,
-            day,
-            is_today: date == today_date,
-            is_yesterday: yesterday_date.is_some_and(|y| y == date),
-            post_indices: vec![idx],
-        });
-    }
-    groups
-}
-
 /// Parses space/comma/Chinese-comma separated `#tag` tokens cleanly.
 pub fn parse_tags_input(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -611,6 +677,8 @@ pub fn guess_image_mime(path: &Path) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use fabushi_harness::feed::{FeedMomentLike, FeedMomentMedia};
+
     use super::*;
 
     #[test]
@@ -619,6 +687,7 @@ mod tests {
             actor_id: "user:42".into(),
             actor_kind: FeedAuthorKind::Human,
             display_name: "Alice".into(),
+            handle: Some("alice".into()),
             bio: "Builder".into(),
             bot_id: None,
             chat_id: None,
@@ -631,6 +700,7 @@ mod tests {
             actor_id: "bot:9001".into(),
             actor_kind: FeedAuthorKind::Bot,
             display_name: "Nexo".into(),
+            handle: Some("@nexo_bot".into()),
             bio: "Rust engineer".into(),
             bot_id: Some(9001),
             chat_id: Some(77),
@@ -639,6 +709,9 @@ mod tests {
             avatar_color: Some("blue".into()),
             avatar_url: None,
         };
+
+        assert_eq!(human.display_handle(), "@alice");
+        assert_eq!(bot.display_handle(), "@nexo_bot");
 
         let mut st = MomentsUiState {
             entry_context: MomentsEntryContext::Global,
@@ -662,40 +735,92 @@ mod tests {
         st.bound_bot_identity = Some(bot.clone());
         assert_eq!(st.active_identity(true).actor_id, "bot:9001");
         assert_eq!(st.header_actor(true).display_name, "Nexo");
+        assert_eq!(st.header_actor(true).display_handle(), "@nexo_bot");
     }
 
     #[test]
-    fn group_album_posts_filters_by_actor_and_groups_dates_chronologically() {
-        let now_ms = 1_730_710_000_000i64; // 2024-11-04
-        let day_ms = 86_400_000i64;
-        let posts = vec![
-            FeedPost {
-                id: "p1".into(),
-                author_id: Some("bot:9".into()),
-                author_bot_id: Some(9),
-                created_at_ms: now_ms - 10_000,
-                ..Default::default()
-            },
-            FeedPost {
-                id: "p2".into(),
-                author_id: Some("user:1".into()),
-                created_at_ms: now_ms - 5_000,
-                ..Default::default()
-            },
-            FeedPost {
-                id: "p3".into(),
-                author_id: Some("bot:9".into()),
-                author_bot_id: Some(9),
-                created_at_ms: now_ms - 2 * day_ms,
-                ..Default::default()
-            },
-        ];
-        let groups = group_album_posts_by_date(&posts, "bot:9", now_ms);
-        assert_eq!(groups.len(), 2);
-        assert!(groups[0].is_today);
-        assert_eq!(groups[0].post_indices, vec![0]);
-        assert!(!groups[1].is_today);
-        assert_eq!(groups[1].post_indices, vec![2]);
+    fn x_profile_tabs_and_stats_filter_posts_media_and_likes_accurately() {
+        let now_ms = 1_730_710_000_000i64;
+        let st = MomentsUiState {
+            posts: vec![
+                FeedPost {
+                    id: "p1".into(),
+                    author_id: Some("bot:9".into()),
+                    author_bot_id: Some(9),
+                    author_handle: Some("nexo_bot".into()),
+                    created_at_ms: now_ms - 10_000,
+                    likes: vec![FeedMomentLike {
+                        post_id: "p1".into(),
+                        actor_id: "user:1".into(),
+                        actor_kind: FeedAuthorKind::Human,
+                        actor_name: "Alice".into(),
+                        actor_avatar_shape: None,
+                        actor_avatar_color: None,
+                        actor_avatar_url: None,
+                        created_at_ms: now_ms - 5_000,
+                    }],
+                    ..Default::default()
+                },
+                FeedPost {
+                    id: "p2".into(),
+                    author_id: Some("user:1".into()),
+                    created_at_ms: now_ms - 5_000,
+                    likes: vec![FeedMomentLike {
+                        post_id: "p2".into(),
+                        actor_id: "bot:9".into(),
+                        actor_kind: FeedAuthorKind::Bot,
+                        actor_name: "Nexo".into(),
+                        actor_avatar_shape: None,
+                        actor_avatar_color: None,
+                        actor_avatar_url: None,
+                        created_at_ms: now_ms - 2_000,
+                    }],
+                    ..Default::default()
+                },
+                FeedPost {
+                    id: "p3".into(),
+                    author_id: Some("bot:9".into()),
+                    author_bot_id: Some(9),
+                    created_at_ms: now_ms - 20_000,
+                    media: vec![FeedMomentMedia {
+                        id: "m1".into(),
+                        url: Some("/api/v1/media/stream/img1".into()),
+                        local_path: None,
+                        caption: None,
+                        width: None,
+                        height: None,
+                        mime_type: Some("image/png".into()),
+                    }],
+                    like_count: 3,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(st.actor_stats("bot:9"), (2, 1, 4));
+        assert_eq!(
+            st.filter_profile_posts("bot:9", MomentsProfileTab::Posts)
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p1", "p3"]
+        );
+        assert_eq!(
+            st.filter_profile_posts("bot:9", MomentsProfileTab::Media)
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p3"]
+        );
+        assert_eq!(
+            st.filter_profile_posts("bot:9", MomentsProfileTab::Likes)
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p2"]
+        );
+        assert_eq!(st.resolve_actor("bot:9", true).display_handle(), "@nexo_bot");
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! WeChat-Moments-style Cover Banner, Top-Right Overlapping Avatar, Identity Switcher Popover,
-//! Cover Preset/Image Picker, and 1:1 Sidebar-Parity Actor Avatar Renderer.
+//! X/Twitter-style Sticky Top Bar, 3:1 Cover Banner, Left-Aligned Circular Overlapping Avatar,
+//! Right-Aligned Pill Action Bar, Identity Block (`Name + BOT + @handle + Bio + Stats`),
+//! X Underline Tabs, Identity Switcher (`切换身份 ▾`), Cover/Bio Picker, and Circular Actor Avatar.
 
 use fabushi_harness::feed::FeedAuthorKind;
 use fabushi_ui_specs::contracts::avatar::AvatarMood;
@@ -19,7 +20,7 @@ use super::moments_state::{
     MOMENT_COVER_PRESETS, MomentCoverPreset, MomentsEntryContext, MomentsIdentityOption,
     MomentsSubView,
 };
-use super::shared_widgets::resolve_community_media_url;
+use super::shared_widgets::{format_compact_count, resolve_community_media_url};
 use super::state::ActiveCommunityInput;
 use super::workspace::CommunityWorkspace;
 
@@ -104,7 +105,8 @@ pub(super) fn resolve_moment_image_source(
     resolve_image_source(raw, None)
 }
 
-/// Renders any Human, Bot, or SystemEditorial actor avatar with 1:1 ChatSidebar visual parity.
+/// Renders any Human, Bot, or SystemEditorial actor avatar as a crisp X/Twitter circle
+/// with 1:1 ChatSidebar bot-avatar visual parity.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_moment_actor_avatar(
     actor_id: &str,
@@ -116,7 +118,6 @@ pub(super) fn render_moment_actor_avatar(
     avatar_url: Option<&str>,
     media_base_url: &str,
     size_px: f32,
-    radius_px: f32,
     pal: &TdesktopThemePalette,
 ) -> AnyElement {
     let ob = pal.openbot_palette();
@@ -127,7 +128,7 @@ pub(super) fn render_moment_actor_avatar(
             .w(px(size_px))
             .h(px(size_px))
             .flex_shrink_0()
-            .rounded(px(radius_px))
+            .rounded_full()
             .bg(ob.accent_soft())
             .border_1()
             .border_color(ob.border_hairline())
@@ -136,7 +137,7 @@ pub(super) fn render_moment_actor_avatar(
             .justify_center()
             .child(openbot_stage_icon(
                 OpenBotStageIcon::Sparkles,
-                (size_px * 0.48).clamp(14.0, 28.0),
+                (size_px * 0.48).clamp(12.0, 28.0),
                 ob.accent_text(),
             ))
             .into_any_element();
@@ -147,7 +148,7 @@ pub(super) fn render_moment_actor_avatar(
             .w(px(size_px))
             .h(px(size_px))
             .flex_shrink_0()
-            .rounded(px(radius_px))
+            .rounded_full()
             .overflow_hidden()
             .bg(ob.bg_surface())
             .child(img(src).size_full().object_fit(ObjectFit::Cover))
@@ -175,7 +176,7 @@ pub(super) fn render_moment_actor_avatar(
             .w(px(size_px))
             .h(px(size_px))
             .flex_shrink_0()
-            .rounded(px(radius_px))
+            .rounded_full()
             .overflow_hidden()
             .bg(ob.bg_surface())
             .flex()
@@ -187,14 +188,20 @@ pub(super) fn render_moment_actor_avatar(
 
     let bg_hex = avatar_color
         .and_then(parse_fabushi_hex_color)
-        .unwrap_or_else(|| deterministic_color_for_key(if actor_id.is_empty() { display_name } else { actor_id }));
+        .unwrap_or_else(|| {
+            deterministic_color_for_key(if actor_id.is_empty() {
+                display_name
+            } else {
+                actor_id
+            })
+        });
     let initials = compact_avatar_initials(display_name);
-    let font_px = (size_px * 0.38).clamp(11.0, 24.0);
+    let font_px = (size_px * 0.38).clamp(10.0, 24.0);
     div()
         .w(px(size_px))
         .h(px(size_px))
         .flex_shrink_0()
-        .rounded(px(radius_px))
+        .rounded_full()
         .bg(rgb(bg_hex))
         .flex()
         .items_center()
@@ -206,7 +213,7 @@ pub(super) fn render_moment_actor_avatar(
         .into_any_element()
 }
 
-/// Paints an atmospheric dark cosmic nebula / scenic cover backdrop with zero external asset dependency.
+/// Paints an atmospheric cosmic nebula / scenic 3:1 cover banner backdrop with zero external assets.
 fn render_preset_cover_canvas(preset: &'static MomentCoverPreset) -> AnyElement {
     let base = preset.base_hex;
     let mid = preset.mid_hex;
@@ -222,11 +229,9 @@ fn render_preset_cover_canvas(preset: &'static MomentCoverPreset) -> AnyElement 
             let w = f32::from(bounds.size.width).max(1.0);
             let h = f32::from(bounds.size.height).max(1.0);
 
-            // Base deep night canvas
             window.paint_quad(gpui::fill(bounds, rgb(base)));
 
-            // Smooth vertical atmospheric depth bands
-            let bands = 12usize;
+            let bands = 10usize;
             for idx in 0..bands {
                 let t0 = idx as f32 / bands as f32;
                 let t1 = (idx + 1) as f32 / bands as f32;
@@ -234,60 +239,55 @@ fn render_preset_cover_canvas(preset: &'static MomentCoverPreset) -> AnyElement 
                     point(px(ox), px(oy + h * t0)),
                     size(px(w), px(h * (t1 - t0) + 1.0)),
                 );
-                let alpha = (0.12 + 0.42 * (1.0 - (t0 - 0.52).abs() * 1.4).max(0.0)).min(0.65);
+                let alpha = (0.14 + 0.40 * (1.0 - (t0 - 0.50).abs() * 1.4).max(0.0)).min(0.62);
                 window.paint_quad(gpui::fill(
                     band_bounds,
                     TdesktopThemePalette::rgba_with_alpha(mid, alpha),
                 ));
             }
 
-            // Layered cosmic nebula cloud blooms (soft nested elliptical quads)
-            let paint_glow = |window: &mut Window, cx: f32, cy: f32, rx: f32, ry: f32, hex: u32, max_a: f32| {
-                for step in 0..5 {
-                    let frac = 1.0 - (step as f32 * 0.17);
-                    let gw = rx * 2.0 * frac;
-                    let gh = ry * 2.0 * frac;
-                    let radius = (gw.min(gh) * 0.48).max(8.0);
-                    let b = Bounds::new(
-                        point(px(cx - gw * 0.5), px(cy - gh * 0.5)),
-                        size(px(gw), px(gh)),
-                    );
-                    let a = max_a * (0.22 + 0.16 * step as f32);
-                    window.paint_quad(
-                        gpui::fill(b, TdesktopThemePalette::rgba_with_alpha(hex, a))
-                            .corner_radii(px(radius)),
-                    );
-                }
-            };
+            let paint_glow =
+                |window: &mut Window, cx: f32, cy: f32, rx: f32, ry: f32, hex: u32, max_a: f32| {
+                    for step in 0..5 {
+                        let frac = 1.0 - (step as f32 * 0.17);
+                        let gw = rx * 2.0 * frac;
+                        let gh = ry * 2.0 * frac;
+                        let radius = (gw.min(gh) * 0.48).max(8.0);
+                        let b = Bounds::new(
+                            point(px(cx - gw * 0.5), px(cy - gh * 0.5)),
+                            size(px(gw), px(gh)),
+                        );
+                        let a = max_a * (0.22 + 0.16 * step as f32);
+                        window.paint_quad(
+                            gpui::fill(b, TdesktopThemePalette::rgba_with_alpha(hex, a))
+                                .corner_radii(px(radius)),
+                        );
+                    }
+                };
 
-            paint_glow(window, ox + w * 0.24, oy + h * 0.34, w * 0.30, h * 0.46, glow_a, 0.20);
-            paint_glow(window, ox + w * 0.72, oy + h * 0.28, w * 0.26, h * 0.42, glow_b, 0.20);
-            paint_glow(window, ox + w * 0.52, oy + h * 0.74, w * 0.38, h * 0.32, accent, 0.10);
+            paint_glow(window, ox + w * 0.24, oy + h * 0.34, w * 0.30, h * 0.50, glow_a, 0.22);
+            paint_glow(window, ox + w * 0.74, oy + h * 0.28, w * 0.26, h * 0.46, glow_b, 0.22);
+            paint_glow(window, ox + w * 0.52, oy + h * 0.78, w * 0.38, h * 0.34, accent, 0.12);
 
-            // Subtle deterministic starfield dots
-            let stars: [(f32, f32, f32, f32); 22] = [
-                (0.08, 0.18, 1.5, 0.55),
-                (0.14, 0.44, 1.2, 0.35),
-                (0.19, 0.22, 2.0, 0.75),
-                (0.26, 0.62, 1.2, 0.30),
-                (0.31, 0.14, 1.6, 0.50),
-                (0.37, 0.36, 1.3, 0.40),
-                (0.43, 0.24, 2.2, 0.80),
-                (0.48, 0.54, 1.2, 0.32),
-                (0.55, 0.16, 1.5, 0.60),
-                (0.60, 0.40, 1.8, 0.55),
-                (0.66, 0.22, 1.3, 0.42),
-                (0.71, 0.52, 1.4, 0.38),
-                (0.76, 0.15, 2.0, 0.72),
-                (0.82, 0.34, 1.4, 0.48),
-                (0.88, 0.20, 1.6, 0.60),
-                (0.92, 0.46, 1.2, 0.36),
-                (0.11, 0.72, 1.2, 0.26),
-                (0.28, 0.80, 1.5, 0.28),
-                (0.51, 0.78, 1.4, 0.30),
-                (0.68, 0.72, 1.6, 0.34),
-                (0.85, 0.64, 1.3, 0.28),
-                (0.95, 0.12, 1.5, 0.48),
+            let stars: [(f32, f32, f32, f32); 18] = [
+                (0.08, 0.20, 1.5, 0.55),
+                (0.16, 0.48, 1.2, 0.35),
+                (0.22, 0.24, 2.0, 0.72),
+                (0.30, 0.64, 1.2, 0.30),
+                (0.35, 0.16, 1.6, 0.50),
+                (0.42, 0.38, 1.3, 0.42),
+                (0.48, 0.24, 2.0, 0.75),
+                (0.55, 0.56, 1.2, 0.34),
+                (0.60, 0.18, 1.5, 0.58),
+                (0.66, 0.42, 1.8, 0.52),
+                (0.72, 0.22, 1.3, 0.42),
+                (0.78, 0.54, 1.4, 0.38),
+                (0.83, 0.16, 2.0, 0.70),
+                (0.89, 0.36, 1.4, 0.46),
+                (0.93, 0.22, 1.6, 0.58),
+                (0.12, 0.74, 1.2, 0.26),
+                (0.52, 0.80, 1.4, 0.30),
+                (0.86, 0.68, 1.3, 0.28),
             ];
             for (sx, sy, sz, alpha) in stars {
                 let sb = Bounds::new(
@@ -299,25 +299,14 @@ fn render_preset_cover_canvas(preset: &'static MomentCoverPreset) -> AnyElement 
                         .corner_radii(px(sz * 0.5)),
                 );
             }
-
-            // Bottom subtle dark readability scrim for white Display Name
-            let scrim = Bounds::new(
-                point(px(ox), px(oy + h * 0.58)),
-                size(px(w), px(h * 0.42 + 1.0)),
-            );
-            window.paint_quad(gpui::fill(
-                scrim,
-                TdesktopThemePalette::rgba_with_alpha(0x000000, 0.32),
-            ));
         },
     )
     .size_full()
     .into_any_element()
 }
 
-/// Renders the WeChat-Moments-style top Cover Banner + overlapping top-right Avatar, Display Name,
-/// Global Identity Switcher (`切换身份 ▾`), Bio line, and attached Switcher/Cover popovers.
-pub(super) fn render_moments_cover_banner(
+/// Renders the pinned X/Twitter-style sticky top navigation bar (`46px`, `border_b_1`).
+pub(super) fn render_x_sticky_top_bar(
     ws: &CommunityWorkspace,
     mode: EditorialFeedDisplayMode,
     cx: &mut Context<CommunityWorkspace>,
@@ -330,50 +319,38 @@ pub(super) fn render_moments_cover_banner(
     let moments = &ws.state.moments;
     let ed = &ws.state.editorial;
 
-    let in_album = matches!(moments.sub_view, MomentsSubView::ProfileAlbum { .. });
-    let header_actor = moments.header_actor(is_zh);
-    let active_identity = moments.active_identity(is_zh);
-    let can_edit_profile = moments.is_controlled_actor(&header_actor.actor_id);
+    let in_profile = matches!(moments.sub_view, MomentsSubView::ProfileAlbum { .. });
+    let is_bot_context = matches!(moments.entry_context, MomentsEntryContext::Bot { .. });
     let is_global_mode = matches!(moments.entry_context, MomentsEntryContext::Global);
     let show_identity_switcher = is_global_mode && !moments.identities.is_empty();
 
-    let cover_preset = moments.cover_preset_for_actor(&header_actor.actor_id);
-    let cover_img_src = moments
-        .cover_image_url_for_actor(&header_actor.actor_id)
-        .and_then(|u| resolve_moment_image_source(&ws.media_base_url, Some(u), None));
-    let bio_text = moments.bio_for_actor(&header_actor.actor_id, &header_actor.bio);
+    let header_actor = moments.header_actor(is_zh);
+    let active_identity = moments.active_identity(is_zh);
+    let (actor_posts_count, _, _) = moments.actor_stats(&header_actor.actor_id);
 
-    let banner_h = if docked { 164.0 } else { 216.0 };
-    let avatar_sz = if docked { 56.0 } else { 64.0 };
-    let avatar_overlap = 18.0;
-    let side_pad = if docked { 14.0 } else { 20.0 };
+    let controls_open = ed.controls_open;
+    let side_pad = if docked { 10.0 } else { 14.0 };
 
-    let pill_bg = TdesktopThemePalette::rgba_with_alpha(0x000000, 0.36);
-    let pill_hover = TdesktopThemePalette::rgba_with_alpha(0x000000, 0.56);
-    let pill_active = TdesktopThemePalette::rgba_with_alpha(0x007CF7, 0.72);
-    let white_rgba: Rgba = rgb(0xFFFFFF);
-
-    // Top-left floating bar: back button in Profile Album + `[| ]` dock toggle.
-    let top_left_bar = div()
+    // Left controls: Back arrow (in Profile subview) + `[| ]` dock toggle + Title / Subtitle
+    let left_nav = div()
+        .flex_1()
+        .min_w(px(0.0))
         .flex()
         .items_center()
-        .gap(px(6.0))
-        .when(in_album, |row| {
+        .gap(px(8.0))
+        .when(in_profile, |row| {
             row.child(
                 div()
-                    .id("moments-album-back-btn")
+                    .id("moments-x-back-btn")
                     .cursor_pointer()
-                    .h(px(28.0))
-                    .px(px(10.0))
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .flex_shrink_0()
                     .rounded_full()
-                    .bg(pill_bg)
-                    .hover(move |s| s.bg(pill_hover))
+                    .hover(|s| s.bg(ob.hover()))
                     .flex()
                     .items_center()
-                    .gap(px(3.0))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xFFFFFF))
+                    .justify_center()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -381,46 +358,212 @@ pub(super) fn render_moments_cover_banner(
                             this.return_to_moments_feed(cx);
                         }),
                     )
-                    .child(tr_str(lang, "‹ 返回动态", "‹ Back")),
+                    .child(tg_icon_rgba(IconName::BackArrow, 15.0, ob.text_primary())),
             )
         })
-        .child(
+        .when(!in_profile, |row| {
+            row.child(
+                div()
+                    .id(if docked {
+                        "moments-undock-btn"
+                    } else {
+                        "moments-dock-btn"
+                    })
+                    .cursor_pointer()
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .hover(|s| s.bg(ob.hover()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_dock_feed_to_messages(cx);
+                        }),
+                    )
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::PanelLeft,
+                        15.5,
+                        ob.text_muted(),
+                    )),
+            )
+        })
+        .child(if in_profile || is_bot_context {
+            let subtitle = if is_zh {
+                format!("{actor_posts_count} 条动态")
+            } else if actor_posts_count == 1 {
+                "1 post".to_string()
+            } else {
+                format!("{actor_posts_count} posts")
+            };
             div()
-                .id(if docked {
-                    "moments-undock-btn"
-                } else {
-                    "moments-dock-btn"
-                })
-                .cursor_pointer()
-                .w(px(28.0))
-                .h(px(28.0))
-                .rounded_full()
-                .bg(pill_bg)
-                .hover(move |s| s.bg(pill_hover))
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(14.5))
+                                .line_height(px(18.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(ob.text_primary())
+                                .child(header_actor.display_name.clone()),
+                        )
+                        .when(header_actor.is_bot(), |r| {
+                            r.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.5))
+                                    .py(px(0.5))
+                                    .rounded(px(4.0))
+                                    .bg(ob.accent_soft())
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ob.accent_text())
+                                    .child("BOT"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .line_height(px(14.0))
+                        .text_color(ob.text_muted())
+                        .child(subtitle),
+                )
+                .into_any_element()
+        } else {
+            let self_aid = active_identity.actor_id.clone();
+            let mini_avatar = render_moment_actor_avatar(
+                &active_identity.actor_id,
+                active_identity.actor_kind,
+                &active_identity.display_name,
+                &active_identity.avatar_seed,
+                active_identity.avatar_shape.as_deref(),
+                active_identity.avatar_color.as_deref(),
+                active_identity.avatar_url.as_deref(),
+                &ws.media_base_url,
+                22.0,
+                &pal,
+            );
+            div()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex()
                 .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_dock_feed_to_messages(cx);
-                    }),
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ob.text_primary())
+                        .child(tr_str(lang, "动态", "Feed")),
                 )
-                .child(openbot_stage_icon(
-                    OpenBotStageIcon::PanelLeft,
-                    15.0,
-                    white_rgba,
-                )),
-        );
+                .child(
+                    div()
+                        .id("moments-topbar-self-profile-btn")
+                        .cursor_pointer()
+                        .min_w(px(0.0))
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_moment_profile_album(self_aid.clone(), cx);
+                            }),
+                        )
+                        .child(mini_avatar)
+                        .child(
+                            div()
+                                .max_w(px(if docked { 96.0 } else { 150.0 }))
+                                .truncate()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_secondary())
+                                .child(active_identity.display_name.clone()),
+                        ),
+                )
+                .into_any_element()
+        });
 
-    // Top-right floating icon controls: Refresh, Editorial Brief/Controls, Camera Compose.
-    let controls_open = ed.controls_open;
-    let composer_open = moments.composer_open;
-    let top_right_bar = div()
+    // Right controls: sleek X-style `切换身份 ▾` pill (Global mode), Refresh, Sliders
+    let right_controls = div()
+        .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(4.0))
+        .when(show_identity_switcher, |row| {
+            let sw_avatar = render_moment_actor_avatar(
+                &active_identity.actor_id,
+                active_identity.actor_kind,
+                &active_identity.display_name,
+                &active_identity.avatar_seed,
+                active_identity.avatar_shape.as_deref(),
+                active_identity.avatar_color.as_deref(),
+                active_identity.avatar_url.as_deref(),
+                &ws.media_base_url,
+                16.0,
+                &pal,
+            );
+            row.child(
+                div()
+                    .id("moments-identity-switcher-trigger")
+                    .cursor_pointer()
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded_full()
+                    .bg(if moments.identity_switcher_open {
+                        ob.accent_soft()
+                    } else {
+                        ob.bg_surface()
+                    })
+                    .border_1()
+                    .border_color(if moments.identity_switcher_open {
+                        ob.accent()
+                    } else {
+                        ob.border_strong_hairline()
+                    })
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if moments.identity_switcher_open {
+                        ob.accent_text()
+                    } else {
+                        ob.text_primary()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_moment_identity_switcher(cx);
+                        }),
+                    )
+                    .child(sw_avatar)
+                    .child(tr_str(lang, "切换身份 ▾", "Switch ▾")),
+            )
+        })
         .child(
             div()
                 .id(if docked {
@@ -429,12 +572,11 @@ pub(super) fn render_moments_cover_banner(
                     "moments-refresh-btn-standalone"
                 })
                 .cursor_pointer()
-                .w(px(28.0))
-                .h(px(28.0))
+                .w(px(30.0))
+                .h(px(30.0))
                 .rounded_full()
-                .bg(pill_bg)
-                .hover(move |s| s.bg(pill_hover))
-                .when(moments.is_syncing, |el| el.opacity(0.6))
+                .hover(|s| s.bg(ob.hover()))
+                .when(moments.is_syncing, |el| el.opacity(0.5))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -447,8 +589,8 @@ pub(super) fn render_moments_cover_banner(
                 )
                 .child(openbot_stage_icon(
                     OpenBotStageIcon::RotateCcw,
-                    13.5,
-                    white_rgba,
+                    14.0,
+                    ob.text_muted(),
                 )),
         )
         .child(
@@ -459,11 +601,15 @@ pub(super) fn render_moments_cover_banner(
                     "moments-controls-btn-standalone"
                 })
                 .cursor_pointer()
-                .w(px(28.0))
-                .h(px(28.0))
+                .w(px(30.0))
+                .h(px(30.0))
                 .rounded_full()
-                .bg(if controls_open { pill_active } else { pill_bg })
-                .hover(move |s| s.bg(if controls_open { pill_active } else { pill_hover }))
+                .bg(if controls_open {
+                    ob.accent_soft()
+                } else {
+                    Rgba::default()
+                })
+                .hover(|s| s.bg(ob.hover()))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -476,190 +622,90 @@ pub(super) fn render_moments_cover_banner(
                 )
                 .child(openbot_stage_icon(
                     OpenBotStageIcon::Sliders,
-                    14.0,
-                    white_rgba,
-                )),
-        )
-        .child(
-            div()
-                .id(if docked {
-                    "moments-compose-btn-docked"
-                } else {
-                    "moments-compose-btn-standalone"
-                })
-                .cursor_pointer()
-                .w(px(28.0))
-                .h(px(28.0))
-                .rounded_full()
-                .bg(if composer_open {
-                    pill_active
-                } else {
-                    pill_bg
-                })
-                .hover(move |s| {
-                    s.bg(if composer_open {
-                        pill_active
+                    14.5,
+                    if controls_open {
+                        ob.accent_text()
                     } else {
-                        pill_hover
-                    })
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_moment_composer(cx);
-                    }),
-                )
-                .child(tg_icon_rgba(IconName::Camera, 14.5, white_rgba)),
+                        ob.text_muted()
+                    },
+                )),
         );
 
-    let header_avatar = render_moment_actor_avatar(
-        &header_actor.actor_id,
-        header_actor.actor_kind,
-        &header_actor.display_name,
-        &header_actor.avatar_seed,
-        header_actor.avatar_shape.as_deref(),
-        header_actor.avatar_color.as_deref(),
-        header_actor.avatar_url.as_deref(),
+    div()
+        .id(if docked {
+            "moments-x-topbar-docked"
+        } else {
+            "moments-x-topbar-standalone"
+        })
+        .w_full()
+        .min_w(px(0.0))
+        .h(px(46.0))
+        .px(px(side_pad))
+        .flex_shrink_0()
+        .bg(ob.bg_canvas())
+        .border_b_1()
+        .border_color(ob.border_hairline())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(left_nav)
+        .child(right_controls)
+        .into_any_element()
+}
+
+/// Renders the X/Twitter Profile Header (3:1 cover banner, left-aligned circular overlapping avatar,
+/// right-aligned pill action row, left-aligned bold name + `BOT` badge + `@handle` + editable bio
+/// + live stats row, and attached cover/bio picker popover).
+pub(super) fn render_x_profile_header(
+    ws: &CommunityWorkspace,
+    actor: &MomentsIdentityOption,
+    mode: EditorialFeedDisplayMode,
+    in_profile_page: bool,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let pal = ws.palette;
+    let ob = pal.openbot_palette();
+    let lang = ws.language_id.as_str();
+    let is_zh = lang.starts_with("zh");
+    let docked = mode == EditorialFeedDisplayMode::DockedSidebar;
+    let moments = &ws.state.moments;
+
+    let can_edit_profile = moments.is_controlled_actor(&actor.actor_id);
+    let is_controlled_bot = actor.is_bot() && can_edit_profile;
+    let active_identity = moments.active_identity(is_zh);
+    let is_own_active = actor.actor_id == active_identity.actor_id;
+
+    let cover_preset = moments.cover_preset_for_actor(&actor.actor_id);
+    let cover_img_src = moments
+        .cover_image_url_for_actor(&actor.actor_id)
+        .and_then(|u| resolve_moment_image_source(&ws.media_base_url, Some(u), None));
+    let bio_text = moments.bio_for_actor(&actor.actor_id, &actor.bio);
+    let (posts_count, media_count, likes_received) = moments.actor_stats(&actor.actor_id);
+
+    let banner_h = if docked { 116.0 } else { 148.0 };
+    let avatar_sz = if docked { 66.0 } else { 82.0 };
+    let ring_pad = 3.0;
+    let frame_sz = avatar_sz + ring_pad * 2.0;
+    let avatar_top = banner_h - frame_sz * 0.5;
+    let side_pad = if docked { 14.0 } else { 16.0 };
+
+    let actor_avatar = render_moment_actor_avatar(
+        &actor.actor_id,
+        actor.actor_kind,
+        &actor.display_name,
+        &actor.avatar_seed,
+        actor.avatar_shape.as_deref(),
+        actor.avatar_color.as_deref(),
+        actor.avatar_url.as_deref(),
         &ws.media_base_url,
-        avatar_sz - 4.0,
-        6.0,
+        avatar_sz,
         &pal,
     );
 
-    let header_actor_id_click = header_actor.actor_id.clone();
-
-    // Bottom-right WeChat signature seam: Name + (切换身份 ▾ in Global mode / Bot badge in Bot mode) + overlapping rounded-square Avatar.
-    let overlapping_identity_cluster = div()
-        .absolute()
-        .right(px(side_pad))
-        .top(px(banner_h - avatar_sz + avatar_overlap))
-        .flex()
-        .items_start()
-        .gap(px(10.0))
-        .child(
-            div()
-                .pt(px(if docked { 10.0 } else { 14.0 }))
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .when(show_identity_switcher, |row| {
-                            row.child(
-                                div()
-                                    .id("moments-identity-switcher-trigger")
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(2.5))
-                                    .rounded_full()
-                                    .bg(if moments.identity_switcher_open {
-                                        pill_active
-                                    } else {
-                                        TdesktopThemePalette::rgba_with_alpha(0x000000, 0.50)
-                                    })
-                                    .border_1()
-                                    .border_color(TdesktopThemePalette::rgba_with_alpha(
-                                        0xFFFFFF, 0.24,
-                                    ))
-                                    .hover(move |s| s.bg(pill_active))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_moment_identity_switcher(cx);
-                                        }),
-                                    )
-                                    .child(tr_str(lang, "切换身份 ▾", "Switch ▾")),
-                            )
-                        })
-                        .when(!show_identity_switcher && header_actor.is_bot(), |row| {
-                            row.child(
-                                div()
-                                    .px(px(6.5))
-                                    .py(px(1.5))
-                                    .rounded_full()
-                                    .bg(TdesktopThemePalette::rgba_with_alpha(0x007CF7, 0.52))
-                                    .border_1()
-                                    .border_color(TdesktopThemePalette::rgba_with_alpha(
-                                        0xFFFFFF, 0.22,
-                                    ))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .child("Bot"),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("moments-header-name-btn")
-                                .cursor_pointer()
-                                .max_w(px(if docked { 150.0 } else { 240.0 }))
-                                .truncate()
-                                .text_size(px(if docked { 14.5 } else { 16.5 }))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0xFFFFFF))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener({
-                                        let aid = header_actor_id_click.clone();
-                                        move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if matches!(
-                                                this.state.moments.sub_view,
-                                                MomentsSubView::Feed
-                                            ) {
-                                                this.open_moment_profile_album(aid.clone(), cx);
-                                            }
-                                        }
-                                    }),
-                                )
-                                .child(header_actor.display_name.clone()),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .id("moments-header-avatar-btn")
-                .relative()
-                .cursor_pointer()
-                .w(px(avatar_sz))
-                .h(px(avatar_sz))
-                .rounded(px(8.0))
-                .bg(ob.bg_canvas())
-                .border_2()
-                .border_color(ob.bg_canvas())
-                .flex()
-                .items_center()
-                .justify_center()
-                .overflow_hidden()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if matches!(this.state.moments.sub_view, MomentsSubView::Feed) {
-                            this.open_moment_profile_album(header_actor_id_click.clone(), cx);
-                        } else if can_edit_profile {
-                            this.toggle_moment_cover_picker(cx);
-                        }
-                    }),
-                )
-                .child(header_avatar),
-        );
-
-    // Cover background canvas or custom photo
-    let cover_backdrop = div()
-        .id("moments-cover-banner")
+    // 1. 3:1 Cover Banner
+    let cover_banner = div()
+        .id("moments-x-cover-banner")
         .relative()
         .w_full()
         .h(px(banner_h))
@@ -675,235 +721,462 @@ pub(super) fn render_moments_cover_banner(
         })
         .child(if let Some(src) = cover_img_src {
             div()
-                .relative()
                 .size_full()
                 .child(img(src).size_full().object_fit(ObjectFit::Cover))
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(banner_h * 0.45))
-                        .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.36)),
-                )
                 .into_any_element()
         } else {
             render_preset_cover_canvas(cover_preset)
         })
-        // Top overlay floating controls
-        .child(
-            div()
-                .absolute()
-                .top(px(10.0))
-                .left(px(12.0))
-                .right(px(12.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(top_left_bar)
-                .child(top_right_bar),
-        )
-        // Subtle cover-edit chip at bottom-left when controllable
         .when(can_edit_profile, |el| {
             el.child(
                 div()
                     .absolute()
-                    .left(px(12.0))
+                    .right(px(10.0))
                     .bottom(px(10.0))
-                    .px(px(7.0))
-                    .py(px(2.0))
+                    .px(px(9.0))
+                    .py(px(3.0))
                     .rounded_full()
-                    .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.28))
+                    .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.46))
+                    .border_1()
+                    .border_color(TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.18))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
                     .text_size(px(10.5))
-                    .text_color(TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.72))
-                    .child(tr_str(lang, "更换封面", "Cover")),
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xFFFFFF))
+                    .child(tg_icon_rgba(IconName::Camera, 11.0, rgb(0xFFFFFF)))
+                    .child(tr_str(lang, "更换封面", "Edit cover")),
             )
         });
 
-    // Bio / signature row sitting right underneath the overlapping avatar
-    let bio_focused = ws.state.active_input == ActiveCommunityInput::MomentProfileBio;
-    let bio_section: AnyElement = if moments.editing_bio && can_edit_profile {
-        let anchor = editorial_ime_anchor(mode);
-        let preedit = ws.state.ime_preedit.as_deref();
-        div()
-            .w_full()
-            .pt(px(avatar_overlap + 6.0))
-            .px(px(side_pad))
-            .pb(px(8.0))
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap(px(6.0))
-            .child(
+    // 2. Left-aligned circular overlapping avatar cutout ring (matching actor_profile_view.rs & X.com)
+    let avatar_click_aid = actor.actor_id.clone();
+    let overlapping_avatar = div()
+        .id("moments-x-avatar-cutout")
+        .absolute()
+        .top(px(avatar_top))
+        .left(px(side_pad))
+        .w(px(frame_sz))
+        .h(px(frame_sz))
+        .rounded_full()
+        .bg(ob.bg_canvas())
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if !in_profile_page {
+                    this.open_moment_profile_album(avatar_click_aid.clone(), cx);
+                } else if can_edit_profile {
+                    this.toggle_moment_cover_picker(cx);
+                }
+            }),
+        )
+        .child(actor_avatar);
+
+    // 3. Right-aligned X pill action row sitting beside lower half of avatar
+    let ask_bot_id = actor.bot_id;
+    let ask_chat_id = actor.chat_id;
+    let ask_name = actor.display_name.clone();
+    let action_bar = div()
+        .w_full()
+        .min_h(px(frame_sz * 0.5 + 10.0))
+        .pl(px(side_pad + frame_sz + 8.0))
+        .pr(px(side_pad))
+        .pt(px(8.0))
+        .pb(px(4.0))
+        .flex()
+        .items_center()
+        .justify_end()
+        .flex_wrap()
+        .gap(px(6.0))
+        .when(is_controlled_bot, |row| {
+            row.child(
                 div()
-                    .id("moments-bio-input-box")
-                    .flex_1()
-                    .max_w(px(if docked { 260.0 } else { 360.0 }))
-                    .px(px(9.0))
-                    .py(px(5.0))
-                    .rounded(px(7.0))
-                    .bg(ob.bg_surface())
+                    .id("moments-x-profile-ask-bot-btn")
+                    .cursor_pointer()
+                    .px(px(11.0))
+                    .py(px(5.5))
+                    .rounded_full()
+                    .bg(ob.accent_soft())
                     .border_1()
-                    .border_color(if bio_focused {
-                        ob.accent()
+                    .border_color(ob.accent())
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.5))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ob.accent_text())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(bid) = ask_bot_id {
+                                this.ask_specific_bot_publish_moment(
+                                    bid,
+                                    ask_chat_id,
+                                    ask_name.clone(),
+                                    cx,
+                                );
+                            } else {
+                                this.ask_active_bot_publish_moment(cx);
+                            }
+                        }),
+                    )
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::Sparkles,
+                        12.0,
+                        ob.accent_text(),
+                    ))
+                    .child(if docked {
+                        tr_str(lang, "总结发动态", "AI Post")
                     } else {
-                        ob.border_strong_hairline()
+                        tr_str(lang, "让该 Bot 总结发动态", "Ask Bot to Post")
+                    }),
+            )
+        })
+        .when(can_edit_profile, |row| {
+            row.child(
+                div()
+                    .id("moments-x-profile-edit-btn")
+                    .cursor_pointer()
+                    .px(px(12.0))
+                    .py(px(5.5))
+                    .rounded_full()
+                    .bg(if moments.cover_picker_open {
+                        ob.bg_control_hover()
+                    } else {
+                        ob.bg_canvas()
                     })
-                    .cursor_text()
+                    .border_1()
+                    .border_color(ob.border_strong_hairline())
+                    .hover(|s| s.bg(ob.hover()))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ob.text_primary())
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            notify_caret_activity();
-                            this.focus_editorial_input(ActiveCommunityInput::MomentProfileBio, cx);
+                            this.toggle_moment_cover_picker(cx);
                         }),
                     )
-                    .child(render_unified_single_line_input(
-                        &moments.bio_draft,
-                        if bio_focused { preedit } else { None },
-                        tr_str(lang, "输入个性签名…", "Write a short bio…"),
-                        bio_focused,
-                        false,
-                        false,
-                        12.0,
-                        anchor,
-                        &pal,
-                    )),
+                    .child(tr_str(lang, "编辑资料", "Edit profile")),
             )
-            .child(
+        })
+        .when(in_profile_page && is_own_active && !moments.composer_open, |row| {
+            row.child(
                 div()
-                    .id("moments-bio-save-btn")
+                    .id("moments-x-profile-compose-btn")
                     .cursor_pointer()
-                    .px(px(9.0))
-                    .py(px(4.5))
-                    .rounded(px(6.0))
+                    .px(px(13.0))
+                    .py(px(5.5))
+                    .rounded_full()
                     .bg(ob.accent())
                     .hover(|s| s.bg(ob.accent_hover()))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(0xFFFFFF))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.save_moment_profile_bio(cx);
+                            this.open_moment_composer(cx);
                         }),
                     )
-                    .child(tr_str(lang, "保存", "Save")),
+                    .child(tr_str(lang, "发动态", "Post")),
             )
-            .child(
-                div()
-                    .id("moments-bio-cancel-btn")
-                    .cursor_pointer()
-                    .px(px(6.0))
-                    .py(px(4.5))
-                    .rounded(px(6.0))
-                    .hover(|s| s.bg(ob.hover()))
-                    .text_size(px(12.0))
-                    .text_color(ob.text_muted())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.cancel_edit_moment_bio(cx);
-                        }),
-                    )
-                    .child("×"),
-            )
-            .into_any_element()
-    } else {
-        let display_bio = if !bio_text.is_empty() {
-            Some(bio_text)
-        } else if in_album && can_edit_profile {
-            Some(tr_str(lang, "点击添加个性签名…", "Add a bio…").to_string())
-        } else {
-            None
-        };
-        div()
-            .w_full()
-            .pt(px(avatar_overlap + 6.0))
-            .px(px(side_pad))
-            .pb(px(10.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                // Left compact context hint (when in Bot docked mode or Profile Album)
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .when(in_album, |row| {
-                        row.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(ob.text_dim())
-                                .child(if is_zh {
-                                    format!("{} 的动态相册", header_actor.display_name)
-                                } else {
-                                    format!("{}'s Moments", header_actor.display_name)
-                                }),
-                        )
-                    }),
-            )
-            .when_some(display_bio, |row, bio_str| {
-                let is_placeholder = moments
-                    .bio_for_actor(&header_actor.actor_id, &header_actor.bio)
-                    .is_empty();
-                row.child(
+        });
+
+    // 4. Bio / inline CJK IME editor
+    let bio_focused = ws.state.active_input == ActiveCommunityInput::MomentProfileBio;
+    let bio_el: Option<AnyElement> = if moments.editing_bio && can_edit_profile {
+        let anchor = editorial_ime_anchor(mode);
+        let preedit = ws.state.ime_preedit.as_deref();
+        Some(
+            div()
+                .w_full()
+                .pt(px(2.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
                     div()
-                        .id("moments-header-bio-text")
-                        .max_w(px(if docked { 260.0 } else { 380.0 }))
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(if is_placeholder {
-                            ob.text_dim()
+                        .id("moments-bio-input-box")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(ob.bg_surface())
+                        .border_1()
+                        .border_color(if bio_focused {
+                            ob.accent()
                         } else {
-                            ob.text_muted()
+                            ob.border_strong_hairline()
                         })
-                        .when(can_edit_profile, |el| {
+                        .cursor_text()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                notify_caret_activity();
+                                this.focus_editorial_input(
+                                    ActiveCommunityInput::MomentProfileBio,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(render_unified_single_line_input(
+                            &moments.bio_draft,
+                            if bio_focused { preedit } else { None },
+                            tr_str(lang, "介绍一下自己或 Bot 的专长…", "Add a short bio…"),
+                            bio_focused,
+                            false,
+                            false,
+                            12.5,
+                            anchor,
+                            &pal,
+                        )),
+                )
+                .child(
+                    div()
+                        .id("moments-bio-save-btn")
+                        .cursor_pointer()
+                        .px(px(11.0))
+                        .py(px(5.0))
+                        .rounded_full()
+                        .bg(ob.accent())
+                        .hover(|s| s.bg(ob.accent_hover()))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.save_moment_profile_bio(cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "保存", "Save")),
+                )
+                .child(
+                    div()
+                        .id("moments-bio-cancel-btn")
+                        .cursor_pointer()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .text_color(ob.text_muted())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.cancel_edit_moment_bio(cx);
+                            }),
+                        )
+                        .child("×"),
+                )
+                .into_any_element(),
+        )
+    } else if !bio_text.is_empty() {
+        Some(
+            div()
+                .id("moments-header-bio-text")
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .text_size(px(13.5))
+                .line_height(px(19.5))
+                .text_color(ob.text_primary())
+                .when(can_edit_profile, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.opacity(0.84))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.begin_edit_moment_bio(cx);
+                            }),
+                        )
+                })
+                .child(bio_text)
+                .into_any_element(),
+        )
+    } else if can_edit_profile {
+        Some(
+            div()
+                .id("moments-header-bio-placeholder")
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .text_color(ob.text_dim())
+                .hover(|s| s.text_color(ob.text_muted()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.begin_edit_moment_bio(cx);
+                    }),
+                )
+                .child(tr_str(lang, "点击添加个人简介…", "Add a bio…"))
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    // 5. Left-aligned Identity Stack: Bold Display Name + BOT badge + @handle + Bio + X Stats Row
+    let name_click_aid = actor.actor_id.clone();
+    let render_stat = |id: &'static str, val: usize, label: &'static str| {
+        div()
+            .id(id)
+            .flex()
+            .items_baseline()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(ob.text_primary())
+                    .child(format_compact_count(val as i64)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(ob.text_muted())
+                    .child(label),
+            )
+    };
+
+    let identity_block = div()
+        .w_full()
+        .min_w(px(0.0))
+        .px(px(side_pad))
+        .pt(px(4.0))
+        .pb(px(12.0))
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        // Display Name + BOT badge
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("moments-header-name-btn")
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(if docked { 17.5 } else { 20.0 }))
+                        .line_height(px(if docked { 22.0 } else { 25.0 }))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ob.text_primary())
+                        .when(!in_profile_page, |el| {
                             el.cursor_pointer()
-                                .hover(|s| s.text_color(ob.text_secondary()))
+                                .hover(|s| s.opacity(0.82))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.begin_edit_moment_bio(cx);
+                                        this.open_moment_profile_album(
+                                            name_click_aid.clone(),
+                                            cx,
+                                        );
                                     }),
                                 )
                         })
-                        .child(bio_str),
+                        .child(actor.display_name.clone()),
                 )
-            })
-            .into_any_element()
-    };
+                .when(actor.is_bot(), |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
+                            .bg(ob.accent_soft())
+                            .border_1()
+                            .border_color(ob.border_hairline())
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ob.accent_text())
+                            .child("BOT"),
+                    )
+                }),
+        )
+        // @handle row
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(13.0))
+                .line_height(px(17.0))
+                .text_color(ob.text_muted())
+                .child(actor.display_handle()),
+        )
+        // Optional Bio / Inline Editor
+        .when_some(bio_el, |col, el| col.child(div().pt(px(2.0)).child(el)))
+        // X Stats Row (`N 动态 · M 图文 · K 获赞`)
+        .child(
+            div()
+                .w_full()
+                .pt(px(4.0))
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(14.0))
+                .child(render_stat(
+                    "moments-x-stat-posts",
+                    posts_count,
+                    tr_str(lang, "动态", "Posts"),
+                ))
+                .child(render_stat(
+                    "moments-x-stat-media",
+                    media_count,
+                    tr_str(lang, "图文", "Media"),
+                ))
+                .child(render_stat(
+                    "moments-x-stat-likes",
+                    likes_received,
+                    tr_str(lang, "获赞", "Likes"),
+                )),
+        );
 
     let mut wrapper = div()
         .relative()
         .w_full()
+        .min_w(px(0.0))
         .flex()
         .flex_col()
-        .child(cover_backdrop)
-        .child(overlapping_identity_cluster)
-        .child(bio_section);
+        .bg(ob.bg_canvas())
+        .child(cover_banner)
+        .child(overlapping_avatar)
+        .child(action_bar)
+        .child(identity_block);
 
-    // Inline dropdown popover: Identity Switcher (Global mode)
-    if moments.identity_switcher_open && show_identity_switcher {
-        wrapper = wrapper.child(render_moments_identity_switcher_popover(
-            ws,
-            &active_identity,
-            docked,
-            cx,
-        ));
-    }
-
-    // Inline dropdown popover: Cover Preset / Custom Image Picker
     if moments.cover_picker_open && can_edit_profile {
         wrapper = wrapper.child(render_moments_cover_picker_popover(
             ws,
-            &header_actor,
+            actor,
             cover_preset.id,
             docked,
             cx,
@@ -911,6 +1184,105 @@ pub(super) fn render_moments_cover_banner(
     }
 
     wrapper.into_any_element()
+}
+
+/// Renders the X/Twitter-style horizontal underline tabs bar (`border_b_1` + active `ob.accent()` underline).
+pub(super) struct XUnderlineTabItem {
+    pub id: SharedString,
+    pub label: String,
+    pub active: bool,
+    pub on_select: Box<dyn Fn(&mut CommunityWorkspace, &mut Context<CommunityWorkspace>)>,
+}
+
+pub(super) fn render_x_underline_tabs_bar(
+    tabs: Vec<XUnderlineTabItem>,
+    pal: &TdesktopThemePalette,
+    cx: &mut Context<CommunityWorkspace>,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    let mut bar = div()
+        .w_full()
+        .min_w(px(0.0))
+        .border_b_1()
+        .border_color(ob.border_hairline())
+        .bg(ob.bg_canvas())
+        .flex()
+        .items_center();
+
+    for tab in tabs {
+        let on_select = tab.on_select;
+        let is_active = tab.active;
+        bar = bar.child(
+            div()
+                .id(tab.id)
+                .flex_1()
+                .min_w(px(0.0))
+                .cursor_pointer()
+                .relative()
+                .h(px(42.0))
+                .px(px(6.0))
+                .hover(|s| s.bg(ob.hover()))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        on_select(this, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(13.0))
+                        .font_weight(if is_active {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_active {
+                            ob.text_primary()
+                        } else {
+                            ob.text_muted()
+                        })
+                        .child(tab.label),
+                )
+                .when(is_active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .w(px(44.0))
+                            .h(px(3.0))
+                            .rounded_full()
+                            .bg(ob.accent()),
+                    )
+                }),
+        );
+    }
+
+    bar.into_any_element()
+}
+
+/// Renders the inline X/Twitter Identity Switcher card right below the sticky top bar in Global mode.
+pub(super) fn render_x_identity_switcher_if_open(
+    ws: &CommunityWorkspace,
+    mode: EditorialFeedDisplayMode,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Option<AnyElement> {
+    let moments = &ws.state.moments;
+    let is_global_mode = matches!(moments.entry_context, MomentsEntryContext::Global);
+    if !moments.identity_switcher_open || !is_global_mode || moments.identities.is_empty() {
+        return None;
+    }
+    let is_zh = ws.language_id.starts_with("zh");
+    let active = moments.active_identity(is_zh);
+    let docked = mode == EditorialFeedDisplayMode::DockedSidebar;
+    Some(render_moments_identity_switcher_popover(
+        ws, &active, docked, cx,
+    ))
 }
 
 fn render_moments_identity_switcher_popover(
@@ -937,8 +1309,7 @@ fn render_moments_identity_switcher_popover(
             ident.avatar_color.as_deref(),
             ident.avatar_url.as_deref(),
             &ws.media_base_url,
-            28.0,
-            6.0,
+            32.0,
             &pal,
         );
         list = list.child(
@@ -946,13 +1317,13 @@ fn render_moments_identity_switcher_popover(
                 .id(SharedString::from(format!("moments-ident-opt-{idx}")))
                 .cursor_pointer()
                 .w_full()
-                .px(px(9.0))
-                .py(px(6.5))
-                .rounded(px(8.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(10.0))
                 .bg(if is_selected {
                     ob.accent_soft()
                 } else {
-                    TdesktopThemePalette::rgba_with_alpha(0x000000, 0.0)
+                    Rgba::default()
                 })
                 .hover(|s| s.bg(ob.hover()))
                 .flex()
@@ -972,56 +1343,69 @@ fn render_moments_identity_switcher_popover(
                         .min_w(px(0.0))
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(9.0))
                         .child(avatar_el)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .flex()
-                                .items_center()
-                                .gap(px(5.0))
+                                .flex_col()
                                 .child(
                                     div()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(if is_selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(ob.text_primary())
-                                        .child(ident.display_name.clone()),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(if is_selected {
+                                                    FontWeight::BOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(ob.text_primary())
+                                                .child(ident.display_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.0))
+                                                .py(px(0.5))
+                                                .rounded(px(4.0))
+                                                .bg(if ident.is_bot() {
+                                                    ob.accent_soft()
+                                                } else {
+                                                    ob.bg_control()
+                                                })
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if ident.is_bot() {
+                                                    ob.accent_text()
+                                                } else {
+                                                    ob.text_muted()
+                                                })
+                                                .child(if ident.is_bot() {
+                                                    "BOT"
+                                                } else {
+                                                    tr_str(lang, "本人", "Me")
+                                                }),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(if ident.is_bot() {
-                                            ob.accent_soft()
-                                        } else {
-                                            ob.bg_control()
-                                        })
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if ident.is_bot() {
-                                            ob.accent_text()
-                                        } else {
-                                            ob.text_muted()
-                                        })
-                                        .child(if ident.is_bot() {
-                                            "Bot"
-                                        } else {
-                                            tr_str(lang, "本人", "Me")
-                                        }),
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .text_color(ob.text_muted())
+                                        .child(ident.display_handle()),
                                 ),
                         ),
                 )
                 .when(is_selected, |row| {
                     row.child(openbot_stage_icon(
                         OpenBotStageIcon::Check,
-                        13.5,
+                        14.0,
                         ob.accent_text(),
                     ))
                 }),
@@ -1030,8 +1414,8 @@ fn render_moments_identity_switcher_popover(
 
     div()
         .id("moments-identity-switcher-popover")
-        .mx(px(if docked { 12.0 } else { 20.0 }))
-        .mb(px(10.0))
+        .mx(px(if docked { 10.0 } else { 14.0 }))
+        .my(px(10.0))
         .p(px(10.0))
         .rounded(px(12.0))
         .bg(ob.bg_surface())
@@ -1055,17 +1439,21 @@ fn render_moments_identity_switcher_popover(
                         .child(tr_str(
                             lang,
                             "切换当前动态身份（本人 / AI Bot）",
-                            "Switch Moments Identity (You / Bots)",
+                            "Switch active account (You / AI Bots)",
                         )),
                 )
                 .child(
                     div()
                         .id("moments-ident-switcher-close")
                         .cursor_pointer()
-                        .px(px(5.0))
-                        .rounded(px(5.0))
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded_full()
                         .hover(|s| s.bg(ob.hover()))
-                        .text_size(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.5))
                         .text_color(ob.text_muted())
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1107,9 +1495,9 @@ fn render_moments_cover_picker_popover(
             div()
                 .id(SharedString::from(format!("moments-cover-preset-{}", preset.id)))
                 .cursor_pointer()
-                .px(px(9.0))
+                .px(px(10.0))
                 .py(px(5.0))
-                .rounded(px(8.0))
+                .rounded_full()
                 .bg(rgb(preset.mid_hex))
                 .border_1()
                 .border_color(if selected {
@@ -1129,8 +1517,8 @@ fn render_moments_cover_picker_popover(
                 )
                 .child(
                     div()
-                        .w(px(10.0))
-                        .h(px(10.0))
+                        .w(px(9.0))
+                        .h(px(9.0))
                         .rounded_full()
                         .bg(rgb(preset.accent_hex)),
                 )
@@ -1150,9 +1538,9 @@ fn render_moments_cover_picker_popover(
 
     div()
         .id("moments-cover-picker-popover")
-        .mx(px(if docked { 12.0 } else { 20.0 }))
+        .mx(px(if docked { 12.0 } else { 16.0 }))
         .mb(px(10.0))
-        .p(px(11.0))
+        .p(px(12.0))
         .rounded(px(12.0))
         .bg(ob.bg_surface())
         .border_1()
@@ -1168,19 +1556,23 @@ fn render_moments_cover_picker_popover(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ob.text_primary())
-                        .child(tr_str(lang, "个性化封面与签名", "Customize Cover & Bio")),
+                        .child(tr_str(lang, "编辑主页封面与简介", "Edit Profile Cover & Bio")),
                 )
                 .child(
                     div()
                         .id("moments-cover-picker-close")
                         .cursor_pointer()
-                        .px(px(5.0))
-                        .rounded(px(5.0))
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded_full()
                         .hover(|s| s.bg(ob.hover()))
-                        .text_size(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.5))
                         .text_color(ob.text_muted())
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1204,9 +1596,9 @@ fn render_moments_cover_picker_popover(
                     div()
                         .id("moments-cover-pick-file-btn")
                         .cursor_pointer()
-                        .px(px(10.0))
+                        .px(px(11.0))
                         .py(px(5.0))
-                        .rounded(px(7.0))
+                        .rounded_full()
                         .bg(ob.bg_control())
                         .hover(|s| s.bg(ob.bg_control_hover()))
                         .border_1()
@@ -1226,9 +1618,9 @@ fn render_moments_cover_picker_popover(
                     div()
                         .id("moments-cover-edit-bio-btn")
                         .cursor_pointer()
-                        .px(px(10.0))
+                        .px(px(11.0))
                         .py(px(5.0))
-                        .rounded(px(7.0))
+                        .rounded_full()
                         .bg(ob.bg_control())
                         .hover(|s| s.bg(ob.bg_control_hover()))
                         .border_1()
@@ -1243,16 +1635,16 @@ fn render_moments_cover_picker_popover(
                                 this.begin_edit_moment_bio(cx);
                             }),
                         )
-                        .child(tr_str(lang, "编辑签名", "Edit Bio")),
+                        .child(tr_str(lang, "编辑简介", "Edit Bio")),
                 )
                 .when(has_custom_cover, |row| {
                     row.child(
                         div()
                             .id("moments-cover-clear-btn")
                             .cursor_pointer()
-                            .px(px(9.0))
+                            .px(px(10.0))
                             .py(px(5.0))
-                            .rounded(px(7.0))
+                            .rounded_full()
                             .hover(|s| s.bg(ob.hover()))
                             .text_size(px(11.5))
                             .text_color(ob.text_muted())

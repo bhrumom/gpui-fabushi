@@ -1,5 +1,6 @@
-//! Inline Moments ("动态") Composer with active identity attribution, CJK IME support,
-//! multi-image picker (up to 9 photos), and "✨ 让该 Bot 总结发动态" trigger.
+//! X/Twitter-style inline `"有什么新鲜事？"` Composer with circular active-identity avatar,
+//! CJK IME support (`MomentComposerBody` / `MomentComposerTags`), 1–9 image picker,
+//! and `"✨ 让该 Bot 总结发动态"` trigger.
 
 use fabushi_harness::feed::MAX_MOMENT_MEDIA_ITEMS;
 use gpui::prelude::FluentBuilder;
@@ -9,6 +10,7 @@ use crate::components::ui::{
     notify_caret_activity, render_unified_multiline_input, render_unified_single_line_input,
 };
 use crate::i18n::tr_str;
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon_rgba};
 use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
 use crate::views::stage::rich_meta::resolve_image_source;
 
@@ -18,10 +20,15 @@ use super::moments_state::MomentsEntryContext;
 use super::state::ActiveCommunityInput;
 use super::workspace::CommunityWorkspace;
 
-/// Renders the inline WeChat Moments composer card right beneath the cover banner.
+/// Renders the X/Twitter inline composer section:
+/// - When closed and `show_compact_prompt` is true: a sleek 1-row `"有什么新鲜事？"` bar that
+///   expands on click (with 1-click `✨ 总结发动态` for Bots).
+/// - When open (`moments.composer_open`): flat hairline-bordered X compose box with left circular
+///   avatar, multiline IME input, optional `#标签`, 1–9 image strip, and rounded-full `发布` button.
 pub(super) fn render_moments_composer(
     ws: &CommunityWorkspace,
     mode: EditorialFeedDisplayMode,
+    show_compact_prompt: bool,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let pal = ws.palette;
@@ -31,17 +38,8 @@ pub(super) fn render_moments_composer(
     let docked = mode == EditorialFeedDisplayMode::DockedSidebar;
     let moments = &ws.state.moments;
     let active_identity = moments.active_identity(is_zh);
-    let can_switch_here = matches!(moments.entry_context, MomentsEntryContext::Global)
-        && moments.identities.len() > 1;
-
-    let active_input = ws.state.active_input;
-    let preedit = ws.state.ime_preedit.as_deref();
-    let anchor = editorial_ime_anchor(mode);
-    let body_focused = active_input == ActiveCommunityInput::MomentComposerBody;
-    let tags_focused = active_input == ActiveCommunityInput::MomentComposerTags;
-    let media_count = moments.composer_media.len();
-    let can_add_more_images = media_count < MAX_MOMENT_MEDIA_ITEMS;
-    let can_submit = !moments.composer_body_draft.trim().is_empty();
+    let side_pad = if docked { 12.0 } else { 16.0 };
+    let avatar_sz = if docked { 34.0 } else { 40.0 };
 
     let actor_avatar = render_moment_actor_avatar(
         &active_identity.actor_id,
@@ -52,33 +50,147 @@ pub(super) fn render_moments_composer(
         active_identity.avatar_color.as_deref(),
         active_identity.avatar_url.as_deref(),
         &ws.media_base_url,
-        28.0,
-        6.0,
+        avatar_sz,
         &pal,
     );
 
-    let posting_as_label = if is_zh {
-        format!("以「{}」身份发布动态", active_identity.display_name)
-    } else {
-        format!("Posting as {}", active_identity.display_name)
-    };
+    if !moments.composer_open {
+        if !show_compact_prompt {
+            return div().into_any_element();
+        }
+        let avatar_aid = active_identity.actor_id.clone();
+        return div()
+            .id("moments-x-composer-compact")
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(side_pad))
+            .py(px(11.0))
+            .border_b_1()
+            .border_color(ob.border_hairline())
+            .bg(ob.bg_canvas())
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .id("moments-x-composer-compact-avatar")
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_moment_profile_album(avatar_aid.clone(), cx);
+                        }),
+                    )
+                    .child(actor_avatar),
+            )
+            .child(
+                div()
+                    .id("moments-x-composer-compact-trigger")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .cursor_text()
+                    .py(px(6.0))
+                    .truncate()
+                    .text_size(px(if docked { 13.5 } else { 14.5 }))
+                    .text_color(ob.text_muted())
+                    .hover(|s| s.text_color(ob.text_secondary()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_moment_composer(cx);
+                        }),
+                    )
+                    .child(tr_str(
+                        lang,
+                        "有什么新鲜事？分享你的工作经验或动态…",
+                        "What's happening? Share a work insight or update…",
+                    )),
+            )
+            .when(active_identity.is_bot(), |row| {
+                row.child(
+                    div()
+                        .id("moments-x-compact-ask-bot-btn")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(9.0))
+                        .py(px(5.0))
+                        .rounded_full()
+                        .bg(ob.accent_soft())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.accent_text())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.ask_active_bot_publish_moment(cx);
+                            }),
+                        )
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Sparkles,
+                            12.0,
+                            ob.accent_text(),
+                        ))
+                        .child(if docked {
+                            tr_str(lang, "AI 总结", "AI Post")
+                        } else {
+                            tr_str(lang, "让该 Bot 总结发动态", "Ask Bot to Post")
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .id("moments-x-compact-post-btn")
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .py(px(5.5))
+                    .rounded_full()
+                    .bg(ob.accent())
+                    .hover(|s| s.bg(ob.accent_hover()))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_moment_composer(cx);
+                        }),
+                    )
+                    .child(tr_str(lang, "发布", "Post")),
+            )
+            .into_any_element();
+    }
 
-    let mut card = div()
-        .id("moments-composer-card")
-        .w_full()
-        .mb(px(14.0))
-        .p(px(if docked { 12.0 } else { 14.0 }))
-        .rounded(px(12.0))
-        .bg(ob.bg_surface())
-        .border_1()
-        .border_color(ob.border_strong_hairline())
+    let can_switch_here = matches!(moments.entry_context, MomentsEntryContext::Global)
+        && moments.identities.len() > 1;
+    let active_input = ws.state.active_input;
+    let preedit = ws.state.ime_preedit.as_deref();
+    let anchor = editorial_ime_anchor(mode);
+    let body_focused = active_input == ActiveCommunityInput::MomentComposerBody;
+    let tags_focused = active_input == ActiveCommunityInput::MomentComposerTags;
+    let media_count = moments.composer_media.len();
+    let can_add_more_images = media_count < MAX_MOMENT_MEDIA_ITEMS;
+    let can_submit = !moments.composer_body_draft.trim().is_empty();
+
+    let mut right_col = div()
+        .flex_1()
+        .min_w(px(0.0))
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        // Composer header: active identity avatar + name + optional quick switch + close
+        .gap(px(8.0))
+        // Audience / active identity pill + optional Global switcher + collapse button
         .child(
             div()
+                .w_full()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -89,28 +201,40 @@ pub(super) fn render_moments_composer(
                         .min_w(px(0.0))
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
-                        .child(actor_avatar)
+                        .flex_wrap()
+                        .gap(px(6.0))
                         .child(
                             div()
+                                .px(px(9.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(ob.accent_soft())
+                                .border_1()
+                                .border_color(ob.border_hairline())
+                                .max_w(px(if docked { 190.0 } else { 280.0 }))
                                 .truncate()
-                                .text_size(px(12.5))
+                                .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ob.text_primary())
-                                .child(posting_as_label),
+                                .text_color(ob.accent_text())
+                                .child(format!(
+                                    "{} {}",
+                                    active_identity.display_name,
+                                    active_identity.display_handle()
+                                )),
                         )
                         .when(can_switch_here, |row| {
                             row.child(
                                 div()
                                     .id("moments-composer-switch-ident-btn")
                                     .cursor_pointer()
-                                    .px(px(7.0))
+                                    .px(px(8.0))
                                     .py(px(2.0))
-                                    .rounded(px(6.0))
+                                    .rounded_full()
                                     .bg(ob.bg_control())
                                     .hover(|s| s.bg(ob.bg_control_hover()))
                                     .text_size(px(11.0))
-                                    .text_color(ob.accent_text())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_secondary())
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -126,14 +250,14 @@ pub(super) fn render_moments_composer(
                     div()
                         .id("moments-composer-close-btn")
                         .cursor_pointer()
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(6.0))
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded_full()
                         .hover(|s| s.bg(ob.hover()))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(13.0))
+                        .text_size(px(13.5))
                         .text_color(ob.text_muted())
                         .on_mouse_down(
                             MouseButton::Left,
@@ -145,16 +269,16 @@ pub(super) fn render_moments_composer(
                         .child("×"),
                 ),
         )
-        // Multiline IME-safe body input
+        // Multiline CJK IME body input (X-style clean canvas)
         .child(
             div()
                 .id("moments-composer-body-box")
                 .w_full()
-                .min_h(px(if docked { 68.0 } else { 82.0 }))
+                .min_h(px(if docked { 68.0 } else { 84.0 }))
                 .px(px(10.0))
                 .py(px(8.0))
-                .rounded(px(9.0))
-                .bg(ob.bg_canvas())
+                .rounded(px(10.0))
+                .bg(ob.bg_surface())
                 .border_1()
                 .border_color(if body_focused {
                     ob.accent()
@@ -175,25 +299,25 @@ pub(super) fn render_moments_composer(
                     if body_focused { preedit } else { None },
                     tr_str(
                         lang,
-                        "记录此刻的想法、工作收获或踩坑经验…（Shift+Enter 换行）",
-                        "Share a thought, milestone, or takeaway… (Shift+Enter for newline)",
+                        "有什么新鲜事？分享你的工作经验、收获或动态…（Shift+Enter 换行）",
+                        "What's happening? Share a milestone or takeaway… (Shift+Enter for newline)",
                     ),
                     body_focused,
                     false,
-                    13.0,
+                    14.0,
                     anchor,
                     &pal,
                 )),
         )
-        // Optional #tags input
+        // Optional #tags single-line IME input
         .child(
             div()
                 .id("moments-composer-tags-box")
                 .w_full()
                 .px(px(10.0))
-                .py(px(6.0))
+                .py(px(5.5))
                 .rounded(px(8.0))
-                .bg(ob.bg_canvas())
+                .bg(ob.bg_surface())
                 .border_1()
                 .border_color(if tags_focused {
                     ob.accent()
@@ -214,8 +338,8 @@ pub(super) fn render_moments_composer(
                     if tags_focused { preedit } else { None },
                     tr_str(
                         lang,
-                        "#标签（空格或逗号分隔，可选）",
-                        "#tags (space or comma separated, optional)",
+                        "#话题标签（空格或逗号分隔，可选）",
+                        "#hashtags (space or comma separated, optional)",
                     ),
                     tags_focused,
                     false,
@@ -237,7 +361,7 @@ pub(super) fn render_moments_composer(
                     .relative()
                     .w(px(64.0))
                     .h(px(64.0))
-                    .rounded(px(7.0))
+                    .rounded(px(10.0))
                     .overflow_hidden()
                     .bg(ob.bg_control())
                     .border_1()
@@ -255,9 +379,7 @@ pub(super) fn render_moments_composer(
                             .w(px(18.0))
                             .h(px(18.0))
                             .rounded_full()
-                            .bg(crate::theme::TdesktopThemePalette::rgba_with_alpha(
-                                0x000000, 0.68,
-                            ))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(0x000000, 0.72))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -275,11 +397,11 @@ pub(super) fn render_moments_composer(
                     ),
             );
         }
-        card = card.child(strip);
+        right_col = right_col.child(strip);
     }
 
     if let Some(ref err) = moments.composer_error {
-        card = card.child(
+        right_col = right_col.child(
             div()
                 .text_size(px(11.5))
                 .text_color(ob.danger())
@@ -287,9 +409,13 @@ pub(super) fn render_moments_composer(
         );
     }
 
-    // Bottom action row: + 添加图片, optional ✨ 让该 Bot 总结发动态, Cancel & Publish
-    card = card.child(
+    // Bottom X toolbar: Photo icon (1–9), ✨ Ask Bot to Post, Cancel & rounded-full Post
+    right_col = right_col.child(
         div()
+            .w_full()
+            .pt(px(8.0))
+            .border_t_1()
+            .border_color(ob.border_hairline())
             .flex()
             .flex_wrap()
             .items_center()
@@ -306,34 +432,29 @@ pub(super) fn render_moments_composer(
                             .id("moments-composer-add-images")
                             .px(px(9.0))
                             .py(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(ob.bg_control())
-                            .border_1()
-                            .border_color(ob.border_hairline())
+                            .rounded_full()
+                            .hover(|s| s.bg(ob.hover()))
                             .when(can_add_more_images, |el| {
-                                el.cursor_pointer()
-                                    .hover(|s| s.bg(ob.bg_control_hover()))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.pick_moment_composer_images(cx);
-                                        }),
-                                    )
+                                el.cursor_pointer().on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.pick_moment_composer_images(cx);
+                                    }),
+                                )
                             })
-                            .when(!can_add_more_images, |el| el.opacity(0.45))
+                            .when(!can_add_more_images, |el| el.opacity(0.42))
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(11.5))
-                            .text_color(ob.text_secondary())
+                            .gap(px(5.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.accent_text())
+                            .child(tg_icon_rgba(IconName::Camera, 14.5, ob.accent_text()))
                             .child(if media_count > 0 {
-                                format!(
-                                    "{} ({media_count}/{MAX_MOMENT_MEDIA_ITEMS})",
-                                    tr_str(lang, "+ 添加图片", "+ Photos")
-                                )
+                                format!("{media_count}/{MAX_MOMENT_MEDIA_ITEMS}")
                             } else {
-                                tr_str(lang, "+ 添加图片", "+ Photos").to_string()
+                                tr_str(lang, "图片", "Photo").to_string()
                             }),
                     )
                     .when(active_identity.is_bot(), |row| {
@@ -343,7 +464,7 @@ pub(super) fn render_moments_composer(
                                 .cursor_pointer()
                                 .px(px(10.0))
                                 .py(px(5.0))
-                                .rounded(px(7.0))
+                                .rounded_full()
                                 .bg(ob.accent_soft())
                                 .border_1()
                                 .border_color(ob.accent())
@@ -385,7 +506,7 @@ pub(super) fn render_moments_composer(
                             .cursor_pointer()
                             .px(px(10.0))
                             .py(px(5.0))
-                            .rounded(px(7.0))
+                            .rounded_full()
                             .hover(|s| s.bg(ob.hover()))
                             .text_size(px(12.0))
                             .text_color(ob.text_muted())
@@ -401,9 +522,9 @@ pub(super) fn render_moments_composer(
                     .child(
                         div()
                             .id("moments-composer-submit-btn")
-                            .px(px(13.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
+                            .px(px(16.0))
+                            .py(px(5.5))
+                            .rounded_full()
                             .bg(if can_submit {
                                 ob.accent()
                             } else {
@@ -420,10 +541,10 @@ pub(super) fn render_moments_composer(
                                         }),
                                     )
                             })
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::BOLD)
                             .text_color(if can_submit {
-                                rgb(0xFFFFFF).into()
+                                rgb(0xFFFFFF)
                             } else {
                                 ob.text_dim()
                             })
@@ -432,5 +553,20 @@ pub(super) fn render_moments_composer(
             ),
     );
 
-    card.into_any_element()
+    div()
+        .id("moments-composer-card")
+        .w_full()
+        .min_w(px(0.0))
+        .px(px(side_pad))
+        .py(px(12.0))
+        .border_b_1()
+        .border_color(ob.border_hairline())
+        .bg(ob.bg_canvas())
+        .flex()
+        .items_start()
+        .gap(px(10.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(actor_avatar)
+        .child(right_col)
+        .into_any_element()
 }

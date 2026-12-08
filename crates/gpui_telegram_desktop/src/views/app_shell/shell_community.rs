@@ -21,8 +21,8 @@ use crate::views::apple_sidebar::AppleSidebarSection;
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::community::{
     ActiveCommunityInput, CommunityRoute, CommunityWorkspace, CommunityWorkspaceAction,
-    EditorialBotProfile, EditorialFeedDisplayMode, MomentsEntryContext, MomentsIdentityOption,
-    MomentsSubView,
+    EditorialBotProfile, EditorialFeedDisplayMode, MomentsEntryContext, MomentsFeedTab,
+    MomentsIdentityOption, MomentsProfileTab, MomentsSubView, clean_moment_handle,
 };
 use crate::views::content_hub::{ContentHubInputTarget, MarketplaceNavTab};
 use crate::views::nav_rail::NavDestination;
@@ -344,10 +344,16 @@ impl AppShell {
                     .unwrap_or_else(|| self.client.http_client.media_stream_url(fid))
             });
 
+        let human_handle = self
+            .session_sync
+            .username
+            .as_deref()
+            .and_then(clean_moment_handle);
         let human = MomentsIdentityOption {
             actor_id: format!("user:{uid}"),
             actor_kind: FeedAuthorKind::Human,
             display_name,
+            handle: human_handle,
             bio: String::new(),
             bot_id: None,
             chat_id: None,
@@ -397,6 +403,8 @@ impl AppShell {
             } else {
                 format!("Bot {}", fb.bot_user_id)
             };
+            let handle = clean_moment_handle(&fb.username)
+                .or_else(|| clean_moment_handle(&fb.agent_id));
             let bio = if !fb.title.trim().is_empty() {
                 fb.title.clone()
             } else {
@@ -406,6 +414,7 @@ impl AppShell {
                 actor_id: format!("bot:{}", fb.bot_user_id),
                 actor_kind: FeedAuthorKind::Bot,
                 display_name: dname,
+                handle,
                 bio,
                 bot_id: Some(fb.bot_user_id),
                 chat_id,
@@ -446,6 +455,7 @@ impl AppShell {
             } else {
                 format!("Bot {}", mb.bot_user_id)
             };
+            let handle = clean_moment_handle(&mb.username);
             let bio = if !mb.description.trim().is_empty() {
                 mb.description.clone()
             } else {
@@ -455,6 +465,7 @@ impl AppShell {
                 actor_id: format!("bot:{}", mb.bot_user_id),
                 actor_kind: FeedAuthorKind::Bot,
                 display_name: dname,
+                handle,
                 bio,
                 bot_id: Some(mb.bot_user_id),
                 chat_id,
@@ -493,6 +504,7 @@ impl AppShell {
                 actor_id: format!("bot:{bot_uid}"),
                 actor_kind: FeedAuthorKind::Bot,
                 display_name: d.peer_name.clone(),
+                handle: None,
                 bio: String::new(),
                 bot_id: Some(bot_uid),
                 chat_id: Some(d.id),
@@ -611,6 +623,12 @@ impl AppShell {
             })
             .unwrap_or_else(|| format!("Bot {bot_user_id}"));
 
+        let handle = fb_match
+            .and_then(|fb| {
+                clean_moment_handle(&fb.username).or_else(|| clean_moment_handle(&fb.agent_id))
+            })
+            .or_else(|| mb_match.and_then(|mb| clean_moment_handle(&mb.username)));
+
         let bio = fb_match
             .map(|fb| {
                 if !fb.title.trim().is_empty() {
@@ -634,6 +652,7 @@ impl AppShell {
             actor_id: format!("bot:{bot_user_id}"),
             actor_kind: FeedAuthorKind::Bot,
             display_name,
+            handle,
             bio,
             bot_id: Some(bot_user_id),
             chat_id: Some(chat_id),
@@ -746,7 +765,8 @@ impl AppShell {
             w.state.editorial.legacy_community_mode = false;
             w.state.route = CommunityRoute::Feed;
             w.state.moments.sub_view = MomentsSubView::Feed;
-            w.state.moments.expanded_album_post_id = None;
+            w.state.moments.feed_tab = MomentsFeedTab::All;
+            w.state.moments.profile_tab = MomentsProfileTab::Posts;
             w.state.moments.editing_bio = false;
             w.state.moments.close_transient_popovers();
             w.sync_moments_identities_and_context(

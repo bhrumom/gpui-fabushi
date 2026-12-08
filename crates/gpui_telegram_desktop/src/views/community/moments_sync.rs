@@ -562,9 +562,10 @@ impl super::workspace::CommunityWorkspace {
             changed = true;
         }
 
-        // Prevent stale `ProfileAlbum` / bio-edit state from leaking across any entry context
+        // Prevent stale X profile / bio-edit state from leaking across any entry context
         // transition (Bot A -> Global, Bot A -> Human/Group chat, Global -> Bot B, Bot A -> Bot B).
         if prev_entry != entry_context {
+            self.state.moments.feed_tab = super::moments_state::MomentsFeedTab::All;
             if self.state.moments.editing_bio {
                 self.state.moments.editing_bio = false;
                 changed = true;
@@ -583,16 +584,19 @@ impl super::workspace::CommunityWorkspace {
                         self.state.moments.sub_view = MomentsSubView::ProfileAlbum {
                             actor_id: new_bot.actor_id.clone(),
                         };
-                        self.state.moments.expanded_album_post_id = None;
+                        self.state.moments.profile_tab =
+                            super::moments_state::MomentsProfileTab::Posts;
                         changed = true;
                     } else if new_bot.actor_id != *actor_id {
                         self.state.moments.sub_view = MomentsSubView::Feed;
-                        self.state.moments.expanded_album_post_id = None;
+                        self.state.moments.profile_tab =
+                            super::moments_state::MomentsProfileTab::Posts;
                         changed = true;
                     }
                 } else {
                     self.state.moments.sub_view = MomentsSubView::Feed;
-                    self.state.moments.expanded_album_post_id = None;
+                    self.state.moments.profile_tab =
+                        super::moments_state::MomentsProfileTab::Posts;
                     changed = true;
                 }
             }
@@ -610,14 +614,15 @@ impl super::workspace::CommunityWorkspace {
         open_composer: bool,
         cx: &mut gpui::Context<Self>,
     ) {
-        use super::moments_state::{MomentsEntryContext, MomentsSubView};
+        use super::moments_state::{MomentsEntryContext, MomentsFeedTab, MomentsProfileTab, MomentsSubView};
 
         self.state.editorial.legacy_community_mode = false;
         self.state.route = super::state::CommunityRoute::Feed;
         self.state.moments.entry_context = MomentsEntryContext::Global;
         self.state.moments.bound_bot_identity = None;
         self.state.moments.sub_view = MomentsSubView::Feed;
-        self.state.moments.expanded_album_post_id = None;
+        self.state.moments.feed_tab = MomentsFeedTab::All;
+        self.state.moments.profile_tab = MomentsProfileTab::Posts;
         self.state.moments.editing_bio = false;
         self.state.moments.close_transient_popovers();
         if let Some(ref human) = self.state.moments.human_identity {
@@ -861,7 +866,7 @@ impl super::workspace::CommunityWorkspace {
         }
         self.state.moments.close_transient_popovers();
         self.state.moments.editing_bio = false;
-        self.state.moments.expanded_album_post_id = None;
+        self.state.moments.profile_tab = super::moments_state::MomentsProfileTab::Posts;
         self.state.moments.sub_view = super::moments_state::MomentsSubView::ProfileAlbum {
             actor_id: trimmed.clone(),
         };
@@ -907,10 +912,34 @@ impl super::workspace::CommunityWorkspace {
 
     pub(super) fn return_to_moments_feed(&mut self, cx: &mut gpui::Context<Self>) {
         self.state.moments.sub_view = super::moments_state::MomentsSubView::Feed;
-        self.state.moments.expanded_album_post_id = None;
+        self.state.moments.profile_tab = super::moments_state::MomentsProfileTab::Posts;
         self.state.moments.editing_bio = false;
         self.state.moments.close_transient_popovers();
         cx.notify();
+    }
+
+    pub(super) fn set_moment_profile_tab(
+        &mut self,
+        tab: super::moments_state::MomentsProfileTab,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.state.moments.profile_tab != tab {
+            self.state.moments.profile_tab = tab;
+            self.state.moments.close_transient_popovers();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_moment_feed_tab(
+        &mut self,
+        tab: super::moments_state::MomentsFeedTab,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.state.moments.feed_tab != tab {
+            self.state.moments.feed_tab = tab;
+            self.state.moments.close_transient_popovers();
+            cx.notify();
+        }
     }
 
     pub(super) fn toggle_moment_identity_switcher(&mut self, cx: &mut gpui::Context<Self>) {
@@ -934,7 +963,7 @@ impl super::workspace::CommunityWorkspace {
         ) {
             self.state.moments.sub_view =
                 super::moments_state::MomentsSubView::ProfileAlbum { actor_id };
-            self.state.moments.expanded_album_post_id = None;
+            self.state.moments.profile_tab = super::moments_state::MomentsProfileTab::Posts;
         }
         cx.notify();
     }
@@ -1103,14 +1132,6 @@ impl super::workspace::CommunityWorkspace {
         }
         let profile = self.build_updated_header_profile(None, None, Some(bio));
         self.persist_and_sync_moment_profile(profile, cx);
-    }
-
-    pub(super) fn toggle_moment_composer(&mut self, cx: &mut gpui::Context<Self>) {
-        if self.state.moments.composer_open {
-            self.close_moment_composer(cx);
-        } else {
-            self.open_moment_composer(cx);
-        }
     }
 
     pub(super) fn open_moment_composer(&mut self, cx: &mut gpui::Context<Self>) {
@@ -1473,9 +1494,6 @@ impl super::workspace::CommunityWorkspace {
 
     pub(super) fn delete_moment_post(&mut self, post_id: String, cx: &mut gpui::Context<Self>) {
         self.state.moments.action_popover_post_id = None;
-        if self.state.moments.expanded_album_post_id.as_deref() == Some(post_id.as_str()) {
-            self.state.moments.expanded_album_post_id = None;
-        }
         if let Some(svc) = self.feed_service.clone() {
             let _ = svc.delete_moment_post(&post_id);
             self.refresh_editorial_feed(cx);
@@ -1552,19 +1570,6 @@ impl super::workspace::CommunityWorkspace {
                 .moments
                 .expanded_comments_post_ids
                 .insert(post_id);
-        }
-        cx.notify();
-    }
-
-    pub(super) fn toggle_album_post_expanded(
-        &mut self,
-        post_id: String,
-        cx: &mut gpui::Context<Self>,
-    ) {
-        if self.state.moments.expanded_album_post_id.as_deref() == Some(post_id.as_str()) {
-            self.state.moments.expanded_album_post_id = None;
-        } else {
-            self.state.moments.expanded_album_post_id = Some(post_id);
         }
         cx.notify();
     }

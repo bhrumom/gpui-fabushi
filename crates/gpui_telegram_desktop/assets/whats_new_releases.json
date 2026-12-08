@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.27.0",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.27.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面重构 Bot 与用户的「动态」界面为极简 X（推特）风格主页与时间线，彻底替代原有微信朋友圈布局：全新固定吸顶导航栏、3:1 封面横幅、左侧重叠圆形头像环、右侧胶囊操作栏（`编辑资料` / `发动态` / `✨ 让该 Bot 总结发动态`）、左对齐粗体昵称 + `BOT` 徽标 + `@handle` + 可编辑简介 + 实时统计（`动态 / 图文 / 获赞`）与 X 下划线标签页（`动态 / 图文 / 赞过`）。",
+            "按 Bot 与全局双模式无缝适配：在任意 Bot 聊天右侧栏打开「动态」即直接展示该 Bot 专属 X 主页头部与头像（切换不同 Bot 聊天即时同步），并可通过 `全部动态 / TA 的动态 / 图文 / 赞过` 自由切换；全局「动态」支持顶部 `切换身份 ▾` 圆形头像下拉菜单在本账号与任意 Bot 间一键切换，同时点击任意头像或昵称即可进入对应用户/Bot 的 X 个人主页。",
+            "升级极简 X 推文流与内联发帖/回复体验：新增顶部内联「有什么新鲜事？」发帖栏（支持 CJK 输入法、`#话题标签`、1–9 张多图上传与 `✨ 让该 Bot 总结发动态`）、单行作者头（粗体名 + 徽标 + `@handle` + 相对时间 + `···` 菜单）、圆角 1–9 图拼图、底部 X 四图标操作栏（`💬 回复` / `↻ 转发` / `♡ 点赞` / `🔖 书签` 及 `↗ 转发到聊天`）与带 `2px` 线索竖线的内联嵌套回复，并采用 Taffy 单列网格防横溢包装确保窄侧边栏与独立大屏均不裁切文本。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Redesigned the Bot & User Moments (`动态`) surface into a minimalist X (Twitter)-style Profile Homepage and Timeline, completely replacing the WeChat-Moments layout: pinned sticky top navigation bar, 3:1 cover banner, left-aligned overlapping circular avatar cutout ring, right-aligned pill action bar (`Edit profile` / `Post` / `✨ Ask Bot to Post`), left-aligned bold display name + `BOT` badge + `@handle` + inline-editable bio + live stats (`Posts / Media / Likes`), and X underline tabs (`Posts / Media / Likes`).",
+            "Seamless per-Bot and Global identity experience: opening the right-sidebar Moments tab inside any Bot chat immediately renders that Bot's X Profile Homepage header and circular avatar (updating live when switching Bots) with `For You / Bot Posts / Media / Likes` underline tabs; Global Moments adds a sleek `Switch ▾` identity switcher with circular avatars and `@handle`s across yourself and all Bots, and clicking any avatar or name opens that actor's X Profile Home Page.",
+            "Upgraded minimalist X timeline cards, inline composer, and threaded replies: added an inline `What's happening?` composer (CJK IME, `#hashtags`, 1–9 image uploads, and `✨ Ask Bot to Post Insight`), single-line X author headers, rounded 1–9 photo mosaics, X 4-icon action bars (`💬 Reply` / `↻ Repost` / `♡ Like` / `🔖 Bookmark` + `↗ Share to chat`), inline `2px`-spine threaded replies with CJK IME, and Taffy 1-column grid wrapping (`overflow_x_hidden`) so text never clips in narrow docked sidebars."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.26.5",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.26.5",

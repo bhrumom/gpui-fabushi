@@ -6040,15 +6040,31 @@ impl CommunityWorkspace {
         if let Some(svc) = self.feed_service.clone() {
             let _ = svc.toggle_bookmark(&post_id);
             self.refresh_editorial_feed(cx);
-        } else if let Some(post) = self
-            .state
-            .editorial
-            .posts
-            .iter_mut()
-            .find(|p| p.id == post_id)
-        {
-            post.is_bookmarked = !post.is_bookmarked;
-            cx.notify();
+        } else {
+            let mut changed = false;
+            if let Some(post) = self
+                .state
+                .editorial
+                .posts
+                .iter_mut()
+                .find(|p| p.id == post_id)
+            {
+                post.is_bookmarked = !post.is_bookmarked;
+                changed = true;
+            }
+            if let Some(post) = self
+                .state
+                .moments
+                .posts
+                .iter_mut()
+                .find(|p| p.id == post_id)
+            {
+                post.is_bookmarked = !post.is_bookmarked;
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
         }
     }
 
@@ -6060,20 +6076,41 @@ impl CommunityWorkspace {
         if let Some(svc) = self.feed_service.clone() {
             let _ = svc.toggle_repost(&post_id);
             self.refresh_editorial_feed(cx);
-        } else if let Some(post) = self
-            .state
-            .editorial
-            .posts
-            .iter_mut()
-            .find(|p| p.id == post_id)
-        {
-            post.is_reposted = !post.is_reposted;
-            if post.is_reposted {
-                post.repost_count = post.repost_count.saturating_add(1);
-            } else {
-                post.repost_count = post.repost_count.saturating_sub(1);
+        } else {
+            let mut changed = false;
+            if let Some(post) = self
+                .state
+                .editorial
+                .posts
+                .iter_mut()
+                .find(|p| p.id == post_id)
+            {
+                post.is_reposted = !post.is_reposted;
+                if post.is_reposted {
+                    post.repost_count = post.repost_count.saturating_add(1);
+                } else {
+                    post.repost_count = post.repost_count.saturating_sub(1);
+                }
+                changed = true;
             }
-            cx.notify();
+            if let Some(post) = self
+                .state
+                .moments
+                .posts
+                .iter_mut()
+                .find(|p| p.id == post_id)
+            {
+                post.is_reposted = !post.is_reposted;
+                if post.is_reposted {
+                    post.repost_count = post.repost_count.saturating_add(1);
+                } else {
+                    post.repost_count = post.repost_count.saturating_sub(1);
+                }
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
         }
     }
 
@@ -6083,6 +6120,7 @@ impl CommunityWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.state.editorial.open_menu_post_id = None;
+        self.state.moments.action_popover_post_id = None;
         let is_zh = self.language_id.starts_with("zh");
         let human_actor = self
             .state
@@ -6110,6 +6148,28 @@ impl CommunityWorkspace {
                 } else {
                     format!("【{}】{title}\n{body}", author.display_name)
                 }
+            })
+            .or_else(|| {
+                self.state
+                    .moments
+                    .posts
+                    .iter()
+                    .find(|p| p.id == post_id)
+                    .map(|p| {
+                        let author_name = if !p.author_name.trim().is_empty() {
+                            p.author_name.trim().to_string()
+                        } else {
+                            let aid = super::moments_state::effective_post_author_id(p);
+                            self.state.moments.resolve_actor(&aid, is_zh).display_name
+                        };
+                        let title = p.title.trim();
+                        let body = p.body.trim();
+                        if title.is_empty() {
+                            format!("【{author_name}】\n{body}")
+                        } else {
+                            format!("【{author_name}】{title}\n{body}")
+                        }
+                    })
             })
         else {
             return;

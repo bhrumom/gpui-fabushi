@@ -1,9 +1,15 @@
-//! WeChat-Moments-style unified Social Moments ("动态") timeline renderer.
+//! X/Twitter-style unified Moments ("动态") timeline & Bot Home Page renderer.
 //!
 //! Displays posts authored by Human users (self & others), AI Bots (manual, user-requested,
-//! and autonomous experience summaries), and curated Editorial briefings in one clean flat
-//! stream with 1–9 image grids, `··` like/comment popovers, WeChat gray likes & comments
-//! boxes (`余下 N 条 >`), and inline CJK IME comment inputs.
+//! and autonomous experience summaries), and curated briefings in a clean minimalist X/Twitter
+//! single-column layout with:
+//! - Pinned sticky top bar (`46px`, `border_b_1`)
+//! - Per-Bot X/Twitter Profile Header (3:1 cover + left circular overlapping avatar + stats + underline tabs)
+//! - Global X timeline with sleek `切换身份 ▾` switcher & inline `"有什么新鲜事？"` composer
+//! - Taffy 0.9.0-safe `.grid().grid_cols(1)` + `.overflow_x_hidden()` scroll column
+//! - Circular avatars, single-line X author header (`Name + BOT + @handle · rel_time`),
+//!   rounded 1–9 photo mosaic, X 4-icon action bar (`💬` Reply / `↻` Repost / `♡` Like / `🔖` Bookmark),
+//!   and inline X threaded replies with CJK IME support.
 
 use std::ops::Range;
 
@@ -20,7 +26,7 @@ use crate::theme::{IconName, TdesktopThemePalette, tg_icon_rgba};
 use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
 
 use super::editorial_feed::{
-    cached_parse_editorial_body_links, format_editorial_relative_time,
+    cached_parse_editorial_body_links, format_compact_tweet_count, format_editorial_relative_time,
     render_editorial_preview_cards,
 };
 use super::editorial_feed_cards::render_editorial_attachment_cards;
@@ -32,27 +38,23 @@ use super::editorial_feed_controls::{
 use super::moments_album::render_moments_profile_album;
 use super::moments_composer::render_moments_composer;
 use super::moments_header::{
-    render_moment_actor_avatar, render_moments_cover_banner, resolve_moment_image_source,
+    XUnderlineTabItem, render_moment_actor_avatar, render_x_identity_switcher_if_open,
+    render_x_profile_header, render_x_sticky_top_bar, render_x_underline_tabs_bar,
+    resolve_moment_image_source,
 };
-use super::moments_state::{MomentsSubView, effective_post_author_id};
+use super::moments_state::{
+    MomentsEntryContext, MomentsFeedTab, MomentsSubView, clean_moment_handle,
+    effective_post_author_id, is_actor_post,
+};
 use super::shared_widgets::resolve_community_media_url;
 use super::state::{ActiveCommunityInput, CommunityWorkspaceAction};
 use super::workspace::CommunityWorkspace;
 
-const LONG_BODY_CHAR_LIMIT: usize = 220;
-const LONG_BODY_LINE_LIMIT: usize = 6;
-const VISIBLE_COMMENTS_COLLAPSED_CAP: usize = 5;
+const LONG_BODY_CHAR_LIMIT: usize = 240;
+const LONG_BODY_LINE_LIMIT: usize = 7;
+const VISIBLE_REPLIES_COLLAPSED_CAP: usize = 4;
 
-/// Iconic WeChat Moments author/liker/commenter blue-slate link color.
-pub(super) fn moments_name_color(pal: &TdesktopThemePalette) -> Rgba {
-    if pal.mode.is_dark() {
-        rgb(0x7D90A9)
-    } else {
-        rgb(0x576B95)
-    }
-}
-
-/// Root renderer for the unified WeChat-Moments-style `动态` surface (Standalone & DockedSidebar).
+/// Root renderer for the unified X/Twitter-style `动态` surface (Standalone & DockedSidebar).
 pub fn render_moments_surface(
     ws: &CommunityWorkspace,
     mode: EditorialFeedDisplayMode,
@@ -67,19 +69,30 @@ pub fn render_moments_surface(
     let ed = &ws.state.editorial;
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    let column_body: AnyElement = match &moments.sub_view {
+    let scroll_body: AnyElement = match &moments.sub_view {
         MomentsSubView::ProfileAlbum { actor_id } => {
             render_moments_profile_album(ws, actor_id, mode, cx)
         }
         MomentsSubView::Feed => {
             let active_identity = moments.active_identity(is_zh);
             let active_aid = active_identity.actor_id.clone();
+            let is_bot_context = matches!(moments.entry_context, MomentsEntryContext::Bot { .. });
+            let active_feed_tab = moments.feed_tab;
 
             let visible_posts: Vec<&FeedPost> = moments
                 .posts
                 .iter()
                 .filter(|p| {
                     if p.dismissed {
+                        return false;
+                    }
+                    let matches_feed_tab = match active_feed_tab {
+                        MomentsFeedTab::All => true,
+                        MomentsFeedTab::ActorPosts => is_actor_post(p, &active_aid),
+                        MomentsFeedTab::Media => !p.media.is_empty(),
+                        MomentsFeedTab::Liked => moments.is_post_liked_by(p, &active_aid),
+                    };
+                    if !matches_feed_tab {
                         return false;
                     }
                     match ed.filter {
@@ -108,177 +121,171 @@ pub fn render_moments_surface(
                 })
                 .collect();
 
-            let mut content = div()
-                .w_full()
-                .px(px(if docked { 14.0 } else { 20.0 }))
-                .pb(px(48.0))
-                .flex()
-                .flex_col();
+            let actor_posts_tab_label = if is_bot_context || active_identity.is_bot() {
+                tr_str(lang, "TA 的动态", "Bot Posts").to_string()
+            } else {
+                tr_str(lang, "我的动态", "My Posts").to_string()
+            };
 
-            // Collapsible Editorial Brief / AI Generate / Filter / Legacy Community Hub drawer.
+            let feed_tabs = vec![
+                XUnderlineTabItem {
+                    id: SharedString::from("moments-x-feed-tab-all"),
+                    label: tr_str(lang, "全部动态", "For You").to_string(),
+                    active: active_feed_tab == MomentsFeedTab::All,
+                    on_select: Box::new(|this, cx| {
+                        this.set_moment_feed_tab(MomentsFeedTab::All, cx);
+                    }),
+                },
+                XUnderlineTabItem {
+                    id: SharedString::from("moments-x-feed-tab-actor"),
+                    label: actor_posts_tab_label,
+                    active: active_feed_tab == MomentsFeedTab::ActorPosts,
+                    on_select: Box::new(|this, cx| {
+                        this.set_moment_feed_tab(MomentsFeedTab::ActorPosts, cx);
+                    }),
+                },
+                XUnderlineTabItem {
+                    id: SharedString::from("moments-x-feed-tab-media"),
+                    label: tr_str(lang, "图文", "Media").to_string(),
+                    active: active_feed_tab == MomentsFeedTab::Media,
+                    on_select: Box::new(|this, cx| {
+                        this.set_moment_feed_tab(MomentsFeedTab::Media, cx);
+                    }),
+                },
+                XUnderlineTabItem {
+                    id: SharedString::from("moments-x-feed-tab-liked"),
+                    label: tr_str(lang, "赞过", "Likes").to_string(),
+                    active: active_feed_tab == MomentsFeedTab::Liked,
+                    on_select: Box::new(|this, cx| {
+                        this.set_moment_feed_tab(MomentsFeedTab::Liked, cx);
+                    }),
+                },
+            ];
+
+            let mut feed_col = div().w_full().min_w(px(0.0)).flex().flex_col();
+
+            // Global mode: Identity switcher card drops cleanly right below sticky top bar
+            if let Some(switcher) = render_x_identity_switcher_if_open(ws, mode, cx) {
+                feed_col = feed_col.child(switcher);
+            }
+
+            // Per-Bot docked `动态` tab opens directly with that Bot's X/Twitter Profile Header
+            if is_bot_context {
+                feed_col = feed_col.child(render_x_profile_header(
+                    ws,
+                    &active_identity,
+                    mode,
+                    false,
+                    cx,
+                ));
+            }
+
+            // X Underline Tabs Bar + Inline X "有什么新鲜事？" Composer
+            feed_col = feed_col
+                .child(render_x_underline_tabs_bar(feed_tabs, &pal, cx))
+                .child(render_moments_composer(ws, mode, true, cx));
+
+            // Collapsible Editorial Brief / Controls / Status / Sync Error banners
+            let banner_pad = if docked { 12.0 } else { 16.0 };
             if ed.controls_open {
-                content = content.child(render_editorial_controls_panel(ws, mode, cx));
-            } else if let Some(ref reason) = ed.provider_unavailable_reason {
-                content = content.child(
+                feed_col = feed_col.child(
                     div()
-                        .mb(px(12.0))
+                        .w_full()
+                        .px(px(banner_pad))
+                        .pt(px(10.0))
+                        .child(render_editorial_controls_panel(ws, mode, cx)),
+                );
+            } else if let Some(ref reason) = ed.provider_unavailable_reason {
+                feed_col = feed_col.child(
+                    div()
+                        .w_full()
+                        .px(px(banner_pad))
+                        .pt(px(10.0))
                         .child(render_provider_unavailable_banner(reason, &pal, lang, cx)),
                 );
             } else if let Some((ref notice, is_err)) = ed.status_notice {
-                content = content.child(
-                    div().mb(px(12.0)).child(render_editorial_status_banner(
-                        notice,
-                        is_err,
-                        ed.is_generating,
-                        &pal,
-                        lang,
-                        cx,
-                    )),
+                feed_col = feed_col.child(
+                    div()
+                        .w_full()
+                        .px(px(banner_pad))
+                        .pt(px(10.0))
+                        .child(render_editorial_status_banner(
+                            notice,
+                            is_err,
+                            ed.is_generating,
+                            &pal,
+                            lang,
+                            cx,
+                        )),
                 );
             }
 
             if let Some(ref sync_err) = moments.sync_error {
-                content = content.child(
+                feed_col = feed_col.child(
                     div()
-                        .mb(px(10.0))
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(ob.bg_surface())
-                        .border_1()
-                        .border_color(ob.border_hairline())
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(11.5))
-                                .text_color(ob.text_muted())
-                                .child(sync_err.clone()),
-                        )
-                        .child(
-                            div()
-                                .id("moments-sync-err-dismiss")
-                                .cursor_pointer()
-                                .px(px(5.0))
-                                .text_size(px(12.0))
-                                .text_color(ob.text_dim())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.state.moments.sync_error = None;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child("×"),
-                        ),
-                );
-            }
-
-            // Inline Moments Composer when open.
-            if moments.composer_open {
-                content = content.child(render_moments_composer(ws, mode, cx));
-            }
-
-            // Quick Bot Insight Bar when acting as a Bot (Per-Bot docked mode or Bot selected in Global mode).
-            if active_identity.is_bot() && !moments.composer_open {
-                let bot_album_aid = active_identity.actor_id.clone();
-                content = content.child(
-                    div()
-                        .id("moments-bot-quick-bar")
                         .w_full()
-                        .mb(px(12.0))
-                        .px(px(11.0))
-                        .py(px(8.0))
-                        .rounded(px(10.0))
-                        .bg(ob.bg_surface())
-                        .border_1()
-                        .border_color(ob.border_hairline())
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
+                        .px(px(banner_pad))
+                        .pt(px(8.0))
                         .child(
                             div()
-                                .id("moments-bot-quick-ask-btn")
-                                .cursor_pointer()
                                 .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(7.0))
-                                .bg(ob.accent_soft())
-                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(ob.bg_surface())
+                                .border_1()
+                                .border_color(ob.border_hairline())
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ob.accent_text())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.ask_active_bot_publish_moment(cx);
-                                    }),
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(11.5))
+                                        .text_color(ob.text_muted())
+                                        .child(sync_err.clone()),
                                 )
-                                .child(openbot_stage_icon(
-                                    OpenBotStageIcon::Sparkles,
-                                    12.5,
-                                    ob.accent_text(),
-                                ))
-                                .child(tr_str(
-                                    lang,
-                                    "让该 Bot 总结发动态",
-                                    "Ask Bot to Post Insight",
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id("moments-bot-quick-album-btn")
-                                .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(ob.hover()))
-                                .text_size(px(11.5))
-                                .text_color(moments_name_color(&pal))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.open_moment_profile_album(bot_album_aid.clone(), cx);
-                                    }),
-                                )
-                                .child(tr_str(lang, "查看 TA 的相册 ›", "View Album ›")),
+                                .child(
+                                    div()
+                                        .id("moments-sync-err-dismiss")
+                                        .cursor_pointer()
+                                        .px(px(5.0))
+                                        .text_size(px(12.0))
+                                        .text_color(ob.text_dim())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.state.moments.sync_error = None;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("×"),
+                                ),
                         ),
                 );
             }
 
-            // Live generation indicator if editorial generator is running.
             if ed.is_generating {
-                content = content.child(
+                feed_col = feed_col.child(
                     div()
                         .w_full()
-                        .mb(px(10.0))
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(ob.bg_surface())
+                        .px(px(banner_pad))
+                        .py(px(8.0))
+                        .border_b_1()
+                        .border_color(ob.border_hairline())
                         .flex()
                         .items_center()
                         .gap(px(6.0))
                         .child(openbot_stage_icon(
                             OpenBotStageIcon::Sparkles,
-                            12.0,
+                            12.5,
                             ob.accent_text(),
                         ))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(12.0))
                                 .text_color(ob.text_secondary())
                                 .child(tr_str(
                                     lang,
@@ -289,12 +296,14 @@ pub fn render_moments_surface(
                 );
             }
 
-            // Active non-All filter indicator pill.
             if ed.filter != EditorialFeedFilter::All {
-                content = content.child(
+                feed_col = feed_col.child(
                     div()
                         .w_full()
-                        .mb(px(10.0))
+                        .px(px(banner_pad))
+                        .py(px(7.0))
+                        .border_b_1()
+                        .border_color(ob.border_hairline())
                         .flex()
                         .items_center()
                         .justify_between()
@@ -313,6 +322,7 @@ pub fn render_moments_surface(
                                 .id("moments-clear-filter-btn")
                                 .cursor_pointer()
                                 .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(ob.accent_text())
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -326,48 +336,48 @@ pub fn render_moments_surface(
                 );
             }
 
-            // Feed stream or clean empty state.
+            // Unified X Post Stream or honest empty state
             if visible_posts.is_empty() {
                 let filtered_out = moments.posts.iter().any(|p| !p.dismissed)
-                    && ed.filter != EditorialFeedFilter::All;
-                content = content.child(render_moments_empty_state(
+                    && (ed.filter != EditorialFeedFilter::All
+                        || active_feed_tab != MomentsFeedTab::All);
+                feed_col = feed_col.child(render_moments_empty_state(
                     filtered_out,
+                    active_feed_tab,
                     active_identity.is_bot(),
                     &pal,
                     lang,
                     cx,
                 ));
             } else {
-                let mut stream = div().w_full().flex().flex_col();
+                let mut stream = div().w_full().min_w(px(0.0)).flex().flex_col();
                 for (idx, post) in visible_posts.iter().copied().enumerate() {
                     stream = stream.child(render_moment_feed_card(
                         ws, post, idx, mode, now_ms, is_zh, "feed", cx,
                     ));
                 }
-                content = content.child(stream);
+                feed_col = feed_col.child(stream);
             }
 
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(render_moments_cover_banner(ws, mode, cx))
-                .child(content)
-                .into_any_element()
+            feed_col.into_any_element()
         }
     };
 
-    let column = div()
+    // Use a 1-column CSS Grid (`repeat(1, minmax(0, 1fr))`) inside `overflow_y_scroll().overflow_x_hidden()`
+    // matching `editorial_feed.rs` so Taffy 0.9.0 always resolves a definite track width and never
+    // clips wrapped post prose off the right viewport edge at narrow docked widths (`380-460px`).
+    let scroll_grid = div()
         .id(if docked {
             "moments-column-docked"
         } else {
             "moments-column-standalone"
         })
         .w_full()
-        .when(!docked, |el| el.max_w(px(620.0)).mx_auto())
-        .flex()
-        .flex_col()
-        .child(column_body);
+        .min_w(px(0.0))
+        .pb(px(56.0))
+        .grid()
+        .grid_cols(1)
+        .child(scroll_body);
 
     let scroll_area = div()
         .id(if docked {
@@ -377,10 +387,30 @@ pub fn render_moments_surface(
         })
         .flex_1()
         .w_full()
+        .min_w(px(0.0))
         .min_h(px(0.0))
         .overflow_y_scroll()
+        .overflow_x_hidden()
         .when(!docked, |el| el.track_scroll(&ws.feed_scroll_handle))
-        .child(column);
+        .child(scroll_grid);
+
+    let x_timeline_frame = div()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .when(!docked, |el| {
+            el.max_w(px(620.0))
+                .mx_auto()
+                .border_l_1()
+                .border_r_1()
+                .border_color(ob.border_hairline())
+        })
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(render_x_sticky_top_bar(ws, mode, cx))
+        .child(scroll_area);
 
     div()
         .id(if docked {
@@ -413,12 +443,12 @@ pub fn render_moments_surface(
                 }
             }),
         )
-        .child(scroll_area)
+        .child(x_timeline_frame)
         .into_any_element()
 }
 
-/// Renders a single WeChat-Moments-style post row (reused both in the main Feed stream and
-/// when expanding an item inside the Profile Album timeline).
+/// Renders a single minimalist X/Twitter-style post card (reused in both the unified timeline
+/// and every actor's X/Twitter Profile Home Page).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_moment_feed_card(
     ws: &CommunityWorkspace,
@@ -432,11 +462,13 @@ pub(super) fn render_moment_feed_card(
 ) -> AnyElement {
     let pal = ws.palette;
     let ob = pal.openbot_palette();
+    let is_dark = pal.mode.is_dark();
     let lang = ws.language_id.as_str();
     let docked = mode == EditorialFeedDisplayMode::DockedSidebar;
     let moments = &ws.state.moments;
-    let name_color = moments_name_color(&pal);
     let active_identity = moments.active_identity(is_zh);
+    let side_pad = if docked { 12.0 } else { 16.0 };
+    let avatar_sz = if docked { 34.0 } else { 40.0 };
 
     let author_id = effective_post_author_id(post);
     let resolved_author = moments.resolve_actor(&author_id, is_zh);
@@ -445,6 +477,12 @@ pub(super) fn render_moment_feed_card(
     } else {
         resolved_author.display_name.clone()
     };
+    let author_handle = post
+        .author_handle
+        .as_deref()
+        .and_then(clean_moment_handle)
+        .map(|h| format!("@{h}"))
+        .unwrap_or_else(|| resolved_author.display_handle());
     let avatar_seed = if !resolved_author.avatar_seed.trim().is_empty() {
         resolved_author.avatar_seed.clone()
     } else {
@@ -480,28 +518,27 @@ pub(super) fn render_moment_feed_card(
         avatar_color,
         avatar_url,
         &ws.media_base_url,
-        40.0,
-        6.0,
+        avatar_sz,
         &pal,
     );
 
-    let is_popover_open = moments.action_popover_post_id.as_deref() == Some(post.id.as_str());
+    let is_menu_open = moments.action_popover_post_id.as_deref() == Some(post.id.as_str());
     let is_commenting = moments.commenting_post_id.as_deref() == Some(post.id.as_str());
     let is_liked = moments.is_post_liked_by(post, &active_identity.actor_id);
     let can_delete = moments.can_delete_post(post);
     let rel_time = format_editorial_relative_time(post.created_at_ms, now_ms, is_zh);
 
-    // Optional origin badge
-    let origin_badge: Option<(&str, bool)> = match (post.moment_origin, post.author_kind) {
+    // Subtle origin badge matching `editorial_feed.rs` X-style cards
+    let origin_badge: Option<(&str, bool)> = match (post.moment_origin, effective_kind) {
         (FeedPostOrigin::BotAutonomous, _) => Some((tr_str(lang, "自主总结", "Auto Insight"), true)),
-        (_, FeedAuthorKind::Bot) => Some(("Bot", true)),
+        (_, FeedAuthorKind::Bot) => Some(("BOT", true)),
         (FeedPostOrigin::EditorialCurated, FeedAuthorKind::SystemEditorial) => {
             Some((tr_str(lang, "精选", "Briefing"), false))
         }
         _ => None,
     };
 
-    // Body prose with clickable inline links + long-text "全文/收起" collapse
+    // Body prose with clickable inline links + long-text "显示更多/收起"
     let body_expanded = moments.expanded_body_post_ids.contains(&post.id);
     let needs_collapse = post.body.chars().count() > LONG_BODY_CHAR_LIMIT
         || post.body.lines().count() > LONG_BODY_LINE_LIMIT;
@@ -529,8 +566,9 @@ pub(super) fn render_moment_feed_card(
             .w_full()
             .min_w(px(0.0))
             .whitespace_normal()
-            .text_size(px(if docked { 13.5 } else { 14.0 }))
-            .line_height(px(if docked { 20.0 } else { 21.5 }))
+            .overflow_hidden()
+            .text_size(px(if docked { 13.5 } else { 14.5 }))
+            .line_height(px(if docked { 20.5 } else { 22.0 }))
             .text_color(ob.text_primary())
             .child(parsed.plain_text.clone())
             .into_any_element()
@@ -541,7 +579,7 @@ pub(super) fn render_moment_feed_card(
         let mut urls: Vec<String> = Vec::with_capacity(parsed.inline_links.len());
         for (range, url) in &parsed.inline_links {
             let mut hs = HighlightStyle::default();
-            hs.color = Some(Hsla::from(name_color));
+            hs.color = Some(Hsla::from(ob.accent_text()));
             highlights.push((range.clone(), hs));
             ranges.push(range.clone());
             urls.push(url.clone());
@@ -567,53 +605,64 @@ pub(super) fn render_moment_feed_card(
             .w_full()
             .min_w(px(0.0))
             .whitespace_normal()
-            .text_size(px(if docked { 13.5 } else { 14.0 }))
-            .line_height(px(if docked { 20.0 } else { 21.5 }))
+            .overflow_hidden()
+            .text_size(px(if docked { 13.5 } else { 14.5 }))
+            .line_height(px(if docked { 20.5 } else { 22.0 }))
             .text_color(ob.text_primary())
             .child(interactive)
             .into_any_element()
     };
 
-    // Show optional headline when present and distinct from the opening of body.
     let trimmed_title = post.title.trim();
-    let show_title = !trimmed_title.is_empty()
-        && !post.body.trim().starts_with(trimmed_title);
+    let show_title = !trimmed_title.is_empty() && !post.body.trim().starts_with(trimmed_title);
 
     let author_id_avatar = author_id.clone();
     let author_id_name = author_id.clone();
+    let author_id_menu = author_id.clone();
     let post_id_toggle_body = post.id.clone();
-    let post_id_popover = post.id.clone();
+    let post_id_menu = post.id.clone();
+    let post_id_reply = post.id.clone();
+    let post_id_repost = post.id.clone();
     let post_id_like = post.id.clone();
-    let post_id_comment = post.id.clone();
-    let post_id_del_footer = post.id.clone();
-    let post_id_del_pop = post.id.clone();
-    let post_id_discuss = post.id.clone();
-    let post_id_start = post.id.clone();
+    let post_id_bookmark = post.id.clone();
+    let post_id_share = post.id.clone();
+    let post_id_del_menu = post.id.clone();
+    let post_id_discuss_menu = post.id.clone();
+    let post_id_start_menu = post.id.clone();
+    let post_id_start_bar = post.id.clone();
     let is_start_now =
         post.action_kind == FeedActionKind::StartNow || post.action_prompt.is_some();
 
-    let mut right_col = div()
-        .flex_1()
+    // 1. Single-line X Author Header: Bold Name + BOT badge + @handle + · rel_time | unread dot + ···
+    let author_header = div()
+        .w_full()
         .min_w(px(0.0))
         .flex()
-        .flex_col()
-        .gap(px(5.0))
-        // Author name + badge + unread dot
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(5.0))
+                .overflow_hidden()
                 .child(
                     div()
                         .id(SharedString::from(format!(
                             "moment-author-name-{id_prefix}-{idx}"
                         )))
+                        .flex_shrink_0()
+                        .max_w(px(if docked { 132.0 } else { 210.0 }))
+                        .truncate()
                         .cursor_pointer()
-                        .text_size(px(14.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(name_color)
-                        .hover(|s| s.opacity(0.82))
+                        .text_size(px(if docked { 13.5 } else { 14.5 }))
+                        .line_height(px(19.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ob.text_primary())
+                        .hover(|s| s.opacity(0.80))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -626,7 +675,8 @@ pub(super) fn render_moment_feed_card(
                 .when_some(origin_badge, |row, (label, is_bot_tone)| {
                     row.child(
                         div()
-                            .px(px(5.5))
+                            .flex_shrink_0()
+                            .px(px(5.0))
                             .py(px(1.0))
                             .rounded(px(4.0))
                             .bg(if is_bot_tone {
@@ -635,7 +685,8 @@ pub(super) fn render_moment_feed_card(
                                 ob.bg_control()
                             })
                             .text_size(px(9.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_bot_tone {
                                 ob.accent_text()
                             } else {
@@ -644,16 +695,203 @@ pub(super) fn render_moment_feed_card(
                             .child(label),
                     )
                 })
+                .child(
+                    div()
+                        .flex_shrink()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .line_height(px(18.0))
+                        .text_color(ob.text_muted())
+                        .child(author_handle),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(12.5))
+                        .line_height(px(18.0))
+                        .text_color(ob.text_dim())
+                        .child(format!("· {rel_time}")),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
                 .when(!post.is_read, |row| {
+                    row.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(ob.accent()))
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "moment-more-btn-{id_prefix}-{idx}"
+                        )))
+                        .cursor_pointer()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded_full()
+                        .bg(if is_menu_open {
+                            ob.bg_control_hover()
+                        } else {
+                            Rgba::default()
+                        })
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_moment_post_action_popover(post_id_menu.clone(), cx);
+                            }),
+                        )
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::MoreHorizontal,
+                            14.5,
+                            ob.text_muted(),
+                        )),
+                ),
+        );
+
+    let mut right_col = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(author_header);
+
+    // Subtle inline X overflow menu when `···` is toggled (View Profile / Discuss / Start / Delete)
+    if is_menu_open {
+        right_col = right_col.child(
+            div()
+                .id(SharedString::from(format!(
+                    "moment-x-menu-{id_prefix}-{idx}"
+                )))
+                .w_full()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(10.0))
+                .bg(ob.bg_surface())
+                .border_1()
+                .border_color(ob.border_strong_hairline())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "moment-menu-profile-{id_prefix}-{idx}"
+                        )))
+                        .cursor_pointer()
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.hover()))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_primary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_moment_profile_album(author_id_menu.clone(), cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "查看主页", "View profile")),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "moment-menu-discuss-{id_prefix}-{idx}"
+                        )))
+                        .cursor_pointer()
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.hover()))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_primary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.moments.action_popover_post_id = None;
+                                this.discuss_editorial_post(post_id_discuss_menu.clone(), cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "在聊天中讨论", "Discuss in chat")),
+                )
+                .when(is_start_now, |row| {
                     row.child(
                         div()
-                            .w(px(6.0))
-                            .h(px(6.0))
+                            .id(SharedString::from(format!(
+                                "moment-menu-start-{id_prefix}-{idx}"
+                            )))
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(4.0))
                             .rounded_full()
-                            .bg(ob.accent()),
+                            .bg(ob.accent_soft())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.accent_text())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.moments.action_popover_post_id = None;
+                                    this.start_editorial_post_action(
+                                        post_id_start_menu.clone(),
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(tr_str(lang, "✨ 立即开始", "✨ Start now")),
+                    )
+                })
+                .when(can_delete, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "moment-menu-delete-{id_prefix}-{idx}"
+                            )))
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .hover(|s| s.bg(ob.hover()))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.danger())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_moment_post(post_id_del_menu.clone(), cx);
+                                }),
+                            )
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::Trash,
+                                12.0,
+                                ob.danger(),
+                            ))
+                            .child(tr_str(lang, "删除", "Delete")),
                     )
                 }),
         );
+    }
 
     if show_title {
         right_col = right_col.child(
@@ -661,7 +899,9 @@ pub(super) fn render_moment_feed_card(
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
-                .text_size(px(if docked { 13.5 } else { 14.5 }))
+                .overflow_hidden()
+                .text_size(px(if docked { 14.0 } else { 15.0 }))
+                .line_height(px(21.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ob.text_primary())
                 .child(trimmed_title.to_string()),
@@ -679,7 +919,8 @@ pub(super) fn render_moment_feed_card(
                 .cursor_pointer()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(name_color)
+                .text_color(ob.accent_text())
+                .hover(|s| s.opacity(0.82))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -688,30 +929,36 @@ pub(super) fn render_moment_feed_card(
                     }),
                 )
                 .child(if body_expanded {
-                    tr_str(lang, "收起", "Collapse")
+                    tr_str(lang, "收起", "Show less")
                 } else {
-                    tr_str(lang, "全文", "Full text")
+                    tr_str(lang, "显示更多", "Show more")
                 }),
         );
     }
 
-    // Optional #tags strip
+    // Blue X-style #hashtags row
     if !post.tags.is_empty() {
-        let mut tags_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        let mut tags_row = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
         for tag in &post.tags {
             tags_row = tags_row.child(
                 div()
-                    .text_size(px(12.0))
-                    .text_color(name_color)
+                    .text_size(px(12.5))
+                    .text_color(ob.accent_text())
                     .child(format!("#{tag}")),
             );
         }
         right_col = right_col.child(tags_row);
     }
 
-    // 1–9 WeChat Image Grid
+    // X-style Rounded 1–9 Photo Mosaic
     if !post.media.is_empty() {
-        right_col = right_col.child(render_moments_media_grid(
+        right_col = right_col.child(render_x_media_mosaic(
             &post.id,
             idx,
             id_prefix,
@@ -743,7 +990,7 @@ pub(super) fn render_moment_feed_card(
         ));
     }
 
-    // Legacy Editorial Preview Cards (preserved seamlessly for curated briefings)
+    // External URL Preview Cards
     if !post.preview_cards.is_empty() {
         let ed_cards: Vec<EditorialPreviewCard> = post
             .preview_cards
@@ -763,109 +1010,177 @@ pub(super) fn render_moment_feed_card(
         ));
     }
 
-    // Footer row: timestamp + delete/discuss links on left; `··` popover & trigger on right
-    let popover_bg = if pal.mode.is_dark() {
-        rgb(0x38383A)
-    } else {
-        rgb(0x4C4C4C)
-    };
-    let white_rgba: Rgba = rgb(0xFFFFFF);
-    let heart_red: Rgba = rgb(0xFF4D6D);
+    // 2. X/Twitter 4-Icon Action Bar (Reply / Repost / Like / Bookmark + Share & optional Start CTA)
+    let reply_count_txt = format_compact_tweet_count(post.comments.len() as u32);
+    let repost_count_txt = format_compact_tweet_count(post.repost_count);
+    let effective_likes = post.likes.len().max(post.like_count as usize) as u32;
+    let like_count_txt = format_compact_tweet_count(effective_likes);
 
-    let footer_row = div()
-        .relative()
+    let reply_color: Rgba = if is_commenting {
+        ob.accent_text()
+    } else {
+        ob.text_muted()
+    };
+    let repost_color: Rgba = if post.is_reposted {
+        if is_dark {
+            rgb(0x00BA7C)
+        } else {
+            rgb(0x008A5E)
+        }
+    } else {
+        ob.text_muted()
+    };
+    let heart_color: Rgba = if is_liked {
+        if is_dark {
+            rgb(0xF91880)
+        } else {
+            rgb(0xE0245E)
+        }
+    } else {
+        ob.text_muted()
+    };
+    let bookmark_color: Rgba = if post.is_bookmarked {
+        ob.accent_text()
+    } else {
+        ob.text_muted()
+    };
+
+    let action_bar = div()
         .w_full()
-        .mt(px(4.0))
+        .min_w(px(0.0))
+        .max_w(px(460.0))
+        .pt(px(4.0))
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(ob.text_dim())
-                        .child(rel_time),
-                )
-                .when(can_delete, |row| {
-                    row.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "moment-del-link-{id_prefix}-{idx}"
-                            )))
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .text_color(name_color)
-                            .hover(|s| s.text_color(ob.danger()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.delete_moment_post(post_id_del_footer.clone(), cx);
-                                }),
-                            )
-                            .child(tr_str(lang, "删除", "Delete")),
-                    )
-                })
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "moment-discuss-link-{id_prefix}-{idx}"
-                        )))
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .text_color(ob.text_muted())
-                        .hover(|s| s.text_color(ob.accent_text()))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.discuss_editorial_post(post_id_discuss.clone(), cx);
-                            }),
-                        )
-                        .child(tr_str(lang, "讨论", "Discuss")),
-                )
-                .when(is_start_now, |row| {
-                    row.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "moment-start-link-{id_prefix}-{idx}"
-                            )))
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ob.accent_text())
-                            .hover(|s| s.opacity(0.82))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.start_editorial_post_action(post_id_start.clone(), cx);
-                                }),
-                            )
-                            .child(tr_str(lang, "✨ 立即开始", "✨ Start")),
-                    )
-                }),
-        )
+        .gap(px(4.0))
+        // 1. Reply (`💬` + count, toggles inline X reply composer)
         .child(
             div()
                 .id(SharedString::from(format!(
-                    "moment-more-pill-{id_prefix}-{idx}"
+                    "moment-x-reply-{id_prefix}-{idx}"
                 )))
-                .flex_shrink_0()
                 .cursor_pointer()
-                .w(px(30.0))
-                .h(px(20.0))
-                .rounded(px(4.0))
-                .bg(ob.bg_control())
-                .hover(|s| s.bg(ob.bg_control_hover()))
+                .px(px(7.0))
+                .py(px(4.0))
+                .rounded_full()
+                .hover(|s| s.bg(ob.hover()))
+                .flex()
+                .items_center()
+                .gap(px(4.5))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if this.state.moments.commenting_post_id.as_deref()
+                            == Some(post_id_reply.as_str())
+                            && this.state.moments.comment_reply_to_id.is_none()
+                        {
+                            this.cancel_moment_comment(cx);
+                        } else {
+                            this.begin_moment_comment(post_id_reply.clone(), None, None, cx);
+                        }
+                    }),
+                )
+                .child(openbot_stage_icon(
+                    OpenBotStageIcon::MessageCircle,
+                    14.5,
+                    reply_color,
+                ))
+                .when_some(reply_count_txt, |btn, cnt| {
+                    btn.child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .text_color(reply_color)
+                            .child(cnt),
+                    )
+                }),
+        )
+        // 2. Repost (`↻` + count, emerald when active)
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "moment-x-repost-{id_prefix}-{idx}"
+                )))
+                .cursor_pointer()
+                .px(px(7.0))
+                .py(px(4.0))
+                .rounded_full()
+                .hover(|s| s.bg(ob.hover()))
+                .flex()
+                .items_center()
+                .gap(px(4.5))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_editorial_post_repost(post_id_repost.clone(), cx);
+                    }),
+                )
+                .child(tg_icon_rgba(IconName::Repost, 14.5, repost_color))
+                .when_some(repost_count_txt, |btn, cnt| {
+                    btn.child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .text_color(repost_color)
+                            .child(cnt),
+                    )
+                }),
+        )
+        // 3. Like (`♡`/`♥` + count, X pink when active, server-synced multi-actor likes)
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "moment-x-like-{id_prefix}-{idx}"
+                )))
+                .cursor_pointer()
+                .px(px(7.0))
+                .py(px(4.0))
+                .rounded_full()
+                .hover(|s| s.bg(ob.hover()))
+                .flex()
+                .items_center()
+                .gap(px(4.5))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_moment_like(post_id_like.clone(), cx);
+                    }),
+                )
+                .child(openbot_stage_icon(
+                    if is_liked {
+                        OpenBotStageIcon::HeartFilled
+                    } else {
+                        OpenBotStageIcon::Heart
+                    },
+                    14.5,
+                    heart_color,
+                ))
+                .when_some(like_count_txt, |btn, cnt| {
+                    btn.child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .text_color(heart_color)
+                            .child(cnt),
+                    )
+                }),
+        )
+        // 4. Bookmark (`🔖`, accent when saved)
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "moment-x-bookmark-{id_prefix}-{idx}"
+                )))
+                .cursor_pointer()
+                .px(px(7.0))
+                .py(px(4.0))
+                .rounded_full()
+                .hover(|s| s.bg(ob.hover()))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -873,173 +1188,88 @@ pub(super) fn render_moment_feed_card(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.toggle_moment_post_action_popover(post_id_popover.clone(), cx);
+                        this.toggle_editorial_post_bookmark(post_id_bookmark.clone(), cx);
                     }),
                 )
-                .child(openbot_stage_icon(
-                    OpenBotStageIcon::MoreHorizontal,
-                    14.0,
-                    name_color,
-                )),
+                .child(tg_icon_rgba(IconName::Bookmark, 14.0, bookmark_color)),
         )
-        .when(is_popover_open, |row| {
-            row.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "moment-action-popover-{id_prefix}-{idx}"
-                    )))
-                    .absolute()
-                    .right(px(36.0))
-                    .top(px(-5.0))
-                    .h(px(30.0))
-                    .px(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(popover_bg)
-                    .border_1()
-                    .border_color(TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.12))
-                    .shadow_md()
-                    .whitespace_nowrap()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
+        // 5. Share to Chat + optional Start Now pill
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .when(is_start_now, |row| {
+                    row.child(
                         div()
                             .id(SharedString::from(format!(
-                                "moment-pop-like-{id_prefix}-{idx}"
+                                "moment-x-start-{id_prefix}-{idx}"
                             )))
                             .cursor_pointer()
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .hover(|s| {
-                                s.bg(TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.10))
-                            })
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(ob.accent_soft())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(12.0))
+                            .gap(px(3.5))
+                            .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xFFFFFF))
+                            .text_color(ob.accent_text())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.toggle_moment_like(post_id_like.clone(), cx);
-                                }),
-                            )
-                            .child(openbot_stage_icon(
-                                if is_liked {
-                                    OpenBotStageIcon::HeartFilled
-                                } else {
-                                    OpenBotStageIcon::Heart
-                                },
-                                12.5,
-                                if is_liked { heart_red } else { white_rgba },
-                            ))
-                            .child(if is_liked {
-                                tr_str(lang, "取消", "Unlike")
-                            } else {
-                                tr_str(lang, "赞", "Like")
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w(px(1.0))
-                            .h(px(14.0))
-                            .bg(TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.18)),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "moment-pop-comment-{id_prefix}-{idx}"
-                            )))
-                            .cursor_pointer()
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .hover(|s| {
-                                s.bg(TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.10))
-                            })
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xFFFFFF))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.begin_moment_comment(
-                                        post_id_comment.clone(),
-                                        None,
-                                        None,
+                                    this.start_editorial_post_action(
+                                        post_id_start_bar.clone(),
                                         cx,
                                     );
                                 }),
                             )
                             .child(openbot_stage_icon(
-                                OpenBotStageIcon::MessageCircle,
-                                12.5,
-                                white_rgba,
+                                OpenBotStageIcon::Sparkles,
+                                11.5,
+                                ob.accent_text(),
                             ))
-                            .child(tr_str(lang, "评论", "Comment")),
+                            .child(tr_str(lang, "立即开始", "Start")),
                     )
-                    .when(can_delete && !docked, |pop| {
-                        pop.child(
-                            div()
-                                .w(px(1.0))
-                                .h(px(14.0))
-                                .bg(TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.18)),
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "moment-x-share-{id_prefix}-{idx}"
+                        )))
+                        .cursor_pointer()
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.share_editorial_post_to_chat(post_id_share.clone(), cx);
+                            }),
                         )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "moment-pop-del-{id_prefix}-{idx}"
-                                )))
-                                .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(4.0))
-                                .hover(|s| {
-                                    s.bg(TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.10))
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .text_size(px(12.0))
-                                .text_color(rgb(0xFCA5A5))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.delete_moment_post(post_id_del_pop.clone(), cx);
-                                    }),
-                                )
-                                .child(openbot_stage_icon(
-                                    OpenBotStageIcon::Trash,
-                                    12.0,
-                                    rgb(0xFCA5A5),
-                                ))
-                                .child(tr_str(lang, "删除", "Delete")),
-                        )
-                    }),
-            )
-        });
+                        .child(tg_icon_rgba(IconName::Forward, 14.0, ob.text_muted())),
+                ),
+        );
 
-    right_col = right_col.child(footer_row);
+    right_col = right_col.child(action_bar);
 
-    // Gray Likes & Comments Box (WeChat signature interaction block)
-    let has_likes = !post.likes.is_empty();
-    let has_comments = !post.comments.is_empty();
-    if has_likes || has_comments || is_commenting {
-        right_col = right_col.child(render_moments_interaction_box(
+    // 3. Inline X-Style Threaded Replies (clean 2px spine, circular 24px avatars, CJK IME reply box)
+    if !post.comments.is_empty() || is_commenting {
+        right_col = right_col.child(render_x_threaded_replies(
             ws,
             post,
             idx,
             id_prefix,
             mode,
+            now_ms,
             is_commenting,
             &pal,
             lang,
@@ -1050,12 +1280,15 @@ pub(super) fn render_moment_feed_card(
     div()
         .id(SharedString::from(format!("moment-card-{id_prefix}-{idx}")))
         .w_full()
-        .py(px(if docked { 12.0 } else { 16.0 }))
+        .min_w(px(0.0))
+        .px(px(side_pad))
+        .py(px(if docked { 12.0 } else { 14.0 }))
         .border_b_1()
         .border_color(ob.border_hairline())
+        .hover(|s| s.bg(ob.hover()))
         .flex()
         .items_start()
-        .gap(px(11.0))
+        .gap(px(if docked { 9.0 } else { 11.0 }))
         .child(
             div()
                 .id(SharedString::from(format!(
@@ -1063,6 +1296,8 @@ pub(super) fn render_moment_feed_card(
                 )))
                 .cursor_pointer()
                 .flex_shrink_0()
+                .pt(px(1.0))
+                .hover(|s| s.opacity(0.88))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -1076,9 +1311,10 @@ pub(super) fn render_moment_feed_card(
         .into_any_element()
 }
 
-/// Renders WeChat's 1–9 Moments photo grid (1-up large, 2/4-up 2-column, 3/5–9-up 3-column).
+/// Renders an X/Twitter-style rounded `12px` media mosaic supporting 1–9 photos:
+/// 1-up hero, 2-up split, 3-up (1 tall left + 2 stacked right), 4-up 2×2, and 5–9-up 3-column grid.
 #[allow(clippy::too_many_arguments)]
-fn render_moments_media_grid(
+fn render_x_media_mosaic(
     post_id: &str,
     post_idx: usize,
     id_prefix: &str,
@@ -1094,7 +1330,10 @@ fn render_moments_media_grid(
         return div().into_any_element();
     }
 
-    let make_tile = |m_idx: usize, item: &FeedMomentMedia, w_px: f32, h_px: f32, cx: &mut Context<CommunityWorkspace>| {
+    let make_tile = |m_idx: usize,
+                     item: &FeedMomentMedia,
+                     height_px: f32,
+                     cx: &mut Context<CommunityWorkspace>| {
         let src = resolve_moment_image_source(
             media_base_url,
             item.url.as_deref(),
@@ -1113,9 +1352,7 @@ fn render_moments_media_grid(
                     .and_then(|fid| crate::views::stage::rich_meta::lookup_local_media_path(&fid))
                     .map(|p| p.to_string_lossy().to_string())
             })
-            .or_else(|| {
-                resolve_community_media_url(media_base_url, None, item.url.as_deref())
-            })
+            .or_else(|| resolve_community_media_url(media_base_url, None, item.url.as_deref()))
             .or_else(|| item.url.clone())
             .unwrap_or_default();
 
@@ -1124,13 +1361,11 @@ fn render_moments_media_grid(
                 "moment-img-{id_prefix}-{post_id}-{post_idx}-{m_idx}"
             )))
             .cursor_pointer()
-            .w(px(w_px))
-            .h(px(h_px))
-            .rounded(px(5.0))
+            .flex_1()
+            .min_w(px(0.0))
+            .h(px(height_px))
             .overflow_hidden()
             .bg(ob.bg_surface_raised())
-            .border_1()
-            .border_color(ob.border_hairline())
             .hover(|s| s.opacity(0.92))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1155,157 +1390,185 @@ fn render_moments_media_grid(
             })
     };
 
-    if count == 1 {
-        let w_px = if docked { 216.0 } else { 256.0 };
-        let h_px = if docked { 162.0 } else { 196.0 };
-        return div()
-            .pt(px(3.0))
-            .child(make_tile(0, &media[0], w_px, h_px, cx))
-            .into_any_element();
-    }
-
-    let cols = if count == 2 || count == 4 { 2 } else { 3 };
-    let tile_sz = match (cols, docked) {
-        (2, true) => 94.0,
-        (2, false) => 114.0,
-        (3, true) => 74.0,
-        _ => 92.0,
+    let inner: AnyElement = match count {
+        1 => {
+            let h = if docked { 176.0 } else { 236.0 };
+            div()
+                .w_full()
+                .flex()
+                .child(make_tile(0, &media[0], h, cx))
+                .into_any_element()
+        }
+        2 => {
+            let h = if docked { 140.0 } else { 184.0 };
+            div()
+                .w_full()
+                .flex()
+                .gap(px(2.5))
+                .child(make_tile(0, &media[0], h, cx))
+                .child(make_tile(1, &media[1], h, cx))
+                .into_any_element()
+        }
+        3 => {
+            let tall_h = if docked { 170.0 } else { 216.0 };
+            let half_h = (tall_h - 2.5) * 0.5;
+            div()
+                .w_full()
+                .flex()
+                .gap(px(2.5))
+                .child(make_tile(0, &media[0], tall_h, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.5))
+                        .child(make_tile(1, &media[1], half_h, cx))
+                        .child(make_tile(2, &media[2], half_h, cx)),
+                )
+                .into_any_element()
+        }
+        4 => {
+            let row_h = if docked { 96.0 } else { 126.0 };
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.5))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .gap(px(2.5))
+                        .child(make_tile(0, &media[0], row_h, cx))
+                        .child(make_tile(1, &media[1], row_h, cx)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .gap(px(2.5))
+                        .child(make_tile(2, &media[2], row_h, cx))
+                        .child(make_tile(3, &media[3], row_h, cx)),
+                )
+                .into_any_element()
+        }
+        _ => {
+            let row_h = if docked { 78.0 } else { 104.0 };
+            let mut grid = div().w_full().flex().flex_col().gap(px(2.5));
+            for (r_idx, chunk) in media[..count].chunks(3).enumerate() {
+                let mut row = div().w_full().flex().gap(px(2.5));
+                for (c_idx, item) in chunk.iter().enumerate() {
+                    let m_idx = r_idx * 3 + c_idx;
+                    row = row.child(make_tile(m_idx, item, row_h, cx));
+                }
+                grid = grid.child(row);
+            }
+            grid.into_any_element()
+        }
     };
 
-    let mut grid = div().pt(px(3.0)).flex().flex_col().gap(px(4.0));
-    for (row_idx, chunk) in media[..count].chunks(cols).enumerate() {
-        let mut row = div().flex().items_center().gap(px(4.0));
-        for (col_idx, item) in chunk.iter().enumerate() {
-            let m_idx = row_idx * cols + col_idx;
-            row = row.child(make_tile(m_idx, item, tile_sz, tile_sz, cx));
-        }
-        grid = grid.child(row);
-    }
-    grid.into_any_element()
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .mt(px(3.0))
+        .rounded(px(12.0))
+        .overflow_hidden()
+        .border_1()
+        .border_color(ob.border_hairline())
+        .child(inner)
+        .into_any_element()
 }
 
-/// Renders the WeChat gray Likes & Comments interaction box beneath a Moment post.
+/// Renders inline X/Twitter-style threaded replies with a `2px` thread spine, circular `24px`
+/// reply avatars, `@handle` + reply context, and an inline CJK IME reply box.
 #[allow(clippy::too_many_arguments)]
-fn render_moments_interaction_box(
+fn render_x_threaded_replies(
     ws: &CommunityWorkspace,
     post: &FeedPost,
     post_idx: usize,
     id_prefix: &str,
     mode: EditorialFeedDisplayMode,
+    now_ms: i64,
     is_commenting: bool,
     pal: &TdesktopThemePalette,
     lang: &str,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let ob = pal.openbot_palette();
-    let name_color = moments_name_color(pal);
+    let is_zh = lang.starts_with("zh");
     let moments = &ws.state.moments;
-    let has_likes = !post.likes.is_empty();
-    let has_comments = !post.comments.is_empty();
+    let active_identity = moments.active_identity(is_zh);
 
-    let mut box_el = div()
+    let mut thread_col = div()
         .w_full()
+        .min_w(px(0.0))
         .mt(px(4.0))
-        .rounded(px(5.0))
-        .bg(ob.bg_surface_raised())
-        .border_1()
+        .pl(px(10.0))
+        .border_l_2()
         .border_color(ob.border_hairline())
         .flex()
         .flex_col()
-        .overflow_hidden();
+        .gap(px(8.0));
 
-    // 1. Likes row
-    if has_likes {
-        let mut likes_row = div()
-            .w_full()
-            .px(px(9.0))
-            .py(px(6.0))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.0))
-            .child(
-                div().pr(px(2.0)).child(openbot_stage_icon(
-                    OpenBotStageIcon::Heart,
-                    12.0,
-                    name_color,
-                )),
-            );
-
-        let total_likes = post.likes.len();
-        for (l_idx, like) in post.likes.iter().enumerate() {
-            let aid = like.actor_id.clone();
-            let suffix = if l_idx + 1 < total_likes { ", " } else { "" };
-            likes_row = likes_row.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "moment-liker-{id_prefix}-{post_idx}-{l_idx}"
-                    )))
-                    .cursor_pointer()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(name_color)
-                    .hover(|s| s.opacity(0.8))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_moment_profile_album(aid.clone(), cx);
-                        }),
-                    )
-                    .child(format!("{}{}", like.actor_name, suffix)),
-            );
-        }
-        box_el = box_el.child(likes_row);
-    }
-
-    if has_likes && (has_comments || is_commenting) {
-        box_el = box_el.child(div().w_full().h(px(1.0)).bg(ob.border_hairline()));
-    }
-
-    // 2. Comments list with `余下 N 条 >` collapse when > 5
-    if has_comments {
-        let comments_expanded = moments.expanded_comments_post_ids.contains(&post.id);
-        let total_comments = post.comments.len();
-        let shown_count = if comments_expanded || total_comments <= VISIBLE_COMMENTS_COLLAPSED_CAP {
-            total_comments
+    // 1. Threaded reply rows
+    if !post.comments.is_empty() {
+        let replies_expanded = moments.expanded_comments_post_ids.contains(&post.id);
+        let total_replies = post.comments.len();
+        let shown_count = if replies_expanded || total_replies <= VISIBLE_REPLIES_COLLAPSED_CAP {
+            total_replies
         } else {
-            VISIBLE_COMMENTS_COLLAPSED_CAP
+            VISIBLE_REPLIES_COLLAPSED_CAP
         };
-        let hidden_count = total_comments.saturating_sub(shown_count);
-
-        let mut cmt_list = div()
-            .w_full()
-            .px(px(9.0))
-            .py(px(6.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.5));
+        let hidden_count = total_replies.saturating_sub(shown_count);
 
         for (c_idx, cmt) in post.comments.iter().take(shown_count).enumerate() {
-            let author_aid = cmt.author_id.clone();
+            let resolved_cmt_actor = moments.resolve_actor(&cmt.author_id, is_zh);
+            let cmt_handle = resolved_cmt_actor.display_handle();
+            let cmt_avatar = render_moment_actor_avatar(
+                &cmt.author_id,
+                cmt.author_kind,
+                &cmt.author_name,
+                &resolved_cmt_actor.avatar_seed,
+                cmt.author_avatar_shape
+                    .as_deref()
+                    .or(resolved_cmt_actor.avatar_shape.as_deref()),
+                cmt.author_avatar_color
+                    .as_deref()
+                    .or(resolved_cmt_actor.avatar_color.as_deref()),
+                cmt.author_avatar_url
+                    .as_deref()
+                    .or(resolved_cmt_actor.avatar_url.as_deref()),
+                &ws.media_base_url,
+                24.0,
+                pal,
+            );
+            let author_aid_avatar = cmt.author_id.clone();
+            let author_aid_name = cmt.author_id.clone();
             let reply_pid = post.id.clone();
             let reply_cid = cmt.id.clone();
             let reply_name = cmt.author_name.clone();
             let del_pid = post.id.clone();
             let del_cid = cmt.id.clone();
             let can_del_cmt = moments.can_delete_comment(post, cmt);
+            let cmt_time = format_editorial_relative_time(cmt.created_at_ms, now_ms, is_zh);
 
-            cmt_list = cmt_list.child(
+            thread_col = thread_col.child(
                 div()
                     .id(SharedString::from(format!(
                         "moment-cmt-{id_prefix}-{post_idx}-{c_idx}"
                     )))
                     .w_full()
+                    .min_w(px(0.0))
                     .cursor_pointer()
-                    .rounded(px(4.0))
+                    .rounded(px(8.0))
                     .hover(|s| s.bg(ob.hover()))
-                    .px(px(3.0))
-                    .py(px(1.5))
+                    .px(px(6.0))
+                    .py(px(4.0))
                     .flex()
                     .items_start()
-                    .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -1320,29 +1583,118 @@ fn render_moments_interaction_box(
                     )
                     .child(
                         div()
+                            .id(SharedString::from(format!(
+                                "moment-cmt-avi-{id_prefix}-{post_idx}-{c_idx}"
+                            )))
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .pt(px(1.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_moment_profile_album(author_aid_avatar.clone(), cx);
+                                }),
+                            )
+                            .child(cmt_avatar),
+                    )
+                    .child(
+                        div()
                             .flex_1()
                             .min_w(px(0.0))
                             .flex()
-                            .flex_wrap()
-                            .items_baseline()
-                            .text_size(px(12.5))
-                            .line_height(px(18.0))
+                            .flex_col()
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .id(SharedString::from(format!(
-                                        "moment-cmt-author-{id_prefix}-{post_idx}-{c_idx}"
-                                    )))
-                                    .cursor_pointer()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(name_color)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.open_moment_profile_album(author_aid.clone(), cx);
-                                        }),
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.5))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "moment-cmt-author-{id_prefix}-{post_idx}-{c_idx}"
+                                                    )))
+                                                    .flex_shrink_0()
+                                                    .max_w(px(140.0))
+                                                    .truncate()
+                                                    .cursor_pointer()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(ob.text_primary())
+                                                    .hover(|s| s.opacity(0.80))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.open_moment_profile_album(
+                                                                author_aid_name.clone(),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(cmt.author_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink()
+                                                    .min_w(px(0.0))
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(ob.text_muted())
+                                                    .child(cmt_handle),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(11.0))
+                                                    .text_color(ob.text_dim())
+                                                    .child(format!("· {cmt_time}")),
+                                            ),
                                     )
-                                    .child(cmt.author_name.clone()),
+                                    .when(can_del_cmt, |row| {
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "moment-cmt-del-{id_prefix}-{post_idx}-{c_idx}"
+                                                )))
+                                                .cursor_pointer()
+                                                .flex_shrink_0()
+                                                .w(px(18.0))
+                                                .h(px(18.0))
+                                                .rounded_full()
+                                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(11.0))
+                                                .text_color(ob.text_dim())
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.delete_moment_comment(
+                                                            del_pid.clone(),
+                                                            del_cid.clone(),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child("×"),
+                                        )
+                                    }),
                             )
                             .when_some(
                                 cmt.reply_to_author_name
@@ -1350,73 +1702,51 @@ fn render_moments_interaction_box(
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())
                                     .map(str::to_string),
-                                |row, target_name| {
-                                    row.child(
+                                |col, target_name| {
+                                    col.child(
                                         div()
-                                            .px(px(3.0))
+                                            .text_size(px(11.5))
                                             .text_color(ob.text_muted())
-                                            .child(tr_str(lang, "回复", "replied")),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(name_color)
-                                            .child(target_name),
+                                            .child(format!(
+                                                "{} @{target_name}",
+                                                tr_str(lang, "回复", "Replying to")
+                                            )),
                                     )
                                 },
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .whitespace_normal()
+                                    .overflow_hidden()
+                                    .text_size(px(13.0))
+                                    .line_height(px(19.0))
                                     .text_color(ob.text_secondary())
-                                    .child(format!(": {}", cmt.body)),
+                                    .child(cmt.body.clone()),
                             ),
-                    )
-                    .when(can_del_cmt, |row| {
-                        row.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "moment-cmt-del-{id_prefix}-{post_idx}-{c_idx}"
-                                )))
-                                .cursor_pointer()
-                                .px(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(ob.text_dim())
-                                .hover(|s| s.text_color(ob.danger()))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.delete_moment_comment(
-                                            del_pid.clone(),
-                                            del_cid.clone(),
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .child("×"),
-                        )
-                    }),
+                    ),
             );
         }
 
         if hidden_count > 0 {
             let pid_more = post.id.clone();
-            let more_label = if lang.starts_with("zh") {
-                format!("余下 {hidden_count} 条 >")
+            let more_label = if is_zh {
+                format!("查看全部 {total_replies} 条回复")
             } else {
-                format!("{hidden_count} more comments >")
+                format!("Show all {total_replies} replies")
             };
-            cmt_list = cmt_list.child(
+            thread_col = thread_col.child(
                 div()
                     .id(SharedString::from(format!(
                         "moment-cmt-more-{id_prefix}-{post_idx}"
                     )))
                     .cursor_pointer()
-                    .pt(px(2.0))
-                    .text_size(px(11.5))
+                    .pl(px(6.0))
+                    .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(name_color)
-                    .hover(|s| s.opacity(0.8))
+                    .text_color(ob.accent_text())
+                    .hover(|s| s.opacity(0.82))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -1426,17 +1756,18 @@ fn render_moments_interaction_box(
                     )
                     .child(more_label),
             );
-        } else if comments_expanded && total_comments > VISIBLE_COMMENTS_COLLAPSED_CAP {
+        } else if replies_expanded && total_replies > VISIBLE_REPLIES_COLLAPSED_CAP {
             let pid_less = post.id.clone();
-            cmt_list = cmt_list.child(
+            thread_col = thread_col.child(
                 div()
                     .id(SharedString::from(format!(
                         "moment-cmt-less-{id_prefix}-{post_idx}"
                     )))
                     .cursor_pointer()
-                    .pt(px(2.0))
-                    .text_size(px(11.5))
-                    .text_color(ob.text_dim())
+                    .pl(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(ob.text_muted())
+                    .hover(|s| s.text_color(ob.text_primary()))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -1444,43 +1775,50 @@ fn render_moments_interaction_box(
                             this.toggle_moment_comments_expanded(pid_less.clone(), cx);
                         }),
                     )
-                    .child(tr_str(lang, "收起评论", "Show fewer")),
+                    .child(tr_str(lang, "收起回复", "Show fewer replies")),
             );
         }
-
-        box_el = box_el.child(cmt_list);
     }
 
-    // 3. Inline CJK IME Comment Input Box
+    // 2. Inline X CJK IME Reply Input
     if is_commenting {
         let focused = ws.state.active_input == ActiveCommunityInput::MomentCommentInput;
         let preedit = ws.state.ime_preedit.as_deref();
         let anchor = editorial_ime_anchor(mode);
         let placeholder = match moments.comment_reply_to_name.as_deref() {
             Some(name) if !name.trim().is_empty() => {
-                if lang.starts_with("zh") {
-                    format!("回复 {name}…")
+                if is_zh {
+                    format!("回复 @{name}…")
                 } else {
-                    format!("Reply to {name}…")
+                    format!("Reply to @{name}…")
                 }
             }
-            _ => tr_str(lang, "评论…", "Write a comment…").to_string(),
+            _ => tr_str(lang, "发布你的回复…", "Post your reply…").to_string(),
         };
         let can_send = !moments.comment_draft.trim().is_empty();
+        let reply_avatar = render_moment_actor_avatar(
+            &active_identity.actor_id,
+            active_identity.actor_kind,
+            &active_identity.display_name,
+            &active_identity.avatar_seed,
+            active_identity.avatar_shape.as_deref(),
+            active_identity.avatar_color.as_deref(),
+            active_identity.avatar_url.as_deref(),
+            &ws.media_base_url,
+            26.0,
+            pal,
+        );
 
-        if has_comments {
-            box_el = box_el.child(div().w_full().h(px(1.0)).bg(ob.border_hairline()));
-        }
-
-        box_el = box_el.child(
+        thread_col = thread_col.child(
             div()
                 .w_full()
-                .px(px(8.0))
-                .py(px(7.0))
+                .min_w(px(0.0))
+                .pt(px(2.0))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(reply_avatar)
                 .child(
                     div()
                         .id(SharedString::from(format!(
@@ -1488,10 +1826,10 @@ fn render_moments_interaction_box(
                         )))
                         .flex_1()
                         .min_w(px(0.0))
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .bg(ob.bg_canvas())
+                        .px(px(11.0))
+                        .py(px(6.0))
+                        .rounded_full()
+                        .bg(ob.bg_surface())
                         .border_1()
                         .border_color(if focused {
                             ob.accent()
@@ -1527,9 +1865,9 @@ fn render_moments_interaction_box(
                         .id(SharedString::from(format!(
                             "moment-cmt-send-{id_prefix}-{post_idx}"
                         )))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
+                        .px(px(12.0))
+                        .py(px(5.5))
+                        .rounded_full()
                         .bg(if can_send {
                             ob.accent()
                         } else {
@@ -1547,13 +1885,13 @@ fn render_moments_interaction_box(
                                 )
                         })
                         .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::BOLD)
                         .text_color(if can_send {
                             rgb(0xFFFFFF)
                         } else {
                             ob.text_dim()
                         })
-                        .child(tr_str(lang, "发送", "Send")),
+                        .child(tr_str(lang, "回复", "Reply")),
                 )
                 .child(
                     div()
@@ -1561,7 +1899,13 @@ fn render_moments_interaction_box(
                             "moment-cmt-cancel-{id_prefix}-{post_idx}"
                         )))
                         .cursor_pointer()
-                        .px(px(4.0))
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .text_size(px(12.5))
                         .text_color(ob.text_muted())
                         .on_mouse_down(
@@ -1576,58 +1920,89 @@ fn render_moments_interaction_box(
         );
     }
 
-    box_el.into_any_element()
+    thread_col.into_any_element()
 }
 
 fn render_moments_empty_state(
     filtered_out: bool,
+    active_tab: MomentsFeedTab,
     active_is_bot: bool,
     pal: &TdesktopThemePalette,
     lang: &str,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let ob = pal.openbot_palette();
+    let (title, subtitle) = if filtered_out {
+        match active_tab {
+            MomentsFeedTab::ActorPosts => (
+                tr_str(lang, "该身份还没有发布过动态", "No posts from this account yet"),
+                tr_str(
+                    lang,
+                    "在上方直接写下第一条动态，或切回「全部动态」查看大家和 AI Bot 的最新分享。",
+                    "Compose your first post above, or switch back to For You to browse all updates.",
+                ),
+            ),
+            MomentsFeedTab::Media => (
+                tr_str(lang, "暂无图文动态", "No media posts yet"),
+                tr_str(
+                    lang,
+                    "附带图片的动态将会集中显示在这里。",
+                    "Posts with photos will appear here.",
+                ),
+            ),
+            MomentsFeedTab::Liked => (
+                tr_str(lang, "还没有赞过的动态", "No liked posts yet"),
+                tr_str(
+                    lang,
+                    "点击动态下方的红心即可收藏到「赞过」。",
+                    "Tap the heart on any post to save it under Likes.",
+                ),
+            ),
+            MomentsFeedTab::All => (
+                tr_str(lang, "当前筛选条件下没有动态", "No posts match this filter"),
+                tr_str(
+                    lang,
+                    "切换回「全部」即可查看你、好友与 AI Bot 发布的动态。",
+                    "Switch back to All to see posts from you, others, and AI Bots.",
+                ),
+            ),
+        }
+    } else {
+        (
+            tr_str(lang, "还没有动态内容", "No posts yet"),
+            tr_str(
+                lang,
+                "在上方输入框分享你的工作经验或图文动态，也可以让 AI Bot 自动总结最新进展发布到这里。",
+                "Share your thoughts or photos above, or ask your AI Bot to publish a work insight here.",
+            ),
+        )
+    };
+
     div()
         .w_full()
-        .py(px(44.0))
-        .px(px(16.0))
+        .py(px(46.0))
+        .px(px(20.0))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .gap(px(10.0))
-        .child(tg_icon_rgba(IconName::Camera, 28.0, ob.text_dim()))
+        .child(tg_icon_rgba(IconName::ComposePen, 26.0, ob.text_dim()))
         .child(
             div()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(14.5))
+                .font_weight(FontWeight::BOLD)
                 .text_color(ob.text_primary())
-                .child(if filtered_out {
-                    tr_str(lang, "当前筛选条件下没有动态", "No moments match this filter")
-                } else {
-                    tr_str(lang, "还没有动态内容", "No Moments yet")
-                }),
+                .child(title),
         )
         .child(
             div()
                 .max_w(px(340.0))
                 .text_center()
-                .text_size(px(12.0))
-                .line_height(px(18.0))
+                .text_size(px(12.5))
+                .line_height(px(18.5))
                 .text_color(ob.text_muted())
-                .child(if filtered_out {
-                    tr_str(
-                        lang,
-                        "切换回「全部」即可查看你、好友与 AI Bot 发布的动态。",
-                        "Switch back to All to see Moments from you, others, and AI Bots.",
-                    )
-                } else {
-                    tr_str(
-                        lang,
-                        "点击右上角相机图标发布图文动态，或让你的 AI Bot 总结最新工作与踩坑经验分享到这里。",
-                        "Tap the camera icon above to share photos & notes, or let your AI Bots share work insights here.",
-                    )
-                }),
+                .child(subtitle),
         )
         .child(
             div()
@@ -1642,36 +2017,37 @@ fn render_moments_empty_state(
                         div()
                             .id("moments-empty-reset-filter")
                             .cursor_pointer()
-                            .px(px(12.0))
+                            .px(px(14.0))
                             .py(px(6.0))
-                            .rounded(px(8.0))
+                            .rounded_full()
                             .bg(ob.accent())
                             .hover(|s| s.bg(ob.accent_hover()))
                             .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xFFFFFF))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
+                                    this.set_moment_feed_tab(MomentsFeedTab::All, cx);
                                     this.set_editorial_filter(EditorialFeedFilter::All, cx);
                                 }),
                             )
                             .child(tr_str(lang, "查看全部动态", "Show All")),
                     )
                 })
-                .when(!filtered_out, |row| {
+                .when(!filtered_out || active_tab == MomentsFeedTab::ActorPosts, |row| {
                     row.child(
                         div()
                             .id("moments-empty-compose-btn")
                             .cursor_pointer()
-                            .px(px(13.0))
+                            .px(px(15.0))
                             .py(px(6.0))
-                            .rounded(px(8.0))
+                            .rounded_full()
                             .bg(ob.accent())
                             .hover(|s| s.bg(ob.accent_hover()))
                             .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xFFFFFF))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1680,22 +2056,25 @@ fn render_moments_empty_state(
                                     this.open_moment_composer(cx);
                                 }),
                             )
-                            .child(tr_str(lang, "发布第一条动态", "Post First Moment")),
+                            .child(tr_str(lang, "发布第一条动态", "Post First Update")),
                     )
                     .when(active_is_bot, |r| {
                         r.child(
                             div()
                                 .id("moments-empty-ask-bot-btn")
                                 .cursor_pointer()
-                                .px(px(12.0))
+                                .px(px(13.0))
                                 .py(px(6.0))
-                                .rounded(px(8.0))
-                                .bg(ob.bg_control())
-                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .rounded_full()
+                                .bg(ob.accent_soft())
                                 .border_1()
-                                .border_color(ob.border_hairline())
+                                .border_color(ob.accent())
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.5))
                                 .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ob.accent_text())
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1704,10 +2083,15 @@ fn render_moments_empty_state(
                                         this.ask_active_bot_publish_moment(cx);
                                     }),
                                 )
+                                .child(openbot_stage_icon(
+                                    OpenBotStageIcon::Sparkles,
+                                    12.0,
+                                    ob.accent_text(),
+                                ))
                                 .child(tr_str(
                                     lang,
-                                    "✨ 让该 Bot 总结发动态",
-                                    "✨ Ask Bot to Post",
+                                    "让该 Bot 总结发动态",
+                                    "Ask Bot to Post",
                                 )),
                         )
                     })

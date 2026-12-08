@@ -64,9 +64,9 @@ pub use editorial_feed_icons::{
     icon_badge_palette, render_editorial_icon_badge, FeedIconBadgePalette,
 };
 pub use moments_state::{
-    MOMENT_COVER_PRESETS, MomentAlbumDateGroup, MomentCoverPreset, MomentDraftMediaItem,
-    MomentsEntryContext, MomentsIdentityOption, MomentsSubView, MomentsUiState,
-    effective_post_author_id, group_album_posts_by_date, is_actor_post, parse_tags_input,
+    MOMENT_COVER_PRESETS, MomentCoverPreset, MomentDraftMediaItem, MomentsEntryContext,
+    MomentsFeedTab, MomentsIdentityOption, MomentsProfileTab, MomentsSubView, MomentsUiState,
+    clean_moment_handle, effective_post_author_id, is_actor_post, parse_tags_input,
     resolve_cover_preset,
 };
 pub use moments_view::render_moments_surface;

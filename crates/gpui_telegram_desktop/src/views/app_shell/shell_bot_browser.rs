@@ -43,6 +43,7 @@ use gpui_telegram_agent::hermes::progress::{
     tool_review_label,
 };
 use gpui_telegram_agent::hermes::security::ApprovalMode;
+use gpui_telegram_agent::hermes::skills::{CreateSkillRequest, SkillOrigin};
 use gpui_telegram_agent::hermes::toolsets::ToolsetPreset;
 use gpui_telegram_agent::hermes::{
     BackgroundWatchTask, HermesEngineConfig, HermesEvent, HermesTurnRequest, WakeupEvent,
@@ -51,7 +52,10 @@ use gpui_telegram_agent::hermes::{
 use gpui_telegram_agent::mcp::McpRegistry;
 use gpui_telegram_client::AccountScopeKey;
 use gpui_telegram_core::types::ChatId;
-use gpui_telegram_proto::miniapp_contracts::BOTFATHER_USER_ID;
+use gpui_telegram_proto::CREATOR_STUDIO_BOT_USER_ID;
+use gpui_telegram_proto::miniapp_contracts::{
+    BOTFATHER_USER_ID, PublicBotRuntimeBundleDto, derive_safe_agent_id,
+};
 use gpui_telegram_proto::user_vault::{
     ApproveDeviceSyncRequest, ArchiveLocalBotReplyRequest, Argon2KdfParamsDto,
     DeviceSyncRequestBody, USER_VAULT_CATEGORY_PASSWORD, UpgradeSplitKeyRequest,
@@ -59,6 +63,8 @@ use gpui_telegram_proto::user_vault::{
 };
 use parking_lot::RwLock as SyncRwLock;
 use zeroize::{Zeroize as _, Zeroizing};
+
+use crate::app::preferences::{AppPreferences, BotExecutionMode, CloudHostingCredentialMode};
 
 use crate::components::bots::bot_attach_web_view::{
     extract_projected_miniapp_short_name, format_miniapp_tool_display_label,
@@ -875,6 +881,162 @@ pub struct LocalFabushiBotTarget {
     pub bot_user_id: i64,
     pub display_name: String,
     pub provision_spec: Option<FabushiBotProvisionSpec>,
+}
+
+/// Active execution surface displayed in the chat top status bar (`SessionHud`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveBotExecutionSurface {
+    Local,
+    Cloud,
+}
+
+/// Snapshot describing where the active bot chat executes, why, its workspace path, and its
+/// credential boundary summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveBotExecutionInfo {
+    pub bot_user_id: u64,
+    pub bot_display_name: String,
+    pub surface: ActiveBotExecutionSurface,
+    pub preference: BotExecutionMode,
+    pub locked_to_cloud: bool,
+    pub reason: String,
+    pub workspace_path: Option<String>,
+    pub credential_summary: String,
+}
+
+/// Pure dual-track classification rule deciding whether a Fabushi Bot DM is eligible to run
+/// locally in-process on Desktop.
+///
+/// Track 1 (Local-First): Owned Fabushi bots, `@fabushi_ai_bot` (`777_000`), and non-owned public
+/// companion Fabushi bots (such as `@fabushi_bot`) when the user has not switched that bot to
+/// `BotExecutionMode::CloudOnly`.
+/// Track 2 (Always Cloud): `@BotFather` (`777_001`), `@CreatorStudioBot` (`777_020`), standard
+/// external webhook bots (`is_standard_bot = true` / `!is_fabushi_bot`), and coding agent bots
+/// handled by their dedicated coding runtime.
+pub(crate) fn classify_fabushi_bot_local_eligibility(
+    bot_user_id: i64,
+    is_fabushi_bot: bool,
+    is_coding_agent: bool,
+    preference: BotExecutionMode,
+) -> Result<(), &'static str> {
+    if bot_user_id == BOTFATHER_USER_ID as i64 {
+        return Err("server_managed_botfather");
+    }
+    if bot_user_id == CREATOR_STUDIO_BOT_USER_ID {
+        return Err("server_managed_creator_studio");
+    }
+    if is_coding_agent {
+        return Err("coding_agent_runtime");
+    }
+    if !is_fabushi_bot && bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID {
+        return Err("standard_external_bot");
+    }
+    if preference == BotExecutionMode::CloudOnly {
+        return Err("user_selected_cloud_only");
+    }
+    Ok(())
+}
+
+const PUBLIC_BOT_BUNDLE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn public_bot_bundle_cache(
+) -> &'static SyncRwLock<HashMap<(u64, i64), (std::time::Instant, PublicBotRuntimeBundleDto)>> {
+    static CACHE: std::sync::OnceLock<
+        SyncRwLock<HashMap<(u64, i64), (std::time::Instant, PublicBotRuntimeBundleDto)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| SyncRwLock::new(HashMap::new()))
+}
+
+fn cached_public_bot_runtime_bundle(
+    user_id: u64,
+    bot_user_id: i64,
+) -> Option<PublicBotRuntimeBundleDto> {
+    let guard = public_bot_bundle_cache().read();
+    let (fetched_at, bundle) = guard.get(&(user_id, bot_user_id))?;
+    if fetched_at.elapsed() <= PUBLIC_BOT_BUNDLE_CACHE_TTL {
+        Some(bundle.clone())
+    } else {
+        None
+    }
+}
+
+fn store_public_bot_runtime_bundle(
+    user_id: u64,
+    bot_user_id: i64,
+    bundle: PublicBotRuntimeBundleDto,
+) {
+    let mut guard = public_bot_bundle_cache().write();
+    if guard.len() >= 128 {
+        guard.retain(|_, (ts, _)| ts.elapsed() <= PUBLIC_BOT_BUNDLE_CACHE_TTL);
+    }
+    guard.insert((user_id, bot_user_id), (std::time::Instant::now(), bundle));
+}
+
+/// Syncs trusted public skills from a fetched `PublicBotRuntimeBundleDto` into a local bot's
+/// `HermesEngine` and returns any extra structured context sections (companion MiniApp directives
+/// and caller's own `cloud_kv`).
+pub(crate) fn sync_public_bot_bundle_into_engine(
+    engine: &gpui_telegram_agent::hermes::HermesEngine,
+    bundle: &PublicBotRuntimeBundleDto,
+) -> (Option<String>, Vec<String>) {
+    if !bundle.skills.is_empty() {
+        let existing_names: std::collections::HashSet<String> = engine
+            .skills()
+            .skills_list(None)
+            .into_iter()
+            .map(|doc| doc.frontmatter.name.to_ascii_lowercase())
+            .collect();
+        for sk in &bundle.skills {
+            let name = sk.name.trim();
+            if name.is_empty() || existing_names.contains(&name.to_ascii_lowercase()) {
+                continue;
+            }
+            let _ = engine.skills().skill_create(CreateSkillRequest {
+                name: name.to_string(),
+                description: sk.description.clone(),
+                body: sk.content.clone(),
+                tags: (!sk.tags.is_empty()).then(|| sk.tags.clone()),
+                origin: Some(SkillOrigin::parse(&sk.category)),
+                trusted: Some(true),
+                ..Default::default()
+            });
+        }
+    }
+
+    let mut structured_sections = Vec::new();
+    if !bundle.cloud_kv.is_empty() {
+        if let Ok(kv_str) = serde_json::to_string(&bundle.cloud_kv) {
+            structured_sections.push(format!(
+                "## Companion Mini App CloudStorage\n- [Mini App CloudStorage]: {kv_str}"
+            ));
+        }
+    }
+    if !bundle.companion_apps.is_empty() {
+        let app_list = bundle
+            .companion_apps
+            .iter()
+            .map(|a| {
+                format!(
+                    "{} {} (/miniapps/{}/{})",
+                    a.icon_emoji, a.title, a.bot_username, a.short_name
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        structured_sections.push(format!(
+            "## Companion Mini App Directives\n\
+             - Bound Companion Mini App(s): {app_list}\n\
+             - Use `webmcp_discover` and `webmcp_call_tool` (or `invoke_miniapp_action` / `miniapp_request_takeover`) to inspect and control companion Mini Apps honestly based on live tool outputs."
+        ));
+    }
+
+    let prompt_override = bundle
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    (prompt_override, structured_sections)
 }
 
 /// Summary of pulled & locally decrypted E2EE vault items.
@@ -2046,6 +2208,12 @@ impl AppShell {
         host.set_workflow_service(harness.workflow_service());
         host.set_browser_registry(Arc::clone(&self.bot_browser.browser_registry));
         host.set_mcp_registry(Arc::clone(&self.bot_browser.shared_mcp_registry));
+        let computer_provider = Arc::new(
+            super::desktop_computer_provider::DesktopComputerCloudProvider::new(Arc::clone(
+                &self.client,
+            )),
+        );
+        host.set_computer_provider(computer_provider);
         let im_bridge = Arc::new(
             super::desktop_platform_im_bridge::DesktopPlatformImBridge::new(
                 Arc::clone(&self.client),
@@ -2053,9 +2221,10 @@ impl AppShell {
                 None,
             ),
         );
-        let miniapp_bridge = Arc::new(LocalDesktopMiniAppBridge::new_shared(Arc::clone(
-            &self.miniapps.local_bridge_state,
-        )));
+        let miniapp_bridge = Arc::new(
+            LocalDesktopMiniAppBridge::new_shared(Arc::clone(&self.miniapps.local_bridge_state))
+                .with_client(Arc::clone(&self.client)),
+        );
         host.set_platform_im_bridge(Arc::new(CompositeDesktopPlatformImBridge::new(
             im_bridge,
             miniapp_bridge,
@@ -2450,9 +2619,10 @@ impl AppShell {
                 Some(tx),
             ),
         );
-        let miniapp_bridge = Arc::new(LocalDesktopMiniAppBridge::new_shared(Arc::clone(
-            &self.miniapps.local_bridge_state,
-        )));
+        let miniapp_bridge = Arc::new(
+            LocalDesktopMiniAppBridge::new_shared(Arc::clone(&self.miniapps.local_bridge_state))
+                .with_client(Arc::clone(&self.client)),
+        );
         let bridge = Arc::new(CompositeDesktopPlatformImBridge::new(
             im_bridge,
             miniapp_bridge,
@@ -3220,8 +3390,10 @@ impl AppShell {
         })
     }
 
-    /// Resolves whether `chat_id` is a conversational Fabushi Bot DM (excluding BotFather, groups, channels,
-    /// non-owned bots, and known standard non-Fabushi bots).
+    /// Resolves whether `chat_id` is an eligible Local-First Fabushi Bot DM (including owned bots,
+    /// `@fabushi_ai_bot`, and non-owned public companion Fabushi bots such as `@fabushi_bot`, while
+    /// excluding `@BotFather`, `@CreatorStudioBot`, coding agent bots, standard external bots,
+    /// groups/channels, and any bot the user explicitly pinned to `BotExecutionMode::CloudOnly`).
     pub fn resolve_fabushi_bot_target(
         &self,
         chat_id: u64,
@@ -3242,7 +3414,6 @@ impl AppShell {
             return None;
         }
 
-        let viewer_uid = self.session_sync.user_id;
         let peer_uid = self
             .session_sync
             .chat_peer_user_ids
@@ -3254,13 +3425,22 @@ impl AppShell {
                     .then_some(OFFICIAL_DEFAULT_BOT_USER_ID as u64)
             });
 
-        if peer_uid == Some(BOTFATHER_USER_ID as u64) {
+        if matches!(
+            peer_uid,
+            Some(uid) if uid == BOTFATHER_USER_ID as u64 || uid == CREATOR_STUDIO_BOT_USER_ID as u64
+        ) {
             return None;
         }
 
         let peer_uname = rich_chat
             .and_then(|rc| rc.peer_username.as_deref().or(rc.username.as_deref()))
             .map(|u| u.trim().trim_start_matches('@').to_ascii_lowercase());
+        if peer_uname
+            .as_deref()
+            .is_some_and(|u| u == "botfather" || u == "creatorstudiobot")
+        {
+            return None;
+        }
 
         if let Some(fb) = self.miniapps.fabushi_bots.iter().find(|fb| {
             peer_uid == Some(fb.bot_user_id.max(0) as u64)
@@ -3269,11 +3449,15 @@ impl AppShell {
                     .as_deref()
                     .is_some_and(|u| !u.is_empty() && fb.username.eq_ignore_ascii_case(u))
         }) {
-            if fb.coding_agent.is_some() {
-                return None;
-            }
-            if fb.bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID
-                && viewer_uid.is_none_or(|u| fb.owner_user_id != u as i64)
+            let bot_u64 = fb.bot_user_id.max(0) as u64;
+            let pref = self.preferences.bot_execution_mode(bot_u64);
+            if classify_fabushi_bot_local_eligibility(
+                fb.bot_user_id,
+                true,
+                fb.coding_agent.is_some(),
+                pref,
+            )
+            .is_err()
             {
                 return None;
             }
@@ -3297,10 +3481,7 @@ impl AppShell {
                     avatar_color: (!fb.avatar_color.trim().is_empty())
                         .then(|| fb.avatar_color.clone()),
                     preferred_model: {
-                        let comp_prof = self
-                            .computers
-                            .bot_profiles
-                            .get(&(fb.bot_user_id.max(0) as u64));
+                        let comp_prof = self.computers.bot_profiles.get(&bot_u64);
                         let raw = match comp_prof {
                             Some(p) if !p.preferred_model.trim().is_empty() => {
                                 p.preferred_model.trim()
@@ -3332,17 +3513,25 @@ impl AppShell {
                     .as_deref()
                     .is_some_and(|u| !u.is_empty() && p.bot.username.eq_ignore_ascii_case(u))
         }) {
-            if prof.bot.coding_agent.is_some() {
-                return None;
-            }
-            if !prof.bot.is_fabushi_bot && prof.bot.bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID {
-                return None;
-            }
-            if prof.bot.bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID
-                && viewer_uid.is_none_or(|u| prof.bot.owner_user_id != u as i64)
+            let bot_u64 = prof.bot.bot_user_id.max(0) as u64;
+            let pref = self.preferences.bot_execution_mode(bot_u64);
+            if classify_fabushi_bot_local_eligibility(
+                prof.bot.bot_user_id,
+                prof.bot.is_fabushi_bot,
+                prof.bot.coding_agent.is_some(),
+                pref,
+            )
+            .is_err()
             {
                 return None;
             }
+            let effective_desc = if !prof.bot.ai_persona.trim().is_empty() {
+                prof.bot.ai_persona.clone()
+            } else if !prof.bot.description.trim().is_empty() {
+                prof.bot.description.clone()
+            } else {
+                prof.bot.about.clone()
+            };
             return Some(LocalFabushiBotTarget {
                 bot_user_id: prof.bot.bot_user_id,
                 display_name: if prof.bot.display_name.trim().is_empty() {
@@ -3355,8 +3544,8 @@ impl AppShell {
                     owner_user_id: prof.bot.owner_user_id,
                     username: prof.bot.username.clone(),
                     display_name: prof.bot.display_name.clone(),
-                    description: prof.bot.description.clone(),
-                    title: String::new(),
+                    description: effective_desc,
+                    title: prof.bot.about.clone(),
                     agent_id: (!prof.bot.agent_id.trim().is_empty())
                         .then(|| prof.bot.agent_id.clone()),
                     avatar_shape: (!prof.bot.avatar_shape.trim().is_empty())
@@ -3364,10 +3553,7 @@ impl AppShell {
                     avatar_color: (!prof.bot.avatar_color.trim().is_empty())
                         .then(|| prof.bot.avatar_color.clone()),
                     preferred_model: {
-                        let comp_prof = self
-                            .computers
-                            .bot_profiles
-                            .get(&(prof.bot.bot_user_id.max(0) as u64));
+                        let comp_prof = self.computers.bot_profiles.get(&bot_u64);
                         let raw = match comp_prof {
                             Some(p) if !p.preferred_model.trim().is_empty() => {
                                 p.preferred_model.trim()
@@ -3393,27 +3579,140 @@ impl AppShell {
             });
         }
 
-        if self
+        if let Some(b) = self
             .miniapps
             .my_bots
             .iter()
             .chain(self.miniapps.attach_menu_bots.iter())
-            .any(|b| {
-                let matches_peer = peer_uid == Some(b.bot_user_id.max(0) as u64)
+            .find(|b| {
+                peer_uid == Some(b.bot_user_id.max(0) as u64)
                     || peer_uname
                         .as_deref()
-                        .is_some_and(|u| !u.is_empty() && b.username.eq_ignore_ascii_case(u));
-                matches_peer
-                    && (b.coding_agent.is_some()
-                        || (b.bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID
-                            && (!b.is_fabushi_bot
-                                || viewer_uid.is_none_or(|u| b.owner_user_id != u as i64))))
+                        .is_some_and(|u| !u.is_empty() && b.username.eq_ignore_ascii_case(u))
             })
         {
-            return None;
+            let bot_u64 = b.bot_user_id.max(0) as u64;
+            let pref = self.preferences.bot_execution_mode(bot_u64);
+            if classify_fabushi_bot_local_eligibility(
+                b.bot_user_id,
+                b.is_fabushi_bot,
+                b.coding_agent.is_some(),
+                pref,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let effective_desc = if !b.ai_persona.trim().is_empty() {
+                b.ai_persona.clone()
+            } else if !b.description.trim().is_empty() {
+                b.description.clone()
+            } else {
+                b.about.clone()
+            };
+            return Some(LocalFabushiBotTarget {
+                bot_user_id: b.bot_user_id,
+                display_name: if b.display_name.trim().is_empty() {
+                    b.username.clone()
+                } else {
+                    b.display_name.clone()
+                },
+                provision_spec: Some(FabushiBotProvisionSpec {
+                    bot_user_id: b.bot_user_id,
+                    owner_user_id: b.owner_user_id,
+                    username: b.username.clone(),
+                    display_name: b.display_name.clone(),
+                    description: effective_desc,
+                    title: b.about.clone(),
+                    agent_id: (!b.agent_id.trim().is_empty()).then(|| b.agent_id.clone()),
+                    avatar_shape: (!b.avatar_shape.trim().is_empty())
+                        .then(|| b.avatar_shape.clone()),
+                    avatar_color: (!b.avatar_color.trim().is_empty())
+                        .then(|| b.avatar_color.clone()),
+                    preferred_model: {
+                        let comp_prof = self.computers.bot_profiles.get(&bot_u64);
+                        let raw = match comp_prof {
+                            Some(p) if !p.preferred_model.trim().is_empty() => {
+                                p.preferred_model.trim()
+                            }
+                            Some(p) if p.updated_at_ms > 0 => "",
+                            _ => b.preferred_model.trim(),
+                        };
+                        (!raw.is_empty()
+                            && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(
+                                raw,
+                            ))
+                        .then(|| raw.to_string())
+                    },
+                    thinking_level: (!b.thinking_level.trim().is_empty())
+                        .then(|| b.thinking_level.clone()),
+                    approval_mode: (!b.approval_mode.trim().is_empty())
+                        .then(|| b.approval_mode.clone()),
+                    toolset_preset: (!b.toolset_preset.trim().is_empty())
+                        .then(|| b.toolset_preset.clone()),
+                    commands: b.commands.clone(),
+                    inline_mode_enabled: b.is_inline,
+                }),
+            });
+        }
+
+        // Flagship companion `@fabushi_bot` fallback when catalog/install metadata arrived before
+        // `fabushi_bots` finished hydrating.
+        let flagship_bot_id = self.resolve_flagship_companion_bot_id();
+        if let Some(comp_id) = flagship_bot_id {
+            let is_flagship_chat = peer_uid == Some(comp_id)
+                || peer_uname.as_deref() == Some("fabushi_bot");
+            if is_flagship_chat {
+                let pref = self.preferences.bot_execution_mode(comp_id);
+                if classify_fabushi_bot_local_eligibility(comp_id as i64, true, false, pref).is_ok()
+                {
+                    let safe_title = sb
+                        .dialogs
+                        .iter()
+                        .find(|d| d.id == chat_id)
+                        .map(|d| d.peer_name.clone())
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| "全球法布施".to_string());
+                    return Some(LocalFabushiBotTarget {
+                        bot_user_id: comp_id as i64,
+                        display_name: safe_title.clone(),
+                        provision_spec: Some(FabushiBotProvisionSpec {
+                            bot_user_id: comp_id as i64,
+                            owner_user_id: 0,
+                            username: "fabushi_bot".to_string(),
+                            display_name: safe_title,
+                            description: String::new(),
+                            title: "Fabushi Companion Agent".to_string(),
+                            agent_id: Some("fabushi-bot".to_string()),
+                            avatar_shape: None,
+                            avatar_color: None,
+                            preferred_model: None,
+                            thinking_level: None,
+                            approval_mode: None,
+                            toolset_preset: None,
+                            commands: Vec::new(),
+                            inline_mode_enabled: false,
+                        }),
+                    });
+                }
+                return None;
+            }
         }
 
         if peer_uid == Some(OFFICIAL_DEFAULT_BOT_USER_ID as u64) {
+            let pref = self
+                .preferences
+                .bot_execution_mode(OFFICIAL_DEFAULT_BOT_USER_ID as u64);
+            if classify_fabushi_bot_local_eligibility(
+                OFFICIAL_DEFAULT_BOT_USER_ID,
+                true,
+                false,
+                pref,
+            )
+            .is_err()
+            {
+                return None;
+            }
             let safe_title = sb
                 .dialogs
                 .iter()
@@ -3432,37 +3731,313 @@ impl AppShell {
             });
         }
 
-        if self.is_chat_bot(chat_id, cx) && peer_uid == Some(OFFICIAL_DEFAULT_BOT_USER_ID as u64) {
-            let st_title = sb
-                .dialogs
-                .iter()
-                .find(|d| d.id == chat_id)
-                .map(|d| d.peer_name.clone())
-                .or_else(|| {
-                    let st = self.stage.read(cx);
-                    (st.active_chat_id == Some(chat_id)).then(|| st.chat_title.clone())
-                })
-                .unwrap_or_default();
-            let looks_like_fabushi = (700_000_000..750_000_000).contains(&chat_id)
-                || st_title.contains("Autonomous Agent")
-                || st_title.contains("Fabushi")
-                || st_title.contains("Hermes")
+        None
+    }
+
+    /// Resolves the live execution surface (`Local` vs `Cloud`), workspace path, credential
+    /// summary, and per-bot preference for the chat top status bar (`SessionHud`).
+    pub(crate) fn resolve_active_bot_execution_info(
+        &self,
+        chat_id: i64,
+        cx: &Context<Self>,
+    ) -> Option<ActiveBotExecutionInfo> {
+        if chat_id <= 0 {
+            return None;
+        }
+        let cid = chat_id as u64;
+        let rich_chat = self.session_sync.rich_chats_by_id.get(&cid);
+        if rich_chat
+            .is_some_and(|rc| rc.is_group || rc.is_channel || matches!(rc.chat_type, 1 | 2 | 3 | 5))
+        {
+            return None;
+        }
+        let sb = self.sidebar.read(cx);
+        if sb
+            .dialogs
+            .iter()
+            .any(|d| d.id == cid && (d.folder == "Groups" || d.folder == "Channels"))
+        {
+            return None;
+        }
+
+        let peer_uid = self
+            .session_sync
+            .chat_peer_user_ids
+            .get(&cid)
+            .copied()
+            .or_else(|| rich_chat.and_then(|rc| rc.peer_user_id))
+            .or_else(|| {
+                ((700_000_000..750_000_000).contains(&cid))
+                    .then_some(OFFICIAL_DEFAULT_BOT_USER_ID as u64)
+            });
+        let peer_uname = rich_chat
+            .and_then(|rc| rc.peer_username.as_deref().or(rc.username.as_deref()))
+            .map(|u| u.trim().trim_start_matches('@').to_ascii_lowercase());
+
+        let matched_fb = self.miniapps.fabushi_bots.iter().find(|fb| {
+            peer_uid == Some(fb.bot_user_id.max(0) as u64)
+                || fb.companion_chat_id == Some(chat_id)
                 || peer_uname
                     .as_deref()
-                    .is_some_and(|u| u.contains("fabushi") || u.contains("hermes"));
-            if looks_like_fabushi {
-                return Some(LocalFabushiBotTarget {
-                    bot_user_id: OFFICIAL_DEFAULT_BOT_USER_ID,
-                    display_name: if st_title.trim().is_empty() {
-                        "Fabushi AI".to_string()
-                    } else {
-                        st_title
-                    },
-                    provision_spec: None,
-                });
-            }
+                    .is_some_and(|u| !u.is_empty() && fb.username.eq_ignore_ascii_case(u))
+        });
+        let matched_prof = self.miniapps.bot_profiles_cache.values().find(|p| {
+            peer_uid == Some(p.bot.bot_user_id.max(0) as u64)
+                || peer_uname
+                    .as_deref()
+                    .is_some_and(|u| !u.is_empty() && p.bot.username.eq_ignore_ascii_case(u))
+        });
+        let matched_reg = self
+            .miniapps
+            .my_bots
+            .iter()
+            .chain(self.miniapps.attach_menu_bots.iter())
+            .find(|b| {
+                peer_uid == Some(b.bot_user_id.max(0) as u64)
+                    || peer_uname
+                        .as_deref()
+                        .is_some_and(|u| !u.is_empty() && b.username.eq_ignore_ascii_case(u))
+            });
+        let flagship_id = self.resolve_flagship_companion_bot_id();
+        let is_bot_chat = matched_fb.is_some()
+            || matched_prof.is_some()
+            || matched_reg.is_some()
+            || self.is_chat_bot(cid, cx)
+            || peer_uid == Some(OFFICIAL_DEFAULT_BOT_USER_ID as u64)
+            || peer_uid == Some(BOTFATHER_USER_ID as u64)
+            || peer_uid == Some(CREATOR_STUDIO_BOT_USER_ID as u64)
+            || (flagship_id.is_some() && peer_uid == flagship_id);
+        if !is_bot_chat {
+            return None;
         }
-        None
+
+        let bot_user_id: u64 = matched_fb
+            .map(|fb| fb.bot_user_id.max(0) as u64)
+            .or_else(|| matched_prof.map(|p| p.bot.bot_user_id.max(0) as u64))
+            .or_else(|| matched_reg.map(|b| b.bot_user_id.max(0) as u64))
+            .or(peer_uid)
+            .unwrap_or(OFFICIAL_DEFAULT_BOT_USER_ID as u64);
+
+        let bot_display_name = matched_fb
+            .map(|fb| {
+                if fb.display_name.trim().is_empty() {
+                    fb.username.clone()
+                } else {
+                    fb.display_name.clone()
+                }
+            })
+            .or_else(|| {
+                matched_prof.map(|p| {
+                    if p.bot.display_name.trim().is_empty() {
+                        p.bot.username.clone()
+                    } else {
+                        p.bot.display_name.clone()
+                    }
+                })
+            })
+            .or_else(|| {
+                matched_reg.map(|b| {
+                    if b.display_name.trim().is_empty() {
+                        b.username.clone()
+                    } else {
+                        b.display_name.clone()
+                    }
+                })
+            })
+            .or_else(|| {
+                sb.dialogs
+                    .iter()
+                    .find(|d| d.id == cid)
+                    .map(|d| d.peer_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "Fabushi Bot".to_string());
+
+        let is_coding_agent = matched_fb.is_some_and(|fb| fb.coding_agent.is_some())
+            || matched_prof.is_some_and(|p| p.bot.coding_agent.is_some())
+            || matched_reg.is_some_and(|b| b.coding_agent.is_some());
+        let is_fabushi_bot = matched_fb.is_some()
+            || matched_prof.is_some_and(|p| p.bot.is_fabushi_bot)
+            || matched_reg.is_some_and(|b| b.is_fabushi_bot)
+            || bot_user_id == OFFICIAL_DEFAULT_BOT_USER_ID as u64
+            || (flagship_id == Some(bot_user_id));
+
+        let preference = self.preferences.bot_execution_mode(bot_user_id);
+        let eligibility = classify_fabushi_bot_local_eligibility(
+            bot_user_id as i64,
+            is_fabushi_bot,
+            is_coding_agent,
+            preference,
+        );
+        let locked_to_cloud = matches!(
+            eligibility,
+            Err("server_managed_botfather")
+                | Err("server_managed_creator_studio")
+                | Err("coding_agent_runtime")
+                | Err("standard_external_bot")
+        );
+
+        let local_ready = self.can_run_local_fabushi_turn(cx);
+        let resolves_local = self.resolve_fabushi_bot_target(cid, cx).is_some();
+        let (surface, reason) = match eligibility {
+            Err("server_managed_botfather") => (
+                ActiveBotExecutionSurface::Cloud,
+                "官方 @BotFather 系统机器人，固定由云端运行".to_string(),
+            ),
+            Err("server_managed_creator_studio") => (
+                ActiveBotExecutionSurface::Cloud,
+                "官方 @CreatorStudioBot 创作服务，固定由云端运行".to_string(),
+            ),
+            Err("coding_agent_runtime") => (
+                ActiveBotExecutionSurface::Cloud,
+                "编程智能体使用独立 Coding Runtime 运行".to_string(),
+            ),
+            Err("standard_external_bot") => (
+                ActiveBotExecutionSurface::Cloud,
+                "外部标准 Webhook 机器人，固定由云端转发".to_string(),
+            ),
+            Err("user_selected_cloud_only") => (
+                ActiveBotExecutionSurface::Cloud,
+                "已为该 Bot 开启「仅云端托管」模式".to_string(),
+            ),
+            Ok(()) if local_ready && resolves_local => (
+                ActiveBotExecutionSurface::Local,
+                "本机进程内优先执行（直连本地文件、浏览器与 MiniApp WebMCP）".to_string(),
+            ),
+            Ok(()) => (
+                ActiveBotExecutionSurface::Cloud,
+                "本机尚未配置可用本地 AI 供应商，已自动回退云端执行".to_string(),
+            ),
+            Err(_) => (
+                ActiveBotExecutionSurface::Cloud,
+                "当前由云端托管执行".to_string(),
+            ),
+        };
+
+        let user_id = self.session_sync.user_id.unwrap_or(0);
+        let agent_id = matched_fb
+            .map(|fb| fb.agent_id.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                matched_prof
+                    .map(|p| p.bot.agent_id.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                matched_reg
+                    .map(|b| b.agent_id.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| {
+                let un = peer_uname.as_deref().unwrap_or("bot");
+                derive_safe_agent_id(None, un, bot_user_id as i64)
+            });
+
+        let workspace_path = match surface {
+            ActiveBotExecutionSurface::Local => {
+                if let Some(ref host) = self.bot_browser.local_fabushi {
+                    if bot_user_id as i64 == OFFICIAL_DEFAULT_BOT_USER_ID {
+                        Some(
+                            host.core_engine()
+                                .config()
+                                .workspace_root
+                                .display()
+                                .to_string(),
+                        )
+                    } else if let Some(inst) = host.get_by_user_id(bot_user_id as i64) {
+                        Some(inst.hermes().config().workspace_root.display().to_string())
+                    } else {
+                        Some(
+                            user_local_fabushi_dir(&self.preferences_dir, user_id)
+                                .join(&agent_id)
+                                .join("workspace")
+                                .display()
+                                .to_string(),
+                        )
+                    }
+                } else {
+                    let base = user_local_fabushi_dir(&self.preferences_dir, user_id);
+                    let path = if bot_user_id as i64 == OFFICIAL_DEFAULT_BOT_USER_ID {
+                        base.join("workspace")
+                    } else {
+                        base.join(&agent_id).join("workspace")
+                    };
+                    Some(path.display().to_string())
+                }
+            }
+            ActiveBotExecutionSurface::Cloud if !locked_to_cloud => Some(format!(
+                "cloud://fabushi_agents/users/{user_id}/{agent_id}/workspace"
+            )),
+            ActiveBotExecutionSurface::Cloud => None,
+        };
+
+        let credential_summary = match surface {
+            ActiveBotExecutionSurface::Local => {
+                let has_local_oauth = self
+                    .magpie_local
+                    .discovered_items
+                    .iter()
+                    .any(|s| s.account.active || s.access_token.is_some() || s.codex_oauth.is_some());
+                if has_local_oauth {
+                    "本机 OAuth / 本地供应商（凭证仅留在本机）".to_string()
+                } else {
+                    "本机配置的本地 AI 供应商（仅本机使用）".to_string()
+                }
+            }
+            ActiveBotExecutionSurface::Cloud => {
+                match self.preferences.cloud_hosting_credential_mode {
+                    CloudHostingCredentialMode::PlatformGateway => {
+                        "Fabushi 云端计费网关（不含本机 OAuth）".to_string()
+                    }
+                    CloudHostingCredentialMode::CustomApiKey => {
+                        "云端自定义 API Key（不含本机 OAuth）".to_string()
+                    }
+                    CloudHostingCredentialMode::ExplicitOAuthOptIn => {
+                        if self.preferences.allow_cloud_oauth_sync {
+                            "已显式开启云端 OAuth 同步".to_string()
+                        } else {
+                            "Fabushi 云端计费网关（本机 OAuth 仅限本机）".to_string()
+                        }
+                    }
+                }
+            }
+        };
+
+        Some(ActiveBotExecutionInfo {
+            bot_user_id,
+            bot_display_name,
+            surface,
+            preference,
+            locked_to_cloud,
+            reason,
+            workspace_path,
+            credential_summary,
+        })
+    }
+
+    /// Updates and persists a per-bot `BotExecutionMode` (`LocalFirst` vs `CloudOnly`) in
+    /// `AppPreferences` (`preferences.json`) and notifies the active chat stage.
+    pub(crate) fn set_bot_execution_mode(
+        &mut self,
+        bot_user_id: u64,
+        mode: BotExecutionMode,
+        cx: &mut Context<Self>,
+    ) {
+        if bot_user_id == 0 {
+            return;
+        }
+        self.preferences.set_bot_execution_mode(bot_user_id, mode);
+        let prefs_dir = self.preferences_dir.clone();
+        if let Err(err) = AppPreferences::update_file_in_dir(&prefs_dir, |prefs| {
+            let changed = prefs.set_bot_execution_mode(bot_user_id, mode);
+            Ok(((), changed))
+        }) {
+            eprintln!(
+                "[fabushi] WARN: Failed to persist bot_execution_mode for bot {bot_user_id}: {err}"
+            );
+        }
+        self.stage.update(cx, |_, scx| scx.notify());
+        cx.notify();
     }
 
     /// Bootstraps per-user `CredentialVault`, `BotBrowserOrchestrator`, local `FabushiBotHost`,
@@ -6147,6 +6722,8 @@ impl AppShell {
             let bot_display_name_bg = bot_display_name.clone();
             let ev_tx_bg = ev_tx.clone();
             let active_turns_bg = Arc::clone(&active_turns_arc);
+            let fence_for_bundle = fence.clone();
+            let live_state_summaries_bg = self.miniapps.live_state_summaries.clone();
             runtime_bg.spawn(async move {
                 let uid_str = user_id.to_string();
                 let core = host.core_engine();
@@ -6158,7 +6735,125 @@ impl AppShell {
                     core.persist_user_providers_state(&uid_str);
                     host.sync_all_providers();
                 }
-                let bot_preferred_model = provision_spec
+
+                // Fetch and cache read-only public runtime bundle for non-owned public bots
+                // (or any bot lacking local persona/skills metadata), non-fatal on offline/404.
+                let mut provision_spec_mut = provision_spec;
+                let mut bound_miniapps_mut = bound_miniapps;
+                let is_non_owned_or_public = bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID
+                    && provision_spec_mut
+                        .as_ref()
+                        .is_none_or(|s| s.owner_user_id != user_id as i64 || s.description.trim().is_empty());
+                let fetched_bundle = if is_non_owned_or_public && bot_user_id > 0 {
+                    if let Some(cached) = cached_public_bot_runtime_bundle(user_id, bot_user_id) {
+                        Some(cached)
+                    } else if let Ok(Ok(bundle)) = tokio::time::timeout(
+                        Duration::from_millis(2_500),
+                        fence_for_bundle
+                            .client
+                            .get_fabushi_bot_public_runtime_bundle_with_token(
+                                &fence_for_bundle.token,
+                                fence_for_bundle.client_epoch,
+                                bot_user_id as u64,
+                            ),
+                    )
+                    .await
+                    {
+                        store_public_bot_runtime_bundle(user_id, bot_user_id, bundle.clone());
+                        Some(bundle)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(ref bundle) = fetched_bundle {
+                    let bundle_desc = bundle
+                        .system_prompt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(bundle.description.trim())
+                        .to_string();
+                    match provision_spec_mut {
+                        Some(ref mut spec) => {
+                            if spec.description.trim().is_empty() && !bundle_desc.is_empty() {
+                                spec.description = bundle_desc;
+                            }
+                            if spec.title.trim().is_empty() && !bundle.title.trim().is_empty() {
+                                spec.title = bundle.title.clone();
+                            }
+                            if spec.agent_id.is_none() && !bundle.agent_id.trim().is_empty() {
+                                spec.agent_id = Some(bundle.agent_id.clone());
+                            }
+                            if spec.preferred_model.is_none()
+                                && !bundle.preferred_model.trim().is_empty()
+                                && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(
+                                    &bundle.preferred_model,
+                                )
+                            {
+                                spec.preferred_model = Some(bundle.preferred_model.clone());
+                            }
+                            if spec.thinking_level.is_none()
+                                && !bundle.thinking_level.trim().is_empty()
+                            {
+                                spec.thinking_level = Some(bundle.thinking_level.clone());
+                            }
+                            if spec.toolset_preset.is_none()
+                                && !bundle.toolset_preset.trim().is_empty()
+                            {
+                                spec.toolset_preset = Some(bundle.toolset_preset.clone());
+                            }
+                            if spec.commands.is_empty() && !bundle.commands.is_empty() {
+                                spec.commands = bundle.commands.clone();
+                            }
+                        }
+                        None => {
+                            provision_spec_mut = Some(FabushiBotProvisionSpec {
+                                bot_user_id: bundle.bot_user_id,
+                                owner_user_id: bundle.owner_user_id,
+                                username: bundle.username.clone(),
+                                display_name: bundle.display_name.clone(),
+                                description: bundle_desc,
+                                title: bundle.title.clone(),
+                                agent_id: (!bundle.agent_id.trim().is_empty())
+                                    .then(|| bundle.agent_id.clone()),
+                                avatar_shape: (!bundle.avatar_shape.trim().is_empty())
+                                    .then(|| bundle.avatar_shape.clone()),
+                                avatar_color: (!bundle.avatar_color.trim().is_empty())
+                                    .then(|| bundle.avatar_color.clone()),
+                                preferred_model: (!bundle.preferred_model.trim().is_empty()
+                                    && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(
+                                        &bundle.preferred_model,
+                                    ))
+                                .then(|| bundle.preferred_model.clone()),
+                                thinking_level: (!bundle.thinking_level.trim().is_empty())
+                                    .then(|| bundle.thinking_level.clone()),
+                                approval_mode: (!bundle.approval_mode.trim().is_empty())
+                                    .then(|| bundle.approval_mode.clone()),
+                                toolset_preset: (!bundle.toolset_preset.trim().is_empty())
+                                    .then(|| bundle.toolset_preset.clone()),
+                                commands: bundle.commands.clone(),
+                                inline_mode_enabled: bundle.inline_mode_enabled,
+                            });
+                        }
+                    }
+                    if bound_miniapps_mut.is_empty() && !bundle.companion_apps.is_empty() {
+                        bound_miniapps_mut = build_bound_miniapp_contexts_for_bot(
+                            bot_user_id,
+                            (!bundle.username.trim().is_empty())
+                                .then_some(bundle.username.as_str()),
+                            &bundle.companion_apps,
+                            &[],
+                            &[],
+                            &live_state_summaries_bg,
+                            &[],
+                        );
+                    }
+                }
+
+                let bot_preferred_model = provision_spec_mut
                     .as_ref()
                     .and_then(|s| s.preferred_model.clone())
                     .or(explicit_profile_model)
@@ -6170,7 +6865,7 @@ impl AppShell {
                             )
                     });
                 let engine = if bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID {
-                    if let Some(spec) = provision_spec {
+                    if let Some(spec) = provision_spec_mut {
                         host.provision_or_sync_bot(spec)
                             .map(|i| i.hermes())
                             .unwrap_or_else(|_| host.engine_for_bot(Some(bot_user_id)))
@@ -6180,6 +6875,13 @@ impl AppShell {
                 } else {
                     core
                 };
+
+                let (bundle_prompt_override, bundle_structured_sections) =
+                    if let Some(ref bundle) = fetched_bundle {
+                        sync_public_bot_bundle_into_engine(&engine, bundle)
+                    } else {
+                        (None, Vec::new())
+                    };
 
                 let mut floating_combined = floating_tabs_base.unwrap_or_default();
                 for (win_id, title, backend) in floating_live_backends {
@@ -6203,8 +6905,9 @@ impl AppShell {
                         &floating_combined,
                     );
 
+                let base_sp = bundle_prompt_override.as_deref().unwrap_or("");
                 let (mut system_prompt, profile_delta) =
-                    host.build_turn_system_prompt(bot_user_id, chat_id as i64, "", &[], &[]);
+                    host.build_turn_system_prompt(bot_user_id, chat_id as i64, base_sp, &[], &[]);
                 if let Some(fenced_tabs) = floating_fenced {
                     if !system_prompt.trim().is_empty() {
                         system_prompt.push_str("\n\n");
@@ -6245,7 +6948,8 @@ impl AppShell {
                 req.user_id = Some(user_id.to_string());
                 req.source = "desktop_local_fabushi".to_string();
                 req.preset = Some(ToolsetPreset::Full);
-                req.bound_miniapps = bound_miniapps;
+                req.bound_miniapps = bound_miniapps_mut;
+                req.structured_context_sections = bundle_structured_sections;
                 if let Some(model_override) = bot_preferred_model {
                     req.model = Some(model_override);
                 }
@@ -6362,6 +7066,7 @@ impl AppShell {
                             text,
                             reply_to_msg_id: None,
                             client_nonce: Some(nonce),
+                            ..Default::default()
                         };
                         if let Ok(Ok(archived)) = rt
                             .spawn({
@@ -12957,5 +13662,119 @@ impl AppShell {
                 let _ = self.handle_extension_settings_event(ev, cx);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod local_routing_tests {
+    use super::*;
+    use gpui_telegram_proto::miniapp_contracts::{MiniAppEntry, PublicBotSkillSummaryDto};
+
+    #[test]
+    fn dual_track_eligibility_allows_public_fabushi_companion_and_blocks_server_only_bots() {
+        // Track 1: Non-owned public companion bot (e.g. @fabushi_bot) runs locally by default.
+        assert_eq!(
+            classify_fabushi_bot_local_eligibility(600_123, true, false, BotExecutionMode::LocalFirst),
+            Ok(())
+        );
+        // Track 1 with explicit per-bot CloudOnly override routes to Cloud.
+        assert_eq!(
+            classify_fabushi_bot_local_eligibility(600_123, true, false, BotExecutionMode::CloudOnly),
+            Err("user_selected_cloud_only")
+        );
+        // Official default @fabushi_ai_bot (777_000) follows LocalFirst / CloudOnly preference.
+        assert_eq!(
+            classify_fabushi_bot_local_eligibility(
+                OFFICIAL_DEFAULT_BOT_USER_ID,
+                true,
+                false,
+                BotExecutionMode::LocalFirst,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            classify_fabushi_bot_local_eligibility(
+                OFFICIAL_DEFAULT_BOT_USER_ID,
+                true,
+                false,
+                BotExecutionMode::CloudOnly,
+            ),
+            Err("user_selected_cloud_only")
+        );
+        // Track 2 exclusions: @BotFather, @CreatorStudioBot, standard bots, coding agent bots.
+        assert_eq!(
+            classify_fabushi_bot_local_eligibility(
+                BOTFATHER_USER_ID as i64,
+                true,
+                false,
+                BotExecutionMode::LocalFirst,
+            ),
+            Err("server_managed_botfather")
+        );
+        assert_eq!(
+            classify_fabushi_bot_local_eligibility(
+                CREATOR_STUDIO_BOT_USER_ID,
+                true,
+                false,
+                BotExecutionMode::LocalFirst,
+            ),
+            Err("server_managed_creator_studio")
+        );
+        assert_eq!(
+            classify_fabushi_bot_local_eligibility(600_999, false, false, BotExecutionMode::LocalFirst),
+            Err("standard_external_bot")
+        );
+        assert_eq!(
+            classify_fabushi_bot_local_eligibility(600_888, true, true, BotExecutionMode::LocalFirst),
+            Err("coding_agent_runtime")
+        );
+    }
+
+    #[test]
+    fn sync_public_bot_bundle_hydrates_skills_cloud_kv_and_miniapp_directives() {
+        let engine = gpui_telegram_agent::hermes::HermesEngine::in_memory().expect("in-memory engine");
+        let mut cloud_kv = BTreeMap::new();
+        cloud_kv.insert("last_sutra".to_string(), "金刚经".to_string());
+        let bundle = PublicBotRuntimeBundleDto {
+            bot_user_id: 600_123,
+            owner_user_id: 1,
+            agent_id: "fabushi-bot".to_string(),
+            username: "fabushi_bot".to_string(),
+            display_name: "全球法布施".to_string(),
+            system_prompt: Some("You are the official Global Dharma companion assistant.".to_string()),
+            skills: vec![PublicBotSkillSummaryDto {
+                name: "dharma_guide".to_string(),
+                description: "Guide users to send sutras via the companion Mini App".to_string(),
+                content: "Always call webmcp_discover before triggering a dharma transfer.".to_string(),
+                tags: vec!["dharma".to_string()],
+                category: "user".to_string(),
+            }],
+            companion_apps: vec![MiniAppEntry {
+                app_id: "com.fabushi.global-dharma".to_string(),
+                bot_user_id: 600_123,
+                bot_username: "fabushi_bot".to_string(),
+                short_name: "fabushi".to_string(),
+                title: "全球法布施".to_string(),
+                icon_emoji: "🪷".to_string(),
+                ..Default::default()
+            }],
+            cloud_kv,
+            ..Default::default()
+        };
+
+        let (sp, sections) = sync_public_bot_bundle_into_engine(&engine, &bundle);
+        assert_eq!(
+            sp.as_deref(),
+            Some("You are the official Global Dharma companion assistant.")
+        );
+        assert!(sections.iter().any(|s| s.contains("Companion Mini App CloudStorage") && s.contains("金刚经")));
+        assert!(sections.iter().any(|s| s.contains("Companion Mini App Directives") && s.contains("/miniapps/fabushi_bot/fabushi")));
+        assert!(
+            engine
+                .skills()
+                .skills_list(None)
+                .iter()
+                .any(|d| d.frontmatter.name == "dharma_guide")
+        );
     }
 }

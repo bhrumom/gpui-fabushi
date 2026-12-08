@@ -161,8 +161,20 @@ impl UserProviderRegistry {
             if !trimmed.is_empty() {
                 match self.open_for_user(uid, trimmed) {
                     Ok(bytes) => match serde_json::from_slice::<ProviderRouterState>(&bytes) {
-                        Ok(saved) => {
+                        Ok(mut saved) => {
+                            let pruned = if platform_base.is_multi_tenant_server_mode() {
+                                prune_unconsented_cloud_codex_oauth_state(&mut saved)
+                            } else {
+                                false
+                            };
                             router.sync_from_state(&saved);
+                            if pruned {
+                                router.reconcile_active_provider();
+                                tracing::info!(
+                                    user_id = %uid,
+                                    "Pruned legacy unconsented Codex/ChatGPT OAuth provider state on multi-tenant load"
+                                );
+                            }
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -387,9 +399,105 @@ fn write_secret_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+fn provider_has_explicit_cloud_oauth_opt_in(cfg: &ProviderConfig) -> bool {
+    cfg.cloud_oauth_opted_in
+}
+
+fn is_personal_codex_or_chatgpt_oauth_provider(cfg: &ProviderConfig) -> bool {
+    if cfg.api_mode == super::providers::ApiMode::CodexResponses {
+        return true;
+    }
+    let base_l = cfg.base_url.trim().to_ascii_lowercase();
+    if base_l.contains("chatgpt.com/backend-api/codex") {
+        return true;
+    }
+    let id_l = cfg.id.trim().to_ascii_lowercase();
+    if id_l == "codex_oauth"
+        || id_l.starts_with("codex:")
+        || id_l.starts_with("codex_acct:")
+        || id_l.starts_with("magpie_codex:")
+    {
+        return true;
+    }
+    cfg.is_subscription && matches!(id_l.as_str(), "chatgpt" | "openai")
+}
+
+/// Prunes legacy unconsented personal Codex / ChatGPT OAuth providers and `synced_codex_oauths`
+/// from a persisted `ProviderRouterState` loaded on a multi-tenant cloud server.
+///
+/// Preserves:
+/// - All non-OAuth / static API-key providers (`is_subscription == false` and non-`CodexResponses`).
+/// - Platform / first-party providers (`fabushi`, `local_hermes`, etc.).
+/// - Personal OAuth providers explicitly marked with `cloud_oauth_opted_in: true`.
+pub fn prune_unconsented_cloud_codex_oauth_state(state: &mut ProviderRouterState) -> bool {
+    let mut opted_in_ids = std::collections::HashSet::new();
+    let mut removed_ids = std::collections::HashSet::new();
+    for (id, cfg) in &state.providers {
+        if is_personal_codex_or_chatgpt_oauth_provider(cfg) {
+            if provider_has_explicit_cloud_oauth_opt_in(cfg) {
+                opted_in_ids.insert(id.clone());
+            } else {
+                removed_ids.insert(id.clone());
+            }
+        }
+    }
+
+    let mut changed = !removed_ids.is_empty();
+    if !removed_ids.is_empty() {
+        state.providers.retain(|id, _| !removed_ids.contains(id));
+        state
+            .provider_health
+            .retain(|id, _| !removed_ids.contains(id));
+        state
+            .fallback_chain
+            .retain(|t| !removed_ids.contains(&t.provider_id));
+        state
+            .model_profiles
+            .retain(|_, p| !removed_ids.contains(&p.provider_id));
+    }
+
+    let before_oauths = state.synced_codex_oauths.len();
+    state
+        .synced_codex_oauths
+        .retain(|id, _| opted_in_ids.contains(id));
+    if state.synced_codex_oauths.len() != before_oauths {
+        changed = true;
+    }
+
+    let before_subs = state.subscriptions.len();
+    state.subscriptions.retain(|sub| {
+        if removed_ids.contains(&sub.id) {
+            return false;
+        }
+        if sub.kind == fabushi_harness::gateway::SubscriptionKind::CodexChatGpt
+            && !opted_in_ids.contains(&sub.id)
+        {
+            return false;
+        }
+        true
+    });
+    if state.subscriptions.len() != before_subs {
+        changed = true;
+    }
+
+    if removed_ids.contains(&state.active_provider_id)
+        || (!state.active_provider_id.is_empty()
+            && state.active_provider_id != "local_hermes"
+            && !state.providers.contains_key(&state.active_provider_id))
+    {
+        state.active_provider_id.clear();
+        state.active_model.clear();
+        changed = true;
+    }
+
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::providers::{ApiMode, CredentialPool};
+    use fabushi_harness::gateway::{CodexOAuthCredentials, ProtocolKind, SubscriptionAccount, SubscriptionKind};
 
     #[test]
     fn test_try_new_refuses_to_overwrite_corrupt_vault_key_file() {
@@ -407,5 +515,142 @@ mod tests {
             std::fs::read_to_string(&key_path).unwrap(),
             "!!!corrupt-not-base64!!!"
         );
+    }
+
+    #[test]
+    fn multi_tenant_load_prunes_legacy_unconsented_codex_oauth_but_keeps_api_keys_and_opt_in() {
+        let store = HermesStateStore::open_in_memory().unwrap();
+        let reg = UserProviderRegistry::new(store.clone(), None);
+
+        let mut legacy = ProviderRouter::new().snapshot();
+        legacy.active_provider_id = "codex:legacy@example.com".to_string();
+        legacy.active_model = "gpt-5.4".to_string();
+
+        // 1. Legacy unconsented CodexResponses provider + synced_codex_oauths
+        legacy.providers.insert(
+            "codex:legacy@example.com".to_string(),
+            ProviderConfig {
+                id: "codex:legacy@example.com".to_string(),
+                name: "Codex Legacy".to_string(),
+                api_mode: ApiMode::CodexResponses,
+                base_url: "https://chatgpt.com/backend-api/codex".to_string(),
+                default_model: "gpt-5.4".to_string(),
+                credentials: CredentialPool::with_single_key("k1", "eyJ.legacy"),
+                enabled: true,
+                is_subscription: true,
+                ..Default::default()
+            },
+        );
+        legacy.synced_codex_oauths.insert(
+            "codex:legacy@example.com".to_string(),
+            CodexOAuthCredentials {
+                refresh_token: "rt_legacy".to_string(),
+                client_id: None,
+                token_url: None,
+            },
+        );
+        legacy.subscriptions.push(SubscriptionAccount {
+            id: "codex:legacy@example.com".to_string(),
+            kind: SubscriptionKind::CodexChatGpt,
+            label: "Codex Legacy".to_string(),
+            email: Some("legacy@example.com".to_string()),
+            account_id: Some("acct_legacy".to_string()),
+            plan: Some("plus".to_string()),
+            active: true,
+            base_url: Some("https://chatgpt.com/backend-api/codex".to_string()),
+            protocol: ProtocolKind::CodexResponses,
+            default_model: Some("gpt-5.4".to_string()),
+            source_path: String::new(),
+            expires_at_ms: None,
+            access_token: None,
+            headers: std::collections::BTreeMap::new(),
+        });
+
+        // 2. Unconsented canonical `chatgpt` OAuth integration provider
+        legacy.providers.insert(
+            "chatgpt".to_string(),
+            ProviderConfig {
+                id: "chatgpt".to_string(),
+                name: "ChatGPT OAuth".to_string(),
+                api_mode: ApiMode::ChatCompletions,
+                base_url: "https://api.openai.com/v1".to_string(),
+                default_model: "gpt-5.4".to_string(),
+                credentials: CredentialPool::with_single_key("k2", "eyJ.unconsented"),
+                enabled: true,
+                is_subscription: true,
+                ..Default::default()
+            },
+        );
+
+        // 3. Static cloud API key provider (must survive!)
+        legacy.providers.insert(
+            "custom-openai-key".to_string(),
+            ProviderConfig {
+                id: "custom-openai-key".to_string(),
+                name: "My OpenAI API Key".to_string(),
+                api_mode: ApiMode::ChatCompletions,
+                base_url: "https://api.openai.com/v1".to_string(),
+                default_model: "gpt-5.4".to_string(),
+                credentials: CredentialPool::with_single_key("k3", "sk-live-key"),
+                enabled: true,
+                is_subscription: false,
+                ..Default::default()
+            },
+        );
+
+        // 4. Explicitly opted-in cloud OAuth provider (must survive with zero internal HTTP header leak!)
+        legacy.providers.insert(
+            "codex:opted@example.com".to_string(),
+            ProviderConfig {
+                id: "codex:opted@example.com".to_string(),
+                name: "Codex Opted In".to_string(),
+                api_mode: ApiMode::CodexResponses,
+                base_url: "https://chatgpt.com/backend-api/codex".to_string(),
+                default_model: "gpt-5.4".to_string(),
+                credentials: CredentialPool::with_single_key("k4", "eyJ.opted"),
+                enabled: true,
+                is_subscription: true,
+                cloud_oauth_opted_in: true,
+                ..Default::default()
+            },
+        );
+
+        let sealed = reg
+            .seal_for_user("42", &serde_json::to_vec(&legacy).unwrap())
+            .expect("seal");
+        store.kv_set(KV_NAMESPACE, "42", &sealed).unwrap();
+
+        let platform_base = ProviderRouter::new();
+        platform_base.set_multi_tenant_server_mode(true);
+        let loaded = reg.get_or_load("42", &platform_base);
+        let snap = loaded.snapshot();
+
+        assert!(
+            !snap.providers.contains_key("codex:legacy@example.com"),
+            "unconsented CodexResponses provider must be pruned on multi-tenant load"
+        );
+        assert!(
+            !snap.providers.contains_key("chatgpt"),
+            "unconsented chatgpt OAuth provider must be pruned on multi-tenant load"
+        );
+        assert!(
+            !snap.synced_codex_oauths.contains_key("codex:legacy@example.com"),
+            "unconsented synced_codex_oauths must be pruned on multi-tenant load"
+        );
+        assert!(
+            snap.subscriptions.is_empty(),
+            "unconsented CodexChatGpt subscription must be pruned"
+        );
+        assert!(
+            snap.providers.contains_key("custom-openai-key"),
+            "static cloud API key provider must be preserved"
+        );
+        let opted = snap
+            .providers
+            .get("codex:opted@example.com")
+            .expect("explicitly opted-in OAuth provider must be preserved");
+        assert!(opted.cloud_oauth_opted_in);
+        assert!(opted.headers.is_empty());
+        assert_ne!(snap.active_provider_id, "codex:legacy@example.com");
     }
 }

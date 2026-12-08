@@ -366,6 +366,30 @@ impl BrowserPreferences {
     }
 }
 
+/// Per-bot execution routing preference on Desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BotExecutionMode {
+    /// Run Fabushi bots locally in-process on Desktop when eligible (default).
+    #[default]
+    LocalFirst,
+    /// Always delegate this bot's turns to cloud hosting instead of local desktop execution.
+    CloudOnly,
+}
+
+/// Credential source used when a bot runs on cloud hosting (mobile/web or CloudOnly bots).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudHostingCredentialMode {
+    /// Route cloud turns through Fabushi's managed platform cloud billing gateway (recommended).
+    #[default]
+    PlatformGateway,
+    /// Use the user's explicitly configured cloud API key provider.
+    CustomApiKey,
+    /// Use explicitly opted-in cloud-synced OAuth credentials (only active when `allow_cloud_oauth_sync` is enabled).
+    ExplicitOAuthOptIn,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPreferences {
     pub theme_mode: ThemeMode,
@@ -427,6 +451,16 @@ pub struct AppPreferences {
     pub business_configured_tools: Vec<String>,
     #[serde(default)]
     pub browser: BrowserPreferences,
+    /// Per-bot execution mode overrides keyed by `bot_user_id` (`LocalFirst` by default).
+    #[serde(default)]
+    pub bot_execution_modes: std::collections::BTreeMap<u64, BotExecutionMode>,
+    /// Explicit opt-in allowing local ChatGPT / Codex OAuth credentials to sync to cloud hosting.
+    /// Defaults to `false` (strictly local-only on this desktop machine).
+    #[serde(default)]
+    pub allow_cloud_oauth_sync: bool,
+    /// Preferred credential boundary for cloud-hosted / mobile-fallback bot turns.
+    #[serde(default)]
+    pub cloud_hosting_credential_mode: CloudHostingCredentialMode,
 }
 
 impl Default for AppPreferences {
@@ -465,11 +499,50 @@ impl Default for AppPreferences {
             shortcuts_enabled: true,
             business_configured_tools: Vec::new(),
             browser: BrowserPreferences::default(),
+            bot_execution_modes: std::collections::BTreeMap::new(),
+            allow_cloud_oauth_sync: false,
+            cloud_hosting_credential_mode: CloudHostingCredentialMode::PlatformGateway,
         }
     }
 }
 
 impl AppPreferences {
+    /// Returns the persisted execution routing mode for `bot_user_id` (`LocalFirst` by default).
+    pub fn bot_execution_mode(&self, bot_user_id: u64) -> BotExecutionMode {
+        self.bot_execution_modes
+            .get(&bot_user_id)
+            .copied()
+            .unwrap_or(BotExecutionMode::LocalFirst)
+    }
+
+    /// Updates the execution mode for `bot_user_id`, returning `true` if the stored value changed.
+    pub fn set_bot_execution_mode(&mut self, bot_user_id: u64, mode: BotExecutionMode) -> bool {
+        let current = self.bot_execution_mode(bot_user_id);
+        if current == mode {
+            return false;
+        }
+        match mode {
+            BotExecutionMode::LocalFirst => {
+                self.bot_execution_modes.remove(&bot_user_id);
+            }
+            BotExecutionMode::CloudOnly => {
+                self.bot_execution_modes.insert(bot_user_id, mode);
+            }
+        }
+        true
+    }
+
+    /// Returns the effective cloud credential mode, falling back to `PlatformGateway` if
+    /// `ExplicitOAuthOptIn` was previously saved while `allow_cloud_oauth_sync` is off.
+    pub fn effective_cloud_hosting_credential_mode(&self) -> CloudHostingCredentialMode {
+        if self.cloud_hosting_credential_mode == CloudHostingCredentialMode::ExplicitOAuthOptIn
+            && !self.allow_cloud_oauth_sync
+        {
+            CloudHostingCredentialMode::PlatformGateway
+        } else {
+            self.cloud_hosting_credential_mode
+        }
+    }
     fn save_to_dir_unlocked(&self, dir: &Path) -> Result<(), std::io::Error> {
         fs::create_dir_all(dir)?;
 
@@ -641,4 +714,92 @@ mod browser_engine_preference_tests {
         assert!(!prefs.prefers_native_wkwebview());
     }
 }
+
+#[cfg(test)]
+mod execution_mode_and_oauth_boundary_tests {
+    use super::{AppPreferences, BotExecutionMode, CloudHostingCredentialMode};
+
+    #[test]
+    fn defaults_and_legacy_json_preserve_local_first_and_oauth_off() {
+        let def = AppPreferences::default();
+        assert_eq!(def.bot_execution_mode(777_000), BotExecutionMode::LocalFirst);
+        assert!(def.bot_execution_modes.is_empty());
+        assert!(!def.allow_cloud_oauth_sync);
+        assert_eq!(
+            def.cloud_hosting_credential_mode,
+            CloudHostingCredentialMode::PlatformGateway
+        );
+        assert_eq!(
+            def.effective_cloud_hosting_credential_mode(),
+            CloudHostingCredentialMode::PlatformGateway
+        );
+
+        // Strip new fields from serialized JSON to simulate pre-upgrade preferences.json.
+        let mut val = serde_json::to_value(&def).expect("serialize default prefs");
+        let obj = val.as_object_mut().expect("prefs json object");
+        obj.remove("bot_execution_modes");
+        obj.remove("allow_cloud_oauth_sync");
+        obj.remove("cloud_hosting_credential_mode");
+        let restored: AppPreferences =
+            serde_json::from_value(val).expect("deserialize legacy prefs");
+        assert_eq!(
+            restored.bot_execution_mode(777_000),
+            BotExecutionMode::LocalFirst
+        );
+        assert!(!restored.allow_cloud_oauth_sync);
+        assert_eq!(
+            restored.cloud_hosting_credential_mode,
+            CloudHostingCredentialMode::PlatformGateway
+        );
+    }
+
+    #[test]
+    fn per_bot_execution_mode_and_cloud_credential_round_trip() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        AppPreferences::update_file_in_dir(tmp.path(), |prefs| {
+            assert!(prefs.set_bot_execution_mode(777_000, BotExecutionMode::CloudOnly));
+            assert!(!prefs.set_bot_execution_mode(777_000, BotExecutionMode::CloudOnly));
+            prefs.allow_cloud_oauth_sync = false;
+            prefs.cloud_hosting_credential_mode = CloudHostingCredentialMode::ExplicitOAuthOptIn;
+            assert_eq!(
+                prefs.effective_cloud_hosting_credential_mode(),
+                CloudHostingCredentialMode::PlatformGateway
+            );
+            prefs.allow_cloud_oauth_sync = true;
+            assert_eq!(
+                prefs.effective_cloud_hosting_credential_mode(),
+                CloudHostingCredentialMode::ExplicitOAuthOptIn
+            );
+            prefs.cloud_hosting_credential_mode = CloudHostingCredentialMode::CustomApiKey;
+            Ok(((), true))
+        })
+        .expect("persist prefs");
+
+        let loaded = AppPreferences::load_from_dir_strict(tmp.path())
+            .expect("load strict")
+            .expect("prefs present");
+        assert_eq!(
+            loaded.bot_execution_mode(777_000),
+            BotExecutionMode::CloudOnly
+        );
+        assert_eq!(
+            loaded.bot_execution_mode(999_123),
+            BotExecutionMode::LocalFirst
+        );
+        assert!(loaded.allow_cloud_oauth_sync);
+        assert_eq!(
+            loaded.cloud_hosting_credential_mode,
+            CloudHostingCredentialMode::CustomApiKey
+        );
+
+        let mut reverted = loaded;
+        assert!(reverted.set_bot_execution_mode(777_000, BotExecutionMode::LocalFirst));
+        assert_eq!(
+            reverted.bot_execution_mode(777_000),
+            BotExecutionMode::LocalFirst
+        );
+        assert!(!reverted.bot_execution_modes.contains_key(&777_000));
+    }
+}
+
 

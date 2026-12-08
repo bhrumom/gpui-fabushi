@@ -44,9 +44,12 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-const LOCAL_COMMAND_TIMEOUT_SECS: u64 = 25;
-const REMOTE_EXEC_TIMEOUT_MS_DEFAULT: u64 = 15_000;
-const REMOTE_EXEC_TIMEOUT_MS_MAX: u64 = 60_000;
+const LOCAL_APPROVAL_TIMEOUT_SECS: u64 = 90;
+const LOCAL_EXEC_TIMEOUT_MS_DEFAULT: u64 = 30_000;
+const LOCAL_EXEC_TIMEOUT_MS_MAX: u64 = 120_000;
+const LOCAL_EXEC_TIMEOUT_GRACE_MS: u64 = 15_000;
+const REMOTE_EXEC_TIMEOUT_MS_DEFAULT: u64 = 30_000;
+const REMOTE_EXEC_TIMEOUT_MS_MAX: u64 = 120_000;
 const MAX_READ_BYTES_DEFAULT: usize = 65_536;
 const MAX_READ_BYTES_CAP: usize = 512 * 1024;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
@@ -69,6 +72,7 @@ struct PendingLocalCommandEntry {
 struct PendingCommandWaiter {
     owner_user_id: u64,
     target_device_id: String,
+    approved_notify: Arc<tokio::sync::Notify>,
     tx: oneshot::Sender<RemoteComputerCommandResult>,
 }
 
@@ -124,6 +128,9 @@ pub struct ComputerControlService {
     ssrf_allow_private_nets: std::sync::atomic::AtomicBool,
     agent_exec_token: RwLock<Option<String>>,
     tailnet: RwLock<Option<Arc<crate::routes::tailnet::TailnetCoordService>>>,
+    gateway_hub: RwLock<Option<Arc<crate::ws::GatewayHub>>>,
+    approval_timeout_override: RwLock<Option<Duration>>,
+    exec_timeout_override: RwLock<Option<Duration>>,
 }
 
 impl ComputerControlService {
@@ -136,6 +143,9 @@ impl ComputerControlService {
             ssrf_allow_private_nets: std::sync::atomic::AtomicBool::new(false),
             agent_exec_token: RwLock::new(None),
             tailnet: RwLock::new(None),
+            gateway_hub: RwLock::new(None),
+            approval_timeout_override: RwLock::new(None),
+            exec_timeout_override: RwLock::new(None),
         }
     }
 
@@ -154,6 +164,9 @@ impl ComputerControlService {
             ssrf_allow_private_nets: std::sync::atomic::AtomicBool::new(false),
             agent_exec_token: RwLock::new(None),
             tailnet: RwLock::new(None),
+            gateway_hub: RwLock::new(None),
+            approval_timeout_override: RwLock::new(None),
+            exec_timeout_override: RwLock::new(None),
         })
     }
 
@@ -171,6 +184,45 @@ impl ComputerControlService {
 
     fn tailnet_service(&self) -> Option<Arc<crate::routes::tailnet::TailnetCoordService>> {
         self.tailnet.read().clone()
+    }
+
+    pub fn set_gateway_hub(&self, hub: Arc<crate::ws::GatewayHub>) {
+        *self.gateway_hub.write() = Some(hub);
+    }
+
+    fn gateway_hub(&self) -> Option<Arc<crate::ws::GatewayHub>> {
+        self.gateway_hub.read().clone()
+    }
+
+    fn effective_approval_timeout(&self) -> Duration {
+        self.approval_timeout_override
+            .read()
+            .unwrap_or(Duration::from_secs(LOCAL_APPROVAL_TIMEOUT_SECS))
+    }
+
+    fn local_exec_timeout_for_op(&self, op: &RemoteComputerOp) -> Duration {
+        if let Some(ov) = *self.exec_timeout_override.read() {
+            return ov;
+        }
+        let requested_ms = match op {
+            RemoteComputerOp::ShellExec { timeout_ms, .. }
+            | RemoteComputerOp::VerifyState { timeout_ms, .. } => *timeout_ms,
+            _ => None,
+        };
+        let base_ms = requested_ms
+            .unwrap_or(LOCAL_EXEC_TIMEOUT_MS_DEFAULT)
+            .clamp(5_000, LOCAL_EXEC_TIMEOUT_MS_MAX);
+        Duration::from_millis(base_ms.saturating_add(LOCAL_EXEC_TIMEOUT_GRACE_MS))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_timeout_overrides_for_test(
+        &self,
+        approval: Option<Duration>,
+        exec: Option<Duration>,
+    ) {
+        *self.approval_timeout_override.write() = approval;
+        *self.exec_timeout_override.write() = exec;
     }
 
     /// Single authoritative DERP/presence enrichment helper shared across REST, MCP, and NetMap.
@@ -400,7 +452,17 @@ impl ComputerControlService {
                 })?;
                 entry_mut.dto.approved = true;
                 entry_mut.claimed_at_ms = None;
-                return Ok(entry_mut.dto.clone());
+                let approved_dto = entry_mut.dto.clone();
+                drop(guard);
+                if let Some(notify) = self
+                    .waiters
+                    .lock()
+                    .get(command_id)
+                    .map(|w| Arc::clone(&w.approved_notify))
+                {
+                    notify.notify_waiters();
+                }
+                return Ok(approved_dto);
             } else {
                 let mut removed = guard.remove(command_id).ok_or_else(|| {
                     TelegramError::NotFound(format!("Pending command `{command_id}` not found"))
@@ -962,7 +1024,8 @@ impl ComputerControlService {
                     created_at_ms: now_ms,
                 };
 
-                let (tx, rx) = oneshot::channel();
+                let (tx, mut rx) = oneshot::channel();
+                let approved_notify = Arc::new(tokio::sync::Notify::new());
                 {
                     let mut guard = self.pending_commands.lock();
                     let user_pending_count = guard
@@ -982,6 +1045,7 @@ impl ComputerControlService {
                         PendingCommandWaiter {
                             owner_user_id,
                             target_device_id: target_device_id.clone(),
+                            approved_notify: Arc::clone(&approved_notify),
                             tx,
                         },
                     );
@@ -999,19 +1063,122 @@ impl ComputerControlService {
                     if tailnet.dispatch_command_to_device(
                         owner_user_id,
                         &target_device_id,
-                        pending,
-                    ) {
+                        pending.clone(),
+                    ) && !requires_user_approval
+                    {
                         self.mark_command_dispatched_via_derp(&command_id);
                     }
                 }
+                if let Some(hub) = self.gateway_hub() {
+                    let _ = hub
+                        .send_to_user_device(
+                            owner_user_id,
+                            &target_device_id,
+                            gpui_telegram_proto::sync::UpdateEvent::ComputerCommandDispatched(
+                                pending.clone(),
+                            ),
+                        )
+                        .await;
+                }
 
-                match tokio::time::timeout(Duration::from_secs(LOCAL_COMMAND_TIMEOUT_SECS), rx)
-                    .await
-                {
+                // Phase 1: Approval wait (only when host approval is required).
+                if requires_user_approval {
+                    let approval_timeout = self.effective_approval_timeout();
+                    let approved_fut = approved_notify.notified();
+                    tokio::pin!(approved_fut);
+                    approved_fut.as_mut().enable();
+                    let already_approved = self
+                        .pending_commands
+                        .lock()
+                        .get(&command_id)
+                        .is_some_and(|e| e.dto.approved);
+                    if !already_approved {
+                        let phase1_outcome: std::result::Result<
+                            Option<RemoteComputerCommandResult>,
+                            &'static str,
+                        > = tokio::select! {
+                            res = &mut rx => match res {
+                                Ok(early_result) => Ok(Some(early_result)),
+                                Err(_) => Err("cancelled"),
+                            },
+                            _ = &mut approved_fut => Ok(None),
+                            _ = tokio::time::sleep(approval_timeout) => Err("approval_timeout"),
+                        };
+                        match phase1_outcome {
+                            Ok(Some(early_result)) => return Ok(early_result),
+                            Ok(None) => {}
+                            Err(kind) => {
+                                self.pending_commands.lock().remove(&command_id);
+                                self.waiters.lock().remove(&command_id);
+                                if let Some(hub) = self.gateway_hub() {
+                                    let _ = hub
+                                        .send_to_user_device(
+                                            owner_user_id,
+                                            &target_device_id,
+                                            gpui_telegram_proto::sync::UpdateEvent::ComputerCommandCancelled {
+                                                command_id: command_id.clone(),
+                                                computer_id: node_rec.dto.node_id.clone(),
+                                            },
+                                        )
+                                        .await;
+                                }
+                                let end_ms = chrono::Utc::now().timestamp_millis();
+                                let _ = self.db.record_computer_audit(
+                                    &command_id,
+                                    owner_user_id,
+                                    &node_rec.dto.node_id,
+                                    &caller_label,
+                                    op_summary(&req.operation),
+                                    false,
+                                    124,
+                                    end_ms,
+                                );
+                                let msg = if kind == "approval_timeout" {
+                                    format!(
+                                        "approval timed out waiting for user on local device `{target_device_id}` after {}s",
+                                        approval_timeout.as_secs()
+                                    )
+                                } else {
+                                    format!(
+                                        "Pending approval cancelled on local device `{target_device_id}`"
+                                    )
+                                };
+                                return Ok(RemoteComputerCommandResult {
+                                    command_id,
+                                    node_id: node_rec.dto.node_id,
+                                    ok: false,
+                                    exit_code: 124,
+                                    stdout: String::new(),
+                                    stderr: msg,
+                                    entries: Vec::new(),
+                                    frame_data_url: None,
+                                    executed_by: target_device_id,
+                                    duration_ms: approval_timeout.as_millis() as u64,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // Phase 2: Execution wait (fresh timer starting AFTER approval or immediately when pre-approved).
+                let exec_timeout = self.local_exec_timeout_for_op(&req.operation);
+                match tokio::time::timeout(exec_timeout, rx).await {
                     Ok(Ok(res)) => Ok(res),
                     _ => {
                         self.pending_commands.lock().remove(&command_id);
                         self.waiters.lock().remove(&command_id);
+                        if let Some(hub) = self.gateway_hub() {
+                            let _ = hub
+                                .send_to_user_device(
+                                    owner_user_id,
+                                    &target_device_id,
+                                    gpui_telegram_proto::sync::UpdateEvent::ComputerCommandCancelled {
+                                        command_id: command_id.clone(),
+                                        computer_id: node_rec.dto.node_id.clone(),
+                                    },
+                                )
+                                .await;
+                        }
                         let end_ms = chrono::Utc::now().timestamp_millis();
                         let _ = self.db.record_computer_audit(
                             &command_id,
@@ -1030,12 +1197,13 @@ impl ComputerControlService {
                             exit_code: 124,
                             stdout: String::new(),
                             stderr: format!(
-                                "Timed out after {LOCAL_COMMAND_TIMEOUT_SECS}s waiting for local device `{target_device_id}`"
+                                "Timed out after {}s executing on local device `{target_device_id}`",
+                                exec_timeout.as_secs()
                             ),
                             entries: Vec::new(),
                             frame_data_url: None,
                             executed_by: target_device_id,
-                            duration_ms: LOCAL_COMMAND_TIMEOUT_SECS * 1000,
+                            duration_ms: exec_timeout.as_millis() as u64,
                         })
                     }
                 }
@@ -1559,10 +1727,14 @@ fn agent_input_to_remote_op(req: &AgentComputerExecInput) -> CoreResult<RemoteCo
                     TelegramError::Validation("Missing command for shell_exec".to_string())
                 })?
                 .to_string();
+            let timeout_ms = req
+                .timeout_ms
+                .unwrap_or(REMOTE_EXEC_TIMEOUT_MS_DEFAULT)
+                .clamp(1_000, REMOTE_EXEC_TIMEOUT_MS_MAX);
             Ok(RemoteComputerOp::ShellExec {
                 command,
                 cwd: req.cwd.clone(),
-                timeout_ms: Some(REMOTE_EXEC_TIMEOUT_MS_DEFAULT),
+                timeout_ms: Some(timeout_ms),
             })
         }
         "read_file" | "read" => {
@@ -3821,15 +3993,14 @@ pub async fn computers_command_approve(
     ) {
         Ok(dto) => {
             if body.approved {
-                if state.tailnet.dispatch_command_to_device(
+                // Push over DERP for any passive listener without setting the 15s HTTP claim lease,
+                // so the desktop host that just clicked Approve can immediately execute the returned
+                // `PendingComputerCommandDto` without colliding against `COMMAND_CLAIM_LEASE_MS`.
+                let _ = state.tailnet.dispatch_command_to_device(
                     auth.user_id.0,
                     &dto.target_device_id,
                     dto.clone(),
-                ) {
-                    state
-                        .computers
-                        .mark_command_dispatched_via_derp(&dto.command_id);
-                }
+                );
             }
             (StatusCode::OK, Json(dto)).into_response()
         }
@@ -5124,6 +5295,201 @@ mod tests {
             ..Default::default()
         });
         assert!(bad_delivery.is_err(), "unknown delivery_mode must fail closed");
+    }
+
+    #[tokio::test]
+    async fn test_two_phase_approval_and_execution_timeout_separation_with_ws_push() {
+        let (state, _media_guard) = make_test_state();
+        let owner_uid: u64 = 9001;
+        let device_id = "mac-two-phase-1";
+        let _token = seed_user_and_token(&state, owner_uid, false, device_id);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let node = state
+            .db
+            .upsert_local_computer_node(
+                owner_uid,
+                &RegisterLocalComputerRequest {
+                    device_id: device_id.to_string(),
+                    display_name: "Mac Studio".to_string(),
+                    ip_address: "192.168.1.50".to_string(),
+                    os_name: "macOS".to_string(),
+                    resolution: "2560x1440".to_string(),
+                },
+                now_ms,
+            )
+            .expect("register local node");
+
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        state.gateway_hub.register_session_with_device(
+            UserId(owner_uid),
+            Some("sess-mac-1".to_string()),
+            Some(device_id.to_string()),
+            ws_tx,
+        );
+
+        // Configure Phase 1 (approval = 800ms) > Phase 2 (exec = 280ms) to prove approval delay
+        // does NOT eat into the execution timer.
+        state.computers.set_timeout_overrides_for_test(
+            Some(Duration::from_millis(800)),
+            Some(Duration::from_millis(280)),
+        );
+
+        let svc = Arc::clone(&state.computers);
+        let node_id = node.node_id.clone();
+        let exec_task = tokio::spawn(async move {
+            svc.execute_remote_command(
+                owner_uid,
+                RemoteComputerCommandRequest {
+                    node_id,
+                    caller_device_id: None,
+                    caller_bot_id: Some(777_000),
+                    caller_label: "Fabushi Bot".to_string(),
+                    operation: RemoteComputerOp::ShellExec {
+                        command: "echo phase2-ok".to_string(),
+                        cwd: None,
+                        timeout_ms: Some(30_000),
+                    },
+                },
+                None,
+            )
+            .await
+        });
+
+        // 1. Desktop receives immediate WS push (`ComputerCommandDispatched`).
+        let pushed_frame = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("ws frame timeout")
+            .expect("ws frame");
+        let cmd_id = match pushed_frame {
+            gpui_telegram_proto::ws::WsServerFrame::Update(
+                gpui_telegram_proto::sync::UpdateEvent::ComputerCommandDispatched(cmd),
+            ) => {
+                assert_eq!(cmd.target_device_id, device_id);
+                assert!(cmd.requires_user_approval);
+                assert!(!cmd.approved);
+                cmd.command_id
+            }
+            other => panic!("expected ComputerCommandDispatched, got {other:?}"),
+        };
+
+        // 2. Sleep 360ms (> exec timeout of 280ms!) before approving — proves Phase 1 is separate.
+        tokio::time::sleep(Duration::from_millis(360)).await;
+        let approved_dto = state
+            .computers
+            .approve_pending_command_by_device(owner_uid, Some(device_id), &cmd_id, true)
+            .expect("approve command");
+        assert!(approved_dto.approved);
+
+        // 3. Sleep 120ms inside fresh Phase 2 (280ms) and complete command.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        state
+            .computers
+            .complete_pending_command_from_device(
+                owner_uid,
+                Some(device_id),
+                &cmd_id,
+                RemoteComputerCommandResult {
+                    command_id: cmd_id.clone(),
+                    node_id: node.node_id.clone(),
+                    ok: true,
+                    exit_code: 0,
+                    stdout: "phase2-ok\n".to_string(),
+                    stderr: String::new(),
+                    entries: Vec::new(),
+                    frame_data_url: None,
+                    executed_by: device_id.to_string(),
+                    duration_ms: 120,
+                },
+            )
+            .expect("complete command");
+
+        let final_res = exec_task.await.expect("join").expect("exec ok");
+        assert!(final_res.ok, "expected ok result, got {:?}", final_res);
+        assert_eq!(final_res.stdout, "phase2-ok\n");
+
+        // 4. Verify Phase 1 approval timeout emits ComputerCommandCancelled and reports clear error.
+        state.computers.set_timeout_overrides_for_test(
+            Some(Duration::from_millis(140)),
+            Some(Duration::from_millis(500)),
+        );
+        let timeout_res = state
+            .computers
+            .execute_remote_command(
+                owner_uid,
+                RemoteComputerCommandRequest {
+                    node_id: node.node_id.clone(),
+                    caller_device_id: None,
+                    caller_bot_id: Some(777_000),
+                    caller_label: "Fabushi Bot".to_string(),
+                    operation: RemoteComputerOp::ShellExec {
+                        command: "echo never-approved".to_string(),
+                        cwd: None,
+                        timeout_ms: Some(30_000),
+                    },
+                },
+                None,
+            )
+            .await
+            .expect("timeout result");
+        assert!(!timeout_res.ok);
+        assert_eq!(timeout_res.exit_code, 124);
+        assert!(
+            timeout_res.stderr.contains("approval timed out"),
+            "unexpected stderr: {}",
+            timeout_res.stderr
+        );
+
+        let mut saw_cancelled = false;
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(200), ws_rx.recv()).await
+        {
+            if let gpui_telegram_proto::ws::WsServerFrame::Update(
+                gpui_telegram_proto::sync::UpdateEvent::ComputerCommandCancelled {
+                    command_id,
+                    ..
+                },
+            ) = frame
+            {
+                if command_id == timeout_res.command_id {
+                    saw_cancelled = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_cancelled, "expected ComputerCommandCancelled over WS");
+    }
+
+    #[test]
+    fn test_shell_exec_timeout_ms_propagation_and_clamp() {
+        let custom = agent_input_to_remote_op(&AgentComputerExecInput {
+            op: "shell_exec".into(),
+            command: Some("sleep 5".into()),
+            timeout_ms: Some(45_000),
+            ..Default::default()
+        })
+        .expect("custom timeout");
+        assert!(matches!(
+            custom,
+            RemoteComputerOp::ShellExec {
+                timeout_ms: Some(45_000),
+                ..
+            }
+        ));
+
+        let clamped = agent_input_to_remote_op(&AgentComputerExecInput {
+            op: "shell_exec".into(),
+            command: Some("sleep 5".into()),
+            timeout_ms: Some(999_999),
+            ..Default::default()
+        })
+        .expect("clamped timeout");
+        assert!(matches!(
+            clamped,
+            RemoteComputerOp::ShellExec {
+                timeout_ms: Some(120_000),
+                ..
+            }
+        ));
     }
 }
 

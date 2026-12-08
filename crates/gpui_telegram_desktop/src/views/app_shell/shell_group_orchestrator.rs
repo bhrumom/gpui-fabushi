@@ -2821,6 +2821,7 @@ impl AppShell {
                                     text: clean_update,
                                     reply_to_msg_id,
                                     client_nonce: Some(comm_nonce),
+                                    ..Default::default()
                                 };
                                 if let Ok(Ok(archived)) = runtime_arch
                                     .spawn({
@@ -3067,6 +3068,7 @@ impl AppShell {
                                                 None
                                             },
                                             client_nonce: Some(nonce),
+                                            ..Default::default()
                                         };
                                         if let Ok(Ok(archived)) = runtime_arch
                                             .spawn({

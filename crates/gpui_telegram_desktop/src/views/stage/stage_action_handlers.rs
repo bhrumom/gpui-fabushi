@@ -846,6 +846,7 @@ impl ConversationStage {
                 self.pending_pin_toggle = Some((msg_id, false));
             }
             TopBarUiAction::ToggleSideChatsPopover => {
+                self.close_execution_popover();
                 self.side_chats_suppress_hover_until = None;
                 if !self.side_chats_popover_open {
                     self.more_menu_open = false;
@@ -884,6 +885,7 @@ impl ConversationStage {
                     self.side_chats_hover_close_gen =
                         self.side_chats_hover_close_gen.wrapping_add(1);
                     if !self.side_chats_popover_open {
+                        self.close_execution_popover();
                         self.more_menu_open = false;
                         self.pinned_popover_open = false;
                         self.model_picker_open = false;
@@ -917,6 +919,7 @@ impl ConversationStage {
                 self.side_chats_hover_close_gen = self.side_chats_hover_close_gen.wrapping_add(1);
             }
             TopBarUiAction::ToggleProfilePopover => {
+                self.close_execution_popover();
                 self.more_menu_open = false;
                 self.pinned_popover_open = false;
                 self.model_picker_open = false;
@@ -936,6 +939,7 @@ impl ConversationStage {
                 );
             }
             TopBarUiAction::ToggleContextUsagePopover => {
+                self.close_execution_popover();
                 self.more_menu_open = false;
                 self.ttl_submenu_open = false;
                 self.pinned_popover_open = false;
@@ -979,6 +983,144 @@ impl ConversationStage {
                 }
             }
         }
+    }
+
+    /// Handles interactive actions from the Session HUD strip and its Execution Location popover,
+    /// including dual hover-preview + click-pin popover lifecycle with grace auto-close.
+    pub fn handle_session_hud_action(
+        &mut self,
+        action: crate::views::stage::session_hud::SessionHudAction,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views::stage::session_hud::SessionHudAction;
+        match action {
+            SessionHudAction::CycleAgentMode => {
+                self.cycle_hud_agent_mode(false);
+                self.pending_hud_action = Some(action);
+            }
+            SessionHudAction::OpenModelPicker => {
+                self.close_execution_popover();
+                self.model_picker_open = !self.model_picker_open;
+                self.pending_hud_action = Some(action);
+            }
+            SessionHudAction::OpenContextPopover => {
+                self.close_execution_popover();
+                self.context_popover_open = !self.context_popover_open;
+                self.pending_hud_action = Some(action);
+            }
+            SessionHudAction::ToggleExecutionPopover => {
+                self.execution_popover_suppress_hover_until = None;
+                if !self.execution_popover_open {
+                    self.more_menu_open = false;
+                    self.pinned_popover_open = false;
+                    self.model_picker_open = false;
+                    self.context_popover_open = false;
+                    self.profile_popover_open = false;
+                    self.close_side_chats_popover();
+                    self.execution_popover_open = true;
+                    self.execution_popover_pinned = true;
+                    self.execution_popover_hover_close_gen =
+                        self.execution_popover_hover_close_gen.wrapping_add(1);
+                } else if !self.execution_popover_pinned {
+                    // Hover-opened right before click: pin open instead of immediately closing.
+                    self.execution_popover_pinned = true;
+                    self.execution_popover_hover_close_gen =
+                        self.execution_popover_hover_close_gen.wrapping_add(1);
+                } else {
+                    self.dismiss_execution_popover();
+                }
+            }
+            SessionHudAction::HoverExecutionBadge(hovered) => {
+                if hovered {
+                    if self.profile_popover_open || self.model_picker_open || self.context_popover_open
+                    {
+                        return;
+                    }
+                    if self
+                        .execution_popover_suppress_hover_until
+                        .is_some_and(|until| Instant::now() < until)
+                    {
+                        return;
+                    }
+                    self.execution_badge_hovered = true;
+                    self.execution_popover_hover_close_gen =
+                        self.execution_popover_hover_close_gen.wrapping_add(1);
+                    if !self.execution_popover_open {
+                        self.more_menu_open = false;
+                        self.pinned_popover_open = false;
+                        self.close_side_chats_popover();
+                        self.execution_popover_open = true;
+                        self.execution_popover_pinned = false;
+                    }
+                } else {
+                    self.execution_badge_hovered = false;
+                    self.execution_popover_hover_close_gen =
+                        self.execution_popover_hover_close_gen.wrapping_add(1);
+                    if self.should_schedule_execution_hover_close() {
+                        let close_gen = self.execution_popover_hover_close_gen;
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            app.background_executor()
+                                .timer(Duration::from_millis(K_SIDE_CHATS_HOVER_GRACE_MS))
+                                .await;
+                            let _ = weak.update(app, |this, cx| {
+                                if this.execution_popover_hover_close_gen == close_gen
+                                    && this.should_schedule_execution_hover_close()
+                                {
+                                    this.close_execution_popover();
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
+            }
+            SessionHudAction::HoverExecutionPopover(hovered) => {
+                self.execution_popover_hovered = hovered;
+                self.execution_popover_hover_close_gen =
+                    self.execution_popover_hover_close_gen.wrapping_add(1);
+                if !hovered && self.should_schedule_execution_hover_close() {
+                    let close_gen = self.execution_popover_hover_close_gen;
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        app.background_executor()
+                            .timer(Duration::from_millis(K_SIDE_CHATS_HOVER_GRACE_MS))
+                            .await;
+                        let _ = weak.update(app, |this, cx| {
+                            if this.execution_popover_hover_close_gen == close_gen
+                                && this.should_schedule_execution_hover_close()
+                            {
+                                this.close_execution_popover();
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            SessionHudAction::DismissExecutionPopover => {
+                self.dismiss_execution_popover();
+            }
+            SessionHudAction::CopyExecutionWorkspace(path) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(path));
+                let msg = crate::i18n::tr_str(
+                    &self.lang_id,
+                    "已复制工作区路径",
+                    "Workspace path copied",
+                )
+                .to_string();
+                self.show_toast_banner(msg, cx);
+            }
+            SessionHudAction::SetBotExecutionMode { .. }
+            | SessionHudAction::OpenExecutionWorkspace(_)
+            | SessionHudAction::OpenAiProvidersSettings => {
+                self.dismiss_execution_popover();
+                self.pending_hud_action = Some(action);
+            }
+            other => {
+                self.pending_hud_action = Some(other);
+            }
+        }
+        cx.notify();
     }
 
     pub fn handle_topbar_action(&mut self, action: TopBarUiAction, cx: &mut Context<Self>) {

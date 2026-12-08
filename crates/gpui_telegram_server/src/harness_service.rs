@@ -504,12 +504,46 @@ impl FabushiHarnessService {
         added
     }
 
-    /// Returns the isolated per-user workspace root directory under `bootstrap.workspace_root`.
+    /// Returns the isolated per-user workspace root directory under `fabushi_agents/users/<user_id>/core/workspace`
+    /// (falling back to `<bootstrap.workspace_root>/users/<user_id>/core/workspace` in ephemeral mode).
     pub fn user_workspace_root(&self, user_id: UserId) -> PathBuf {
-        self.bootstrap
-            .workspace_root
-            .join("users")
-            .join(format!("u_{}", user_id.0))
+        if let Some(ref agents_users) = self.bootstrap.agent_users_root {
+            agents_users
+                .join(user_id.0.to_string())
+                .join("core")
+                .join("workspace")
+        } else {
+            self.bootstrap
+                .workspace_root
+                .join("users")
+                .join(user_id.0.to_string())
+                .join("core")
+                .join("workspace")
+        }
+    }
+
+    fn sync_host_bridges_to_user_agent(&self, engine: &gpui_telegram_agent::hermes::HermesEngine) {
+        let core = self.fabushi_bots.core_engine();
+        if engine.platform_im_bridge().is_none() {
+            if let Some(bridge) = core.platform_im_bridge() {
+                engine.set_platform_im_bridge(bridge);
+            }
+        }
+        if engine.group_workspace_bridge().is_none() {
+            if let Some(ws) = core.group_workspace_bridge() {
+                engine.set_group_workspace_bridge(ws);
+            }
+        }
+        if engine.teammate_handler().is_none() {
+            if let Some(handler) = core.teammate_handler() {
+                engine.set_teammate_handler(handler);
+            }
+        }
+        if engine.miniapp_studio_bridge().is_none() {
+            if let Some(bridge) = self.fabushi_bots.miniapp_studio_bridge() {
+                engine.set_miniapp_studio_bridge(bridge);
+            }
+        }
     }
 
     /// Returns a strictly account-isolated core agent instance for `user_id`, failing cleanly with
@@ -525,6 +559,7 @@ impl FabushiHarnessService {
     ) -> Result<Arc<gpui_telegram_agent::hermes::HermesEngine>, Response> {
         const MAX_CACHED_USER_AGENTS: usize = 256;
         if let Some(existing) = self.user_agents.read().get(&user_id.0) {
+            self.sync_host_bridges_to_user_agent(existing);
             return Ok(Arc::clone(existing));
         }
 
@@ -541,7 +576,15 @@ impl FabushiHarnessService {
         })?;
         let data_dir = match self.bootstrap.agent_users_root.as_ref() {
             Some(root) => {
-                let dir = root.join(format!("user_{}", user_id.0)).join("core");
+                let canonical_dir = root.join(user_id.0.to_string()).join("core");
+                let legacy_dir = root.join(format!("user_{}", user_id.0)).join("core");
+                let dir = if !canonical_dir.join("hermes_state.db").exists()
+                    && legacy_dir.join("hermes_state.db").exists()
+                {
+                    legacy_dir
+                } else {
+                    canonical_dir
+                };
                 std::fs::create_dir_all(&dir).map_err(|e| {
                     crate::routes::err_resp(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -578,6 +621,7 @@ impl FabushiHarnessService {
         engine.set_workflow_service(Arc::clone(&self.workflow_service));
         engine.set_permission_dock(permission_dock);
         engine.set_shared_mcp_registry(mcp_registry);
+        self.sync_host_bridges_to_user_agent(&engine);
         if let Some(ws) = self.user_workspaces.read().get(&user_id.0).cloned() {
             engine.set_feed_service(Arc::clone(&ws.feed));
             if !ws.feed.has_driver() {

@@ -24,8 +24,9 @@ use fabushi_harness::miniapp::{
 };
 use gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
 use gpui_telegram_agent::hermes::toolsets::{BoxFuture, PlatformImBridge, PlatformImCaller};
+use gpui_telegram_client::TelegramClient;
 use gpui_telegram_proto::miniapp_contracts::{
-    MiniAppApprovalPolicy as ProtoApprovalPolicy,
+    MiniAppActionRequest, MiniAppApprovalPolicy as ProtoApprovalPolicy,
     MiniAppCapabilityManifest as ProtoCapabilityManifest,
     MiniAppExecutionSurface as ProtoExecutionSurface, MiniAppEntry,
     MiniAppResourceSpec as ProtoResourceSpec, MiniAppRoutingPolicy as ProtoRoutingPolicy,
@@ -864,11 +865,150 @@ pub(crate) fn strip_webmcp_routing_meta_keys(val: &mut Value) {
 /// PiP `BotAttachWebView` without requiring server-side bot execution.
 pub struct LocalDesktopMiniAppBridge {
     state: Arc<SyncRwLock<LocalMiniAppBridgeState>>,
+    client: Option<Arc<TelegramClient>>,
+    active_takeovers: Arc<SyncRwLock<HashMap<String, Arc<tokio::sync::Notify>>>>,
+}
+
+struct LocalTakeoverScopeGuard {
+    active_takeovers: Arc<SyncRwLock<HashMap<String, Arc<tokio::sync::Notify>>>>,
+    key: String,
+}
+
+impl Drop for LocalTakeoverScopeGuard {
+    fn drop(&mut self) {
+        if let Some(notify) = self.active_takeovers.write().remove(&self.key) {
+            notify.notify_waiters();
+        }
+    }
 }
 
 impl LocalDesktopMiniAppBridge {
     pub fn new_shared(state: Arc<SyncRwLock<LocalMiniAppBridgeState>>) -> Self {
-        Self { state }
+        Self {
+            state,
+            client: None,
+            active_takeovers: Arc::new(SyncRwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_client(mut self, client: Arc<TelegramClient>) -> Self {
+        self.client = Some(client);
+        self
+    }
+
+    /// Marks manual user takeover active for `(bot_username, short_name)` so concurrent or
+    /// follow-up local WebMCP calls pause cleanly until takeover ends.
+    pub fn mark_takeover_active(&self, bot_username: &str, short_name: &str) {
+        let key = miniapp_cache_key(bot_username, short_name);
+        if key.trim().is_empty() || key == "/" {
+            return;
+        }
+        self.active_takeovers
+            .write()
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()));
+    }
+
+    /// Clears active manual user takeover for `(bot_username, short_name)` and wakes any paused
+    /// local WebMCP callers.
+    pub fn mark_takeover_finished(&self, bot_username: &str, short_name: &str) {
+        let key = miniapp_cache_key(bot_username, short_name);
+        if let Some(notify) = self.active_takeovers.write().remove(&key) {
+            notify.notify_waiters();
+        }
+    }
+
+    /// Pauses local WebMCP dispatch while the user holds manual takeover on this Mini App.
+    pub async fn wait_if_user_taking_over(
+        &self,
+        bot_username: &str,
+        short_name: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let key = miniapp_cache_key(bot_username, short_name);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notify_opt = self.active_takeovers.read().get(&key).cloned();
+            let Some(notify) = notify_opt else {
+                return Ok(());
+            };
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            // Re-check under read lock after eagerly registering the waiter to prevent lost wakeups.
+            if !self.active_takeovers.read().contains_key(&key) {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "小程序「{bot_username}/{short_name}」正由用户手动接管中，等待接管结束超时（{}秒）",
+                    timeout.as_secs()
+                ));
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return Err(format!(
+                    "小程序「{bot_username}/{short_name}」正由用户手动接管中，等待接管结束超时（{}秒）",
+                    timeout.as_secs()
+                ));
+            }
+        }
+    }
+
+    async fn try_server_action_fallback(
+        &self,
+        app: &MiniAppEntry,
+        action_type: &str,
+        widget_id: Option<String>,
+        value: Option<Value>,
+        data: Option<String>,
+        query_id: Option<String>,
+        chat_id: Option<i64>,
+    ) -> Result<Value, String> {
+        let client = self.client.as_ref().ok_or_else(|| {
+            "Desktop HTTP MiniApp action client is not attached for server_action fallback"
+                .to_string()
+        })?;
+        let (epoch, token) = client.snapshot_pinned_session().map_err(|e| {
+            format!("Sign in required for server_action fallback on '{}': {e}", app.title)
+        })?;
+        let req = MiniAppActionRequest {
+            action_type: action_type.to_string(),
+            query_id,
+            widget_id,
+            value,
+            data,
+            prompt: None,
+            chat_id,
+        };
+        let resp = client
+            .send_mini_app_action_with_token(
+                &token,
+                epoch,
+                app.bot_username.trim().trim_start_matches('@'),
+                app.short_name.trim(),
+                &req,
+            )
+            .await
+            .map_err(|e| format!("MiniApp server action '{action_type}' failed: {e}"))?;
+        Ok(json!({
+            "success": resp.ok,
+            "mode": "server_action",
+            "execution_surface": "server_action",
+            "app_id": app.app_id,
+            "bot_username": app.bot_username,
+            "short_name": app.short_name,
+            "app_title": app.title,
+            "action_type": action_type,
+            "registered_web_url": app.web_url,
+            "state": resp.state_json,
+            "toast": resp.toast,
+            "ai_reply": resp.ai_reply,
+            "companion_bot_message": resp.companion_bot_message,
+            "companion_chat_id": resp.companion_chat_id,
+            "close_app": resp.close_app,
+            "takeover_triggered": false,
+        }))
     }
 
     fn is_verified_flagship_entry(
@@ -1668,6 +1808,8 @@ impl LocalDesktopMiniAppBridge {
         &self,
         cmd: MiniAppWebMcpCommand,
     ) -> Result<MiniAppWebMcpResponse, String> {
+        self.wait_if_user_taking_over(&cmd.bot_username, &cmd.short_name, LOCAL_TAKEOVER_WAIT_TIMEOUT)
+            .await?;
         let tx = self
             .state
             .read()
@@ -2088,8 +2230,55 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                     }
 
                     // Tier 2 Fallback: release any staged OS file handles immediately, enforce
-                    // browser upload bounds, and dispatch over live WebMCP WebView.
+                    // browser upload bounds, and dispatch over live WebMCP WebView (or HTTP
+                    // server_action fallback for ServerAction / Hybrid / unavailable WebView).
                     drop(staged_files);
+                    let declared_tool_spec = app
+                        .capability_manifest
+                        .as_ref()
+                        .and_then(|m| {
+                            m.tools
+                                .iter()
+                                .find(|t| t.name.eq_ignore_ascii_case(tool))
+                        });
+                    let declared_surface = declared_tool_spec.map(|t| t.execution_surface);
+                    let has_server_action_url = app
+                        .capability_manifest
+                        .as_ref()
+                        .and_then(|m| m.server_action_url.as_deref())
+                        .is_some_and(|u| !u.trim().is_empty())
+                        || declared_tool_spec
+                            .and_then(|t| t.server_action_path.as_deref())
+                            .is_some_and(|p| !p.trim().is_empty());
+
+                    if declared_surface == Some(ProtoExecutionSurface::ServerAction)
+                        && !Self::tool_explicitly_requires_ui(&app, tool, &tool_args, args)
+                        && self.client.is_some()
+                    {
+                        if let Ok(val) = self
+                            .try_server_action_fallback(
+                                &app,
+                                tool,
+                                tool_args
+                                    .get("widget_id")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string),
+                                Some(tool_args.clone()),
+                                tool_args
+                                    .get("data")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string),
+                                args.get("query_id")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string),
+                                caller.chat_id,
+                            )
+                            .await
+                        {
+                            return Ok(val);
+                        }
+                    }
+
                     Self::enforce_tier2_file_size_limit(&tool_args)?;
                     let mut tier2_args = strip_oversized_inline_content(
                         &tool_args,
@@ -2113,7 +2302,80 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         status_message: status_msg,
                         resource_uri: None,
                     };
-                    let resp = self.dispatch_webmcp(cmd).await?;
+                    let dispatch_res = self.dispatch_webmcp(cmd).await;
+                    let allow_http_fallback = self.client.is_some()
+                        && (has_server_action_url
+                            || matches!(
+                                declared_surface,
+                                Some(ProtoExecutionSurface::ServerAction | ProtoExecutionSurface::Hybrid)
+                            ));
+                    let resp = match dispatch_res {
+                        Ok(r) if !r.ok => {
+                            let is_webview_unavailable = r
+                                .result
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s == "desktop_webview_unavailable")
+                                || r.error
+                                    .as_deref()
+                                    .is_some_and(|e| e.contains("desktop_webview_unavailable"));
+                            if self.client.is_some()
+                                && (is_webview_unavailable || allow_http_fallback)
+                            {
+                                if let Ok(val) = self
+                                    .try_server_action_fallback(
+                                        &app,
+                                        tool,
+                                        tool_args
+                                            .get("widget_id")
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string),
+                                        Some(tool_args.clone()),
+                                        tool_args
+                                            .get("data")
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string),
+                                        args.get("query_id")
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string),
+                                        caller.chat_id,
+                                    )
+                                    .await
+                                {
+                                    return Ok(val);
+                                }
+                            }
+                            r
+                        }
+                        Ok(r) => r,
+                        Err(err) => {
+                            if allow_http_fallback {
+                                if let Ok(val) = self
+                                    .try_server_action_fallback(
+                                        &app,
+                                        tool,
+                                        tool_args
+                                            .get("widget_id")
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string),
+                                        Some(tool_args.clone()),
+                                        tool_args
+                                            .get("data")
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string),
+                                        args.get("query_id")
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string),
+                                        caller.chat_id,
+                                    )
+                                    .await
+                                {
+                                    return Ok(val);
+                                }
+                            }
+                            return Err(err);
+                        }
+                    };
                     let page_error = extract_webmcp_page_error(resp.state_summary.as_ref());
                     if !resp.ok {
                         let mut err_msg = resp
@@ -2160,6 +2422,102 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         }
                     }
                     Ok(payload)
+                }
+                "invoke_miniapp_action" => {
+                    let action_type = args
+                        .get("action_type")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "'action_type' is required".to_string())?;
+                    let app = self.resolve_target_miniapp(args, &caller)?;
+                    let widget_id = args
+                        .get("widget_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let value = args.get("value").filter(|v| !v.is_null()).cloned();
+                    let data = args
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let query_id = args
+                        .get("query_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let target_chat = args
+                        .get("chat_id")
+                        .and_then(Value::as_i64)
+                        .or(caller.chat_id)
+                        .filter(|&id| id > 0);
+
+                    if self.client.is_some() {
+                        match self
+                            .try_server_action_fallback(
+                                &app,
+                                action_type,
+                                widget_id.clone(),
+                                value.clone(),
+                                data.clone(),
+                                query_id,
+                                target_chat,
+                            )
+                            .await
+                        {
+                            Ok(val) => return Ok(val),
+                            Err(http_err) => {
+                                // Fall back to live WebView WebMCP if HTTP action failed and channel exists.
+                                if self.state.read().webmcp_tx.is_none() {
+                                    return Err(http_err);
+                                }
+                            }
+                        }
+                    }
+
+                    let mut call_args = serde_json::Map::new();
+                    if let Some(wid) = widget_id {
+                        call_args.insert("widget_id".to_string(), json!(wid));
+                    }
+                    if let Some(v) = value {
+                        call_args.insert("value".to_string(), v);
+                    }
+                    if let Some(d) = data {
+                        call_args.insert("data".to_string(), json!(d));
+                    }
+                    let cmd = MiniAppWebMcpCommand {
+                        request_id: format!("local_action_{}", Uuid::new_v4().simple()),
+                        app_id: (!app.app_id.trim().is_empty()).then(|| app.app_id.clone()),
+                        bot_username: app.bot_username.clone(),
+                        short_name: app.short_name.clone(),
+                        chat_id: target_chat.unwrap_or(0),
+                        bot_user_id: app.bot_user_id,
+                        app_title: app.title.clone(),
+                        operation: "call_tool".to_string(),
+                        tool_name: Some(action_type.to_string()),
+                        arguments: Value::Object(call_args),
+                        status_message: Some(format!("正在执行 {} 动作: {action_type}", app.title)),
+                        resource_uri: None,
+                    };
+                    let resp = self.dispatch_webmcp(cmd).await?;
+                    if !resp.ok {
+                        return Err(resp.error.unwrap_or_else(|| {
+                            format!("MiniApp action '{action_type}' failed")
+                        }));
+                    }
+                    Ok(json!({
+                        "success": true,
+                        "mode": "live_webmcp",
+                        "execution_surface": "web_mcp",
+                        "app_id": app.app_id,
+                        "bot_username": app.bot_username,
+                        "short_name": app.short_name,
+                        "action_type": action_type,
+                        "result": resp.result,
+                        "state": resp.state_summary,
+                    }))
                 }
                 "webmcp_read_resource" => {
                     let uri = args
@@ -2290,6 +2648,11 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         status_message: Some(reason.to_string()),
                         resource_uri: None,
                     };
+                    self.mark_takeover_active(&app.bot_username, &app.short_name);
+                    let _takeover_guard = LocalTakeoverScopeGuard {
+                        active_takeovers: Arc::clone(&self.active_takeovers),
+                        key: miniapp_cache_key(&app.bot_username, &app.short_name),
+                    };
                     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
                     tx.send((cmd, resp_tx))
                         .map_err(|_| "Desktop Mini App takeover channel closed".to_string())?;
@@ -2304,6 +2667,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         .map_err(|_| {
                             format!("用户关闭了「{}」接管窗口。", app.title)
                         })?;
+                    drop(_takeover_guard);
                     let (fapp_app_id, runtime_mode) =
                         self.resolve_runtime_meta(&app, caller_chat_id);
                     Ok(json!({
@@ -2354,6 +2718,7 @@ impl CompositeDesktopPlatformImBridge {
         matches!(
             tool_name,
             "launch_miniapp"
+                | "invoke_miniapp_action"
                 | "webmcp_list_miniapps"
                 | "webmcp_discover"
                 | "webmcp_call_tool"
@@ -3745,7 +4110,8 @@ mod tests {
             assert_eq!(res["fapp_app_id"], "com.fabushi.global-dharma");
             assert_eq!(res["observed_origin"], "fabushi-app://com.fabushi.global-dharma");
             assert_eq!(res["iframe_origin"], "fabushi-app://com.fabushi.global-dharma");
-            assert_eq!(res["result"]["dispatched"], true);
+            assert_eq!(res["result"]["staged"], true);
+            assert_eq!(res["result"]["dispatched"], false);
             assert_eq!(res["result"]["fileName"], "dharma_5mb.txt");
             assert_eq!(res["result"]["fileSizeBytes"], expected_size);
 
@@ -5030,6 +5396,63 @@ mod tests {
                 ),
                 (false, false, true)
             );
+        });
+    }
+
+    #[test]
+    fn test_composite_routes_invoke_miniapp_action_to_miniapp_bridge() {
+        assert!(CompositeDesktopPlatformImBridge::is_miniapp_webmcp_tool(
+            "invoke_miniapp_action"
+        ));
+        assert!(CompositeDesktopPlatformImBridge::is_miniapp_webmcp_tool(
+            "webmcp_call_tool"
+        ));
+        assert!(!CompositeDesktopPlatformImBridge::is_miniapp_webmcp_tool(
+            "edit_message"
+        ));
+    }
+
+    #[test]
+    fn test_local_miniapp_bridge_wait_if_user_taking_over_pauses_and_resumes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let state = Arc::new(SyncRwLock::new(LocalMiniAppBridgeState::default()));
+            let bridge = Arc::new(LocalDesktopMiniAppBridge::new_shared(state));
+
+            // Immediately returns Ok when no takeover is active.
+            bridge
+                .wait_if_user_taking_over("fabushi_bot", "fabushi", Duration::from_millis(50))
+                .await
+                .expect("should not block without active takeover");
+
+            // While takeover is active, wait pauses until mark_takeover_finished fires.
+            bridge.mark_takeover_active("fabushi_bot", "fabushi");
+            let bridge_bg = Arc::clone(&bridge);
+            let waiter = tokio::spawn(async move {
+                bridge_bg
+                    .wait_if_user_taking_over("fabushi_bot", "fabushi", Duration::from_secs(2))
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(!waiter.is_finished(), "waiter should pause while takeover is active");
+            bridge.mark_takeover_finished("fabushi_bot", "fabushi");
+            waiter
+                .await
+                .expect("join")
+                .expect("waiter should resume once takeover finishes");
+
+            // Times out cleanly with clear error when takeover does not end in time.
+            bridge.mark_takeover_active("fabushi_bot", "fabushi");
+            let err = bridge
+                .wait_if_user_taking_over("fabushi_bot", "fabushi", Duration::from_millis(25))
+                .await
+                .expect_err("must time out while takeover remains active");
+            assert!(err.contains("手动接管中"), "unexpected timeout message: {err}");
+            bridge.mark_takeover_finished("fabushi_bot", "fabushi");
         });
     }
 }

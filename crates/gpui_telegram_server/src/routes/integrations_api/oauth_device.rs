@@ -537,6 +537,18 @@ async fn persist_device_token(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("{} ({})", extra.integration_id, extra.method_id));
 
+    if crate::routes::magpie_api::is_server_multi_tenant_cloud_host(&state.config.host)
+        && crate::routes::magpie_api::is_personal_chatgpt_oauth_integration(
+            &extra.integration_id,
+            &extra.method_id,
+        )
+        && !crate::routes::magpie_api::metadata_has_cloud_oauth_opt_in(&metadata)
+    {
+        return Err(
+            "cloud_oauth_sync_disabled: Personal ChatGPT / Codex OAuth stays local-only unless explicitly opted in".to_string(),
+        );
+    }
+
     let summary = insert_credential(
         &state.db,
         &key,

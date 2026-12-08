@@ -120,6 +120,18 @@ impl PriorityApiTransport {
         accept: &'static str,
         json_body: Option<Value>,
     ) -> Result<(u16, String), ApiWireError> {
+        self.execute_text_with_headers(http, spec, accept, json_body, &[])
+            .await
+    }
+
+    pub(crate) async fn execute_text_with_headers(
+        &self,
+        http: &HttpClient,
+        spec: RoutedRequestSpec<'_>,
+        accept: &'static str,
+        json_body: Option<Value>,
+        extra_headers: &[(&'static str, &'static str)],
+    ) -> Result<(u16, String), ApiWireError> {
         let client = self.resolve_client(http.proxy())?;
         let url = http.endpoint_url(spec.path);
         let device_id = http.device_id();
@@ -133,6 +145,7 @@ impl PriorityApiTransport {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let headers_owned: Vec<(&'static str, &'static str)> = extra_headers.to_vec();
         let dispatcher = self.dispatcher.clone();
         let (lane, method) = (spec.lane, spec.method);
 
@@ -148,6 +161,9 @@ impl PriorityApiTransport {
                 }
                 if let Some(ref org) = org_id {
                     req = req.header(HEADER_OPENCODE_ORG_ID, org);
+                }
+                for (hk, hv) in &headers_owned {
+                    req = req.header(*hk, *hv);
                 }
                 if let Some(ref val) = json_body {
                     req = req.json(val);
@@ -214,6 +230,19 @@ impl PriorityApiTransport {
         spec: RoutedRequestSpec<'_>,
         body: Option<&B>,
     ) -> Result<R, ApiWireError> {
+        self.execute_json_with_headers(http, spec, body, &[]).await
+    }
+
+    pub(crate) async fn execute_json_with_headers<
+        B: Serialize + ?Sized,
+        R: DeserializeOwned + Send + 'static,
+    >(
+        &self,
+        http: &HttpClient,
+        spec: RoutedRequestSpec<'_>,
+        body: Option<&B>,
+        extra_headers: &[(&'static str, &'static str)],
+    ) -> Result<R, ApiWireError> {
         let json_body = match body {
             Some(b) => Some(serde_json::to_value(b).map_err(|e| {
                 ApiWireError::new(
@@ -228,7 +257,7 @@ impl PriorityApiTransport {
             None => None,
         };
         let (status, text) = self
-            .execute_text(http, spec, "application/json", json_body)
+            .execute_text_with_headers(http, spec, "application/json", json_body, extra_headers)
             .await?;
         serde_json::from_str(&text).map_err(|e| {
             ApiWireError::new(
@@ -772,12 +801,16 @@ pub struct ImportCredentialsResponse {
     pub credentials: Vec<CredentialSummaryDto>,
 }
 
+/// Explicit opt-in header sent ONLY when the user enabled `allow_cloud_oauth_sync` in Settings.
+pub const HEADER_ALLOW_CLOUD_OAUTH_SYNC: &str = "X-Fabushi-Allow-Cloud-OAuth-Sync";
+
 /// Typed async client for all 20 OC-M3 Integrations & Credentials endpoints (`OC-F19`).
 #[derive(Clone)]
 pub struct IntegrationsClient {
     http: HttpClient,
     token: Option<String>,
     use_v2_aliases: bool,
+    allow_cloud_oauth_sync: bool,
     transport: PriorityApiTransport,
 }
 
@@ -787,6 +820,7 @@ impl fmt::Debug for IntegrationsClient {
             .field("base_url", &self.http.base_url)
             .field("has_token", &self.token.is_some())
             .field("use_v2_aliases", &self.use_v2_aliases)
+            .field("allow_cloud_oauth_sync", &self.allow_cloud_oauth_sync)
             .field("dispatcher", self.transport.dispatcher())
             .finish()
     }
@@ -798,6 +832,7 @@ impl IntegrationsClient {
             http,
             token: None,
             use_v2_aliases: false,
+            allow_cloud_oauth_sync: false,
             transport: PriorityApiTransport::new(
                 Duration::from_secs(DEFAULT_API_TIMEOUT_SECS),
                 PriorityLaneDispatcher::default(),
@@ -813,6 +848,10 @@ impl IntegrationsClient {
 
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
+        self
+    }
+    pub fn with_cloud_oauth_sync(mut self, allow: bool) -> Self {
+        self.allow_cloud_oauth_sync = allow;
         self
     }
     pub fn with_dispatcher(mut self, dispatcher: PriorityLaneDispatcher) -> Self {
@@ -835,6 +874,9 @@ impl IntegrationsClient {
     }
     pub fn use_v2_aliases(&self) -> bool {
         self.use_v2_aliases
+    }
+    pub fn allow_cloud_oauth_sync(&self) -> bool {
+        self.allow_cloud_oauth_sync
     }
     pub fn dispatcher(&self) -> &PriorityLaneDispatcher {
         self.transport.dispatcher()
@@ -871,6 +913,18 @@ impl IntegrationsClient {
         path: &str,
         body: Option<&B>,
     ) -> Result<R, IntegrationsClientError> {
+        self.send_json_with_headers(lane, method, path, body, &[])
+            .await
+    }
+
+    async fn send_json_with_headers<B: Serialize + ?Sized, R: DeserializeOwned + Send + 'static>(
+        &self,
+        lane: WriteLane,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        extra_headers: &[(&'static str, &'static str)],
+    ) -> Result<R, IntegrationsClientError> {
         let spec = RoutedRequestSpec {
             lane,
             method,
@@ -878,7 +932,9 @@ impl IntegrationsClient {
             token: self.token.as_deref(),
             workspace_id: None,
         };
-        self.transport.execute_json(&self.http, spec, body).await
+        self.transport
+            .execute_json_with_headers(&self.http, spec, body, extra_headers)
+            .await
     }
 
     pub async fn list_integrations(
@@ -959,11 +1015,17 @@ impl IntegrationsClient {
             self.integrations_prefix(),
             percent_encode_rfc3986(id)
         );
-        self.send_json(
+        let extra_headers: &[(&'static str, &'static str)] = if self.allow_cloud_oauth_sync {
+            &[(HEADER_ALLOW_CLOUD_OAUTH_SYNC, "1")]
+        } else {
+            &[]
+        };
+        self.send_json_with_headers(
             WriteLane::Session(format!("integrations:start_oauth:{id}")),
             Method::POST,
             &path,
             Some(req),
+            extra_headers,
         )
         .await
     }

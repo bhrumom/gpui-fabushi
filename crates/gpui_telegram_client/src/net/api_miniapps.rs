@@ -11,8 +11,8 @@ use gpui_telegram_proto::miniapp_contracts::{
     MiniAppActionResponse, MiniAppCapabilityManifest, MiniAppEntry, MiniAppLaunchContext,
     MiniAppLaunchMode, MiniAppResourceSpec, NaturalLanguageCreateRequest,
     NaturalLanguageCreateResponse, PatchFabushiBotRequest, PeerBotActionResult,
-    ValidateInitDataRequest, ValidateInitDataResponse, WebMcpToolDescriptor,
-    sanitize_webapp_custom_url,
+    PublicBotRuntimeBundleDto, ValidateInitDataRequest, ValidateInitDataResponse,
+    WebMcpToolDescriptor, sanitize_webapp_custom_url,
 };
 use hmac::{Hmac, Mac};
 use reqwest::Method;
@@ -322,6 +322,16 @@ impl HttpClient {
         bot_id: u64,
     ) -> Result<FabushiBotSummaryDto, HttpClientError> {
         let path = format!("/api/v1/fabushi-bots/{bot_id}");
+        self.request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    pub async fn get_fabushi_bot_public_runtime_bundle(
+        &self,
+        token: &str,
+        bot_id: u64,
+    ) -> Result<PublicBotRuntimeBundleDto, HttpClientError> {
+        let path = format!("/api/v1/fabushi-bots/{bot_id}/public-runtime-bundle");
         self.request_json(Method::GET, &path, Some(token), None::<&()>)
             .await
     }
@@ -774,6 +784,21 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.get_fabushi_bot_with_token(&token, expected_epoch, bot_id)
+                .await
+        }
+    }
+
+    pub fn get_fabushi_bot_public_runtime_bundle(
+        &self,
+        bot_id: u64,
+    ) -> impl std::future::Future<
+        Output = std::result::Result<PublicBotRuntimeBundleDto, HttpClientError>,
+    > + Send
+    + '_ {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.get_fabushi_bot_public_runtime_bundle_with_token(&token, expected_epoch, bot_id)
                 .await
         }
     }
@@ -1302,6 +1327,18 @@ impl TelegramClient {
     ) -> std::result::Result<FabushiBotSummaryDto, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
         self.http_client.get_fabushi_bot(token, bot_id).await
+    }
+
+    pub async fn get_fabushi_bot_public_runtime_bundle_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        bot_id: u64,
+    ) -> std::result::Result<PublicBotRuntimeBundleDto, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client
+            .get_fabushi_bot_public_runtime_bundle(token, bot_id)
+            .await
     }
 
     pub async fn create_fabushi_bot_with_token(

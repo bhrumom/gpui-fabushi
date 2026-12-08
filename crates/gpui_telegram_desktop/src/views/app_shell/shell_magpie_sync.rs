@@ -14,14 +14,14 @@ use gpui_telegram_client::net::hermes_client::{
 use crate::i18n::tr_str;
 use crate::views::app_shell::local_subscription_bridge::{
     ActiveProviderReauth, LocalSubscriptionHealth,
-    activate_subscription_with_local_fallback_pinned, allocate_isolated_account_slot,
+    activate_subscription_with_local_fallback_pinned_with_policy, allocate_isolated_account_slot,
     apply_local_subscription_health_to_fabushi_for_user,
     apply_preferred_provider_to_fabushi_for_user, discover_all_local_subscriptions_in_home,
     discover_local_subscriptions_for_server, enrich_items_with_live_catalog,
     fetch_live_models_catalog_pinned, fetch_models_for_subscription_live_pinned,
     hydrate_local_subscriptions_into_fabushi_for_user, isolated_slot_dir_for_account_id,
     refresh_and_activate_provider_or_subscription_pinned,
-    refresh_legacy_provider_token_once_pinned, remove_isolated_account_slot,
+    refresh_legacy_provider_token_once_pinned_with_policy, remove_isolated_account_slot,
     resolve_local_home_dir, sync_local_subscriptions_to_server_pinned,
     verify_discovered_subscriptions,
 };
@@ -89,17 +89,41 @@ fn is_canonical_integration_provider_id(pid: &str) -> bool {
     ) || lower.starts_with("wellknown_")
 }
 
+fn is_personal_chatgpt_oauth_provider_id(pid: &str) -> bool {
+    let lower = pid.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "chatgpt" | "openai")
+}
+
 /// Strips legacy cloud-synced OAuth subscriptions from `MagpieStateDto` so stale credentials from
 /// other machines never leak into desktop state, while preserving user-configured Custom API-key
 /// endpoints and canonical accounts explicitly linked through `/api/v1/integrations/*`.
+///
+/// When `allow_cloud_oauth_sync` is `false` (default), personal ChatGPT/OpenAI OAuth subscription
+/// entries (`chatgpt`/`openai` with `is_subscription == true`) are NOT exempted and are stripped.
 pub(crate) fn sanitize_remote_magpie_state(
+    base_url: &str,
+    state: MagpieStateDto,
+) -> MagpieStateDto {
+    sanitize_remote_magpie_state_with_policy(base_url, state, false)
+}
+
+pub(crate) fn sanitize_remote_magpie_state_with_policy(
     _base_url: &str,
     mut state: MagpieStateDto,
+    allow_cloud_oauth_sync: bool,
 ) -> MagpieStateDto {
     state.subscriptions.clear();
     state.providers.retain(|p| {
-        !is_cloud_synced_subscription_provider_id(&p.provider_id)
-            && (!p.is_subscription || is_canonical_integration_provider_id(&p.provider_id))
+        if is_cloud_synced_subscription_provider_id(&p.provider_id) {
+            return false;
+        }
+        if !p.is_subscription {
+            return true;
+        }
+        if !allow_cloud_oauth_sync && is_personal_chatgpt_oauth_provider_id(&p.provider_id) {
+            return false;
+        }
+        is_canonical_integration_provider_id(&p.provider_id)
     });
     let active_pid = state.active_provider.trim().to_string();
     let active_stripped = !active_pid.is_empty()
@@ -330,6 +354,7 @@ impl AppShell {
     /// Opens Settings directly to `SettingsSectionType::AiProviders` and fetches fresh Magpie + Integrations state.
     pub fn open_ai_providers_settings(&mut self, cx: &mut Context<Self>) {
         self.navigate_settings_to(SettingsSectionType::AiProviders, cx);
+        self.sync_openbot_provider_stores_to_views(cx);
         self.refresh_magpie_state(cx);
         self.refresh_live_integrations_catalog(cx);
         self.probe_provider_runtimes_and_sync(cx);
@@ -697,7 +722,9 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let base_url = self.client.http_client.base_url.clone();
-        let mut state = sanitize_remote_magpie_state(&base_url, state);
+        let allow_cloud_oauth_sync = self.preferences.allow_cloud_oauth_sync;
+        let mut state =
+            sanitize_remote_magpie_state_with_policy(&base_url, state, allow_cloud_oauth_sync);
         let _ = subs;
         self.magpie_local.server_subscriptions.clear();
         let subs: Option<Vec<SubscriptionAccountDto>> = Some(Vec::new());
@@ -1141,6 +1168,10 @@ impl AppShell {
         let token = fence.token.clone();
         let expected_epoch = fence.client_epoch;
         let base_url = fence.client.http_client.base_url.clone();
+        let allow_cloud_oauth_sync = self.preferences.allow_cloud_oauth_sync;
+        if !fabushi_harness::gateway::is_loopback_server_url(&base_url) && !allow_cloud_oauth_sync {
+            return;
+        }
         let client = fence.client.clone();
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -1151,6 +1182,8 @@ impl AppShell {
                 let still_valid = weak
                     .update(app, |shell, _| {
                         fence.is_valid(shell)
+                            && (fabushi_harness::gateway::is_loopback_server_url(&base_url)
+                                || shell.preferences.allow_cloud_oauth_sync)
                             && shell.magpie_local.legacy_keepalive_generation == keepalive_gen
                             && shell.magpie_local.active_legacy_subscription_id.as_deref()
                                 == Some(sub_id.as_str())
@@ -1167,13 +1200,14 @@ impl AppShell {
                 let _ = client
                     .runtime()
                     .spawn(async move {
-                        refresh_legacy_provider_token_once_pinned(
+                        refresh_legacy_provider_token_once_pinned_with_policy(
                             &client_task,
                             expected_epoch,
                             &base_tok,
                             &tok_task,
                             &sub_task,
                             model_task.as_deref(),
+                            allow_cloud_oauth_sync,
                         )
                         .await
                     })
@@ -1463,6 +1497,7 @@ impl AppShell {
         let sub_id = subscription_id.clone();
         let req_model = model.clone();
         let cached_local = self.magpie_local.discovered_items.clone();
+        let allow_cloud_oauth_sync = self.preferences.allow_cloud_oauth_sync;
 
         let fence_pre = fence.clone();
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -1482,7 +1517,7 @@ impl AppShell {
                     {
                         return None;
                     }
-                    let act_res = activate_subscription_with_local_fallback_pinned(
+                    let act_res = activate_subscription_with_local_fallback_pinned_with_policy(
                         &client_task,
                         expected_epoch,
                         &base_tok,
@@ -1490,6 +1525,7 @@ impl AppShell {
                         &sub_task,
                         req_model.as_deref(),
                         &cached_local,
+                        allow_cloud_oauth_sync,
                     )
                     .await;
                     let subs_res = http_fetch_subscriptions(
@@ -3305,6 +3341,76 @@ impl AppShell {
                 self.navigate_settings_to(SettingsSectionType::Billing, cx);
                 self.refresh_live_billing_center(cx);
             }
+            SettingsAiProvidersEvent::SetAllowCloudOAuthSync(enabled) => {
+                let enabled = *enabled;
+                self.preferences.allow_cloud_oauth_sync = enabled;
+                if !enabled
+                    && self.preferences.cloud_hosting_credential_mode
+                        == crate::app::preferences::CloudHostingCredentialMode::ExplicitOAuthOptIn
+                {
+                    self.preferences.cloud_hosting_credential_mode =
+                        crate::app::preferences::CloudHostingCredentialMode::PlatformGateway;
+                }
+                let effective_mode = self.preferences.effective_cloud_hosting_credential_mode();
+                let prefs_dir = self.preferences_dir.clone();
+                let _ = crate::app::preferences::AppPreferences::update_file_in_dir(
+                    &prefs_dir,
+                    |prefs| {
+                        prefs.allow_cloud_oauth_sync = enabled;
+                        prefs.cloud_hosting_credential_mode = effective_mode;
+                        Ok(((), true))
+                    },
+                );
+                self.sync_openbot_provider_stores_to_views(cx);
+                self.sync_active_bot_execution_hud_to_stage(cx);
+                let lang = self.active_lang_id().to_string();
+                let msg = if enabled {
+                    tr_str(
+                        &lang,
+                        "已开启本机 OAuth 云端同步授权（请谨慎使用）",
+                        "Cloud OAuth sync opt-in enabled",
+                    )
+                    .to_string()
+                } else {
+                    tr_str(
+                        &lang,
+                        "已关闭本机 OAuth 云端同步：凭据仅留存本机",
+                        "Cloud OAuth sync disabled: credentials stay local-only",
+                    )
+                    .to_string()
+                };
+                self.show_non_chat_toast(msg, 2600, cx);
+            }
+            SettingsAiProvidersEvent::SetCloudHostingCredentialMode(mode) => {
+                let mode = *mode;
+                let effective_mode = if mode
+                    == crate::app::preferences::CloudHostingCredentialMode::ExplicitOAuthOptIn
+                    && !self.preferences.allow_cloud_oauth_sync
+                {
+                    crate::app::preferences::CloudHostingCredentialMode::PlatformGateway
+                } else {
+                    mode
+                };
+                self.preferences.cloud_hosting_credential_mode = effective_mode;
+                let prefs_dir = self.preferences_dir.clone();
+                let _ = crate::app::preferences::AppPreferences::update_file_in_dir(
+                    &prefs_dir,
+                    |prefs| {
+                        prefs.cloud_hosting_credential_mode = effective_mode;
+                        Ok(((), true))
+                    },
+                );
+                self.sync_openbot_provider_stores_to_views(cx);
+                self.sync_active_bot_execution_hud_to_stage(cx);
+                let lang = self.active_lang_id().to_string();
+                let msg = tr_str(
+                    &lang,
+                    "已更新云端托管凭证策略",
+                    "Updated cloud hosting credential mode",
+                )
+                .to_string();
+                self.show_non_chat_toast(msg, 2200, cx);
+            }
         }
     }
 
@@ -3429,6 +3535,10 @@ impl AppShell {
         let probes = self.magpie_local.runtime_probes.clone();
         let vis = self.magpie_local.model_visibility.clone();
         let prefs = self.magpie_local.provider_prefs.clone();
+        let allow_cloud_oauth_sync = self.preferences.allow_cloud_oauth_sync;
+        let cloud_cred_mode = self.preferences.effective_cloud_hosting_credential_mode();
+        let is_remote_server =
+            !fabushi_harness::gateway::is_loopback_server_url(&self.client.http_client.base_url);
         let vis_stage = vis.clone();
         let prefs_stage = prefs.clone();
         let vis_creator = vis.clone();
@@ -3450,6 +3560,11 @@ impl AppShell {
                     view.sync_runtime_probes(probes);
                     view.sync_model_visibility(vis);
                     view.sync_provider_prefs(prefs);
+                    view.sync_oauth_cloud_boundary_prefs(
+                        allow_cloud_oauth_sync,
+                        cloud_cred_mode,
+                        is_remote_server,
+                    );
                     vcx.notify();
                 });
             }
@@ -3988,7 +4103,15 @@ mod sanitize_remote_magpie_state_tests {
                 },
                 MagpieProviderDto {
                     provider_id: "openai".to_string(),
-                    name: "OpenAI (Work)".to_string(),
+                    name: "OpenAI (Personal OAuth)".to_string(),
+                    is_subscription: true,
+                    default_model: "gpt-5.4".to_string(),
+                    usable: true,
+                    ..Default::default()
+                },
+                MagpieProviderDto {
+                    provider_id: "chatgpt".to_string(),
+                    name: "ChatGPT (Personal OAuth)".to_string(),
                     is_subscription: true,
                     default_model: "gpt-5.4".to_string(),
                     usable: true,
@@ -4004,15 +4127,47 @@ mod sanitize_remote_magpie_state_tests {
             ..Default::default()
         };
 
-        let mut clean = sanitize_remote_magpie_state("https://connect.ombhrum.com", raw);
-        assert_eq!(clean.providers.len(), 2);
+        // Default (allow_cloud_oauth_sync = false): keeps `fabushi`, strips personal `openai`/`chatgpt` OAuth & legacy ghost.
+        let mut clean = sanitize_remote_magpie_state("https://connect.ombhrum.com", raw.clone());
+        assert_eq!(clean.providers.len(), 1);
         assert!(clean.providers.iter().any(|p| p.provider_id == "fabushi"));
-        assert!(clean.providers.iter().any(|p| p.provider_id == "openai"));
+        assert!(!clean.providers.iter().any(|p| p.provider_id == "openai"));
+        assert!(!clean.providers.iter().any(|p| p.provider_id == "chatgpt"));
         assert_eq!(clean.active_provider, "fabushi");
 
         reconcile_magpie_state_with_local_providers(&mut clean, &[], None, None, "fabushi");
         assert_eq!(clean.active_provider, "fabushi");
         assert_eq!(clean.active_model, "gpt-5.4");
         assert!(!clean.needs_provider_selection);
+
+        // Explicit opt-in (allow_cloud_oauth_sync = true): preserves canonical `openai`/`chatgpt` while still stripping legacy ghost.
+        let opted_in = sanitize_remote_magpie_state_with_policy(
+            "https://connect.ombhrum.com",
+            raw,
+            true,
+        );
+        assert_eq!(opted_in.providers.len(), 3);
+        assert!(opted_in.providers.iter().any(|p| p.provider_id == "fabushi"));
+        assert!(opted_in.providers.iter().any(|p| p.provider_id == "openai"));
+        assert!(opted_in.providers.iter().any(|p| p.provider_id == "chatgpt"));
+
+        // Non-subscription API-key `openai` provider is ALWAYS preserved even when allow_cloud_oauth_sync = false.
+        let api_key_raw = MagpieStateDto {
+            active_provider: "openai".to_string(),
+            active_model: "gpt-5.4".to_string(),
+            providers: vec![MagpieProviderDto {
+                provider_id: "openai".to_string(),
+                name: "OpenAI API Key".to_string(),
+                is_subscription: false,
+                default_model: "gpt-5.4".to_string(),
+                usable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let api_key_clean =
+            sanitize_remote_magpie_state("https://connect.ombhrum.com", api_key_raw);
+        assert_eq!(api_key_clean.providers.len(), 1);
+        assert_eq!(api_key_clean.active_provider, "openai");
     }
 }

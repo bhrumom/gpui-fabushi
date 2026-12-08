@@ -7420,7 +7420,10 @@ impl HermesEngine {
         // Persist user prompt cleanly in SQLite and Honcho dialectics
         let user_id = req
             .user_id
-            .clone()
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
             .or_else(|| sess.chat_id.map(|c| format!("chat_{c}")))
             .unwrap_or_else(|| "default_user".to_string());
         let _ = self
@@ -7591,7 +7594,7 @@ impl HermesEngine {
                 }
             }
         }
-        let assembled = self.assemble_prompt_for_session_with_context(
+        let assembled = self.assemble_prompt_for_session_with_user_context(
             session_id,
             req.chat_id.or(sess.chat_id),
             req.bot_id.as_deref().or(sess.bot_id.as_deref()),
@@ -7601,6 +7604,7 @@ impl HermesEngine {
             Some(&effective_display_model),
             Some(runtime_source),
             &turn_structured_sections,
+            req.user_id.as_deref(),
         );
         let _ = prefetch_hints.drain(..);
 
@@ -9325,6 +9329,34 @@ impl HermesEngine {
         runtime_source: Option<&str>,
         structured_sections: &[String],
     ) -> AssembledPrompt {
+        self.assemble_prompt_for_session_with_user_context(
+            session_id,
+            chat_id,
+            bot_id,
+            bot_name_hint,
+            persona_override,
+            ephemeral_prefetch,
+            resolved_model,
+            runtime_source,
+            structured_sections,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_prompt_for_session_with_user_context(
+        &self,
+        session_id: &str,
+        chat_id: Option<i64>,
+        bot_id: Option<&str>,
+        bot_name_hint: Option<&str>,
+        persona_override: Option<&str>,
+        ephemeral_prefetch: &[String],
+        resolved_model: Option<&str>,
+        runtime_source: Option<&str>,
+        structured_sections: &[String],
+        user_id_hint: Option<&str>,
+    ) -> AssembledPrompt {
         let ws_ctx: Option<DiscoveredWorkspaceContext> =
             WorkspaceContextDiscovery::discover(&self.inner.config.workspace_root, None).ok();
         let mem_snap = self
@@ -9361,8 +9393,11 @@ impl HermesEngine {
             }
         }
 
-        let user_id = chat_id
-            .map(|c| format!("chat_{c}"))
+        let user_id = user_id_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| chat_id.map(|c| format!("chat_{c}")))
             .unwrap_or_else(|| "default_user".into());
         let honcho_summary = self
             .inner

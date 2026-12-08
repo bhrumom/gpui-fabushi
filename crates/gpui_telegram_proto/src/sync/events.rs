@@ -272,4 +272,10 @@ pub enum UpdateEvent {
         user_id: UserId,
         status: String,
     },
+    ComputerCommandDispatched(crate::computer_contracts::PendingComputerCommandDto),
+    ComputerCommandCancelled {
+        command_id: String,
+        #[serde(default)]
+        computer_id: String,
+    },
 }

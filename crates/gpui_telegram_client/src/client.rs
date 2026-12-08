@@ -2102,6 +2102,32 @@ impl TelegramClient {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn archive_local_bot_reply_with_options(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        chat_id: i64,
+        bot_user_id: i64,
+        text: impl Into<String>,
+        reply_to_msg_id: Option<i64>,
+        topic_id: Option<i64>,
+        silent: bool,
+        generative_card: Option<serde_json::Value>,
+    ) -> std::result::Result<ArchiveLocalBotReplyResponse, HttpClientError> {
+        let req = ArchiveLocalBotReplyRequest {
+            bot_user_id,
+            text: text.into(),
+            reply_to_msg_id,
+            client_nonce: Some(self.next_client_nonce()),
+            topic_id,
+            silent,
+            generative_card,
+        };
+        self.archive_local_bot_reply_with_token(token, expected_epoch, chat_id, &req)
+            .await
+    }
+
     pub fn device_sync_request<'a>(
         &'a self,
         req: &'a DeviceSyncRequestBody,

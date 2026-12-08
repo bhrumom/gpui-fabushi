@@ -1700,19 +1700,44 @@ pub async fn archive_local_bot_reply(
         );
     }
     let trimmed_text = req.text.trim();
-    if trimmed_text.is_empty() || trimmed_text.chars().count() > 4096 {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "invalid_text",
-            "Message text must be 1..=4096 characters",
-        );
-    }
+    let content = if let Some(ref card_val) = req.generative_card {
+        let card: gpui_telegram_proto::cards::GenerativeCard =
+            match serde_json::from_value(card_val.clone()) {
+                Ok(c) => c,
+                Err(e) => {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_generative_card",
+                        &format!("Invalid generative_card payload: {e}"),
+                    );
+                }
+            };
+        MessageContent::GenerativeCard(card)
+    } else {
+        if trimmed_text.is_empty() || trimmed_text.chars().count() > 4096 {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_text",
+                "Message text must be 1..=4096 characters",
+            );
+        }
+        MessageContent::plain_text(trimmed_text)
+    };
     if let Some(reply_id) = req.reply_to_msg_id {
         if reply_id <= 0 {
             return err_resp(
                 StatusCode::BAD_REQUEST,
                 "invalid_reply_to",
                 "reply_to_msg_id must be > 0",
+            );
+        }
+    }
+    if let Some(tid) = req.topic_id {
+        if tid <= 0 {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_topic_id",
+                "topic_id must be > 0",
             );
         }
     }
@@ -1732,11 +1757,13 @@ pub async fn archive_local_bot_reply(
         Err(r) => return r,
     };
 
-    if req.bot_user_id == crate::db::miniapp_store::BOTFATHER_USER_ID as i64 {
+    if req.bot_user_id == crate::db::miniapp_store::BOTFATHER_USER_ID as i64
+        || req.bot_user_id == gpui_telegram_proto::CREATOR_STUDIO_BOT_USER_ID
+    {
         return err_resp(
             StatusCode::FORBIDDEN,
             "invalid_fabushi_bot",
-            "Cannot archive local reply as BotFather",
+            "Cannot archive local reply as a server-managed system bot",
         );
     }
 
@@ -1762,11 +1789,14 @@ pub async fn archive_local_bot_reply(
         Ok(b) => b,
         Err(e) => return map_telegram_err(e),
     };
-    if bot_reg.as_ref().is_some_and(|b| b.is_standard_bot) {
+    if bot_reg
+        .as_ref()
+        .is_some_and(|b| b.is_standard_bot || b.coding_agent_config().is_some())
+    {
         return err_resp(
             StatusCode::FORBIDDEN,
             "invalid_fabushi_bot",
-            "Target bot_user_id is a standard bot, not a Fabushi Bot",
+            "Target bot_user_id is a standard or coding-agent bot, not a local-archiveable Fabushi Bot",
         );
     }
 
@@ -1791,20 +1821,19 @@ pub async fn archive_local_bot_reply(
     } else {
         PeerId::Chat(chat_id)
     };
-    let mut item = MessageItem::new(
-        MsgId(0),
-        chat_id,
-        bot_uid,
-        to_peer,
-        MessageContent::plain_text(trimmed_text),
-    );
+    let indexed_text = extract_message_content_text(&content);
+    let mut item = MessageItem::new(MsgId(0), chat_id, bot_uid, to_peer, content);
     item.client_nonce = req.client_nonce;
     item.flags = MessageFlags {
         is_out: false,
+        is_silent: req.silent,
         ..Default::default()
     };
     if let Some(reply_id) = req.reply_to_msg_id {
         item.reply_to = Some(ReplyHeader::new(MsgId(reply_id)));
+    }
+    if let Some(tid) = req.topic_id {
+        item.topic_id = Some(TopicId(tid));
     }
 
     let pts_update = match state.message_pipeline.process_incoming_message_strict(item) {
@@ -1832,7 +1861,7 @@ pub async fn archive_local_bot_reply(
                 chat_id.0.to_string(),
                 bot_uid.0.to_string(),
                 date_ms,
-                trimmed_text.to_string(),
+                indexed_text.clone(),
                 None,
             ));
         state.search_indexer.commit_nonblocking();
@@ -1841,7 +1870,7 @@ pub async fn archive_local_bot_reply(
             &hm_doc_id,
             chat_id.0,
             "message",
-            trimmed_text,
+            &indexed_text,
             vec![],
         );
         broadcast_chat_pts(&state, chat_id, pts_update.clone());

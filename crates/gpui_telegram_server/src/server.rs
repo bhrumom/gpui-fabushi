@@ -441,8 +441,6 @@ impl AppState {
             }
         }));
 
-        let workspace_root =
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let computer_key_dir = {
             let p = std::path::PathBuf::from(config.media_storage_path.trim());
             (!p.as_os_str().is_empty()).then_some(p)
@@ -457,6 +455,7 @@ impl AppState {
         computers.set_ssrf_allow_private_nets(config.ssrf_allow_private_nets);
         let tailnet = Arc::new(crate::routes::tailnet::TailnetCoordService::new(db.clone()));
         computers.set_tailnet_service(tailnet.clone());
+        computers.set_gateway_hub(Arc::clone(&gateway_hub));
 
         let fabushi_bots = if config.is_in_memory() {
             Arc::new(
@@ -473,8 +472,11 @@ impl AppState {
                 .unwrap_or_else(|| std::path::Path::new("."));
             let agents_dir = parent.join("fabushi_agents");
             let legacy_hermes_dir = parent.join("hermes");
+            let core_workspace = agents_dir
+                .join(gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_AGENT_ID)
+                .join("workspace");
             let core_cfg = gpui_telegram_agent::hermes::HermesEngineConfig {
-                workspace_root,
+                workspace_root: core_workspace,
                 data_dir: None,
                 default_model: config.default_agent_model.clone(),
                 ..Default::default()
@@ -2732,6 +2734,10 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             "/api/v1/fabushi-bots/{bot_id}",
             get(routes::bots_miniapps::fabushi_bot_get)
                 .patch(routes::bots_miniapps::fabushi_bot_patch),
+        )
+        .route(
+            "/api/v1/fabushi-bots/{bot_id}/public-runtime-bundle",
+            get(routes::bots_miniapps::get_fabushi_bot_public_runtime_bundle),
         )
         .route(
             "/api/v1/coding-agents/probe",
@@ -9782,13 +9788,23 @@ async fn chats_agent_runs(
         &[],
         false,
     );
-    let (final_sp, profile_delta_prefix) = state.fabushi_bots.build_turn_system_prompt(
-        bot_user_id.0 as i64,
-        chat_id.0,
-        enriched_sp.as_deref().unwrap_or(""),
-        &[],
-        &[],
-    );
+    let target_hermes = crate::routes::hermes::resolve_hermes_for_user_and_bot(
+        &state,
+        auth.user_id,
+        Some(bot_user_id.0 as i64),
+    )
+    .await;
+    let (final_sp, profile_delta_prefix) = state
+        .fabushi_bots
+        .build_turn_system_prompt_with_user_workspace_context(
+            bot_user_id.0 as i64,
+            chat_id.0,
+            enriched_sp.as_deref().unwrap_or(""),
+            &[],
+            &[],
+            None,
+            Some(&target_hermes.config().workspace_root),
+        );
     let effective_prompt = match profile_delta_prefix {
         Some(ref prefix) => format!("{prefix}\n\n{prompt}"),
         None => prompt.clone(),
@@ -9803,10 +9819,6 @@ async fn chats_agent_runs(
         .get("yolo_mode")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let target_hermes = bot_instance
-        .as_ref()
-        .map(|i| i.hermes())
-        .unwrap_or_else(|| state.fabushi_core());
     if let Some(ref sid) = explicit_sid {
         if let Ok(Some(existing)) = target_hermes.store().get_session(sid) {
             if existing.chat_id != Some(chat_id.0) {
@@ -9818,8 +9830,9 @@ async fn chats_agent_runs(
             }
         }
     }
-    let resolved_sid = crate::routes::hermes::resolve_and_apply_bot_session_policy(
+    let resolved_sid = crate::routes::hermes::resolve_and_apply_bot_session_policy_on_engine(
         &state,
+        &target_hermes,
         auth.user_id.0,
         bot_user_id,
         Some(chat_id),

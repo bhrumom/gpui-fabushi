@@ -57,7 +57,8 @@ use crate::views::stage::selectable_text::{
     hit_test_message_runs, word_range_at,
 };
 use crate::views::stage::session_hud::{
-    AgentMode, SessionHudAction, SessionHudState, render_session_hud,
+    AgentMode, ExecutionLocationHudState, SessionHudAction, SessionHudState,
+    render_execution_location_popover, render_session_hud,
 };
 use crate::views::stage::stage_bars::{
     ChatSearchBarLayout, MuseStageHeaderProps, OpenBotHeaderProps, OpenBotModelPickerPopoverProps,
@@ -1270,6 +1271,12 @@ pub struct ConversationStage {
     pub activity_capsule: ActivityCapsuleState,
     pub activity_clock_entity: Option<Entity<ActivityClockEntity>>,
     pub session_hud: SessionHudState,
+    pub execution_popover_open: bool,
+    pub execution_popover_pinned: bool,
+    pub execution_badge_hovered: bool,
+    pub execution_popover_hovered: bool,
+    pub execution_popover_hover_close_gen: u64,
+    pub execution_popover_suppress_hover_until: Option<Instant>,
     pub reading_anchor: Option<ReadingAnchor>,
     pub last_viewport_width_px: f32,
     pub pending_hud_action: Option<SessionHudAction>,
@@ -1540,6 +1547,12 @@ impl ConversationStage {
             activity_capsule: ActivityCapsuleState::new(),
             activity_clock_entity: None,
             session_hud: SessionHudState::new(),
+            execution_popover_open: false,
+            execution_popover_pinned: false,
+            execution_badge_hovered: false,
+            execution_popover_hovered: false,
+            execution_popover_hover_close_gen: 0,
+            execution_popover_suppress_hover_until: None,
             reading_anchor: None,
             last_viewport_width_px: 0.0,
             pending_hud_action: None,
@@ -1992,6 +2005,53 @@ impl ConversationStage {
             && !self.side_chats_search_focused
             && !self.side_chats_trigger_hovered
             && !self.side_chats_popover_hovered
+    }
+
+    /// Updates the Session HUD execution location badge/popover state for the active chat.
+    pub fn set_execution_location(
+        &mut self,
+        info: Option<ExecutionLocationHudState>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_bot = self
+            .session_hud
+            .execution_location
+            .as_ref()
+            .map(|e| e.bot_user_id);
+        let next_bot = info.as_ref().map(|e| e.bot_user_id);
+        let changed = self.session_hud.set_execution_location(info);
+        if next_bot.is_none() || (prev_bot.is_some() && prev_bot != next_bot) {
+            self.close_execution_popover();
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Closes the Execution Location popover and resets its hover/pin state cleanly.
+    pub fn close_execution_popover(&mut self) {
+        self.execution_popover_open = false;
+        self.execution_popover_pinned = false;
+        self.execution_badge_hovered = false;
+        self.execution_popover_hovered = false;
+        self.execution_popover_hover_close_gen =
+            self.execution_popover_hover_close_gen.wrapping_add(1);
+    }
+
+    /// Dismisses the Execution Location popover due to an explicit user action with a brief hover cooldown.
+    pub fn dismiss_execution_popover(&mut self) {
+        self.close_execution_popover();
+        self.execution_popover_suppress_hover_until =
+            Some(Instant::now() + Duration::from_millis(280));
+    }
+
+    /// Returns `true` when the Execution Location popover is open solely from hover and neither
+    /// the status pill nor the popover card is hovered.
+    pub fn should_schedule_execution_hover_close(&self) -> bool {
+        self.execution_popover_open
+            && !self.execution_popover_pinned
+            && !self.execution_badge_hovered
+            && !self.execution_popover_hovered
     }
 
     /// Synchronizes live human 1:1 DM composer input into [`DirectDmState`] (`UI-F10-06`).
@@ -6948,6 +7008,7 @@ impl Render for ConversationStage {
             if has_active_chat
                 && (self.is_bot_chat
                     || self.active_fabushi_bot.is_some()
+                    || self.session_hud.execution_location.is_some()
                     || !self.session_hud.model_label.is_empty())
             {
                 root = root.child(render_session_hud(
@@ -6956,24 +7017,7 @@ impl Render for ConversationStage {
                     &self.lang_id,
                     cx,
                     |this, action, cx| {
-                        match action {
-                            SessionHudAction::CycleAgentMode => {
-                                this.cycle_hud_agent_mode(false);
-                                this.pending_hud_action = Some(action);
-                            }
-                            SessionHudAction::OpenModelPicker => {
-                                this.model_picker_open = !this.model_picker_open;
-                                this.pending_hud_action = Some(action);
-                            }
-                            SessionHudAction::OpenContextPopover => {
-                                this.context_popover_open = !this.context_popover_open;
-                                this.pending_hud_action = Some(action);
-                            }
-                            _ => {
-                                this.pending_hud_action = Some(action);
-                            }
-                        }
-                        cx.notify();
+                        this.handle_session_hud_action(action, cx);
                     },
                 ));
             }
@@ -7197,6 +7241,26 @@ impl Render for ConversationStage {
                     cx,
                     |this, action, cx| {
                         this.handle_topbar_action(TopBarUiAction::ContextPopoverAction(action), cx);
+                    },
+                ));
+            }
+        }
+
+        if self.execution_popover_open && has_active_chat {
+            if let Some(ref exec_info) = self.session_hud.execution_location {
+                let has_inline_header = !self.external_header_hosted
+                    && show_top_chrome
+                    && !(self.select_mode_active || !self.selected_message_ids.is_empty());
+                let top_y = if has_inline_header { 68.0 } else { 32.0 };
+                root = root.child(render_execution_location_popover(
+                    exec_info,
+                    self.execution_popover_pinned,
+                    top_y,
+                    &self.palette,
+                    &self.lang_id,
+                    cx,
+                    |this, action, cx| {
+                        this.handle_session_hud_action(action, cx);
                     },
                 ));
             }

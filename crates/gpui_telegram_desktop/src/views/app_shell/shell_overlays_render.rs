@@ -30,6 +30,7 @@ use crate::views::app_shell::peer_avatar_color;
 use crate::views::app_shell::shell_actions::localize_call_state;
 use crate::views::app_shell::shell_floating_tabs::FloatingTabContent;
 use crate::views::app_shell::shell_panels::{render_empty_panel_notice, render_panel_header};
+use crate::views::app_shell::shell_state::miniapp_cache_key;
 use crate::views::app_shell::shell_truth::{
     derive_initials, format_authoritative_timestamp, peer_subtitle_for_dialog,
 };
@@ -1438,22 +1439,34 @@ impl AppShell {
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    if this.is_authenticated
-                                                        && is_takeover
+                                                    if is_takeover
                                                         && !b_un_close.is_empty()
                                                         && !s_name_close.is_empty()
                                                     {
-                                                        this.client.send_miniapp_takeover_state(
-                                                            MiniAppTakeoverEvent {
-                                                                bot_username: b_un_close.clone(),
-                                                                short_name: s_name_close.clone(),
-                                                                chat_id,
-                                                                bot_user_id: bot_uid as i64,
-                                                                mode: MiniAppControlMode::Idle,
-                                                                user_note: None,
-                                                                state_snapshot: snap_close.clone(),
-                                                            },
+                                                        let evt = MiniAppTakeoverEvent {
+                                                            bot_username: b_un_close.clone(),
+                                                            short_name: s_name_close.clone(),
+                                                            chat_id,
+                                                            bot_user_id: bot_uid as i64,
+                                                            mode: MiniAppControlMode::Idle,
+                                                            user_note: None,
+                                                            state_snapshot: snap_close.clone(),
+                                                        };
+                                                        let key = miniapp_cache_key(
+                                                            &b_un_close,
+                                                            &s_name_close,
                                                         );
+                                                        if let Some(waiter) = this
+                                                            .miniapps
+                                                            .local_takeover_waiters
+                                                            .remove(&key)
+                                                        {
+                                                            let _ = waiter.send(evt.clone());
+                                                        }
+                                                        if this.is_authenticated {
+                                                            this.client
+                                                                .send_miniapp_takeover_state(evt);
+                                                        }
                                                     }
                                                     this.miniapps.bump_launch_generation();
                                                     this.miniapps.is_miniapp_minimized = false;
@@ -1624,21 +1637,29 @@ impl AppShell {
                                                     ps.status_text =
                                                         "已交还控制权，AI 继续中".to_string();
                                                 }
-                                                if this.is_authenticated
-                                                    && !b_un_fin.is_empty()
-                                                    && !s_name_fin.is_empty()
-                                                {
-                                                    this.client.send_miniapp_takeover_state(
-                                                        MiniAppTakeoverEvent {
-                                                            bot_username: b_un_fin.clone(),
-                                                            short_name: s_name_fin.clone(),
-                                                            chat_id,
-                                                            bot_user_id: bot_uid as i64,
-                                                            mode: MiniAppControlMode::Idle,
-                                                            user_note: None,
-                                                            state_snapshot: snap_finish.clone(),
-                                                        },
-                                                    );
+                                                if !b_un_fin.is_empty() && !s_name_fin.is_empty() {
+                                                    let evt = MiniAppTakeoverEvent {
+                                                        bot_username: b_un_fin.clone(),
+                                                        short_name: s_name_fin.clone(),
+                                                        chat_id,
+                                                        bot_user_id: bot_uid as i64,
+                                                        mode: MiniAppControlMode::Idle,
+                                                        user_note: None,
+                                                        state_snapshot: snap_finish.clone(),
+                                                    };
+                                                    let key =
+                                                        miniapp_cache_key(&b_un_fin, &s_name_fin);
+                                                    if let Some(waiter) = this
+                                                        .miniapps
+                                                        .local_takeover_waiters
+                                                        .remove(&key)
+                                                    {
+                                                        let _ = waiter.send(evt.clone());
+                                                    }
+                                                    if this.is_authenticated {
+                                                        this.client
+                                                            .send_miniapp_takeover_state(evt);
+                                                    }
                                                 }
                                                 cx.notify();
                                             }),

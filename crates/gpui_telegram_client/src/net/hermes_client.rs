@@ -2303,13 +2303,44 @@ impl HermesClient {
         token: &str,
         req: &MagpieSaveProviderRequest,
     ) -> Result<MagpieSaveProviderResponse, HttpClientError> {
+        self.magpie_save_provider_with_cloud_oauth_opt_in(token, req, false)
+            .await
+    }
+
+    pub async fn magpie_save_provider_with_cloud_oauth_opt_in(
+        &self,
+        token: &str,
+        req: &MagpieSaveProviderRequest,
+        allow_cloud_oauth_sync: bool,
+    ) -> Result<MagpieSaveProviderResponse, HttpClientError> {
+        if !allow_cloud_oauth_sync {
+            return self
+                .http
+                .request_json(
+                    Method::POST,
+                    "/api/v1/fabushi/magpie/providers",
+                    Some(token),
+                    Some(req),
+                )
+                .await;
+        }
+        let client = self.http.client.clone();
+        let url = self.http.endpoint_url("/api/v1/fabushi/magpie/providers");
+        let bearer = token.to_string();
+        let json_body = serde_json::to_value(req)?;
         self.http
-            .request_json(
-                Method::POST,
-                "/api/v1/fabushi/magpie/providers",
-                Some(token),
-                Some(req),
-            )
+            .run_on_tokio(async move {
+                let resp = client
+                    .request(Method::POST, &url)
+                    .bearer_auth(&bearer)
+                    .header("X-Fabushi-Allow-Cloud-OAuth-Sync", "1")
+                    .json(&json_body)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let text = resp.text().await?;
+                crate::net::http_helpers::decode_json_response(status, text)
+            })
             .await
     }
 

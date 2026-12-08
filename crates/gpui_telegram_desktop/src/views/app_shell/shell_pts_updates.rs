@@ -2155,6 +2155,12 @@ impl AppShell {
             UpdateEvent::CodingHostCommand(cmd) => {
                 self.handle_coding_host_command(cmd, cx);
             }
+            UpdateEvent::ComputerCommandDispatched(cmd) => {
+                self.handle_pushed_computer_command(cmd, cx);
+            }
+            UpdateEvent::ComputerCommandCancelled { command_id, .. } => {
+                self.handle_cancelled_computer_command(&command_id, cx);
+            }
             UpdateEvent::MiniAppControlStatus {
                 bot_username,
                 short_name,

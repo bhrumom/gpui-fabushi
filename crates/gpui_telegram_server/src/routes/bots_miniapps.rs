@@ -33,7 +33,8 @@ use gpui_telegram_proto::miniapp_contracts::{
     MiniAppActionResponse, MiniAppEntry, MiniAppInitDataDto, MiniAppLaunchContext,
     MiniAppThemeParams, MiniAppUiSchema, MiniAppUiWidget, MiniAppWidgetType,
     NaturalLanguageCreateRequest, NaturalLanguageCreateResponse, PatchFabushiBotRequest,
-    PeerBotActionResult, ValidateInitDataRequest, ValidateInitDataResponse, derive_safe_agent_id,
+    PeerBotActionResult, PublicBotRuntimeBundleDto, PublicBotSkillSummaryDto,
+    ValidateInitDataRequest, ValidateInitDataResponse, derive_safe_agent_id,
     normalize_fabushi_avatar_color, normalize_fabushi_avatar_shape, validate_bot_command,
     validate_bot_username,
 };
@@ -6441,6 +6442,196 @@ pub async fn fabushi_bot_get(
     }
 }
 
+/// GET /api/v1/fabushi-bots/{bot_id}/public-runtime-bundle
+///
+/// Returns safe read-only runtime execution metadata for any visible non-standard Fabushi Bot
+/// (including official/public companion bots like `@fabushi_bot`) so Desktop can execute the bot
+/// locally with faithful persona, trusted public skills, companion MiniApp metadata, and the
+/// caller's own `cloud_kv`, without ever leaking owner-private secrets, API keys, or memories.
+pub async fn get_fabushi_bot_public_runtime_bundle(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(bot_id): Path<String>,
+) -> Response {
+    let bot = match resolve_bot_record_by_key(&state, &bot_id) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "bot_not_found",
+                "Fabushi bot not found",
+            );
+        }
+        Err(e) => return map_telegram_err(e),
+    };
+
+    if bot.bot_user_id == BOTFATHER_USER_ID as i64
+        || bot.bot_user_id == gpui_telegram_proto::CREATOR_STUDIO_BOT_USER_ID
+        || bot.is_standard_bot
+        || bot.coding_agent_config().is_some()
+    {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "invalid_fabushi_bot",
+            "Target bot is server-managed or standard and cannot be executed as a local Fabushi bot",
+        );
+    }
+
+    let uid = auth.user_id.0 as i64;
+    let owns_bot = crate::routes::hermes::caller_owns_bot_or_admin(
+        &state,
+        auth.user_id,
+        bot.bot_user_id.max(0) as u64,
+    )
+    .is_ok();
+    let public_visible = bot.is_official
+        || state.db.bot_has_published_miniapp(bot.bot_user_id)
+        || state.db.user_has_dm_with_bot(uid, bot.bot_user_id);
+    if !owns_bot && !public_visible {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Caller does not have access to this Fabushi bot",
+        );
+    }
+
+    let inst = ensure_fabushi_bot_hydrated(&state, bot.bot_user_id);
+    let summary = build_fabushi_bot_summary(&state, uid, &bot, inst.as_deref());
+    let commands: Vec<BotCommandSpec> =
+        serde_json::from_str(&bot.commands_json).unwrap_or_default();
+
+    let installed_map = build_installed_map(&state, uid);
+    let raw_apps = state
+        .db
+        .list_mini_apps_for_bot(bot.bot_user_id)
+        .unwrap_or_default();
+    let companion_apps: Vec<MiniAppEntry> = raw_apps
+        .iter()
+        .filter(|a| a.is_published || owns_bot)
+        .map(|a| miniapp_record_to_entry(&state, a, uid, Some(&installed_map)))
+        .collect();
+
+    // Only expose safe public persona/system prompt:
+    // - Official bots and owner-requested bundles receive the full configured persona prompt.
+    // - Non-official public companion bots for non-owners expose ONLY public description/about
+    //   plus published companion MiniApp instructions (never owner-private `bot_soul` KV or
+    //   private `MEMORY.md` / secrets).
+    let system_prompt = if bot.is_official || owns_bot {
+        let (loaded_sp, _, _) =
+            crate::routes::hermes::load_bot_persona_config(&state, UserId(bot.bot_user_id as u64));
+        loaded_sp
+    } else {
+        let mut parts = vec![format!(
+            "Your name is {} (@{}). You are a helpful Fabushi AI assistant.",
+            bot.display_name, bot.username
+        )];
+        if !bot.description.trim().is_empty() {
+            parts.push(format!("Bot description: {}", bot.description.trim()));
+        }
+        if !bot.about.trim().is_empty() && bot.about.trim() != bot.description.trim() {
+            parts.push(format!("About: {}", bot.about.trim()));
+        }
+        if !companion_apps.is_empty() {
+            let app_list = companion_apps
+                .iter()
+                .map(|a| {
+                    format!(
+                        "{} {} (/miniapps/{}/{})",
+                        a.icon_emoji, a.title, a.bot_username, a.short_name
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            parts.push(format!(
+                "You are also the AI companion bot for Mini App(s): {app_list}. Help users use the Mini App, inspect or act on their Mini App state via WebMCP tools, and reply concisely in their language."
+            ));
+        }
+        Some(parts.join("\n\n"))
+    };
+
+    // Export only trusted, security-cleared public skills (never quarantined/untrusted drafts,
+    // and for non-owners never owner-private User/Learned/Workspace skills).
+    let skills: Vec<PublicBotSkillSummaryDto> = inst
+        .as_ref()
+        .map(|instance| {
+            use gpui_telegram_agent::hermes::skills::SkillOrigin;
+            instance
+                .hermes()
+                .skills()
+                .skills_list(None)
+                .into_iter()
+                .filter(|doc| {
+                    if !doc.trusted || !doc.security_report.safe_to_auto_install {
+                        return false;
+                    }
+                    if owns_bot {
+                        true
+                    } else if bot.is_official {
+                        !matches!(
+                            doc.frontmatter.origin,
+                            SkillOrigin::Learned | SkillOrigin::Workspace
+                        )
+                    } else {
+                        matches!(
+                            doc.frontmatter.origin,
+                            SkillOrigin::Bundled | SkillOrigin::Hub
+                        )
+                    }
+                })
+                .take(32)
+                .map(|doc| PublicBotSkillSummaryDto {
+                    name: doc.frontmatter.name,
+                    description: doc.frontmatter.description,
+                    content: doc.body,
+                    tags: doc.frontmatter.tags,
+                    category: doc.frontmatter.origin.as_str().to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Caller's own CloudStorage KV for this bot (never another user's KV).
+    let cloud_kv: BTreeMap<String, String> = state
+        .db
+        .list_cloud_storage(uid, bot.bot_user_id)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    let public_description = if bot.is_official || owns_bot {
+        summary.description
+    } else if !bot.description.trim().is_empty() {
+        bot.description.clone()
+    } else {
+        bot.about.clone()
+    };
+
+    let dto = PublicBotRuntimeBundleDto {
+        bot_user_id: bot.bot_user_id,
+        owner_user_id: bot.owner_user_id,
+        agent_id: summary.agent_id,
+        username: bot.username,
+        display_name: summary.display_name,
+        title: summary.title,
+        description: public_description,
+        system_prompt,
+        preferred_model: summary.preferred_model,
+        thinking_level: summary.thinking_level,
+        approval_mode: summary.approval_mode,
+        toolset_preset: summary.toolset_preset,
+        is_official: bot.is_official,
+        inline_mode_enabled: bot.is_inline,
+        commands,
+        avatar_shape: summary.avatar_shape,
+        avatar_color: summary.avatar_color,
+        skills,
+        companion_apps,
+        cloud_kv,
+    };
+
+    (StatusCode::OK, Json(dto)).into_response()
+}
+
 /// PATCH /api/v1/fabushi-bots/{bot_id}
 pub async fn fabushi_bot_patch(
     auth: AuthBearer,
@@ -7428,7 +7619,12 @@ pub async fn miniapps_action(
         .map(|(sid, _)| sid);
 
         let caller_scope = crate::routes::hermes::build_caller_scope(&state, auth.user_id);
-        let engine = crate::routes::hermes::resolve_hermes_for_bot(&state, Some(bot_uid_u64));
+        let engine = crate::routes::hermes::resolve_hermes_for_user_and_bot(
+            &state,
+            auth.user_id,
+            Some(bot.bot_user_id),
+        )
+        .await;
 
         let mut h_req = gpui_telegram_agent::hermes::HermesTurnRequest::new(format!(
             "[MiniApp: {} (@{}/{})]\nCurrent state: {}\nUser request: {}",

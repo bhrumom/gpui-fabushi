@@ -1158,6 +1158,143 @@ impl AppShell {
         }
     }
 
+    fn dispatch_computer_approval_attention(
+        &mut self,
+        cmd: &PendingComputerCommandDto,
+        cx: &mut Context<Self>,
+    ) {
+        cx.activate(true);
+        let lang = self.active_lang_id().to_string();
+        let title = tr_str(&lang, "远程操作审批", "Remote Action Approval").to_string();
+        let caller = if cmd.caller_label.trim().is_empty() {
+            cmd.caller_bot_id
+                .map(|bid| format!("AI Bot #{bid}"))
+                .unwrap_or_else(|| tr_str(&lang, "远程客户端", "Remote Client").to_string())
+        } else {
+            cmd.caller_label.trim().to_string()
+        };
+        let op_summary =
+            crate::views::app_shell::shell_overlays_render::format_remote_op_human_readable(
+                &cmd.operation,
+                &lang,
+            );
+        let body = format!("{caller}: {op_summary}");
+        self.window_runtime.notifications.schedule_notification(
+            0,
+            &title,
+            &body,
+            self.preferences.notifications.sound_enabled,
+        );
+        if !cfg!(test) && std::env::var_os("GPUI_OFFLINE_TEST").is_none() {
+            let parsed = crate::platform::mac::UNNotificationParsed::new(
+                1,
+                cmd.caller_bot_id.unwrap_or(0),
+                cmd.created_at_ms.max(1),
+            );
+            let _ = self
+                .window_runtime
+                .mac_notifications
+                .show_system_notification(
+                    &title,
+                    &caller,
+                    &op_summary,
+                    self.preferences.notifications.sound_enabled,
+                    parsed,
+                );
+        }
+    }
+
+    fn spawn_approved_local_computer_command_execution(
+        &self,
+        cmd: PendingComputerCommandDto,
+    ) {
+        let Some(fence) = self.computer_fence() else {
+            return;
+        };
+        let c = fence.client().clone();
+        let rt = c.runtime().clone();
+        let tok = fence.token().to_string();
+        let epoch = fence.client_epoch();
+        rt.spawn(async move {
+            if !c.is_same_session_epoch(epoch) {
+                return;
+            }
+            let Some(exec_res) = gpui_telegram_client::net::api_computers::execute_approved_local_computer_command_once(
+                &cmd,
+            )
+            .await
+            else {
+                return;
+            };
+            if !c.is_same_session_epoch(epoch) {
+                return;
+            }
+            let _ = c
+                .http_client
+                .complete_computer_command(&tok, &cmd.command_id, &exec_res)
+                .await;
+        });
+    }
+
+    /// Handles a real-time computer command pushed over main WebSocket or Tailnet DERP/P2P.
+    pub(crate) fn handle_pushed_computer_command(
+        &mut self,
+        cmd: PendingComputerCommandDto,
+        cx: &mut Context<Self>,
+    ) {
+        let local_dev = self.client.device_id();
+        if !cmd.target_device_id.trim().is_empty()
+            && !local_dev.trim().is_empty()
+            && cmd.target_device_id.trim() != local_dev.trim()
+        {
+            return;
+        }
+        if cmd.requires_user_approval && !cmd.approved {
+            let is_new = !self
+                .computers
+                .pending_approvals
+                .iter()
+                .any(|p| p.command_id == cmd.command_id);
+            if is_new {
+                self.computers.pending_approvals.push(cmd.clone());
+                self.dispatch_computer_approval_attention(&cmd, cx);
+                self.sync_computers_to_views(cx);
+                relay_poll_wake_notify().notify_waiters();
+                cx.notify();
+            }
+            return;
+        }
+        let had_pending = self
+            .computers
+            .pending_approvals
+            .iter()
+            .any(|p| p.command_id == cmd.command_id);
+        if had_pending {
+            self.computers
+                .pending_approvals
+                .retain(|p| p.command_id != cmd.command_id);
+            self.sync_computers_to_views(cx);
+            cx.notify();
+        }
+        self.spawn_approved_local_computer_command_execution(cmd);
+    }
+
+    /// Removes a timed-out or cancelled pending computer command approval banner immediately.
+    pub(crate) fn handle_cancelled_computer_command(
+        &mut self,
+        command_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.computers.pending_approvals.len();
+        self.computers
+            .pending_approvals
+            .retain(|p| p.command_id != command_id);
+        if self.computers.pending_approvals.len() != before {
+            self.sync_computers_to_views(cx);
+            cx.notify();
+        }
+    }
+
     /// Registers the current local machine on login and starts the background local-command relay loop.
     pub fn register_current_host_and_start_relay(&mut self, cx: &mut Context<Self>) {
         self.ensure_remote_host_runtime_bootstrapped(cx);
@@ -1171,6 +1308,47 @@ impl AppShell {
         self.client
             .bind_persistent_identity_dir(&self.preferences_dir);
         self.client.start_tailnet_mesh();
+
+        // Subscribe to real-time unapproved computer commands pushed over Tailnet DERP / P2P
+        // so desktop wakes immediately (<1ms) instead of waiting on the periodic HTTP poll timer.
+        {
+            let push_fence = fence.clone();
+            let (push_tx, mut push_rx) =
+                futures::channel::mpsc::unbounded::<PendingComputerCommandDto>();
+            let mut tailnet_push_rx = self.client.tailnet.subscribe_computer_command_pushes();
+            self.client.runtime().spawn(async move {
+                loop {
+                    match tailnet_push_rx.recv().await {
+                        Ok(cmd) => {
+                            if push_tx.unbounded_send(cmd).is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                use futures::StreamExt;
+                while let Some(cmd) = push_rx.next().await {
+                    let keep = weak
+                        .update(app, |shell, cx| {
+                            if !shell.computer_fence_matches(&push_fence) {
+                                return false;
+                            }
+                            shell.handle_pushed_computer_command(cmd, cx);
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !fence.preflight_ui(&weak, app).await {
                 return;
@@ -1280,18 +1458,20 @@ impl AppShell {
                         let active_remote_ui = viewing_remote || has_active_remote;
                         shell.client.tailnet.set_disco_demand_active(active_remote_ui);
                         let derp_healthy = shell.client.tailnet.is_derp_connected();
+                        let ws_connected = shell.client.is_connected();
+                        let push_healthy = derp_healthy || ws_connected;
                         let delay = if active_remote_ui {
                             Duration::from_secs(3)
-                        } else if derp_healthy {
+                        } else if push_healthy {
                             Duration::from_secs(180)
                         } else {
-                            Duration::from_secs(30)
+                            Duration::from_secs(4)
                         };
-                        Some((delay, active_remote_ui, derp_healthy))
+                        Some((delay, active_remote_ui, push_healthy))
                     })
                     .ok()
                     .flatten();
-                let Some((delay, active_remote_ui, derp_healthy)) = poll_plan else {
+                let Some((delay, active_remote_ui, push_healthy)) = poll_plan else {
                     break;
                 };
                 let timer = std::pin::pin!(app.background_executor().timer(delay));
@@ -1302,7 +1482,7 @@ impl AppShell {
                     break;
                 }
 
-                let heartbeat_interval = if !active_remote_ui && derp_healthy {
+                let heartbeat_interval = if !active_remote_ui && push_healthy {
                     Duration::from_secs(180)
                 } else {
                     Duration::from_secs(60)
@@ -1311,7 +1491,7 @@ impl AppShell {
                 if do_heartbeat {
                     last_heartbeat_at = std::time::Instant::now();
                 }
-                let skip_http_command_poll = !active_remote_ui && derp_healthy;
+                let skip_http_command_poll = !active_remote_ui && push_healthy;
                 let poll_client = fence.client().clone();
                 let poll_token = fence.token().to_string();
                 let poll_epoch = fence.client_epoch();
@@ -5026,6 +5206,7 @@ impl AppShell {
             let epoch = fence.client_epoch();
             let res = run_on_tokio(&c.clone(), async move {
                 let is_p2p = command_id.starts_with("p2p:");
+                let mut approved_cmd_to_exec: Option<PendingComputerCommandDto> = None;
                 let decision = if is_p2p {
                     match c.decide_tailnet_approval_with_token(&tok, epoch, &command_id, approved) {
                         Some(Ok(())) => Ok(()),
@@ -5033,15 +5214,33 @@ impl AppShell {
                         None => Err("Pending P2P approval expired or not found".to_string()),
                     }
                 } else {
-                    c.approve_computer_command_with_token(&tok, epoch, &command_id, approved)
+                    match c
+                        .approve_computer_command_with_token(&tok, epoch, &command_id, approved)
                         .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
+                    {
+                        Ok(dto) => {
+                            if approved {
+                                approved_cmd_to_exec = Some(dto);
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
                 };
-                if !is_p2p && decision.is_ok() && approved {
-                    let _ = c
-                        .process_ready_local_computer_commands_with_token(&tok, epoch)
-                        .await;
+                if let Some(cmd_dto) = approved_cmd_to_exec {
+                    // Execute immediately via at-most-once dedup guard instead of racing an
+                    // HTTP poll against DERP's 15s claim lease.
+                    if let Some(exec_res) =
+                        gpui_telegram_client::net::api_computers::execute_approved_local_computer_command_once(
+                            &cmd_dto,
+                        )
+                        .await
+                    {
+                        let _ = c
+                            .http_client
+                            .complete_computer_command(&tok, &cmd_dto.command_id, &exec_res)
+                            .await;
+                    }
                 }
                 let list = c
                     .list_computers_with_token(&tok, epoch)

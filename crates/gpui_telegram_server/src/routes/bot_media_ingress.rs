@@ -365,8 +365,14 @@ pub(crate) async fn prepare_server_bot_turn_media(
         effective_name = safe_name.clone();
 
         if disk_len > 0 && disk_len <= MAX_SERVER_STAGED_ATTACHMENT_BYTES {
+            let effective_ws_root = match std::env::current_dir() {
+                Ok(cwd) if cwd == bot_workspace_root => {
+                    state.harness.user_workspace_root(sender_id)
+                }
+                _ => bot_workspace_root.to_path_buf(),
+            };
             let rel_dir = format!("attachments/chat_{}/msg_{}", chat_id.0, msg_tag);
-            let dest_dir = bot_workspace_root.join(&rel_dir);
+            let dest_dir = effective_ws_root.join(&rel_dir);
             if fs::create_dir_all(&dest_dir).is_ok() {
                 let dest_path = dest_dir.join(&safe_name);
                 if fs::copy(&cas_path, &dest_path).is_ok() {

@@ -1237,6 +1237,48 @@ pub struct FabushiBotSummaryDto {
     pub coding_agent: Option<crate::coding_agent_contracts::CodingAgentBotConfig>,
 }
 
+/// Safe public summary of a Fabushi Bot's trusted skill exposed for Desktop local execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PublicBotSkillSummaryDto {
+    pub name: String,
+    pub description: String,
+    pub content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub category: String,
+}
+
+/// Read-only public execution bundle for running any visible non-standard Fabushi Bot
+/// (including official/public companion bots like `@fabushi_bot`) locally on Desktop without
+/// exposing owner-private secrets, API keys, or private owner memories.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PublicBotRuntimeBundleDto {
+    pub bot_user_id: i64,
+    pub owner_user_id: i64,
+    pub agent_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    pub preferred_model: String,
+    pub thinking_level: String,
+    pub approval_mode: String,
+    pub toolset_preset: String,
+    pub is_official: bool,
+    pub inline_mode_enabled: bool,
+    pub commands: Vec<BotCommandSpec>,
+    pub avatar_shape: String,
+    pub avatar_color: String,
+    pub skills: Vec<PublicBotSkillSummaryDto>,
+    pub companion_apps: Vec<MiniAppEntry>,
+    pub cloud_kv: std::collections::BTreeMap<String, String>,
+}
+
 /// Response returned when creating a first-class Fabushi Bot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct FabushiBotCreateResponse {

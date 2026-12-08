@@ -2398,6 +2398,10 @@ async fn tool_computer_exec(args: Value, ctx: &HermesToolContext) -> HermesToolR
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .map(|ms| ms.clamp(1_000, 120_000));
 
     let req = AgentComputerExecInput {
         node_id,
@@ -2405,6 +2409,7 @@ async fn tool_computer_exec(args: Value, ctx: &HermesToolContext) -> HermesToolR
         op: "shell_exec".to_string(),
         command: Some(command),
         cwd,
+        timeout_ms,
         ..Default::default()
     };
 

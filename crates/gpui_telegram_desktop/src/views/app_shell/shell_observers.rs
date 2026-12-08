@@ -36,8 +36,9 @@ use crate::views::settings::{
     sections::{BillingCenterTab, settings_billing::format_usd_micros},
     settings_type::SettingsSectionType,
 };
+use crate::views::app_shell::shell_bot_browser::ActiveBotExecutionSurface;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell, toggled_language_code};
-use crate::views::stage::session_hud::SessionHudAction;
+use crate::views::stage::session_hud::{ExecutionLocationHudState, SessionHudAction};
 use crate::views::usage_dialog::{UsageDialogEvent, UsageDialogView};
 
 fn other_input_owns_ime(shell: &AppShell, cx: &gpui::App) -> bool {
@@ -45,6 +46,27 @@ fn other_input_owns_ime(shell: &AppShell, cx: &gpui::App) -> bool {
 }
 
 impl AppShell {
+    /// Synchronizes the active chat's local/cloud execution surface & workspace info into the
+    /// ConversationStage Session HUD pill and popover without redundant redraws.
+    pub(crate) fn sync_active_bot_execution_hud_to_stage(&mut self, cx: &mut Context<Self>) {
+        let active_chat_id = self.stage.read(cx).active_chat_id;
+        let hud_info = active_chat_id
+            .and_then(|cid| self.resolve_active_bot_execution_info(cid as i64, cx))
+            .map(|info| ExecutionLocationHudState {
+                bot_user_id: info.bot_user_id,
+                bot_display_name: info.bot_display_name,
+                is_local: info.surface == ActiveBotExecutionSurface::Local,
+                mode: info.preference,
+                locked_to_cloud: info.locked_to_cloud,
+                reason: info.reason,
+                workspace_path: info.workspace_path,
+                credential_summary: info.credential_summary,
+            });
+        self.stage.update(cx, |st, st_cx| {
+            st.set_execution_location(hud_info, st_cx);
+        });
+    }
+
     pub(crate) fn spawn_authed_shell_fut<R: 'static, Fut: Future<Output = R> + 'static>(
         &self,
         cx: &mut Context<Self>,
@@ -1651,12 +1673,42 @@ impl AppShell {
             if let Some(act) = bot_assist_act {
                 shell.handle_bot_assist_card_action(act, cx);
             }
-            if let Some(SessionHudAction::OpenUsageQuota) = hud_action {
-                shell.open_live_usage_dialog(cx);
+            if let Some(action) = hud_action {
+                match action {
+                    SessionHudAction::OpenUsageQuota => {
+                        shell.open_live_usage_dialog(cx);
+                    }
+                    SessionHudAction::SetBotExecutionMode { bot_user_id, mode } => {
+                        shell.set_bot_execution_mode(bot_user_id, mode, cx);
+                        shell.sync_active_bot_execution_hud_to_stage(cx);
+                    }
+                    SessionHudAction::OpenExecutionWorkspace(path) => {
+                        let trimmed = path.trim();
+                        let dir = std::path::Path::new(trimmed);
+                        if !trimmed.is_empty() && dir.exists() {
+                            crate::views::app_shell::shell_stage_actions::open_path_with_os(
+                                dir, false,
+                            );
+                        } else {
+                            let msg = tr_str(
+                                shell.active_lang_id(),
+                                "工作区目录尚未创建，将在首次本机执行时自动初始化",
+                                "Workspace directory has not been created yet; it will initialize on first local turn",
+                            )
+                            .to_string();
+                            shell.show_non_chat_toast(msg, 2800, cx);
+                        }
+                    }
+                    SessionHudAction::OpenAiProvidersSettings => {
+                        shell.open_ai_providers_settings(cx);
+                    }
+                    _ => {}
+                }
             }
             if shell.handle_stage_pending_actions_tracked(cx) {
                 shell_dirty = true;
             }
+            shell.sync_active_bot_execution_hud_to_stage(cx);
             let insp_open = st.read(cx).is_inspector_open;
             shell.inspector.update(cx, |insp, insp_cx| {
                 if !insp.floating_card_mode && insp.is_open != insp_open {
@@ -1716,6 +1768,7 @@ impl AppShell {
                 s.show_bot_start_bar.hash(&mut h);
                 s.profile_popover_open.hash(&mut h);
                 s.context_popover_open.hash(&mut h);
+                s.execution_popover_open.hash(&mut h);
                 s.context_usage
                     .as_ref()
                     .map(|u| (u.used_tokens, u.window_tokens, u.compacting))

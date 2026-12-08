@@ -67,7 +67,7 @@ pub struct UserVaultSyncPullResponse {
     pub items: Vec<UserVaultItemDto>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ArchiveLocalBotReplyRequest {
     pub bot_user_id: i64,
     pub text: String,
@@ -75,6 +75,12 @@ pub struct ArchiveLocalBotReplyRequest {
     pub reply_to_msg_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_nonce: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<i64>,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generative_card: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

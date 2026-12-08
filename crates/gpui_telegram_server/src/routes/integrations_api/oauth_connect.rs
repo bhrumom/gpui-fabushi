@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::{
     body::Bytes,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
 };
 use chrono::Utc;
@@ -24,10 +24,15 @@ use fabushi_harness::gateway::oauth::{
 use gpui_telegram_core::types::UserId;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use url::Url;
 
 use crate::routes::err_resp;
+use crate::routes::magpie_api::{
+    CLOUD_OAUTH_SYNC_METADATA_KEY, cloud_oauth_sync_disabled_response,
+    header_allows_cloud_oauth_sync, is_personal_chatgpt_oauth_integration,
+    is_server_multi_tenant_cloud_host,
+};
 use crate::server::{AppState, AuthBearer};
 
 use super::connect::{select_connect_method, strip_secret_fields_for_metadata};
@@ -112,6 +117,7 @@ fn build_codex_browser_authorize_url(
 
 pub async fn start_oauth(
     auth: AuthBearer,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     body: Bytes,
@@ -184,6 +190,14 @@ pub async fn start_oauth(
         Err(resp) => return resp,
     };
 
+    let explicit_cloud_oauth_opt_in = header_allows_cloud_oauth_sync(&headers);
+    if is_server_multi_tenant_cloud_host(&state.config.host)
+        && is_personal_chatgpt_oauth_integration(&resolved.info.id, &method.id)
+        && !explicit_cloud_oauth_opt_in
+    {
+        return cloud_oauth_sync_disabled_response();
+    }
+
     let validated_fields = match validate_form_answers(&method.fields, &req.fields) {
         Ok(v) => v,
         Err(e) => {
@@ -199,8 +213,12 @@ pub async fn start_oauth(
         return err_resp(StatusCode::BAD_REQUEST, "unsafe_upstream_url", &msg);
     }
     let mut metadata = req.metadata;
+    metadata.remove(CLOUD_OAUTH_SYNC_METADATA_KEY);
     for (k, v) in strip_secret_fields_for_metadata(method, &validated_fields) {
         metadata.insert(k, v);
+    }
+    if explicit_cloud_oauth_opt_in {
+        metadata.insert(CLOUD_OAUTH_SYNC_METADATA_KEY.to_string(), json!(true));
     }
 
     let integration_id = resolved.info.id.clone();

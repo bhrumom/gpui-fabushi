@@ -1,5 +1,66 @@
 [
   {
+    "version": "2.23.0",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.23.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面升级 Fabushi Local-First 本机优先 Bot 运行时与清晰双轨边界：桌面端解除对非本人拥有的公开伴生 Bot（含旗舰 `@fabushi_bot` 全球法布施）的本机路由限制，新增只读 `/api/v1/fabushi-bots/{bot_id}/public-runtime-bundle` 运行时元数据同步（公开人设、技能、伴生小程序上下文与用户专属 `cloud_kv`，绝不暴露创建者私有密钥或记忆）；严格保持标准外部 Webhook Bot、`@BotFather`、`@CreatorStudioBot` 与编程代理 Bot 走独立云端/专属轨道。",
+            "对话顶部状态栏新增透明执行位置徽章（**「本机」** / **「云端」**）与悬停/点击浮层：实时展示当前执行面、实际本机工作目录路径（支持一键打开目录）、当前凭证边界摘要，并支持按单个 Bot 一键切换**「优先本机」**与**「仅云端托管」**（持久化保存于账户偏好设置）。",
+            "补齐桌面端本机一等公民桥接能力：全量扩展本机 `PlatformIm` 工具转发（消息编辑/删除/置顶/表情回应、频道/话题/成员管理、投票、`invoke_miniapp_action` 及创作读写）、为本机 Bot 挂载跨节点 `Computer` 桥接（本机直通 + 远端转发），并修复悬浮 PiP 接管完成/关闭时本机等待器未唤醒的问题及补充接管暂停守卫与 HTTP 回退。",
+            "在 AI 供应商设置中新增**「本机 OAuth 凭证边界与云端托管」**配置卡片：默认严格保持本机 ChatGPT / Codex OAuth 仅用于本机运行（**「允许将本机 ChatGPT / Codex OAuth 同步至云端」**默认关闭），支持显式选择云端托管/移动端回退凭证模式（Fabushi 云端计费网关或自定义云端 API Key），并配合服务端多租户纵深防线校验显式授权头与自动清理未授权历史 OAuth 缓存。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "全面加固云端多用户工作区与运行状态隔离：修复服务端默认主引擎直接使用进程当前目录作为工作区的隐患，并按 `(user_id, bot_id)` 实行严格 LRU 隔离运行（独立于 `fabushi_agents/users/<user_id>/<agent_id>/{workspace, 状态库, 记忆, 技能}`），同时对单人自建 Bot 提供非破坏性平滑迁移，且绝不将公共旗舰 Bot 的历史共享数据复制到个人目录。",
+            "重构云端到桌面端远程 `computer_*` 实时控制管线：在主 WebSocket 网关新增按 `device_id` 精确路由与 `ComputerCommandDispatched` / `ComputerCommandCancelled` 实时推送事件，同步修复 DERP 通道静默丢弃待审批指令的问题与双通道去重（单 `command_id` 严格至多执行一次），并将服务端超时拆分为独立的两阶段机制（审批等待 90s 与审批后按 `timeout_ms` 动态计时的执行等待）；当收到远程审批请求时，桌面端自动前置窗口并触发系统原生通知，彻底消除默认审批模式下的超时问题。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复多租户与本机 Bot 引擎初始化时的 `PlatformImBridge` 桥接传播遗漏（含已有实例同步与用户隔离核心引擎），消除本机或云端工具调用偶发提示桥接未挂载的问题。",
+            "修复开放兼容聊天接口中流式中断回环测试的 SSRF 私有网络测试配置问题，提升全平台 CI 稳定性。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced the Fabushi Local-First Bot Runtime and Dual-Track Boundary: desktop local routing now supports non-owned public companion bots (including flagship `@fabushi_bot`) via a safe read-only `/api/v1/fabushi-bots/{bot_id}/public-runtime-bundle` endpoint (public persona, skills, companion MiniApp directives, and caller-scoped `cloud_kv` with zero owner secrets), while strictly keeping standard webhook bots, `@BotFather`, `@CreatorStudioBot`, and coding-agent bots on their dedicated tracks.",
+            "Added a transparent execution-location pill (**Local** / **Cloud**) and hover/click popover to the chat top status bar showing the active execution surface, resolved workspace path (with one-click folder reveal), active credential boundary, and a persisted per-bot **Local-First** vs **Cloud-Only** toggle.",
+            "Completed desktop in-process bridge parity: expanded local `PlatformIm` tool forwarding across IM actions, topics, channels, members, polls, `invoke_miniapp_action`, and creations; mounted cross-node `Computer` execution (with local fast-path) onto the local desktop bot host; and closed WebMCP takeover waiter leaks in PiP finish/close along with takeover pause guards and HTTP fallback.",
+            "Added a **Local OAuth Credential Boundary & Cloud Hosting** section in AI Provider settings keeping local ChatGPT / Codex OAuth strictly local-only by default (opt-in cloud sync toggle OFF by default), with explicit cloud fallback credential mode selection (Fabushi Cloud Gateway vs custom cloud API key) backed by multi-tenant server header enforcement and legacy OAuth pruning."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Enforced strict cloud per-user workspace and state isolation: eliminated the server CWD workspace leak and isolated cloud bot turns per `(user_id, bot_id)` under `fabushi_agents/users/<user_id>/<agent_id>/` (separate workspace, state DB, memory, and skills) with non-destructive single-owner migration that never copies shared flagship bot state into individual user directories.",
+            "Overhauled the cloud-to-desktop remote `computer_*` control pipeline with dual-channel real-time push (`device_id`-targeted WebSocket `ComputerCommandDispatched`/`Cancelled` events + fixed DERP unapproved command wakeup + at-most-once `command_id` dedup), two-phase server timeouts separating 90s approval wait from post-approval `timeout_ms` execution, 4s disconnected fallback polling, and immediate desktop foregrounding + native OS notifications for pending remote approvals."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed missing `PlatformImBridge` propagation on user-isolated server engines and existing bot instance re-syncs, preventing spurious unattached-bridge errors during tool calls.",
+            "Fixed loopback SSRF test configuration in `test_openai_chat_completions_midstream_client_abort_cancels_upstream` to restore cross-platform CI stability."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.22.1",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.22.1",

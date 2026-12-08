@@ -1,5 +1,6 @@
 use crate::net::api_computers::{
-    detect_local_host_info, detect_local_hostname, detect_real_lan_ips, execute_local_computer_op,
+    detect_local_host_info, detect_local_hostname, detect_real_lan_ips,
+    execute_approved_local_computer_command_once, execute_local_computer_op,
 };
 use crate::net::http_client::{HttpClient, HttpClientError};
 use crate::net::ws_transport::{
@@ -33,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -1442,6 +1443,7 @@ pub struct TailnetEngine {
     udp_socket: RwLock<Option<Arc<UdpSocket>>>,
     pending_stun: Mutex<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>,
     pending_approvals: Mutex<HashMap<String, LocalPendingApproval>>,
+    server_command_push_tx: broadcast::Sender<PendingComputerCommandDto>,
     inflight_rpc: Mutex<HashMap<String, mpsc::UnboundedSender<PeerApiFrame>>>,
     recent_exec_requests: Mutex<HashMap<String, Instant>>,
     replay_windows: Mutex<HashMap<String, ReplayWindow>>,
@@ -1469,6 +1471,7 @@ impl TailnetEngine {
             .expect("OS CSPRNG unavailable while initializing TailnetEngine");
         let session_id = try_random_nonzero_u64()
             .expect("OS CSPRNG unavailable while initializing TailnetEngine session_id");
+        let (server_command_push_tx, _) = broadcast::channel(64);
         Arc::new(Self {
             identity: RwLock::new(identity),
             device_id_override: RwLock::new(None),
@@ -1496,6 +1499,7 @@ impl TailnetEngine {
             udp_socket: RwLock::new(None),
             pending_stun: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
+            server_command_push_tx,
             inflight_rpc: Mutex::new(HashMap::new()),
             recent_exec_requests: Mutex::new(HashMap::new()),
             replay_windows: Mutex::new(HashMap::new()),
@@ -1515,6 +1519,12 @@ impl TailnetEngine {
             lifecycle_lock: Mutex::new(()),
             runtime_cfg: RwLock::new(None),
         })
+    }
+
+    /// Subscribes to real-time incoming computer commands pushed over DERP or Tailnet P2P
+    /// (including unapproved commands awaiting immediate host user confirmation).
+    pub fn subscribe_computer_command_pushes(&self) -> broadcast::Receiver<PendingComputerCommandDto> {
+        self.server_command_push_tx.subscribe()
     }
 
     fn clear_crypto_caches(&self) {
@@ -2950,7 +2960,9 @@ impl TailnetEngine {
             }
             DerpServerFrame::ServerCommandDispatch { command } => {
                 if command.requires_user_approval && !command.approved {
-                    // Server-queued commands needing approval are surfaced via ComputerListResponse.pending_approvals.
+                    // Immediately push unapproved commands to desktop UI subscribers instead of
+                    // dropping them and waiting for periodic HTTP list_computers polls.
+                    let _ = self.server_command_push_tx.send(command);
                     return;
                 }
                 let engine = Arc::clone(self);
@@ -2969,13 +2981,12 @@ impl TailnetEngine {
                 if let Some(rt) = handle {
                     rt.spawn(async move {
                         if !engine.is_gen_active(my_gen) { return; }
-                        let res = tokio::select! {
+                        let maybe_res = tokio::select! {
                             _ = engine.wait_gen_inactive(my_gen) => return,
-                            r = execute_local_computer_op(
-                                &command.node_id,
-                                &command.command_id,
-                                &command.operation,
-                            ) => r,
+                            r = execute_approved_local_computer_command_once(&command) => r,
+                        };
+                        let Some(res) = maybe_res else {
+                            return;
                         };
                         if !engine.is_gen_active(my_gen) { return; }
                         let frame = DerpClientFrame::CommandResult {
@@ -3904,6 +3915,7 @@ impl TailnetEngine {
                 operation: operation.clone(),
                 created_at_ms: now_ms(),
             };
+            let dto_push = dto.clone();
             {
                 let _gate = self.lifecycle_lock.lock();
                 if !self.is_gen_active(my_gen) {
@@ -3914,6 +3926,7 @@ impl TailnetEngine {
                     LocalPendingApproval { dto, decision_tx },
                 );
             }
+            let _ = self.server_command_push_tx.send(dto_push);
 
             // Inform the caller immediately so it suppresses the 1.5s DERP retry and awaits user approval.
             let pending_notice = PeerApiFrame::ApprovalPending {

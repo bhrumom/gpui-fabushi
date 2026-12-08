@@ -57,6 +57,7 @@ impl ClientFrameSender {
 #[derive(Clone)]
 struct WsSubscriberEntry {
     session_id: Option<String>,
+    device_id: Option<String>,
     sender: ClientFrameSender,
     evict_tx: Option<Arc<tokio::sync::watch::Sender<bool>>>,
     webmcp_capable: Arc<AtomicBool>,
@@ -627,6 +628,24 @@ impl GatewayHub {
         self.register_sender_inner(
             user_id,
             session_id,
+            None,
+            ClientFrameSender::Unbounded(sender),
+            None,
+        );
+    }
+
+    /// Register an active WebSocket connection sender associated with optional session_id and device_id.
+    pub fn register_session_with_device(
+        &self,
+        user_id: UserId,
+        session_id: Option<String>,
+        device_id: Option<String>,
+        sender: mpsc::UnboundedSender<WsServerFrame>,
+    ) {
+        self.register_sender_inner(
+            user_id,
+            session_id,
+            device_id,
             ClientFrameSender::Unbounded(sender),
             None,
         );
@@ -640,21 +659,30 @@ impl GatewayHub {
         session_id: Option<String>,
         sender: mpsc::Sender<WsServerFrame>,
     ) {
-        self.register_sender_inner(user_id, session_id, ClientFrameSender::Bounded(sender), None);
+        self.register_sender_inner(
+            user_id,
+            session_id,
+            None,
+            ClientFrameSender::Bounded(sender),
+            None,
+        );
     }
 
-    /// Register a bounded WebSocket connection sender paired with an eviction signal so full-queue
-    /// eviction actively closes the stalled socket instead of leaving it silently deaf.
+    /// Register a bounded WebSocket connection sender paired with an eviction signal and optional
+    /// verified `device_id` so full-queue eviction actively closes stalled sockets and device-scoped
+    /// commands can target the exact desktop host.
     fn register_bounded_session_with_evict(
         &self,
         user_id: UserId,
         session_id: Option<String>,
+        device_id: Option<String>,
         sender: mpsc::Sender<WsServerFrame>,
         evict_tx: Arc<tokio::sync::watch::Sender<bool>>,
     ) {
         self.register_sender_inner(
             user_id,
             session_id,
+            device_id,
             ClientFrameSender::Bounded(sender),
             Some(evict_tx),
         );
@@ -664,6 +692,7 @@ impl GatewayHub {
         &self,
         user_id: UserId,
         session_id: Option<String>,
+        device_id: Option<String>,
         sender: ClientFrameSender,
         evict_tx: Option<Arc<tokio::sync::watch::Sender<bool>>>,
     ) {
@@ -671,14 +700,119 @@ impl GatewayHub {
             return;
         }
         self.ensure_bus_started();
+        let normalized_device_id = device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let mut subs = self.subscribers.write();
         subs.entry(user_id).or_default().push(WsSubscriberEntry {
             session_id,
+            device_id: normalized_device_id,
             sender,
             evict_tx,
             webmcp_capable: Arc::new(AtomicBool::new(false)),
         });
         info!("Registered new WebSocket connection for {}", user_id);
+    }
+
+    /// Pushes a real-time [`UpdateEvent`] to active WebSocket connection(s) belonging to
+    /// `(user_id, target_device_id)`, falling back to desktop/active sockets of `user_id` if no
+    /// socket recorded an explicit matching `device_id`, and returns `true` if at least one local
+    /// subscriber accepted the frame.
+    pub async fn send_to_user_device(
+        &self,
+        user_id: u64,
+        target_device_id: &str,
+        event: UpdateEvent,
+    ) -> bool {
+        let uid = UserId(user_id);
+        let target_dev = target_device_id.trim();
+        let frame = WsServerFrame::Update(event);
+        let delivered = {
+            let mut subs = self.subscribers.write();
+            if let Some(entries) = subs.get_mut(&uid) {
+                entries.retain(|e| e.is_live());
+                let mut count = 0usize;
+
+                // 1. Exact device_id match (or session_id match for test harnesses).
+                if !target_dev.is_empty() {
+                    let has_device_match = entries.iter().any(|e| {
+                        e.device_id.as_deref() == Some(target_dev)
+                            || e.session_id.as_deref() == Some(target_dev)
+                    });
+                    if has_device_match {
+                        entries.retain(|e| {
+                            let matches = e.device_id.as_deref() == Some(target_dev)
+                                || e.session_id.as_deref() == Some(target_dev);
+                            if !matches {
+                                return true;
+                            }
+                            if e.sender.send(frame.clone()).is_ok() {
+                                count += 1;
+                                true
+                            } else {
+                                e.signal_evicted();
+                                false
+                            }
+                        });
+                    }
+                }
+
+                // 2. Fallback to untagged desktop (WebMCP-capable) subscribers when socket didn't carry device_id.
+                //    Never deliver to sockets explicitly bound to a DIFFERENT device_id (preserves isolation & event_bus fanout).
+                let allow_untagged = |e: &WsSubscriberEntry| {
+                    target_dev.is_empty() || e.device_id.is_none()
+                };
+                if count == 0 && !entries.is_empty() {
+                    let has_desktop = entries.iter().any(|e| {
+                        allow_untagged(e) && e.webmcp_capable.load(Ordering::Relaxed)
+                    });
+                    if has_desktop {
+                        entries.retain(|e| {
+                            if !allow_untagged(e) || !e.webmcp_capable.load(Ordering::Relaxed) {
+                                return true;
+                            }
+                            if e.sender.send(frame.clone()).is_ok() {
+                                count += 1;
+                                true
+                            } else {
+                                e.signal_evicted();
+                                false
+                            }
+                        });
+                    }
+                }
+
+                // 3. Final fallback: deliver only to untagged active subscribers of `user_id`
+                //    (never to sockets explicitly tagged with a different device_id).
+                if count == 0 && !entries.is_empty() {
+                    entries.retain(|e| {
+                        if !allow_untagged(e) {
+                            return true;
+                        }
+                        if e.sender.send(frame.clone()).is_ok() {
+                            count += 1;
+                            true
+                        } else {
+                            e.signal_evicted();
+                            false
+                        }
+                    });
+                }
+
+                if entries.is_empty() {
+                    subs.remove(&uid);
+                }
+                count > 0
+            } else {
+                false
+            }
+        };
+        if !delivered {
+            self.publish_to_event_bus(format!("user:{user_id}"), &frame);
+        }
+        delivered
     }
 
     /// Unregister a specific bounded connection sender for a user
@@ -2765,6 +2899,7 @@ pub async fn handle_ws_socket_with_session_and_device_weak(
     hub.register_bounded_session_with_evict(
         user_id,
         session_id.clone(),
+        normalized_device_id.clone(),
         tx_raw.clone(),
         evict_tx,
     );

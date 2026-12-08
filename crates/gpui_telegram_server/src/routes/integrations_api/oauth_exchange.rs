@@ -124,6 +124,21 @@ pub(crate) async fn finalize_oauth_outcome(
         .unwrap_or_else(|| format!("{} ({})", extra.integration_id, extra.method_id));
     let activate = activate_override.or(extra.activate);
 
+    if crate::routes::magpie_api::is_server_multi_tenant_cloud_host(&state.config.host)
+        && crate::routes::magpie_api::is_personal_chatgpt_oauth_integration(
+            &extra.integration_id,
+            &extra.method_id,
+        )
+        && !crate::routes::magpie_api::metadata_has_cloud_oauth_opt_in(&metadata)
+    {
+        let _ = state.oauth_attempts.fail_oauth_attempt(
+            &ctx.attempt_id,
+            "cloud_oauth_sync_disabled".to_string(),
+            now_ms,
+        );
+        return Err(crate::routes::magpie_api::cloud_oauth_sync_disabled_response());
+    }
+
     let summary = insert_credential(
         &state.db,
         &key,

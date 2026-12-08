@@ -133,6 +133,41 @@ pub(crate) fn ensure_cloud_miniapp_studio_bridge_if_absent(
     engine.set_miniapp_studio_bridge(bridge);
 }
 
+/// Resolves a strictly per-`(user_id, bot_id)` isolated cloud [`HermesEngine`].
+///
+/// - When `bot_id` is a valid non-BotFather Fabushi bot, hydrates the bot template on
+///   `state.fabushi_bots` and resolves (or lazily creates) the user's isolated engine under
+///   `fabushi_agents/users/<user_id>/<agent_id>/`.
+/// - When `bot_id` is `None`, delegates to `state.try_harness_agent_for_user(user_id)`.
+pub(crate) async fn resolve_hermes_for_user_and_bot(
+    state: &AppState,
+    user_id: impl Into<UserId>,
+    bot_id: Option<i64>,
+) -> Arc<HermesEngine> {
+    let uid: UserId = user_id.into();
+    if let Some(bid) = bot_id {
+        if bid > 0 && bid != crate::db::miniapp_store::BOTFATHER_USER_ID as i64 {
+            let _ = crate::routes::bots_miniapps::ensure_fabushi_bot_hydrated(state, bid);
+            if uid.0 > 0 {
+                if let Some(eng) = state
+                    .fabushi_bots
+                    .resolve_engine_for_user_and_bot(uid.0, bid)
+                    .await
+                {
+                    return eng;
+                }
+            }
+            return resolve_hermes_for_bot(state, Some(bid as u64));
+        }
+    }
+    if uid.0 > 0 {
+        if let Ok(eng) = state.try_harness_agent_for_user(uid) {
+            return eng;
+        }
+    }
+    state.fabushi_core()
+}
+
 pub(crate) fn resolve_hermes_for_user_scope(
     state: &AppState,
     user_id: UserId,
@@ -192,6 +227,45 @@ fn resolve_hermes_for_session(
         return resolve_hermes_for_bot(state, bot_id);
     }
     state.fabushi_bots.engine_for_session(None, session_id)
+}
+
+/// Resolves an *existing* session engine strictly scoped to `user_id`, returning `None` when
+/// `session_id` does not yet exist anywhere so brand-new sessions always execute on the caller's
+/// isolated `preferred` engine rather than falling back to a shared bot engine.
+fn resolve_existing_hermes_session_for_user(
+    state: &AppState,
+    user_id: u64,
+    bot_id: Option<u64>,
+    preferred: &Arc<HermesEngine>,
+    session_id: &str,
+) -> Option<Arc<HermesEngine>> {
+    if preferred
+        .store()
+        .get_session(session_id)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Some(Arc::clone(preferred));
+    }
+    if let Some(eng) =
+        state
+            .fabushi_bots
+            .engine_for_user_session(user_id, bot_id.map(|b| b as i64), session_id)
+    {
+        return Some(eng);
+    }
+    let legacy = resolve_hermes_for_session(state, bot_id, session_id);
+    if legacy
+        .store()
+        .get_session(session_id)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Some(legacy);
+    }
+    None
 }
 
 pub(crate) fn map_proto_buttons(
@@ -1060,8 +1134,10 @@ pub(crate) fn bot_execution_policy_is_yolo(
         .unwrap_or(false)
 }
 
-pub(crate) fn resolve_and_apply_bot_session_policy(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_and_apply_bot_session_policy_on_engine(
     state: &AppState,
+    engine: &Arc<HermesEngine>,
     user_id: u64,
     bot_user_id: UserId,
     chat_id: Option<ChatId>,
@@ -1070,7 +1146,6 @@ pub(crate) fn resolve_and_apply_bot_session_policy(
     model_override: Option<&str>,
     force_yolo: bool,
 ) -> gpui_telegram_core::error::Result<(String, bool)> {
-    let engine = resolve_hermes_for_bot(state, Some(bot_user_id.0));
     let sess = engine.resolve_or_create_session(
         session_id_hint,
         chat_id.map(|c| c.0),
@@ -1091,6 +1166,30 @@ pub(crate) fn resolve_and_apply_bot_session_policy(
         }
     }
     Ok((sess.id, yolo))
+}
+
+pub(crate) fn resolve_and_apply_bot_session_policy(
+    state: &AppState,
+    user_id: u64,
+    bot_user_id: UserId,
+    chat_id: Option<ChatId>,
+    session_id_hint: Option<&str>,
+    source: &str,
+    model_override: Option<&str>,
+    force_yolo: bool,
+) -> gpui_telegram_core::error::Result<(String, bool)> {
+    let engine = resolve_hermes_for_bot(state, Some(bot_user_id.0));
+    resolve_and_apply_bot_session_policy_on_engine(
+        state,
+        &engine,
+        user_id,
+        bot_user_id,
+        chat_id,
+        session_id_hint,
+        source,
+        model_override,
+        force_yolo,
+    )
 }
 
 pub(crate) fn build_enriched_bot_turn_context(
@@ -3092,10 +3191,12 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
         state,
         params.bot_user_id.0 as i64,
     );
-    let target_engine = bot_inst
-        .as_ref()
-        .map(|i| i.hermes())
-        .unwrap_or_else(|| state.fabushi_core());
+    let target_engine = resolve_hermes_for_user_and_bot(
+        state,
+        params.sender_id,
+        Some(params.bot_user_id.0 as i64),
+    )
+    .await;
     let mut exec_guard = state.fabushi_bots.begin_bot_execution(
         params.bot_user_id.0 as i64,
         params.chat_id.0,
@@ -3148,8 +3249,9 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
 
     let group_session_key =
         is_group_chat.then(|| gpui_telegram_agent::room_session_key(params.chat_id.0));
-    let session_id_opt = resolve_and_apply_bot_session_policy(
+    let session_id_opt = resolve_and_apply_bot_session_policy_on_engine(
         state,
+        &target_engine,
         params.sender_id.0,
         params.bot_user_id,
         Some(params.chat_id),
@@ -3338,13 +3440,14 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
     {
         let (sp, delta) = state
             .fabushi_bots
-            .build_turn_system_prompt_with_group_context(
+            .build_turn_system_prompt_with_user_workspace_context(
                 params.bot_user_id.0 as i64,
                 params.chat_id.0,
                 enriched_sp.as_deref().unwrap_or(""),
                 &room_groups,
                 &mentioned_teammates,
                 group_prompt_ctx.as_ref(),
+                Some(&target_engine.config().workspace_root),
             );
         (
             if sp.trim().is_empty() {
@@ -4082,10 +4185,21 @@ pub async fn hermes_turns_create(
     let bot_id_u64 = bot_id
         .as_deref()
         .and_then(|b| b.trim().trim_start_matches("bot_").parse::<u64>().ok());
-    let engine = resolve_hermes_for_bot(&state, bot_id_u64);
-    let sess_engine_opt = session_id
-        .as_deref()
-        .map(|sid| resolve_hermes_for_session(&state, bot_id_u64, sid));
+    let engine = resolve_hermes_for_user_and_bot(
+        &state,
+        auth.user_id,
+        bot_id_u64.map(|bid| bid as i64),
+    )
+    .await;
+    let sess_engine_opt = session_id.as_deref().and_then(|sid| {
+        resolve_existing_hermes_session_for_user(
+            &state,
+            auth.user_id.0,
+            bot_id_u64,
+            &engine,
+            sid,
+        )
+    });
     let effective_bot_id = sess_engine_opt
         .as_ref()
         .and_then(|se| resolve_effective_bot_id(&state, bot_id_u64, se))
@@ -4179,8 +4293,15 @@ pub async fn hermes_turns_create(
         });
     }
     if let Some(ref sid) = session_id {
-        let sess_engine = resolve_hermes_for_session(&state, bot_id_u64, sid);
-        if let Ok(Some(existing)) = sess_engine.store().get_session(sid) {
+        let existing_opt = resolve_existing_hermes_session_for_user(
+            &state,
+            auth.user_id.0,
+            bot_id_u64,
+            &engine,
+            sid,
+        )
+        .and_then(|se| se.store().get_session(sid).ok().flatten());
+        if let Some(existing) = existing_opt {
             if chat_id.is_some() && existing.chat_id.is_some() && existing.chat_id != chat_id {
                 return err_resp(
                     StatusCode::FORBIDDEN,
@@ -4214,8 +4335,9 @@ pub async fn hermes_turns_create(
         }
     }
     if let Some(bid_num) = bot_id_u64 {
-        if let Ok((sid, _)) = resolve_and_apply_bot_session_policy(
+        if let Ok((sid, _)) = resolve_and_apply_bot_session_policy_on_engine(
             &state,
+            &engine,
             auth.user_id.0,
             UserId(bid_num),
             chat_id.map(ChatId),
@@ -8632,7 +8754,12 @@ pub async fn hermes_talk_turn(
     }
 
     let bot_id_u64 = parse_bot_id_u64(payload.get("bot_id"));
-    let engine = resolve_hermes_for_bot(&state, bot_id_u64);
+    let engine = resolve_hermes_for_user_and_bot(
+        &state,
+        auth.user_id,
+        bot_id_u64.map(|bid| bid as i64),
+    )
+    .await;
     let voice_preset = payload
         .get("voice_preset")
         .and_then(|v| v.as_str())
@@ -8644,8 +8771,15 @@ pub async fn hermes_talk_turn(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let sess_engine_opt = requested_sid.as_deref().map(|req_sid| {
-        resolve_hermes_for_session(&state, bot_id_u64, &format!("hermes_{req_sid}"))
+    let sess_engine_opt = requested_sid.as_deref().and_then(|req_sid| {
+        let full_sid = format!("hermes_{req_sid}");
+        resolve_existing_hermes_session_for_user(
+            &state,
+            auth.user_id.0,
+            bot_id_u64,
+            &engine,
+            &full_sid,
+        )
     });
     let effective_bot_id = sess_engine_opt
         .as_ref()
@@ -8903,9 +9037,11 @@ pub async fn hermes_talk_turn(
     );
 
     let talk_sid = format!("hermes_{session_id}");
+    let run_engine = sess_engine_opt.unwrap_or(engine);
     if let Some(bid) = effective_bot_id {
-        let _ = resolve_and_apply_bot_session_policy(
+        let _ = resolve_and_apply_bot_session_policy_on_engine(
             &state,
+            &run_engine,
             auth.user_id.0,
             UserId(bid),
             chat_id.map(ChatId),
@@ -8915,7 +9051,6 @@ pub async fn hermes_talk_turn(
             false,
         );
     }
-    let run_engine = sess_engine_opt.unwrap_or(engine);
     if effective_owner_uid != auth.user_id.0 {
         if let Ok(sess) = run_engine.resolve_or_create_session(
             Some(&talk_sid),
@@ -9824,7 +9959,12 @@ mod tests {
             let _ = axum::serve(mock_listener, mock_app).await;
         });
 
-        let (_dir, state) = test_state("openai_abort");
+        let _dir = TempMediaGuard::new("openai_abort");
+        let db = Arc::new(ServerDatabase::open_in_memory().expect("in-memory db"));
+        let mut cfg = ServerConfig::default();
+        cfg.media_storage_path = _dir.0.to_string_lossy().into_owned();
+        cfg.ssrf_allow_private_nets = true;
+        let state = Arc::new(AppState::with_db(cfg, db));
         let (user, _sess, tok) = state
             .session_manager
             .register("abort_user", "Pass123456!", "AbortUser", None, "CLI")
@@ -9833,7 +9973,8 @@ mod tests {
             let core = state
                 .try_harness_agent_for_user(user.user_id)
                 .expect("user core");
-            let provs = core.providers();
+            let uid_key = user.user_id.0.to_string();
+            let provs = core.resolve_providers(Some(&uid_key));
             for p in provs.list_providers() {
                 if p.id != "local_hermes" {
                     provs.remove_provider(&p.id);

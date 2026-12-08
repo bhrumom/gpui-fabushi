@@ -164,9 +164,77 @@ fn provider_to_magpie_view(cfg: &ProviderConfig, snap: &ProviderRouterState) -> 
     }
 }
 
-fn is_loopback_bind_host(host: &str) -> bool {
+/// Explicit opt-in header required from clients to permit personal ChatGPT/Codex OAuth
+/// storage or sync on non-loopback multi-tenant cloud servers.
+pub const HEADER_ALLOW_CLOUD_OAUTH_SYNC: &str = "x-fabushi-allow-cloud-oauth-sync";
+
+/// Credential metadata key stamped strictly by the server when `HEADER_ALLOW_CLOUD_OAUTH_SYNC`
+/// was explicitly sent at OAuth start.
+pub const CLOUD_OAUTH_SYNC_METADATA_KEY: &str = "cloud_oauth_sync_opted_in";
+
+pub fn is_loopback_bind_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
     matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+pub fn is_server_multi_tenant_cloud_host(host: &str) -> bool {
+    !is_loopback_bind_host(host)
+}
+
+pub fn header_allows_cloud_oauth_sync(headers: &HeaderMap) -> bool {
+    headers
+        .get(HEADER_ALLOW_CLOUD_OAUTH_SYNC)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+pub fn metadata_has_cloud_oauth_opt_in(
+    metadata: &std::collections::BTreeMap<String, Value>,
+) -> bool {
+    metadata
+        .get(CLOUD_OAUTH_SYNC_METADATA_KEY)
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+pub fn is_personal_chatgpt_oauth_integration(integration_id: &str, method_id: &str) -> bool {
+    let id_l = integration_id.trim().to_ascii_lowercase();
+    let m_l = method_id.trim().to_ascii_lowercase();
+    id_l == "chatgpt"
+        || id_l == "openai-chatgpt"
+        || (id_l == "openai" && m_l.starts_with("chatgpt-"))
+}
+
+pub fn is_personal_codex_provider_request(
+    api_mode: Option<ApiMode>,
+    base_url: Option<&str>,
+    provider_id: Option<&str>,
+) -> bool {
+    if api_mode == Some(ApiMode::CodexResponses) {
+        return true;
+    }
+    if base_url.is_some_and(|u| u.trim().to_ascii_lowercase().contains("chatgpt.com/backend-api/codex")) {
+        return true;
+    }
+    if let Some(pid) = provider_id {
+        let id_l = pid.trim().to_ascii_lowercase();
+        if id_l == "codex_oauth"
+            || id_l.starts_with("codex:")
+            || id_l.starts_with("codex_acct:")
+            || id_l.starts_with("magpie_codex:")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn cloud_oauth_sync_disabled_response() -> Response {
+    err_resp(
+        StatusCode::FORBIDDEN,
+        "cloud_oauth_sync_disabled",
+        "Personal ChatGPT / Codex OAuth stays strictly local-only on Desktop by default. Use Fabushi Cloud Gateway or a Cloud API Key for cloud hosting, or pass explicit X-Fabushi-Allow-Cloud-OAuth-Sync: 1 opt-in.",
+    )
 }
 
 fn reject_forbidden_provider_headers(headers: &HashMap<String, String>) -> Result<(), Response> {
@@ -575,6 +643,7 @@ pub async fn sync_active_integration_to_magpie(
         }
     }
 
+    let mut cloud_oauth_opted_in = false;
     let (secret_opt, no_key_required, is_subscription) = match &decrypted.value {
         CredentialValue::Key { api_key } => (Some(api_key.clone()), false, false),
         CredentialValue::OAuth {
@@ -582,12 +651,27 @@ pub async fn sync_active_integration_to_magpie(
             account_id,
             ..
         } => {
-            if let Some(acct) = account_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if canonical_id == "chatgpt" || canonical_id == "openai" {
+            if canonical_id == "chatgpt" || canonical_id == "openai" {
+                let opted_in = active_summary
+                    .metadata
+                    .get(CLOUD_OAUTH_SYNC_METADATA_KEY)
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if is_server_multi_tenant_cloud_host(&state.config.host) && !opted_in {
+                    if router.remove_provider(&provider_id) {
+                        router.reconcile_active_provider();
+                        persist_user_router(state, user_id);
+                    }
+                    return;
+                }
+                if opted_in {
+                    cloud_oauth_opted_in = true;
+                }
+                if let Some(acct) = account_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     extra_headers.insert("ChatGPT-Account-Id".to_string(), acct.to_string());
                 }
             }
@@ -751,6 +835,7 @@ pub async fn sync_active_integration_to_magpie(
     cfg.enabled = true;
     cfg.is_subscription = is_subscription;
     cfg.no_key_required = no_key_required || default_no_key;
+    cfg.cloud_oauth_opted_in = cloud_oauth_opted_in;
     if let Some(secret) = secret_opt.filter(|s| !s.trim().is_empty()) {
         cfg.credentials = CredentialPool::with_single_key(
             format!("{provider_id}_{}", active_summary.credential_id),
@@ -1088,12 +1173,14 @@ pub(crate) async fn validate_router_providers_for_execution(
 async fn upsert_provider_impl(
     state: Arc<AppState>,
     user_id: UserId,
+    headers: HeaderMap,
     req: MagpieUpsertProviderRequest,
     path_id_override: Option<String>,
 ) -> Response {
     if let Err(resp) = reject_forbidden_provider_headers(&req.custom_headers) {
         return resp;
     }
+    let allow_cloud_oauth_sync = header_allows_cloud_oauth_sync(&headers);
     let preset_id_clean = req
         .preset_id
         .as_deref()
@@ -1109,6 +1196,18 @@ async fn upsert_provider_impl(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         });
+    let req_api_mode = req
+        .api_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(ApiMode::parse);
+    if is_server_multi_tenant_cloud_host(&state.config.host)
+        && !allow_cloud_oauth_sync
+        && is_personal_codex_provider_request(req_api_mode, req.base_url.as_deref(), explicit_pid)
+    {
+        return cloud_oauth_sync_disabled_response();
+    }
     if preset_id_clean.is_some()
         && (explicit_pid.is_some_and(|p| p.eq_ignore_ascii_case("local_hermes"))
             || preset_id_clean.is_some_and(|p| p.eq_ignore_ascii_case("local_hermes")))
@@ -1221,7 +1320,7 @@ async fn upsert_provider_impl(
     };
     let want_activate = req.activate;
 
-    let saved_cfg = if let Some(preset_id) = preset_id_clean {
+    let mut saved_cfg = if let Some(preset_id) = preset_id_clean {
         let input = MagpiePresetApplyInput {
             preset_id: preset_id.to_string(),
             region_id: req.region_id.clone(),
@@ -1265,6 +1364,25 @@ async fn upsert_provider_impl(
             Err(resp) => return resp,
         }
     };
+
+    if is_server_multi_tenant_cloud_host(&state.config.host)
+        && is_personal_codex_provider_request(
+            Some(saved_cfg.api_mode),
+            Some(&saved_cfg.base_url),
+            Some(&saved_cfg.id),
+        )
+    {
+        if !allow_cloud_oauth_sync {
+            if let Some(prev) = snap_before.providers.get(&saved_cfg.id).cloned() {
+                router.register_provider(prev);
+            } else {
+                router.remove_provider(&saved_cfg.id);
+            }
+            return cloud_oauth_sync_disabled_response();
+        }
+        saved_cfg.cloud_oauth_opted_in = true;
+        router.register_provider(saved_cfg.clone());
+    }
 
     if saved_cfg.api_mode != ApiMode::LocalHermes {
         if let Err(resp) = validate_provider_base_url(&state, &saved_cfg.base_url).await {
@@ -1336,10 +1454,11 @@ async fn upsert_provider_impl(
 /// POST / PUT /api/v1/hermes/magpie/providers
 pub async fn magpie_providers_upsert(
     auth: AuthBearer,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     Json(req): Json<MagpieUpsertProviderRequest>,
 ) -> Response {
-    upsert_provider_impl(state, auth.user_id, req, None).await
+    upsert_provider_impl(state, auth.user_id, headers, req, None).await
 }
 
 /// GET /api/v1/hermes/magpie/providers
@@ -1392,11 +1511,12 @@ pub async fn magpie_provider_get(
 /// PUT / PATCH /api/v1/hermes/magpie/providers/{id}
 pub async fn magpie_provider_update(
     auth: AuthBearer,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(req): Json<MagpieUpsertProviderRequest>,
 ) -> Response {
-    upsert_provider_impl(state, auth.user_id, req, Some(id)).await
+    upsert_provider_impl(state, auth.user_id, headers, req, Some(id)).await
 }
 
 /// DELETE /api/v1/hermes/magpie/providers/{id}
@@ -2297,6 +2417,7 @@ fn register_imported_spec(
         is_subscription: false,
         no_key_required: spec.api_key.as_ref().is_none_or(|k| k.trim().is_empty()),
         routing_strategy: None,
+        cloud_oauth_opted_in: false,
     };
     router.register_provider(cfg);
     for m in spec
@@ -5629,3 +5750,157 @@ pub async fn magpie_gateway_messages(
     )
     .await
 }
+
+#[cfg(test)]
+mod cloud_oauth_boundary_tests {
+    use super::*;
+    use crate::config::ServerConfig;
+    use axum::body::Bytes;
+    use gpui_telegram_core::SessionToken;
+
+    #[test]
+    fn cloud_oauth_policy_helpers_classify_headers_and_providers() {
+        let mut h = HeaderMap::new();
+        assert!(!header_allows_cloud_oauth_sync(&h));
+        h.insert(HEADER_ALLOW_CLOUD_OAUTH_SYNC, HeaderValue::from_static("0"));
+        assert!(!header_allows_cloud_oauth_sync(&h));
+        h.insert(HEADER_ALLOW_CLOUD_OAUTH_SYNC, HeaderValue::from_static("1"));
+        assert!(header_allows_cloud_oauth_sync(&h));
+        h.insert(
+            HEADER_ALLOW_CLOUD_OAUTH_SYNC,
+            HeaderValue::from_static("TRUE"),
+        );
+        assert!(header_allows_cloud_oauth_sync(&h));
+
+        assert!(!is_server_multi_tenant_cloud_host("127.0.0.1"));
+        assert!(!is_server_multi_tenant_cloud_host("localhost"));
+        assert!(!is_server_multi_tenant_cloud_host("::1"));
+        assert!(is_server_multi_tenant_cloud_host("0.0.0.0"));
+
+        assert!(is_personal_chatgpt_oauth_integration(
+            "chatgpt",
+            "chatgpt-token-sharing"
+        ));
+        assert!(is_personal_chatgpt_oauth_integration(
+            "openai",
+            "chatgpt-browser"
+        ));
+        assert!(is_personal_chatgpt_oauth_integration(
+            "openai",
+            "chatgpt-headless"
+        ));
+        assert!(!is_personal_chatgpt_oauth_integration("openai", "api-key"));
+        assert!(!is_personal_chatgpt_oauth_integration("fabushi", "device"));
+
+        assert!(is_personal_codex_provider_request(
+            Some(ApiMode::CodexResponses),
+            None,
+            None
+        ));
+        assert!(is_personal_codex_provider_request(
+            Some(ApiMode::ChatCompletions),
+            Some("https://chatgpt.com/backend-api/codex"),
+            None
+        ));
+        assert!(is_personal_codex_provider_request(
+            None,
+            None,
+            Some("codex:user@example.com")
+        ));
+        assert!(!is_personal_codex_provider_request(
+            Some(ApiMode::ChatCompletions),
+            Some("https://api.openai.com/v1"),
+            Some("custom-openai")
+        ));
+    }
+
+    #[tokio::test]
+    async fn multi_tenant_cloud_rejects_codex_and_chatgpt_oauth_without_opt_in_header() {
+        let cfg = ServerConfig {
+            host: "0.0.0.0".to_string(),
+            ssrf_allow_private_nets: true,
+            ..ServerConfig::default()
+        };
+        let state = Arc::new(AppState::new(cfg));
+        let uid = UserId(707_101);
+
+        // 1. CodexResponses upsert on multi-tenant cloud host WITHOUT opt-in header -> 403 Forbidden
+        let codex_json = json!({
+            "provider_id": "codex:user@example.com",
+            "api_mode": "codex_responses",
+            "base_url": "http://127.0.0.1:1/backend-api/codex",
+            "no_key_required": true,
+            "activate": false
+        });
+        let codex_req_denied: MagpieUpsertProviderRequest =
+            serde_json::from_value(codex_json.clone()).expect("deserialize codex req");
+        let denied_resp = upsert_provider_impl(
+            Arc::clone(&state),
+            uid,
+            HeaderMap::new(),
+            codex_req_denied,
+            None,
+        )
+        .await;
+        assert_eq!(denied_resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Same request WITH explicit `X-Fabushi-Allow-Cloud-OAuth-Sync: 1` passes the 403 gate
+        //    and sets `cloud_oauth_opted_in = true` with ZERO internal HTTP headers stored.
+        let mut opt_in_headers = HeaderMap::new();
+        opt_in_headers.insert(HEADER_ALLOW_CLOUD_OAUTH_SYNC, HeaderValue::from_static("1"));
+        let codex_req_allowed: MagpieUpsertProviderRequest =
+            serde_json::from_value(codex_json).expect("deserialize codex req allowed");
+        let allowed_resp = upsert_provider_impl(
+            Arc::clone(&state),
+            uid,
+            opt_in_headers,
+            codex_req_allowed,
+            None,
+        )
+        .await;
+        assert_eq!(allowed_resp.status(), StatusCode::OK);
+        let snap = user_router(&state, uid).snapshot();
+        let stored = snap
+            .providers
+            .get("codex:user@example.com")
+            .expect("opted-in codex provider stored");
+        assert!(stored.cloud_oauth_opted_in);
+        assert!(
+            stored.headers.is_empty(),
+            "internal opt-in marker must never be stored in outbound HTTP headers"
+        );
+
+        // 3. `/api/v1/integrations/openai/connect/oauth` (`chatgpt-browser`) WITHOUT opt-in header -> 403 Forbidden
+        //    even if the client tries to inject `metadata.cloud_oauth_sync_opted_in = true`.
+        let auth = AuthBearer {
+            session: SessionToken::new(
+                "sess-cloud-oauth-test",
+                uid,
+                Utc::now() + chrono::Duration::hours(1),
+                "test-desktop",
+                "tok-cloud-oauth-test",
+            ),
+            user_id: uid,
+            device_id: Some("dev-test".to_string()),
+        };
+        let oauth_body = Bytes::from(
+            json!({
+                "method_id": "chatgpt-browser",
+                "metadata": { "cloud_oauth_sync_opted_in": true }
+            })
+            .to_string(),
+        );
+        let oauth_resp = crate::routes::integrations_api::oauth_connect::start_oauth(
+            auth,
+            HeaderMap::new(),
+            State(Arc::clone(&state)),
+            Path("openai".to_string()),
+            oauth_body,
+        )
+        .await;
+        assert_eq!(oauth_resp.status(), StatusCode::FORBIDDEN);
+
+        state.shutdown();
+    }
+}
+

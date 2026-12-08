@@ -904,6 +904,11 @@ pub struct ProviderConfig {
     pub no_key_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_strategy: Option<RoutingStrategy>,
+    /// Server-side marker indicating the user explicitly opted in (`X-Fabushi-Allow-Cloud-OAuth-Sync: 1`)
+    /// to store personal ChatGPT/Codex OAuth credentials on a multi-tenant cloud server.
+    /// Never forwarded in outbound HTTP headers or exposed in `headers`.
+    #[serde(default)]
+    pub cloud_oauth_opted_in: bool,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -928,6 +933,7 @@ impl Default for ProviderConfig {
             is_subscription: false,
             no_key_required: false,
             routing_strategy: None,
+            cloud_oauth_opted_in: false,
         }
     }
 }
@@ -950,6 +956,7 @@ impl ProviderConfig {
             is_subscription: false,
             no_key_required: true,
             routing_strategy: None,
+            cloud_oauth_opted_in: false,
         }
     }
 
@@ -986,6 +993,7 @@ impl ProviderConfig {
             is_subscription: false,
             no_key_required: false,
             routing_strategy: None,
+            cloud_oauth_opted_in: false,
         }
     }
 
@@ -1194,6 +1202,7 @@ pub fn subscription_to_provider_config(sub: &SubscriptionAccount) -> ProviderCon
         is_subscription: true,
         no_key_required,
         routing_strategy: None,
+        cloud_oauth_opted_in: false,
     }
 }
 
@@ -3570,6 +3579,7 @@ impl ProviderRouter {
             is_subscription: false,
             no_key_required: preset.no_key,
             routing_strategy: existing.as_ref().and_then(|e| e.routing_strategy),
+            cloud_oauth_opted_in: existing.as_ref().is_some_and(|e| e.cloud_oauth_opted_in),
         };
 
         {

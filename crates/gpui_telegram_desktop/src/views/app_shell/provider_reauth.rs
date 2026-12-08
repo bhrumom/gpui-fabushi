@@ -911,18 +911,59 @@ pub fn native_integration_for_subscription_kind(
     }
 }
 
+/// Returns `true` for personal consumer OAuth subscription kinds whose tokens belong strictly
+/// on this desktop machine unless the user explicitly opts in to cloud OAuth sync.
+pub fn is_personal_consumer_oauth_kind(kind: SubscriptionKind) -> bool {
+    matches!(
+        kind,
+        SubscriptionKind::CodexChatGpt
+            | SubscriptionKind::ClaudeCode
+            | SubscriptionKind::GeminiCodeAssist
+            | SubscriptionKind::Antigravity
+            | SubscriptionKind::GrokSuperGrok
+            | SubscriptionKind::GitHubCopilot
+    )
+}
+
 /// Runs native in-app OAuth / Device Flow re-authentication through [`IntegrationsClient`]
-/// (`/api/v1/integrations/{id}/connect/oauth`), opening the authorize/verification URL in the
-/// system browser, polling until completion, and cancelling cleanly if `cancel_rx` fires.
+/// (`/api/v1/integrations/{id}/connect/oauth`), refusing remote cloud OAuth for personal consumer
+/// OAuth subscriptions (ChatGPT/Codex, Claude, Gemini, Antigravity, Grok, Copilot) by default.
 pub async fn run_integrations_client_oauth_reauth(
+    client: &IntegrationsClient,
+    kind: SubscriptionKind,
+    method_override: Option<&str>,
+    cancel_rx: watch::Receiver<bool>,
+    on_oauth_started: Option<Box<dyn FnOnce(StartOAuthResponse) + Send>>,
+) -> Result<ReauthSuccess, ReauthError> {
+    run_integrations_client_oauth_reauth_with_policy(
+        client,
+        kind,
+        method_override,
+        cancel_rx,
+        on_oauth_started,
+        false,
+    )
+    .await
+}
+
+/// Policy-aware variant of [`run_integrations_client_oauth_reauth`] requiring explicit
+/// `allow_cloud_oauth_sync == true` before initiating personal consumer OAuth on a remote server.
+pub async fn run_integrations_client_oauth_reauth_with_policy(
     client: &IntegrationsClient,
     kind: SubscriptionKind,
     method_override: Option<&str>,
     mut cancel_rx: watch::Receiver<bool>,
     on_oauth_started: Option<Box<dyn FnOnce(StartOAuthResponse) + Send>>,
+    allow_cloud_oauth_sync: bool,
 ) -> Result<ReauthSuccess, ReauthError> {
     if *cancel_rx.borrow() {
         return Err(ReauthError::Cancelled);
+    }
+    let is_remote = !fabushi_harness::gateway::is_loopback_server_url(&client.http().base_url);
+    if is_remote && is_personal_consumer_oauth_kind(kind) && !allow_cloud_oauth_sync {
+        return Err(ReauthError::Failed(
+            "本机个人 OAuth 凭证默认仅保存在本机，已阻止通过远程云端发起 OAuth 同步（可在「设置 → AI 供应商」显式开启）".to_string(),
+        ));
     }
     let (integration_id, default_method) = native_integration_for_subscription_kind(kind);
     let method_id = method_override
@@ -930,13 +971,14 @@ pub async fn run_integrations_client_oauth_reauth(
         .filter(|s| !s.is_empty())
         .unwrap_or(default_method);
 
-    let started = client
+    let scoped_client = client.clone().with_cloud_oauth_sync(allow_cloud_oauth_sync);
+    let started = scoped_client
         .start_oauth(
             integration_id,
             &StartOAuthRequest {
                 method_id: Some(method_id.to_string()),
                 activate: Some(true),
-                start_loopback: Some(true),
+                start_loopback: Some(!is_remote),
                 ..Default::default()
             },
         )

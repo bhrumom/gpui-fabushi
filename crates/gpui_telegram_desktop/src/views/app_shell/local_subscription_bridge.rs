@@ -1418,6 +1418,7 @@ pub async fn activate_subscription_with_local_fallback(
         sub_id,
         model,
         local_items,
+        false,
     )
     .await
 }
@@ -1432,6 +1433,32 @@ pub async fn activate_subscription_with_local_fallback_pinned(
     model: Option<&str>,
     local_items: &[ClientSubscriptionSyncItem],
 ) -> Result<SubscriptionActivationOutcome, String> {
+    activate_subscription_with_local_fallback_pinned_with_policy(
+        client,
+        expected_epoch,
+        base_url,
+        token,
+        sub_id,
+        model,
+        local_items,
+        false,
+    )
+    .await
+}
+
+/// Policy-aware variant of [`activate_subscription_with_local_fallback_pinned`] that forwards
+/// `X-Fabushi-Allow-Cloud-OAuth-Sync: 1` ONLY when the user explicitly enabled cloud OAuth sync.
+#[allow(clippy::too_many_arguments)]
+pub async fn activate_subscription_with_local_fallback_pinned_with_policy(
+    client: &Arc<TelegramClient>,
+    expected_epoch: u64,
+    base_url: &str,
+    token: &str,
+    sub_id: &str,
+    model: Option<&str>,
+    local_items: &[ClientSubscriptionSyncItem],
+    allow_cloud_oauth_sync: bool,
+) -> Result<SubscriptionActivationOutcome, String> {
     activate_subscription_with_local_fallback_inner(
         client,
         Some(expected_epoch),
@@ -1440,10 +1467,12 @@ pub async fn activate_subscription_with_local_fallback_pinned(
         sub_id,
         model,
         local_items,
+        allow_cloud_oauth_sync,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn activate_subscription_with_local_fallback_inner(
     client: &Arc<TelegramClient>,
     pinned_epoch: Option<u64>,
@@ -1452,6 +1481,7 @@ async fn activate_subscription_with_local_fallback_inner(
     sub_id: &str,
     model: Option<&str>,
     local_items: &[ClientSubscriptionSyncItem],
+    allow_cloud_oauth_sync: bool,
 ) -> Result<SubscriptionActivationOutcome, String> {
     let pinned = pinned_epoch.map(|e| (client.as_ref(), e));
     let http = fabushi_harness::gateway::build_proxy_aware_http_client(
@@ -1459,9 +1489,9 @@ async fn activate_subscription_with_local_fallback_inner(
         Some(Duration::from_secs(20)),
     );
 
-    // When connected to a remote server, never upload local OAuth credentials to the cloud:
-    // verify the local credential directly and activate it for local in-process execution.
-    if !is_loopback_server_url(base_url) {
+    // When connected to a remote server and cloud OAuth sync is not explicitly enabled, never
+    // upload local OAuth credentials to the cloud: verify and activate strictly locally.
+    if !is_loopback_server_url(base_url) && !allow_cloud_oauth_sync {
         if let Some(matched) = local_items
             .iter()
             .find(|i| i.account.id == sub_id)
@@ -1567,6 +1597,12 @@ async fn activate_subscription_with_local_fallback_inner(
         })
         .ok_or_else(|| format!("Subscription '{sub_id}' not found on server or local machine"))?;
 
+    if is_remote_personal_oauth_upload_blocked(base_url, &matched, allow_cloud_oauth_sync) {
+        return Err(
+            "本机个人 OAuth 凭证默认仅限本机使用，已拒绝上传至远程云端（可在「设置 → AI 供应商」显式开启云端同步）".to_string(),
+        );
+    }
+
     check_pinned_epoch(pinned, token)?;
     let bearer = resolve_fresh_bearer_token(&http, &matched).await?;
     check_pinned_epoch(pinned, token)?;
@@ -1574,7 +1610,7 @@ async fn activate_subscription_with_local_fallback_inner(
     let chosen_model = req.default_model.clone().unwrap_or_default();
     let saved = client
         .hermes
-        .magpie_save_provider(token, &req)
+        .magpie_save_provider_with_cloud_oauth_opt_in(token, &req, allow_cloud_oauth_sync)
         .await
         .map_err(|e| format!("Failed to sync & activate provider '{sub_id}': {e}"))?;
 
@@ -1588,6 +1624,22 @@ async fn activate_subscription_with_local_fallback_inner(
         state: Some(saved.state),
         used_legacy_fallback: true,
     })
+}
+
+/// Returns `true` when uploading `item` to `base_url` must be blocked because `base_url` is a
+/// non-loopback remote server, `allow_cloud_oauth_sync` is `false`, and `item` is a local-only
+/// personal OAuth subscription (e.g. ChatGPT / Codex OAuth or non-cross-device OAuth).
+pub fn is_remote_personal_oauth_upload_blocked(
+    base_url: &str,
+    item: &ClientSubscriptionSyncItem,
+    allow_cloud_oauth_sync: bool,
+) -> bool {
+    if is_loopback_server_url(base_url) || allow_cloud_oauth_sync {
+        return false;
+    }
+    item.account.kind == SubscriptionKind::CodexChatGpt
+        || item.codex_oauth.is_some()
+        || !is_cross_device_syncable_subscription(item)
 }
 
 /// Returns the local disk cache path for the compact `models.dev` live catalog.
@@ -1809,8 +1861,16 @@ pub async fn refresh_legacy_provider_token_once(
     sub_id: &str,
     model_override: Option<&str>,
 ) -> Result<(), String> {
-    refresh_legacy_provider_token_once_inner(client, None, base_url, token, sub_id, model_override)
-        .await
+    refresh_legacy_provider_token_once_inner(
+        client,
+        None,
+        base_url,
+        token,
+        sub_id,
+        model_override,
+        false,
+    )
+    .await
 }
 
 /// Session-epoch-pinned variant of [`refresh_legacy_provider_token_once`].
@@ -1822,6 +1882,29 @@ pub async fn refresh_legacy_provider_token_once_pinned(
     sub_id: &str,
     model_override: Option<&str>,
 ) -> Result<(), String> {
+    refresh_legacy_provider_token_once_pinned_with_policy(
+        client,
+        expected_epoch,
+        base_url,
+        token,
+        sub_id,
+        model_override,
+        false,
+    )
+    .await
+}
+
+/// Policy-aware variant of [`refresh_legacy_provider_token_once_pinned`] that blocks uploading
+/// local Codex / ChatGPT OAuth tokens to remote servers unless `allow_cloud_oauth_sync == true`.
+pub async fn refresh_legacy_provider_token_once_pinned_with_policy(
+    client: &Arc<TelegramClient>,
+    expected_epoch: u64,
+    base_url: &str,
+    token: &str,
+    sub_id: &str,
+    model_override: Option<&str>,
+    allow_cloud_oauth_sync: bool,
+) -> Result<(), String> {
     refresh_legacy_provider_token_once_inner(
         client,
         Some(expected_epoch),
@@ -1829,6 +1912,7 @@ pub async fn refresh_legacy_provider_token_once_pinned(
         token,
         sub_id,
         model_override,
+        allow_cloud_oauth_sync,
     )
     .await
 }
@@ -1840,6 +1924,7 @@ async fn refresh_legacy_provider_token_once_inner(
     token: &str,
     sub_id: &str,
     model_override: Option<&str>,
+    allow_cloud_oauth_sync: bool,
 ) -> Result<(), String> {
     let pinned = pinned_epoch.map(|e| (client.as_ref(), e));
     check_pinned_epoch(pinned, token)?;
@@ -1849,6 +1934,11 @@ async fn refresh_legacy_provider_token_once_inner(
         .into_iter()
         .find(|i| i.account.id == sub_id)
         .ok_or_else(|| format!("Local subscription '{sub_id}' no longer present"))?;
+    if is_remote_personal_oauth_upload_blocked(base_url, &matched, allow_cloud_oauth_sync) {
+        return Err(format!(
+            "Refused uploading local personal OAuth subscription '{sub_id}' to remote server while allow_cloud_oauth_sync is disabled"
+        ));
+    }
     let http = fabushi_harness::gateway::build_proxy_aware_http_client(
         Some(Duration::from_secs(10)),
         Some(Duration::from_secs(20)),
@@ -1858,7 +1948,7 @@ async fn refresh_legacy_provider_token_once_inner(
     let req = build_legacy_save_provider_request(&matched, bearer, model_override, false);
     client
         .hermes
-        .magpie_save_provider(token, &req)
+        .magpie_save_provider_with_cloud_oauth_opt_in(token, &req, allow_cloud_oauth_sync)
         .await
         .map(|_| ())
         .map_err(|e| format!("Legacy token keep-alive update failed: {e}"))
@@ -2711,5 +2801,49 @@ mod isolated_slot_permission_tests {
             ensure_owner_only_credential_dir(&file_path, "file slot", "codex").is_err(),
             "non-directory path must fail closed"
         );
+    }
+
+    #[test]
+    fn remote_personal_oauth_upload_guard_blocks_codex_unless_opted_in_or_loopback() {
+        let codex_item = ClientSubscriptionSyncItem {
+            account: fabushi_harness::gateway::SubscriptionAccount {
+                id: "codex:user@example.com".to_string(),
+                kind: SubscriptionKind::CodexChatGpt,
+                label: "Codex (user@example.com)".to_string(),
+                email: Some("user@example.com".to_string()),
+                account_id: Some("acct_123".to_string()),
+                plan: Some("plus".to_string()),
+                active: true,
+                base_url: Some("https://chatgpt.com/backend-api/codex".to_string()),
+                protocol: fabushi_harness::gateway::ProtocolKind::CodexResponses,
+                default_model: Some("gpt-5.4".to_string()),
+                source_path: "/Users/test/.codex/auth.json".to_string(),
+                expires_at_ms: None,
+                access_token: Some("eyJ.fake.jwt".to_string()),
+                headers: std::collections::BTreeMap::new(),
+            },
+            access_token: Some("eyJ.fake.jwt".to_string()),
+            raw_headers: std::collections::BTreeMap::new(),
+            vertex_adc: None,
+            codex_oauth: None,
+            region_id: None,
+            available_models: vec!["gpt-5.4".to_string()],
+        };
+
+        assert!(is_remote_personal_oauth_upload_blocked(
+            "https://connect.ombhrum.com",
+            &codex_item,
+            false
+        ));
+        assert!(!is_remote_personal_oauth_upload_blocked(
+            "https://connect.ombhrum.com",
+            &codex_item,
+            true
+        ));
+        assert!(!is_remote_personal_oauth_upload_blocked(
+            "http://127.0.0.1:8080",
+            &codex_item,
+            false
+        ));
     }
 }

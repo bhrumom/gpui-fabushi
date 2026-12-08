@@ -163,6 +163,11 @@ pub enum ClientDomainEvent {
         user_id: UserId,
         status: String,
     },
+    ComputerCommandDispatched(gpui_telegram_proto::computer_contracts::PendingComputerCommandDto),
+    ComputerCommandCancelled {
+        command_id: String,
+        computer_id: String,
+    },
     ChatAction {
         chat_id: Option<ChatId>,
         action: ChatActionEvent,
@@ -589,6 +594,18 @@ pub(crate) fn apply_update_event(
                 chat_id,
                 user_id,
                 status,
+            });
+        }
+        UpdateEvent::ComputerCommandDispatched(cmd) => {
+            out_events.push(ClientDomainEvent::ComputerCommandDispatched(cmd));
+        }
+        UpdateEvent::ComputerCommandCancelled {
+            command_id,
+            computer_id,
+        } => {
+            out_events.push(ClientDomainEvent::ComputerCommandCancelled {
+                command_id,
+                computer_id,
             });
         }
     }

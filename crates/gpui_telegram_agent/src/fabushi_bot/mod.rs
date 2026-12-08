@@ -65,7 +65,7 @@ use mahayana_host_runtime::runner::sand_agent_profile_prompt::{
 };
 use mahayana_host_runtime::storage::agent_paths::assert_valid_sand_agent_id;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -384,6 +384,58 @@ fn migrate_legacy_hermes_dir(legacy_dir: &Path, target_dir: &Path) {
     }
 }
 
+const MAX_CACHED_USER_BOT_ENGINES: usize = 256;
+
+/// Non-destructively copies legacy single-owner bot state from `<agents_root>/<agent_id>/`
+/// into `<agents_root>/users/<owner_user_id>/<agent_id>/` on first access so existing
+/// single-owner bots preserve workspace files, SQLite history, memory, and skills without
+/// deleting or altering the legacy directory.
+fn migrate_single_owner_legacy_bot_dir(legacy_agent_dir: &Path, user_agent_dir: &Path) {
+    if !legacy_agent_dir.exists() || legacy_agent_dir == user_agent_dir {
+        return;
+    }
+    let sentinel = user_agent_dir.join(".single_owner_migrated_v1");
+    if sentinel.exists() || user_agent_dir.join("hermes_state.db").exists() {
+        return;
+    }
+    if std::fs::create_dir_all(user_agent_dir).is_err() {
+        return;
+    }
+
+    let mut migrated_items = 0usize;
+    for fname in [
+        "hermes_state.db",
+        "hermes_state.db-wal",
+        "hermes_state.db-shm",
+        "MEMORY.md",
+        "USER.md",
+        "SOUL.md",
+    ] {
+        let src = legacy_agent_dir.join(fname);
+        let dst = user_agent_dir.join(fname);
+        if src.is_file() && !dst.exists() && std::fs::copy(&src, &dst).is_ok() {
+            migrated_items += 1;
+        }
+    }
+    for dname in ["workspace", "skills", "checkpoints"] {
+        let src = legacy_agent_dir.join(dname);
+        let dst = user_agent_dir.join(dname);
+        if src.is_dir() {
+            copy_dir_recursive_missing(&src, &dst);
+            migrated_items += 1;
+        }
+    }
+    let _ = std::fs::write(&sentinel, b"migrated\n");
+    if migrated_items > 0 {
+        tracing::info!(
+            from = %legacy_agent_dir.display(),
+            to = %user_agent_dir.display(),
+            migrated_items,
+            "Migrated legacy single-owner Fabushi bot state into per-user isolated directory"
+        );
+    }
+}
+
 pub struct FabushiBotHost {
     agents_root: PathBuf,
     _ephemeral_dir: Option<TempDir>,
@@ -404,6 +456,8 @@ pub struct FabushiBotHost {
     feed_service: RwLock<Option<Arc<fabushi_harness::feed::FabushiFeedService>>>,
     miniapp_studio_bridge: RwLock<Option<Arc<dyn MiniAppStudioHostBridge>>>,
     instances: RwLock<HashMap<i64, Arc<FabushiBotInstance>>>,
+    user_bot_engines: RwLock<HashMap<(u64, i64), Arc<HermesEngine>>>,
+    user_bot_engine_lru: Mutex<VecDeque<(u64, i64)>>,
     agent_id_index: RwLock<HashMap<String, i64>>,
     username_index: RwLock<HashMap<String, i64>>,
     core_registry: Arc<Mutex<BotRegistry>>,
@@ -429,10 +483,13 @@ impl FabushiBotHost {
         std::fs::create_dir_all(&root)?;
         let core_dir = root.join(OFFICIAL_DEFAULT_AGENT_ID);
         std::fs::create_dir_all(&core_dir)?;
+        let core_workspace = core_dir.join("workspace");
+        std::fs::create_dir_all(&core_workspace)?;
         if let Some(legacy_dir) = legacy_hermes_dir {
             migrate_legacy_hermes_dir(legacy_dir, &core_dir);
         }
         core_config.data_dir = Some(core_dir);
+        core_config.workspace_root = core_workspace;
         let default_model = core_config.default_model.clone();
         let core_engine = Arc::new(HermesEngine::new(core_config)?);
         core_engine.set_bound_agent_id(OFFICIAL_DEFAULT_AGENT_ID);
@@ -460,6 +517,8 @@ impl FabushiBotHost {
             feed_service: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
             instances: RwLock::new(HashMap::new()),
+            user_bot_engines: RwLock::new(HashMap::new()),
+            user_bot_engine_lru: Mutex::new(VecDeque::new()),
             agent_id_index: RwLock::new(HashMap::new()),
             username_index: RwLock::new(HashMap::new()),
             core_registry: Arc::new(Mutex::new(BotRegistry::default())),
@@ -475,7 +534,9 @@ impl FabushiBotHost {
         })?;
         let root = temp_dir.path().to_path_buf();
         let model = default_model.into();
-        let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let core_dir = root.join(OFFICIAL_DEFAULT_AGENT_ID);
+        let workspace_root = core_dir.join("workspace");
+        let _ = std::fs::create_dir_all(&workspace_root);
         let core_cfg = HermesEngineConfig {
             workspace_root,
             data_dir: None,
@@ -509,6 +570,8 @@ impl FabushiBotHost {
             feed_service: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
             instances: RwLock::new(HashMap::new()),
+            user_bot_engines: RwLock::new(HashMap::new()),
+            user_bot_engine_lru: Mutex::new(VecDeque::new()),
             agent_id_index: RwLock::new(HashMap::new()),
             username_index: RwLock::new(HashMap::new()),
             core_registry: Arc::new(Mutex::new(BotRegistry::default())),
@@ -547,6 +610,8 @@ impl FabushiBotHost {
             feed_service: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
             instances: RwLock::new(HashMap::new()),
+            user_bot_engines: RwLock::new(HashMap::new()),
+            user_bot_engine_lru: Mutex::new(VecDeque::new()),
             agent_id_index: RwLock::new(HashMap::new()),
             username_index: RwLock::new(HashMap::new()),
             core_registry: Arc::new(Mutex::new(BotRegistry::default())),
@@ -588,6 +653,327 @@ impl FabushiBotHost {
             }
         }
         out
+    }
+
+    fn for_each_non_core_engine(&self, f: impl Fn(&Arc<HermesEngine>)) {
+        if let Ok(instances) = self.instances.read() {
+            for inst in instances.values() {
+                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
+                    f(&inst.hermes);
+                }
+            }
+        }
+        if let Ok(user_engines) = self.user_bot_engines.read() {
+            for engine in user_engines.values() {
+                if !Arc::ptr_eq(engine, &self.core_engine) {
+                    f(engine);
+                }
+            }
+        }
+    }
+
+    fn wire_host_bridges_to_engine(&self, engine: &Arc<HermesEngine>) {
+        if Arc::ptr_eq(engine, &self.core_engine) {
+            return;
+        }
+        engine.sync_providers_from(self.core_engine.providers());
+        engine.share_user_providers_from(&self.core_engine);
+        engine.set_browser_subagent_model(self.browser_subagent_model());
+        engine.set_browser_subagent_max_iterations(self.browser_subagent_max_iterations());
+        engine.set_browser_subagent_only_mode(self.browser_subagent_only_mode());
+        if let Some(provider) = self
+            .computer_provider
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.computer_provider())
+        {
+            engine.set_computer_provider(provider);
+        }
+        if let Some(orch) = self
+            .bot_browser
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.bot_browser())
+        {
+            engine.set_bot_browser(orch);
+        }
+        engine.set_browser_registry(self.browser_registry());
+        engine.set_watch_runtime(self.watch_runtime());
+        if let Some(handler) = self
+            .teammate_handler
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.teammate_handler())
+        {
+            engine.set_teammate_handler(handler);
+        }
+        if let Some(bridge) = self
+            .platform_im_bridge
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.platform_im_bridge())
+        {
+            engine.set_platform_im_bridge(bridge);
+        }
+        if let Some(backend) = self
+            .agentic_backend
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.agentic_backend())
+        {
+            engine.set_agentic_backend(backend);
+        }
+        if let Some(ws) = self
+            .group_workspace_bridge
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.group_workspace_bridge())
+        {
+            engine.set_group_workspace_bridge(ws);
+        }
+        if let Some(dock) = self
+            .permission_dock
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.permission_dock())
+        {
+            engine.set_permission_dock(dock);
+        }
+        if let Some(reg) = self
+            .shared_mcp_registry
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            engine.set_shared_mcp_registry(reg);
+        } else {
+            engine.set_shared_mcp_registry(self.core_engine.effective_mcp_registry());
+        }
+        engine.set_workflow_service(self.workflow_service());
+        if let Some(feed) = self
+            .feed_service
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.core_engine.feed_service())
+        {
+            engine.set_feed_service(feed);
+        }
+        if let Some(bridge) = self.miniapp_studio_bridge() {
+            engine.set_miniapp_studio_bridge(bridge);
+        }
+    }
+
+    fn touch_user_bot_lru(&self, key: (u64, i64)) {
+        if let Ok(mut lru) = self.user_bot_engine_lru.lock() {
+            if let Some(pos) = lru.iter().position(|k| *k == key) {
+                lru.remove(pos);
+            }
+            lru.push_back(key);
+        }
+    }
+
+    /// Returns the canonical per-user isolated bot runtime directory:
+    /// `<agents_root>/users/<user_id>/<agent_id>/`.
+    pub fn user_bot_agent_dir(&self, user_id: u64, bot_user_id: i64) -> Option<PathBuf> {
+        if user_id == 0 {
+            return None;
+        }
+        let inst = self.get_by_user_id(bot_user_id)?;
+        Some(
+            self.agents_root
+                .join("users")
+                .join(user_id.to_string())
+                .join(&inst.agent_id),
+        )
+    }
+
+    /// Returns the canonical per-user isolated bot workspace root directory:
+    /// `<agents_root>/users/<user_id>/<agent_id>/workspace`.
+    pub fn user_bot_workspace_path(&self, user_id: u64, bot_user_id: i64) -> Option<PathBuf> {
+        self.user_bot_agent_dir(user_id, bot_user_id)
+            .map(|dir| dir.join("workspace"))
+    }
+
+    /// Resolves (or lazily constructs with bounded LRU caching) a strictly per-`(user_id, bot_user_id)`
+    /// isolated [`HermesEngine`] rooted at `<agents_root>/users/<user_id>/<agent_id>/` with
+    /// `workspace_root = <agents_root>/users/<user_id>/<agent_id>/workspace` and isolated SQLite,
+    /// `MEMORY.md`, `USER.md`, `SOUL.md`, `skills/`, tool outputs, and browser sandbox.
+    pub async fn resolve_engine_for_user_and_bot(
+        &self,
+        user_id: u64,
+        bot_user_id: i64,
+    ) -> Option<Arc<HermesEngine>> {
+        if user_id == 0 {
+            return None;
+        }
+        let inst = self.get_by_user_id(bot_user_id)?;
+        let key = (user_id, bot_user_id);
+        if let Some(existing) = self
+            .user_bot_engines
+            .read()
+            .ok()
+            .and_then(|map| map.get(&key).cloned())
+        {
+            self.touch_user_bot_lru(key);
+            existing.sync_providers_from(self.core_engine.providers());
+            existing.share_user_providers_from(&self.core_engine);
+            return Some(existing);
+        }
+
+        let agent_id = inst.agent_id.clone();
+        let settings = inst.settings();
+        let profile = inst.profile();
+        let user_agent_dir = self
+            .agents_root
+            .join("users")
+            .join(user_id.to_string())
+            .join(&agent_id);
+        let workspace_root = user_agent_dir.join("workspace");
+        if std::fs::create_dir_all(&workspace_root).is_err() {
+            return None;
+        }
+
+        // Non-destructive single-owner migration ONLY for private human-owned bots.
+        // NEVER migrate shared legacy `fabushi-ai-bot` (777_000) state into individual users.
+        if settings.owner_user_id > 0
+            && user_id == settings.owner_user_id as u64
+            && bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID
+        {
+            migrate_single_owner_legacy_bot_dir(&inst.agent_dir, &user_agent_dir);
+        }
+
+        // Seed SOUL.md from shared read-only bot template if absent.
+        let template_soul = inst.agent_dir.join("SOUL.md");
+        let user_soul = user_agent_dir.join("SOUL.md");
+        if template_soul.is_file() && !user_soul.exists() {
+            let _ = std::fs::copy(&template_soul, &user_soul);
+        }
+
+        let core_cfg = self.core_engine.config();
+        let effective_approval_mode = if !settings.approval_mode.trim().is_empty() {
+            Self::approval_mode_for_name(&settings.approval_mode)
+        } else {
+            core_cfg.default_approval_mode
+        };
+        let cfg = HermesEngineConfig {
+            workspace_root,
+            data_dir: Some(user_agent_dir),
+            default_model: settings.preferred_model.clone(),
+            default_preset: Self::toolset_preset_for_name(&settings.toolset_preset),
+            default_approval_mode: effective_approval_mode,
+            terminal_backend: core_cfg.terminal_backend.clone(),
+            allow_external_paths: core_cfg.allow_external_paths,
+            browser_subagent_model: self.browser_subagent_model(),
+            browser_subagent_max_iterations: self.browser_subagent_max_iterations(),
+            browser_subagent_only_mode: self.browser_subagent_only_mode(),
+            ..Default::default()
+        };
+
+        let created = match HermesEngine::new(cfg) {
+            Ok(eng) => Arc::new(eng),
+            Err(err) => {
+                tracing::error!(
+                    user_id,
+                    bot_user_id,
+                    agent_id = %agent_id,
+                    error = %err,
+                    "Failed initializing per-user isolated Fabushi bot engine"
+                );
+                return None;
+            }
+        };
+        created.set_bound_agent_id(&agent_id);
+        created.set_bot_author_identity(inst.author_identity());
+        self.wire_host_bridges_to_engine(&created);
+
+        if !profile.description.trim().is_empty() && !created.memory().has_soul() {
+            let _ = created.memory().write_soul(&SoulProfile::new(
+                &profile.name,
+                if profile.title.trim().is_empty() {
+                    "Fabushi Agent"
+                } else {
+                    profile.title.as_str()
+                },
+                &profile.description,
+            ));
+        }
+
+        let final_engine = if let Ok(mut map) = self.user_bot_engines.write() {
+            if let Some(existing) = map.get(&key).cloned() {
+                existing
+            } else {
+                if map.len() >= MAX_CACHED_USER_BOT_ENGINES {
+                    let evict_key = self
+                        .user_bot_engine_lru
+                        .lock()
+                        .ok()
+                        .and_then(|mut lru| {
+                            let idx = lru
+                                .iter()
+                                .position(|k| {
+                                    map.get(k).is_some_and(|v| Arc::strong_count(v) == 1)
+                                })
+                                .or_else(|| (!lru.is_empty()).then_some(0))?;
+                            lru.remove(idx)
+                        })
+                        .or_else(|| {
+                            map.iter()
+                                .find(|(_, v)| Arc::strong_count(v) == 1)
+                                .map(|(k, _)| *k)
+                                .or_else(|| map.keys().next().copied())
+                        });
+                    if let Some(ek) = evict_key {
+                        map.remove(&ek);
+                    }
+                }
+                map.insert(key, Arc::clone(&created));
+                created
+            }
+        } else {
+            created
+        };
+        self.touch_user_bot_lru(key);
+        Some(final_engine)
+    }
+
+    /// Searches strictly within `user_id`'s cached per-user isolated bot engines for an existing
+    /// `session_id` (never scanning other users' isolated engines).
+    pub fn engine_for_user_session(
+        &self,
+        user_id: u64,
+        bot_user_id: Option<i64>,
+        session_id: &str,
+    ) -> Option<Arc<HermesEngine>> {
+        if user_id == 0 {
+            return None;
+        }
+        let user_engines = self.user_bot_engines.read().ok()?;
+        for ((uid, bid), engine) in user_engines.iter() {
+            if *uid != user_id {
+                continue;
+            }
+            if bot_user_id.is_some_and(|target| target != *bid) {
+                continue;
+            }
+            if engine
+                .store()
+                .get_session(session_id)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return Some(Arc::clone(engine));
+            }
+        }
+        None
     }
 
     pub fn engine_for_session(
@@ -656,13 +1042,9 @@ impl FabushiBotHost {
         }
         self.core_engine
             .set_computer_provider(Arc::clone(&provider));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_computer_provider(Arc::clone(&provider));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_computer_provider(Arc::clone(&provider));
+        });
     }
 
     pub fn set_bot_browser(
@@ -675,13 +1057,9 @@ impl FabushiBotHost {
             *guard = Some(Arc::clone(&orchestrator));
         }
         self.core_engine.set_bot_browser(Arc::clone(&orchestrator));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_bot_browser(Arc::clone(&orchestrator));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_bot_browser(Arc::clone(&orchestrator));
+        });
     }
 
     pub fn workflow_service(&self) -> Arc<fabushi_harness::FabushiWorkflowService> {
@@ -699,13 +1077,9 @@ impl FabushiBotHost {
         }
         self.core_engine
             .set_workflow_service(Arc::clone(&service));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_workflow_service(Arc::clone(&service));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_workflow_service(Arc::clone(&service));
+        });
     }
 
     pub fn attach_browser_orchestrator_to_workflows(
@@ -715,14 +1089,9 @@ impl FabushiBotHost {
         self.set_bot_browser(Arc::clone(&orchestrator));
         self.core_engine
             .attach_browser_orchestrator_to_workflows(Arc::clone(&orchestrator));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes
-                        .attach_browser_orchestrator_to_workflows(Arc::clone(&orchestrator));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.attach_browser_orchestrator_to_workflows(Arc::clone(&orchestrator));
+        });
     }
 
     pub fn start_workflow_scheduler(
@@ -762,13 +1131,9 @@ impl FabushiBotHost {
             *guard = Arc::clone(&registry);
         }
         self.core_engine.set_browser_registry(Arc::clone(&registry));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_browser_registry(Arc::clone(&registry));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_browser_registry(Arc::clone(&registry));
+        });
     }
 
     pub fn register_browser_session(
@@ -815,6 +1180,11 @@ impl FabushiBotHost {
                 }
             }
         }
+        if let Ok(user_engines) = self.user_bot_engines.read() {
+            for engine in user_engines.values() {
+                engine.set_browser_subagent_model(model.clone());
+            }
+        }
     }
 
     pub fn browser_subagent_model(&self) -> Option<String> {
@@ -835,6 +1205,11 @@ impl FabushiBotHost {
                 }
             }
         }
+        if let Ok(user_engines) = self.user_bot_engines.read() {
+            for engine in user_engines.values() {
+                engine.set_browser_subagent_max_iterations(effective);
+            }
+        }
     }
 
     pub fn browser_subagent_max_iterations(&self) -> usize {
@@ -843,13 +1218,9 @@ impl FabushiBotHost {
 
     pub fn set_browser_subagent_only_mode(&self, enabled: bool) {
         self.core_engine.set_browser_subagent_only_mode(enabled);
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_browser_subagent_only_mode(enabled);
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_browser_subagent_only_mode(enabled);
+        });
     }
 
     pub fn browser_subagent_only_mode(&self) -> bool {
@@ -890,13 +1261,9 @@ impl FabushiBotHost {
             *guard = Arc::clone(&runtime);
         }
         self.core_engine.set_watch_runtime(Arc::clone(&runtime));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_watch_runtime(Arc::clone(&runtime));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_watch_runtime(Arc::clone(&runtime));
+        });
     }
 
     pub fn subscribe_watch_events(&self) -> broadcast::Receiver<WatchRuntimeEvent> {
@@ -928,13 +1295,9 @@ impl FabushiBotHost {
             *guard = Some(Arc::clone(&handler));
         }
         self.core_engine.set_teammate_handler(Arc::clone(&handler));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_teammate_handler(Arc::clone(&handler));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_teammate_handler(Arc::clone(&handler));
+        });
     }
 
     pub fn set_platform_im_bridge(&self, bridge: Arc<dyn PlatformImBridge>) {
@@ -942,13 +1305,9 @@ impl FabushiBotHost {
             *guard = Some(Arc::clone(&bridge));
         }
         self.core_engine.set_platform_im_bridge(Arc::clone(&bridge));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_platform_im_bridge(Arc::clone(&bridge));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_platform_im_bridge(Arc::clone(&bridge));
+        });
     }
 
     pub fn miniapp_studio_bridge(&self) -> Option<Arc<dyn MiniAppStudioHostBridge>> {
@@ -966,13 +1325,9 @@ impl FabushiBotHost {
         }
         self.core_engine
             .set_miniapp_studio_bridge(Arc::clone(&bridge));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_miniapp_studio_bridge(Arc::clone(&bridge));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_miniapp_studio_bridge(Arc::clone(&bridge));
+        });
     }
 
     pub fn set_agentic_backend(&self, backend: Arc<dyn AgenticStateBackend>) {
@@ -980,13 +1335,9 @@ impl FabushiBotHost {
             *guard = Some(Arc::clone(&backend));
         }
         self.core_engine.set_agentic_backend(Arc::clone(&backend));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_agentic_backend(Arc::clone(&backend));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_agentic_backend(Arc::clone(&backend));
+        });
     }
 
     pub fn set_group_workspace_bridge(&self, bridge: Arc<dyn GroupWorkspaceBridge>) {
@@ -995,13 +1346,9 @@ impl FabushiBotHost {
         }
         self.core_engine
             .set_group_workspace_bridge(Arc::clone(&bridge));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_group_workspace_bridge(Arc::clone(&bridge));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_group_workspace_bridge(Arc::clone(&bridge));
+        });
     }
 
     pub fn set_permission_dock(&self, dock: Arc<ToolPermissionDock>) {
@@ -1009,13 +1356,9 @@ impl FabushiBotHost {
             *guard = Some(Arc::clone(&dock));
         }
         self.core_engine.set_permission_dock(Arc::clone(&dock));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_permission_dock(Arc::clone(&dock));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_permission_dock(Arc::clone(&dock));
+        });
     }
 
     pub fn set_mcp_registry(&self, registry: Arc<RwLock<McpRegistry>>) {
@@ -1024,13 +1367,9 @@ impl FabushiBotHost {
         }
         self.core_engine
             .set_shared_mcp_registry(Arc::clone(&registry));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_shared_mcp_registry(Arc::clone(&registry));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_shared_mcp_registry(Arc::clone(&registry));
+        });
     }
 
     /// Attaches the local autonomous [`fabushi_harness::feed::FabushiFeedService`] to the core
@@ -1040,13 +1379,9 @@ impl FabushiBotHost {
             *guard = Some(Arc::clone(&service));
         }
         self.core_engine.set_feed_service(Arc::clone(&service));
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.set_feed_service(Arc::clone(&service));
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.set_feed_service(Arc::clone(&service));
+        });
     }
 
     pub fn feed_service(&self) -> Option<Arc<fabushi_harness::feed::FabushiFeedService>> {
@@ -1080,6 +1415,13 @@ impl FabushiBotHost {
     fn sync_instance_author_to_feed(&self, instance: &FabushiBotInstance) {
         let identity = instance.author_identity();
         instance.hermes.set_bot_author_identity(identity.clone());
+        if let Ok(user_engines) = self.user_bot_engines.read() {
+            for ((_, bid), engine) in user_engines.iter() {
+                if *bid == instance.bot_user_id {
+                    engine.set_bot_author_identity(identity.clone());
+                }
+            }
+        }
         if let Some(feed) = self.feed_service() {
             let claim_official = instance.bot_user_id == OFFICIAL_DEFAULT_BOT_USER_ID;
             let _ = feed.sync_author_bot_identity(&identity, claim_official);
@@ -1102,14 +1444,10 @@ impl FabushiBotHost {
 
     pub fn sync_all_providers(&self) {
         let upstream = self.core_engine.providers();
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.sync_providers_from(upstream);
-                    inst.hermes.share_user_providers_from(&self.core_engine);
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.sync_providers_from(upstream);
+            engine.share_user_providers_from(&self.core_engine);
+        });
     }
 
     /// Invalidates OS/PAC proxy caches, rebuilds HTTP connection pools, and clears stale route
@@ -1122,13 +1460,9 @@ impl FabushiBotHost {
                 .providers_for_user(uid)
                 .refresh_http_client();
         }
-        if let Ok(instances) = self.instances.read() {
-            for inst in instances.values() {
-                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
-                    inst.hermes.providers().refresh_http_client();
-                }
-            }
-        }
+        self.for_each_non_core_engine(|engine| {
+            engine.providers().refresh_http_client();
+        });
     }
 
     pub fn normalize_thinking_level(raw: Option<&str>) -> String {
@@ -1635,17 +1969,7 @@ impl FabushiBotHost {
                 );
             }
             if !Arc::ptr_eq(&existing.hermes, &self.core_engine) {
-                existing
-                    .hermes
-                    .sync_providers_from(self.core_engine.providers());
-                existing.hermes.share_user_providers_from(&self.core_engine);
-                if let Some(orch) = self.bot_browser() {
-                    existing.hermes.set_bot_browser(orch);
-                }
-                existing
-                    .hermes
-                    .set_browser_registry(self.browser_registry());
-                existing.hermes.set_watch_runtime(self.watch_runtime());
+                self.wire_host_bridges_to_engine(&existing.hermes);
             }
             let prof_snap = existing.profile();
             self.register_in_core_registry(
@@ -1821,65 +2145,8 @@ impl FabushiBotHost {
                 ..Default::default()
             };
             let engine = Arc::new(HermesEngine::new(bot_hermes_cfg)?);
-            engine.sync_providers_from(self.core_engine.providers());
-            engine.share_user_providers_from(&self.core_engine);
             engine.set_bound_agent_id(&agent_id);
-            if let Some(provider) = self.computer_provider.read().ok().and_then(|g| g.clone()) {
-                engine.set_computer_provider(provider);
-            } else if let Some(provider) = self.core_engine.computer_provider() {
-                engine.set_computer_provider(provider);
-            }
-            if let Some(orch) = self.bot_browser.read().ok().and_then(|g| g.clone()) {
-                engine.set_bot_browser(orch);
-            } else if let Some(orch) = self.core_engine.bot_browser() {
-                engine.set_bot_browser(orch);
-            }
-            engine.set_browser_registry(self.browser_registry());
-            engine.set_watch_runtime(self.watch_runtime());
-            if let Some(handler) = self.teammate_handler.read().ok().and_then(|g| g.clone()) {
-                engine.set_teammate_handler(handler);
-            } else if let Some(handler) = self.core_engine.teammate_handler() {
-                engine.set_teammate_handler(handler);
-            }
-            if let Some(bridge) = self.platform_im_bridge.read().ok().and_then(|g| g.clone()) {
-                engine.set_platform_im_bridge(bridge);
-            } else if let Some(bridge) = self.core_engine.platform_im_bridge() {
-                engine.set_platform_im_bridge(bridge);
-            }
-            if let Some(backend) = self.agentic_backend.read().ok().and_then(|g| g.clone()) {
-                engine.set_agentic_backend(backend);
-            } else if let Some(backend) = self.core_engine.agentic_backend() {
-                engine.set_agentic_backend(backend);
-            }
-            if let Some(ws) = self
-                .group_workspace_bridge
-                .read()
-                .ok()
-                .and_then(|g| g.clone())
-            {
-                engine.set_group_workspace_bridge(ws);
-            } else if let Some(ws) = self.core_engine.group_workspace_bridge() {
-                engine.set_group_workspace_bridge(ws);
-            }
-            if let Some(dock) = self.permission_dock.read().ok().and_then(|g| g.clone()) {
-                engine.set_permission_dock(dock);
-            } else if let Some(dock) = self.core_engine.permission_dock() {
-                engine.set_permission_dock(dock);
-            }
-            if let Some(reg) = self.shared_mcp_registry.read().ok().and_then(|g| g.clone()) {
-                engine.set_shared_mcp_registry(reg);
-            } else {
-                engine.set_shared_mcp_registry(self.core_engine.effective_mcp_registry());
-            }
-            engine.set_workflow_service(self.workflow_service());
-            if let Some(feed) = self.feed_service.read().ok().and_then(|g| g.clone()) {
-                engine.set_feed_service(feed);
-            } else if let Some(feed) = self.core_engine.feed_service() {
-                engine.set_feed_service(feed);
-            }
-            if let Some(bridge) = self.miniapp_studio_bridge() {
-                engine.set_miniapp_studio_bridge(bridge);
-            }
+            self.wire_host_bridges_to_engine(&engine);
             let runner = Arc::new(
                 AcpRunner::new(&runner_default_model).with_hermes_engine(Arc::clone(&engine)),
             );
@@ -1990,14 +2257,34 @@ impl FabushiBotHost {
             }
             if let Some(ref a) = patch.approval_mode {
                 st.approval_mode = Self::normalize_approval_mode_name(Some(a));
+                let mode = Self::approval_mode_for_name(&st.approval_mode);
                 if let Ok(mut sec) = instance.hermes.security().write() {
-                    sec.approvals.default_mode = Self::approval_mode_for_name(&st.approval_mode);
+                    sec.approvals.default_mode = mode;
+                }
+                if let Ok(user_engines) = self.user_bot_engines.read() {
+                    for ((_, bid), engine) in user_engines.iter() {
+                        if *bid == bot_user_id {
+                            if let Ok(mut sec) = engine.security().write() {
+                                sec.approvals.default_mode = mode;
+                            }
+                        }
+                    }
                 }
             }
             if let Some(ref p) = patch.toolset_preset {
                 st.toolset_preset = Self::normalize_toolset_preset_name(Some(p));
+                let preset = Self::toolset_preset_for_name(&st.toolset_preset);
                 if let Ok(mut reg) = instance.hermes.toolsets().write() {
-                    reg.apply_preset(Self::toolset_preset_for_name(&st.toolset_preset));
+                    reg.apply_preset(preset);
+                }
+                if let Ok(user_engines) = self.user_bot_engines.read() {
+                    for ((_, bid), engine) in user_engines.iter() {
+                        if *bid == bot_user_id {
+                            if let Ok(mut reg) = engine.toolsets().write() {
+                                reg.apply_preset(preset);
+                            }
+                        }
+                    }
                 }
             }
             if let Some(notify) = patch.notify_on_agent_updates {
@@ -2148,6 +2435,30 @@ impl FabushiBotHost {
         mentioned_teammates: &[AgentAddress],
         group_ctx: Option<&GroupTurnPromptContext>,
     ) -> (String, Option<String>) {
+        self.build_turn_system_prompt_with_user_workspace_context(
+            bot_user_id,
+            chat_id,
+            base_system_prompt,
+            room_groups,
+            mentioned_teammates,
+            group_ctx,
+            None,
+        )
+    }
+
+    /// Extended variant of [`FabushiBotHost::build_turn_system_prompt_with_group_context`]
+    /// that reports the active user-isolated `workspace_root` instead of global `agents_root`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_turn_system_prompt_with_user_workspace_context(
+        &self,
+        bot_user_id: i64,
+        chat_id: i64,
+        base_system_prompt: &str,
+        room_groups: &[AgentGroupAddress],
+        mentioned_teammates: &[AgentAddress],
+        group_ctx: Option<&GroupTurnPromptContext>,
+        isolated_workspace_root: Option<&Path>,
+    ) -> (String, Option<String>) {
         let Some(instance) = self.get_by_user_id(bot_user_id) else {
             if let Some(gctx) = group_ctx {
                 let guidance = build_group_turn_guidance(
@@ -2182,7 +2493,10 @@ impl FabushiBotHost {
         if !profile.description.trim().is_empty() {
             profile_lines.push(format!("Persona & Mandate: {}", profile.description));
         }
-        profile_lines.push(format!("Isolated Home: {}", instance.agent_dir.display()));
+        let effective_ws = isolated_workspace_root
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| instance.hermes.config().workspace_root.clone());
+        profile_lines.push(format!("Isolated Workspace: {}", effective_ws.display()));
         if group_ctx.is_some() {
             profile_lines.push(format!("Room Session Scope: {}", room_session_key(chat_id)));
         }
@@ -2194,9 +2508,8 @@ impl FabushiBotHost {
             .filter(|inst| inst.bot_user_id != bot_user_id)
             .map(|inst| inst.agent_address())
             .collect();
-        let root_str = self.agents_root.to_string_lossy();
-        let directory_prompt =
-            render_agent_directory_system_prompt(&others, room_groups, Some(root_str.as_ref()));
+        // Never leak the host's global `agents_root` directory into user-scoped turn prompts.
+        let directory_prompt = render_agent_directory_system_prompt(&others, room_groups, None);
 
         let mut profile_update_prefix = None;
         if let Ok(mut snaps) = instance.profile_snapshots.lock() {
@@ -2276,5 +2589,229 @@ impl FabushiBotHost {
             i += 1;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod user_isolation_tests {
+    use super::*;
+    use crate::computer::cloud_bridge::{
+        AgentCloudServerConfigInput, AgentComputerExecInput, AgentComputerExecOutput,
+        AgentComputerNodeSummary, BoxFuture as ComputerBoxFuture,
+    };
+    use crate::hermes::memory::MemoryTarget;
+    use crate::hermes::toolsets::{PlatformImBridge, PlatformImCaller};
+
+    struct DummyPlatformImBridge;
+    impl PlatformImBridge for DummyPlatformImBridge {
+        fn execute_im_tool<'a>(
+            &'a self,
+            _tool_name: &'a str,
+            _args: &'a Value,
+            _caller: PlatformImCaller,
+        ) -> ComputerBoxFuture<'a, std::result::Result<Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+        }
+    }
+
+    struct DummyComputerProvider;
+    impl ComputerCloudProvider for DummyComputerProvider {
+        fn list_computers<'a>(
+            &'a self,
+            _user_id: u64,
+            _bot_id: Option<u64>,
+        ) -> ComputerBoxFuture<'a, Result<Vec<AgentComputerNodeSummary>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn bind_bot_computer<'a>(
+            &'a self,
+            _user_id: u64,
+            _bot_id: u64,
+            _node_id: Option<String>,
+        ) -> ComputerBoxFuture<'a, Result<AgentComputerNodeSummary>> {
+            Box::pin(async { Ok(AgentComputerNodeSummary::default()) })
+        }
+        fn configure_cloud_server<'a>(
+            &'a self,
+            _user_id: u64,
+            _bot_id: Option<u64>,
+            _cfg: AgentCloudServerConfigInput,
+        ) -> ComputerBoxFuture<'a, Result<AgentComputerNodeSummary>> {
+            Box::pin(async { Ok(AgentComputerNodeSummary::default()) })
+        }
+        fn execute_on_computer<'a>(
+            &'a self,
+            _user_id: u64,
+            _req: AgentComputerExecInput,
+        ) -> ComputerBoxFuture<'a, Result<AgentComputerExecOutput>> {
+            Box::pin(async { Ok(AgentComputerExecOutput::default()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_new_unified_and_per_user_bot_isolation_no_cwd_or_cross_user_leak() {
+        let tmp = TempDir::new().expect("tempdir");
+        let agents_root = tmp.path().join("fabushi_agents");
+        let cwd = std::env::current_dir().expect("cwd");
+
+        // Deliberately pass server CWD as core_config.workspace_root to ensure new_unified overrides it.
+        let core_cfg = HermesEngineConfig {
+            workspace_root: cwd.clone(),
+            data_dir: None,
+            default_model: "hermes-local-v1".to_string(),
+            ..Default::default()
+        };
+        let host = FabushiBotHost::new_unified(&agents_root, core_cfg, None).expect("host");
+        let expected_core_ws = agents_root.join(OFFICIAL_DEFAULT_AGENT_ID).join("workspace");
+        assert_eq!(host.core_engine().config().workspace_root, expected_core_ws);
+        assert_ne!(host.core_engine().config().workspace_root, cwd);
+
+        // Seed legacy shared data under official bot 777_000 and prove individual users NEVER inherit it.
+        let official_legacy_secret = expected_core_ws.join("shared_secret.txt");
+        std::fs::write(&official_legacy_secret, "DO_NOT_LEAK_777000").expect("write legacy");
+        host.core_engine()
+            .memory()
+            .add(MemoryTarget::Memory, "shared_777000_legacy_mem")
+            .expect("write shared mem");
+
+        let official_spec = FabushiBotProvisionSpec {
+            bot_user_id: OFFICIAL_DEFAULT_BOT_USER_ID,
+            owner_user_id: 0,
+            username: "fabushi_bot".to_string(),
+            display_name: "Fabushi".to_string(),
+            description: "Official assistant".to_string(),
+            title: "Official Fabushi Agent".to_string(),
+            agent_id: Some(OFFICIAL_DEFAULT_AGENT_ID.to_string()),
+            avatar_shape: None,
+            avatar_color: None,
+            preferred_model: None,
+            thinking_level: None,
+            approval_mode: None,
+            toolset_preset: None,
+            commands: Vec::new(),
+            inline_mode_enabled: false,
+        };
+        host.provision_or_sync_bot(official_spec)
+            .expect("provision 777000");
+
+        let eng_a = host
+            .resolve_engine_for_user_and_bot(101, OFFICIAL_DEFAULT_BOT_USER_ID)
+            .await
+            .expect("eng_a");
+        let eng_b = host
+            .resolve_engine_for_user_and_bot(202, OFFICIAL_DEFAULT_BOT_USER_ID)
+            .await
+            .expect("eng_b");
+
+        assert_eq!(
+            eng_a.config().workspace_root,
+            agents_root
+                .join("users")
+                .join("101")
+                .join(OFFICIAL_DEFAULT_AGENT_ID)
+                .join("workspace")
+        );
+        assert_eq!(
+            eng_b.config().workspace_root,
+            agents_root
+                .join("users")
+                .join("202")
+                .join(OFFICIAL_DEFAULT_AGENT_ID)
+                .join("workspace")
+        );
+        assert_ne!(eng_a.config().data_dir, eng_b.config().data_dir);
+        assert!(!eng_a.config().workspace_root.join("shared_secret.txt").exists());
+        assert!(!eng_b.config().workspace_root.join("shared_secret.txt").exists());
+
+        // User A writes a file & memory; User B must not see either.
+        std::fs::write(eng_a.config().workspace_root.join("a_only.txt"), "secret-a")
+            .expect("write a file");
+        eng_a
+            .memory()
+            .add(MemoryTarget::Memory, "user_101_private_note")
+            .expect("add mem a");
+        assert!(!eng_b.config().workspace_root.join("a_only.txt").exists());
+        let mem_b = eng_b.memory().read(MemoryTarget::Memory).expect("read mem b");
+        assert!(
+            !mem_b.entries.iter().any(|e| e.contains("user_101_private_note")
+                || e.contains("shared_777000_legacy_mem"))
+        );
+
+        // Prompt with isolated workspace must report user's workspace and never leak global agents_root.
+        let (prompt_a, _) = host.build_turn_system_prompt_with_user_workspace_context(
+            OFFICIAL_DEFAULT_BOT_USER_ID,
+            1,
+            "",
+            &[],
+            &[],
+            None,
+            Some(&eng_a.config().workspace_root),
+        );
+        assert!(prompt_a.contains(&eng_a.config().workspace_root.display().to_string()));
+        assert!(!prompt_a.contains("Isolated Home:"));
+    }
+
+    #[tokio::test]
+    async fn test_single_owner_migration_and_bridge_propagation() {
+        let tmp = TempDir::new().expect("tempdir");
+        let agents_root = tmp.path().join("fabushi_agents");
+        let host = FabushiBotHost::new_unified(
+            &agents_root,
+            HermesEngineConfig::default(),
+            None,
+        )
+        .expect("host");
+
+        let spec = FabushiBotProvisionSpec {
+            bot_user_id: 500_123,
+            owner_user_id: 1001,
+            username: "my_private_bot".to_string(),
+            display_name: "My Bot".to_string(),
+            description: "Owner helper".to_string(),
+            title: "Helper".to_string(),
+            agent_id: Some("my-private-bot".to_string()),
+            avatar_shape: None,
+            avatar_color: None,
+            preferred_model: None,
+            thinking_level: None,
+            approval_mode: None,
+            toolset_preset: None,
+            commands: Vec::new(),
+            inline_mode_enabled: false,
+        };
+        let inst = host.provision_or_sync_bot(spec.clone()).expect("provision");
+        std::fs::write(inst.hermes().config().workspace_root.join("legacy.txt"), "owner-data")
+            .expect("write legacy");
+
+        // Owner (1001) migrates legacy files non-destructively; non-owner (2002) does NOT.
+        let owner_eng = host
+            .resolve_engine_for_user_and_bot(1001, 500_123)
+            .await
+            .expect("owner eng");
+        let guest_eng = host
+            .resolve_engine_for_user_and_bot(2002, 500_123)
+            .await
+            .expect("guest eng");
+        assert_eq!(
+            std::fs::read_to_string(owner_eng.config().workspace_root.join("legacy.txt")).unwrap(),
+            "owner-data"
+        );
+        assert!(inst.hermes().config().workspace_root.join("legacy.txt").exists());
+        assert!(!guest_eng.config().workspace_root.join("legacy.txt").exists());
+
+        // Attach bridges AFTER provisioning & resolving; verify propagation to existing & user-scoped engines.
+        host.set_platform_im_bridge(Arc::new(DummyPlatformImBridge));
+        host.set_computer_provider(Arc::new(DummyComputerProvider));
+        assert!(inst.hermes().platform_im_bridge().is_some());
+        assert!(inst.hermes().computer_provider().is_some());
+        assert!(owner_eng.platform_im_bridge().is_some());
+        assert!(owner_eng.computer_provider().is_some());
+        assert!(guest_eng.platform_im_bridge().is_some());
+        assert!(guest_eng.computer_provider().is_some());
+
+        // Re-sync existing bot instance and verify bridges remain attached.
+        let resynced = host.provision_or_sync_bot(spec).expect("resync");
+        assert!(resynced.hermes().platform_im_bridge().is_some());
+        assert!(resynced.hermes().computer_provider().is_some());
     }
 }

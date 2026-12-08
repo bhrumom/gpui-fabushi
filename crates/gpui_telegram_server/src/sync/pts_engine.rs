@@ -121,6 +121,8 @@ impl PtsEngine {
             UpdateEvent::SecretChatUpdated { .. } => "secret_chat_updated",
             UpdateEvent::AdminLogEntryAdded { .. } => "admin_log_entry_added",
             UpdateEvent::JoinRequestUpdated { .. } => "join_request_updated",
+            UpdateEvent::ComputerCommandDispatched(_) => "computer_command_dispatched",
+            UpdateEvent::ComputerCommandCancelled { .. } => "computer_command_cancelled",
         };
 
         let (new_pts, pts_update) = self.db.pool().with_transaction(|tx| {

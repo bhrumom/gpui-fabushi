@@ -209,6 +209,7 @@ use crate::components::openbot_model_picker::{
 use crate::components::ui::{
     TextInputController, delete_prev_word, pop_last_char, sanitize_paste_text,
 };
+use crate::app::preferences::CloudHostingCredentialMode;
 use crate::i18n::tr_str;
 use crate::theme::assets::IconName;
 use crate::theme::palette::TdesktopThemePalette;
@@ -373,6 +374,10 @@ pub enum SettingsAiProvidersEvent {
     },
     /// Navigates directly to the unified Fabushi Subscription & Billing Center.
     OpenBillingCenter,
+    /// Toggles explicit user opt-in for syncing local ChatGPT / Codex OAuth credentials to cloud hosting.
+    SetAllowCloudOAuthSync(bool),
+    /// Sets the preferred credential boundary for cloud-hosted / mobile-fallback bot execution.
+    SetCloudHostingCredentialMode(CloudHostingCredentialMode),
 }
 
 #[derive(Debug, Clone)]
@@ -472,6 +477,11 @@ pub struct SettingsAiProvidersSections {
     pub connect_credentials: Vec<CredentialSummaryDto>,
     pub connect_integrations_client: Option<IntegrationsClient>,
     pub pending_connect_open: Option<ConnectModalOpenRequest>,
+
+    // Phase 2: Local OAuth credential boundary & cloud hosting policy
+    pub allow_cloud_oauth_sync: bool,
+    pub cloud_hosting_credential_mode: CloudHostingCredentialMode,
+    pub is_remote_server: bool,
 }
 
 impl SettingsAiProvidersSections {
@@ -542,6 +552,9 @@ impl SettingsAiProvidersSections {
             connect_credentials: Vec::new(),
             connect_integrations_client: None,
             pending_connect_open: None,
+            allow_cloud_oauth_sync: false,
+            cloud_hosting_credential_mode: CloudHostingCredentialMode::PlatformGateway,
+            is_remote_server: true,
         }
     }
 
@@ -575,9 +588,10 @@ impl SettingsAiProvidersSections {
     /// Injects the live [`IntegrationsClient`] powering the native Connect Provider Modal &
     /// Multi-Account Manager (`OC-F28`), propagating to any active modal entity.
     pub fn set_integrations_client(&mut self, client: IntegrationsClient, cx: &mut Context<Self>) {
-        self.connect_integrations_client = Some(client.clone());
+        let scoped = client.with_cloud_oauth_sync(self.allow_cloud_oauth_sync);
+        self.connect_integrations_client = Some(scoped.clone());
         if let Some(modal) = self.connect_modal.clone() {
-            modal.update(cx, |m, mcx| m.set_client(client, mcx));
+            modal.update(cx, |m, mcx| m.set_client(scoped, mcx));
         }
         cx.notify();
     }
@@ -607,7 +621,11 @@ impl SettingsAiProvidersSections {
         }
         let pal = self.palette;
         let lang = self.language_id.clone();
-        let client_opt = self.connect_integrations_client.clone();
+        let allow_sync = self.allow_cloud_oauth_sync;
+        let client_opt = self
+            .connect_integrations_client
+            .clone()
+            .map(|c| c.with_cloud_oauth_sync(allow_sync));
         let integrations = self.connect_integrations.clone();
         let credentials = self.connect_credentials.clone();
         let modal = cx.new(move |_| {
@@ -672,7 +690,17 @@ impl SettingsAiProvidersSections {
         let modal = self.ensure_connect_modal(cx);
         let pal = self.palette;
         let lang = self.language_id.clone();
+        let scoped_client = self
+            .connect_integrations_client
+            .clone()
+            .map(|c| c.with_cloud_oauth_sync(self.allow_cloud_oauth_sync));
+        if let Some(ref c) = scoped_client {
+            self.connect_integrations_client = Some(c.clone());
+        }
         modal.update(cx, |m, mcx| {
+            if let Some(c) = scoped_client {
+                m.set_client(c, mcx);
+            }
             m.set_palette(pal);
             m.set_language(&lang);
             m.open_for_provider(initial_provider_id, tab, mcx);
@@ -1166,6 +1194,45 @@ impl SettingsAiProvidersSections {
     /// Synchronizes persisted local OpenBot provider preferences.
     pub fn sync_provider_prefs(&mut self, prefs: LocalProviderPrefsStore) {
         self.provider_prefs = prefs;
+    }
+
+    /// Synchronizes local OAuth cloud-sync boundary and cloud hosting credential preferences.
+    pub fn sync_oauth_cloud_boundary_prefs(
+        &mut self,
+        allow_cloud_oauth_sync: bool,
+        cloud_hosting_credential_mode: CloudHostingCredentialMode,
+        is_remote_server: bool,
+    ) {
+        self.allow_cloud_oauth_sync = allow_cloud_oauth_sync;
+        self.cloud_hosting_credential_mode = if !allow_cloud_oauth_sync
+            && cloud_hosting_credential_mode == CloudHostingCredentialMode::ExplicitOAuthOptIn
+        {
+            CloudHostingCredentialMode::PlatformGateway
+        } else {
+            cloud_hosting_credential_mode
+        };
+        self.is_remote_server = is_remote_server;
+        if let Some(client) = self.connect_integrations_client.take() {
+            self.connect_integrations_client =
+                Some(client.with_cloud_oauth_sync(allow_cloud_oauth_sync));
+        }
+    }
+
+    /// Returns `true` for built-in personal consumer OAuth providers whose OAuth sign-in must
+    /// run locally on Desktop when connected to a remote server and `allow_cloud_oauth_sync` is off.
+    pub fn is_personal_local_oauth_builtin(builtin_id: &str) -> bool {
+        matches!(
+            builtin_id.trim().to_ascii_lowercase().as_str(),
+            "codex" | "claude" | "antigravity" | "grok"
+        )
+    }
+
+    /// Returns `true` when clicking Connect / + Add account on `builtin_id` must bypass the remote
+    /// server `/api/v1/integrations/*` modal and run strictly local desktop OAuth instead.
+    pub fn should_force_local_oauth_for_builtin(&self, builtin_id: &str) -> bool {
+        self.is_remote_server
+            && !self.allow_cloud_oauth_sync
+            && Self::is_personal_local_oauth_builtin(builtin_id)
     }
 
     /// Stores live-discovered models returned from `GET {base_url}/models` in the Custom Provider editor.
@@ -4274,6 +4341,8 @@ impl SettingsAiProvidersSections {
                                 let connect_int_id = builtin_id_to_primary_integration_id(def.id)
                                     .unwrap_or(def.id)
                                     .to_string();
+                                let pid_quick = def.id.to_string();
+                                let kind_hint_quick = def.subscription_kind_hint.map(str::to_string);
                                 row.child(
                                     div()
                                         .id(SharedString::from(format!(
@@ -4297,10 +4366,21 @@ impl SettingsAiProvidersSections {
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.open_connect_modal(
-                                                    Some(connect_int_id.clone()),
-                                                    cx,
+                                                if !this.should_force_local_oauth_for_builtin(
+                                                    &pid_quick,
+                                                ) && this.connect_integrations_client.is_some()
+                                                {
+                                                    this.open_connect_modal(
+                                                        Some(connect_int_id.clone()),
+                                                        cx,
+                                                    );
+                                                    return;
+                                                }
+                                                this.trigger_reauthenticate_provider(
+                                                    &pid_quick,
+                                                    kind_hint_quick.as_deref(),
                                                 );
+                                                cx.notify();
                                             }),
                                         )
                                         .child(tr_str(lang, "连接", "Connect")),
@@ -4605,6 +4685,7 @@ impl SettingsAiProvidersSections {
             .gap(px(12.0))
             .child(fabushi_hero_card)
             .child(default_provider_card)
+            .child(self.render_oauth_cloud_boundary_card(pal, lang, cx))
             .when_some(active_reauth_banner, |col, b| col.child(b))
             .child(connected_toolbar)
             .child(connected_card)
@@ -4620,6 +4701,255 @@ impl SettingsAiProvidersSections {
                 )
                 .child(others_card)
             })
+            .into_any_element()
+    }
+
+    /// Renders the Phase 2 Local OAuth Credential Boundary & Cloud Hosting selector card.
+    fn render_oauth_cloud_boundary_card(
+        &self,
+        pal: TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ob = pal.openbot_palette();
+        let is_dark = pal.mode.is_dark();
+        let card_bg = Self::openbot_card_bg(pal);
+        let bg_control = ob.bg_control();
+        let bg_control_hover = ob.bg_control_hover();
+        let frame_border = ob.border_hairline();
+        let text_pri = ob.text_primary();
+        let text_sec = ob.text_secondary();
+        let text_muted = ob.text_muted();
+        let active_bg =
+            TdesktopThemePalette::rgba_with_alpha(pal.accent, if is_dark { 0.22 } else { 0.14 });
+        let active_border =
+            TdesktopThemePalette::rgba_with_alpha(pal.accent, if is_dark { 0.50 } else { 0.36 });
+
+        let allow_sync = self.allow_cloud_oauth_sync;
+        let active_mode = if !allow_sync
+            && self.cloud_hosting_credential_mode == CloudHostingCredentialMode::ExplicitOAuthOptIn
+        {
+            CloudHostingCredentialMode::PlatformGateway
+        } else {
+            self.cloud_hosting_credential_mode
+        };
+
+        let mut mode_options: Vec<(CloudHostingCredentialMode, &'static str, &'static str)> = vec![
+            (
+                CloudHostingCredentialMode::PlatformGateway,
+                "Fabushi 云端计费网关（推荐）",
+                "Fabushi Cloud Gateway (Recommended)",
+            ),
+            (
+                CloudHostingCredentialMode::CustomApiKey,
+                "使用我配置的云端 API Key",
+                "Use my Cloud API Key",
+            ),
+        ];
+        if allow_sync {
+            mode_options.push((
+                CloudHostingCredentialMode::ExplicitOAuthOptIn,
+                "使用已显式同步的 OAuth",
+                "Use Explicitly Synced OAuth",
+            ));
+        }
+
+        let mode_row = div()
+            .id("settings-ai-cloud-credential-mode-group")
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .children(mode_options.into_iter().map(|(mode_val, zh_lbl, en_lbl)| {
+                let is_sel = active_mode == mode_val;
+                let id_str = match mode_val {
+                    CloudHostingCredentialMode::PlatformGateway => {
+                        "settings-ai-cloud-cred-platform-gateway"
+                    }
+                    CloudHostingCredentialMode::CustomApiKey => "settings-ai-cloud-cred-custom-key",
+                    CloudHostingCredentialMode::ExplicitOAuthOptIn => {
+                        "settings-ai-cloud-cred-oauth-optin"
+                    }
+                };
+                div()
+                    .id(id_str)
+                    .cursor_pointer()
+                    .px(px(11.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(if is_sel { active_bg } else { bg_control })
+                    .border_1()
+                    .border_color(if is_sel { active_border } else { frame_border })
+                    .hover(move |s| {
+                        s.bg(if is_sel {
+                            active_bg
+                        } else {
+                            bg_control_hover
+                        })
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(if is_sel {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_sel { text_pri } else { text_sec })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.cloud_hosting_credential_mode = mode_val;
+                            this.pending_event = Some(
+                                SettingsAiProvidersEvent::SetCloudHostingCredentialMode(mode_val),
+                            );
+                            cx.notify();
+                        }),
+                    )
+                    .child(tr_str(lang, zh_lbl, en_lbl))
+            }));
+
+        div()
+            .id("settings-ai-oauth-boundary-card")
+            .w_full()
+            .px(px(16.0))
+            .py(px(14.0))
+            .rounded(px(SETTINGS_CARD_RADIUS_PX))
+            .bg(card_bg)
+            .border_1()
+            .border_color(frame_border)
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_pri)
+                                    .child(tr_str(
+                                        lang,
+                                        "本机 OAuth 凭证边界与云端托管",
+                                        "Local OAuth Boundary & Cloud Hosting",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(text_muted)
+                                    .child(tr_str(
+                                        lang,
+                                        "默认关闭：本机 ChatGPT / Codex OAuth 凭证仅留存本机供本地 Fabushi 执行，保护账号隐私并防止云端机房 IP 触发风控。",
+                                        "Default OFF: Local ChatGPT / Codex OAuth stays strictly on this machine for local Fabushi execution to protect privacy and avoid datacenter IP risk-control.",
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(frame_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_pri)
+                                    .child(tr_str(
+                                        lang,
+                                        "允许将本机 ChatGPT / Codex OAuth 同步至云端",
+                                        "Allow syncing local ChatGPT / Codex OAuth to cloud",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(if allow_sync {
+                                        rgb(if is_dark { 0xFCD34D } else { 0xB45309 })
+                                    } else {
+                                        text_muted
+                                    })
+                                    .child(if allow_sync {
+                                        tr_str(
+                                            lang,
+                                            "已显式开启：云端请求将携带授权头；如仅需本机执行建议关闭。",
+                                            "Explicitly enabled: cloud requests will include opt-in consent header; keep OFF for local-only safety.",
+                                        )
+                                    } else {
+                                        tr_str(
+                                            lang,
+                                            "已隔离（仅本机）：桌面连接与刷新均不会向云端上传本机 OAuth。",
+                                            "Isolated (Local-only): desktop sign-in and refresh never upload local OAuth to the cloud.",
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(Self::render_openbot_switch(
+                        "settings-ai-allow-cloud-oauth-sync-switch",
+                        allow_sync,
+                        pal,
+                        |this, _| {
+                            let next = !this.allow_cloud_oauth_sync;
+                            this.allow_cloud_oauth_sync = next;
+                            if !next
+                                && this.cloud_hosting_credential_mode
+                                    == CloudHostingCredentialMode::ExplicitOAuthOptIn
+                            {
+                                this.cloud_hosting_credential_mode =
+                                    CloudHostingCredentialMode::PlatformGateway;
+                            }
+                            this.pending_event =
+                                Some(SettingsAiProvidersEvent::SetAllowCloudOAuthSync(next));
+                        },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(frame_border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_sec)
+                            .child(tr_str(
+                                lang,
+                                "云端托管 / 移动端回退凭证模式",
+                                "Cloud Hosting & Mobile Fallback Credential Mode",
+                            )),
+                    )
+                    .child(mode_row),
+            )
             .into_any_element()
     }
 
@@ -5170,8 +5500,16 @@ impl SettingsAiProvidersSections {
                                                 MouseButton::Left,
                                                 cx.listener({
                                                     let int_opt = int_id_for_connect.clone();
+                                                    let pid_relogin = def.id.to_string();
                                                     move |this, _, _, cx| {
-                                                        if this.connect_integrations_client.is_some() {
+                                                        if !this
+                                                            .should_force_local_oauth_for_builtin(
+                                                                &pid_relogin,
+                                                            )
+                                                            && this
+                                                                .connect_integrations_client
+                                                                .is_some()
+                                                        {
                                                             if let Some(ref int_id) = int_opt {
                                                                 this.open_connect_modal(
                                                                     Some(int_id.clone()),
@@ -5462,7 +5800,9 @@ impl SettingsAiProvidersSections {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
-                                                    if this.connect_integrations_client.is_some() {
+                                                    if !this.should_force_local_oauth_for_builtin(&pid_add)
+                                                        && this.connect_integrations_client.is_some()
+                                                    {
                                                         if let Some(ref int_id) = int_opt {
                                                             this.open_connect_modal(
                                                                 Some(int_id.clone()),
@@ -5472,10 +5812,10 @@ impl SettingsAiProvidersSections {
                                                         }
                                                     }
                                                     this.pending_event = Some(
-                                                    SettingsAiProvidersEvent::AddProviderAccount {
-                                                        provider_id: pid_add.clone(),
-                                                    },
-                                                );
+                                                        SettingsAiProvidersEvent::AddProviderAccount {
+                                                            provider_id: pid_add.clone(),
+                                                        },
+                                                    );
                                                     cx.notify();
                                                 }),
                                             )
@@ -5486,7 +5826,7 @@ impl SettingsAiProvidersSections {
                     )
                     .child(accts_card);
             } else if def.supports_oauth_accounts {
-                // Not connected yet -> `登录` card with blue `连接` button routing through ConnectProviderModal
+                // Not connected yet -> `登录` card with blue `连接` button routing locally for personal OAuth unless cloud sync opted in
                 let pid_conn = def.id.to_string();
                 let int_opt = primary_integration_id.map(str::to_string);
                 let kind_hint = def.subscription_kind_hint.map(str::to_string);
@@ -5574,13 +5914,15 @@ impl SettingsAiProvidersSections {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
-                                            if let Some(ref int_id) = int_opt {
-                                                if this.connect_integrations_client.is_some() {
-                                                    this.open_connect_modal(
-                                                        Some(int_id.clone()),
-                                                        cx,
-                                                    );
-                                                    return;
+                                            if !this.should_force_local_oauth_for_builtin(&pid_conn) {
+                                                if let Some(ref int_id) = int_opt {
+                                                    if this.connect_integrations_client.is_some() {
+                                                        this.open_connect_modal(
+                                                            Some(int_id.clone()),
+                                                            cx,
+                                                        );
+                                                        return;
+                                                    }
                                                 }
                                             }
                                             this.trigger_reauthenticate_provider(

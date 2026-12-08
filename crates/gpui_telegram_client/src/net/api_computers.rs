@@ -713,6 +713,87 @@ fn apply_cua_engine_error(result: &mut RemoteComputerCommandResult, err: RemoteE
     result.stderr = format!("{}: {err}", err.error_code());
 }
 
+const COMPLETED_COMMAND_DEDUP_TTL: Duration = Duration::from_secs(60);
+const COMPLETED_COMMAND_DEDUP_MAX_ENTRIES: usize = 1_024;
+
+#[derive(Default)]
+struct LocalCommandDedupState {
+    in_flight: std::collections::HashSet<String>,
+    recently_completed: std::collections::HashMap<String, Instant>,
+}
+
+impl LocalCommandDedupState {
+    fn prune_expired(&mut self, now: Instant) {
+        self.recently_completed
+            .retain(|_, completed_at| now.saturating_duration_since(*completed_at) < COMPLETED_COMMAND_DEDUP_TTL);
+        if self.recently_completed.len() > COMPLETED_COMMAND_DEDUP_MAX_ENTRIES {
+            let overflow = self.recently_completed.len() - COMPLETED_COMMAND_DEDUP_MAX_ENTRIES;
+            let mut by_age: Vec<(String, Instant)> = self
+                .recently_completed
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            by_age.sort_by_key(|(_, ts)| *ts);
+            for (k, _) in by_age.into_iter().take(overflow) {
+                self.recently_completed.remove(&k);
+            }
+        }
+    }
+}
+
+static IN_FLIGHT_COMMAND_IDS: std::sync::LazyLock<Mutex<LocalCommandDedupState>> =
+    std::sync::LazyLock::new(|| Mutex::new(LocalCommandDedupState::default()));
+
+/// RAII guard guaranteeing at-most-once local execution per `command_id` across concurrent
+/// WebSocket push, Tailnet DERP push, Approve-click fast-path, and HTTP polling fallback.
+pub struct InFlightCommandGuard {
+    command_id: Option<String>,
+}
+
+impl Drop for InFlightCommandGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.command_id.take() {
+            let now = Instant::now();
+            let mut state = IN_FLIGHT_COMMAND_IDS.lock();
+            state.in_flight.remove(&id);
+            state.recently_completed.insert(id, now);
+            state.prune_expired(now);
+        }
+    }
+}
+
+/// Attempts to claim exclusive execution ownership for `command_id`.
+/// Returns `None` if `command_id` is currently running or recently completed.
+pub fn try_claim_local_command_execution(command_id: &str) -> Option<InFlightCommandGuard> {
+    let trimmed = command_id.trim();
+    if trimmed.is_empty() {
+        return Some(InFlightCommandGuard { command_id: None });
+    }
+    let now = Instant::now();
+    let mut state = IN_FLIGHT_COMMAND_IDS.lock();
+    state.prune_expired(now);
+    if state.in_flight.contains(trimmed) || state.recently_completed.contains_key(trimmed) {
+        return None;
+    }
+    state.in_flight.insert(trimmed.to_string());
+    Some(InFlightCommandGuard {
+        command_id: Some(trimmed.to_string()),
+    })
+}
+
+/// Executes an already-approved [`PendingComputerCommandDto`] locally strictly **at-most-once**.
+/// Returns `None` if the command still requires approval or was already claimed/completed by
+/// another delivery channel (WS, DERP, Approve-click, or HTTP poll).
+pub async fn execute_approved_local_computer_command_once(
+    cmd: &PendingComputerCommandDto,
+) -> Option<RemoteComputerCommandResult> {
+    if cmd.requires_user_approval && !cmd.approved {
+        return None;
+    }
+    let _guard = try_claim_local_command_execution(&cmd.command_id)?;
+    Some(execute_local_computer_op(&cmd.node_id, &cmd.command_id, &cmd.operation).await)
+}
+
 /// Executes a `RemoteComputerOp` directly on the local host machine via `fabushi_remote_engine`.
 /// Enforces `RemoteControlHub` kill-switch / `USER_OVERRIDE_EPOCH` preemption before and during execution.
 pub async fn execute_local_computer_op(
@@ -2911,8 +2992,9 @@ impl HttpClient {
             if cmd.requires_user_approval && !cmd.approved {
                 continue;
             }
-            let exec_res =
-                execute_local_computer_op(&cmd.node_id, &cmd.command_id, &cmd.operation).await;
+            let Some(exec_res) = execute_approved_local_computer_command_once(&cmd).await else {
+                continue;
+            };
             self.complete_computer_command(token, &cmd.command_id, &exec_res)
                 .await?;
             processed.push(cmd);
@@ -3808,5 +3890,59 @@ mod tests {
         engine.hub.disconnect_session(&sid);
         engine.poll_kill_switch_events();
         engine.reset_kill_switch();
+    }
+
+    #[tokio::test]
+    async fn test_in_flight_command_ids_at_most_once_dedup() {
+        // 1. Concurrent claim on identical command_id must reject the second caller.
+        let unique_id = format!("cmd-dedup-guard-{}", uuid::Uuid::new_v4());
+        {
+            let first = try_claim_local_command_execution(&unique_id);
+            assert!(first.is_some(), "first claim must succeed");
+            let second = try_claim_local_command_execution(&unique_id);
+            assert!(
+                second.is_none(),
+                "concurrent duplicate claim while in-flight must be rejected"
+            );
+        }
+        // After Drop, recently_completed TTL still suppresses immediate duplicate replay.
+        assert!(
+            try_claim_local_command_execution(&unique_id).is_none(),
+            "post-completion duplicate replay within TTL must be rejected"
+        );
+
+        // 2. Unapproved command requiring user approval is strictly refused without consuming dedup slot.
+        let approval_cmd_id = format!("cmd-dedup-approval-{}", uuid::Uuid::new_v4());
+        let mut dto = PendingComputerCommandDto {
+            command_id: approval_cmd_id.clone(),
+            node_id: "local:1:test".to_string(),
+            target_device_id: "dev-1".to_string(),
+            caller_device_id: None,
+            caller_bot_id: Some(777_000),
+            caller_label: "Fabushi".to_string(),
+            requires_user_approval: true,
+            approved: false,
+            operation: RemoteComputerOp::TestConnection,
+            created_at_ms: 0,
+        };
+        assert!(
+            execute_approved_local_computer_command_once(&dto)
+                .await
+                .is_none(),
+            "unapproved command must not execute"
+        );
+
+        // 3. Once approved, first execution succeeds and second execution (e.g. duplicate WS/DERP) is skipped.
+        dto.approved = true;
+        let first_res = execute_approved_local_computer_command_once(&dto).await;
+        assert!(
+            first_res.as_ref().is_some_and(|r| r.ok),
+            "first approved execution must succeed"
+        );
+        let duplicate_res = execute_approved_local_computer_command_once(&dto).await;
+        assert!(
+            duplicate_res.is_none(),
+            "duplicate execution of same command_id must be deduplicated"
+        );
     }
 }

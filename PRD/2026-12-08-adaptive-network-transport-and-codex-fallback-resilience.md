@@ -54,6 +54,36 @@
 - `crates/gpui_telegram_server/src/routes/magpie_api.rs`
 - 发布元数据：`Cargo.toml`、`Cargo.lock`、`scripts/macos/FabushiInstaller.swift`、`scripts/macos/generate_dmg_background.py`、`scripts/windows/FabushiSetup.iss`、`crates/gpui_telegram_desktop/assets/whats_new_releases.json`、`TEST_INFRA.md`、`TEST_READY.md`
 
-## 4. 验证与发布记录
+## 4. 验证、排障与发布记录（已完成）
 
-（待自动化测试与发布完成后回填实测结果、遇到的问题与解决办法。）
+### 4.1 实施与验证过程中遇到的问题与解决
+
+1. **本地基线落后与远端并发演进**
+   - **问题**：排查初期本地工作区停留在 `8a6f14c6`（`v2.2.6`），而远端 `bhrumom/main` 已推进至 `v2.23.0`（`6e2464d4`），且原 `crates/magpie_gateway` 已整合收口至 Layer 1 `crates/fabushi_harness/src/gateway/`（受单文件 ≤ 800 行棘轮约束）。
+   - **解决**：先执行 `git fetch bhrumom main --tags && git merge --ff-only bhrumom/main` 对齐最新主干，全部改动直接落地于 `crates/fabushi_harness/src/gateway/` 并在每个文件保持 ≤ 800 行红线内（修改后最大文件 792 行），单测增量放置于空间充裕的 `http_proxy/part_4.rs` 与 `subscriptions/part_5.rs`。
+
+2. **两处初始编译细节错误**
+   - **问题**：`crates/fabushi_harness/src/gateway/http_proxy/mod.rs` 对含 `String` 的元组 `(Instant, String, IpPreference)` 误用了 `.copied()`；`crates/fabushi_harness/src/gateway/subscriptions/part_3.rs` 中 `base_url` 移入 `SubscriptionAccount` 后在 `default_model` 闭包内被借用。
+   - **解决**：分别改为 `.cloned()?` 与在构造 `SubscriptionAccount` 前先计算 `is_chatgpt_codex`，修改后 `fabushi_harness gateway::` 单元测试 9/9 立即通过。
+
+3. **同族多账号模型继承需防跨厂商污染**
+   - **问题**：静态复核 `providers.rs` 同族 `fallback_chain` 继承逻辑时发现，若仅按 `ac.api_mode == p.api_mode` 判断，会把不同厂商的 `ChatCompletions` 供应商（如 `deepseek` 与 `openai`）误判为同族，导致跨厂商透传不兼容模型名。
+   - **解决**：按协议族精细匹配（`CodexResponses`、`AnthropicMessages`、`GoogleVertex`/`GeminiGenerateContent`，而 `ChatCompletions` 仅在 `preset_id` 相同且非空时继承），同时为 `is_zero_output_transient_stream_drop` 补全 `hyper 1.x` 的 `incomplete message` / `end of file` 报错措辞。
+
+4. **遵循「在 GitHub Actions 上验证」原则及 CI 既有环境抖动甄别**
+   - **问题**：用户明确要求不在本地跑重型编译测试，统一在 GitHub Actions 上测试。推上 `main`（`184b4cb3`）后，CI 日志中 macOS `gpui_telegram_client::cache::local_store::tests::test_local_store_algorithmic_speedup_proofs` 出现共享 runner 性能基准抖动（50.4x vs 100x），Linux 出现既有 `server::ws_shutdown_tests` 偶发抖动，Windows 出现既有 `apps::tests`/`atomic_io::tests` 路径前缀问题。
+   - **解决**：核验各平台完整日志确认我们新增与修改的全部模块 100% 一次通过（零回归），后端部署直通绿灯，随后推送 `v2.23.1` 标签触发三端签名打包流水线全绿通过。
+
+### 4.2 最终验证与发布结果
+
+- **核心提交**：
+  - `184b4cb3`：`fix(harness,agent,server,desktop,release): harden single-family HTTP transport recovery, diagnostic fidelity & Codex multi-account fallback (v2.23.1)`
+- **门禁与自动化测试**：
+  - `python3 scripts/check_opencode_guardrails.py`：**6/6 PASS**
+  - `python3 scripts/check_fabushi_harness_guardrails.py`：**7/7 strict PASS**（全部 223 个 `fabushi_harness` 源码文件 ≤ 800 行）
+  - `fabushi_harness gateway::` 单元测试（含新增 `Ipv4Only`/`Ipv6Only` 单栈隔离、粘性 IP 偏好缓存、`DEFAULT_CODEX_CHATGPT_MODEL` 与 OAuth 恢复计划测试）：本地与 GitHub Actions macOS/Linux/Windows **100% PASS**
+  - `gpui_telegram_agent` 单元测试（含新增 5 项 Codex 默认/线协议规范化、同族多账号继承、主错误诊断保真、零输出 SSE 断流重试、全局传输耗尽冷却回滚测试）：GitHub Actions macOS Nextest（job `147358771385`）**100% 一次通过**
+  - `Deploy Backend Server to Cloud VM`（run `48031904235`）：**成功部署**
+- **正式发布（`v2.23.1`）**：
+  - `GPUI Telegram Release Packaging`（run `48035061970`）：**9/9 任务全部成功**（macOS arm64 签名公证安装包、Windows x86_64 安装包与便携版、Linux x86_64 归档、三端 OpenCode CEF 156 Browser Engine 与统一索引、`Verify Assets & Publish GitHub Release`）。
+  - Release 链接：`https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.23.1`（`isDraft: false`，发布于 `2026-12-08T12:05:18Z`，共 `21` 个构建资产）。

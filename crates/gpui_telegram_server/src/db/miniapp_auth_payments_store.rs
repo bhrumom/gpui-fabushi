@@ -8,7 +8,10 @@ use std::str::FromStr;
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-use fabushi_subscription::miniapp_auth::{CanonicalMiniAppScope, verify_pkce_s256};
+use fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID;
+use fabushi_subscription::miniapp_auth::{
+    CanonicalMiniAppScope, generate_miniapp_secret, hash_one_time_secret, verify_pkce_s256,
+};
 use fabushi_subscription::miniapp_payments::{
     MiniAppGoodsType, MiniAppOrderStatus, MiniAppPaymentRail, MiniAppPlatform,
     compute_payment_split, is_rail_allowed,
@@ -29,6 +32,14 @@ use crate::db::ServerDatabase;
 
 const WHSEC_ENC_PREFIX: &str = "enc:v1:";
 pub const DEFAULT_MERCHANT_FEE_BPS: u32 = 500;
+/// Canonical first-party merchant identifier for official Fabushi flagship MiniApps.
+pub const OFFICIAL_FABUSHI_MERCHANT_ID: &str = "mch_fabushi_official";
+/// Canonical developer organization identifier for official Fabushi flagship MiniApps.
+pub const OFFICIAL_FABUSHI_ORG_ID: &str = "org_fabushi_official";
+/// Canonical display name for the official Fabushi flagship merchant.
+pub const OFFICIAL_FABUSHI_MERCHANT_NAME: &str = "Fabushi Official";
+/// System owner user ID reserved for first-party seeded flagship merchant & credentials.
+pub const OFFICIAL_FABUSHI_OWNER_USER_ID: i64 = 0;
 
 /// Additive SQLite migration v60 creating STRICT tables for MiniApp Auth & Dual-Rail Payments.
 pub const MIGRATION_V60_MINIAPP_AUTH_PAYMENTS: &str = r#"
@@ -639,6 +650,157 @@ where
 }
 
 impl ServerDatabase {
+    // -----------------------------------------------------------------------
+    // Official Flagship Merchant & App Credentials Seeding
+    // -----------------------------------------------------------------------
+
+    /// Idempotently seeds the official first-party merchant (`mch_fabushi_official`) and
+    /// MiniApp credentials for `com.fabushi.global-dharma` so `code2session` and Dual-Rail
+    /// Payment order creation work out-of-the-box in production.
+    ///
+    /// Honors `FABUSHI_GLOBAL_DHARMA_APP_SECRET` when configured (and updates the seeded
+    /// `owner_user_id = 0` row if the configured env secret changes); otherwise generates
+    /// and persists CSPRNG credentials once.
+    pub fn seed_flagship_official_merchant_and_credentials(
+        &self,
+        miniapp_identity_secret: &[u8; 32],
+    ) -> Result<bool, MiniAppStoreError> {
+        let env_app_secret = std::env::var("FABUSHI_GLOBAL_DHARMA_APP_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        run_immediate_tx(self, |tx| {
+            let mut changed = false;
+
+            let merchant_exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM miniapp_merchants WHERE merchant_id = ?1",
+                    params![OFFICIAL_FABUSHI_MERCHANT_ID],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+
+            if !merchant_exists {
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO miniapp_merchants (
+                        merchant_id, owner_user_id, developer_org_id, merchant_name, status,
+                        fee_bps, settlement_currency, available_balance_minor,
+                        pending_balance_minor, total_settled_minor, contact_email,
+                        payout_destination, webhook_url, created_at_ms, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, 'active', 0, 'XTR', 0, 0, 0, 'official@fabushi.app', NULL, NULL, ?5, ?5)",
+                    params![
+                        OFFICIAL_FABUSHI_MERCHANT_ID,
+                        OFFICIAL_FABUSHI_OWNER_USER_ID,
+                        OFFICIAL_FABUSHI_ORG_ID,
+                        OFFICIAL_FABUSHI_MERCHANT_NAME,
+                        now_ms,
+                    ],
+                )?;
+                if inserted > 0 {
+                    changed = true;
+                }
+            }
+
+            let existing_cred: Option<MiniAppCredentialRecord> = {
+                let sql =
+                    format!("SELECT {CRED_COLS} FROM miniapp_app_credentials WHERE app_id = ?1");
+                tx.query_row(&sql, params![FLAGSHIP_APP_ID], row_to_cred)
+                    .optional()?
+            };
+
+            match existing_cred {
+                None => {
+                    let raw_app_secret = match env_app_secret.as_deref() {
+                        Some(sec) => sec.to_string(),
+                        None => generate_miniapp_secret("fb_app_", 32).map_err(|e| {
+                            MiniAppStoreError::Database(format!(
+                                "failed generating flagship app_secret: {e}"
+                            ))
+                        })?,
+                    };
+                    let app_secret_prefix: String = raw_app_secret.chars().take(14).collect();
+                    let app_secret_hash = hash_one_time_secret(&raw_app_secret);
+
+                    let raw_webhook_secret =
+                        generate_miniapp_secret("fb_whsec_", 32).map_err(|e| {
+                            MiniAppStoreError::Database(format!(
+                                "failed generating flagship webhook_secret: {e}"
+                            ))
+                        })?;
+                    let webhook_secret_enc = encrypt_webhook_secret(
+                        miniapp_identity_secret,
+                        FLAGSHIP_APP_ID,
+                        &raw_webhook_secret,
+                    )?;
+
+                    tx.execute(
+                        "INSERT INTO miniapp_app_credentials (
+                            app_id, owner_user_id, merchant_id, developer_org_id,
+                            app_secret_prefix, app_secret_hash, webhook_secret_enc,
+                            allowed_redirect_uris_json, webhook_url, pre_checkout_url,
+                            created_at_ms, updated_at_ms
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', NULL, NULL, ?8, ?8)",
+                        params![
+                            FLAGSHIP_APP_ID,
+                            OFFICIAL_FABUSHI_OWNER_USER_ID,
+                            OFFICIAL_FABUSHI_MERCHANT_ID,
+                            OFFICIAL_FABUSHI_ORG_ID,
+                            &app_secret_prefix,
+                            &app_secret_hash,
+                            &webhook_secret_enc,
+                            now_ms,
+                        ],
+                    )?;
+                    changed = true;
+                }
+                Some(prev) if prev.owner_user_id == OFFICIAL_FABUSHI_OWNER_USER_ID => {
+                    let need_merchant_link =
+                        prev.merchant_id.as_deref() != Some(OFFICIAL_FABUSHI_MERCHANT_ID);
+                    if let Some(ref sec) = env_app_secret {
+                        let env_hash = hash_one_time_secret(sec);
+                        if prev.app_secret_hash != env_hash || need_merchant_link {
+                            let prefix: String = sec.chars().take(14).collect();
+                            tx.execute(
+                                "UPDATE miniapp_app_credentials
+                                 SET merchant_id = ?1, app_secret_prefix = ?2,
+                                     app_secret_hash = ?3, updated_at_ms = ?4
+                                 WHERE app_id = ?5 AND owner_user_id = ?6",
+                                params![
+                                    OFFICIAL_FABUSHI_MERCHANT_ID,
+                                    &prefix,
+                                    &env_hash,
+                                    now_ms,
+                                    FLAGSHIP_APP_ID,
+                                    OFFICIAL_FABUSHI_OWNER_USER_ID,
+                                ],
+                            )?;
+                            changed = true;
+                        }
+                    } else if need_merchant_link {
+                        tx.execute(
+                            "UPDATE miniapp_app_credentials
+                             SET merchant_id = ?1, updated_at_ms = ?2
+                             WHERE app_id = ?3 AND owner_user_id = ?4",
+                            params![
+                                OFFICIAL_FABUSHI_MERCHANT_ID,
+                                now_ms,
+                                FLAGSHIP_APP_ID,
+                                OFFICIAL_FABUSHI_OWNER_USER_ID,
+                            ],
+                        )?;
+                        changed = true;
+                    }
+                }
+                Some(_) => {}
+            }
+
+            Ok(changed)
+        })
+    }
+
     // -----------------------------------------------------------------------
     // Merchant Profiles, Ledger & Payouts
     // -----------------------------------------------------------------------
@@ -1487,12 +1649,18 @@ impl ServerDatabase {
             };
 
             if let Some(prev) = existing {
+                let buyer_mismatch = match (prev.buyer_open_id.as_deref(), input.buyer_open_id) {
+                    (Some(prev_oid), Some(req_oid)) => prev_oid != req_oid,
+                    (Some(_), None) | (None, Some(_)) => true,
+                    (None, None) => false,
+                };
                 if prev.amount_minor != input.amount_minor
                     || !prev.currency.eq_ignore_ascii_case(input.currency)
                     || prev.goods_type != input.goods_type
+                    || buyer_mismatch
                 {
                     return Err(MiniAppStoreError::Conflict(
-                        "idempotency conflict: out_trade_no or Idempotency-Key already exists with different amount/currency/goods_type".into(),
+                        "idempotency conflict: out_trade_no or Idempotency-Key already exists with different amount/currency/goods_type/buyer_open_id".into(),
                     ));
                 }
                 return Ok((prev, false));

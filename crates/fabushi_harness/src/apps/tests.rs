@@ -598,3 +598,101 @@ fn fapp_directory_packaging_skips_preexisting_fapp_archives() {
     assert_eq!(second_bytes, first_bytes);
 }
 
+#[tokio::test]
+async fn dynamic_csp_connect_origins_and_host_context_server_base_url() {
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_ed25519_keypair().unwrap();
+    let installer = Arc::new(FabushiAppInstaller::open(dir.path().join("apps")).unwrap());
+    let storage =
+        Arc::new(AppStorageStore::open(dir.path().join("storage.db"), "desktop-csp-test").unwrap());
+    let policy = FappVerificationPolicy::default().with_trusted_key("dev-key", vk);
+
+    let mut manifest = sample_manifest("com.example.zen-notes", "zen-notes", "1.0.0");
+    manifest.network.allow_hosts = vec!["dharma.fabushi.app".to_string()];
+    manifest.capabilities.required.push("identity.read".to_string());
+    let bytes = build_sample_signed_fapp(
+        manifest.clone(),
+        "<!doctype html><html></html>",
+        &sk,
+        "dev-key",
+    );
+
+    installer
+        .install_from_bytes(&bytes, &policy, &InstallOptions::default())
+        .unwrap();
+
+    // 1. Default CSP matches manifest allow_hosts only; extra valid origins are normalized and deduplicated.
+    let base_csp = build_strict_csp(&manifest);
+    assert!(base_csp.contains("connect-src 'self' fabushi-app: fabushi-app://com.example.zen-notes https://dharma.fabushi.app;"));
+    assert!(!base_csp.contains("connect.ombhrum.com"));
+
+    let enriched_csp = build_strict_csp_with_extra_connect_origins(
+        &manifest,
+        &[
+            "https://connect.ombhrum.com/api/v1/".to_string(),
+            "http://127.0.0.1:8080/".to_string(),
+            "https://connect.ombhrum.com".to_string(), // duplicate ignored
+            "https://*.evil.example".to_string(),      // wildcard rejected
+            "https://user:pass@evil.example".to_string(), // credentials rejected
+            "https://evil.example; script-src 'unsafe-inline'".to_string(), // injection rejected
+            "javascript:alert(1)".to_string(),         // non-http(s) rejected
+            "ftp://files.example.com".to_string(),     // non-http(s) rejected
+        ],
+    );
+    assert!(enriched_csp.contains("https://connect.ombhrum.com"));
+    assert!(enriched_csp.contains("http://127.0.0.1:8080"));
+    assert!(!enriched_csp.contains("evil.example"));
+    assert!(!enriched_csp.contains("javascript:"));
+    assert!(!enriched_csp.contains("ftp://"));
+    assert_eq!(enriched_csp.matches("https://connect.ombhrum.com").count(), 2); // once in img-src, once in connect-src
+
+    // 2. HostBridgeDispatcher exposes serverBaseUrl in host.getContext and enriches resolve_app_uri CSP.
+    let bridge = HostBridgeDispatcher::new(
+        Arc::clone(&installer),
+        Arc::clone(&storage),
+        AppPlatform::Desktop,
+    );
+    let ctx_before = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "ctx-1".to_string(),
+            app_id: manifest.id.clone(),
+            method: "host.getContext".to_string(),
+            params: json!({}),
+        })
+        .await;
+    assert!(ctx_before.ok);
+    assert!(ctx_before.result.as_ref().unwrap()["serverBaseUrl"].is_null());
+
+    // Invalid URL with credentials fails closed to None.
+    bridge.set_host_server_url(Some("https://user:secret@connect.ombhrum.com".to_string()));
+    assert_eq!(bridge.host_server_url(), None);
+
+    bridge.set_host_server_url(Some("https://connect.ombhrum.com///".to_string()));
+    assert_eq!(
+        bridge.host_server_url().as_deref(),
+        Some("https://connect.ombhrum.com")
+    );
+    let ctx_after = bridge
+        .dispatch(&HostBridgeRequest {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: "ctx-2".to_string(),
+            app_id: manifest.id.clone(),
+            method: "host.getContext".to_string(),
+            params: json!({}),
+        })
+        .await;
+    assert!(ctx_after.ok);
+    assert_eq!(
+        ctx_after.result.as_ref().unwrap()["serverBaseUrl"].as_str(),
+        Some("https://connect.ombhrum.com")
+    );
+
+    let asset = bridge
+        .resolve_app_uri(&format!("fabushi-app://{}/ui/web/index.html", manifest.id))
+        .expect("resolve verified app uri");
+    assert!(asset.csp_header.contains("https://connect.ombhrum.com"));
+    assert!(asset.csp_header.contains("https://dharma.fabushi.app"));
+}
+
+

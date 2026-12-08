@@ -20,16 +20,16 @@
     {
       "id": "metric_sutra",
       "kind": "MetricCard",
-      "label": "本次法布施经典",
-      "value": "《心经》",
-      "subtitle": "目标节点：全球 249+ 国家与地区 (ALL)"
+      "label": "本次法布施内容",
+      "value": "等待服务端校验",
+      "subtitle": "发起真实流式传输后显示已校验内容与 SHA-256"
     },
     {
       "id": "metric_coverage",
       "kind": "MetricCard",
-      "label": "已触达节点",
-      "value": "0 国 · 0 B",
-      "subtitle": "离线本地计数，联网自动同步"
+      "label": "已校验传输量",
+      "value": "待统计",
+      "subtitle": "仅统计经服务端真实校验的传输字节"
     },
     {
       "id": "dedication_verse",

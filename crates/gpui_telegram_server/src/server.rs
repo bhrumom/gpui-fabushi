@@ -318,6 +318,7 @@ pub struct AppState {
     pub opencode_runtime: Arc<crate::routes::hermes_opencode::OpenCodeHttpRuntime>,
     pub extension_hub: Arc<bot_browser::ExtensionHub>,
     pub extension_sign_in_limiter: Arc<crate::routes::extension_sign_in::ExtensionSignInLimiter>,
+    pub fabushi_miniapp_storage: Arc<fabushi_miniapp::storage::MiniAppStorage>,
 }
 
 impl Default for AppState {
@@ -617,9 +618,21 @@ impl AppState {
         }
         let _ = db.purge_legacy_builtin_sticker_gif_catalog();
         let _ = db.seed_botfather_and_flagship_apps();
+        let miniapp_identity_secret = init_miniapp_identity_secret(&db)?;
         if let Err(err) = db.seed_flagship_fapp_if_absent() {
             tracing::warn!("seed_flagship_fapp_if_absent failed: {}", err);
         }
+        if let Err(err) =
+            db.seed_flagship_official_merchant_and_credentials(&miniapp_identity_secret)
+        {
+            tracing::warn!(
+                "seed_flagship_official_merchant_and_credentials failed: {}",
+                err
+            );
+        }
+        let fabushi_miniapp_storage = Arc::new(
+            crate::routes::fabushi_miniapp_mount::open_fabushi_miniapp_storage(&config)?,
+        );
         match db.publish_openbot_marketplace_catalog() {
             Ok((apps, agents, skills)) => {
                 tracing::info!(
@@ -1043,7 +1056,6 @@ impl AppState {
         action_approval_secret[16..].copy_from_slice(u2.as_bytes());
 
         let kdf_fake_salt_secret = init_kdf_fake_salt_secret(&db);
-        let miniapp_identity_secret = init_miniapp_identity_secret(&db)?;
 
         let agent_capability_key = Arc::new(ed25519_dalek::SigningKey::from_bytes(
             &action_approval_secret,
@@ -1242,6 +1254,7 @@ impl AppState {
             extension_sign_in_limiter: Arc::new(
                 crate::routes::extension_sign_in::ExtensionSignInLimiter::new(),
             ),
+            fabushi_miniapp_storage,
         })
     }
 
@@ -2738,14 +2751,8 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             "/.well-known/fabushi-miniapp.json",
             get(routes::fabushi_miniapp_proxy::proxy_well_known_manifest),
         )
-        .route(
-            "/api/v1/fabushi-miniapp/{*path}",
-            axum::routing::any(routes::fabushi_miniapp_proxy::proxy_api_path).layer(
-                axum::extract::DefaultBodyLimit::max(
-                    routes::fabushi_miniapp_proxy::MAX_PROXY_REQUEST_BODY_BYTES,
-                ),
-            ),
-        )
+        // `/api/v1/fabushi-miniapp/*` is served authoritatively in-process via
+        // `routes::fabushi_miniapp_mount::build_fabushi_miniapp_router` merged below.
         .route(
             "/js/telegram-web-app.js",
             get(routes::telegram_bot_api::serve_telegram_web_app_js),
@@ -3038,9 +3045,13 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .with_state(state.clone());
 
     let atproto_router = crate::atproto_bridge::router::build_atproto_router(state.clone());
+    let fabushi_miniapp_router =
+        routes::fabushi_miniapp_mount::build_fabushi_miniapp_router(state.clone());
 
     routes::fabushi_harness::attach_legacy_prefix_rewrite_fallback(
-        atproto_router.merge(main_router),
+        atproto_router
+            .merge(fabushi_miniapp_router)
+            .merge(main_router),
     )
     // --- Tower Middleware Stack ---
     .layer(CompressionLayer::new().gzip(true).compress_when(
@@ -3064,24 +3075,30 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             ),
         ),
     ))
-    .layer(CorsLayer::permissive().expose_headers([
-        axum::http::HeaderName::from_static("mcp-protocol-version"),
-        axum::http::HeaderName::from_static("mcp-session-id"),
-        axum::http::header::WWW_AUTHENTICATE,
-        axum::http::HeaderName::from_static("atproto-repo-rev"),
-        axum::http::HeaderName::from_static("atproto-content-labelers"),
-        axum::http::HeaderName::from_static("dpop-nonce"),
-        axum::http::HeaderName::from_static("ratelimit-limit"),
-        axum::http::HeaderName::from_static("ratelimit-remaining"),
-        axum::http::HeaderName::from_static("ratelimit-reset"),
-        axum::http::HeaderName::from_static("deprecation"),
-        axum::http::HeaderName::from_static("x-fabushi-canonical-prefix"),
-        axum::http::HeaderName::from_static("x-fabushi-package-sha256"),
-        axum::http::HeaderName::from_static("x-request-id"),
-        axum::http::header::ETAG,
-        axum::http::header::RETRY_AFTER,
-        axum::http::header::CONTENT_DISPOSITION,
-    ]))
+    .layer(
+        CorsLayer::permissive()
+            .allow_origin(tower_http::cors::AllowOrigin::mirror_request())
+            .allow_methods(tower_http::cors::AllowMethods::mirror_request())
+            .allow_headers(tower_http::cors::AllowHeaders::mirror_request())
+            .expose_headers([
+                axum::http::HeaderName::from_static("mcp-protocol-version"),
+                axum::http::HeaderName::from_static("mcp-session-id"),
+                axum::http::header::WWW_AUTHENTICATE,
+                axum::http::HeaderName::from_static("atproto-repo-rev"),
+                axum::http::HeaderName::from_static("atproto-content-labelers"),
+                axum::http::HeaderName::from_static("dpop-nonce"),
+                axum::http::HeaderName::from_static("ratelimit-limit"),
+                axum::http::HeaderName::from_static("ratelimit-remaining"),
+                axum::http::HeaderName::from_static("ratelimit-reset"),
+                axum::http::HeaderName::from_static("deprecation"),
+                axum::http::HeaderName::from_static("x-fabushi-canonical-prefix"),
+                axum::http::HeaderName::from_static("x-fabushi-package-sha256"),
+                axum::http::HeaderName::from_static("x-request-id"),
+                axum::http::header::ETAG,
+                axum::http::header::RETRY_AFTER,
+                axum::http::header::CONTENT_DISPOSITION,
+            ]),
+    )
     .layer(axum::middleware::from_fn(
         routes::legacy_prefix_deprecation_middleware,
     ))

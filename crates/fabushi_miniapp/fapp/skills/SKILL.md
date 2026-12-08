@@ -3,7 +3,7 @@ name: global-dharma-guide
 title: 全球法布施与净心禅室修行助手
 description: 协助行者使用全球法布施 / 禅房 (.fapp) 进行经典传递、国家节点选择、禅室共修与每日功德回向。
 app_id: com.fabushi.global-dharma
-version: 1.4.0
+version: 1.5.0
 ---
 
 # 全球法布施 / 禅房修行助手指南

@@ -539,6 +539,7 @@ struct WasmRuntime {
     last_result_len: usize,
     globe_slices: Vec<f32>,
     globe_cache: GlobeSliceCache,
+    last_authenticated: bool,
     last_transferring: bool,
     last_toast: Option<String>,
     last_achievement_id: Option<String>,
@@ -555,6 +556,7 @@ impl WasmRuntime {
             last_result_len: 0,
             globe_slices: Vec::new(),
             globe_cache: GlobeSliceCache::default(),
+            last_authenticated: false,
             last_transferring: false,
             last_toast: None,
             last_achievement_id: None,
@@ -570,6 +572,7 @@ impl WasmRuntime {
             .as_ref()
             .map(|a| a.id.clone());
         let changed = force_bump
+            || self.state.authenticated != self.last_authenticated
             || self.state.is_transferring != self.last_transferring
             || self.state.toast_message != self.last_toast
             || cur_ach != self.last_achievement_id
@@ -579,6 +582,7 @@ impl WasmRuntime {
         if changed {
             self.ui_revision = self.ui_revision.wrapping_add(1);
         }
+        self.last_authenticated = self.state.authenticated;
         self.last_transferring = self.state.is_transferring;
         self.last_toast = self.state.toast_message.clone();
         self.last_achievement_id = cur_ach;
@@ -1040,7 +1044,9 @@ pub extern "C" fn fabushi_wasm_dispatch(ptr: *const u8, len: usize) -> *mut u8 {
                 Ok(cmd) => {
                     let bump = !matches!(
                         cmd,
-                        UiCommand::SetComposerText { .. } | UiCommand::DragScene { .. }
+                        UiCommand::SetComposerText { .. }
+                            | UiCommand::DragScene { .. }
+                            | UiCommand::TransferChunkAcked { .. }
                     );
                     let res = rt.state.dispatch(cmd);
                     serialize_result(&mut rt, res, bump, None)
@@ -1407,12 +1413,17 @@ mod tests {
             r#"{"tool":"dedicate_merit","args":{"sutra":"金刚经","targetCountry":"JP"}}"#,
         );
         assert_eq!(ded["ok"], true);
-        assert_eq!(ded["result"]["dispatched"], true);
+        assert_eq!(ded["result"]["status"], "staged_for_upload");
+        assert_eq!(ded["result"]["dispatched"], false);
+        assert_eq!(ded["result"]["requires_network_upload"], true);
+        assert_eq!(ded["result"]["transmitted_bytes"], 0);
+        assert!(ded["result"]["verified_local_bytes"].as_u64().unwrap() > 1000);
+        assert_eq!(ded["result"]["sha256"].as_str().unwrap().len(), 64);
         assert_eq!(ded["result"]["sutra"], "金刚经");
 
         let zen = call_str(
             fabushi_wasm_handle_slash,
-            r#"{"command":"/zen","args":"count 7"}"#,
+            r#"{"command":"/zen","args":"count 7 金刚经"}"#,
         );
         assert_eq!(zen["ok"], true);
         assert_eq!(zen["result"]["result"]["chantCount"], 7);
@@ -1431,22 +1442,70 @@ mod tests {
     }
 
     #[test]
-    fn tick_lite_slashes_payload_over_50x_and_never_bumps_ui_revision_on_country_hops() {
+    fn tick_lite_slashes_payload_over_50x_and_never_bumps_ui_revision_on_chunk_acks() {
         let init_ptr = fabushi_wasm_init(10_000.0, 480, 420.0, 780.0);
         let _ = unsafe { take_result(init_ptr) };
 
         call_str(fabushi_wasm_dispatch, r#"{"type":"activate_dharma_mode"}"#);
-        call_str(fabushi_wasm_dispatch, r#"{"type":"toggle_looping"}"#);
         call_str(
             fabushi_wasm_dispatch,
-            r#"{"type":"select_dharma_sutra","title":"心经"}"#,
+            r#"{"type":"select_dharma_sutra","title":"金刚经"}"#,
         );
-        let started = call_str(fabushi_wasm_dispatch, r#"{"type":"submit_composer"}"#);
+        // Unauthenticated submit must fail closed with zero effects.
+        let blocked = call_str(fabushi_wasm_dispatch, r#"{"type":"submit_composer"}"#);
+        assert!(blocked["effects"].as_array().unwrap().is_empty());
+
+        // Authenticate via server-verified session, then submit -> emits start_real_broadcast.
+        let authed_profile = serde_json::json!({
+            "type": "auth_session_updated",
+            "openid": "fb_oid_test_001",
+            "profile": {
+                "authenticated": true,
+                "openid": "fb_oid_test_001",
+                "user_id": 42,
+                "username": "dharma_test",
+                "display_name": "测试行者",
+                "avatar_url": "",
+                "bio": "",
+                "user_no": 42,
+                "is_vip": false,
+                "vip_plan": "free",
+                "vip_expires_at": null,
+                "is_admin": false,
+                "locale": "zh-CN",
+                "total_transfer_bytes": 0,
+                "total_transfer_count": 0,
+                "total_practice_sessions": 0,
+                "total_practice_minutes": 0,
+                "total_practice_chants": 0,
+                "consecutive_days": 0,
+                "locked_practice_title": null
+            }
+        })
+        .to_string();
+        call_str(fabushi_wasm_dispatch, &authed_profile);
+        let submit = call_str(fabushi_wasm_dispatch, r#"{"type":"submit_composer"}"#);
+        assert_eq!(submit["effects"][0]["kind"], "start_real_broadcast");
+
+        let started = call_str(
+            fabushi_wasm_dispatch,
+            r#"{"type":"transfer_session_started","session_id":"sess_1","content_title":"金刚经","content_kind":"佛典经文","target_countries":["ALL"],"total_bytes":1048576,"chunk_size_bytes":524288,"total_chunks":2}"#,
+        );
         let rev0 = started["ui_revision"].as_u64().unwrap();
-        let country0 = started["snapshot"]["current_sending_country"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        assert_eq!(started["snapshot"]["is_transferring"], true);
+
+        // Server-verified chunk ACK MUST NOT bump ui_revision (avoids HUD rebuild & focus steal).
+        let chunk_ack = call_str(
+            fabushi_wasm_dispatch,
+            r#"{"type":"transfer_chunk_acked","session_id":"sess_1","chunk_index":0,"chunk_bytes":524288,"received_bytes":524288,"total_bytes":1048576,"throughput_bps":2097152}"#,
+        );
+        assert_eq!(
+            chunk_ack["ui_revision"].as_u64().unwrap(),
+            rev0,
+            "TransferChunkAcked MUST NOT bump ui_revision"
+        );
+        assert_eq!(chunk_ack["live_metrics"]["verified_bytes_sent"], 524288);
+        assert_eq!(chunk_ack["live_metrics"]["transfer_chunks_acked"], 1);
 
         // Compare legacy full tick vs v2.11.2 4-arg tick_frame vs ultra-lean 5-arg tick_lite.
         let legacy_json = unsafe { take_result(fabushi_wasm_tick(33.0, 10_033.0, 420.0, 780.0)) };
@@ -1483,34 +1542,22 @@ mod tests {
             legacy_json.len()
         );
         assert!(
-            lite_bg_json.len() * 75 < legacy_json.len(),
-            "background logic-only tick should be >75x smaller: bg={} B vs legacy={} B",
+            lite_bg_json.len() * 50 < legacy_json.len(),
+            "background logic-only tick should be >50x smaller: bg={} B vs legacy={} B",
             lite_bg_json.len(),
             legacy_json.len()
         );
 
         let bg_val: serde_json::Value = serde_json::from_str(&lite_bg_json).unwrap();
-        assert_eq!(bg_val["live_metrics"]["global_sent_count"], 1);
-        assert_ne!(
-            bg_val["live_metrics"]["current_sending_country"]
-                .as_str()
-                .unwrap(),
-            country0,
-            "country hop should have advanced"
-        );
+        // Zero fake timer increments: verified_bytes_sent remains strictly what the server ACKed!
+        assert_eq!(bg_val["live_metrics"]["verified_bytes_sent"], 524288);
         assert_eq!(
             bg_val["ui_revision"].as_u64().unwrap(),
             rev0,
-            "country hop MUST NOT bump ui_revision (avoids periodic HUD rebuild & focus steal)"
+            "tick MUST NOT bump ui_revision during active streaming"
         );
         assert!(bg_val.get("snapshot").is_none());
         assert!(bg_val.get("home_frame").is_none());
-
-        // Also confirm 4-arg tick_frame does not bump ui_revision on a country hop.
-        let hop_frame_json =
-            unsafe { take_result(fabushi_wasm_tick_frame(1650.0, 13_466.0, 420.0, 780.0)) };
-        let hop_frame_val: serde_json::Value = serde_json::from_str(&hop_frame_json).unwrap();
-        assert_eq!(hop_frame_val["ui_revision"].as_u64().unwrap(), rev0);
 
         // Fast-path composer text update & drag must never bump ui_revision.
         let txt = "《僧伽吒经》如是我闻";

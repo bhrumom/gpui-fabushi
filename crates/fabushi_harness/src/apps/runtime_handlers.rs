@@ -90,6 +90,7 @@ impl HostBridgeDispatcher {
                 "themeAuthorized": theme_allowed,
                 "paymentsAuthorized": payments_allowed,
                 "grantedIdentityCapabilities": granted_identity_capabilities,
+                "serverBaseUrl": self.host_server_url(),
             }),
         )
     }

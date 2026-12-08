@@ -46,7 +46,10 @@ fn cli_pack_flagship_verify_install_info_list_and_uninstall_roundtrip() {
     ]));
     assert_eq!(packed["flagship"], true);
     assert_eq!(packed["appId"], "com.fabushi.global-dharma");
-    assert_eq!(packed["version"], "1.4.0");
+    assert_eq!(
+        packed["version"],
+        fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION
+    );
     assert_eq!(packed["signed"], true);
     assert_eq!(packed["verified"], true);
     assert!(fapp_path.is_file());
@@ -72,7 +75,10 @@ fn cli_pack_flagship_verify_install_info_list_and_uninstall_roundtrip() {
         "--pin",
     ]));
     assert_eq!(installed["record"]["appId"], "com.fabushi.global-dharma");
-    assert_eq!(installed["record"]["version"], "1.4.0");
+    assert_eq!(
+        installed["record"]["version"],
+        fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION
+    );
     assert_eq!(installed["record"]["activeSlot"], "slot_a");
     assert_eq!(installed["record"]["pinnedNavRail"], true);
 
@@ -93,7 +99,10 @@ fn cli_pack_flagship_verify_install_info_list_and_uninstall_roundtrip() {
         "--apps-dir",
         apps_dir.to_str().unwrap(),
     ]));
-    assert_eq!(info["version"], "1.4.0");
+    assert_eq!(
+        info["version"],
+        fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION
+    );
     assert_eq!(info["manifest"]["slug"], "global-dharma");
 
     // 5. Uninstall flagship app cleanly
@@ -1023,13 +1032,17 @@ fn cli_headless_app_tools_and_call_with_streaming_large_file_and_requires_ui() {
     ]));
     assert_eq!(call_send["executed"], true);
     assert_eq!(call_send["mode"], "headless_wasm");
-    assert_eq!(call_send["result"]["dispatched"], true);
+    assert_eq!(call_send["result"]["status"], "staged_for_upload");
+    assert_eq!(call_send["result"]["dispatched"], false);
+    assert_eq!(call_send["result"]["requires_network_upload"], true);
     assert_eq!(call_send["result"]["streamingHandle"], true);
     assert_eq!(call_send["result"]["fileSizeBytes"], 5 * 1024 * 1024);
-    assert_eq!(call_send["bytesReadFromFiles"], 65_536);
+    assert_eq!(call_send["result"]["verifiedLocalBytes"], 5 * 1024 * 1024);
+    assert_eq!(call_send["bytesReadFromFiles"], 5 * 1024 * 1024);
     assert_eq!(call_send["stateMutated"], true);
 
     // 4. Separate CLI invocation reads persisted SQLite state via `get_offering_summary`
+    //    (staged honestly for network upload — zero fake offline byte credit).
     let call_summary = parse_ok_data(&run_cli(&[
         "app",
         "call",
@@ -1040,11 +1053,15 @@ fn cli_headless_app_tools_and_call_with_streaming_large_file_and_requires_ui() {
         "--json",
     ]));
     assert_eq!(call_summary["executed"], true);
-    assert_eq!(call_summary["result"]["isTransferring"], true);
-    assert_eq!(call_summary["result"]["total_transfer_bytes"], 5 * 1024 * 1024);
+    assert_eq!(call_summary["result"]["isTransferring"], false);
+    assert_eq!(
+        call_summary["result"]["active_transfer"]["status"],
+        "staged_for_upload"
+    );
+    assert_eq!(call_summary["result"]["total_transfer_bytes"], 0);
     assert_eq!(call_summary["result"]["countryList"][0], "JP");
 
-    // 5. `stop_dharma` stops active transfer in shared SQLite
+    // 5. `stop_dharma` cancels the staged upload manifest in shared SQLite
     let call_stop = parse_ok_data(&run_cli(&[
         "app",
         "call",
@@ -1066,6 +1083,7 @@ fn cli_headless_app_tools_and_call_with_streaming_large_file_and_requires_ui() {
         "--json",
     ]));
     assert_eq!(after_stop["result"]["isTransferring"], false);
+    assert_eq!(after_stop["result"]["total_transfer_bytes"], 0);
 
     // 6. UI-only tool (`open_zen_room` with `startSession=true`) fails cleanly with REQUIRES_UI fallback error
     let ui_out = run_cli(&[

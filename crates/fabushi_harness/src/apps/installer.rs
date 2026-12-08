@@ -15,7 +15,10 @@ use uuid::Uuid;
 use super::installer_assets::{
     extract_verified_files, run_staging_smoke_check, verify_slot_on_disk,
 };
-pub use super::installer_assets::{build_strict_csp, infer_mime_type};
+pub use super::installer_assets::{
+    build_strict_csp, build_strict_csp_with_extra_connect_origins, infer_mime_type,
+    normalize_csp_connect_origin,
+};
 use super::manifest::{
     AppPlatform, AppTrustTier, FABUSHI_HOST_API_VERSION,
     FabushiAppManifestV1, ManifestError, PermissionDiffReport, compute_permission_diff,

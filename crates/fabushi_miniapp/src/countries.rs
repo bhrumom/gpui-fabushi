@@ -294,13 +294,8 @@ fn fallback_geo(code: &str) -> Option<(&'static str, &'static str, f64, f64, &'s
     }
 }
 
-fn server_count_for_code(code: &str) -> usize {
-    match code {
-        "AR" | "AU" | "BR" | "CA" | "CN" | "DE" | "DK" | "ES" | "FR" | "GB" | "IN" | "IT"
-        | "KR" | "MX" | "NL" | "RU" | "US" => 3,
-        _ => 2,
-    }
-}
+// Real active relay nodes are fetched from `/api/v1/fabushi-miniapp/nodes`; static geo catalog
+// entries never fabricate per-country server counts.
 
 #[derive(Clone)]
 struct CsvRow {
@@ -393,7 +388,7 @@ fn build_countries() -> Vec<CountryNode> {
             continent,
             latitude: lat,
             longitude: lng,
-            server_count: server_count_for_code(code),
+            server_count: 0,
         });
     }
 
@@ -407,7 +402,7 @@ fn build_countries() -> Vec<CountryNode> {
                 continent: ko.continent.clone(),
                 latitude: ko.lat,
                 longitude: ko.lng,
-                server_count: 2,
+                server_count: 0,
             });
         }
     }

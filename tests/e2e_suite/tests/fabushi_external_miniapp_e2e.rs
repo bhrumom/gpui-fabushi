@@ -1,24 +1,40 @@
-//! End-to-End Integration Test for Two-Server Telegram-Parity Architecture:
+//! End-to-End Integration Test for v1.5.0 Two-Server + In-Process MiniApp Architecture:
 //!
-//! Server A (`gpui_telegram_server`) on ephemeral port A + own SQLite DB
-//!   - Has ZERO `fabushi_%` tables and ZERO hardcoded fabushi logic
-//!   - Issues HMAC-SHA256 signed `initData`, serves Bot HTTP API (`/bot{token}/...`),
-//!     and proxies standard `allows_write_to_pm` permission gating.
+//! Server A (`gpui_telegram_server`) on ephemeral port A + own SQLite DB (`im_server.db`):
+//!   - Has ZERO `fabushi_%` tables in `im_server.db` (mounted miniapp storage uses its own DB)
+//!   - Serves `/.well-known/jwks.json`, ES256 `auth/init-data`, Dual-Rail Stars/Fiat payments,
+//!     legacy HMAC `initData` launch, Bot HTTP API (`/bot{token}/...`), and mounted
+//!     `/api/v1/fabushi-miniapp/*` routes
 //!
-//! Server B (`fabushi_miniapp::web_server`) on ephemeral port B + own SQLite DB (`fabushi.db`)
+//! Server B (standalone `fabushi_miniapp::web_server`) on ephemeral port B + own SQLite DB:
 //!   - Serves HTML/WASM/assets + `/js/telegram-web-app.js` proxy
-//!   - Verifies `X-Telegram-Init-Data` with `bot_token` via standard Telegram HMAC-SHA256
-//!   - Delivers DM receipts strictly via `POST {im_server_url}/bot{bot_token}/sendMessage`.
+//!   - Verifies ES256 `init_data` over HTTP against Server A's `/.well-known/jwks.json`
+//!     and verified legacy `X-Telegram-Init-Data` via `HttpFabushiPlatformBridge`
+//!   - Streams real multi-chunk binary payloads (`POST /broadcast/sessions` -> `PUT /chunks/{idx}`
+//!     -> `POST /commit`) with SHA-256 verification and disables legacy fake `/transfer` (410),
+//!     free-VIP `/membership` (403), and canned `/ai-chat` (503 when unconfigured)
+//!   - Delivers Bot API DM receipts to the verified `host_user_id`.
 
 use fabushi_miniapp::storage;
 use fabushi_miniapp::web_server::{build_router, FabushiServerConfig, FabushiServerState};
+use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::miniapp_contracts::{AllowSendMessageResponse, MiniAppLaunchContext};
 use gpui_telegram_server::{build_router_with_state, config::ServerConfig, server::AppState};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+
+fn sha256_lower_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
 
 fn resolve_publish_cli_binary() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
@@ -166,7 +182,12 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
             bot_username: "fabushi_bot".to_string(),
             short_name: "fabushi".to_string(),
             db_path: ext_db_path,
-            ..Default::default()
+            app_secret: None,
+            session_secret: None,
+            relay_nodes_json: None,
+            ai_base_url: None,
+            ai_api_key: None,
+            ai_model: None,
         })
         .expect("open FabushiServerState"),
     );
@@ -193,7 +214,7 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
         String::from_utf8_lossy(&pub2.stderr)
     );
 
-    // 6. Verify static & proxy endpoints on external Mini App server
+    // 6. Verify static, proxy & node endpoints on external Mini App server
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(15))
@@ -209,6 +230,16 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
     let health_val: Value = health_resp.json().await.unwrap();
     assert_eq!(health_val["ok"], true);
     assert_eq!(health_val["service"], "fabushi_miniapp_server");
+
+    let nodes_resp = client
+        .get(format!("{ext_base_url}/api/v1/fabushi-miniapp/nodes"))
+        .send()
+        .await
+        .expect("GET /nodes");
+    assert_eq!(nodes_resp.status(), reqwest::StatusCode::OK);
+    let nodes_val: Value = nodes_resp.json().await.unwrap();
+    assert_eq!(nodes_val["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(nodes_val["nodes"][0]["id"], "primary");
 
     let index_resp = client
         .get(format!("{ext_base_url}/"))
@@ -304,24 +335,68 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
     assert_eq!(launch_ctx.app.web_url, ext_base_url);
     assert!(!init_data.is_empty());
 
-    // 8. External server rejects missing or tampered X-Telegram-Init-Data with 401
-    let unauth_resp = client
+    // 8. Unauthenticated /bootstrap is honest (authenticated=false, zero fake seeds);
+    //    protected endpoints reject missing/tampered credentials with 401.
+    let unauth_boot = client
         .get(format!("{ext_base_url}/api/v1/fabushi-miniapp/bootstrap"))
         .send()
         .await
-        .expect("bootstrap without header");
-    assert_eq!(unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        .expect("unauthenticated bootstrap");
+    assert_eq!(unauth_boot.status(), reqwest::StatusCode::OK);
+    let unauth_boot_val: Value = unauth_boot.json().await.unwrap();
+    assert_eq!(unauth_boot_val["authenticated"], false);
+    assert_eq!(unauth_boot_val["leaderboard"].as_array().unwrap().len(), 0);
+    assert_eq!(unauth_boot_val["online_global_sending_count"], 0);
+
+    let unauth_profile = client
+        .get(format!("{ext_base_url}/api/v1/fabushi-miniapp/profile"))
+        .send()
+        .await
+        .expect("profile without auth");
+    assert_eq!(unauth_profile.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let tampered_init = format!("{init_data}&tamper=1");
     let bad_auth_resp = client
-        .get(format!("{ext_base_url}/api/v1/fabushi-miniapp/bootstrap"))
-        .header("X-Telegram-Init-Data", &tampered_init)
+        .post(format!("{ext_base_url}/api/v1/fabushi-miniapp/auth/session"))
+        .json(&json!({ "legacy_webapp_init_data": tampered_init }))
         .send()
         .await
-        .expect("bootstrap with tampered initData");
+        .expect("auth/session with tampered initData");
     assert_eq!(bad_auth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-    // 9. Authenticated calls with valid signed X-Telegram-Init-Data
+    // 8b. Two-server ES256 JWKS auth: Server A mints ES256 init_data -> Server B verifies against Server A's /.well-known/jwks.json!
+    let es256_mint = client
+        .post(format!(
+            "{im_base_url}/api/v1/fabushi/apps/com.fabushi.global-dharma/auth/init-data"
+        ))
+        .bearer_auth(&end_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("mint ES256 init_data on Server A");
+    assert_eq!(es256_mint.status(), reqwest::StatusCode::OK);
+    let es256_mint_val: Value = es256_mint.json().await.unwrap();
+    let es256_init_data = es256_mint_val["init_data"]
+        .as_str()
+        .expect("ES256 init_data")
+        .to_string();
+
+    let es256_sess_resp = client
+        .post(format!("{ext_base_url}/api/v1/fabushi-miniapp/auth/session"))
+        .json(&json!({ "init_data": &es256_init_data }))
+        .send()
+        .await
+        .expect("exchange ES256 init_data on Server B");
+    assert_eq!(es256_sess_resp.status(), reqwest::StatusCode::OK);
+    let es256_sess_val: Value = es256_sess_resp.json().await.unwrap();
+    assert_eq!(es256_sess_val["authenticated"], true);
+    let es256_token = es256_sess_val["session_token"]
+        .as_str()
+        .expect("fbms_ session token")
+        .to_string();
+    assert!(es256_token.starts_with("fbms_"));
+
+    // 9. Authenticated calls with valid signed X-Telegram-Init-Data (delegated through bridge)
     let boot_resp = client
         .get(format!("{ext_base_url}/api/v1/fabushi-miniapp/bootstrap"))
         .header("X-Telegram-Init-Data", &init_data)
@@ -330,8 +405,10 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
         .expect("GET bootstrap");
     assert_eq!(boot_resp.status(), reqwest::StatusCode::OK);
     let boot_val: Value = boot_resp.json().await.unwrap();
-    assert_eq!(boot_val["type"], "bootstrap");
-    assert_eq!(boot_val["profile"]["user_id"], end_uid);
+    assert_eq!(boot_val["authenticated"], true);
+    assert_eq!(boot_val["payload"]["type"], "bootstrap");
+    assert_eq!(boot_val["profile"]["username"], "dharma_seeker");
+    let local_ext_uid = boot_val["profile"]["user_id"].as_i64().expect("local ext user_id");
 
     // Grant DM write permission via IM server
     let allow_resp_raw = client
@@ -349,78 +426,137 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
     let baseline_msgs = fetch_chat_messages(&client, &im_base_url, &end_token, dm_chat_id).await;
     let baseline_count = baseline_msgs.len();
 
-    // 9a. Silent transfer (notify_receipt: false) -> updates DB totals, sends ZERO receipts
-    let silent_tx_resp = client
+    // 9a. Legacy blind POST /transfer is disabled (410 Gone)
+    let legacy_tx_resp = client
         .post(format!("{ext_base_url}/api/v1/fabushi-miniapp/transfer"))
         .header("X-Telegram-Init-Data", &init_data)
         .json(&json!({
             "content_title": "心经",
-            "content_kind": "sutra",
-            "target_countries": ["CN", "JP"],
-            "bytes_sent": 1024,
-            "beam_count": 2,
-            "notify_receipt": false
+            "bytes_sent": 999_999
         }))
         .send()
         .await
-        .expect("POST silent transfer");
-    assert_eq!(silent_tx_resp.status(), reqwest::StatusCode::OK);
-    let silent_tx_val: Value = silent_tx_resp.json().await.unwrap();
-    assert_eq!(silent_tx_val["type"], "transfer_recorded");
-    assert_eq!(silent_tx_val["total_transfer_count"], 1);
-    assert_eq!(silent_tx_val["total_transfer_bytes"], 1024);
+        .expect("POST legacy transfer");
+    assert_eq!(legacy_tx_resp.status(), reqwest::StatusCode::GONE);
 
-    let after_silent_msgs =
-        fetch_chat_messages(&client, &im_base_url, &end_token, dm_chat_id).await;
-    assert_eq!(
-        after_silent_msgs.len(),
-        baseline_count,
-        "silent transfer must NOT send Bot API DM receipt"
-    );
+    // 9b. Real multi-chunk binary streaming broadcast with SHA-256 verification
+    let chunk0 = vec![0x31u8; 512 * 1024];
+    let chunk1 = vec![0x77u8; 64 * 1024];
+    let mut full_bytes = Vec::with_capacity(chunk0.len() + chunk1.len());
+    full_bytes.extend_from_slice(&chunk0);
+    full_bytes.extend_from_slice(&chunk1);
+    let full_sha = sha256_lower_hex(&full_bytes);
+    let total_bytes = full_bytes.len() as u64;
 
-    // 9b. Final receipt-only transfer -> preserves count (no double count) & sends 1 Bot API DM receipt
-    let final_tx_resp = client
-        .post(format!("{ext_base_url}/api/v1/fabushi-miniapp/transfer"))
+    let start_bc = client
+        .post(format!(
+            "{ext_base_url}/api/v1/fabushi-miniapp/broadcast/sessions"
+        ))
         .header("X-Telegram-Init-Data", &init_data)
         .json(&json!({
-            "content_title": "心经",
-            "content_kind": "sutra",
+            "content_title": "demo_dharma_video.mp4",
+            "content_kind": "本机文件",
             "target_countries": ["CN", "JP"],
-            "bytes_sent": 1024,
-            "beam_count": 2,
-            "notify_receipt": true,
-            "receipt_only": true,
-            "session_bytes": 2048,
-            "session_beams": 4
+            "total_bytes": total_bytes,
+            "expected_sha256": &full_sha,
+            "mime_type": "video/mp4"
         }))
         .send()
         .await
-        .expect("POST final receipt transfer");
-    assert_eq!(final_tx_resp.status(), reqwest::StatusCode::OK);
-    let final_tx_val: Value = final_tx_resp.json().await.unwrap();
-    assert_eq!(
-        final_tx_val["total_transfer_count"], 1,
-        "receipt_only must not double-count transfers"
-    );
+        .expect("POST broadcast/sessions");
+    assert_eq!(start_bc.status(), reqwest::StatusCode::OK);
+    let start_bc_val: Value = start_bc.json().await.unwrap();
+    let session_id = start_bc_val["session_id"].as_str().unwrap().to_string();
+    assert_eq!(start_bc_val["total_chunks"], 2);
 
-    let after_final_msgs =
-        fetch_chat_messages(&client, &im_base_url, &end_token, dm_chat_id).await;
+    // Bad chunk SHA-256 is rejected with 400
+    let bad_chunk_resp = client
+        .put(format!(
+            "{ext_base_url}/api/v1/fabushi-miniapp/broadcast/sessions/{session_id}/chunks/0"
+        ))
+        .header("X-Telegram-Init-Data", &init_data)
+        .header("X-Chunk-Sha256", "0".repeat(64))
+        .body(chunk0.clone())
+        .send()
+        .await
+        .expect("PUT bad chunk");
+    assert_eq!(bad_chunk_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Valid chunks 0 & 1
+    let c0_resp = client
+        .put(format!(
+            "{ext_base_url}/api/v1/fabushi-miniapp/broadcast/sessions/{session_id}/chunks/0"
+        ))
+        .header("X-Telegram-Init-Data", &init_data)
+        .header("X-Chunk-Sha256", sha256_lower_hex(&chunk0))
+        .body(chunk0)
+        .send()
+        .await
+        .expect("PUT chunk 0");
+    assert_eq!(c0_resp.status(), reqwest::StatusCode::OK);
+
+    let c1_resp = client
+        .put(format!(
+            "{ext_base_url}/api/v1/fabushi-miniapp/broadcast/sessions/{session_id}/chunks/1"
+        ))
+        .header("X-Telegram-Init-Data", &init_data)
+        .header("X-Chunk-Sha256", sha256_lower_hex(&chunk1))
+        .body(chunk1)
+        .send()
+        .await
+        .expect("PUT chunk 1");
+    assert_eq!(c1_resp.status(), reqwest::StatusCode::OK);
+
+    let commit_resp = client
+        .post(format!(
+            "{ext_base_url}/api/v1/fabushi-miniapp/broadcast/sessions/{session_id}/commit"
+        ))
+        .header("X-Telegram-Init-Data", &init_data)
+        .json(&json!({ "expected_sha256": &full_sha }))
+        .send()
+        .await
+        .expect("POST commit");
+    assert_eq!(commit_resp.status(), reqwest::StatusCode::OK);
+    let commit_val: Value = commit_resp.json().await.unwrap();
+    assert_eq!(commit_val["receipt"]["verified_bytes"], total_bytes);
+    assert_eq!(commit_val["receipt"]["sha256"], full_sha);
+    assert_eq!(commit_val["total_transfer_bytes"], total_bytes);
+    assert_eq!(commit_val["total_transfer_count"], 1);
+
+    // 9c. Verified agent-action sutra send delivers real Bot API DM receipt to `host_user_id`
+    let agent_send = client
+        .post(format!(
+            "{ext_base_url}/api/v1/fabushi-miniapp/agent-action"
+        ))
+        .header("X-Telegram-Init-Data", &init_data)
+        .json(&json!({
+            "tool": "fabushi_send_dharma",
+            "arguments": { "sutra": "心经", "target_country": "JP" }
+        }))
+        .send()
+        .await
+        .expect("POST agent-action fabushi_send_dharma");
+    assert_eq!(agent_send.status(), reqwest::StatusCode::OK);
+    let agent_send_val: Value = agent_send.json().await.unwrap();
+    assert_eq!(agent_send_val["ok"], true);
+    let heart_sutra_bytes = agent_send_val["data"]["verified_bytes"]
+        .as_u64()
+        .expect("verified heart sutra bytes");
+    assert!(heart_sutra_bytes > 0);
+
+    let after_dm_msgs = fetch_chat_messages(&client, &im_base_url, &end_token, dm_chat_id).await;
     assert_eq!(
-        after_final_msgs.len(),
+        after_dm_msgs.len(),
         baseline_count + 1,
-        "final transfer receipt must deliver exactly 1 Bot API sendMessage receipt"
+        "verified agent-action send must deliver Bot API DM receipt to host_user_id"
     );
-    let tx_receipt_msg = after_final_msgs.last().expect("transfer receipt message");
-    let tx_receipt_text = tx_receipt_msg["text"].as_str().unwrap_or("");
-    assert!(tx_receipt_text.contains("全球法布施功德回执"));
-    assert!(tx_receipt_text.contains("《心经》"));
-    assert!(tx_receipt_text.contains("4 束法光"));
-    assert_eq!(
-        tx_receipt_msg["inline_keyboard"][0][0]["web_app_url"].as_str(),
-        Some("gpui-miniapp://fabushi_bot/fabushi")
-    );
+    let dm_text = after_dm_msgs
+        .last()
+        .and_then(|m| m["text"].as_str())
+        .unwrap_or("");
+    assert!(dm_text.contains("《心经》"));
 
-    // 9c. Zen practice session -> delivers 1 Bot API DM receipt
+    // 9d. Zen practice session + CRUD
     let session_resp = client
         .post(format!(
             "{ext_base_url}/api/v1/fabushi-miniapp/practice/session"
@@ -436,18 +572,9 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
         .expect("POST practice/session");
     assert_eq!(session_resp.status(), reqwest::StatusCode::OK);
     let session_val: Value = session_resp.json().await.unwrap();
-    assert_eq!(session_val["type"], "practice_session_saved");
+    assert_eq!(session_val["payload"]["type"], "practice_session_saved");
+    assert_eq!(session_val["payload"]["synced_to_cloud"], true);
 
-    let after_zen_msgs = fetch_chat_messages(&client, &im_base_url, &end_token, dm_chat_id).await;
-    assert_eq!(after_zen_msgs.len(), baseline_count + 2);
-    let zen_receipt_text = after_zen_msgs
-        .last()
-        .and_then(|m| m["text"].as_str())
-        .unwrap_or("");
-    assert!(zen_receipt_text.contains("禅室共修功德回执"));
-    assert!(zen_receipt_text.contains("《金刚经》"));
-
-    // 9d. Practice record CRUD (POST / GET / PUT / DELETE)
     let create_rec_resp = client
         .post(format!(
             "{ext_base_url}/api/v1/fabushi-miniapp/practice/record"
@@ -466,8 +593,11 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
         .expect("POST practice/record");
     assert_eq!(create_rec_resp.status(), reqwest::StatusCode::OK);
     let create_rec_val: Value = create_rec_resp.json().await.unwrap();
-    assert_eq!(create_rec_val["type"], "practice_records_refreshed");
-    let rec_id = create_rec_val["practice_records"]
+    assert_eq!(
+        create_rec_val["payload"]["type"],
+        "practice_records_refreshed"
+    );
+    let rec_id = create_rec_val["payload"]["practice_records"]
         .as_array()
         .expect("records array")
         .iter()
@@ -485,7 +615,7 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
         .expect("GET practice/record");
     assert_eq!(get_rec_resp.status(), reqwest::StatusCode::OK);
     let get_rec_val: Value = get_rec_resp.json().await.unwrap();
-    assert!(get_rec_val["practice_records"]
+    assert!(get_rec_val["payload"]["practice_records"]
         .as_array()
         .unwrap()
         .iter()
@@ -509,7 +639,7 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
         .expect("PUT practice/record/{id}");
     assert_eq!(upd_rec_resp.status(), reqwest::StatusCode::OK);
     let upd_rec_val: Value = upd_rec_resp.json().await.unwrap();
-    let updated_row = upd_rec_val["practice_records"]
+    let updated_row = upd_rec_val["payload"]["practice_records"]
         .as_array()
         .unwrap()
         .iter()
@@ -527,7 +657,7 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
         .expect("DELETE practice/record/{id}");
     assert_eq!(del_rec_resp.status(), reqwest::StatusCode::OK);
     let del_rec_val: Value = del_rec_resp.json().await.unwrap();
-    assert!(!del_rec_val["practice_records"]
+    assert!(!del_rec_val["payload"]["practice_records"]
         .as_array()
         .unwrap()
         .iter()
@@ -552,8 +682,8 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
         .expect("PUT profile lock 1");
     assert_eq!(lock1_resp.status(), reqwest::StatusCode::OK);
     let lock1_val: Value = lock1_resp.json().await.unwrap();
-    assert_eq!(lock1_val["type"], "profile_updated");
-    assert_eq!(lock1_val["locked_practice"]["title"], "心经");
+    assert_eq!(lock1_val["payload"]["type"], "profile_updated");
+    assert_eq!(lock1_val["payload"]["locked_practice"]["title"], "心经");
 
     let lock2_resp = client
         .put(format!("{ext_base_url}/api/v1/fabushi-miniapp/profile"))
@@ -573,22 +703,20 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
     assert_eq!(lock2_resp.status(), reqwest::StatusCode::OK);
     let lock2_val: Value = lock2_resp.json().await.unwrap();
     assert_eq!(
-        lock2_val["locked_practice"]["title"], "心经",
+        lock2_val["payload"]["locked_practice"]["title"], "心经",
         "locked_practice must remain immutable once locked"
     );
 
-    // 9f. Membership, follow, leaderboard, heartbeat, and AI chat fallback
-    let vip_resp = client
+    // 9f. Legacy free-VIP /membership is FORBIDDEN (403); unconfigured /ai-chat returns 503;
+    //     follow, leaderboard, heartbeat work cleanly.
+    let vip_backdoor = client
         .post(format!("{ext_base_url}/api/v1/fabushi-miniapp/membership"))
         .header("X-Telegram-Init-Data", &init_data)
         .json(&json!({ "plan": "yearly" }))
         .send()
         .await
-        .expect("POST membership");
-    assert_eq!(vip_resp.status(), reqwest::StatusCode::OK);
-    let vip_val: Value = vip_resp.json().await.unwrap();
-    assert_eq!(vip_val["type"], "membership_activated");
-    assert_eq!(vip_val["profile"]["is_vip"], true);
+        .expect("POST legacy membership");
+    assert_eq!(vip_backdoor.status(), reqwest::StatusCode::FORBIDDEN);
 
     let follow_resp = client
         .post(format!("{ext_base_url}/api/v1/fabushi-miniapp/follow"))
@@ -599,8 +727,8 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
         .expect("POST follow");
     assert_eq!(follow_resp.status(), reqwest::StatusCode::OK);
     let follow_val: Value = follow_resp.json().await.unwrap();
-    assert_eq!(follow_val["type"], "follow_toggled");
-    assert_eq!(follow_val["is_following"], true);
+    assert_eq!(follow_val["payload"]["type"], "follow_toggled");
+    assert_eq!(follow_val["payload"]["is_following"], true);
 
     let lb_resp = client
         .get(format!(
@@ -612,8 +740,8 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
         .expect("GET leaderboard");
     assert_eq!(lb_resp.status(), reqwest::StatusCode::OK);
     let lb_val: Value = lb_resp.json().await.unwrap();
-    assert_eq!(lb_val["type"], "leaderboard_fetched");
-    assert_eq!(lb_val["kind"], "global");
+    assert_eq!(lb_val["payload"]["type"], "leaderboard_fetched");
+    assert_eq!(lb_val["payload"]["kind"], "global");
 
     let hb_resp = client
         .post(format!("{ext_base_url}/api/v1/fabushi-miniapp/heartbeat"))
@@ -624,7 +752,7 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
         .expect("POST heartbeat");
     assert_eq!(hb_resp.status(), reqwest::StatusCode::OK);
     let hb_val: Value = hb_resp.json().await.unwrap();
-    assert_eq!(hb_val["type"], "heartbeat_ack");
+    assert_eq!(hb_val["payload"]["type"], "heartbeat_ack");
 
     let ai_resp = client
         .post(format!("{ext_base_url}/api/v1/fabushi-miniapp/ai-chat"))
@@ -633,17 +761,101 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
         .send()
         .await
         .expect("POST ai-chat");
-    assert_eq!(ai_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(ai_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     let ai_val: Value = ai_resp.json().await.unwrap();
-    assert_eq!(ai_val["type"], "ai_chat_reply");
-    assert!(ai_val["reply"].as_str().unwrap_or("").contains("金刚经"));
+    assert_eq!(ai_val["error"], "ai_unavailable");
 
-    // 10. Confirm IM server DB still has 0 fabushi_* tables while external fabushi.db stores user data
+    // 9g. Real Stars payment order + verification on Server A's mounted `/api/v1/fabushi-miniapp/*`
+    let mounted_sess = client
+        .post(format!("{im_base_url}/api/v1/fabushi-miniapp/auth/session"))
+        .json(&json!({ "init_data": es256_init_data }))
+        .send()
+        .await
+        .expect("mounted auth/session on Server A");
+    assert_eq!(mounted_sess.status(), reqwest::StatusCode::OK);
+    let mounted_sess_val: Value = mounted_sess.json().await.unwrap();
+    let mounted_tok = mounted_sess_val["session_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ord_resp = client
+        .post(format!("{im_base_url}/api/v1/fabushi-miniapp/payments/orders"))
+        .bearer_auth(&mounted_tok)
+        .json(&json!({
+            "sku_id": "vip_monthly",
+            "currency": "XTR",
+            "preferred_rail": "stars",
+            "idempotency_key": "ext_e2e_vip_1"
+        }))
+        .send()
+        .await
+        .expect("create real payment order");
+    assert_eq!(ord_resp.status(), reqwest::StatusCode::OK);
+    let ord_val: Value = ord_resp.json().await.unwrap();
+    let order_id = ord_val["order_id"].as_str().unwrap().to_string();
+    let pay_token = ord_val["pay_token"].as_str().unwrap().to_string();
+    let amount_minor = ord_val["amount_minor"].as_i64().unwrap();
+
+    // Unpaid verify rejected with 409 Conflict
+    let unpaid_verify = client
+        .post(format!(
+            "{im_base_url}/api/v1/fabushi-miniapp/payments/orders/{order_id}/verify"
+        ))
+        .bearer_auth(&mounted_tok)
+        .send()
+        .await
+        .expect("verify unpaid order");
+    assert_eq!(unpaid_verify.status(), reqwest::StatusCode::CONFLICT);
+
+    // Top up Stars & settle real payment on Server A
+    im_state
+        .db
+        .topup_wallet_stars(UserId(end_uid), amount_minor + 100, "E2E Stars topup")
+        .expect("topup stars");
+    let pay_resp = client
+        .post(format!(
+            "{im_base_url}/api/v1/fabushi/apps/payments/orders/{order_id}/pay"
+        ))
+        .bearer_auth(&end_token)
+        .json(&json!({
+            "pay_token": pay_token,
+            "rail": "stars",
+            "platform": "desktop"
+        }))
+        .send()
+        .await
+        .expect("pay with stars");
+    assert_eq!(pay_resp.status(), reqwest::StatusCode::OK);
+
+    // Verify paid order -> real VIP activation!
+    let paid_verify = client
+        .post(format!(
+            "{im_base_url}/api/v1/fabushi-miniapp/payments/orders/{order_id}/verify"
+        ))
+        .bearer_auth(&mounted_tok)
+        .send()
+        .await
+        .expect("verify paid order");
+    assert_eq!(paid_verify.status(), reqwest::StatusCode::OK);
+    let paid_verify_val: Value = paid_verify.json().await.unwrap();
+    assert_eq!(paid_verify_val["verified"], true);
+    assert_eq!(paid_verify_val["profile"]["is_vip"], true);
+
+    // 10. Confirm IM server DB still has 0 fabushi_* tables while external fabushi.db stores real verified data
     assert_eq!(count_fabushi_tables_in_im_db(&im_state), 0);
-    let stored_profile = {
-        let conn = ext_state.db.lock().expect("lock external fabushi db");
-        storage::get_profile(&conn, end_uid as i64).expect("query external fabushi profile")
+    let (stored_profile, stored_host_uid) = {
+        let conn = ext_state.storage.conn();
+        let prof = storage::get_profile(&conn, local_ext_uid).expect("query external fabushi profile");
+        let host_uid = storage::get_host_user_id(&conn, local_ext_uid).expect("query host_user_id");
+        (prof, host_uid)
     };
-    assert_eq!(stored_profile.total_transfer_count, 1);
+    assert_eq!(stored_host_uid, Some(end_uid as i64));
+    assert_eq!(stored_profile.total_transfer_count, 2);
+    assert_eq!(
+        stored_profile.total_transfer_bytes,
+        total_bytes + heart_sutra_bytes
+    );
     assert_eq!(stored_profile.total_practice_sessions, 1);
+    assert!(!stored_profile.is_vip);
 }

@@ -185,6 +185,28 @@ pub(crate) fn verify_merchant_app_credentials(
     Ok(cred)
 }
 
+/// Resolves the HMAC-SHA256 signing key for a MiniApp's `initData` query string:
+/// companion bot token when present, else decrypted app `webhook_secret`, else
+/// app-scoped key derived from `state.miniapp_identity_secret`.
+pub(crate) fn resolve_init_data_signing_key(
+    state: &AppState,
+    app_id: &str,
+    cred: Option<&MiniAppCredentialRecord>,
+) -> String {
+    if let Ok(Some(mini_app)) = state.db.get_mini_app_by_id(app_id)
+        && let Ok(Some(bot)) = state.db.get_bot_by_user_id(mini_app.bot_user_id)
+    {
+        bot.bot_token
+    } else if let Some(c) = cred
+        && let Ok(wh) =
+            decrypt_webhook_secret(&state.miniapp_identity_secret, app_id, &c.webhook_secret_enc)
+    {
+        wh
+    } else {
+        derive_miniapp_openid(&state.miniapp_identity_secret, &format!("init:{app_id}"), 0)
+    }
+}
+
 fn with_no_store(mut resp: Response) -> Response {
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -584,20 +606,7 @@ async fn apps_auth_mint_init_data(
         init_params.push(("nonce".to_string(), n.clone()));
     }
 
-    // Sign initData with companion bot token when present, else decrypted app webhook_secret,
-    // else app-scoped HMAC key derived from server identity secret.
-    let signing_key = if let Ok(Some(mini_app)) = state.db.get_mini_app_by_id(&app_id)
-        && let Ok(Some(bot)) = state.db.get_bot_by_user_id(mini_app.bot_user_id)
-    {
-        bot.bot_token
-    } else if let Some(ref c) = cred
-        && let Ok(wh) =
-            decrypt_webhook_secret(&state.miniapp_identity_secret, &app_id, &c.webhook_secret_enc)
-    {
-        wh
-    } else {
-        derive_miniapp_openid(&state.miniapp_identity_secret, &format!("init:{app_id}"), 0)
-    };
+    let signing_key = resolve_init_data_signing_key(&state, &app_id, cred.as_ref());
     let (init_data, _, _) = sign_webapp_init_data(&signing_key, &init_params);
 
     with_no_store(

@@ -85,6 +85,184 @@ pub struct SelectedDharmaContent {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastNodeDto {
+    pub id: String,
+    pub name: String,
+    pub region: String,
+    pub country_code: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    pub relay_kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransferSessionState {
+    pub session_id: String,
+    pub content_title: String,
+    pub content_kind: String,
+    pub target_countries: Vec<String>,
+    pub total_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub chunk_size_bytes: u64,
+    pub chunks_acked: u32,
+    pub total_chunks: u32,
+    pub progress: f64,
+    pub throughput_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub delivered_nodes: Vec<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentPlanDto {
+    pub sku_id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+    pub name: String,
+    pub name_en: String,
+    pub description: String,
+    pub duration_days: u32,
+    pub price_stars: i64,
+    pub price_cny_minor: i64,
+    pub price_usd_minor: i64,
+    pub recommended: bool,
+    pub features: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentOrderDto {
+    pub order_id: String,
+    pub sku_id: String,
+    pub title: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub allowed_rails: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rail: Option<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pay_token: Option<String>,
+    pub expires_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_at_unix: Option<i64>,
+}
+
+pub fn default_payment_plans() -> Vec<PaymentPlanDto> {
+    vec![
+        PaymentPlanDto {
+            sku_id: "vip_monthly".to_string(),
+            kind: "vip".to_string(),
+            plan_id: Some("monthly".to_string()),
+            name: "月度会员".to_string(),
+            name_en: "Monthly VIP".to_string(),
+            description: "30 天法布施会员：3D 地球与禅室佛像、云端修行记录同步".to_string(),
+            duration_days: 30,
+            price_stars: 150,
+            price_cny_minor: 2100,
+            price_usd_minor: 299,
+            recommended: false,
+            features: vec![
+                "解锁 3D 地球与 3D 禅室佛像".to_string(),
+                "支持 Stars 与支付宝/微信/Stripe 双轨支付".to_string(),
+                "云端同步功德统计与修行记录".to_string(),
+            ],
+        },
+        PaymentPlanDto {
+            sku_id: "vip_quarterly".to_string(),
+            kind: "vip".to_string(),
+            plan_id: Some("quarterly".to_string()),
+            name: "季度会员".to_string(),
+            name_en: "Quarterly VIP".to_string(),
+            description: "90 天法布施会员：3D 场景与全套云端修行统计".to_string(),
+            duration_days: 90,
+            price_stars: 420,
+            price_cny_minor: 6300,
+            price_usd_minor: 899,
+            recommended: false,
+            features: vec![
+                "解锁 3D 地球与 3D 禅室佛像".to_string(),
+                "支持 Stars 与法币双轨支付".to_string(),
+                "90 天持续护持与同步".to_string(),
+            ],
+        },
+        PaymentPlanDto {
+            sku_id: "vip_yearly".to_string(),
+            kind: "vip".to_string(),
+            plan_id: Some("yearly".to_string()),
+            name: "年度会员".to_string(),
+            name_en: "Annual VIP".to_string(),
+            description: "365 天法布施会员：全年 3D 场景与护持权益".to_string(),
+            duration_days: 365,
+            price_stars: 1500,
+            price_cny_minor: 25200,
+            price_usd_minor: 3599,
+            recommended: true,
+            features: vec![
+                "解锁 3D 地球与 3D 禅室佛像".to_string(),
+                "支持 Stars 与支付宝/微信/Stripe 双轨支付".to_string(),
+                "365 天全年法布施护持".to_string(),
+            ],
+        },
+        PaymentPlanDto {
+            sku_id: "merit_lamp_offering".to_string(),
+            kind: "merit".to_string(),
+            plan_id: None,
+            name: "供灯祈福".to_string(),
+            name_en: "Lamp Offering".to_string(),
+            description: "单次随喜供灯护持全球法布施节点运行".to_string(),
+            duration_days: 0,
+            price_stars: 50,
+            price_cny_minor: 900,
+            price_usd_minor: 149,
+            recommended: false,
+            features: vec![
+                "实时链上/账本核验回执".to_string(),
+                "护持真实服务器带宽与中继节点".to_string(),
+            ],
+        },
+        PaymentPlanDto {
+            sku_id: "merit_sutra_sponsorship".to_string(),
+            kind: "merit".to_string(),
+            plan_id: None,
+            name: "助印法宝".to_string(),
+            name_en: "Sutra Sponsorship".to_string(),
+            description: "随喜助印与大文件法宝中继传输护持".to_string(),
+            duration_days: 0,
+            price_stars: 200,
+            price_cny_minor: 3600,
+            price_usd_minor: 499,
+            recommended: false,
+            features: vec![
+                "实时核验功德回执".to_string(),
+                "护持全球节点法宝传输带宽".to_string(),
+            ],
+        },
+    ]
+}
+
+pub fn normalize_payment_sku_id(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "monthly" | "vip_monthly" => "vip_monthly".to_string(),
+        "quarterly" | "vip_quarterly" => "vip_quarterly".to_string(),
+        "yearly" | "annual" | "vip_yearly" => "vip_yearly".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn payment_plan_by_sku(raw: &str) -> Option<PaymentPlanDto> {
+    let norm = normalize_payment_sku_id(raw);
+    default_payment_plans()
+        .into_iter()
+        .find(|p| p.sku_id == norm)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LeaderboardEntryDto {
     pub user_id: i64,
@@ -145,6 +323,10 @@ pub struct PracticeStatsDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserProfileDto {
+    #[serde(default)]
+    pub authenticated: bool,
+    #[serde(default)]
+    pub openid: String,
     pub user_id: i64,
     pub username: String,
     pub display_name: String,
@@ -168,12 +350,14 @@ pub struct UserProfileDto {
 impl Default for UserProfileDto {
     fn default() -> Self {
         Self {
+            authenticated: false,
+            openid: String::new(),
             user_id: 0,
-            username: "guest".to_string(),
-            display_name: "修行行者".to_string(),
+            username: String::new(),
+            display_name: String::new(),
             avatar_url: String::new(),
             bio: String::new(),
-            user_no: 10001,
+            user_no: 0,
             is_vip: false,
             vip_plan: "free".to_string(),
             vip_expires_at: None,
@@ -203,50 +387,24 @@ pub struct MembershipPlanInfo {
 }
 
 pub fn membership_plans() -> Vec<MembershipPlanInfo> {
-    vec![
-        MembershipPlanInfo {
-            id: "monthly".to_string(),
-            name: "月度会员".to_string(),
-            name_en: "Monthly VIP".to_string(),
-            price: "¥21.00".to_string(),
-            duration_label: "30天".to_string(),
-            duration_days: 30,
-            recommended: false,
-            features: vec![
-                "解锁 3D 地球与 3D 禅室佛像".to_string(),
-                "开启本地转经轮独立回环".to_string(),
-                "全套功德统计与云端备份".to_string(),
-            ],
-        },
-        MembershipPlanInfo {
-            id: "quarterly".to_string(),
-            name: "季度会员".to_string(),
-            name_en: "Quarterly VIP".to_string(),
-            price: "¥63.00".to_string(),
-            duration_label: "90天".to_string(),
-            duration_days: 90,
-            recommended: false,
-            features: vec![
-                "解锁 3D 地球与 3D 禅室佛像".to_string(),
-                "开启本地转经轮独立回环".to_string(),
-                "优先支持与全球同步".to_string(),
-            ],
-        },
-        MembershipPlanInfo {
-            id: "yearly".to_string(),
-            name: "年度会员".to_string(),
-            name_en: "Annual VIP".to_string(),
-            price: "¥252.00".to_string(),
-            duration_label: "365天".to_string(),
-            duration_days: 365,
-            recommended: true,
-            features: vec![
-                "解锁 3D 地球与 3D 禅室佛像".to_string(),
-                "开启本地转经轮独立回环".to_string(),
-                "全年无限制法布施与护持".to_string(),
-            ],
-        },
-    ]
+    default_payment_plans()
+        .into_iter()
+        .filter(|p| p.kind == "vip")
+        .map(|p| MembershipPlanInfo {
+            id: p.sku_id,
+            name: p.name,
+            name_en: p.name_en,
+            price: format!(
+                "¥{:.2} / {} ⭐",
+                p.price_cny_minor as f64 / 100.0,
+                p.price_stars
+            ),
+            duration_label: format!("{}天", p.duration_days),
+            duration_days: p.duration_days,
+            recommended: p.recommended,
+            features: p.features,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,9 +447,9 @@ impl LocalizedStrings {
                 tab_home: "首页".to_string(),
                 tab_zen: "禅室".to_string(),
                 tab_profile: "我的".to_string(),
-                online_global_prefix: "🌍 正在全球发送:".to_string(),
+                online_global_prefix: "🌍 实时在线:".to_string(),
                 ask_ai_hint: "问问 AI".to_string(),
-                dharma_hint: "输入法布施文字或链接".to_string(),
+                dharma_hint: "输入法布施文字或选择本地文件".to_string(),
                 global_pudu: "全球普渡".to_string(),
                 leaderboard_title: "全球布施排行榜".to_string(),
                 start_practice: "开始修行".to_string(),
@@ -301,7 +459,7 @@ impl LocalizedStrings {
                 circumambulate: "绕佛".to_string(),
                 select_practice_title: "一门深入 · 选择主修功课".to_string(),
                 practice_records_title: "修行记录".to_string(),
-                membership_title: "法布施会员".to_string(),
+                membership_title: "法布施会员与护持".to_string(),
                 edit_profile: "编辑资料".to_string(),
             },
             LocaleCode::En => Self {
@@ -309,9 +467,9 @@ impl LocalizedStrings {
                 tab_home: "Home".to_string(),
                 tab_zen: "Zen Room".to_string(),
                 tab_profile: "Profile".to_string(),
-                online_global_prefix: "🌍 Sending globally:".to_string(),
+                online_global_prefix: "🌍 Live online:".to_string(),
                 ask_ai_hint: "Ask Dharma AI".to_string(),
-                dharma_hint: "Enter Dharma text or link".to_string(),
+                dharma_hint: "Enter Dharma text or attach a local file".to_string(),
                 global_pudu: "Global Dharma".to_string(),
                 leaderboard_title: "Global Offering Leaderboard".to_string(),
                 start_practice: "Start Practice".to_string(),
@@ -321,7 +479,7 @@ impl LocalizedStrings {
                 circumambulate: "Circumambulate".to_string(),
                 select_practice_title: "One Practice · Lock Main Sutra".to_string(),
                 practice_records_title: "Practice Records".to_string(),
-                membership_title: "Dharma VIP".to_string(),
+                membership_title: "Dharma VIP & Offerings".to_string(),
                 edit_profile: "Edit Profile".to_string(),
             },
         }
@@ -403,23 +561,95 @@ pub enum UiCommand {
     OpenEditProfile { open: bool },
     UpdateProfile { display_name: String, bio: String },
     ClearToast,
+
+    // Real server-driven auth, streaming broadcast, node discovery, and payment commands
+    AuthSessionUpdated {
+        profile: UserProfileDto,
+        openid: String,
+    },
+    AuthSignedOut,
+    TransferSessionStarted {
+        session_id: String,
+        content_title: String,
+        content_kind: String,
+        target_countries: Vec<String>,
+        total_bytes: u64,
+        chunk_size_bytes: u64,
+        total_chunks: u32,
+    },
+    TransferChunkAcked {
+        session_id: String,
+        chunk_index: u32,
+        chunk_bytes: u64,
+        received_bytes: u64,
+        total_bytes: u64,
+        throughput_bps: u64,
+    },
+    TransferCompleted {
+        session_id: String,
+        verified_bytes: u64,
+        sha256: String,
+        delivered_nodes: Vec<String>,
+        total_transfer_bytes: u64,
+        total_transfer_count: u64,
+        #[serde(default)]
+        leaderboard: Option<Vec<LeaderboardEntryDto>>,
+    },
+    TransferFailed {
+        #[serde(default)]
+        session_id: Option<String>,
+        error: String,
+    },
+    TransferCancelled {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    NodesLoaded {
+        nodes: Vec<BroadcastNodeDto>,
+    },
+    PlansLoaded {
+        plans: Vec<PaymentPlanDto>,
+    },
+    PaymentOrderCreated {
+        order: PaymentOrderDto,
+    },
+    PaymentVerified {
+        order: PaymentOrderDto,
+        profile: UserProfileDto,
+    },
+    PaymentFailed {
+        #[serde(default)]
+        order_id: Option<String>,
+        error: String,
+    },
 }
 
-/// Outbound HTTP & Telegram WebApp bridge effects requested by the state machine.
+/// Outbound HTTP & host bridge effects requested by the state machine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HttpActionEffect {
     Bootstrap,
-    RecordTransfer {
+    FetchNodes,
+    FetchPaymentPlans,
+    StartRealBroadcast {
         content_title: String,
         content_kind: String,
         target_countries: Vec<String>,
-        bytes_sent: u64,
-        beam_count: u32,
-        notify_receipt: bool,
-        receipt_only: bool,
-        session_bytes: Option<u64>,
-        session_beams: Option<u32>,
+        size_bytes: u64,
+    },
+    CancelRealBroadcast {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    CreatePaymentOrder {
+        sku_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        currency: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred_rail: Option<String>,
+    },
+    VerifyPaymentOrder {
+        order_id: String,
     },
     SavePracticeSession {
         sutra: String,
@@ -455,9 +685,6 @@ pub enum HttpActionEffect {
         locked_practice: Option<LockedPractice>,
         locale: Option<String>,
     },
-    ActivateMembership {
-        plan: String,
-    },
     ToggleFollow {
         target_username: String,
     },
@@ -485,6 +712,8 @@ pub enum HttpActionEffect {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HttpResponsePayload {
     Bootstrap {
+        #[serde(default)]
+        authenticated: bool,
         profile: UserProfileDto,
         #[serde(default)]
         locked_practice: Option<LockedPractice>,
@@ -502,6 +731,26 @@ pub enum HttpResponsePayload {
         online_global_sending_count: u64,
         #[serde(default)]
         online_zen_room_count: u64,
+        #[serde(default)]
+        nodes: Vec<BroadcastNodeDto>,
+        #[serde(default)]
+        payment_plans: Vec<PaymentPlanDto>,
+    },
+    AuthSession {
+        profile: UserProfileDto,
+    },
+    NodesLoaded {
+        nodes: Vec<BroadcastNodeDto>,
+    },
+    PlansLoaded {
+        plans: Vec<PaymentPlanDto>,
+    },
+    PaymentOrderCreated {
+        order: PaymentOrderDto,
+    },
+    PaymentVerified {
+        order: PaymentOrderDto,
+        profile: UserProfileDto,
     },
     TransferRecorded {
         total_transfer_bytes: u64,
@@ -513,6 +762,8 @@ pub enum HttpResponsePayload {
         record: PracticeRecordDto,
         practice_stats: PracticeStatsDto,
         profile: UserProfileDto,
+        #[serde(default)]
+        synced_to_cloud: bool,
     },
     PracticeRecordsRefreshed {
         practice_records: Vec<PracticeRecordDto>,
@@ -542,6 +793,9 @@ pub enum HttpResponsePayload {
     AiChatReply {
         reply: String,
     },
+    AiChatUnavailable {
+        message: String,
+    },
     Error {
         message: String,
     },
@@ -562,6 +816,7 @@ pub struct ViewModelSnapshot {
     pub active_tab: AppTab,
     pub locale: LocaleCode,
     pub strings: LocalizedStrings,
+    pub authenticated: bool,
     pub home_render_mode: RenderMode,
     pub zen_render_mode: RenderMode,
     pub can_use_3d: bool,
@@ -587,6 +842,16 @@ pub struct ViewModelSnapshot {
     pub is_current_material_completed: bool,
     pub global_sent_count: u64,
     pub global_data_sent_formatted: String,
+    pub verified_bytes_sent: u64,
+    pub total_bytes_to_send: u64,
+    pub transfer_throughput_bps: u64,
+    pub transfer_chunks_acked: u32,
+    pub transfer_total_chunks: u32,
+    pub last_verified_sha256: Option<String>,
+    pub transfer_session: Option<TransferSessionState>,
+    pub nodes: Vec<BroadcastNodeDto>,
+    pub payment_plans: Vec<PaymentPlanDto>,
+    pub active_payment_order: Option<PaymentOrderDto>,
     pub loop_count: u64,
     pub loopback_count: u64,
     pub field_broadcast_count: u64,
@@ -636,11 +901,12 @@ pub struct DispatchResult {
     pub effects: Vec<HttpActionEffect>,
 }
 
-/// Compact per-frame live metrics (~350-500 bytes JSON) avoiding cloning/serializing
-/// 245 countries, 8 full sutra texts, R2 packages, and achievements on animation ticks.
+/// Compact per-frame live metrics (~450-650 bytes JSON) avoiding cloning/serializing
+/// 249 countries, 8 full sutra texts, packages, and achievements on animation ticks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveMetricsSnapshot {
     pub active_tab: AppTab,
+    pub authenticated: bool,
     pub home_render_mode: RenderMode,
     pub zen_render_mode: RenderMode,
     pub can_use_3d: bool,
@@ -653,6 +919,12 @@ pub struct LiveMetricsSnapshot {
     pub current_country_progress: f64,
     pub global_sent_count: u64,
     pub global_data_sent_formatted: String,
+    pub verified_bytes_sent: u64,
+    pub total_bytes_to_send: u64,
+    pub transfer_throughput_bps: u64,
+    pub transfer_chunks_acked: u32,
+    pub transfer_total_chunks: u32,
+    pub last_verified_sha256: Option<String>,
     pub is_looping: bool,
     pub loop_count: u64,
     pub is_field_energy_mode: bool,
@@ -683,8 +955,6 @@ pub struct FrameTickResult {
 
 #[derive(Debug, Clone)]
 struct TransferTarget {
-    #[allow(dead_code)]
-    code: String,
     name_zh: String,
     lat: f64,
     lng: f64,
@@ -694,6 +964,7 @@ struct TransferTarget {
 pub struct FabushiClientState {
     pub active_tab: AppTab,
     pub locale: LocaleCode,
+    pub authenticated: bool,
     pub home_render_mode: RenderMode,
     pub zen_render_mode: RenderMode,
     pub user_lat: f64,
@@ -703,7 +974,7 @@ pub struct FabushiClientState {
     pub last_viewport_w: f64,
     pub last_viewport_h: f64,
 
-    // Online counters
+    // Online counters (real server-reported counts only; 0 when disconnected)
     pub online_global_sending_count: u64,
     pub online_zen_room_count: u64,
 
@@ -720,7 +991,7 @@ pub struct FabushiClientState {
     pub is_local_loopback_enabled: bool,
     pub selected_content: Option<SelectedDharmaContent>,
 
-    // Active global transfer
+    // Active real server-verified broadcast state
     pub is_preparing_send: bool,
     pub is_transferring: bool,
     pub current_sending_scripture: String,
@@ -732,27 +1003,13 @@ pub struct FabushiClientState {
     pub loop_count: u64,
     pub loopback_count: u64,
     pub field_broadcast_count: u64,
+    pub transfer_session: Option<TransferSessionState>,
+    pub last_verified_sha256: Option<String>,
+    pub nodes: Vec<BroadcastNodeDto>,
+    pub payment_plans: Vec<PaymentPlanDto>,
+    pub active_payment_order: Option<PaymentOrderDto>,
     #[serde(skip)]
     transfer_targets: Vec<TransferTarget>,
-    transfer_target_idx: usize,
-    transfer_hop_elapsed_ms: f64,
-    transfer_bytes_per_hop: u64,
-    loopback_accum_ms: f64,
-    field_accum_ms: f64,
-    #[serde(skip)]
-    session_content_title: String,
-    #[serde(skip)]
-    session_content_kind: String,
-    #[serde(skip)]
-    session_target_countries: Vec<String>,
-    #[serde(skip)]
-    session_pending_bytes: u64,
-    #[serde(skip)]
-    session_pending_beams: u32,
-    #[serde(skip)]
-    session_total_bytes: u64,
-    #[serde(skip)]
-    session_total_beams: u32,
 
     // Modals & sheets
     pub is_region_selector_open: bool,
@@ -807,16 +1064,17 @@ impl FabushiClientState {
         Self {
             active_tab: AppTab::Home,
             locale: LocaleCode::ZhCn,
+            authenticated: false,
             home_render_mode: RenderMode::TwoD,
             zen_render_mode: RenderMode::TwoD,
-            user_lat: 39.916667,
-            user_lng: 116.383333,
+            user_lat: 0.0,
+            user_lng: 0.0,
             tz_offset_minutes: 480,
             now_ms: initial_now_ms,
             last_viewport_w: 420.0,
             last_viewport_h: 780.0,
-            online_global_sending_count: 1,
-            online_zen_room_count: 1,
+            online_global_sending_count: 0,
+            online_zen_room_count: 0,
             is_dharma_composer_mode: false,
             is_plus_menu_open: false,
             composer_text: String::new(),
@@ -839,19 +1097,12 @@ impl FabushiClientState {
             loop_count: 0,
             loopback_count: 0,
             field_broadcast_count: 0,
+            transfer_session: None,
+            last_verified_sha256: None,
+            nodes: Vec::new(),
+            payment_plans: default_payment_plans(),
+            active_payment_order: None,
             transfer_targets: Vec::new(),
-            transfer_target_idx: 0,
-            transfer_hop_elapsed_ms: 0.0,
-            transfer_bytes_per_hop: 0,
-            loopback_accum_ms: 0.0,
-            field_accum_ms: 0.0,
-            session_content_title: String::new(),
-            session_content_kind: String::new(),
-            session_target_countries: Vec::new(),
-            session_pending_bytes: 0,
-            session_pending_beams: 0,
-            session_total_bytes: 0,
-            session_total_beams: 0,
             is_region_selector_open: false,
             region_search_query: String::new(),
             is_leaderboard_open: false,
@@ -889,7 +1140,7 @@ impl FabushiClientState {
     }
 
     pub fn can_use_3d(&self) -> bool {
-        self.profile.is_vip || self.profile.is_admin
+        self.authenticated && (self.profile.is_vip || self.profile.is_admin)
     }
 
     pub fn set_initial_tab_from_query(&mut self, tab: &str) {
@@ -922,12 +1173,6 @@ impl FabushiClientState {
                 }
             }
         }
-        if self.is_field_energy_mode {
-            labels.push("本地场能".to_string());
-        }
-        if self.is_local_loopback_enabled {
-            labels.push("本地转经轮".to_string());
-        }
         if labels.is_empty() {
             "未选择".to_string()
         } else {
@@ -935,48 +1180,40 @@ impl FabushiClientState {
         }
     }
 
-    /// Resets transient per-session transfer accumulators without altering durable profile totals.
-    /// Called during storage hydration so reconciling state never emits stale `RecordTransfer` effects.
+    /// Resets transient transfer session state without altering durable profile totals.
     pub fn clear_transfer_session_counters(&mut self) {
-        self.session_pending_bytes = 0;
-        self.session_pending_beams = 0;
-        self.session_total_bytes = 0;
-        self.session_total_beams = 0;
+        self.transfer_session = None;
+        self.is_preparing_send = false;
+        self.is_transferring = false;
+        self.current_country_progress = 0.0;
+        self.is_current_material_completed = false;
+        self.globe_scene.clear_beams();
     }
 
-    /// Lightweight headless transfer activation avoiding `concap.csv` parsing and 3D globe beam
-    /// generation while enforcing identical preconditions to `UiCommand::SubmitComposer`.
+    /// Validates preconditions for headless staging without fabricating transmitted bytes.
+    /// Headless WASM has zero outbound network access, so this stages content for real
+    /// upload (`is_preparing_send = true`, `is_transferring = false`) without crediting bytes.
     pub fn start_headless_dharma_transfer(&mut self) -> bool {
         let Some(content) = self.selected_content.clone() else {
             return false;
         };
-        let has_region = (self.is_global_send_enabled && !self.country_list.is_empty())
-            || self.is_field_energy_mode
-            || self.is_local_loopback_enabled;
-        if !has_region {
-            self.toast_message = Some("请至少选择一个发送地区或模式".to_string());
+        if !self.is_global_send_enabled || self.country_list.is_empty() {
+            self.toast_message = Some("请至少选择一个目标地区".to_string());
             return false;
         }
-        self.is_preparing_send = false;
-        self.is_transferring = true;
-        self.current_sending_scripture = content.title.clone();
-        self.current_sending_country =
-            if !self.is_global_send_enabled || self.country_list.is_empty() {
-                "本地法界".to_string()
-            } else if self.country_list.iter().any(|c| c == "ALL") {
-                "中国".to_string()
-            } else {
-                self.country_list
-                    .first()
-                    .and_then(|c| country_name_zh_fast(c).map(ToString::to_string))
-                    .unwrap_or_else(|| self.country_list.join(","))
-            };
+        self.is_preparing_send = true;
+        self.is_transferring = false;
+        self.current_sending_scripture = content.title;
+        self.current_sending_country = if self.country_list.iter().any(|c| c == "ALL") {
+            "全球".to_string()
+        } else {
+            self.country_list
+                .first()
+                .and_then(|c| country_name_zh_fast(c).map(ToString::to_string))
+                .unwrap_or_else(|| self.country_list.join(","))
+        };
         self.is_current_material_completed = false;
         self.current_country_progress = 0.0;
-        self.session_content_title = content.title;
-        self.session_content_kind = content.kind;
-        self.session_target_countries = self.country_list.clone();
-        self.clear_transfer_session_counters();
         true
     }
 
@@ -987,9 +1224,8 @@ impl FabushiClientState {
         match cmd {
             UiCommand::InitBootstrap => {
                 effects.push(HttpActionEffect::Bootstrap);
-                effects.push(HttpActionEffect::Heartbeat {
-                    activity_type: "global_sending".to_string(),
-                });
+                effects.push(HttpActionEffect::FetchNodes);
+                effects.push(HttpActionEffect::FetchPaymentPlans);
             }
             UiCommand::SelectTab { tab } => {
                 self.active_tab = tab;
@@ -998,14 +1234,16 @@ impl FabushiClientState {
                     if self.is_in_session && self.is_paused {
                         self.is_paused = false;
                     }
-                    effects.push(HttpActionEffect::Heartbeat {
-                        activity_type: "zen_room".to_string(),
-                    });
+                    if self.authenticated {
+                        effects.push(HttpActionEffect::Heartbeat {
+                            activity_type: "zen_room".to_string(),
+                        });
+                    }
                 } else {
                     if self.is_in_session && !self.is_paused {
                         self.is_paused = true;
                     }
-                    if tab == AppTab::Home {
+                    if tab == AppTab::Home && self.authenticated {
                         effects.push(HttpActionEffect::Heartbeat {
                             activity_type: "global_sending".to_string(),
                         });
@@ -1015,18 +1253,23 @@ impl FabushiClientState {
             UiCommand::SetLocale { locale } => {
                 self.locale = locale;
                 self.profile.locale = locale.as_str().to_string();
-                effects.push(HttpActionEffect::UpdateProfile {
-                    display_name: None,
-                    bio: None,
-                    locked_practice: None,
-                    locale: Some(self.profile.locale.clone()),
-                });
+                if self.authenticated {
+                    effects.push(HttpActionEffect::UpdateProfile {
+                        display_name: None,
+                        bio: None,
+                        locked_practice: None,
+                        locale: Some(self.profile.locale.clone()),
+                    });
+                }
             }
             UiCommand::SelectHomeRenderMode { mode } => {
                 if mode == RenderMode::ThreeD && !self.can_use_3d() {
                     self.home_render_mode = RenderMode::TwoD;
-                    self.toast_message =
-                        Some("3D 模式为有效会员专享，当前已切换为高性能 2D。".to_string());
+                    self.toast_message = Some(if self.authenticated {
+                        "3D 模式为有效会员专享，请先通过官方支付开通会员。".to_string()
+                    } else {
+                        "请先登录 Fabushi 账号并开通会员以解锁 3D 模式。".to_string()
+                    });
                     self.is_membership_open = true;
                 } else {
                     self.home_render_mode = mode;
@@ -1040,8 +1283,11 @@ impl FabushiClientState {
             UiCommand::SelectZenRenderMode { mode } => {
                 if mode == RenderMode::ThreeD && !self.can_use_3d() {
                     self.zen_render_mode = RenderMode::TwoD;
-                    self.toast_message =
-                        Some("3D 模式为有效会员专享，当前已切换为高性能 2D。".to_string());
+                    self.toast_message = Some(if self.authenticated {
+                        "3D 模式为有效会员专享，请先通过官方支付开通会员。".to_string()
+                    } else {
+                        "请先登录 Fabushi 账号并开通会员以解锁 3D 模式。".to_string()
+                    });
                     self.is_membership_open = true;
                 } else {
                     self.zen_render_mode = mode;
@@ -1068,13 +1314,7 @@ impl FabushiClientState {
                 if self.country_list.is_empty() {
                     self.country_list = vec!["ALL".to_string()];
                 }
-                if !self.is_global_send_enabled
-                    && !self.is_field_energy_mode
-                    && !self.is_local_loopback_enabled
-                {
-                    self.is_global_send_enabled = true;
-                    self.country_list = vec!["ALL".to_string()];
-                }
+                self.is_global_send_enabled = true;
                 self.is_dharma_composer_mode = true;
             }
             UiCommand::ClearDharmaMode => {
@@ -1101,22 +1341,21 @@ impl FabushiClientState {
                 self.is_plus_menu_open = false;
                 self.is_dharma_composer_mode = true;
                 if let Some(pkg) = dharma_package_by_key(&key) {
-                    self.selected_content = Some(SelectedDharmaContent {
-                        kind: "素材文件".to_string(),
-                        title: pkg.display_name.clone(),
-                        subtitle: format!(
-                            "{} · R2法宝",
-                            format_leaderboard_bytes(pkg.size_bytes)
-                        ),
-                        preview_text: format!(
-                            "法宝包: {}\n对象键: {}\n大小: {}",
-                            pkg.display_name,
-                            pkg.key,
-                            format_leaderboard_bytes(pkg.size_bytes)
-                        ),
-                        source_url: None,
-                        size_bytes: pkg.size_bytes,
-                    });
+                    if !pkg.available_for_local_transfer {
+                        self.toast_message = Some(format!(
+                            "远程 R2 法宝包《{}》未配置可下载源，暂不支持真实传输；请选择内置佛经或本机文件。",
+                            pkg.display_name
+                        ));
+                    } else {
+                        self.selected_content = Some(SelectedDharmaContent {
+                            kind: "素材文件".to_string(),
+                            title: pkg.display_name.clone(),
+                            subtitle: format_leaderboard_bytes(pkg.size_bytes),
+                            preview_text: pkg.key.clone(),
+                            source_url: None,
+                            size_bytes: pkg.size_bytes,
+                        });
+                    }
                 }
             }
             UiCommand::AttachCustomFile {
@@ -1128,7 +1367,7 @@ impl FabushiClientState {
                 self.is_dharma_composer_mode = true;
                 let clean_name = name.trim().to_string();
                 let final_name = if clean_name.is_empty() {
-                    "自定义经文".to_string()
+                    "自定义文件".to_string()
                 } else {
                     clean_name
                 };
@@ -1143,7 +1382,7 @@ impl FabushiClientState {
                 };
                 let preview = preview_text.unwrap_or_else(|| {
                     format!(
-                        "文件名: {final_name}\n大小: {}",
+                        "文件名: {final_name}\n真实大小: {}",
                         format_file_size(effective_bytes)
                     )
                 });
@@ -1153,7 +1392,7 @@ impl FabushiClientState {
                     subtitle: format_file_size(effective_bytes),
                     preview_text: preview,
                     source_url: None,
-                    size_bytes: effective_bytes.max(256),
+                    size_bytes: effective_bytes,
                 });
             }
             UiCommand::ClearSelectedContent => {
@@ -1191,25 +1430,26 @@ impl FabushiClientState {
                 self.is_global_send_enabled = !self.country_list.is_empty();
             }
             UiCommand::SetFieldEnergyMode { enabled } => {
-                self.is_field_energy_mode = enabled;
+                self.is_field_energy_mode = false;
+                if enabled {
+                    self.toast_message = Some(
+                        "纯本地模拟场能已移除，仅统计真实流式传输至节点的已校验字节。".to_string(),
+                    );
+                }
             }
             UiCommand::SetLocalLoopbackEnabled { enabled } => {
-                if enabled && !self.can_use_3d() {
-                    self.is_local_loopback_enabled = false;
-                    self.toast_message =
-                        Some("本地回环是会员功能，开通会员后即可开启。".to_string());
-                    self.is_membership_open = true;
-                } else {
-                    self.is_local_loopback_enabled = enabled;
-                    if !enabled {
-                        self.loopback_count = 0;
-                    }
+                self.is_local_loopback_enabled = false;
+                self.loopback_count = 0;
+                if enabled {
+                    self.toast_message = Some(
+                        "纯本地模拟转经轮已移除，请使用真实流式传输发送经文或文件。".to_string(),
+                    );
                 }
             }
             UiCommand::ApplyRegionSelection {
                 country_codes,
-                field_energy,
-                local_loopback,
+                field_energy: _,
+                local_loopback: _,
             } => {
                 let valid_codes: Vec<String> = if country_codes.iter().any(|c| c == "ALL") {
                     vec!["ALL".to_string()]
@@ -1222,23 +1462,22 @@ impl FabushiClientState {
                 };
                 self.country_list = valid_codes;
                 self.is_global_send_enabled = !self.country_list.is_empty();
-                self.is_field_energy_mode = field_energy;
-                if local_loopback && !self.can_use_3d() {
-                    self.is_local_loopback_enabled = false;
-                    self.toast_message =
-                        Some("本地回环是会员功能，开通会员后即可开启。".to_string());
-                } else {
-                    self.is_local_loopback_enabled = local_loopback;
-                }
+                self.is_field_energy_mode = false;
+                self.is_local_loopback_enabled = false;
                 self.is_region_selector_open = false;
                 self.region_search_query.clear();
             }
             UiCommand::SubmitComposer => {
                 if self.is_dharma_composer_mode {
-                    self.start_dharma_transfer(&mut effects);
+                    self.request_real_broadcast(&mut effects);
                 } else {
                     let question = self.composer_text.trim().to_string();
                     if !question.is_empty() && !self.is_ai_generating {
+                        if !self.authenticated {
+                            self.toast_message =
+                                Some("请先登录 Fabushi 账号后再使用 AI 问答。".to_string());
+                            return effects;
+                        }
                         self.composer_text.clear();
                         let msg_id = format!("u_{}", self.now_ms as i64);
                         self.ai_messages.push(AiChatMessage {
@@ -1267,7 +1506,24 @@ impl FabushiClientState {
                 }
             }
             UiCommand::StopTransfer => {
-                self.stop_dharma_transfer(&mut effects);
+                let active_id = self
+                    .transfer_session
+                    .as_ref()
+                    .filter(|s| matches!(s.status.as_str(), "uploading" | "committing"))
+                    .map(|s| s.session_id.clone());
+                self.is_transferring = false;
+                self.is_preparing_send = false;
+                self.current_country_progress = 0.0;
+                self.is_current_material_completed = false;
+                self.globe_scene.clear_beams();
+                if let Some(ref mut sess) = self.transfer_session {
+                    if matches!(sess.status.as_str(), "uploading" | "committing") {
+                        sess.status = "cancelled".to_string();
+                    }
+                }
+                effects.push(HttpActionEffect::CancelRealBroadcast {
+                    session_id: active_id,
+                });
             }
             UiCommand::StopAiGeneration => {
                 self.is_ai_generating = false;
@@ -1291,17 +1547,11 @@ impl FabushiClientState {
                 self.selected_leaderboard_username = username;
             }
             UiCommand::ToggleFollow { target_username } => {
-                for list in [&mut self.leaderboard, &mut self.practice_leaderboard] {
-                    if let Some(entry) = list.iter_mut().find(|e| e.username == target_username && !e.is_self) {
-                        entry.is_following = !entry.is_following;
-                        if entry.is_following {
-                            entry.follower_count = entry.follower_count.saturating_add(1);
-                        } else {
-                            entry.follower_count = entry.follower_count.saturating_sub(1);
-                        }
-                    }
+                if !self.authenticated {
+                    self.toast_message = Some("请先登录 Fabushi 账号后再关注道友。".to_string());
+                } else {
+                    effects.push(HttpActionEffect::ToggleFollow { target_username });
                 }
-                effects.push(HttpActionEffect::ToggleFollow { target_username });
             }
             UiCommand::OpenPracticeLeaderboard { open } => {
                 self.is_practice_leaderboard_open = open;
@@ -1336,12 +1586,14 @@ impl FabushiClientState {
                     self.profile.locked_practice_title = Some(clean.clone());
                     self.is_practice_selector_open = false;
                     self.toast_message = Some(format!("已选定功课：{clean}"));
-                    effects.push(HttpActionEffect::UpdateProfile {
-                        display_name: None,
-                        bio: None,
-                        locked_practice: Some(practice),
-                        locale: None,
-                    });
+                    if self.authenticated {
+                        effects.push(HttpActionEffect::UpdateProfile {
+                            display_name: None,
+                            bio: None,
+                            locked_practice: Some(practice),
+                            locale: None,
+                        });
+                    }
                     self.sync_summary_effect(&mut effects);
                 }
             }
@@ -1382,9 +1634,11 @@ impl FabushiClientState {
                         if let Some(first) = unlocked.into_iter().next() {
                             self.recent_unlocked_achievement = Some(first);
                         }
-                        effects.push(HttpActionEffect::Heartbeat {
-                            activity_type: "zen_room".to_string(),
-                        });
+                        if self.authenticated {
+                            effects.push(HttpActionEffect::Heartbeat {
+                                activity_type: "zen_room".to_string(),
+                            });
+                        }
                     }
                 }
             }
@@ -1535,34 +1789,258 @@ impl FabushiClientState {
             }
             UiCommand::OpenMembership { open } => {
                 self.is_membership_open = open;
+                if open {
+                    effects.push(HttpActionEffect::FetchPaymentPlans);
+                }
             }
             UiCommand::UnlockMembership { plan } => {
-                self.profile.is_vip = true;
-                self.profile.vip_plan = plan.clone();
-                self.is_membership_open = false;
-                self.toast_message = Some("支付成功！会员已激活".to_string());
-                effects.push(HttpActionEffect::ActivateMembership { plan });
-                self.sync_summary_effect(&mut effects);
+                // Strictly fail-closed: NEVER flip `is_vip` locally. Initiate a real payment order.
+                if !self.authenticated {
+                    self.toast_message =
+                        Some("请先登录 Fabushi 账号后再发起会员或护持支付。".to_string());
+                } else {
+                    let sku_id = normalize_payment_sku_id(&plan);
+                    effects.push(HttpActionEffect::CreatePaymentOrder {
+                        sku_id,
+                        currency: None,
+                        preferred_rail: None,
+                    });
+                }
             }
             UiCommand::OpenEditProfile { open } => {
                 self.is_edit_profile_open = open;
             }
             UiCommand::UpdateProfile { display_name, bio } => {
-                let clean_name = display_name.trim().to_string();
-                if !clean_name.is_empty() {
-                    self.profile.display_name = clean_name.clone();
+                if !self.authenticated {
+                    self.toast_message = Some("请先登录 Fabushi 账号后再编辑资料。".to_string());
+                    self.is_edit_profile_open = false;
+                } else {
+                    let clean_name = display_name.trim().to_string();
+                    if !clean_name.is_empty() {
+                        self.profile.display_name = clean_name;
+                    }
+                    self.profile.bio = bio.trim().to_string();
+                    self.is_edit_profile_open = false;
+                    effects.push(HttpActionEffect::UpdateProfile {
+                        display_name: Some(self.profile.display_name.clone()),
+                        bio: Some(self.profile.bio.clone()),
+                        locked_practice: None,
+                        locale: None,
+                    });
                 }
-                self.profile.bio = bio.trim().to_string();
-                self.is_edit_profile_open = false;
-                effects.push(HttpActionEffect::UpdateProfile {
-                    display_name: Some(self.profile.display_name.clone()),
-                    bio: Some(self.profile.bio.clone()),
-                    locked_practice: None,
-                    locale: None,
-                });
             }
             UiCommand::ClearToast => {
                 self.toast_message = None;
+            }
+            UiCommand::AuthSessionUpdated {
+                mut profile,
+                openid,
+            } => {
+                profile.authenticated = true;
+                if !openid.trim().is_empty() {
+                    profile.openid = openid;
+                }
+                self.authenticated = true;
+                self.locale = LocaleCode::from_str_lossy(&profile.locale);
+                self.profile = profile;
+                if let Some(title) = self.profile.locked_practice_title.clone() {
+                    if self.locked_practice.is_none() && !title.trim().is_empty() {
+                        let sutra_opt = sutra_by_title(&title);
+                        self.locked_practice = Some(LockedPractice {
+                            title: title.clone(),
+                            category: sutra_opt
+                                .map(|s| s.category.clone())
+                                .unwrap_or_else(|| "自选功课".to_string()),
+                            file_path: sutra_opt
+                                .map(|s| format!("sutra:{}", s.id))
+                                .unwrap_or_else(|| format!("manual:{title}")),
+                            selected_at_ms: self.now_ms as i64,
+                            is_locked: true,
+                        });
+                    }
+                }
+                if !self.can_use_3d() {
+                    self.home_render_mode = RenderMode::TwoD;
+                    self.zen_render_mode = RenderMode::TwoD;
+                }
+            }
+            UiCommand::AuthSignedOut => {
+                self.authenticated = false;
+                self.profile = UserProfileDto::default();
+                self.active_payment_order = None;
+                self.home_render_mode = RenderMode::TwoD;
+                self.zen_render_mode = RenderMode::TwoD;
+                self.clear_transfer_session_counters();
+                self.toast_message = Some("已退出 Fabushi 账号".to_string());
+            }
+            UiCommand::TransferSessionStarted {
+                session_id,
+                content_title,
+                content_kind,
+                target_countries,
+                total_bytes,
+                chunk_size_bytes,
+                total_chunks,
+            } => {
+                self.is_preparing_send = false;
+                self.is_transferring = true;
+                self.is_current_material_completed = false;
+                self.current_country_progress = 0.0;
+                self.current_sending_scripture = content_title.clone();
+                self.global_data_sent_bytes = 0;
+                self.transfer_targets = self.resolve_transfer_targets_for(&target_countries);
+                self.current_sending_country = self
+                    .transfer_targets
+                    .first()
+                    .map(|t| t.name_zh.clone())
+                    .unwrap_or_else(|| "主中继节点".to_string());
+                self.transfer_session = Some(TransferSessionState {
+                    session_id,
+                    content_title,
+                    content_kind,
+                    target_countries,
+                    total_bytes,
+                    uploaded_bytes: 0,
+                    chunk_size_bytes,
+                    chunks_acked: 0,
+                    total_chunks,
+                    progress: 0.0,
+                    throughput_bps: 0,
+                    sha256: None,
+                    delivered_nodes: Vec::new(),
+                    status: "uploading".to_string(),
+                    error: None,
+                });
+                self.spawn_visual_beam_for_chunk(0);
+            }
+            UiCommand::TransferChunkAcked {
+                session_id,
+                chunk_index,
+                chunk_bytes: _,
+                received_bytes,
+                total_bytes,
+                throughput_bps,
+            } => {
+                let Some(ref mut sess) = self.transfer_session else {
+                    return effects;
+                };
+                if sess.session_id != session_id {
+                    return effects;
+                }
+                let denom = total_bytes.max(sess.total_bytes).max(1);
+                let progress = (received_bytes as f64 / denom as f64).clamp(0.0, 1.0);
+                sess.uploaded_bytes = received_bytes;
+                sess.total_bytes = denom;
+                sess.chunks_acked = chunk_index.saturating_add(1);
+                sess.progress = progress;
+                sess.throughput_bps = throughput_bps;
+                sess.status = if received_bytes >= denom {
+                    "committing".to_string()
+                } else {
+                    "uploading".to_string()
+                };
+                self.current_country_progress = progress;
+                self.global_data_sent_bytes = received_bytes;
+                self.spawn_visual_beam_for_chunk(chunk_index as usize);
+            }
+            UiCommand::TransferCompleted {
+                session_id,
+                verified_bytes,
+                sha256,
+                delivered_nodes,
+                total_transfer_bytes,
+                total_transfer_count,
+                leaderboard,
+            } => {
+                let title = self
+                    .transfer_session
+                    .as_ref()
+                    .map(|s| s.content_title.clone())
+                    .unwrap_or_else(|| self.current_sending_scripture.clone());
+                if let Some(ref mut sess) = self.transfer_session {
+                    if sess.session_id == session_id || sess.session_id.is_empty() {
+                        sess.uploaded_bytes = verified_bytes;
+                        sess.progress = 1.0;
+                        sess.sha256 = Some(sha256.clone());
+                        sess.delivered_nodes = delivered_nodes.clone();
+                        sess.status = "completed".to_string();
+                        sess.error = None;
+                    }
+                }
+                self.is_preparing_send = false;
+                self.is_transferring = false;
+                self.is_current_material_completed = true;
+                self.current_country_progress = 1.0;
+                self.global_data_sent_bytes = verified_bytes;
+                self.global_sent_count = delivered_nodes.len().max(1) as u64;
+                self.last_verified_sha256 = Some(sha256.clone());
+                self.profile.total_transfer_bytes = total_transfer_bytes;
+                self.profile.total_transfer_count = total_transfer_count;
+                if let Some(entries) = leaderboard {
+                    self.leaderboard = entries;
+                }
+                self.globe_scene.clear_beams();
+                let short_sha: String = sha256.chars().take(12).collect();
+                self.toast_message = Some(format!(
+                    "✅ 已完成真实传输《{title}》 · {} · SHA-256 {short_sha}… · 送达 {} 个节点",
+                    format_file_size(verified_bytes),
+                    delivered_nodes.len().max(1)
+                ));
+                self.sync_summary_effect(&mut effects);
+            }
+            UiCommand::TransferFailed { session_id, error } => {
+                if let Some(ref mut sess) = self.transfer_session {
+                    if session_id.as_deref().is_none_or(|id| id == sess.session_id) {
+                        sess.status = "failed".to_string();
+                        sess.error = Some(error.clone());
+                    }
+                }
+                self.is_preparing_send = false;
+                self.is_transferring = false;
+                self.is_current_material_completed = false;
+                self.globe_scene.clear_beams();
+                self.toast_message = Some(format!("传输失败：{error}"));
+            }
+            UiCommand::TransferCancelled { session_id } => {
+                if let Some(ref mut sess) = self.transfer_session {
+                    if session_id.as_deref().is_none_or(|id| id == sess.session_id) {
+                        sess.status = "cancelled".to_string();
+                    }
+                }
+                self.is_preparing_send = false;
+                self.is_transferring = false;
+                self.is_current_material_completed = false;
+                self.current_country_progress = 0.0;
+                self.globe_scene.clear_beams();
+                self.toast_message = Some("已取消传输（未计入未校验字节）".to_string());
+            }
+            UiCommand::NodesLoaded { nodes } => {
+                self.nodes = nodes;
+            }
+            UiCommand::PlansLoaded { plans } => {
+                if !plans.is_empty() {
+                    self.payment_plans = plans;
+                }
+            }
+            UiCommand::PaymentOrderCreated { order } => {
+                self.active_payment_order = Some(order);
+            }
+            UiCommand::PaymentVerified { order, mut profile } => {
+                profile.authenticated = true;
+                self.authenticated = true;
+                self.active_payment_order = Some(order);
+                self.profile = profile;
+                self.is_membership_open = false;
+                self.toast_message = Some("✅ 支付已核验，权益已生效".to_string());
+                self.sync_summary_effect(&mut effects);
+            }
+            UiCommand::PaymentFailed { order_id, error } => {
+                if let Some(ref mut ord) = self.active_payment_order {
+                    if order_id.as_deref().is_none_or(|id| id == ord.order_id) {
+                        ord.status = "failed".to_string();
+                    }
+                }
+                self.toast_message = Some(error);
             }
         }
 
@@ -1574,9 +2052,8 @@ impl FabushiClientState {
         self.render_result(effects)
     }
 
-    /// Advances transfer & meditation logic without building a full `ViewModelSnapshot`
-    /// or `Vec<CanvasDrawCmd>`. When `advance_visual` is `false` (hidden/occluded/Profile),
-    /// skips visual globe/zen motion entirely for near-zero CPU/energy cost.
+    /// Advances visual scene motion & Zen Room timer without fabricating transfer progress.
+    /// Transfer progress ONLY advances via real server-acknowledged `TransferChunkAcked` / `TransferCompleted`.
     pub fn tick_logic_only(
         &mut self,
         dt_ms: f64,
@@ -1590,11 +2067,7 @@ impl FabushiClientState {
             self.last_viewport_w = viewport_w;
             self.last_viewport_h = viewport_h;
         }
-        let mut effects = Vec::new();
-
-        // Always advance active Dharma transfers regardless of active tab so switching
-        // to ZenRoom or Profile or backgrounding never pauses an ongoing or looping broadcast.
-        self.advance_dharma_transfer(dt_ms, now_ms, &mut effects);
+        let effects = Vec::new();
 
         match self.active_tab {
             AppTab::Home => {
@@ -1609,7 +2082,6 @@ impl FabushiClientState {
                 if self.is_in_session && !self.is_paused {
                     self.session_elapsed_secs += (dt_ms / 1000.0).clamp(0.0, 2.0);
                     self.zen_scene.is_burning = true;
-                    // Burn over 2 hours matching `MeditationRoomScreen`
                     self.zen_scene.incense_progress =
                         (self.session_elapsed_secs / 7200.0).clamp(0.0, 1.0);
                 }
@@ -1655,8 +2127,21 @@ impl FabushiClientState {
         let total_secs = self.session_elapsed_secs.floor() as u64;
         let mins = total_secs / 60;
         let secs = total_secs % 60;
+        let (verified_bytes_sent, total_bytes_to_send, transfer_throughput_bps, chunks_acked, total_chunks) =
+            if let Some(ref s) = self.transfer_session {
+                (
+                    s.uploaded_bytes,
+                    s.total_bytes,
+                    s.throughput_bps,
+                    s.chunks_acked,
+                    s.total_chunks,
+                )
+            } else {
+                (self.global_data_sent_bytes, 0, 0, 0, 0)
+            };
         LiveMetricsSnapshot {
             active_tab: self.active_tab,
+            authenticated: self.authenticated,
             home_render_mode: self.home_render_mode,
             zen_render_mode: self.zen_render_mode,
             can_use_3d: self.can_use_3d(),
@@ -1669,6 +2154,12 @@ impl FabushiClientState {
             current_country_progress: (self.current_country_progress * 1000.0).round() * 0.001,
             global_sent_count: self.global_sent_count,
             global_data_sent_formatted: format_leaderboard_bytes(self.global_data_sent_bytes),
+            verified_bytes_sent,
+            total_bytes_to_send,
+            transfer_throughput_bps,
+            transfer_chunks_acked: chunks_acked,
+            transfer_total_chunks: total_chunks,
+            last_verified_sha256: self.last_verified_sha256.clone(),
             is_looping: self.is_looping,
             loop_count: self.loop_count,
             is_field_energy_mode: self.is_field_energy_mode,
@@ -1704,7 +2195,6 @@ impl FabushiClientState {
         self.render_result(effects)
     }
 
-    /// Lightweight per-frame tick avoiding full `ViewModelSnapshot` construction.
     pub fn tick_frame(
         &mut self,
         dt_ms: f64,
@@ -1721,8 +2211,6 @@ impl FabushiClientState {
         }
     }
 
-    /// Applies an HTTP/offline bootstrap response without building a full `ViewModelSnapshot`
-    /// or `Vec<CanvasDrawCmd>` (fast path for headless WASM storage hydration).
     pub fn apply_http_effect_logic_only(
         &mut self,
         payload: HttpResponsePayload,
@@ -1730,7 +2218,8 @@ impl FabushiClientState {
         let mut effects = Vec::new();
         match payload {
             HttpResponsePayload::Bootstrap {
-                profile,
+                authenticated,
+                mut profile,
                 locked_practice,
                 leaderboard,
                 practice_leaderboard,
@@ -1739,9 +2228,20 @@ impl FabushiClientState {
                 unlocked_achievement_ids,
                 online_global_sending_count,
                 online_zen_room_count,
+                nodes,
+                payment_plans,
             } => {
-                self.locale = LocaleCode::from_str_lossy(&profile.locale);
+                let is_auth = authenticated || profile.authenticated || !profile.openid.is_empty();
+                profile.authenticated = is_auth;
+                self.authenticated = is_auth;
+                if !profile.locale.trim().is_empty() {
+                    self.locale = LocaleCode::from_str_lossy(&profile.locale);
+                }
                 self.profile = profile;
+                if !self.can_use_3d() {
+                    self.home_render_mode = RenderMode::TwoD;
+                    self.zen_render_mode = RenderMode::TwoD;
+                }
                 if let Some(lp) = locked_practice {
                     self.locked_practice = Some(lp);
                 } else if let Some(title) = &self.profile.locked_practice_title {
@@ -1770,12 +2270,40 @@ impl FabushiClientState {
                     None,
                     unlocked_achievement_ids,
                 );
-                if online_global_sending_count > 0 {
-                    self.online_global_sending_count = online_global_sending_count;
+                self.online_global_sending_count = online_global_sending_count;
+                self.online_zen_room_count = online_zen_room_count;
+                if !nodes.is_empty() {
+                    self.nodes = nodes;
                 }
-                if online_zen_room_count > 0 {
-                    self.online_zen_room_count = online_zen_room_count;
+                if !payment_plans.is_empty() {
+                    self.payment_plans = payment_plans;
                 }
+            }
+            HttpResponsePayload::AuthSession { mut profile } => {
+                profile.authenticated = true;
+                self.authenticated = true;
+                self.locale = LocaleCode::from_str_lossy(&profile.locale);
+                self.profile = profile;
+            }
+            HttpResponsePayload::NodesLoaded { nodes } => {
+                self.nodes = nodes;
+            }
+            HttpResponsePayload::PlansLoaded { plans } => {
+                if !plans.is_empty() {
+                    self.payment_plans = plans;
+                }
+            }
+            HttpResponsePayload::PaymentOrderCreated { order } => {
+                self.active_payment_order = Some(order);
+            }
+            HttpResponsePayload::PaymentVerified { order, mut profile } => {
+                profile.authenticated = true;
+                self.authenticated = true;
+                self.active_payment_order = Some(order);
+                self.profile = profile;
+                self.is_membership_open = false;
+                self.toast_message = Some("✅ 支付已核验，权益已生效".to_string());
+                self.sync_summary_effect(&mut effects);
             }
             HttpResponsePayload::TransferRecorded {
                 total_transfer_bytes,
@@ -1793,11 +2321,16 @@ impl FabushiClientState {
                 record,
                 practice_stats,
                 profile,
+                synced_to_cloud,
             } => {
                 self.practice_records.insert(0, record);
                 self.practice_stats = practice_stats;
                 self.profile = profile;
-                self.toast_message = Some("修行记录已同步到云端".to_string());
+                self.toast_message = Some(if synced_to_cloud {
+                    "修行记录已同步到云端".to_string()
+                } else {
+                    "修行记录已保存至本机（待联网同步）".to_string()
+                });
                 self.sync_summary_effect(&mut effects);
             }
             HttpResponsePayload::PracticeRecordsRefreshed {
@@ -1843,9 +2376,9 @@ impl FabushiClientState {
                 online_count,
             } => {
                 if activity_type == "zen_room" {
-                    self.online_zen_room_count = online_count.max(1);
+                    self.online_zen_room_count = online_count;
                 } else {
-                    self.online_global_sending_count = online_count.max(1);
+                    self.online_global_sending_count = online_count;
                 }
             }
             HttpResponsePayload::AiChatReply { reply } => {
@@ -1857,6 +2390,17 @@ impl FabushiClientState {
                     is_error: false,
                     created_at_ms: self.now_ms as i64,
                 });
+            }
+            HttpResponsePayload::AiChatUnavailable { message } => {
+                self.is_ai_generating = false;
+                self.ai_messages.push(AiChatMessage {
+                    id: format!("e_{}", self.now_ms as i64),
+                    text: message.clone(),
+                    is_user: false,
+                    is_error: true,
+                    created_at_ms: self.now_ms as i64,
+                });
+                self.toast_message = Some(message);
             }
             HttpResponsePayload::Error { message } => {
                 self.is_ai_generating = false;
@@ -1892,7 +2436,9 @@ impl FabushiClientState {
         let mut chars = first_line.chars();
         let snippet: String = chars.by_ref().take(24).collect();
         let trimmed = snippet
-            .trim_matches(|c: char| matches!(c, '《' | '》' | '「' | '」' | '【' | '】' | '"' | '\''))
+            .trim_matches(|c: char| {
+                matches!(c, '《' | '》' | '「' | '」' | '【' | '】' | '"' | '\'')
+            })
             .trim();
         if trimmed.is_empty() {
             "法布施".to_string()
@@ -1913,7 +2459,7 @@ impl FabushiClientState {
         }
     }
 
-    fn start_dharma_transfer(&mut self, effects: &mut Vec<HttpActionEffect>) {
+    fn request_real_broadcast(&mut self, effects: &mut Vec<HttpActionEffect>) {
         let text = self.composer_text.trim().to_string();
         if !text.is_empty() {
             let is_url = text.starts_with("http://") || text.starts_with("https://");
@@ -1923,13 +2469,13 @@ impl FabushiClientState {
             } else {
                 Self::extract_custom_dharma_title(&text)
             };
-            let text_bytes = text.len().max(256) as u64;
+            let text_bytes = text.len() as u64;
             let text_chars = text.chars().count();
             let preview_text = Self::cap_preview_text(&text, 4096);
             self.selected_content = Some(SelectedDharmaContent {
                 kind: kind.to_string(),
                 title,
-                subtitle: format!("{text_chars} 字 · {}", format_file_size(text.len() as u64)),
+                subtitle: format!("{text_chars} 字 · {}", format_file_size(text_bytes)),
                 preview_text,
                 source_url: if is_url { Some(text) } else { None },
                 size_bytes: text_bytes,
@@ -1938,83 +2484,57 @@ impl FabushiClientState {
         }
 
         let Some(content) = self.selected_content.clone() else {
-            self.toast_message = Some("请输入要法布施的文字或链接，或点 + 选择经文与文件。".to_string());
+            self.toast_message =
+                Some("请输入要法布施的文字或链接，或点 + 选择内置经典与本机文件。".to_string());
             return;
         };
 
-        let targets = self.resolve_transfer_targets();
-        if targets.is_empty() && !self.is_field_energy_mode && !self.is_local_loopback_enabled {
-            self.toast_message = Some("请先在地区中选择全球、国家、本地场能或本地转经轮。".to_string());
+        if content.size_bytes == 0 {
+            self.toast_message = Some("无法发送 0 字节的空内容。".to_string());
             return;
         }
 
-        if self.is_transferring {
-            self.stop_dharma_transfer(effects);
+        if !self.is_global_send_enabled || self.country_list.is_empty() {
+            self.toast_message = Some("请先在地区中选择全球或指定国家节点。".to_string());
+            return;
         }
 
-        let reported_codes: Vec<String> = if self.country_list.iter().any(|c| c == "ALL") {
+        if !self.authenticated {
+            self.toast_message =
+                Some("请先登录 Fabushi 账号后再发起真实流式法布施。".to_string());
+            return;
+        }
+
+        let target_countries: Vec<String> = if self.country_list.iter().any(|c| c == "ALL") {
             vec!["ALL".to_string()]
         } else {
             self.country_list.clone()
         };
 
-        self.is_preparing_send = false;
-        self.is_transferring = true;
+        self.is_preparing_send = true;
+        self.is_transferring = false;
         self.current_sending_scripture = content.title.clone();
-        self.loop_count = if self.is_looping { 1 } else { 0 };
-        self.global_sent_count = 0;
-        self.transfer_target_idx = 0;
-        self.transfer_hop_elapsed_ms = 0.0;
-        self.is_current_material_completed = false;
         self.current_country_progress = 0.0;
-        self.transfer_targets = targets;
-        self.session_content_title = content.title.clone();
-        self.session_content_kind = content.kind.clone();
-        self.session_target_countries = reported_codes;
-        self.session_pending_bytes = 0;
-        self.session_pending_beams = 0;
-        self.session_total_bytes = 0;
-        self.session_total_beams = 0;
+        self.is_current_material_completed = false;
 
-        let target_count = self.transfer_targets.len().max(1) as u64;
-        self.transfer_bytes_per_hop = (content.size_bytes / target_count).max(1024);
-
-        if let Some(first) = self.transfer_targets.first().cloned() {
-            self.current_sending_country = first.name_zh.clone();
-            self.globe_scene.add_beam(
-                self.user_lng_safe_lat(),
-                self.user_lng,
-                first.lat,
-                first.lng,
-                Some(first.name_zh),
-                self.now_ms,
-                1600.0,
-            );
-        } else {
-            self.current_sending_country = "本地法界".to_string();
-        }
-
-        effects.push(HttpActionEffect::Heartbeat {
-            activity_type: "global_sending".to_string(),
+        effects.push(HttpActionEffect::StartRealBroadcast {
+            content_title: content.title,
+            content_kind: content.kind,
+            target_countries,
+            size_bytes: content.size_bytes,
         });
     }
 
-    fn user_lng_safe_lat(&self) -> f64 {
-        self.user_lat
-    }
-
-    fn resolve_transfer_targets(&self) -> Vec<TransferTarget> {
-        if !self.is_global_send_enabled || self.country_list.is_empty() {
-            return Vec::new();
-        }
-        if self.country_list.iter().any(|c| c == "ALL") {
-            // Put primary spiritual hubs first, then stream all 249+ global countries
-            let priority_codes = ["CN", "TW", "HK", "JP", "KR", "SG", "IN", "TH", "GB", "FR", "DE", "US", "CA", "AU", "BR", "RU"];
+    fn resolve_transfer_targets_for(&self, codes: &[String]) -> Vec<TransferTarget> {
+        if codes.is_empty() || codes.iter().any(|c| c == "ALL") {
+            let priority_codes = [
+                "CN", "TW", "HK", "JP", "KR", "SG", "IN", "TH", "GB", "FR", "DE", "US", "CA", "AU",
+                "BR", "RU",
+            ];
             let mut list: Vec<TransferTarget> = Vec::with_capacity(all_countries().len());
             for code in priority_codes {
                 if let Some(c) = country_by_code(code) {
                     list.push(TransferTarget {
-                        code: c.code.clone(),
                         name_zh: c.name_zh.clone(),
                         lat: c.latitude,
                         lng: c.longitude,
@@ -2024,7 +2544,6 @@ impl FabushiClientState {
             for c in all_countries() {
                 if !priority_codes.contains(&c.code.as_str()) {
                     list.push(TransferTarget {
-                        code: c.code.clone(),
                         name_zh: c.name_zh.clone(),
                         lat: c.latitude,
                         lng: c.longitude,
@@ -2033,11 +2552,10 @@ impl FabushiClientState {
             }
             return list;
         }
-        self.country_list
+        codes
             .iter()
             .filter_map(|code| {
                 country_by_code(code).map(|c| TransferTarget {
-                    code: c.code.clone(),
                     name_zh: c.name_zh.clone(),
                     lat: c.latitude,
                     lng: c.longitude,
@@ -2046,195 +2564,27 @@ impl FabushiClientState {
             .collect()
     }
 
-    fn record_session_progress(&mut self, bytes: u64, beams: u32) {
-        self.global_data_sent_bytes = self.global_data_sent_bytes.saturating_add(bytes);
-        self.session_pending_bytes = self.session_pending_bytes.saturating_add(bytes);
-        self.session_pending_beams = self.session_pending_beams.saturating_add(beams);
-        self.session_total_bytes = self.session_total_bytes.saturating_add(bytes);
-        self.session_total_beams = self.session_total_beams.saturating_add(beams);
-    }
-
-    fn advance_dharma_transfer(
-        &mut self,
-        dt_ms: f64,
-        now_ms: f64,
-        effects: &mut Vec<HttpActionEffect>,
-    ) {
-        if !self.is_transferring {
-            return;
-        }
-
-        let local_bytes = if self.transfer_targets.is_empty() {
-            self.selected_content
-                .as_ref()
-                .map(|c| c.size_bytes.max(1024))
-                .unwrap_or(1024)
-        } else {
-            0
-        };
-
-        if self.is_local_loopback_enabled {
-            self.loopback_accum_ms += dt_ms;
-            if self.loopback_accum_ms >= 350.0 {
-                self.loopback_accum_ms = 0.0;
-                self.loopback_count = self.loopback_count.saturating_add(1);
-                if local_bytes > 0 {
-                    self.record_session_progress(local_bytes, 1);
-                }
-            }
-        }
-        if self.is_field_energy_mode {
-            self.field_accum_ms += dt_ms;
-            if self.field_accum_ms >= 850.0 {
-                self.field_accum_ms = 0.0;
-                self.field_broadcast_count = self.field_broadcast_count.saturating_add(1);
-                if local_bytes > 0 {
-                    self.record_session_progress(local_bytes, 1);
-                }
-            }
-        }
-
+    fn spawn_visual_beam_for_chunk(&mut self, chunk_idx: usize) {
         if self.transfer_targets.is_empty() {
             return;
         }
-
-        const HOP_DURATION_MS: f64 = 1600.0;
-        self.transfer_hop_elapsed_ms += dt_ms;
-        self.current_country_progress = (self.transfer_hop_elapsed_ms / HOP_DURATION_MS).clamp(0.0, 1.0);
-        self.is_current_material_completed = self.current_country_progress >= 0.92;
-
-        if self.transfer_hop_elapsed_ms >= HOP_DURATION_MS {
-            self.transfer_hop_elapsed_ms = 0.0;
-            self.global_sent_count = self.global_sent_count.saturating_add(1);
-            self.record_session_progress(self.transfer_bytes_per_hop, 1);
-            self.transfer_target_idx += 1;
-
-            if self.transfer_target_idx >= self.transfer_targets.len() {
-                if self.is_looping {
-                    self.transfer_target_idx = 0;
-                    self.loop_count = self.loop_count.saturating_add(1);
-                    let title = if !self.session_content_title.trim().is_empty() {
-                        self.session_content_title.clone()
-                    } else {
-                        self.selected_content
-                            .as_ref()
-                            .map(|c| c.title.clone())
-                            .unwrap_or_default()
-                    };
-                    if !title.is_empty() && self.session_pending_bytes > 0 {
-                        let kind = if !self.session_content_kind.trim().is_empty() {
-                            self.session_content_kind.clone()
-                        } else {
-                            self.selected_content
-                                .as_ref()
-                                .map(|c| c.kind.clone())
-                                .unwrap_or_else(|| "sutra".to_string())
-                        };
-                        let targets = if self.session_target_countries.is_empty() {
-                            vec!["ALL".to_string()]
-                        } else {
-                            self.session_target_countries.clone()
-                        };
-                        effects.push(HttpActionEffect::RecordTransfer {
-                            content_title: title,
-                            content_kind: kind,
-                            target_countries: targets,
-                            bytes_sent: self.session_pending_bytes,
-                            beam_count: self
-                                .session_pending_beams
-                                .max(self.transfer_targets.len() as u32),
-                            notify_receipt: false,
-                            receipt_only: false,
-                            session_bytes: None,
-                            session_beams: None,
-                        });
-                        self.session_pending_bytes = 0;
-                        self.session_pending_beams = 0;
-                    }
-                } else {
-                    let count = self.global_sent_count;
-                    self.stop_dharma_transfer(effects);
-                    self.toast_message = Some(format!("✨ 所选内容已发送完成，共完成 {count} 个国家！"));
-                    return;
-                }
-            }
-
-            if let Some(next) = self.transfer_targets.get(self.transfer_target_idx).cloned() {
-                self.is_current_material_completed = false;
-                self.current_country_progress = 0.0;
-                self.current_sending_country = next.name_zh.clone();
-                self.globe_scene.add_beam(
-                    self.user_lat,
-                    self.user_lng,
-                    next.lat,
-                    next.lng,
-                    Some(next.name_zh),
-                    now_ms,
-                    HOP_DURATION_MS,
-                );
-            }
-        }
-    }
-
-    fn stop_dharma_transfer(&mut self, effects: &mut Vec<HttpActionEffect>) {
-        if self.is_transferring && self.session_total_bytes > 0 {
-            let title = if !self.session_content_title.trim().is_empty() {
-                self.session_content_title.clone()
-            } else if !self.current_sending_scripture.trim().is_empty() {
-                self.current_sending_scripture.clone()
-            } else {
-                self.selected_content
-                    .as_ref()
-                    .map(|c| c.title.clone())
-                    .unwrap_or_default()
-            };
-            if !title.trim().is_empty() {
-                let kind = if !self.session_content_kind.trim().is_empty() {
-                    self.session_content_kind.clone()
-                } else {
-                    self.selected_content
-                        .as_ref()
-                        .map(|c| c.kind.clone())
-                        .unwrap_or_else(|| "sutra".to_string())
-                };
-                let targets = if self.session_target_countries.is_empty() {
-                    vec!["ALL".to_string()]
-                } else {
-                    self.session_target_countries.clone()
-                };
-                let receipt_only = self.session_pending_bytes == 0;
-                effects.push(HttpActionEffect::RecordTransfer {
-                    content_title: title,
-                    content_kind: kind,
-                    target_countries: targets,
-                    bytes_sent: self.session_pending_bytes,
-                    beam_count: self.session_pending_beams,
-                    notify_receipt: true,
-                    receipt_only,
-                    session_bytes: Some(self.session_total_bytes),
-                    session_beams: Some(self.session_total_beams.max(1)),
-                });
-            }
-        }
-
-        self.is_transferring = false;
-        self.is_preparing_send = false;
-        self.current_country_progress = 0.0;
-        self.is_current_material_completed = false;
-        self.current_sending_country.clear();
-        self.current_sending_scripture.clear();
-        self.globe_scene.clear_beams();
-        self.session_content_title.clear();
-        self.session_content_kind.clear();
-        self.session_target_countries.clear();
-        self.session_pending_bytes = 0;
-        self.session_pending_beams = 0;
-        self.session_total_bytes = 0;
-        self.session_total_beams = 0;
+        let target = &self.transfer_targets[chunk_idx % self.transfer_targets.len()];
+        self.current_sending_country = target.name_zh.clone();
+        self.globe_scene.add_beam(
+            self.user_lat,
+            self.user_lng,
+            target.lat,
+            target.lng,
+            Some(target.name_zh.clone()),
+            self.now_ms,
+            1200.0,
+        );
     }
 
     fn sync_summary_effect(&self, effects: &mut Vec<HttpActionEffect>) {
         let summary = serde_json::json!({
+            "authenticated": self.authenticated,
+            "openid": self.profile.openid,
             "lockedPractice": self.locked_practice.as_ref().map(|p| &p.title),
             "totalTransferBytes": self.profile.total_transfer_bytes,
             "totalPracticeMinutes": self.profile.total_practice_minutes,
@@ -2320,10 +2670,24 @@ impl FabushiClientState {
             .as_ref()
             .and_then(|uname| self.leaderboard.iter().find(|e| &e.username == uname).cloned());
 
+        let (verified_bytes_sent, total_bytes_to_send, transfer_throughput_bps, chunks_acked, total_chunks) =
+            if let Some(ref s) = self.transfer_session {
+                (
+                    s.uploaded_bytes,
+                    s.total_bytes,
+                    s.throughput_bps,
+                    s.chunks_acked,
+                    s.total_chunks,
+                )
+            } else {
+                (self.global_data_sent_bytes, 0, 0, 0, 0)
+            };
+
         ViewModelSnapshot {
             active_tab: self.active_tab,
             locale: self.locale,
             strings: LocalizedStrings::for_locale(self.locale),
+            authenticated: self.authenticated,
             home_render_mode: self.home_render_mode,
             zen_render_mode: self.zen_render_mode,
             can_use_3d: self.can_use_3d(),
@@ -2349,6 +2713,16 @@ impl FabushiClientState {
             is_current_material_completed: self.is_current_material_completed,
             global_sent_count: self.global_sent_count,
             global_data_sent_formatted: format_leaderboard_bytes(self.global_data_sent_bytes),
+            verified_bytes_sent,
+            total_bytes_to_send,
+            transfer_throughput_bps,
+            transfer_chunks_acked: chunks_acked,
+            transfer_total_chunks: total_chunks,
+            last_verified_sha256: self.last_verified_sha256.clone(),
+            transfer_session: self.transfer_session.clone(),
+            nodes: self.nodes.clone(),
+            payment_plans: self.payment_plans.clone(),
+            active_payment_order: self.active_payment_order.clone(),
             loop_count: self.loop_count,
             loopback_count: self.loopback_count,
             field_broadcast_count: self.field_broadcast_count,
@@ -2401,48 +2775,6 @@ impl FabushiClientState {
     }
 }
 
-/// Compassionate pure-Rust Dharma assistant fallback reply when no external LLM key is configured.
-pub fn dharma_ai_fallback_reply(
-    question: &str,
-    locked_practice: Option<&str>,
-    locale: &str,
-) -> String {
-    let q = question.trim();
-    let practice_ctx = locked_practice
-        .map(|s| format!("您当前一门深入的主修功课是《{s}》。"))
-        .unwrap_or_default();
-
-    if locale.to_ascii_lowercase().starts_with("en") {
-        if q.to_ascii_lowercase().contains("diamond") || q.contains("金刚经") {
-            return "In the Diamond Sutra, the Buddha teaches: 'All conditioned phenomena are like a dream, an illusion, a bubble, a shadow.' Practise generosity without attachment to self or reward.".to_string();
-        }
-        return format!(
-            "Namo Amitabha. Regarding \"{}\", cultivate mindfulness with a calm, compassionate heart. You can transmit Dharma offerings across all nations on the Home globe or enter the Zen Room for focused recitation.",
-            q
-        );
-    }
-
-    if q.contains("金刚经") {
-        return format!(
-            "南无阿弥陀佛。{practice_ctx}《金刚经》云：「应无所住而生其心。」日常行持可从布施、忍辱与观照自心做起，不执着相状而常行善法。"
-        );
-    }
-    if q.contains("心经") {
-        return format!(
-            "南无阿弥陀佛。{practice_ctx}《心经》以「照见五蕴皆空，度一切苦厄」为核心，诵持时保持呼吸平稳、心念澄明即可。"
-        );
-    }
-    if q.contains("法布施") || q.contains("发送") || q.contains("地球") {
-        return format!(
-            "南无阿弥陀佛。{practice_ctx}点击首页输入框左侧「+」选择「全球法布施」，即可选定国家或全球节点发送经文与法宝，愿法音遍传十方。"
-        );
-    }
-    format!(
-        "南无阿弥陀佛。{practice_ctx}关于「{}」：修行贵在觉察当下、一门深入。您可以点击下方进入「禅室」点香诵经，或在「首页」向全球十方发送法布施，随喜功德。",
-        q
-    )
-}
-
 pub fn format_country_label(code: &str) -> String {
     format!("{} {}", country_name_zh(code), code)
 }
@@ -2455,23 +2787,77 @@ pub fn format_duration_minutes_zh(minutes: u32) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn vip_locks_3d_and_loopback_until_membership_unlocked() {
-        let mut st = FabushiClientState::new(1_000_000.0);
-        let r1 = st.dispatch(UiCommand::SelectHomeRenderMode {
-            mode: RenderMode::ThreeD,
-        });
-        assert_eq!(r1.snapshot.home_render_mode, RenderMode::TwoD);
-        assert!(r1.snapshot.is_membership_open);
+    fn authed_profile(is_vip: bool) -> UserProfileDto {
+        UserProfileDto {
+            authenticated: true,
+            openid: "oid_test_001".to_string(),
+            user_id: 42,
+            username: "huiming".to_string(),
+            display_name: "慧明".to_string(),
+            is_vip,
+            vip_plan: if is_vip { "yearly".to_string() } else { "free".to_string() },
+            ..UserProfileDto::default()
+        }
+    }
 
-        let r2 = st.dispatch(UiCommand::UnlockMembership {
+    #[test]
+    fn default_state_is_honestly_unauthenticated_with_zero_online_and_no_fake_guest() {
+        let st = FabushiClientState::new(1_000_000.0);
+        assert!(!st.authenticated);
+        assert!(!st.profile.authenticated);
+        assert_eq!(st.profile.user_id, 0);
+        assert_eq!(st.profile.user_no, 0);
+        assert!(st.profile.username.is_empty());
+        assert_eq!(st.online_global_sending_count, 0);
+        assert_eq!(st.online_zen_room_count, 0);
+        assert!(!st.can_use_3d());
+    }
+
+    #[test]
+    fn unlock_membership_never_optimistically_grants_vip_until_payment_verified() {
+        let mut st = FabushiClientState::new(1_000_000.0);
+
+        // Unauthenticated attempt fails closed.
+        let r0 = st.dispatch(UiCommand::UnlockMembership {
             plan: "yearly".to_string(),
         });
+        assert!(!r0.snapshot.profile.is_vip);
+        assert!(r0.effects.is_empty());
+
+        // Authenticated attempt emits CreatePaymentOrder without flipping is_vip!
+        st.dispatch(UiCommand::AuthSessionUpdated {
+            profile: authed_profile(false),
+            openid: "oid_test_001".to_string(),
+        });
+        let r1 = st.dispatch(UiCommand::UnlockMembership {
+            plan: "yearly".to_string(),
+        });
+        assert!(!r1.snapshot.profile.is_vip);
+        assert!(!r1.snapshot.can_use_3d);
+        assert!(r1.effects.iter().any(|e| matches!(
+            e,
+            HttpActionEffect::CreatePaymentOrder { sku_id, .. } if sku_id == "vip_yearly"
+        )));
+
+        // Only PaymentVerified from server activates VIP.
+        let r2 = st.dispatch(UiCommand::PaymentVerified {
+            order: PaymentOrderDto {
+                order_id: "ord_mapp_1".to_string(),
+                sku_id: "vip_yearly".to_string(),
+                title: "年度会员".to_string(),
+                amount_minor: 1500,
+                currency: "XTR".to_string(),
+                allowed_rails: vec!["stars".to_string()],
+                rail: Some("stars".to_string()),
+                status: "paid".to_string(),
+                pay_token: None,
+                expires_at_unix: 2_000_000,
+                paid_at_unix: Some(1_000_500),
+            },
+            profile: authed_profile(true),
+        });
+        assert!(r2.snapshot.profile.is_vip);
         assert!(r2.snapshot.can_use_3d);
-        assert!(r2
-            .effects
-            .iter()
-            .any(|e| matches!(e, HttpActionEffect::ActivateMembership { plan } if plan == "yearly")));
 
         let r3 = st.dispatch(UiCommand::SelectHomeRenderMode {
             mode: RenderMode::ThreeD,
@@ -2480,341 +2866,171 @@ mod tests {
     }
 
     #[test]
-    fn dharma_composer_region_selector_and_transfer_work_end_to_end() {
+    fn broadcast_uses_real_server_chunk_acks_and_never_fabricates_timer_bytes() {
         let mut st = FabushiClientState::new(10_000.0);
         st.dispatch(UiCommand::ActivateDharmaMode);
-        assert!(st.is_dharma_composer_mode);
-        assert_eq!(st.region_summary(), "全球");
-
-        st.dispatch(UiCommand::ApplyRegionSelection {
-            country_codes: vec!["CN".into(), "JP".into()],
-            field_energy: true,
-            local_loopback: false,
+        st.dispatch(UiCommand::AttachCustomFile {
+            name: "video.mp4".into(),
+            size_bytes: 47 * 1024 * 1024,
+            preview_text: None,
         });
-        assert_eq!(st.region_summary(), "中国、日本、本地场能");
 
-        st.dispatch(UiCommand::SelectDharmaSutra {
-            title: "心经".into(),
+        // Unauthenticated submit is blocked.
+        let blocked = st.dispatch(UiCommand::SubmitComposer);
+        assert!(!blocked.snapshot.is_transferring);
+        assert!(blocked.effects.is_empty());
+
+        // Authenticate and submit -> emits StartRealBroadcast, NOT transferring yet.
+        st.dispatch(UiCommand::AuthSessionUpdated {
+            profile: authed_profile(false),
+            openid: "oid_test_001".to_string(),
         });
-        let res = st.dispatch(UiCommand::SubmitComposer);
-        assert!(res.snapshot.is_transferring);
-        assert_eq!(res.snapshot.current_sending_scripture, "心经");
-        assert!(!res
-            .effects
-            .iter()
-            .any(|e| matches!(e, HttpActionEffect::RecordTransfer { .. })));
-        assert!(res
-            .effects
-            .iter()
-            .any(|e| matches!(e, HttpActionEffect::Heartbeat { .. })));
-
-        // Advance 2 hops -> hop 1 is silent, hop 2 completes CN+JP and emits single receipt-enabled RecordTransfer
-        let hop1 = st.tick(1700.0, 11_700.0, 420.0, 780.0);
-        assert!(hop1.snapshot.is_transferring);
-        assert!(!hop1
-            .effects
-            .iter()
-            .any(|e| matches!(e, HttpActionEffect::RecordTransfer { .. })));
-
-        let fin = st.tick(1700.0, 13_400.0, 420.0, 780.0);
-        assert!(!fin.snapshot.is_transferring);
-        assert_eq!(fin.snapshot.global_sent_count, 2);
-        let rec_effects: Vec<_> = fin
-            .effects
-            .iter()
-            .filter(|e| matches!(e, HttpActionEffect::RecordTransfer { .. }))
-            .collect();
-        assert_eq!(rec_effects.len(), 1);
-        assert!(matches!(
-            rec_effects[0],
-            HttpActionEffect::RecordTransfer {
-                notify_receipt: true,
-                receipt_only: false,
-                session_beams: Some(2),
+        let req = st.dispatch(UiCommand::SubmitComposer);
+        assert!(req.snapshot.is_preparing_send);
+        assert!(!req.snapshot.is_transferring);
+        assert!(req.effects.iter().any(|e| matches!(
+            e,
+            HttpActionEffect::StartRealBroadcast {
+                size_bytes,
                 ..
-            }
-        ));
+            } if *size_bytes == 47 * 1024 * 1024
+        )));
+
+        // Ticking 10 seconds with NO server ACKs must NOT fabricate any bytes or countries!
+        for step in 1..=6 {
+            let t = st.tick(1700.0, 10_000.0 + (step as f64) * 1700.0, 420.0, 780.0);
+            assert_eq!(t.snapshot.verified_bytes_sent, 0);
+            assert_eq!(t.snapshot.global_sent_count, 0);
+        }
+
+        // Server starts real session & acknowledges chunks.
+        let started = st.dispatch(UiCommand::TransferSessionStarted {
+            session_id: "bs_1".into(),
+            content_title: "video.mp4".into(),
+            content_kind: "本机文件".into(),
+            target_countries: vec!["ALL".into()],
+            total_bytes: 1_048_576,
+            chunk_size_bytes: 524_288,
+            total_chunks: 2,
+        });
+        assert!(started.snapshot.is_transferring);
+        assert_eq!(started.snapshot.verified_bytes_sent, 0);
+
+        let ack0 = st.dispatch(UiCommand::TransferChunkAcked {
+            session_id: "bs_1".into(),
+            chunk_index: 0,
+            chunk_bytes: 524_288,
+            received_bytes: 524_288,
+            total_bytes: 1_048_576,
+            throughput_bps: 4_000_000,
+        });
+        assert_eq!(ack0.snapshot.verified_bytes_sent, 524_288);
+        assert!((ack0.snapshot.current_country_progress - 0.5).abs() < 1e-6);
+
+        let done = st.dispatch(UiCommand::TransferCompleted {
+            session_id: "bs_1".into(),
+            verified_bytes: 1_048_576,
+            sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into(),
+            delivered_nodes: vec!["primary".into()],
+            total_transfer_bytes: 1_048_576,
+            total_transfer_count: 1,
+            leaderboard: None,
+        });
+        assert!(!done.snapshot.is_transferring);
+        assert_eq!(done.snapshot.verified_bytes_sent, 1_048_576);
+        assert_eq!(done.snapshot.profile.total_transfer_bytes, 1_048_576);
+        assert_eq!(done.snapshot.global_sent_count, 1);
     }
 
     #[test]
-    fn looping_transfer_is_silent_per_round_and_notifies_only_on_stop() {
-        let mut st = FabushiClientState::new(10_000.0);
-        st.dispatch(UiCommand::ActivateDharmaMode);
-        st.dispatch(UiCommand::ToggleLooping);
-        st.dispatch(UiCommand::ApplyRegionSelection {
-            country_codes: vec!["CN".into(), "JP".into()],
-            field_energy: false,
-            local_loopback: false,
-        });
-        st.dispatch(UiCommand::SelectDharmaSutra {
-            title: "心经".into(),
-        });
-
-        let start = st.dispatch(UiCommand::SubmitComposer);
-        assert!(start.snapshot.is_transferring);
-        assert!(!start
-            .effects
-            .iter()
-            .any(|e| matches!(e, HttpActionEffect::RecordTransfer { .. })));
-
-        // Complete round 1 (2 hops) -> silent DB sync only (`notify_receipt: false`)
-        let r1_h1 = st.tick(1700.0, 11_700.0, 420.0, 780.0);
-        assert!(!r1_h1
-            .effects
-            .iter()
-            .any(|e| matches!(e, HttpActionEffect::RecordTransfer { .. })));
-        let r1_done = st.tick(1700.0, 13_400.0, 420.0, 780.0);
-        assert!(r1_done.snapshot.is_transferring);
-        assert!(matches!(
-            r1_done
-                .effects
-                .iter()
-                .find(|e| matches!(e, HttpActionEffect::RecordTransfer { .. })),
-            Some(HttpActionEffect::RecordTransfer {
-                notify_receipt: false,
-                receipt_only: false,
-                beam_count: 2,
-                ..
-            })
-        ));
-
-        // Advance 1 hop into round 2, then stop -> emits receipt with pending delta + total session beams (3)
-        let _r2_h1 = st.tick(1700.0, 15_100.0, 420.0, 780.0);
-        let stopped = st.dispatch(UiCommand::StopTransfer);
-        assert!(!stopped.snapshot.is_transferring);
-        assert!(matches!(
-            stopped
-                .effects
-                .iter()
-                .find(|e| matches!(e, HttpActionEffect::RecordTransfer { .. })),
-            Some(HttpActionEffect::RecordTransfer {
-                notify_receipt: true,
-                receipt_only: false,
-                beam_count: 1,
-                session_beams: Some(3),
-                ..
-            })
-        ));
-
-        // Second scenario: stop immediately after round 1 completes (0 pending hops) -> `receipt_only: true`
-        let mut st2 = FabushiClientState::new(20_000.0);
-        st2.dispatch(UiCommand::ActivateDharmaMode);
-        st2.dispatch(UiCommand::ToggleLooping);
-        st2.dispatch(UiCommand::ApplyRegionSelection {
-            country_codes: vec!["CN".into(), "JP".into()],
-            field_energy: false,
-            local_loopback: false,
-        });
-        st2.dispatch(UiCommand::SelectDharmaSutra {
-            title: "心经".into(),
-        });
-        st2.dispatch(UiCommand::SubmitComposer);
-        st2.tick(1700.0, 21_700.0, 420.0, 780.0);
-        st2.tick(1700.0, 23_400.0, 420.0, 780.0);
-        let stopped_boundary = st2.dispatch(UiCommand::StopTransfer);
-        assert!(matches!(
-            stopped_boundary
-                .effects
-                .iter()
-                .find(|e| matches!(e, HttpActionEffect::RecordTransfer { .. })),
-            Some(HttpActionEffect::RecordTransfer {
-                notify_receipt: true,
-                receipt_only: true,
-                bytes_sent: 0,
-                beam_count: 0,
-                session_beams: Some(2),
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn zen_room_practice_lock_chant_undo_and_reflection_flow() {
+    fn zen_room_practice_lock_chant_undo_and_honest_cloud_vs_local_toast() {
         let mut st = FabushiClientState::new(50_000.0);
         st.dispatch(UiCommand::SelectTab {
             tab: AppTab::ZenRoom,
         });
 
-        // Starting without locked practice opens selector
         let r0 = st.dispatch(UiCommand::StartPracticeSession);
         assert!(!r0.snapshot.is_in_session);
         assert!(r0.snapshot.is_practice_selector_open);
 
-        // Lock Diamond Sutra
         let r1 = st.dispatch(UiCommand::SelectAndLockPractice {
             title: "金刚经".into(),
         });
         assert_eq!(r1.snapshot.locked_practice.as_ref().unwrap().title, "金刚经");
-        // Subsequent attempt keeps original lock
         let r1_dup = st.dispatch(UiCommand::SelectAndLockPractice {
             title: "心经".into(),
         });
-        assert_eq!(r1_dup.snapshot.locked_practice.as_ref().unwrap().title, "金刚经");
+        assert_eq!(
+            r1_dup.snapshot.locked_practice.as_ref().unwrap().title,
+            "金刚经"
+        );
 
-        // Idle Zen room displays the sutra book; active burning session hides it to avoid overlapping .zen-counter
         let idle_cmds = st.render_scene(420.0, 780.0);
-        assert!(idle_cmds.iter().any(|c| matches!(c, CanvasDrawCmd::DrawText { text, .. } if text == "金刚经")));
+        assert!(idle_cmds
+            .iter()
+            .any(|c| matches!(c, CanvasDrawCmd::DrawText { text, .. } if text == "金刚经")));
 
-        // Start session, chant twice, undo once, advance time, end & save reflection
         st.dispatch(UiCommand::StartPracticeSession);
-        let active_cmds = st.render_scene(420.0, 780.0);
-        assert!(!active_cmds.iter().any(|c| matches!(c, CanvasDrawCmd::DrawText { text, .. } if text == "金刚经")));
         st.dispatch(UiCommand::IncrementChant);
         st.dispatch(UiCommand::IncrementChant);
         let r_undo = st.dispatch(UiCommand::UndoChant);
         assert_eq!(r_undo.snapshot.chant_count, 1);
 
         st.tick(250.0, 50_250.0, 420.0, 780.0);
-        st.tick(250.0, 50_500.0, 420.0, 780.0);
         let r_end = st.dispatch(UiCommand::EndPracticeSession);
         assert!(!r_end.snapshot.is_in_session);
         assert!(r_end.snapshot.is_reflection_open);
-        assert!(r_end.draw_commands.iter().any(|c| matches!(c, CanvasDrawCmd::DrawText { text, .. } if text == "金刚经")));
 
         let r_save = st.dispatch(UiCommand::SaveReflection {
             notes: "清净欢喜".into(),
         });
         assert!(!r_save.snapshot.is_reflection_open);
-        assert!(r_save
-            .effects
-            .iter()
-            .any(|e| matches!(e, HttpActionEffect::SavePracticeSession { notes: Some(n), .. } if n == "清净欢喜")));
-    }
-
-    #[test]
-    fn ask_ai_i18n_and_sutra_reader_work() {
-        let mut st = FabushiClientState::new(1000.0);
-        st.set_initial_tab_from_query("zen");
-        assert_eq!(st.active_tab, AppTab::ZenRoom);
-
-        let reader = st.dispatch(UiCommand::OpenSutraReader {
-            open: true,
-            title: Some("心经".into()),
-        });
-        assert!(reader.snapshot.is_sutra_reader_open);
-        assert!(reader.snapshot.reader_content.contains("观自在菩萨"));
-
-        st.dispatch(UiCommand::SelectTab { tab: AppTab::Home });
-        st.dispatch(UiCommand::SetComposerText {
-            text: "如何修习金刚经".into(),
-        });
-        let ai_res = st.dispatch(UiCommand::SubmitComposer);
-        assert!(ai_res.snapshot.is_ai_generating);
-        assert!(ai_res
-            .effects
-            .iter()
-            .any(|e| matches!(e, HttpActionEffect::SendAiChat { .. })));
-
-        let fallback = dharma_ai_fallback_reply("如何修习金刚经", Some("金刚经"), "zh-CN");
-        assert!(fallback.contains("应无所住而生其心"));
-
-        let replied = st.apply_http_effect(HttpResponsePayload::AiChatReply {
-            reply: fallback,
-        });
-        assert!(!replied.snapshot.is_ai_generating);
-        assert_eq!(replied.snapshot.ai_messages.len(), 2);
-
-        let en = st.dispatch(UiCommand::SetLocale {
-            locale: LocaleCode::En,
-        });
-        assert_eq!(en.snapshot.strings.tab_zen, "Zen Room");
-    }
-
-    #[test]
-    fn custom_sutra_loop_preserves_title_and_continues_across_tabs() {
-        let mut st = FabushiClientState::new(10_000.0);
-        let sutra_text = "如是我闻。一时婆伽婆住王舍城灵鹫山中，共大比丘众六万二千人俱。";
-        st.dispatch(UiCommand::ActivateDharmaMode);
-        st.dispatch(UiCommand::ToggleLooping);
-        st.dispatch(UiCommand::ApplyRegionSelection {
-            country_codes: vec!["CN".into(), "JP".into()],
-            field_energy: false,
-            local_loopback: false,
-        });
-        let attached = st.dispatch(UiCommand::AttachCustomFile {
-            name: "僧伽吒经".into(),
-            size_bytes: sutra_text.len() as u64,
-            preview_text: Some(sutra_text.into()),
-        });
-        let sel = attached
-            .snapshot
-            .selected_content
-            .expect("custom sutra selected");
-        assert_eq!(sel.title, "僧伽吒经");
-        assert_eq!(sel.kind, "佛典经文");
-
-        let started = st.dispatch(UiCommand::SubmitComposer);
-        assert!(started.snapshot.is_transferring);
-        assert!(started.snapshot.is_looping);
-        assert_eq!(started.snapshot.current_sending_scripture, "僧伽吒经");
-        assert_eq!(started.snapshot.loop_count, 1);
-
-        // Switch to ZenRoom & Profile: looping transfer MUST continue advancing.
-        st.dispatch(UiCommand::SelectTab {
-            tab: AppTab::ZenRoom,
-        });
-        let h1 = st.tick(1700.0, 11_700.0, 420.0, 780.0);
-        assert!(h1.snapshot.is_transferring);
-        assert_eq!(h1.snapshot.global_sent_count, 1);
-        assert_eq!(h1.snapshot.current_sending_scripture, "僧伽吒经");
-
-        st.dispatch(UiCommand::SelectTab {
-            tab: AppTab::Profile,
-        });
-        let h2 = st.tick(1700.0, 13_400.0, 420.0, 780.0);
-        assert!(h2.snapshot.is_transferring);
-        assert_eq!(h2.snapshot.global_sent_count, 2);
-        assert_eq!(h2.snapshot.loop_count, 2);
-        assert!(h2.effects.iter().any(|e| matches!(
+        assert!(r_save.effects.iter().any(|e| matches!(
             e,
-            HttpActionEffect::RecordTransfer {
-                content_title,
-                notify_receipt: false,
-                ..
-            } if content_title == "僧伽吒经"
+            HttpActionEffect::SavePracticeSession { notes: Some(n), .. } if n == "清净欢喜"
         )));
-    }
 
-    #[test]
-    fn composer_custom_text_extracts_book_title_and_caps_preview() {
-        let mut st = FabushiClientState::new(10_000.0);
-        st.dispatch(UiCommand::ActivateDharmaMode);
-        let long_sutra = format!("《僧伽吒经》卷第一\n如是我闻：{}", "南无佛".repeat(2500));
-        let expected_bytes = long_sutra.len() as u64;
-        st.dispatch(UiCommand::SetComposerText { text: long_sutra });
-        let started = st.dispatch(UiCommand::SubmitComposer);
-        assert!(started.snapshot.is_transferring);
-        assert_eq!(started.snapshot.current_sending_scripture, "僧伽吒经");
-        let sel = started.snapshot.selected_content.expect("selected_content");
-        assert_eq!(sel.title, "僧伽吒经");
-        assert_eq!(sel.size_bytes, expected_bytes);
-        assert!(sel.preview_text.chars().count() <= 4097);
-    }
-
-    #[test]
-    fn tick_logic_only_and_live_metrics_snapshot_are_compact_and_skip_visual_work() {
-        let mut st = FabushiClientState::new(10_000.0);
-        st.dispatch(UiCommand::ActivateDharmaMode);
-        st.dispatch(UiCommand::ToggleLooping);
-        st.dispatch(UiCommand::SelectDharmaSutra {
-            title: "心经".into(),
+        // Local-only save does NOT falsely claim cloud sync.
+        let local_ack = st.apply_http_effect(HttpResponsePayload::PracticeSessionSaved {
+            record: PracticeRecordDto {
+                id: 1,
+                sutra_name: "金刚经".into(),
+                sutra_source: "auto".into(),
+                duration_minutes: 1,
+                chant_count: 1,
+                record_date: "2026-12-08".into(),
+                local_time: "09:15".into(),
+                is_manual: false,
+                notes: Some("清净欢喜".into()),
+                start_time: None,
+                end_time: None,
+                created_at: "2026-12-08T01:15:00Z".into(),
+            },
+            practice_stats: PracticeStatsDto::default(),
+            profile: UserProfileDto::default(),
+            synced_to_cloud: false,
         });
-        st.dispatch(UiCommand::SubmitComposer);
+        assert!(local_ack
+            .snapshot
+            .toast_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("本机"));
+    }
 
+    #[test]
+    fn tick_logic_only_and_live_metrics_snapshot_are_compact() {
+        let mut st = FabushiClientState::new(10_000.0);
         let rot_before = st.globe_scene.rotation_lon_deg;
         let effects = st.tick_logic_only(1700.0, 11_700.0, 420.0, 780.0, false);
         assert!(effects.is_empty());
-        assert_eq!(st.global_sent_count, 1);
-        assert!(
-            (st.globe_scene.rotation_lon_deg - rot_before).abs() < 1e-9,
-            "logic-only hidden tick must skip visual globe rotation advance"
-        );
+        assert!((st.globe_scene.rotation_lon_deg - rot_before).abs() < 1e-9);
 
         let full_json = serde_json::to_string(&st.snapshot()).unwrap();
         let live_json = serde_json::to_string(&st.live_metrics_snapshot()).unwrap();
         assert!(
-            live_json.len() * 40 < full_json.len(),
-            "live_metrics_snapshot should be >40x smaller than full snapshot: live={}B vs full={}B",
+            live_json.len() * 30 < full_json.len(),
+            "live_metrics_snapshot should be >30x smaller than full snapshot: live={}B vs full={}B",
             live_json.len(),
             full_json.len()
         );

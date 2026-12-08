@@ -1,6 +1,6 @@
 [package]
 name = "fabushi_miniapp"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Pure-Rust shared Mini App core, flagship .fapp builder, and standalone server for Global Dharma Offering & Zen Room"
@@ -20,6 +20,10 @@ server = [
     "dep:reqwest",
     "dep:tracing",
     "dep:tracing-subscriber",
+    "dep:p256",
+    "dep:base64",
+    "dep:getrandom",
+    "dep:browser-policy",
 ]
 
 [[bin]]
@@ -44,3 +48,7 @@ tokio = { version = "1", features = ["full"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+p256 = { version = "0.13", features = ["ecdsa", "sha256"], optional = true }
+base64 = { version = "0.22", optional = true }
+getrandom = { version = "0.2", optional = true }
+browser-policy = { path = "../browser-policy", optional = true }

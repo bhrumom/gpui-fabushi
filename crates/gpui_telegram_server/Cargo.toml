@@ -12,7 +12,7 @@ path = "src/main.rs"
 gpui_telegram_core = { workspace = true }
 gpui_telegram_proto = { workspace = true }
 fabushi_harness = { workspace = true }
-fabushi_miniapp = { workspace = true }
+fabushi_miniapp = { workspace = true, features = ["server"] }
 fabushi_subscription = { workspace = true }
 gpui_telegram_community = { workspace = true, features = ["storage"] }
 atproto_core = { workspace = true }

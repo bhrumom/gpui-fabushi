@@ -20,6 +20,8 @@ pub use flagship_fapp::{
 pub use manifest::fabushi_miniapp_capability_manifest;
 
 #[cfg(feature = "server")]
+pub mod platform_bridge;
+#[cfg(feature = "server")]
 pub mod storage;
 #[cfg(feature = "server")]
 pub mod web_server;

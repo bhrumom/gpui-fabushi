@@ -64,7 +64,7 @@ pub use installer::{
     ActiveSlotPointer, AppSlot, CIRCUIT_BREAKER_THRESHOLD, CIRCUIT_BREAKER_WINDOW_MS,
     CrashDecision, FabushiAppInstaller, InstallOptions, InstallOutcome, InstalledAppRecord,
     InstalledAppStatus, InstallerError, PackageInspectionReport, VerifiedAsset, build_strict_csp,
-    infer_mime_type,
+    build_strict_csp_with_extra_connect_origins, infer_mime_type, normalize_csp_connect_origin,
 };
 pub use manifest::{
     AiToolContribution, AiToolExecutionMode, AppAuthorSpec, AppCapabilitiesSpec, AppCompatSpec,

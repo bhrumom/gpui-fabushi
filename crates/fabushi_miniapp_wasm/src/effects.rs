@@ -12,6 +12,23 @@ pub enum WasmEffect {
         body: Option<serde_json::Value>,
         response_type: &'static str,
     },
+    StartRealBroadcast {
+        content_title: String,
+        content_kind: String,
+        target_countries: Vec<String>,
+        size_bytes: u64,
+    },
+    CancelRealBroadcast {
+        session_id: Option<String>,
+    },
+    CreatePaymentOrder {
+        sku_id: String,
+        currency: Option<String>,
+        preferred_rail: Option<String>,
+    },
+    VerifyPaymentOrder {
+        order_id: String,
+    },
     CloudStorageSet {
         key: String,
         value: String,
@@ -29,32 +46,44 @@ pub fn translate_effect(eff: HttpActionEffect) -> WasmEffect {
             body: None,
             response_type: "bootstrap",
         },
-        HttpActionEffect::RecordTransfer {
+        HttpActionEffect::FetchNodes => WasmEffect::Http {
+            method: "GET",
+            url: "/api/v1/fabushi-miniapp/nodes".to_string(),
+            body: None,
+            response_type: "nodes_loaded",
+        },
+        HttpActionEffect::FetchPaymentPlans => WasmEffect::Http {
+            method: "GET",
+            url: "/api/v1/fabushi-miniapp/payments/plans".to_string(),
+            body: None,
+            response_type: "plans_loaded",
+        },
+        HttpActionEffect::StartRealBroadcast {
             content_title,
             content_kind,
             target_countries,
-            bytes_sent,
-            beam_count,
-            notify_receipt,
-            receipt_only,
-            session_bytes,
-            session_beams,
-        } => WasmEffect::Http {
-            method: "POST",
-            url: "/api/v1/fabushi-miniapp/transfer".to_string(),
-            body: Some(serde_json::json!({
-                "content_title": content_title,
-                "content_kind": content_kind,
-                "target_countries": target_countries,
-                "bytes_sent": bytes_sent,
-                "beam_count": beam_count,
-                "notify_receipt": notify_receipt,
-                "receipt_only": receipt_only,
-                "session_bytes": session_bytes,
-                "session_beams": session_beams,
-            })),
-            response_type: "transfer_recorded",
+            size_bytes,
+        } => WasmEffect::StartRealBroadcast {
+            content_title,
+            content_kind,
+            target_countries,
+            size_bytes,
         },
+        HttpActionEffect::CancelRealBroadcast { session_id } => {
+            WasmEffect::CancelRealBroadcast { session_id }
+        }
+        HttpActionEffect::CreatePaymentOrder {
+            sku_id,
+            currency,
+            preferred_rail,
+        } => WasmEffect::CreatePaymentOrder {
+            sku_id,
+            currency,
+            preferred_rail,
+        },
+        HttpActionEffect::VerifyPaymentOrder { order_id } => {
+            WasmEffect::VerifyPaymentOrder { order_id }
+        }
         HttpActionEffect::SavePracticeSession {
             sutra,
             duration_minutes,
@@ -138,12 +167,6 @@ pub fn translate_effect(eff: HttpActionEffect) -> WasmEffect {
             })),
             response_type: "profile_updated",
         },
-        HttpActionEffect::ActivateMembership { plan } => WasmEffect::Http {
-            method: "POST",
-            url: "/api/v1/fabushi-miniapp/membership".to_string(),
-            body: Some(serde_json::json!({ "plan": plan })),
-            response_type: "membership_activated",
-        },
         HttpActionEffect::ToggleFollow { target_username } => WasmEffect::Http {
             method: "POST",
             url: "/api/v1/fabushi-miniapp/follow".to_string(),
@@ -210,6 +233,9 @@ pub fn decode_http_payload(raw: &str) -> Result<HttpResponsePayload, String> {
         .unwrap_or("")
         .to_string();
     let mut payload_val = env.get("payload").cloned().unwrap_or(env);
+    while let Some(inner) = payload_val.get("payload").filter(|v| v.is_object()) {
+        payload_val = inner.clone();
+    }
     if let Some(obj) = payload_val.as_object_mut() {
         if !obj.contains_key("type") && !rtype.is_empty() {
             obj.insert("type".to_string(), serde_json::json!(rtype));
@@ -230,4 +256,33 @@ pub fn decode_http_payload(raw: &str) -> Result<HttpResponsePayload, String> {
 
     serde_json::from_value::<HttpResponsePayload>(payload_val)
         .map_err(|e| format!("incompatible HTTP payload shape: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_http_payload_unwraps_both_single_and_double_wrapped_ok_payload() {
+        let single = r#"{"response_type":"ai_chat_reply","ok":true,"payload":{"type":"ai_chat_reply","reply":"南无阿弥陀佛"}}"#;
+        match decode_http_payload(single).expect("single wrapped") {
+            HttpResponsePayload::AiChatReply { reply } => assert_eq!(reply, "南无阿弥陀佛"),
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        let double = r#"{"response_type":"ai_chat_reply","ok":true,"payload":{"ok":true,"payload":{"type":"ai_chat_reply","reply":"如是我闻"}}}"#;
+        match decode_http_payload(double).expect("double wrapped") {
+            HttpResponsePayload::AiChatReply { reply } => assert_eq!(reply, "如是我闻"),
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        let lb_double = r#"{"response_type":"leaderboard_fetched","ok":true,"payload":{"ok":true,"payload":{"type":"leaderboard_fetched","kind":"global","entries":[]}}}"#;
+        match decode_http_payload(lb_double).expect("leaderboard double wrapped") {
+            HttpResponsePayload::LeaderboardFetched { kind, entries } => {
+                assert_eq!(kind, "global");
+                assert!(entries.is_empty());
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
 }

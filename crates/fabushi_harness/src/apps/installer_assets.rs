@@ -11,11 +11,67 @@ use super::manifest::{
 };
 use super::package::{INTEGRITY_PATH, MANIFEST_PATH, VerifiedFappPackage, verify_bytes_sha256_ct};
 
-/// Builds a strict Content-Security-Policy header derived solely from `manifest.network.allow_hosts`.
+/// Validates and normalizes an extra HTTP(S) origin (`http(s)://host[:port]`) for dynamic
+/// `fabushi-app://` CSP directives (`connect-src` / `img-src`), rejecting wildcards, credentials,
+/// control characters, and CSP directive separators.
+pub fn normalize_csp_connect_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b';' | b',' | b'\'' | b'"' | b'*' | b'\\')
+        })
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty()
+        || host.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b';' | b',' | b'\'' | b'"' | b'*' | b'\\')
+        })
+    {
+        return None;
+    }
+    let serialized = parsed.origin().ascii_serialization();
+    if serialized.is_empty()
+        || serialized == "null"
+        || serialized.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b';' | b',' | b'\'' | b'"' | b'*' | b'\\')
+        })
+    {
+        return None;
+    }
+    Some(serialized)
+}
+
+/// Builds a strict Content-Security-Policy header derived from `manifest.network.allow_hosts`.
 pub fn build_strict_csp(manifest: &FabushiAppManifestV1) -> String {
+    build_strict_csp_with_extra_connect_origins(manifest, &[])
+}
+
+/// Builds a strict Content-Security-Policy header derived from `manifest.network.allow_hosts` plus
+/// host-validated extra connected server origins (e.g. the active Fabushi server base URL so
+/// `.fapp` WebViews can stream real file uploads and fetch authenticated avatars cleanly).
+pub fn build_strict_csp_with_extra_connect_origins(
+    manifest: &FabushiAppManifestV1,
+    extra_origins: &[String],
+) -> String {
     let origin = format!("{FABUSHI_APP_URI_SCHEME}://{}", manifest.id);
     let scheme_src = format!("{FABUSHI_APP_URI_SCHEME}:");
     let mut connect_sources = vec!["'self'".to_string(), scheme_src.clone(), origin.clone()];
+    let mut img_sources = vec![
+        "'self'".to_string(),
+        scheme_src.clone(),
+        origin.clone(),
+        "data:".to_string(),
+        "blob:".to_string(),
+    ];
     for host in &manifest.network.allow_hosts {
         let clean = host.trim().to_ascii_lowercase();
         if !clean.is_empty() {
@@ -28,8 +84,19 @@ pub fn build_strict_csp(manifest: &FabushiAppManifestV1) -> String {
             }
         }
     }
+    for extra in extra_origins {
+        if let Some(norm) = normalize_csp_connect_origin(extra) {
+            if !connect_sources.iter().any(|s| s == &norm) {
+                connect_sources.push(norm.clone());
+            }
+            if !img_sources.iter().any(|s| s == &norm) {
+                img_sources.push(norm);
+            }
+        }
+    }
     format!(
-        "default-src 'self' {scheme_src} {origin}; script-src 'self' {scheme_src} {origin} 'wasm-unsafe-eval'; style-src 'self' {scheme_src} {origin} 'unsafe-inline'; img-src 'self' {scheme_src} {origin} data: blob:; font-src 'self' {scheme_src} {origin} data:; connect-src {}; object-src 'none'; base-uri 'none'; frame-ancestors 'none';",
+        "default-src 'self' {scheme_src} {origin}; script-src 'self' {scheme_src} {origin} 'wasm-unsafe-eval'; style-src 'self' {scheme_src} {origin} 'unsafe-inline'; img-src {}; font-src 'self' {scheme_src} {origin} data:; connect-src {}; object-src 'none'; base-uri 'none'; frame-ancestors 'none';",
+        img_sources.join(" "),
         connect_sources.join(" ")
     )
 }

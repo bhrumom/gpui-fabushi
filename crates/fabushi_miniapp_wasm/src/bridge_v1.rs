@@ -10,10 +10,7 @@ use crate::fabushi_host_ffi::{
     host_file_meta, host_file_read, host_storage_delete, host_storage_get, host_storage_set,
 };
 use fabushi_miniapp::achievements::AchievementSystem;
-use fabushi_miniapp::countries::country_name_zh_fast;
-use fabushi_miniapp::manifest::{
-    find_dharma_package_fuzzy, find_sutra_fuzzy, resolve_country_targets,
-};
+use fabushi_miniapp::manifest::{find_sutra_fuzzy, resolve_country_targets};
 use fabushi_miniapp::state::{
     AppTab, FabushiClientState, HttpActionEffect, HttpResponsePayload, LockedPractice,
     PracticeRecordDto, PracticeStatsDto, SubjectStatsDto, UiCommand, UserProfileDto,
@@ -70,6 +67,8 @@ fn default_next_record_id() -> i64 {
 pub struct PersistedActiveTransfer {
     pub transfer_id: String,
     pub active: bool,
+    #[serde(default)]
+    pub status: String,
     pub content_title: String,
     pub content_kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,6 +95,12 @@ pub struct PersistedActiveTransfer {
     pub interval_secs: u32,
     #[serde(default)]
     pub started_at_ms: i64,
+    #[serde(default)]
+    pub verified_local_bytes: u64,
+    #[serde(default)]
+    pub transmitted_bytes: u64,
+    #[serde(default)]
+    pub requires_network_upload: bool,
     #[serde(default)]
     pub credited_initial_round: bool,
 }
@@ -134,6 +139,148 @@ pub struct OfflineStorageSnapshot {
     pub active_transfer: Option<PersistedActiveTransfer>,
 }
 
+/// Pure-Rust, zero-dependency FIPS 180-4 incremental SHA-256 hasher (O(1) RAM)
+/// used to stream and verify arbitrarily large host file handles in `wasmi` / `wasm32`.
+struct Sha256Hasher {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256Hasher {
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
+        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
+        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
+        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
+        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
+        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress_block(state: &mut [u32; 8], block: &[u8]) {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block[..64].chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress_block(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            Self::compress_block(&mut self.state, &data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            Self::compress_block(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.state, &self.buf);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{word:08x}");
+        }
+        out
+    }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256Hasher::new();
+    h.update(data);
+    h.finalize_hex()
+}
+
 fn format_utc_date_time(epoch_ms: i64, tz_offset_minutes: i32) -> (String, String) {
     let local_secs = epoch_ms.div_euclid(1000) + i64::from(tz_offset_minutes) * 60;
     let days = local_secs.div_euclid(86_400);
@@ -154,6 +301,64 @@ fn format_utc_date_time(epoch_ms: i64, tz_offset_minutes: i32) -> (String, Strin
         format!("{year:04}-{m:02}-{d:02}"),
         format!("{hour:02}:{minute:02}"),
     )
+}
+
+fn parse_ymd_to_epoch_days(raw: &str) -> Option<i64> {
+    let mut parts = raw.trim().split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let is_leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap { 29 } else { 28 },
+        _ => return None,
+    };
+    if d > max_d {
+        return None;
+    }
+    // Howard Hinnant civil-from-days inverse (exact days since 1970-01-01).
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + (doe as i64) - 719_468)
+}
+
+fn compute_contiguous_streak(days: &BTreeSet<String>, today: &str) -> u64 {
+    let day_nums: BTreeSet<i64> = days
+        .iter()
+        .filter_map(|s| parse_ymd_to_epoch_days(s))
+        .collect();
+    if day_nums.is_empty() {
+        return 0;
+    }
+    let mut cursor = if let Some(today_num) = parse_ymd_to_epoch_days(today) {
+        if day_nums.contains(&today_num) {
+            today_num
+        } else if day_nums.contains(&(today_num - 1)) {
+            today_num - 1
+        } else {
+            return 0;
+        }
+    } else {
+        match day_nums.iter().next_back() {
+            Some(&latest) => latest,
+            None => return 0,
+        }
+    };
+    let mut streak = 0u64;
+    while day_nums.contains(&cursor) {
+        streak = streak.saturating_add(1);
+        cursor -= 1;
+    }
+    streak
 }
 
 fn next_updated_at_ms(state: &FabushiClientState, args: &Value, prev_updated_at_ms: i64) -> i64 {
@@ -222,6 +427,7 @@ fn compute_practice_stats(records: &[PracticeRecordDto], today: &str) -> Practic
         .collect();
 
     let total_days = days.len() as u64;
+    let consecutive_days = compute_contiguous_streak(&days, today);
     PracticeStatsDto {
         today_sutra,
         today_count,
@@ -230,7 +436,7 @@ fn compute_practice_stats(records: &[PracticeRecordDto], today: &str) -> Practic
         total_count,
         total_duration_minutes,
         total_days,
-        consecutive_days: total_days,
+        consecutive_days,
         by_subject,
     }
 }
@@ -343,35 +549,33 @@ pub fn build_offering_summary_from_state(state: &FabushiClientState) -> Value {
     let global_data_sent_formatted = format_leaderboard_bytes(state.global_data_sent_bytes);
     let region_summary = state.region_summary();
     let status_text = if state.is_transferring {
-        let loop_suffix = if state.is_looping {
-            format!(" · 循环第 {} 轮", state.loop_count.max(1))
-        } else {
-            String::new()
-        };
         format!(
-            "发送中: 《{}》 → {}{} · 已传 {}",
+            "真实传输中: 《{}》 · 已确认 {}",
             if state.current_sending_scripture.is_empty() {
-                "经典"
+                "文件"
             } else {
                 &state.current_sending_scripture
             },
-            if state.current_sending_country.is_empty() {
-                "ALL"
-            } else {
-                &state.current_sending_country
-            },
-            loop_suffix,
             global_data_sent_formatted
+        )
+    } else if state.is_preparing_send {
+        format!(
+            "已本地暂存待上传: 《{}》",
+            if state.current_sending_scripture.is_empty() {
+                "文件"
+            } else {
+                &state.current_sending_scripture
+            }
         )
     } else if state.is_in_session {
         format!("禅室共修进行中 · 念诵 {} 遍", state.chant_count)
-    } else if state.global_sent_count > 0 {
+    } else if state.profile.total_transfer_bytes > 0 {
         format!(
-            "已累计传经: {} · 触达 {} 国",
-            global_data_sent_formatted, state.global_sent_count
+            "已验证累计传输: {}",
+            format_leaderboard_bytes(state.profile.total_transfer_bytes)
         )
     } else {
-        "全球法布施 / 禅房已就绪（离线优先）".to_string()
+        "全球法布施 / 禅房已就绪".to_string()
     };
 
     let tab_str = match state.active_tab {
@@ -512,7 +716,7 @@ pub fn list_flagship_tools_json() -> Value {
         "tools": [
             {
                 "name": "dedicate_merit",
-                "description": "向全球或指定国家/地区节点发起经典、法宝包、本机/自定义文件（filePath/fileName+fileText/fileBase64，支持零拷贝大文件流式句柄）或任意自定义经文的法布施与持续循环回向",
+                "description": "对内置经典、自定义经文或本机文件（filePath/fileName+fileText/fileBase64，支持大文件全量流式 SHA-256 校验句柄）暂存待上传清单或发起真实分片法布施传输",
                 "riskLevel": "low",
                 "requiresApproval": false,
                 "requiresUi": false,
@@ -520,7 +724,7 @@ pub fn list_flagship_tools_json() -> Value {
             },
             {
                 "name": "stop_dharma",
-                "description": "停止当前正在进行的全球法布施单轮或循环发送任务并结算功德回执",
+                "description": "取消当前正在进行或已暂存的法布施传输任务",
                 "riskLevel": "low",
                 "requiresApproval": false,
                 "requiresUi": false,
@@ -528,7 +732,7 @@ pub fn list_flagship_tools_json() -> Value {
             },
             {
                 "name": "select_country",
-                "description": "在 249+ 全球国家与地区节点中选择目标国家代码或 ALL",
+                "description": "在 249+ 全球国家与地区节点中选择回向目标国家代码或 ALL",
                 "riskLevel": "low",
                 "requiresApproval": false,
                 "requiresUi": false,
@@ -544,7 +748,7 @@ pub fn list_flagship_tools_json() -> Value {
             },
             {
                 "name": "get_offering_summary",
-                "description": "读取今日法布施累计字节、覆盖国家数、循环轮次、禅室念诵遍数与成就",
+                "description": "读取服务器已验证的法布施累计字节、禅室念诵遍数与成就",
                 "riskLevel": "low",
                 "requiresApproval": false,
                 "requiresUi": false,
@@ -561,7 +765,7 @@ fn clean_sutra_name(raw: &str) -> String {
 fn resolve_sutra_title(raw: &str) -> String {
     let cleaned = clean_sutra_name(raw);
     if cleaned.is_empty() {
-        return "心经".to_string();
+        return String::new();
     }
     for s in all_sutras() {
         if s.title == cleaned || s.title.contains(&cleaned) || cleaned.contains(&s.title) {
@@ -569,25 +773,6 @@ fn resolve_sutra_title(raw: &str) -> String {
         }
     }
     cleaned
-}
-
-fn resolve_package_key(raw: &str) -> Option<(String, String)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let cleaned = clean_sutra_name(trimmed).to_ascii_lowercase();
-    all_dharma_packages()
-        .iter()
-        .find(|p| {
-            p.key == trimmed
-                || p.display_name == trimmed
-                || clean_sutra_name(&p.display_name).to_ascii_lowercase() == cleaned
-                || clean_sutra_name(&p.display_name)
-                    .to_ascii_lowercase()
-                    .contains(&cleaned)
-        })
-        .map(|p| (p.key.clone(), p.display_name.clone()))
 }
 
 fn derive_custom_title(explicit: Option<&str>, sutra_hint: Option<&str>, text: &str) -> String {
@@ -628,14 +813,16 @@ fn cap_preview_chars(text: &str, max_chars: usize) -> String {
 }
 
 const MAX_FILE_PREVIEW_BYTES: usize = 65_536;
-const FILE_STREAM_CHUNK_BYTES: usize = 16 * 1024;
-const BINARY_PROBE_BYTES: usize = 4096;
+const HOST_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+const MAX_IN_WASM_SHA256_BYTES: u64 = 1024 * 1024;
+const MAX_STREAM_VERIFY_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct BridgeFilePayload {
     file_name: String,
     mime_type: String,
     size_bytes: u64,
+    verified_local_bytes: u64,
     sha256: Option<String>,
     preview_text: Option<String>,
     streaming_handle: bool,
@@ -701,55 +888,115 @@ fn stream_host_file_handle(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let mime_type = infer_bridge_mime_type(&file_name, explicit_mime, meta_preview.is_some());
-    let size_bytes = if meta.size_bytes > 0 {
+    let declared_size = if meta.size_bytes > 0 {
         meta.size_bytes
     } else {
         json_u64(att, &["size_bytes", "sizeBytes", "size"]).unwrap_or(0)
     };
-    let sha256 = meta
+    let declared_sha256 = meta
         .sha256
         .filter(|s| !s.trim().is_empty())
         .or_else(|| json_str(att, &["sha256"]).map(ToString::to_string));
 
-    let text_like = is_text_like_file(&file_name, &mime_type);
-    let mut bytes_read_from_handle: u64 = 0;
-    let preview_text = if text_like {
-        let mut collected = Vec::new();
-        let target = (size_bytes as usize).min(MAX_FILE_PREVIEW_BYTES);
-        let mut offset: i64 = 0;
-        let mut chunk = vec![0u8; FILE_STREAM_CHUNK_BYTES];
-        while collected.len() < target {
-            let want = (target - collected.len()).min(FILE_STREAM_CHUNK_BYTES);
-            let n = host_file_read(handle_id, offset, &mut chunk[..want])
-                .map_err(|code| format!("流式读取宿主文件句柄 #{handle_id} 失败 (code={code})"))?;
-            if n == 0 {
-                break;
-            }
-            collected.extend_from_slice(&chunk[..n]);
-            offset = offset.saturating_add(n as i64);
-            bytes_read_from_handle = bytes_read_from_handle.saturating_add(n as u64);
+    let valid_host_sha256: Option<String> = match declared_sha256.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(s) if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(s.to_ascii_lowercase())
         }
-        if !collected.is_empty() {
-            preview_from_bytes(&file_name, &mime_type, &collected)
+        Some(bad) => {
+            return Err(format!(
+                "宿主文件句柄 #{handle_id} 声明了格式无效的 SHA-256: {bad}"
+            ));
+        }
+    };
+
+    // For files > 1 MiB, rely on the native host-computed SHA-256 from `file_attachment.rs`
+    // while still streaming ALL chunks via `host_file_read` to verify exact byte length,
+    // avoiding exhausting `wasmi`'s 50M instruction fuel budget in interpreted SHA-256.
+    let mut in_wasm_hasher = if declared_size > MAX_IN_WASM_SHA256_BYTES {
+        if valid_host_sha256.is_none() {
+            return Err(format!(
+                "宿主文件句柄 #{handle_id} 超过 1 MiB 且缺少宿主原生 SHA-256 摘要，无法校验完整性"
+            ));
+        }
+        None
+    } else {
+        Some(Sha256Hasher::new())
+    };
+
+    let text_like = is_text_like_file(&file_name, &mime_type);
+    let mut preview_buf: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; HOST_STREAM_CHUNK_BYTES];
+    let mut offset: i64 = 0;
+    let mut bytes_read_from_handle: u64 = 0;
+
+    loop {
+        let n = host_file_read(handle_id, offset, &mut chunk)
+            .map_err(|code| format!("流式读取宿主文件句柄 #{handle_id} 失败 (code={code})"))?;
+        if n == 0 {
+            break;
+        }
+        let next_total = bytes_read_from_handle.saturating_add(n as u64);
+        if next_total > MAX_STREAM_VERIFY_BYTES {
+            return Err(format!(
+                "宿主文件句柄 #{handle_id} 超出单次流式校验上限 ({MAX_STREAM_VERIFY_BYTES} bytes)"
+            ));
+        }
+        if next_total > MAX_IN_WASM_SHA256_BYTES && in_wasm_hasher.is_some() {
+            if valid_host_sha256.is_none() {
+                return Err(format!(
+                    "宿主文件句柄 #{handle_id} 实际字节数超过 1 MiB 且缺少宿主原生 SHA-256 摘要"
+                ));
+            }
+            in_wasm_hasher = None;
+        }
+        if let Some(ref mut hasher) = in_wasm_hasher {
+            hasher.update(&chunk[..n]);
+        }
+        if text_like && preview_buf.len() < MAX_FILE_PREVIEW_BYTES {
+            let take = (MAX_FILE_PREVIEW_BYTES - preview_buf.len()).min(n);
+            preview_buf.extend_from_slice(&chunk[..take]);
+        }
+        offset = offset.saturating_add(n as i64);
+        bytes_read_from_handle = next_total;
+    }
+
+    if declared_size > 0 && declared_size != bytes_read_from_handle {
+        return Err(format!(
+            "宿主文件句柄 #{handle_id} 字节数校验不匹配: declared={declared_size}, actual={bytes_read_from_handle}"
+        ));
+    }
+
+    let final_sha256 = if let Some(hasher) = in_wasm_hasher {
+        let computed = hasher.finalize_hex();
+        if let Some(ref expected) = valid_host_sha256 {
+            if !expected.eq_ignore_ascii_case(&computed) {
+                return Err(format!(
+                    "宿主文件句柄 #{handle_id} SHA-256 校验不匹配: expected={expected}, actual={computed}"
+                ));
+            }
+        }
+        Some(computed)
+    } else {
+        valid_host_sha256
+    };
+
+    let preview_text = if text_like {
+        if !preview_buf.is_empty() {
+            preview_from_bytes(&file_name, &mime_type, &preview_buf)
         } else {
             meta_preview.map(|p| truncate_utf8_bytes(p, MAX_FILE_PREVIEW_BYTES))
         }
     } else {
-        if size_bytes > 0 {
-            let probe_len = (size_bytes as usize).min(BINARY_PROBE_BYTES);
-            let mut probe = vec![0u8; probe_len];
-            let n = host_file_read(handle_id, 0, &mut probe)
-                .map_err(|code| format!("流式校验宿主文件句柄 #{handle_id} 失败 (code={code})"))?;
-            bytes_read_from_handle = bytes_read_from_handle.saturating_add(n as u64);
-        }
         None
     };
 
     Ok(BridgeFilePayload {
         file_name,
         mime_type,
-        size_bytes,
-        sha256,
+        size_bytes: bytes_read_from_handle,
+        verified_local_bytes: bytes_read_from_handle,
+        sha256: final_sha256,
         preview_text,
         streaming_handle: true,
         bytes_read_from_handle,
@@ -1100,11 +1347,17 @@ fn resolve_bridge_file_payload(args: &Value) -> Result<Option<BridgeFilePayload>
             json_str(att, &["mime_type", "mimeType"]).or(top_file_mime),
             att_preview.is_some(),
         );
-        let size_bytes = json_u64(att, &["size_bytes", "sizeBytes", "size"])
-            .or_else(|| decoded_opt.as_ref().map(|b| b.len() as u64))
+        let size_bytes = decoded_opt
+            .as_ref()
+            .map(|b| b.len() as u64)
+            .or_else(|| json_u64(att, &["size_bytes", "sizeBytes", "size"]))
             .or_else(|| att_preview.map(|p| p.len() as u64))
             .unwrap_or(0);
-        let sha256 = json_str(att, &["sha256"]).map(ToString::to_string);
+        let verified_local_bytes = decoded_opt.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+        let sha256 = decoded_opt
+            .as_ref()
+            .map(|b| sha256_hex(b))
+            .or_else(|| json_str(att, &["sha256"]).map(ToString::to_string));
         let preview_text = if is_text_like_file(&file_name, &mime_type) {
             if let Some(p) = att_preview {
                 Some(truncate_utf8_bytes(p, MAX_FILE_PREVIEW_BYTES))
@@ -1120,6 +1373,7 @@ fn resolve_bridge_file_payload(args: &Value) -> Result<Option<BridgeFilePayload>
             file_name,
             mime_type,
             size_bytes,
+            verified_local_bytes,
             sha256,
             preview_text,
             streaming_handle: false,
@@ -1153,12 +1407,14 @@ fn resolve_bridge_file_payload(args: &Value) -> Result<Option<BridgeFilePayload>
             };
             let mime_type = infer_bridge_mime_type(&file_name, top_file_mime, false);
             let size_bytes = decoded.len() as u64;
+            let digest = sha256_hex(&decoded);
             let preview_text = preview_from_bytes(&file_name, &mime_type, &decoded);
             return Ok(Some(BridgeFilePayload {
                 file_name,
                 mime_type,
                 size_bytes,
-                sha256: None,
+                verified_local_bytes: size_bytes,
+                sha256: Some(digest),
                 preview_text,
                 streaming_handle: false,
                 bytes_read_from_handle: 0,
@@ -1188,6 +1444,7 @@ fn resolve_bridge_file_payload(args: &Value) -> Result<Option<BridgeFilePayload>
             };
             let mime_type = infer_bridge_mime_type(&file_name, top_file_mime, true);
             let size_bytes = txt.len() as u64;
+            let digest = sha256_hex(txt.as_bytes());
             let preview_text = if is_text_like_file(&file_name, &mime_type) {
                 Some(truncate_utf8_bytes(txt, MAX_FILE_PREVIEW_BYTES))
             } else {
@@ -1197,7 +1454,8 @@ fn resolve_bridge_file_payload(args: &Value) -> Result<Option<BridgeFilePayload>
                 file_name,
                 mime_type,
                 size_bytes,
-                sha256: None,
+                verified_local_bytes: size_bytes,
+                sha256: Some(digest),
                 preview_text,
                 streaming_handle: false,
                 bytes_read_from_handle: 0,
@@ -1219,6 +1477,7 @@ fn resolve_bridge_file_payload(args: &Value) -> Result<Option<BridgeFilePayload>
                 file_name,
                 mime_type,
                 size_bytes: sz,
+                verified_local_bytes: 0,
                 sha256: None,
                 preview_text: None,
                 streaming_handle: false,
@@ -1227,7 +1486,7 @@ fn resolve_bridge_file_payload(args: &Value) -> Result<Option<BridgeFilePayload>
         }
 
         return Err(
-            "已提供 fileName/file_name 但缺少文件内容，请传入 fileText、fileBase64 或 fileSizeBytes，或通过宿主 WebMCP 注入 _fabushi_files。".to_string(),
+            "已提供 fileName/file_name 但缺少文件内容，请传入 fileText 或 fileBase64，或通过宿主 WebMCP 注入 _fabushi_files。".to_string(),
         );
     }
 
@@ -1402,7 +1661,7 @@ pub fn invoke_tool_outcome(
                 "state_summary": summary
             }))
         }
-        "dedicate_merit" | "fabushi_send_dharma" => {
+        "dedicate_merit" | "fabushi_send_dharma" | "dharma.start_broadcast" => {
             let prev = hydrate_from_host_storage(state);
             let file_payload = match resolve_bridge_file_payload(&args) {
                 Ok(f) => f,
@@ -1444,70 +1703,82 @@ pub fn invoke_tool_outcome(
                 .filter(|s| !s.is_empty());
 
             let mut matched_sutra_title: Option<String> = None;
-            let mut matched_pkg_key: Option<String> = None;
             let mut persisted_preview: Option<String> = None;
 
-            let (content_label, content_kind, bytes_size): (String, &'static str, u64) =
-                if let Some(ref file) = file_payload {
-                    state.dispatch_logic_only(UiCommand::AttachCustomFile {
-                        name: file.file_name.clone(),
-                        size_bytes: file.size_bytes,
-                        preview_text: file.preview_text.clone(),
-                    });
-                    persisted_preview = file
-                        .preview_text
-                        .as_deref()
-                        .map(|p| truncate_utf8_bytes(p, 4096));
-                    (file.file_name.clone(), "本机文件", file.size_bytes)
-                } else if let Some(pkg_q) = pkg_raw {
-                    let resolved_pkg = find_dharma_package_fuzzy(pkg_q)
-                        .map(|p| (p.key.clone(), p.display_name.clone()))
-                        .or_else(|| resolve_package_key(pkg_q));
-                    let Some((key, display_name)) = resolved_pkg else {
-                        return ToolExecutionOutcome::Error(format!(
-                            "未找到 R2 法宝包「{pkg_q}」"
-                        ));
-                    };
-                    matched_pkg_key = Some(key.clone());
-                    state.dispatch_logic_only(UiCommand::SelectDharmaPackage { key });
-                    let sz = state
-                        .selected_content
-                        .as_ref()
-                        .map(|c| c.size_bytes)
-                        .unwrap_or(0);
-                    (display_name, "素材文件", sz)
-                } else if let Some(custom_text) = custom_text_raw {
-                    let title = derive_custom_title(custom_title_raw, sutra_raw, custom_text);
-                    let byte_len = custom_text.len() as u64;
-                    let capped = cap_preview_chars(custom_text, 4096);
-                    persisted_preview = Some(truncate_utf8_bytes(&capped, 4096));
-                    state.dispatch_logic_only(UiCommand::AttachCustomFile {
-                        name: title.clone(),
-                        size_bytes: byte_len,
-                        preview_text: Some(capped),
-                    });
-                    (title, "佛典经文", byte_len)
+            let (content_label, content_kind, bytes_size, verified_local_bytes, computed_sha256): (
+                String,
+                &'static str,
+                u64,
+                u64,
+                Option<String>,
+            ) = if let Some(ref file) = file_payload {
+                state.dispatch_logic_only(UiCommand::AttachCustomFile {
+                    name: file.file_name.clone(),
+                    size_bytes: file.size_bytes,
+                    preview_text: file.preview_text.clone(),
+                });
+                persisted_preview = file
+                    .preview_text
+                    .as_deref()
+                    .map(|p| truncate_utf8_bytes(p, 4096));
+                (
+                    file.file_name.clone(),
+                    "本机文件",
+                    file.size_bytes,
+                    file.verified_local_bytes,
+                    file.sha256.clone(),
+                )
+            } else if pkg_raw.is_some() {
+                return ToolExecutionOutcome::Error(
+                    "静态 R2 法宝包无真实可校验字节，无法在无源字节情况下暂存或发起布施；请传入内置经典（sutra）、自定义经文（customText）或本机文件".to_string(),
+                );
+            } else if let Some(custom_text) = custom_text_raw {
+                let title = derive_custom_title(custom_title_raw, sutra_raw, custom_text);
+                let byte_len = custom_text.len() as u64;
+                let digest = sha256_hex(custom_text.as_bytes());
+                let capped = cap_preview_chars(custom_text, 4096);
+                persisted_preview = Some(truncate_utf8_bytes(&capped, 4096));
+                state.dispatch_logic_only(UiCommand::AttachCustomFile {
+                    name: title.clone(),
+                    size_bytes: byte_len,
+                    preview_text: Some(capped),
+                });
+                (title, "佛典经文", byte_len, byte_len, Some(digest))
+            } else if let Some(query) = sutra_raw {
+                let sutra = find_sutra_fuzzy(query)
+                    .map(|s| s.title.clone())
+                    .unwrap_or_else(|| resolve_sutra_title(query));
+                if sutra.is_empty() {
+                    return ToolExecutionOutcome::Error(
+                        "请指定要布施的内置经典名称（如 金刚经、心经）".to_string(),
+                    );
+                }
+                state.dispatch_logic_only(UiCommand::SelectDharmaSutra {
+                    title: sutra.clone(),
+                });
+                if state.selected_content.is_none() {
+                    return ToolExecutionOutcome::Error(format!(
+                        "未找到内置经典「{sutra}」，请改用 customText + customTitle 发送自定义经文或通过 filePath/fileName 发送文件"
+                    ));
+                }
+                let canonical_content = all_sutras()
+                    .iter()
+                    .find(|s| s.title == sutra)
+                    .map(|s| s.content.as_bytes())
+                    .unwrap_or(&[]);
+                let byte_len = canonical_content.len() as u64;
+                let digest = if canonical_content.is_empty() {
+                    None
                 } else {
-                    let query = sutra_raw.unwrap_or("心经");
-                    let sutra = find_sutra_fuzzy(query)
-                        .map(|s| s.title.clone())
-                        .unwrap_or_else(|| resolve_sutra_title(query));
-                    state.dispatch_logic_only(UiCommand::SelectDharmaSutra {
-                        title: sutra.clone(),
-                    });
-                    if state.selected_content.is_none() {
-                        return ToolExecutionOutcome::Error(format!(
-                            "未找到内置经典「{sutra}」，请改用 customText + customTitle 发送自定义经文或通过 filePath/fileName 发送文件"
-                        ));
-                    }
-                    matched_sutra_title = Some(sutra.clone());
-                    let sz = state
-                        .selected_content
-                        .as_ref()
-                        .map(|c| c.size_bytes)
-                        .unwrap_or(0);
-                    (sutra, "佛典经文", sz)
+                    Some(sha256_hex(canonical_content))
                 };
+                matched_sutra_title = Some(sutra.clone());
+                (sutra, "佛典经文", byte_len, byte_len, digest)
+            } else {
+                return ToolExecutionOutcome::Error(
+                    "请指定要布施的经典（sutra）、自定义经文（customText）或文件（_fabushi_files / fileName）".to_string(),
+                );
+            };
 
             let target_codes = if let Some(code) = args
                 .get("targetCountry")
@@ -1533,15 +1804,6 @@ pub fn invoke_tool_outcome(
                     state.dispatch_logic_only(UiCommand::ToggleLooping);
                 }
             }
-            if file_payload.is_none() && custom_text_raw.is_none() {
-                if let Some(note) = args.get("note").and_then(|v| v.as_str()) {
-                    if !note.trim().is_empty() && state.selected_content.is_none() {
-                        state.dispatch_logic_only(UiCommand::SetComposerText {
-                            text: note.trim().to_string(),
-                        });
-                    }
-                }
-            }
             let max_rounds = args
                 .get("max_rounds")
                 .or_else(|| args.get("maxRounds"))
@@ -1555,58 +1817,66 @@ pub fn invoke_tool_outcome(
                 .map(|v| v.clamp(5, 86_400) as u32)
                 .unwrap_or(if state.is_looping { 60 } else { 0 });
 
+            // Headless WASM has no outbound network access: mark preparing/staged ONLY,
+            // NEVER credit unverified bytes or fake beams into profile totals!
             state.start_headless_dharma_transfer();
-
-            // Credit immediate headless round into durable profile totals and global counters.
-            let round_bytes = bytes_size.max(256);
-            let round_beams: u64 = if target_codes.iter().any(|c| c == "ALL") {
-                249
-            } else {
-                target_codes.len().max(1) as u64
-            };
-            if state.is_transferring {
-                state.profile.total_transfer_bytes =
-                    state.profile.total_transfer_bytes.saturating_add(round_bytes);
-                state.profile.total_transfer_count =
-                    state.profile.total_transfer_count.saturating_add(round_beams);
-                state.global_data_sent_bytes = state.profile.total_transfer_bytes;
-                state.global_sent_count = state.profile.total_transfer_count;
-            }
 
             let prev_ts = prev.as_ref().map(|s| s.updated_at_ms).unwrap_or(0);
             let next_rec_id = prev.as_ref().map(|s| s.next_record_id).unwrap_or(1);
             let updated_at_ms = next_updated_at_ms(state, &args, prev_ts);
-            let active_transfer = Some(PersistedActiveTransfer {
-                transfer_id: format!("tx_{updated_at_ms}_{}", state.profile.total_transfer_count),
-                active: state.is_transferring,
+            let transfer_id = format!("staged_{updated_at_ms}");
+            let staged_manifest = Some(PersistedActiveTransfer {
+                transfer_id: transfer_id.clone(),
+                active: false,
+                status: "staged_for_upload".to_string(),
                 content_title: content_label.clone(),
                 content_kind: content_kind.to_string(),
                 sutra: matched_sutra_title,
-                dharma_package: matched_pkg_key,
+                dharma_package: None,
                 file_name: file_payload.as_ref().map(|f| f.file_name.clone()),
                 file_mime_type: file_payload.as_ref().map(|f| f.mime_type.clone()),
                 file_size_bytes: file_payload.as_ref().map(|f| f.size_bytes),
-                file_sha256: file_payload.as_ref().and_then(|f| f.sha256.clone()),
+                file_sha256: computed_sha256.clone(),
                 preview_text: persisted_preview,
                 target_countries: target_codes,
                 is_looping: state.is_looping,
                 max_rounds,
                 interval_secs,
                 started_at_ms: updated_at_ms,
-                credited_initial_round: state.is_transferring,
+                verified_local_bytes,
+                transmitted_bytes: 0,
+                requires_network_upload: true,
+                credited_initial_round: false,
             });
             let _ = persist_to_host_storage(
                 state,
                 updated_at_ms,
                 next_rec_id,
-                active_transfer,
+                staged_manifest,
                 &tool,
             );
 
+            let stage_status_text = format!(
+                "已本地校验并暂存待上传清单《{content_label}》（已校验 {}，已传输 0 B，需联网上传至服务器后才计入功德）",
+                format_leaderboard_bytes(verified_local_bytes)
+            );
             let summary = build_offering_summary_from_state(state);
             ToolExecutionOutcome::Ok(json!({
                 "ok": true,
-                "dispatched": state.is_transferring,
+                "status": "staged_for_upload",
+                "staged": true,
+                "dispatched": false,
+                "transferId": transfer_id,
+                "transfer_id": transfer_id,
+                "requires_network_upload": true,
+                "requiresNetworkUpload": true,
+                "verified_local_bytes": verified_local_bytes,
+                "verifiedLocalBytes": verified_local_bytes,
+                "transmitted_bytes": 0u64,
+                "transmittedBytes": 0u64,
+                "sha256": computed_sha256,
+                "fileSha256": computed_sha256,
+                "file_sha256": computed_sha256,
                 "sutra": content_label,
                 "contentKind": content_kind,
                 "content_kind": content_kind,
@@ -1616,8 +1886,6 @@ pub fn invoke_tool_outcome(
                 "file_mime_type": file_payload.as_ref().map(|f| f.mime_type.as_str()),
                 "fileSizeBytes": file_payload.as_ref().map(|f| f.size_bytes),
                 "file_size_bytes": file_payload.as_ref().map(|f| f.size_bytes),
-                "fileSha256": file_payload.as_ref().and_then(|f| f.sha256.as_deref()),
-                "file_sha256": file_payload.as_ref().and_then(|f| f.sha256.as_deref()),
                 "streamingHandle": file_payload.as_ref().is_some_and(|f| f.streaming_handle),
                 "bytesReadFromHandle": file_payload.as_ref().map(|f| f.bytes_read_from_handle).unwrap_or(0),
                 "bytesSize": bytes_size,
@@ -1628,18 +1896,19 @@ pub fn invoke_tool_outcome(
                 "maxRounds": max_rounds,
                 "intervalSecs": interval_secs,
                 "globalSentCount": state.global_sent_count,
-                "statusText": summary["statusText"],
+                "statusText": stage_status_text,
                 "summary": summary,
                 "state_summary": summary
             }))
         }
         "stop_dharma" | "fabushi_stop_dharma" => {
             let prev = hydrate_from_host_storage(state);
-            let was_transferring = state.is_transferring
+            let was_active_or_staged = state.is_transferring
+                || state.is_preparing_send
                 || prev
                     .as_ref()
                     .and_then(|s| s.active_transfer.as_ref())
-                    .is_some_and(|t| t.active);
+                    .is_some_and(|t| t.active || t.status == "staged_for_upload");
             let completed_rounds = state.loop_count;
             state.dispatch_logic_only(UiCommand::StopTransfer);
 
@@ -1649,7 +1918,9 @@ pub fn invoke_tool_outcome(
             let cleared_transfer = Some(match prev.and_then(|s| s.active_transfer) {
                 Some(mut existing) => {
                     existing.active = false;
+                    existing.status = "cancelled".to_string();
                     existing.preview_text = None;
+                    existing.requires_network_upload = false;
                     existing.credited_initial_round = false;
                     existing.transfer_id = format!("stop_{updated_at_ms}");
                     existing
@@ -1657,6 +1928,7 @@ pub fn invoke_tool_outcome(
                 None => PersistedActiveTransfer {
                     transfer_id: format!("stop_{updated_at_ms}"),
                     active: false,
+                    status: "cancelled".to_string(),
                     content_title: String::new(),
                     content_kind: String::new(),
                     sutra: None,
@@ -1671,6 +1943,9 @@ pub fn invoke_tool_outcome(
                     max_rounds: 0,
                     interval_secs: 0,
                     started_at_ms: updated_at_ms,
+                    verified_local_bytes: 0,
+                    transmitted_bytes: 0,
+                    requires_network_upload: false,
                     credited_initial_round: false,
                 },
             });
@@ -1685,7 +1960,7 @@ pub fn invoke_tool_outcome(
             let summary = build_offering_summary_from_state(state);
             ToolExecutionOutcome::Ok(json!({
                 "ok": true,
-                "stopped": was_transferring,
+                "stopped": was_active_or_staged,
                 "completedRounds": completed_rounds,
                 "completed_rounds": completed_rounds,
                 "statusText": summary["statusText"],
@@ -1723,23 +1998,26 @@ pub fn invoke_tool_outcome(
                 let sutra = find_sutra_fuzzy(sutra_raw)
                     .map(|s| s.title.clone())
                     .unwrap_or_else(|| resolve_sutra_title(sutra_raw));
-                if state.locked_practice.is_none() {
-                    state.dispatch_logic_only(UiCommand::SelectAndLockPractice {
-                        title: sutra.clone(),
-                    });
-                } else {
-                    state.dispatch_logic_only(UiCommand::OpenSutraReader {
-                        open: true,
-                        title: Some(sutra),
-                    });
+                if !sutra.is_empty() {
+                    if state.locked_practice.is_none() {
+                        state.dispatch_logic_only(UiCommand::SelectAndLockPractice {
+                            title: sutra.clone(),
+                        });
+                    } else {
+                        state.dispatch_logic_only(UiCommand::OpenSutraReader {
+                            open: true,
+                            title: Some(sutra),
+                        });
+                    }
                 }
             }
+            let steps = chant_inc.min(1080);
+            if (start_session == Some(true) || steps > 0) && state.locked_practice.is_none() {
+                return ToolExecutionOutcome::Error(
+                    "首次进入禅室需先选定一门深入主修功课，请传入 sutra 参数（如 金刚经、心经）".to_string(),
+                );
+            }
             if start_session == Some(true) && !state.is_in_session {
-                if state.locked_practice.is_none() {
-                    state.dispatch_logic_only(UiCommand::SelectAndLockPractice {
-                        title: "心经".to_string(),
-                    });
-                }
                 state.dispatch_logic_only(UiCommand::StartPracticeSession);
             }
             if let Some(circ) = args.get("circumambulate").and_then(|v| v.as_bool()) {
@@ -1747,14 +2025,8 @@ pub fn invoke_tool_outcome(
                     state.dispatch_logic_only(UiCommand::ToggleCircumambulation);
                 }
             }
-            let steps = chant_inc.min(1080);
             if steps > 0 {
                 if !state.is_in_session {
-                    if state.locked_practice.is_none() {
-                        state.dispatch_logic_only(UiCommand::SelectAndLockPractice {
-                            title: "心经".to_string(),
-                        });
-                    }
                     state.dispatch_logic_only(UiCommand::StartPracticeSession);
                 }
                 for _ in 0..steps {
@@ -1792,7 +2064,7 @@ pub fn invoke_tool_outcome(
         }
         "fabushi_record_practice" => {
             let prev = hydrate_from_host_storage(state);
-            let sutra = args
+            let Some(sutra) = args
                 .get("sutra")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
@@ -1802,8 +2074,13 @@ pub fn invoke_tool_outcome(
                         .map(|matched| matched.title.clone())
                         .unwrap_or_else(|| resolve_sutra_title(s))
                 })
+                .filter(|s| !s.is_empty())
                 .or_else(|| state.locked_practice.as_ref().map(|p| p.title.clone()))
-                .unwrap_or_else(|| "心经".to_string());
+            else {
+                return ToolExecutionOutcome::Error(
+                    "请先选定主修功课或传入 sutra 参数后再补录修行记录".to_string(),
+                );
+            };
             let chant_count = args
                 .get("chant_count")
                 .or_else(|| args.get("chantCount"))
@@ -1826,12 +2103,25 @@ pub fn invoke_tool_outcome(
 
             let prev_ts = prev.as_ref().map(|s| s.updated_at_ms).unwrap_or(0);
             let updated_at_ms = next_updated_at_ms(state, &args, prev_ts);
-            let (derived_date, derived_time) = if updated_at_ms >= 1_000_000_000_000 {
-                format_utc_date_time(updated_at_ms, state.tz_offset_minutes)
+            let arg_clock_ms = args
+                .get("timestamp_ms")
+                .or_else(|| args.get("timestampMs"))
+                .or_else(|| args.get("now_ms"))
+                .or_else(|| args.get("nowMs"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let state_clock_ms = if state.now_ms.is_finite() && state.now_ms > 0.0 {
+                state.now_ms as i64
             } else {
-                ("1970-01-01".to_string(), "08:00".to_string())
+                0
             };
-            let record_date = args
+            let current_clock_ms = arg_clock_ms.max(state_clock_ms);
+            let derived_dt = if current_clock_ms >= 1_000_000_000_000 {
+                Some(format_utc_date_time(current_clock_ms, state.tz_offset_minutes))
+            } else {
+                None
+            };
+            let Some(record_date) = args
                 .get("record_date")
                 .or_else(|| args.get("recordDate"))
                 .or_else(|| args.get("date"))
@@ -1839,7 +2129,12 @@ pub fn invoke_tool_outcome(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
-                .unwrap_or(derived_date);
+                .or_else(|| derived_dt.as_ref().map(|(d, _)| d.clone()))
+            else {
+                return ToolExecutionOutcome::Error(
+                    "无法确定当前本地日期，请传入有效 timestamp_ms 或 record_date (YYYY-MM-DD)".to_string(),
+                );
+            };
             let local_time = args
                 .get("local_time")
                 .or_else(|| args.get("localTime"))
@@ -1847,12 +2142,18 @@ pub fn invoke_tool_outcome(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
-                .unwrap_or(derived_time);
+                .or_else(|| derived_dt.map(|(_, t)| t))
+                .unwrap_or_default();
 
             let prev_rec_id = prev
                 .as_ref()
                 .map(|s| s.next_record_id.max(1))
                 .unwrap_or_else(|| (state.practice_records.len() as i64) + 1);
+            let created_at = if local_time.is_empty() {
+                record_date.clone()
+            } else {
+                format!("{record_date}T{local_time}:00Z")
+            };
             let new_rec = PracticeRecordDto {
                 id: prev_rec_id,
                 sutra_name: sutra.clone(),
@@ -1865,7 +2166,7 @@ pub fn invoke_tool_outcome(
                 notes: Some(note.clone()),
                 start_time: None,
                 end_time: None,
-                created_at: format!("{record_date}T{local_time}:00Z"),
+                created_at,
             };
             state.practice_records.insert(0, new_rec.clone());
             state.practice_stats = compute_practice_stats(&state.practice_records, &record_date);
@@ -2137,7 +2438,12 @@ pub fn handle_slash_command(
     let parts: Vec<&str> = req.args.split_whitespace().collect();
     match cmd.as_str() {
         "dharma" => {
-            let sutra = parts.first().copied().unwrap_or("心经");
+            let sutra = parts
+                .first()
+                .copied()
+                .map(ToString::to_string)
+                .or_else(|| state.locked_practice.as_ref().map(|p| p.title.clone()))
+                .ok_or_else(|| "请指定要布施的经典名称，例如：/dharma 金刚经 ALL".to_string())?;
             let target = parts.get(1).copied().unwrap_or("ALL");
             let result = invoke_tool(
                 state,
@@ -2161,10 +2467,20 @@ pub fn handle_slash_command(
                         .get(1)
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(1);
-                    json!({ "startSession": true, "chantIncrement": n, "headless": true })
+                    let mut obj = json!({ "startSession": true, "chantIncrement": n, "headless": true });
+                    if let Some(sutra_arg) = parts.get(2).copied() {
+                        obj["sutra"] = json!(sutra_arg);
+                    }
+                    obj
                 }
                 "summary" | "stats" => json!({ "startSession": false, "headless": true }),
-                _ => json!({ "startSession": true, "headless": true }),
+                _ => {
+                    let mut obj = json!({ "startSession": true, "headless": true });
+                    if let Some(sutra_arg) = parts.get(1).copied() {
+                        obj["sutra"] = json!(sutra_arg);
+                    }
+                    obj
+                }
             };
             let result = invoke_tool(
                 state,
@@ -2193,13 +2509,21 @@ pub fn export_ui_schema(vm: &ViewModelSnapshot, surface: &str) -> Value {
         "button_color": "#D4AF37",
         "button_text_color": "#0B0E14"
     });
-    let active_sutra = if !vm.current_sending_scripture.is_empty() {
-        vm.current_sending_scripture.clone()
+    let active_sutra: Option<String> = if !vm.current_sending_scripture.is_empty() {
+        Some(vm.current_sending_scripture.clone())
     } else if let Some(ref lp) = vm.locked_practice {
-        lp.title.clone()
+        Some(lp.title.clone())
     } else {
-        "心经".to_string()
+        None
     };
+    let active_sutra_label = active_sutra
+        .as_deref()
+        .map(|s| format!("《{s}》"))
+        .unwrap_or_else(|| "未选择".to_string());
+    let main_btn_label = active_sutra
+        .as_deref()
+        .map(|s| format!("发起《{s}》法布施"))
+        .unwrap_or_else(|| "发起全球法布施".to_string());
 
     match surface {
         "message_card" => json!({
@@ -2211,21 +2535,21 @@ pub fn export_ui_schema(vm: &ViewModelSnapshot, surface: &str) -> Value {
                     "id": "card_badge",
                     "kind": "Badge",
                     "label": "实时回向",
-                    "value": if vm.is_transferring { "正在普渡传经" } else { "回向已记录" },
+                    "value": if vm.is_transferring { "正在真实传输" } else if vm.is_preparing_send { "已暂存待上传" } else { "回向已记录" },
                     "variant": "gold"
                 },
                 {
                     "id": "metric_sutra",
                     "kind": "MetricCard",
-                    "label": "法布施经典",
-                    "value": format!("《{active_sutra}》"),
+                    "label": "法布施内容",
+                    "value": active_sutra_label,
                     "subtitle": format!("目标地区：{}", vm.region_summary)
                 },
                 {
                     "id": "metric_coverage",
                     "kind": "MetricCard",
-                    "label": "全球节点进度",
-                    "value": format!("{} 国 · {}", vm.global_sent_count, vm.global_data_sent_formatted),
+                    "label": "已验证累计传输",
+                    "value": format_leaderboard_bytes(vm.profile.total_transfer_bytes),
                     "subtitle": format!("今日禅室念诵 {} 遍", vm.practice_stats.today_count)
                 }
             ],
@@ -2241,7 +2565,7 @@ pub fn export_ui_schema(vm: &ViewModelSnapshot, surface: &str) -> Value {
         }),
         "context_inspector" => json!({
             "title": "今日法布施与共修统计",
-            "subtitle": "Context Inspector · Local-First 实时功德看板",
+            "subtitle": "Context Inspector · 真实功德看板",
             "theme": theme,
             "widgets": [
                 {
@@ -2254,8 +2578,8 @@ pub fn export_ui_schema(vm: &ViewModelSnapshot, surface: &str) -> Value {
                 {
                     "id": "global_sent",
                     "kind": "MetricCard",
-                    "label": "全球法布施",
-                    "value": format!("{} 国 · {}", vm.global_sent_count, vm.global_data_sent_formatted),
+                    "label": "已验证法布施",
+                    "value": format_leaderboard_bytes(vm.profile.total_transfer_bytes),
                     "subtitle": format!("目标地区：{}", vm.region_summary)
                 },
                 {
@@ -2267,7 +2591,7 @@ pub fn export_ui_schema(vm: &ViewModelSnapshot, surface: &str) -> Value {
                 }
             ],
             "main_button": {
-                "text": "发起《心经》法布施",
+                "text": main_btn_label,
                 "color": "#D4AF37",
                 "text_color": "#0B0E14",
                 "is_visible": true,
@@ -2278,7 +2602,7 @@ pub fn export_ui_schema(vm: &ViewModelSnapshot, surface: &str) -> Value {
         }),
         _ => json!({
             "title": vm.strings.app_title,
-            "subtitle": "com.fabushi.global-dharma · 离线优先",
+            "subtitle": "com.fabushi.global-dharma",
             "theme": theme,
             "widgets": [
                 {
@@ -2292,15 +2616,15 @@ pub fn export_ui_schema(vm: &ViewModelSnapshot, surface: &str) -> Value {
                     "id": "sutra",
                     "kind": "Select",
                     "label": "法宝经典",
-                    "value": active_sutra,
+                    "value": active_sutra.as_deref().unwrap_or(""),
                     "options": ["心经", "金刚经", "法华经", "华严经", "楞严经", "圆觉经", "维摩诘经", "地藏经"]
                 },
                 {
                     "id": "chant_count",
                     "kind": "Counter",
                     "label": "禅室诵持遍数",
-                    "count": i64::from(vm.chant_count.max(1)),
-                    "min": 1,
+                    "count": i64::from(vm.chant_count),
+                    "min": 0,
                     "max": 10000
                 }
             ],
@@ -2362,16 +2686,18 @@ pub fn hydrate_storage_state_logic_only(
     };
     state.is_global_send_enabled = !state.country_list.is_empty();
     state.is_looping = snap.is_looping;
-    state.is_field_energy_mode = snap.is_field_energy_mode;
-    state.is_local_loopback_enabled = snap.is_local_loopback_enabled;
+    state.is_field_energy_mode = false;
+    state.is_local_loopback_enabled = false;
     state.chant_count = snap.chant_count;
     state.is_in_session = snap.is_in_session;
 
+    let authenticated = snap.profile.authenticated;
     let total_bytes = snap.profile.total_transfer_bytes;
     let total_count = snap.profile.total_transfer_count;
-    let active_transfer = snap.active_transfer;
+    let staged_transfer = snap.active_transfer;
 
     let effects = state.apply_http_effect_logic_only(HttpResponsePayload::Bootstrap {
+        authenticated,
         profile: snap.profile,
         locked_practice: snap.locked_practice,
         leaderboard: Vec::new(),
@@ -2379,8 +2705,10 @@ pub fn hydrate_storage_state_logic_only(
         practice_records: snap.practice_records,
         practice_stats: snap.practice_stats,
         unlocked_achievement_ids: snap.unlocked_achievement_ids,
-        online_global_sending_count: 1,
-        online_zen_room_count: 1,
+        online_global_sending_count: 0,
+        online_zen_room_count: 0,
+        nodes: Vec::new(),
+        payment_plans: Vec::new(),
     });
 
     if state.global_data_sent_bytes == 0 && total_bytes > 0 {
@@ -2390,24 +2718,11 @@ pub fn hydrate_storage_state_logic_only(
         state.global_sent_count = total_count;
     }
 
-    if let Some(active) = active_transfer {
-        if active.active {
-            state.is_transferring = true;
-            state.current_sending_scripture = active.content_title;
-            state.current_sending_country =
-                if active.target_countries.is_empty()
-                    || active.target_countries.iter().any(|c| c == "ALL")
-                {
-                    "全球".to_string()
-                } else {
-                    active
-                        .target_countries
-                        .first()
-                        .and_then(|c| country_name_zh_fast(c).map(ToString::to_string))
-                        .unwrap_or_else(|| active.target_countries.join(","))
-                };
-            state.is_looping = active.is_looping;
-            state.loop_count = if active.is_looping { 1 } else { 0 };
+    if let Some(staged) = staged_transfer {
+        if staged.status == "staged_for_upload" {
+            state.is_preparing_send = true;
+            state.is_transferring = false;
+            state.current_sending_scripture = staged.content_title;
         }
     }
 
@@ -2427,26 +2742,108 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dedicate_merit_supports_custom_sutra_loop_and_stop_dharma() {
+    fn sha256_hasher_matches_fips_180_4_vectors_and_streaming_chunks() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let big: Vec<u8> = (0..(1536 * 1024))
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let whole = sha256_hex(&big);
+        let mut streamed = Sha256Hasher::new();
+        for chunk in big.chunks(4099) {
+            streamed.update(chunk);
+        }
+        assert_eq!(streamed.finalize_hex(), whole);
+    }
+
+    #[test]
+    fn consecutive_days_computes_true_contiguous_calendar_day_streak() {
+        let make_rec = |id: i64, date: &str| PracticeRecordDto {
+            id,
+            sutra_name: "金刚经".to_string(),
+            sutra_source: "manual".to_string(),
+            duration_minutes: 15,
+            chant_count: 10,
+            record_date: date.to_string(),
+            local_time: "09:30".to_string(),
+            is_manual: true,
+            notes: None,
+            start_time: None,
+            end_time: None,
+            created_at: format!("{date}T09:30:00Z"),
+        };
+
+        // Non-contiguous gap between Dec 01 and Dec 06 -> total_days=3, consecutive_days=2
+        let gap_recs = vec![
+            make_rec(1, "2026-12-01"),
+            make_rec(2, "2026-12-06"),
+            make_rec(3, "2026-12-07"),
+        ];
+        let stats_gap = compute_practice_stats(&gap_recs, "2026-12-07");
+        assert_eq!(stats_gap.total_days, 3);
+        assert_eq!(stats_gap.consecutive_days, 2);
+
+        // Stale streak (latest record >1 day before today) -> consecutive_days=0
+        let stale_recs = vec![make_rec(1, "2026-12-01"), make_rec(2, "2026-12-02")];
+        let stats_stale = compute_practice_stats(&stale_recs, "2026-12-07");
+        assert_eq!(stats_stale.total_days, 2);
+        assert_eq!(stats_stale.consecutive_days, 0);
+
+        // Active through yesterday (Dec 05 + Dec 06 with today Dec 07) -> consecutive_days=2
+        let yest_recs = vec![make_rec(1, "2026-12-05"), make_rec(2, "2026-12-06")];
+        let stats_yest = compute_practice_stats(&yest_recs, "2026-12-07");
+        assert_eq!(stats_yest.consecutive_days, 2);
+
+        // Leap year boundary 2024-02-28 -> 2024-02-29 -> 2024-03-01 -> consecutive_days=3
+        let leap_recs = vec![
+            make_rec(1, "2024-02-28"),
+            make_rec(2, "2024-02-29"),
+            make_rec(3, "2024-03-01"),
+        ];
+        let stats_leap = compute_practice_stats(&leap_recs, "2024-03-01");
+        assert_eq!(stats_leap.consecutive_days, 3);
+    }
+
+    #[test]
+    fn dedicate_merit_stages_custom_sutra_without_fake_credit_and_supports_stop_dharma() {
         let mut st = FabushiClientState::new(10_000.0);
+        let text = "如是我闻。一时婆伽婆住王舍城灵鹫山中，共大比丘众六万二千人俱。";
         let res = invoke_tool(
             &mut st,
             ToolInvocationRequest {
                 tool: "dedicate_merit".to_string(),
                 args: json!({
                     "customTitle": "《僧伽吒经》",
-                    "customText": "如是我闻。一时婆伽婆住王舍城灵鹫山中，共大比丘众六万二千人俱。",
+                    "customText": text,
                     "targetCountry": "CN",
                     "looping": true
                 }),
             },
         )
-        .expect("custom sutra loop invoke");
-        assert_eq!(res["dispatched"], true);
+        .expect("custom sutra stage invoke");
+        assert_eq!(res["status"], "staged_for_upload");
+        assert_eq!(res["staged"], true);
+        assert_eq!(res["dispatched"], false);
+        assert_eq!(res["requires_network_upload"], true);
+        assert_eq!(res["verified_local_bytes"], text.len() as u64);
+        assert_eq!(res["transmitted_bytes"], 0);
+        assert_eq!(res["sha256"], sha256_hex(text.as_bytes()));
         assert_eq!(res["sutra"], "僧伽吒经");
-        assert_eq!(res["looping"], true);
-        assert!(st.is_transferring);
-        assert_eq!(st.current_sending_scripture, "僧伽吒经");
+        assert!(!st.is_transferring);
+        assert!(st.is_preparing_send);
+        assert_eq!(st.profile.total_transfer_bytes, 0);
+        assert_eq!(st.profile.total_transfer_count, 0);
 
         let stopped = invoke_tool(
             &mut st,
@@ -2458,19 +2855,24 @@ mod tests {
         .expect("stop_dharma");
         assert_eq!(stopped["stopped"], true);
         assert!(!st.is_transferring);
+        assert!(!st.is_preparing_send);
 
         let listed = list_flagship_tools_json();
         assert_eq!(listed["tools"].as_array().unwrap().len(), 5);
         let ui = export_ui_schema(&st.snapshot(), "main");
         assert!(!ui.to_string().contains("药师经"));
         assert!(ui.to_string().contains("维摩诘经"));
+
+        let fresh = FabushiClientState::new(10_000.0);
+        let inspector = export_ui_schema(&fresh.snapshot(), "context_inspector");
+        assert_eq!(inspector["main_button"]["text"], "发起全球法布施");
     }
 
     #[test]
     fn dedicate_merit_supports_fabushi_files_and_inline_files() {
         let mut st = FabushiClientState::new(20_000.0);
 
-        // 1. Host-injected `_fabushi_files` binary metadata-only PDF (preview_text must be None -> 本机文件)
+        // 1. Host-injected `_fabushi_files` binary metadata-only PDF -> staged with 0 verified_local_bytes & 0 fake credit
         let pdf_sha = "1111111111111111111111111111111111111111111111111111111111111111";
         let pdf_res = invoke_tool(
             &mut st,
@@ -2493,23 +2895,24 @@ mod tests {
             },
         )
         .expect("binary _fabushi_files invoke");
-        assert_eq!(pdf_res["dispatched"], true);
+        assert_eq!(pdf_res["status"], "staged_for_upload");
+        assert_eq!(pdf_res["dispatched"], false);
+        assert_eq!(pdf_res["verified_local_bytes"], 0);
+        assert_eq!(pdf_res["transmitted_bytes"], 0);
         assert_eq!(pdf_res["sutra"], "法华经注疏.pdf");
         assert_eq!(pdf_res["contentKind"], "本机文件");
         assert_eq!(pdf_res["fileName"], "法华经注疏.pdf");
         assert_eq!(pdf_res["fileMimeType"], "application/pdf");
         assert_eq!(pdf_res["fileSizeBytes"], 10_485_760u64);
         assert_eq!(pdf_res["fileSha256"], pdf_sha);
-        assert_eq!(pdf_res["bytesSize"], 10_485_760u64);
-        assert_eq!(pdf_res["looping"], true);
-        assert!(st.is_transferring);
-        assert_eq!(st.current_sending_scripture, "法华经注疏.pdf");
+        assert!(!st.is_transferring);
+        assert_eq!(st.profile.total_transfer_bytes, 0);
         assert_eq!(
             st.selected_content.as_ref().map(|c| c.kind.as_str()),
             Some("本机文件")
         );
 
-        // 2. Inline `fileName` + `fileText` UTF-8 text file
+        // 2. Inline `fileName` + `fileText` UTF-8 text file -> exact SHA-256 & verified_local_bytes
         let txt = "观自在菩萨，行深般若波罗蜜多时。";
         let txt_res = invoke_tool(
             &mut st,
@@ -2524,11 +2927,14 @@ mod tests {
             },
         )
         .expect("inline fileName + fileText invoke");
-        assert_eq!(txt_res["dispatched"], true);
+        assert_eq!(txt_res["status"], "staged_for_upload");
+        assert_eq!(txt_res["dispatched"], false);
+        assert_eq!(txt_res["verified_local_bytes"], txt.len() as u64);
+        assert_eq!(txt_res["sha256"], sha256_hex(txt.as_bytes()));
         assert_eq!(txt_res["file_name"], "心经摘录.txt");
         assert_eq!(txt_res["content_kind"], "本机文件");
         assert_eq!(txt_res["file_size_bytes"], txt.len() as u64);
-        assert_eq!(txt_res["looping"], false);
+        assert_eq!(st.profile.total_transfer_bytes, 0);
         assert!(st
             .selected_content
             .as_ref()
@@ -2536,7 +2942,7 @@ mod tests {
             .preview_text
             .contains("观自在菩萨"));
 
-        // 3. Inline `fileName` + `fileBase64` binary `.zip` -> preview suppressed (本机文件)
+        // 3. Inline `fileName` + `fileBase64` binary `.zip` -> preview suppressed & real SHA-256 computed
         let b64_res = invoke_tool(
             &mut st,
             ToolInvocationRequest {
@@ -2549,15 +2955,14 @@ mod tests {
             },
         )
         .expect("inline fileBase64 zip invoke");
-        assert_eq!(b64_res["dispatched"], true);
+        assert_eq!(b64_res["status"], "staged_for_upload");
+        assert_eq!(b64_res["verified_local_bytes"], 13);
+        assert_eq!(b64_res["sha256"], sha256_hex(b"Hello Dharma!"));
         assert_eq!(b64_res["fileSizeBytes"], 13);
         assert_eq!(b64_res["fileMimeType"], "application/zip");
-        assert_eq!(
-            st.selected_content.as_ref().map(|c| c.kind.as_str()),
-            Some("本机文件")
-        );
+        assert_eq!(st.profile.total_transfer_bytes, 0);
 
-        // 4. Inline `fileName` + `fileSizeBytes` metadata-only
+        // 4. Inline `fileName` + `fileSizeBytes` metadata-only -> verified_local_bytes == 0
         let sz_res = invoke_tool(
             &mut st,
             ToolInvocationRequest {
@@ -2569,31 +2974,44 @@ mod tests {
             },
         )
         .expect("inline fileSizeBytes invoke");
-        assert_eq!(sz_res["dispatched"], true);
+        assert_eq!(sz_res["status"], "staged_for_upload");
+        assert_eq!(sz_res["verified_local_bytes"], 0);
         assert_eq!(sz_res["fileSizeBytes"], 4_194_304u64);
         assert_eq!(sz_res["fileMimeType"], "audio/mpeg");
 
-        // 5. Invalid base64 & unresolved bare `filePath` return honest errors
-        let bad_b64 = invoke_tool(
+        // 5. Invalid base64, unresolved bare `filePath`, static R2 package, and empty args return honest errors
+        assert!(invoke_tool(
             &mut st,
             ToolInvocationRequest {
                 tool: "dedicate_merit".to_string(),
-                args: json!({
-                    "fileName": "bad.bin",
-                    "fileBase64": "@@invalid@@"
-                }),
+                args: json!({ "fileName": "bad.bin", "fileBase64": "@@invalid@@" }),
             },
-        );
-        assert!(bad_b64.is_err());
-
-        let raw_path = invoke_tool(
+        )
+        .is_err());
+        assert!(invoke_tool(
             &mut st,
             ToolInvocationRequest {
                 tool: "dedicate_merit".to_string(),
                 args: json!({ "filePath": "/etc/hosts" }),
             },
-        );
-        assert!(raw_path.is_err());
+        )
+        .is_err());
+        assert!(invoke_tool(
+            &mut st,
+            ToolInvocationRequest {
+                tool: "dedicate_merit".to_string(),
+                args: json!({ "dharmaPackage": "金刚经" }),
+            },
+        )
+        .is_err());
+        assert!(invoke_tool(
+            &mut st,
+            ToolInvocationRequest {
+                tool: "dedicate_merit".to_string(),
+                args: json!({}),
+            },
+        )
+        .is_err());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2612,14 +3030,14 @@ mod tests {
         let mut big_text = Vec::with_capacity(5 * 1024 * 1024);
         big_text.extend_from_slice(header.as_bytes());
         big_text.resize(5 * 1024 * 1024, b'A');
-        let text_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let text_sha = sha256_hex(&big_text);
         host.register_file(
             1,
             MockFileEntry {
                 file_name: "大藏经节选.txt".to_string(),
                 mime_type: "text/plain; charset=utf-8".to_string(),
                 size_bytes: big_text.len() as u64,
-                sha256: text_sha.to_string(),
+                sha256: text_sha.clone(),
                 text_preview: None,
                 bytes: big_text,
             },
@@ -2630,7 +3048,7 @@ mod tests {
             &mut st1,
             &json!({
                 "op": "ai_tool",
-                "tool": "dedicate_merit",
+                "tool": "dharma.start_broadcast",
                 "args": {
                     "_fabushi_files": [{
                         "handle_id": 1,
@@ -2649,11 +3067,18 @@ mod tests {
             .to_string(),
         );
         assert_eq!(inv1["ok"], true);
-        assert_eq!(inv1["result"]["dispatched"], true);
+        assert_eq!(inv1["result"]["status"], "staged_for_upload");
+        assert_eq!(inv1["result"]["dispatched"], false);
+        assert_eq!(inv1["result"]["requires_network_upload"], true);
         assert_eq!(inv1["result"]["streamingHandle"], true);
         assert_eq!(inv1["result"]["fileSizeBytes"], 5 * 1024 * 1024);
-        assert_eq!(inv1["result"]["bytesReadFromHandle"], 65_536);
-        assert_eq!(host.bytes_read_total(), 65_536);
+        assert_eq!(inv1["result"]["verified_local_bytes"], 5 * 1024 * 1024);
+        assert_eq!(inv1["result"]["transmitted_bytes"], 0);
+        assert_eq!(inv1["result"]["sha256"], text_sha);
+        assert_eq!(inv1["result"]["bytesReadFromHandle"], 5 * 1024 * 1024);
+        assert_eq!(host.bytes_read_total(), 5 * 1024 * 1024);
+        assert_eq!(st1.profile.total_transfer_bytes, 0);
+        assert_eq!(st1.profile.total_transfer_count, 0);
         assert!(st1
             .selected_content
             .as_ref()
@@ -2661,16 +3086,26 @@ mod tests {
             .preview_text
             .starts_with("如是我闻"));
 
-        // Verify local SQLite received state, and oversized (>4096B) state evicted sync!
+        // Verify local SQLite received staged manifest with zero fake credit, and oversized (>4096B) state evicted sync!
         let persisted_local = host
             .get_local(LOCAL_STATE_KEY)
             .expect("local state persisted");
         assert!(persisted_local.len() > SYNC_STORAGE_MAX_VALUE_BYTES);
         let persisted_json: Value = serde_json::from_str(&persisted_local).expect("valid json");
+        assert_eq!(persisted_json["active_transfer"]["status"], "staged_for_upload");
+        assert_eq!(persisted_json["active_transfer"]["active"], false);
+        assert_eq!(
+            persisted_json["active_transfer"]["verified_local_bytes"],
+            5 * 1024 * 1024
+        );
+        assert_eq!(persisted_json["active_transfer"]["transmitted_bytes"], 0);
+        assert_eq!(
+            persisted_json["active_transfer"]["requires_network_upload"],
+            true
+        );
         assert_eq!(
             persisted_json["active_transfer"]["credited_initial_round"],
-            true,
-            "headless dedicate_merit must mark credited_initial_round=true to prevent WebView double-counting"
+            false
         );
         assert!(
             host.get_sync(LOCAL_STATE_KEY).is_none(),
@@ -2681,7 +3116,7 @@ mod tests {
             .iter()
             .any(|(kind, _)| kind == "state_invalidated"));
 
-        // 2. Fresh instance (now_ms=0.0) receives now_ms via Contract #6 envelope and hydrates persisted active_transfer & totals.
+        // 2. Fresh instance receives now_ms via Contract #6 envelope and hydrates staged manifest HONESTLY (not transferring, 0 bytes credited).
         let mut st2 = FabushiClientState::new(0.0);
         let (_, summary_res) = dispatch_app_invoke(
             &mut st2,
@@ -2695,20 +3130,16 @@ mod tests {
         );
         assert_eq!(st2.now_ms, 1_796_550_001_000.0);
         assert_eq!(summary_res["ok"], true);
-        assert_eq!(summary_res["result"]["isTransferring"], true);
+        assert_eq!(summary_res["result"]["isTransferring"], false);
         assert_eq!(
-            summary_res["result"]["active_transfer"]["credited_initial_round"],
-            true
+            summary_res["result"]["active_transfer"]["status"],
+            "staged_for_upload"
         );
-        assert_eq!(summary_res["result"]["isLooping"], true);
         assert_eq!(summary_res["result"]["currentSendingScripture"], "大藏经节选.txt");
-        assert_eq!(
-            summary_res["result"]["total_transfer_bytes"],
-            5 * 1024 * 1024
-        );
+        assert_eq!(summary_res["result"]["total_transfer_bytes"], 0);
         assert_eq!(summary_res["result"]["countryList"][0], "JP");
 
-        // 3. Another fresh instance stops the active transfer and clears active_transfer.active.
+        // 3. Another fresh instance cancels the staged upload manifest cleanly.
         host.clear_events();
         let mut st3 = FabushiClientState::new(1_796_550_002_000.0);
         let (_, stop_res) = dispatch_app_invoke(
@@ -2728,18 +3159,20 @@ mod tests {
             &json!({ "op": "ai_tool", "tool": "fabushi_get_status", "args": {} }).to_string(),
         );
         assert_eq!(after_stop["result"]["isTransferring"], false);
-        assert_eq!(after_stop["result"]["total_transfer_bytes"], 5 * 1024 * 1024);
+        assert_eq!(after_stop["result"]["total_transfer_bytes"], 0);
 
-        // 4. Register a 6 MiB binary PDF handle and confirm probe read + zero preview.
+        // 4. Register a 6 MiB binary PDF handle and confirm FULL 6 MiB streaming + real SHA-256 + zero preview.
         let mut big_pdf = vec![0u8; 6 * 1024 * 1024];
         big_pdf[..5].copy_from_slice(b"%PDF-");
+        big_pdf[6 * 1024 * 1024 - 4..].copy_from_slice(b"EOF\n");
+        let pdf_sha = sha256_hex(&big_pdf);
         host.register_file(
             2,
             MockFileEntry {
                 file_name: "金刚经古本.pdf".to_string(),
                 mime_type: "application/pdf".to_string(),
                 size_bytes: big_pdf.len() as u64,
-                sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                sha256: pdf_sha.clone(),
                 text_preview: None,
                 bytes: big_pdf,
             },
@@ -2758,12 +3191,101 @@ mod tests {
             .to_string(),
         );
         assert_eq!(pdf_inv["ok"], true);
+        assert_eq!(pdf_inv["result"]["status"], "staged_for_upload");
         assert_eq!(pdf_inv["result"]["fileSizeBytes"], 6 * 1024 * 1024);
-        assert_eq!(pdf_inv["result"]["bytesReadFromHandle"], 4096);
+        assert_eq!(pdf_inv["result"]["verified_local_bytes"], 6 * 1024 * 1024);
+        assert_eq!(pdf_inv["result"]["bytesReadFromHandle"], 6 * 1024 * 1024);
+        assert_eq!(pdf_inv["result"]["sha256"], pdf_sha);
+        assert_eq!(pdf_inv["result"]["transmitted_bytes"], 0);
+        assert_eq!(st5.profile.total_transfer_bytes, 0);
         assert_eq!(
             st5.selected_content.as_ref().map(|c| c.kind.as_str()),
             Some("本机文件")
         );
+
+        // 5. Tampered declared SHA-256 on host handle MUST fail closed.
+        host.register_file(
+            3,
+            MockFileEntry {
+                file_name: "tampered.bin".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                size_bytes: 16,
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+                    .to_string(),
+                text_preview: None,
+                bytes: b"0123456789abcdef".to_vec(),
+            },
+        );
+        let mut st6 = FabushiClientState::new(1_796_550_005_000.0);
+        let (ok_tamper, tamper_inv) = dispatch_app_invoke(
+            &mut st6,
+            &json!({
+                "op": "ai_tool",
+                "tool": "dedicate_merit",
+                "args": { "_fabushi_files": [{ "handle_id": 3 }] }
+            })
+            .to_string(),
+        );
+        assert!(!ok_tamper);
+        assert!(tamper_inv["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("SHA-256"));
+
+        // 6. Large (>1 MiB) host handle with missing or malformed SHA-256 MUST fail closed.
+        host.register_file(
+            4,
+            MockFileEntry {
+                file_name: "large_no_sha.bin".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                size_bytes: 2 * 1024 * 1024,
+                sha256: String::new(),
+                text_preview: None,
+                bytes: vec![0x5Au8; 2 * 1024 * 1024],
+            },
+        );
+        let mut st7 = FabushiClientState::new(1_796_550_006_000.0);
+        let (ok_missing_sha, missing_inv) = dispatch_app_invoke(
+            &mut st7,
+            &json!({
+                "op": "ai_tool",
+                "tool": "dedicate_merit",
+                "args": { "_fabushi_files": [{ "handle_id": 4 }] }
+            })
+            .to_string(),
+        );
+        assert!(!ok_missing_sha);
+        assert!(missing_inv["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("SHA-256"));
+
+        host.register_file(
+            5,
+            MockFileEntry {
+                file_name: "large_bad_sha.bin".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                size_bytes: 2 * 1024 * 1024,
+                sha256: "not-a-valid-hex-digest".to_string(),
+                text_preview: None,
+                bytes: vec![0xA5u8; 2 * 1024 * 1024],
+            },
+        );
+        let mut st8 = FabushiClientState::new(1_796_550_007_000.0);
+        let (ok_bad_sha, bad_inv) = dispatch_app_invoke(
+            &mut st8,
+            &json!({
+                "op": "ai_tool",
+                "tool": "dedicate_merit",
+                "args": { "_fabushi_files": [{ "handle_id": 5 }] }
+            })
+            .to_string(),
+        );
+        assert!(!ok_bad_sha);
+        assert!(bad_inv["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("SHA-256"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2793,6 +3315,8 @@ mod tests {
             &json!({ "op": "ai_tool", "tool": "get_offering_summary", "args": {} }).to_string(),
         );
         assert_eq!(res["result"]["countryList"][0], "JP");
+        assert_eq!(st.online_global_sending_count, 0);
+        assert_eq!(st.online_zen_room_count, 0);
 
         // Tie-break on equal updated_at_ms must favor local.
         let tied_sync = json!({
@@ -2816,8 +3340,8 @@ mod tests {
         use crate::fabushi_host_ffi::MockHostGuard;
 
         let host = MockHostGuard::new();
-        // 2026-12-07T00:00:00Z = 1796601600000 ms (+8h Beijing = 2026-12-07 08:00)
-        let now_ms = 1_796_601_600_000.0;
+        // 2026-12-07T01:25:00Z = 1796606700000 ms (+8h Beijing = 2026-12-07 09:25)
+        let now_ms = 1_796_606_700_000.0;
         let mut st = FabushiClientState::new(now_ms);
         st.tz_offset_minutes = 480;
 
@@ -2857,25 +3381,39 @@ mod tests {
         assert_eq!(read_ui["requiresUi"], true);
         assert_eq!(read_ui["code"], "REQUIRES_UI");
 
-        // 3. fabushi_record_practice uses real derived date (not hardcoded 2026-12-06) & persists
+        // 3. fabushi_record_practice derives real local date & time (09:25, zero hardcoded 08:00) & persists
         let (_, rec_res) = dispatch_app_invoke(
             &mut st,
             &json!({
                 "op": "ai_tool",
                 "tool": "fabushi_record_practice",
-                "args": { "sutra": "心经", "chant_count": 108, "duration_minutes": 20 }
+                "args": { "sutra": "金刚经", "chant_count": 108, "duration_minutes": 20 }
             })
             .to_string(),
         );
         assert_eq!(rec_res["ok"], true);
         assert_eq!(rec_res["result"]["recorded"], true);
         assert_eq!(rec_res["result"]["record"]["record_date"], "2026-12-07");
-        assert_eq!(rec_res["result"]["record"]["local_time"], "08:00");
+        assert_eq!(rec_res["result"]["record"]["local_time"], "09:25");
         assert_eq!(rec_res["result"]["practice_stats"]["total_count"], 108);
+        assert_eq!(rec_res["result"]["practice_stats"]["consecutive_days"], 1);
         assert_eq!(rec_res["result"]["summary"]["total_practice_chants"], 108);
         assert!(host.get_sync(LOCAL_STATE_KEY).is_some(), "small state mirrors to sync");
 
-        // 4. open_zen_room: headless with chantIncrement > 0, REQUIRES_UI when startSession=true & chantIncrement=0
+        // Fail-closed when neither now_ms nor record_date is available
+        let mut st_no_clock = FabushiClientState::new(0.0);
+        let (ok_no_clock, _) = dispatch_app_invoke(
+            &mut st_no_clock,
+            &json!({
+                "op": "ai_tool",
+                "tool": "fabushi_record_practice",
+                "args": { "sutra": "金刚经", "chant_count": 10 }
+            })
+            .to_string(),
+        );
+        assert!(!ok_no_clock);
+
+        // 4. open_zen_room: headless with explicit sutra & chantIncrement > 0, REQUIRES_UI when startSession=true & chantIncrement=0
         let (_, zen_headless) = dispatch_app_invoke(
             &mut st,
             &json!({

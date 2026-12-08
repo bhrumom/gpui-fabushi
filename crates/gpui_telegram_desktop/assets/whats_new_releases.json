@@ -1,5 +1,60 @@
 [
   {
+    "version": "2.21.0",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.21.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面升级旗舰小程序「全球法布施 / 禅房」至 `v1.5.0`，上线真实大文件分块流式传输协议（`POST /api/v1/fabushi-miniapp/broadcast/sessions` -> `PUT .../chunks/{idx}` -> `POST .../commit`）：采用 `File.slice()` 512 KiB 真流式分块读取与 `O(1)` 内存增量 SHA-256 校验（含非安全源 `fabushi-app://` 纯 JS SHA-256 回退），完整传输 47 MB+ 音视频等本机文件并严格依据服务端真实回执展示已传字节、实时速率、SHA-256 校验与真实送达节点。",
+            "完整接入 Fabushi 官方登录（ES256 `auth.getInitData` + PKCE `S256` `auth.login` + `auth.requestScope`）与双轨支付体系（`payments.requestPayment` 支持 Stars ⭐、支付宝、微信支付与 Stripe）：服务端内置官方商户（`mch_fabushi_official`）与凭据自动初始化，进程内直接挂载 `/api/v1/fabushi-miniapp/*` 至主服务端（`https://connect.ombhrum.com`），并在原生支付弹窗内新增法币订单自动轮询结算。",
+            "桌面端 `.fapp` 宿主新增动态 `connect-src` CSP 源注入与 `host.getContext` 暴露当前已连接 Fabushi 服务器地址（`serverBaseUrl`），并支持既有 `v1.4.0` 离线旗舰包通过 SemVer 比较无缝自动升级至 `v1.5.0`。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "彻底消除全球法布施小程序与服务端全部假状态：移除 `文件大小 / 250` 切片与 `1.6s` 定时器假传输、移除假本地转经轮/场能与静态 800 MB R2 假字节计入、移除默认假游客（`user_no: 10001`）与 `user_id == 1` 自动管理员后门、移除无支付验证的直接开通 VIP 通道（`POST /membership` 返回 `403`）、移除 8 位假种子排行榜用户与在线人数 `.max(1)` 夹持、移除无 LLM 时的假关键词 AI 回复，并修复无头 WASM 5 MiB+ 流式大文件燃料耗尽问题。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "将 `.fapp` 宿主 `chat.sendCard` / `chat.sendData` 及原生底部按钮从纯 Toast 假实现接入真实聊天发送管线，修复服务端生产路径 WeChat/Stripe 合成假支付链接回退（未配置时严格 fail-closed `503`），并加固支付幂等键按买家 `openid` 隔离防重复发权、中继节点 DNS 重绑定 SSRF 防护与 `initData` 过期校验。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Upgraded the flagship Global Fabushi MiniApp (`com.fabushi.global-dharma`) to `v1.5.0` with real chunked streaming broadcast (`POST /api/v1/fabushi-miniapp/broadcast/sessions` -> `PUT .../chunks/{idx}` -> `POST .../commit`): streams 47 MB+ local media files in 512 KiB `File.slice()` chunks with O(1)-RAM incremental SHA-256 verification (including pure-JS SHA-256 fallback under `fabushi-app://`) and reports strictly server-verified bytes, live throughput, SHA-256 digests, and real delivered nodes.",
+            "Integrated real Fabushi Login (ES256 `auth.getInitData`, PKCE `S256` `auth.login`, `auth.requestScope`) and Dual-Rail Payments (`payments.requestPayment` across Stars, Alipay, WeChat Pay, and Stripe): idempotently seeds official flagship merchant (`mch_fabushi_official`) and app credentials, mounts `/api/v1/fabushi-miniapp/*` directly in-process on `gpui_telegram_server` (`https://connect.ombhrum.com`), and adds bounded auto-polling for fiat settlement in the native Desktop payment sheet.",
+            "Exposed the connected Fabushi server URL (`serverBaseUrl`) via `host.getContext` with dynamic strict-CSP `connect-src` allowlisting, and added SemVer auto-upgrade so existing `v1.4.0` flagship `.fapp` installs seamlessly upgrade to `v1.5.0`."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Eliminated all fake states across the Global Fabushi MiniApp and backend: removed the `size / 250` + 1.6s timer broadcast simulation, fabricated local loopback/field-energy and static 800 MB R2 byte credits, fake guest profile (`user_no: 10001`) and `user_id == 1` auto-admin backdoor, unverified free-VIP activation (`POST /membership` now fails closed with `403`), 8 synthetic leaderboard seed users, `.max(1)` online clamps, and canned AI fallback replies; fixed headless WASM `wasmi` fuel exhaustion when streaming 5 MiB+ files."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Wired `.fapp` `chat.sendCard` / `chat.sendData` and native chrome buttons to the real chat dispatch pipeline instead of toast-only stubs, removed synthetic WeChat/Stripe checkout URL fallbacks in production (fail-closed `503`), and hardened payment idempotency-key replay isolation by buyer `openid`, relay DNS-rebinding SSRF protection, and `initData` freshness checks."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.20.0",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.20.0",

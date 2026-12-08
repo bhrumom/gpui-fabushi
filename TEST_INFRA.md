@@ -3760,3 +3760,36 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict; 208 files scanned, max `799` LOC, `opencode_ops/browser_policy.rs` `402` LOC, H5 CLI isolation verified).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 1,897 symbols, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).
+
+
+---
+
+### 2026-12-08 — Fabushi v2.21.0: Global Fabushi MiniApp v1.5.0 Real Chunked Streaming Broadcast, Zero Fake States, Fabushi Login & Dual-Rail Payments (Append-Only)
+
+- **Scope & Architectural Delivery (rebased cleanly atop `v2.20.0` `345fa520`, preserving 100% of CUA 2.0 `v2.19.0`, online MiniApp/macOS fixes `v2.19.1`, and Fabushi Browser v2 `v2.20.0`)**:
+  1. **Real Chunked Streaming Broadcast & Zero Fake States (`crates/fabushi_miniapp/src/{platform_bridge.rs, web_server.rs, storage.rs, state.rs, countries.rs, sutras.rs, flagship_fapp.rs}`, `crates/fabushi_miniapp/fapp/{manifest.json, skills/SKILL.md, ui/message_card.json, ui/context_inspector.json}`, `crates/fabushi_miniapp_wasm/{Cargo.toml, host_shell.html, src/{lib.rs, bridge_v1.rs, effects.rs}}`)**:
+     - Replaced `size / 250` + `1.6s` timer simulation and file-picker discard with real 512 KiB `File.slice()` streaming (`POST /api/v1/fabushi-miniapp/broadcast/sessions` -> `PUT .../chunks/{idx}` with `X-Chunk-Sha256` -> `POST .../commit` -> `DELETE .../sessions/{id}`) using O(1)-RAM incremental `sha2::Sha256` verification (plus pure-JS `createSha256Stream()` fallback when `crypto.subtle` is absent under `fabushi-app://`).
+     - Eliminated all fake states across client, WASM, and server: deleted 8 synthetic `SEED_PRACTITIONERS` leaderboard rows (with startup purge), removed fake guest profile (`user_no: 10001`), removed `user_id == 1` auto-admin VIP backdoor, disabled unverified free-VIP `POST /membership` (`403`) & legacy blind `/transfer` (`410`), removed `.max(1)` online clamps, removed fake 350ms/850ms loopback/field-energy & 800 MB static R2 byte fabrication, removed canned AI fallback replies (`503 ai_unavailable`), fixed true contiguous calendar-day streak & real local clock timestamps, and fixed `wasmi` 50M fuel exhaustion on 5 MiB+ headless streaming host handles.
+     - Rebuilt `crates/fabushi_miniapp/assets/fabushi_miniapp.wasm` (`1,339,381` bytes, 26 exports + 6 HTML tokens verified) and synced `crates/fabushi_miniapp/assets/hosted_bundle.html` via `scripts/build_fabushi_miniapp_wasm.py`.
+  2. **Real Fabushi Login, Dual-Rail Payments & Authoritative In-Process Server Mount (`crates/gpui_telegram_server/src/{routes/{fabushi_miniapp_mount.rs, miniapp_auth.rs, miniapp_payments.rs, mod.rs}, db/miniapp_auth_payments_store.rs, server.rs}`)**:
+     - Idempotently seeded official first-party flagship merchant (`mch_fabushi_official`) and credentials for `com.fabushi.global-dharma`.
+     - Mounted `/api/v1/fabushi-miniapp/*` authoritatively in-process on `gpui_telegram_server` (`https://connect.ombhrum.com`) via `ServerFabushiPlatformBridge` (preserving `fabushi_miniapp_proxy` hosted-HTML helpers & `/.well-known/fabushi-miniapp.json`) verifying ES256 `init_data`, PKCE `S256` `code2session`, and legacy HMAC `initData` (with `auth_date` freshness), plus real order creation/verification against `miniapp_auth_payments_store` with buyer-scoped idempotency keys (`INSERT OR IGNORE`, `409 Conflict` on cross-buyer replay) and fail-closed buyer `openid` checks.
+     - Hardened relay nodes against DNS-rebinding & redirect SSRF (`tokio::net::lookup_host` + `browser_policy::is_public_ip` + `reqwest::ClientBuilder::resolve` + `redirect::Policy::none()`), and removed synthetic WeChat/Stripe checkout URL fallbacks in production (strict fail-closed `503`).
+  3. **Desktop `.fapp` Host Bridge & SemVer Auto-Upgrade (`crates/fabushi_harness/src/apps/{installer.rs, installer_assets.rs, mod.rs, runtime.rs, runtime_handlers.rs, tests.rs}`, `crates/gpui_telegram_desktop/src/{components/bots/{fapp_host.rs, fapp_host_tests.rs}, views/app_shell/shell_fapp_host.rs}`)**:
+     - Exposed `serverBaseUrl` in `host.getContext` and dynamic strict-CSP `connect-src` allowlisting (`build_strict_csp_with_extra_connect_origins`), upgraded `ensure_flagship_installed` to SemVer comparison (`1.4.0` -> `1.5.0` auto-upgrade without downgrading newer installs), replaced toast-only `chat.sendCard` / `chat.sendData` stubs with real chat dispatch, and added bounded fiat settlement auto-polling in the native Desktop payment sheet.
+- **Automated Verification Results (`v2.21.0` cleanly rebased atop `345fa520`, 161 / 161 PASS, `0` failures)**:
+  - `python3 scripts/build_fabushi_miniapp_wasm.py`: **PASS** (`1,339,381` bytes, 26 exports + 6 HTML tokens verified).
+  - `fabushi_miniapp_wasm`: **14 / 14 PASS**.
+  - `fabushi_miniapp --features server`: **31 / 31 PASS** (30 lib + 1 `publish_fabushi_miniapp`).
+  - `fabushi_harness --lib apps::`: **35 / 35 PASS**.
+  - `gpui_telegram_server`: `--lib fabushi_miniapp_proxy` (**4 / 4 PASS**) + `fabushi_miniapp_mount_e2e_tests` (**1 / 1 PASS**) + `miniapp_auth_payments_server_tests` (**10 / 10 PASS**) + `miniapp_famap_server_tests` (**11 / 11 PASS**).
+  - `gpui_telegram_agent --test miniapp_famap_tests`: **15 / 15 PASS**.
+  - `gpui_telegram_cli --test fapp_cli_tests`: **8 / 8 PASS**.
+  - `gpui_telegram_desktop --lib fapp_host`: **31 / 31 PASS** + `cargo check -p gpui_telegram_desktop --all-targets`: **PASS**.
+  - `e2e_suite --test fabushi_external_miniapp_e2e`: **1 / 1 PASS**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.21.0` across `Cargo.toml`, `Cargo.lock`, `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`2.21.0` at index `0`, `2.20.0` preserved at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS**.
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS**.
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-dist Gate 6.7 violations).

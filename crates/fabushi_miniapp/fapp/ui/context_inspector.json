@@ -20,22 +20,22 @@
       "id": "today_chants",
       "kind": "MetricCard",
       "label": "今日诵持",
-      "value": "0 遍",
-      "subtitle": "禅室累计共修"
+      "value": "待加载",
+      "subtitle": "登录后同步禅室共修统计"
     },
     {
       "id": "global_sent",
       "kind": "MetricCard",
-      "label": "全球布施",
-      "value": "0 国 · 0 B",
-      "subtitle": "累计触达节点与传经量"
+      "label": "已校验法布施",
+      "value": "待加载",
+      "subtitle": "仅计入服务端真实校验传输量"
     },
     {
       "id": "streak_days",
       "kind": "MetricCard",
       "label": "连续精进",
-      "value": "0 天",
-      "subtitle": "一门深入连续修行天数"
+      "value": "待加载",
+      "subtitle": "按连续自然日统计"
     },
     {
       "id": "quick_dharma",

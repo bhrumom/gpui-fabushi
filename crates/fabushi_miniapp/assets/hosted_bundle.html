@@ -44,6 +44,14 @@
     #toast{position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:20;background:rgba(20,24,36,.95);border:1px solid var(--gold);color:#fff;padding:9px 16px;border-radius:999px;font-size:12.5px;font-weight:600;display:none;max-width:90%;text-align:center}
     .ach-pop{position:fixed;top:54px;left:50%;transform:translateX(-50%);z-index:19;padding:12px 18px;border-radius:16px;background:linear-gradient(135deg,#2A1E08,#141722);border:1px solid var(--gold);color:#fff;display:flex;align-items:center;gap:10px}
     .mode-badge{font-size:10px;padding:3px 8px;border-radius:999px;border:1px solid rgba(255,215,0,.35);color:var(--gold);background:rgba(11,14,20,.65)}
+    .pill-ok{border-color:rgba(74,222,128,.45);color:#BBF7D0}
+    .pill-warn{border-color:rgba(251,191,36,.5);color:#FDE68A}
+    .pill-err{border-color:rgba(248,113,113,.5);color:#FECACA}
+    .avatar-img{width:54px;height:54px;border-radius:50%;object-fit:cover;border:1px solid var(--border);flex-shrink:0}
+    .rail-btn{border:1px solid var(--border);background:rgba(255,255,255,.06);color:var(--text);padding:6px 11px;border-radius:999px;font-size:12px;font-weight:600;cursor:pointer}
+    .rail-btn.on{background:rgba(212,175,55,.22);border-color:var(--gold);color:var(--gold)}
+    .receipt-card{padding:10px 14px;border-radius:14px;background:rgba(16,42,30,.9);border:1px solid rgba(74,222,128,.45);color:#DCFCE7;font-size:12px;line-height:1.45}
+    .err-card{padding:10px 14px;border-radius:14px;background:rgba(58,18,22,.9);border:1px solid rgba(248,113,113,.45);color:#FEE2E2;font-size:12px;line-height:1.45}
   </style>
 </head>
 <body>
@@ -56,13 +64,15 @@
   const APP_ID = 'com.fabushi.global-dharma';
   const HOST_PROTOCOL = 'fabushi.host.v1';
   const LOCAL_STATE_KEY = 'fabushi:global-dharma:state:v1';
+  const AUTH_SESSION_KEY = 'fabushi:global-dharma:auth_session:v1';
 
-  const isOfflineFappMode = () =>
+  // Packaging detector ONLY for resolving local `.fapp` bundle assets (WASM/images),
+  // NEVER used to block real network requests or fabricate offline success.
+  const isPackagedFappBundle = () =>
     window.location.protocol === 'fabushi-app:' ||
     window.location.protocol === 'blob:' ||
     window.location.protocol === 'data:' ||
     window.location.protocol === 'file:' ||
-    !!window.__FABUSHI_OFFLINE_MODE__ ||
     !!window.__FABUSHI_APP_ASSETS__ ||
     typeof window.__FABUSHI_ASSET_URL__ === 'function';
 
@@ -76,6 +86,7 @@
   };
   function syncWebMcpAfterExternalSdkLoad() {
     tgInit();
+    bindTelegramChromeEvents();
     try {
       if (typeof registerFabushiWebMcpTools === 'function') {
         registerFabushiWebMcpTools();
@@ -93,7 +104,7 @@
     } catch (_) {}
   }
   // Dynamically load Telegram WebApp shim ONLY in online hosted mode when not already injected
-  if (!isOfflineFappMode() && !(window.Telegram && window.Telegram.WebApp)) {
+  if (!isPackagedFappBundle() && !(window.Telegram && window.Telegram.WebApp)) {
     const s = document.createElement('script');
     s.src = '/js/telegram-web-app.js';
     s.async = false;
@@ -110,12 +121,159 @@
   };
   let lastInitData = getInitData();
 
-  // --- Canonical `fabushi.host.v1` JSON-RPC Bridge Client ---
+  // --- Date / Local Time / True Contiguous Streak Helpers ---
+  function pad2(n) { return String(Math.floor(Math.abs(Number(n) || 0))).padStart(2, '0'); }
+  function formatLocalYMD(date = new Date()) {
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  }
+  function formatLocalHHMM(date = new Date()) {
+    return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  }
+  function parseYmdToDayNum(ymd) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || '').trim());
+    if (!m) return null;
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+    const dt = Date.UTC(y, mo - 1, d);
+    const check = new Date(dt);
+    if (check.getUTCFullYear() !== y || check.getUTCMonth() + 1 !== mo || check.getUTCDate() !== d) return null;
+    return Math.floor(dt / 86400000);
+  }
+  function computeContiguousStreak(dayStrings, todayYmd) {
+    const dayNums = new Set();
+    for (const s of dayStrings) {
+      const n = parseYmdToDayNum(s);
+      if (n !== null) dayNums.add(n);
+    }
+    if (dayNums.size === 0) return 0;
+    const todayNum = parseYmdToDayNum(todayYmd);
+    let cursor = null;
+    if (todayNum !== null) {
+      if (dayNums.has(todayNum)) cursor = todayNum;
+      else if (dayNums.has(todayNum - 1)) cursor = todayNum - 1;
+      else return 0;
+    } else {
+      cursor = Math.max(...Array.from(dayNums));
+    }
+    let streak = 0;
+    while (dayNums.has(cursor)) {
+      streak += 1;
+      cursor -= 1;
+    }
+    return streak;
+  }
+
+  // --- O(1)-RAM Pure-JS Incremental FIPS 180-4 SHA-256 Streamer (for 47MB+ uploads) ---
+  const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  function createSha256Stream() {
+    const H = new Uint32Array([
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]);
+    const W = new Uint32Array(64);
+    const buf = new Uint8Array(64);
+    let bufLen = 0;
+    let totalBytes = 0;
+    const compress = (block, off) => {
+      for (let i = 0; i < 16; i++) {
+        const j = off + i * 4;
+        W[i] = ((block[j] << 24) | (block[j + 1] << 16) | (block[j + 2] << 8) | block[j + 3]) >>> 0;
+      }
+      for (let i = 16; i < 64; i++) {
+        const s0 = ((W[i - 15] >>> 7) | (W[i - 15] << 25)) ^ ((W[i - 15] >>> 18) | (W[i - 15] << 14)) ^ (W[i - 15] >>> 3);
+        const s1 = ((W[i - 2] >>> 17) | (W[i - 2] << 15)) ^ ((W[i - 2] >>> 19) | (W[i - 2] << 13)) ^ (W[i - 2] >>> 10);
+        W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
+      }
+      let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], hh = H[7];
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ ((~e) & g);
+        const t1 = (hh + S1 + ch + SHA256_K[i] + W[i]) >>> 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        hh = g; g = f; f = e; e = (d + t1) >>> 0;
+        d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+      H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + hh) >>> 0;
+    };
+    return {
+      update(u8) {
+        if (!u8 || !u8.byteLength) return;
+        let off = 0, len = u8.byteLength;
+        totalBytes += len;
+        if (bufLen > 0) {
+          const take = Math.min(64 - bufLen, len);
+          buf.set(u8.subarray(0, take), bufLen);
+          bufLen += take;
+          off += take;
+          if (bufLen === 64) { compress(buf, 0); bufLen = 0; }
+        }
+        while (off + 64 <= len) {
+          compress(u8, off);
+          off += 64;
+        }
+        if (off < len) {
+          buf.set(u8.subarray(off), 0);
+          bufLen = len - off;
+        }
+      },
+      hex() {
+        const bitHi = Math.floor((totalBytes * 8) / 0x100000000) >>> 0;
+        const bitLo = ((totalBytes * 8) >>> 0);
+        const padLen = ((bufLen < 56) ? (56 - bufLen) : (120 - bufLen)) + 8;
+        const tail = new Uint8Array(padLen);
+        tail[0] = 0x80;
+        tail[padLen - 8] = (bitHi >>> 24) & 0xff;
+        tail[padLen - 7] = (bitHi >>> 16) & 0xff;
+        tail[padLen - 6] = (bitHi >>> 8) & 0xff;
+        tail[padLen - 5] = bitHi & 0xff;
+        tail[padLen - 4] = (bitLo >>> 24) & 0xff;
+        tail[padLen - 3] = (bitLo >>> 16) & 0xff;
+        tail[padLen - 2] = (bitLo >>> 8) & 0xff;
+        tail[padLen - 1] = bitLo & 0xff;
+        let off = 0;
+        if (bufLen > 0) {
+          const take = Math.min(64 - bufLen, tail.length);
+          buf.set(tail.subarray(0, take), bufLen);
+          bufLen += take;
+          off += take;
+          if (bufLen === 64) { compress(buf, 0); bufLen = 0; }
+        }
+        while (off + 64 <= tail.length) {
+          compress(tail, off);
+          off += 64;
+        }
+        let out = '';
+        for (let i = 0; i < 8; i++) out += H[i].toString(16).padStart(8, '0');
+        return out;
+      },
+    };
+  }
+
+  // --- Canonical `fabushi.host.v1` JSON-RPC Bridge Client (with per-method timeouts) ---
+  function defaultHostRpcTimeoutMs(method) {
+    if (method === 'payments.requestPayment' || method === 'payments.requestSubscription') return 300_000;
+    if (method === 'auth.login' || method === 'auth.requestScope') return 120_000;
+    return 10_000;
+  }
+
   function createFabushiHostBridge() {
     let seq = 1;
     const pending = new Map();
     const listeners = new Map();
     let capabilities = null;
+    let hostContext = null;
     let bridgeAvailable = false;
 
     const hasNativeTransport = () =>
@@ -141,7 +299,7 @@
         clearTimeout(entry.timer);
         bridgeAvailable = true;
         if (msg.ok) entry.resolve(msg.result);
-        else entry.reject(Object.assign(new Error(msg.error?.message || 'Host RPC error'), { code: msg.error?.code, kind: msg.error?.kind }));
+        else entry.reject(Object.assign(new Error(msg.error?.message || 'Host RPC error'), { code: msg.error?.code, kind: msg.error?.kind, details: msg.error?.details }));
       } else if (msg.event) {
         bridgeAvailable = true;
         emitEvent(msg.event, msg.payload || {});
@@ -159,7 +317,10 @@
       handleInboundMessage(payload);
     };
 
-    const call = (method, params = {}, timeoutMs = 1500) => {
+    const call = (method, params = {}, timeoutMs) => {
+      const effectiveTimeout = (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0)
+        ? timeoutMs
+        : defaultHostRpcTimeoutMs(method);
       const id = `req_${Date.now()}_${seq++}`;
       const req = { protocol: HOST_PROTOCOL, id, appId: APP_ID, method, params };
       if (typeof window.__FABUSHI_WEBMCP_OBSERVE_HOST_RPC__ === 'function') {
@@ -169,7 +330,7 @@
         return Promise.resolve(window.__FABUSHI_HOST_BRIDGE__(req)).then(resp => {
           bridgeAvailable = true;
           if (resp && resp.ok) return resp.result;
-          throw Object.assign(new Error(resp?.error?.message || 'Host RPC error'), { code: resp?.error?.code, kind: resp?.error?.kind });
+          throw Object.assign(new Error(resp?.error?.message || 'Host RPC error'), { code: resp?.error?.code, kind: resp?.error?.kind, details: resp?.error?.details });
         });
       }
       if (!hasNativeTransport()) {
@@ -179,7 +340,7 @@
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(Object.assign(new Error(`Host RPC timeout: ${method}`), { code: -32008, kind: 'TIMEOUT' }));
-        }, timeoutMs);
+        }, effectiveTimeout);
         pending.set(id, { resolve, reject, timer });
         try {
           if (window.webkit?.messageHandlers?.fabushiHost) {
@@ -199,17 +360,24 @@
 
     const negotiate = async () => {
       try {
-        capabilities = await call('host.getCapabilities', {}, 600);
+        capabilities = await call('host.getCapabilities', {}, 3000);
         bridgeAvailable = true;
       } catch (_) {
         capabilities = {
           protocol: HOST_PROTOCOL,
-          platform: isOfflineFappMode() ? 'offline' : 'web',
+          platform: isPackagedFappBundle() ? 'desktop' : 'web',
           grantedCapabilities: [],
           granted: [],
-          offlineMode: isOfflineFappMode() || !navigator.onLine,
-          offline: isOfflineFappMode() || !navigator.onLine,
+          offlineMode: !navigator.onLine,
+          offline: !navigator.onLine,
         };
+      }
+      if (bridgeAvailable) {
+        try {
+          hostContext = await call('host.getContext', {}, 3000);
+        } catch (_) {
+          hostContext = null;
+        }
       }
       return capabilities;
     };
@@ -228,12 +396,21 @@
       listeners.get(event).add(fn);
     };
 
-    return { call, negotiate, hasCap, on, isAvailable: () => bridgeAvailable, getCapabilities: () => capabilities, handleInboundMessage };
+    return {
+      call,
+      negotiate,
+      hasCap,
+      on,
+      isAvailable: () => bridgeAvailable,
+      getCapabilities: () => capabilities,
+      getContext: () => hostContext,
+      handleInboundMessage,
+    };
   }
 
   const hostBridge = createFabushiHostBridge();
 
-  // --- Asset URL Resolver (offline .fapp + Extension Blob + online server) ---
+  // --- Asset URL Resolver (packaged .fapp + Extension Blob + online server) ---
   function resolveAssetUrl(relPath, onlineUrl) {
     if (typeof window.__FABUSHI_ASSET_URL__ === 'function') {
       const resolved = window.__FABUSHI_ASSET_URL__(relPath);
@@ -250,7 +427,1221 @@
     return onlineUrl;
   }
 
-  // --- Local-First Storage (`storage.local` authoritative 64 KiB + `storage.sync` <=4 KiB mirror -> `localStorage`) ---
+  // --- Real Server Discovery, Auth Session, Dual-Rail Payments, & 47MB+ Chunked Streaming ---
+  let apiBaseUrl = '';
+  let serverHostLabel = '';
+  let serverReachable = false;
+  let activeNodes = [];
+
+  const authState = {
+    authenticated: false,
+    sessionToken: '',
+    expiresAtUnix: 0,
+    openid: '',
+    profile: null,
+    loading: false,
+    error: '',
+  };
+
+  const paymentState = {
+    plans: [],
+    loading: false,
+    error: '',
+    selectedRail: 'stars',
+    inFlightPlanId: null,
+    pendingOrder: null,
+    statusText: '',
+    lastReceipt: null,
+    verifyRetryTimer: null,
+  };
+
+  let selectedLocalFile = null;
+  let selectedInlineBytes = null;
+  let selectedInlineMeta = null;
+
+  const activeBroadcast = {
+    running: false,
+    sessionId: '',
+    abortController: null,
+    title: '',
+    contentKind: '',
+    totalBytes: 0,
+    uploadedBytes: 0,
+    chunksAcked: 0,
+    totalChunks: 0,
+    speedBps: 0,
+    startedAtMs: 0,
+    nodeLabel: '',
+    deliveredNodes: [],
+    sha256: '',
+    status: 'idle',
+    receiptText: '',
+    errorText: '',
+  };
+
+  function normalizeBaseUrl(raw) {
+    const s = String(raw || '').trim().replace(/\/+$/, '');
+    if (!s || (!s.startsWith('http://') && !s.startsWith('https://'))) return '';
+    try {
+      const u = new URL(s);
+      return u.origin + (u.pathname && u.pathname !== '/' ? u.pathname.replace(/\/+$/, '') : '');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function discoverApiBaseUrl() {
+    const ctx = hostBridge.getContext();
+    const candidates = [
+      ctx && (ctx.serverBaseUrl || ctx.server_base_url || ctx.apiBaseUrl),
+      window.__FABUSHI_SERVER_BASE_URL__,
+      new URLSearchParams(window.location.search).get('api_base'),
+      (window.location.protocol === 'http:' || window.location.protocol === 'https:') ? window.location.origin : '',
+    ];
+    for (const c of candidates) {
+      const norm = normalizeBaseUrl(c);
+      if (norm) {
+        apiBaseUrl = norm;
+        try { serverHostLabel = new URL(norm).host; } catch (_) { serverHostLabel = norm; }
+        return apiBaseUrl;
+      }
+    }
+    apiBaseUrl = '';
+    serverHostLabel = '';
+    return '';
+  }
+
+  function resolveApiUrl(path) {
+    const raw = String(path || '');
+    if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
+    if (!apiBaseUrl) {
+      throw new Error('未连接到 Fabushi 服务器（当前离线）');
+    }
+    return apiBaseUrl + (raw.startsWith('/') ? raw : '/' + raw);
+  }
+
+  function buildAuthHeaders(extra = {}) {
+    const headers = Object.assign({}, extra);
+    if (authState.sessionToken) {
+      headers['Authorization'] = 'Bearer ' + authState.sessionToken;
+    } else {
+      const legacy = getInitData();
+      if (legacy) headers['X-Telegram-Init-Data'] = legacy;
+    }
+    return headers;
+  }
+
+  function showDirectToast(msg, durationMs = 3200) {
+    if (!msg) return;
+    toastEl.textContent = String(msg);
+    toastEl.style.display = 'block';
+    clearTimeout(toastEl._t);
+    toastEl._t = setTimeout(() => {
+      toastEl.style.display = 'none';
+      if (wasm && lastVm && lastVm.toast_message) dispatch({ type: 'clear_toast' });
+    }, durationMs);
+  }
+
+  function forceHudRefresh() {
+    if (!lastVm) return;
+    renderHud(lastVm);
+    renderSheet(lastVm, lastUiRev);
+    syncLiveMetrics(lastVm, true);
+  }
+
+  function clearExpiredAuthSession(notifyWasm = true) {
+    authState.authenticated = false;
+    authState.sessionToken = '';
+    authState.expiresAtUnix = 0;
+    authState.openid = '';
+    authState.profile = null;
+    persistAuthSession(true);
+    if (notifyWasm && wasm && lastVm) {
+      dispatch({ type: 'auth_signed_out' });
+    }
+  }
+
+  async function apiFetchJson(path, opts = {}) {
+    let url;
+    try {
+      url = resolveApiUrl(path);
+    } catch (err) {
+      serverReachable = false;
+      return { ok: false, status: 0, data: null, error: err.message };
+    }
+    const headers = buildAuthHeaders(opts.headers || {});
+    if (opts.body != null && typeof opts.body === 'string' && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
+    }
+    try {
+      const resp = await fetch(url, Object.assign({}, opts, { headers }));
+      const data = await resp.json().catch(() => null);
+      serverReachable = true;
+      if (resp.status === 401 && authState.sessionToken && !opts.skipAuthReset) {
+        clearExpiredAuthSession(true);
+      }
+      if (!resp.ok) {
+        const msg = (data && (data.message || data.error)) || `请求失败 (HTTP ${resp.status})`;
+        return { ok: false, status: resp.status, data, error: msg };
+      }
+      return { ok: true, status: resp.status, data, error: '' };
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return { ok: false, status: 0, data: null, error: '已取消请求', aborted: true };
+      }
+      serverReachable = false;
+      return { ok: false, status: 0, data: null, error: (err && err.message) ? `网络不可达: ${err.message}` : '无法连接服务器' };
+    }
+  }
+
+  async function probeServerHealthAndNodes() {
+    if (!apiBaseUrl) discoverApiBaseUrl();
+    if (!apiBaseUrl) {
+      serverReachable = false;
+      activeNodes = [];
+      return false;
+    }
+    const health = await apiFetchJson('/api/v1/fabushi-miniapp/health', { method: 'GET', skipAuthReset: true });
+    if (!health.ok) {
+      serverReachable = false;
+      activeNodes = [];
+      return false;
+    }
+    serverReachable = true;
+    const nodesRes = await apiFetchJson('/api/v1/fabushi-miniapp/nodes', { method: 'GET', skipAuthReset: true });
+    if (nodesRes.ok && nodesRes.data && Array.isArray(nodesRes.data.nodes)) {
+      activeNodes = nodesRes.data.nodes;
+      if (wasm && lastVm) {
+        dispatch({ type: 'nodes_loaded', nodes: activeNodes });
+      }
+    }
+    return true;
+  }
+
+  // --- PKCE S256 & Real Fabushi Login ---
+  function base64UrlFromBytes(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+  async function generatePkceS256() {
+    const rand = new Uint8Array(32);
+    crypto.getRandomValues(rand);
+    const codeVerifier = base64UrlFromBytes(rand);
+    let codeChallenge;
+    if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+      const digest = await crypto.subtle.digest('SHA-256', enc.encode(codeVerifier));
+      codeChallenge = base64UrlFromBytes(new Uint8Array(digest));
+    } else {
+      const h256 = createSha256Stream();
+      h256.update(enc.encode(codeVerifier));
+      const hexStr = h256.hex();
+      const raw = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) raw[i] = parseInt(hexStr.slice(i * 2, i * 2 + 2), 16);
+      codeChallenge = base64UrlFromBytes(raw);
+    }
+    const stateBytes = new Uint8Array(16);
+    crypto.getRandomValues(stateBytes);
+    return { codeVerifier, codeChallenge, codeChallengeMethod: 'S256', state: base64UrlFromBytes(stateBytes) };
+  }
+
+  async function loadAuthSession() {
+    const raw = await storageReadKey(AUTH_SESSION_KEY, { preferLocal: true });
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.sessionToken === 'string' && parsed.sessionToken) {
+        const exp = Number(parsed.expiresAtUnix) || 0;
+        if (exp === 0 || exp * 1000 > Date.now() + 15_000) {
+          authState.sessionToken = parsed.sessionToken;
+          authState.expiresAtUnix = exp;
+          authState.openid = String(parsed.openid || '');
+        }
+      }
+    } catch (_) {}
+  }
+
+  function persistAuthSession(immediate = false) {
+    const payload = authState.sessionToken
+      ? JSON.stringify({
+          sessionToken: authState.sessionToken,
+          expiresAtUnix: authState.expiresAtUnix,
+          openid: authState.openid,
+        })
+      : '';
+    if (payload) {
+      storageWriteKey(AUTH_SESSION_KEY, payload, immediate);
+    } else {
+      lastStorageWritten.delete(AUTH_SESSION_KEY);
+      pendingStorageWrites.delete(AUTH_SESSION_KEY);
+      try { window.localStorage.removeItem(AUTH_SESSION_KEY); } catch (_) {}
+      if (hostBridge.isAvailable()) {
+        hostBridge.call('storage.local.remove', { keys: [AUTH_SESSION_KEY] }, 3000).catch(() => {});
+      }
+    }
+  }
+
+  async function refreshAuthoritativeBootstrap() {
+    if (!apiBaseUrl || !serverReachable) return null;
+    const res = await apiFetchJson('/api/v1/fabushi-miniapp/bootstrap', { method: 'GET' });
+    if (!res.ok || !res.data) return null;
+    const d = (res.data.payload && typeof res.data.payload === 'object' && !Array.isArray(res.data.payload))
+      ? Object.assign({}, res.data.payload, {
+          authenticated: res.data.authenticated !== undefined ? res.data.authenticated : res.data.payload.authenticated,
+          nodes: Array.isArray(res.data.nodes) ? res.data.nodes : res.data.payload.nodes,
+          payment_plans: Array.isArray(res.data.payment_plans) ? res.data.payment_plans : res.data.payload.payment_plans,
+        })
+      : res.data;
+    if (Array.isArray(d.nodes)) {
+      activeNodes = d.nodes;
+    }
+    if (Array.isArray(d.payment_plans)) {
+      paymentState.plans = d.payment_plans;
+    }
+    if (d.authenticated === true && d.profile) {
+      authState.authenticated = true;
+      authState.profile = d.profile;
+      authState.openid = String(d.profile.openid || authState.openid || '');
+      authState.error = '';
+    } else if (d.authenticated === false) {
+      if (authState.sessionToken) {
+        clearExpiredAuthSession(false);
+      } else {
+        authState.authenticated = false;
+        authState.profile = null;
+      }
+    }
+    if (wasm && lastVm) {
+      applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify({
+        response_type: 'bootstrap',
+        ok: true,
+        payload: d,
+      })));
+    }
+    return d;
+  }
+
+  async function exchangeAuthSessionWithServer(exchangeBody) {
+    const res = await apiFetchJson('/api/v1/fabushi-miniapp/auth/session', {
+      method: 'POST',
+      body: JSON.stringify(exchangeBody),
+      skipAuthReset: true,
+    });
+    if (!res.ok || !res.data || !res.data.session_token || !res.data.profile) {
+      return { ok: false, error: res.error || '服务器未返回有效会话' };
+    }
+    authState.sessionToken = String(res.data.session_token);
+    authState.expiresAtUnix = Number(res.data.expires_at_unix) || 0;
+    authState.authenticated = true;
+    authState.profile = res.data.profile;
+    authState.openid = String(res.data.profile.openid || '');
+    authState.error = '';
+    persistAuthSession(true);
+    if (wasm && lastVm) {
+      dispatch({
+        type: 'auth_session_updated',
+        profile: res.data.profile,
+        openid: authState.openid,
+      });
+    }
+    await refreshAuthoritativeBootstrap();
+    await loadPaymentPlans();
+    return { ok: true, profile: res.data.profile };
+  }
+
+  async function attemptSilentLoginOnBoot() {
+    if (!serverReachable) return false;
+    if (authState.sessionToken) {
+      const bootData = await refreshAuthoritativeBootstrap();
+      if (bootData && bootData.authenticated === true) {
+        await loadPaymentPlans();
+        return true;
+      }
+      clearExpiredAuthSession(false);
+    }
+    if (hostBridge.isAvailable()) {
+      try {
+        const initRes = await hostBridge.call('auth.getInitData', {}, 10_000);
+        const tokenStr = initRes && (initRes.initData || initRes.idToken);
+        if (typeof tokenStr === 'string' && tokenStr.trim()) {
+          const ex = await exchangeAuthSessionWithServer({ init_data: tokenStr.trim() });
+          if (ex.ok) return true;
+        }
+      } catch (_) {}
+    }
+    const legacy = getInitData();
+    if (legacy) {
+      const ex = await exchangeAuthSessionWithServer({ legacy_webapp_init_data: legacy });
+      if (ex.ok) return true;
+    }
+    await refreshAuthoritativeBootstrap();
+    return false;
+  }
+
+  async function loginWithFabushi() {
+    if (authState.loading) return { ok: false, error: '正在登录中...' };
+    authState.loading = true;
+    authState.error = '';
+    forceHudRefresh();
+    try {
+      if (!serverReachable) {
+        const reachable = await probeServerHealthAndNodes();
+        if (!reachable) {
+          authState.error = '离线 · 无法连接服务器，请检查网络连接';
+          showDirectToast(authState.error);
+          return { ok: false, error: authState.error };
+        }
+      }
+      if (hostBridge.isAvailable()) {
+        // Optional profile scope grant (non-fatal if already granted or unsupported)
+        if (hostBridge.hasCap('identity.profile')) {
+          try {
+            await hostBridge.call('auth.requestScope', {
+              scopes: ['profile'],
+              reason: '用于显示您的 Fabushi 昵称、头像并同步法布施功德档案',
+            }, 120_000);
+          } catch (scopeErr) {
+            if (scopeErr && (scopeErr.kind === 'AUTH_CANCELLED' || scopeErr.kind === 'SCOPE_DENIED')) {
+              authState.error = '您取消了资料授权，登录未完成';
+              showDirectToast(authState.error);
+              return { ok: false, error: authState.error };
+            }
+          }
+        }
+        const pkce = await generatePkceS256();
+        let loginRes;
+        try {
+          loginRes = await hostBridge.call('auth.login', {
+            codeChallenge: pkce.codeChallenge,
+            codeChallengeMethod: 'S256',
+            state: pkce.state,
+            scopes: ['profile'],
+          }, 120_000);
+        } catch (err) {
+          // Fallback to auth.getInitData if PKCE login failed for a non-cancellation reason
+          if (err && err.kind === 'AUTH_CANCELLED') {
+            authState.error = '已取消 Fabushi 登录';
+            showDirectToast(authState.error);
+            return { ok: false, error: authState.error };
+          }
+          try {
+            const initRes = await hostBridge.call('auth.getInitData', {}, 10_000);
+            const initStr = initRes && (initRes.initData || initRes.idToken);
+            if (initStr) {
+              const ex = await exchangeAuthSessionWithServer({ init_data: initStr });
+              if (ex.ok) {
+                showDirectToast(`已登录 Fabushi：${ex.profile.display_name || ex.profile.username || '行者'}`);
+                return ex;
+              }
+            }
+          } catch (_) {}
+          authState.error = (err && err.message) ? err.message : 'Fabushi 客户端尚未登录，请先在主客户端登录';
+          showDirectToast(authState.error);
+          return { ok: false, error: authState.error };
+        }
+        if (!loginRes || !loginRes.code) {
+          authState.error = '未收到有效的 Fabushi 授权码';
+          showDirectToast(authState.error);
+          return { ok: false, error: authState.error };
+        }
+        const ex = await exchangeAuthSessionWithServer({
+          code: String(loginRes.code),
+          code_verifier: pkce.codeVerifier,
+        });
+        if (!ex.ok) {
+          authState.error = ex.error || '登录会话交换失败';
+          showDirectToast(authState.error);
+          return ex;
+        }
+        showDirectToast(`已登录 Fabushi：${ex.profile.display_name || ex.profile.username || '行者'}`);
+        return ex;
+      }
+
+      const legacy = getInitData();
+      if (legacy) {
+        const ex = await exchangeAuthSessionWithServer({ legacy_webapp_init_data: legacy });
+        if (ex.ok) {
+          showDirectToast(`已登录 Fabushi：${ex.profile.display_name || ex.profile.username || '行者'}`);
+          return ex;
+        }
+        authState.error = ex.error || 'WebView 登录验证失败';
+        showDirectToast(authState.error);
+        return ex;
+      }
+
+      authState.error = '请在 Fabushi 客户端中打开此小程序以使用 Fabushi 账号登录';
+      showDirectToast(authState.error);
+      return { ok: false, error: authState.error };
+    } finally {
+      authState.loading = false;
+      forceHudRefresh();
+    }
+  }
+
+  async function logoutFromFabushi() {
+    if (authState.sessionToken && serverReachable) {
+      await apiFetchJson('/api/v1/fabushi-miniapp/auth/logout', { method: 'POST', skipAuthReset: true });
+    }
+    clearExpiredAuthSession(true);
+    paymentState.pendingOrder = null;
+    paymentState.lastReceipt = null;
+    showDirectToast('已退出 Fabushi 账号');
+    forceHudRefresh();
+  }
+
+  // --- Real Fabushi Dual-Rail Payments (Stars + Alipay / WeChat / Stripe) ---
+  const PAYMENT_RAILS = [
+    { id: 'stars', label: '⭐ Stars', defaultCurrency: 'XTR' },
+    { id: 'alipay', label: '💙 支付宝', defaultCurrency: 'CNY' },
+    { id: 'wechat', label: '💚 微信支付', defaultCurrency: 'CNY' },
+    { id: 'stripe', label: '💳 Stripe', defaultCurrency: 'USD' },
+  ];
+
+  function formatMinorPrice(amountMinor, currency) {
+    const cur = String(currency || '').toUpperCase();
+    const n = Number(amountMinor) || 0;
+    if (cur === 'XTR' || cur === 'STARS') return `${n} ⭐ Stars`;
+    if (cur === 'CNY') return `¥${(n / 100).toFixed(2)}`;
+    if (cur === 'USD') return `$${(n / 100).toFixed(2)}`;
+    return `${(n / 100).toFixed(2)} ${cur}`;
+  }
+
+  async function loadPaymentPlans() {
+    if (!apiBaseUrl || !serverReachable) {
+      paymentState.error = '离线状态，无法加载会员套餐';
+      return [];
+    }
+    paymentState.loading = true;
+    paymentState.error = '';
+    const res = await apiFetchJson('/api/v1/fabushi-miniapp/payments/plans', { method: 'GET' });
+    paymentState.loading = false;
+    if (res.ok && res.data && Array.isArray(res.data.plans)) {
+      paymentState.plans = res.data.plans;
+      if (wasm && lastVm) {
+        dispatch({ type: 'plans_loaded', plans: paymentState.plans });
+      }
+      return paymentState.plans;
+    }
+    paymentState.error = res.error || '加载会员套餐失败';
+    return [];
+  }
+
+  function clearPaymentVerifyTimer() {
+    if (paymentState.verifyRetryTimer !== null) {
+      clearTimeout(paymentState.verifyRetryTimer);
+      paymentState.verifyRetryTimer = null;
+    }
+  }
+
+  function normalizePaymentOrderDto(raw, fallbackSku, fallbackCurrency) {
+    const o = (raw && typeof raw === 'object') ? raw : {};
+    return {
+      order_id: String(o.order_id || ''),
+      sku_id: String(o.sku_id || fallbackSku || ''),
+      title: String(o.title || o.sku_id || fallbackSku || '订单'),
+      amount_minor: Number(o.amount_minor) || 0,
+      currency: String(o.currency || fallbackCurrency || 'XTR'),
+      allowed_rails: Array.isArray(o.allowed_rails) ? o.allowed_rails.map(String) : [],
+      rail: o.rail ? String(o.rail) : null,
+      status: String(o.status || 'pending'),
+      pay_token: o.pay_token ? String(o.pay_token) : null,
+      expires_at_unix: Number(o.expires_at_unix) || 0,
+      paid_at_unix: o.paid_at_unix != null ? Number(o.paid_at_unix) : null,
+    };
+  }
+
+  async function verifyPaymentOrder(orderId, attempt = 0) {
+    clearPaymentVerifyTimer();
+    const res = await apiFetchJson(`/api/v1/fabushi-miniapp/payments/orders/${encodeURIComponent(orderId)}/verify`, {
+      method: 'POST',
+    });
+    if (res.ok && res.data && res.data.verified === true && res.data.profile) {
+      authState.profile = res.data.profile;
+      const verifiedOrder = normalizePaymentOrderDto(
+        Object.assign({ order_id: orderId, status: 'paid' }, paymentState.pendingOrder || {}, res.data.order || {}),
+        paymentState.pendingOrder?.sku_id,
+        paymentState.pendingOrder?.currency,
+      );
+      paymentState.pendingOrder = null;
+      paymentState.inFlightPlanId = null;
+      paymentState.error = '';
+      paymentState.statusText = '';
+      paymentState.lastReceipt = {
+        orderId,
+        rail: verifiedOrder.rail || paymentState.selectedRail,
+        plan: res.data.profile.vip_plan,
+        expiresAt: res.data.profile.vip_expires_at,
+        verifiedAt: formatLocalHHMM(new Date()),
+      };
+      if (wasm && lastVm) {
+        dispatch({
+          type: 'payment_verified',
+          order: verifiedOrder,
+          profile: res.data.profile,
+        });
+      }
+      showDirectToast(`✅ 支付已验证 · 订单 ${orderId} · 会员已生效`, 4200);
+      forceHudRefresh();
+      return { ok: true, verified: true, profile: res.data.profile };
+    }
+    if (res.status === 409 && attempt < 5) {
+      paymentState.statusText = `等待支付渠道确认结算（第 ${attempt + 1}/5 次查询）...`;
+      forceHudRefresh();
+      paymentState.verifyRetryTimer = setTimeout(() => {
+        verifyPaymentOrder(orderId, attempt + 1);
+      }, 3000);
+      return { ok: false, pending: true, error: res.error || '订单尚未完成支付' };
+    }
+    const errMsg = res.error || '订单尚未完成支付或验证失败';
+    paymentState.statusText = '';
+    paymentState.error = errMsg;
+    if (wasm && lastVm) {
+      dispatch({ type: 'payment_failed', order_id: orderId, error: errMsg });
+    }
+    showDirectToast(errMsg);
+    forceHudRefresh();
+    return { ok: false, error: errMsg };
+  }
+
+  async function startRealPayment(skuId, preferredRail, explicitCurrency) {
+    clearPaymentVerifyTimer();
+    paymentState.error = '';
+    paymentState.statusText = '';
+    if (!serverReachable) {
+      paymentState.error = '离线状态，无法发起支付';
+      showDirectToast(paymentState.error);
+      forceHudRefresh();
+      return { ok: false, error: paymentState.error };
+    }
+    if (!authState.authenticated) {
+      paymentState.error = '请先登录 Fabushi 账号后再开通会员';
+      showDirectToast(paymentState.error);
+      forceHudRefresh();
+      return { ok: false, error: paymentState.error };
+    }
+    const rail = String(preferredRail || paymentState.selectedRail || 'stars').toLowerCase();
+    const railInfo = PAYMENT_RAILS.find(r => r.id === rail) || PAYMENT_RAILS[0];
+    let currency = explicitCurrency || '';
+    if (!currency) {
+      if (rail === 'stars') currency = 'XTR';
+      else if (rail === 'alipay' || rail === 'wechat') currency = 'CNY';
+      else if (rail === 'stripe') currency = 'USD';
+      else currency = railInfo.defaultCurrency;
+    }
+
+    paymentState.inFlightPlanId = skuId;
+    paymentState.statusText = '正在创建实名支付订单...';
+    forceHudRefresh();
+
+    const idemKey = `dharma_${skuId}_${rail}_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+    const orderRes = await apiFetchJson('/api/v1/fabushi-miniapp/payments/orders', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idemKey },
+      body: JSON.stringify({
+        sku_id: skuId,
+        currency,
+        preferred_rail: rail,
+        idempotency_key: idemKey,
+      }),
+    });
+    if (!orderRes.ok || !orderRes.data || !orderRes.data.order_id || !orderRes.data.pay_token) {
+      paymentState.inFlightPlanId = null;
+      paymentState.statusText = '';
+      paymentState.error = orderRes.error || '创建支付订单失败';
+      if (wasm && lastVm) {
+        dispatch({ type: 'payment_failed', order_id: null, error: paymentState.error });
+      }
+      showDirectToast(paymentState.error);
+      forceHudRefresh();
+      return { ok: false, error: paymentState.error };
+    }
+
+    const order = normalizePaymentOrderDto(orderRes.data, skuId, currency);
+    paymentState.pendingOrder = order;
+    if (wasm && lastVm) {
+      dispatch({ type: 'payment_order_created', order });
+    }
+    paymentState.statusText = `请在原生收银台确认支付 (${formatMinorPrice(order.amount_minor, order.currency)})...`;
+    forceHudRefresh();
+
+    try {
+      let checkoutResult = null;
+      if (hostBridge.isAvailable()) {
+        checkoutResult = await hostBridge.call('payments.requestPayment', {
+          payToken: order.pay_token,
+          preferredRail: rail,
+        }, 300_000);
+      } else if (getTg() && typeof getTg().openInvoice === 'function') {
+        const status = await getTg().openInvoice(order.pay_token);
+        if (status === 'cancelled') {
+          throw Object.assign(new Error('您已取消支付'), { kind: 'PAYMENT_CANCELLED' });
+        }
+        if (status !== 'paid') {
+          throw Object.assign(new Error(`支付未完成 (${status})`), { kind: 'PAYMENT_FAILED' });
+        }
+        checkoutResult = { status: 'paid', orderId: order.order_id, rail };
+      } else {
+        throw new Error('当前环境不支持 Fabushi 支付通道，请在 Fabushi 客户端内完成支付');
+      }
+
+      if (checkoutResult && (checkoutResult.status === 'cancelled' || checkoutResult.status === 'failed')) {
+        const msg = checkoutResult.status === 'cancelled' ? '您已取消支付' : '支付未成功，请重试';
+        paymentState.inFlightPlanId = null;
+        paymentState.statusText = '';
+        paymentState.error = msg;
+        if (wasm && lastVm) dispatch({ type: 'payment_failed', order_id: order.order_id, error: msg });
+        showDirectToast(msg);
+        forceHudRefresh();
+        return { ok: false, error: msg };
+      }
+    } catch (err) {
+      const isCancel = err && (err.kind === 'PAYMENT_CANCELLED' || err.code === -32012);
+      const msg = isCancel ? '您已取消本次支付' : ((err && err.message) || '支付通道异常');
+      paymentState.inFlightPlanId = null;
+      paymentState.statusText = '';
+      paymentState.error = msg;
+      if (wasm && lastVm) dispatch({ type: 'payment_failed', order_id: order.order_id, error: msg });
+      showDirectToast(msg);
+      forceHudRefresh();
+      return { ok: false, error: msg };
+    }
+
+    paymentState.statusText = '正在向服务器验证支付回执...';
+    forceHudRefresh();
+    const verified = await verifyPaymentOrder(order.order_id, 0);
+    paymentState.inFlightPlanId = null;
+    forceHudRefresh();
+    return verified;
+  }
+
+  // --- Real 47MB+ Chunked File & Sutra Streaming Broadcast ---
+  function formatSpeed(bps) {
+    const n = Number(bps) || 0;
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB/s';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB/s';
+    return Math.round(n) + ' B/s';
+  }
+
+  function resolveRealBroadcastSource(overrideSpec) {
+    if (overrideSpec && overrideSpec.bytes instanceof Uint8Array) {
+      return {
+        ok: true,
+        title: overrideSpec.title || '自定义内容',
+        contentKind: overrideSpec.contentKind || '本机文件',
+        mimeType: overrideSpec.mimeType || 'application/octet-stream',
+        totalBytes: overrideSpec.bytes.byteLength,
+        readSlice: async (start, end) => overrideSpec.bytes.subarray(start, end),
+      };
+    }
+    if (selectedLocalFile) {
+      const fileRef = selectedLocalFile;
+      return {
+        ok: true,
+        title: fileRef.name,
+        contentKind: '本机文件',
+        mimeType: fileRef.type || inferFileMimeType(fileRef.name, '', false),
+        totalBytes: fileRef.size,
+        readSlice: async (start, end) => new Uint8Array(await fileRef.slice(start, end).arrayBuffer()),
+      };
+    }
+    if (selectedInlineBytes instanceof Uint8Array && selectedInlineMeta) {
+      const bytesRef = selectedInlineBytes;
+      return {
+        ok: true,
+        title: selectedInlineMeta.name,
+        contentKind: selectedInlineMeta.contentKind || '本机文件',
+        mimeType: selectedInlineMeta.mimeType || 'application/octet-stream',
+        totalBytes: bytesRef.byteLength,
+        readSlice: async (start, end) => bytesRef.subarray(start, end),
+      };
+    }
+    const sel = lastVm && lastVm.selected_content;
+    if (sel) {
+      if (sel.kind === '素材文件') {
+        return {
+          ok: false,
+          error: '静态 R2 法宝包无真实可传输源字节，请选择内置经文、输入经文或选择本机文件',
+        };
+      }
+      if (sel.kind === '佛典经文') {
+        const matched = (lastVm.sutras || []).find(s => s.title === sel.title);
+        const text = (matched && matched.content) || sel.preview_text || '';
+        if (text) {
+          const bytes = enc.encode(text);
+          return {
+            ok: true,
+            title: sel.title,
+            contentKind: '佛典经文',
+            mimeType: 'text/plain; charset=utf-8',
+            totalBytes: bytes.byteLength,
+            readSlice: async (start, end) => bytes.subarray(start, end),
+          };
+        }
+      }
+      if (sel.preview_text) {
+        const bytes = enc.encode(sel.preview_text);
+        return {
+          ok: true,
+          title: sel.title || '自定义经文',
+          contentKind: sel.kind || '自定义经文',
+          mimeType: 'text/plain; charset=utf-8',
+          totalBytes: bytes.byteLength,
+          readSlice: async (start, end) => bytes.subarray(start, end),
+        };
+      }
+      return {
+        ok: false,
+        error: `未能读取《${sel.title}》的真实文件字节，请重新选择本机文件`,
+      };
+    }
+    const typed = String((lastVm && lastVm.composer_text) || '').trim();
+    if (typed) {
+      const bytes = enc.encode(typed);
+      return {
+        ok: true,
+        title: deriveCustomTitle('', '', typed),
+        contentKind: '自定义经文',
+        mimeType: 'text/plain; charset=utf-8',
+        totalBytes: bytes.byteLength,
+        readSlice: async (start, end) => bytes.subarray(start, end),
+      };
+    }
+    return { ok: false, error: '请先选择内置经文、输入经文或选择本机文件后再发起传输' };
+  }
+
+  async function cancelRealBroadcast(sessionIdOverride) {
+    const sid = sessionIdOverride || activeBroadcast.sessionId;
+    if (activeBroadcast.abortController) {
+      try { activeBroadcast.abortController.abort(); } catch (_) {}
+      activeBroadcast.abortController = null;
+    }
+    activeBroadcast.running = false;
+    activeBroadcast.status = 'cancelled';
+    activeBroadcast.sessionId = '';
+    if (sid && apiBaseUrl && authState.sessionToken) {
+      await apiFetchJson(`/api/v1/fabushi-miniapp/broadcast/sessions/${encodeURIComponent(sid)}`, {
+        method: 'DELETE',
+      });
+    }
+    if (wasm && lastVm) {
+      dispatch({ type: 'transfer_cancelled', session_id: sid || null });
+    }
+    showDirectToast('已取消传输（未完成分片不计入功德字节）');
+    forceHudRefresh();
+  }
+
+  async function startRealBroadcast(overrideSpec) {
+    if (activeBroadcast.running) {
+      return { ok: false, error: '已有正在进行的真实传输任务，请等待完成或先停止' };
+    }
+    if (!serverReachable) {
+      const reachable = await probeServerHealthAndNodes();
+      if (!reachable) {
+        const msg = '当前处于离线状态，无法连接服务器发起全球法布施';
+        activeBroadcast.status = 'error';
+        activeBroadcast.errorText = msg;
+        showDirectToast(msg);
+        forceHudRefresh();
+        return { ok: false, error: msg };
+      }
+    }
+    if (!authState.authenticated) {
+      const msg = '请先登录 Fabushi 账号后再发起真实全球法布施';
+      activeBroadcast.status = 'error';
+      activeBroadcast.errorText = msg;
+      showDirectToast(msg);
+      forceHudRefresh();
+      return { ok: false, error: msg };
+    }
+
+    const src = resolveRealBroadcastSource(overrideSpec);
+    if (!src.ok) {
+      activeBroadcast.status = 'error';
+      activeBroadcast.errorText = src.error;
+      showDirectToast(src.error);
+      forceHudRefresh();
+      return { ok: false, error: src.error };
+    }
+    if (!src.totalBytes || src.totalBytes <= 0) {
+      const msg = '文件内容为空（0 字节），无法发起传输';
+      showDirectToast(msg);
+      return { ok: false, error: msg };
+    }
+    if (src.totalBytes > 100 * 1024 * 1024) {
+      const msg = `文件大小 ${formatBytesShort(src.totalBytes)} 超出单次真实传输上限 (100 MB)`;
+      showDirectToast(msg);
+      return { ok: false, error: msg };
+    }
+
+    const targetCountries = (overrideSpec && Array.isArray(overrideSpec.targetCountries) && overrideSpec.targetCountries.length)
+      ? overrideSpec.targetCountries.slice()
+      : ((lastVm && Array.isArray(lastVm.country_list) && lastVm.country_list.length) ? lastVm.country_list.slice() : ['ALL']);
+
+    const ac = new AbortController();
+    Object.assign(activeBroadcast, {
+      running: true,
+      sessionId: '',
+      abortController: ac,
+      title: src.title,
+      contentKind: src.contentKind,
+      totalBytes: src.totalBytes,
+      uploadedBytes: 0,
+      chunksAcked: 0,
+      totalChunks: 0,
+      speedBps: 0,
+      startedAtMs: Date.now(),
+      nodeLabel: serverHostLabel || '主节点',
+      deliveredNodes: [],
+      sha256: '',
+      status: 'starting',
+      receiptText: '',
+      errorText: '',
+    });
+    forceHudRefresh();
+
+    const createRes = await apiFetchJson('/api/v1/fabushi-miniapp/broadcast/sessions', {
+      method: 'POST',
+      signal: ac.signal,
+      body: JSON.stringify({
+        content_title: src.title,
+        content_kind: src.contentKind,
+        target_countries: targetCountries,
+        total_bytes: src.totalBytes,
+        mime_type: src.mimeType,
+      }),
+    });
+
+    if (!createRes.ok || !createRes.data || !createRes.data.session_id) {
+      activeBroadcast.running = false;
+      activeBroadcast.abortController = null;
+      if (createRes.aborted) {
+        activeBroadcast.status = 'cancelled';
+        return { ok: false, cancelled: true, error: '已取消传输' };
+      }
+      const errMsg = createRes.error || '创建传输会话失败';
+      activeBroadcast.status = 'error';
+      activeBroadcast.errorText = errMsg;
+      if (wasm && lastVm) dispatch({ type: 'transfer_failed', session_id: null, error: errMsg });
+      showDirectToast(errMsg);
+      forceHudRefresh();
+      return { ok: false, error: errMsg };
+    }
+
+    const sessionId = String(createRes.data.session_id);
+    const chunkSize = Math.max(64 * 1024, Math.min(4 * 1024 * 1024, Number(createRes.data.chunk_size_bytes) || (512 * 1024)));
+    const totalChunks = Number(createRes.data.total_chunks) || Math.ceil(src.totalBytes / chunkSize);
+    const targetNodes = Array.isArray(createRes.data.target_nodes) ? createRes.data.target_nodes : [];
+    activeBroadcast.sessionId = sessionId;
+    activeBroadcast.totalChunks = totalChunks;
+    activeBroadcast.status = 'uploading';
+    activeBroadcast.nodeLabel = targetNodes.length > 0
+      ? (targetNodes[0].name || targetNodes[0].id || `${targetNodes.length} 个节点`)
+      : (serverHostLabel || 'Fabushi 主节点');
+
+    if (wasm && lastVm) {
+      dispatch({
+        type: 'transfer_session_started',
+        session_id: sessionId,
+        content_title: src.title,
+        content_kind: src.contentKind,
+        target_countries: targetCountries,
+        total_bytes: src.totalBytes,
+        chunk_size_bytes: chunkSize,
+        total_chunks: totalChunks,
+      });
+    }
+
+    const fullHasher = createSha256Stream();
+    let offset = 0;
+    let chunkIdx = 0;
+    const tStart = performance.now();
+
+    try {
+      while (offset < src.totalBytes) {
+        if (ac.signal.aborted) throw Object.assign(new Error('已取消传输'), { name: 'AbortError' });
+        const end = Math.min(offset + chunkSize, src.totalBytes);
+        const chunkBytes = await src.readSlice(offset, end);
+        if (!chunkBytes || chunkBytes.byteLength === 0) {
+          throw new Error(`读取分片 #${chunkIdx} 返回 0 字节`);
+        }
+        fullHasher.update(chunkBytes);
+        const chunkSha = await sha256HexFromBytes(chunkBytes);
+        const chunkHeaders = buildAuthHeaders({
+          'Content-Type': 'application/octet-stream',
+        });
+        if (chunkSha) chunkHeaders['X-Chunk-Sha256'] = chunkSha;
+
+        const resp = await fetch(
+          resolveApiUrl(`/api/v1/fabushi-miniapp/broadcast/sessions/${encodeURIComponent(sessionId)}/chunks/${chunkIdx}`),
+          {
+            method: 'PUT',
+            headers: chunkHeaders,
+            body: chunkBytes,
+            signal: ac.signal,
+          },
+        );
+        const ack = await resp.json().catch(() => null);
+        if (!resp.ok || !ack) {
+          const msg = (ack && (ack.message || ack.error)) || `分片 ${chunkIdx + 1}/${totalChunks} 上传失败 (HTTP ${resp.status})`;
+          throw new Error(msg);
+        }
+
+        offset = end;
+        chunkIdx += 1;
+        const elapsedSec = Math.max(0.05, (performance.now() - tStart) / 1000);
+        const receivedBytes = Number(ack.received_bytes) || offset;
+        const throughputBps = Number(ack.throughput_bps) || Math.round(receivedBytes / elapsedSec);
+
+        activeBroadcast.uploadedBytes = receivedBytes;
+        activeBroadcast.chunksAcked = chunkIdx;
+        activeBroadcast.speedBps = throughputBps;
+
+        if (wasm && lastVm) {
+          dispatch({
+            type: 'transfer_chunk_acked',
+            session_id: sessionId,
+            chunk_index: chunkIdx - 1,
+            chunk_bytes: chunkBytes.byteLength,
+            received_bytes: receivedBytes,
+            total_bytes: src.totalBytes,
+            throughput_bps: throughputBps,
+          });
+        }
+      }
+
+      activeBroadcast.status = 'committing';
+      syncLiveMetrics(lastVm, false);
+
+      const finalSha256 = fullHasher.hex();
+      const commitRes = await apiFetchJson(
+        `/api/v1/fabushi-miniapp/broadcast/sessions/${encodeURIComponent(sessionId)}/commit`,
+        {
+          method: 'POST',
+          signal: ac.signal,
+          body: JSON.stringify({ expected_sha256: finalSha256 }),
+        },
+      );
+      if (!commitRes.ok || !commitRes.data || !commitRes.data.receipt) {
+        throw new Error(commitRes.error || '服务器校验提交失败');
+      }
+
+      const rcpt = commitRes.data.receipt;
+      const verifiedBytes = Number(rcpt.verified_bytes) || src.totalBytes;
+      const verifiedSha = String(rcpt.sha256 || finalSha256);
+      const deliveredNodes = Array.isArray(rcpt.delivered_nodes) ? rcpt.delivered_nodes : [];
+      const deliveredCount = Math.max(deliveredNodes.length, 1);
+
+      if (commitRes.data.profile) {
+        authState.profile = commitRes.data.profile;
+      }
+
+      activeBroadcast.running = false;
+      activeBroadcast.abortController = null;
+      activeBroadcast.sessionId = '';
+      activeBroadcast.uploadedBytes = verifiedBytes;
+      activeBroadcast.deliveredNodes = deliveredNodes;
+      activeBroadcast.sha256 = verifiedSha;
+      activeBroadcast.status = 'completed';
+      activeBroadcast.receiptText = `已完成真实传输《${src.title}》 · ${formatBytesShort(verifiedBytes)} · SHA-256 校验通过 · 送达 ${deliveredCount} 个节点`;
+
+      if (wasm && lastVm) {
+        dispatch({
+          type: 'transfer_completed',
+          session_id: sessionId,
+          verified_bytes: verifiedBytes,
+          sha256: verifiedSha,
+          delivered_nodes: deliveredNodes,
+          total_transfer_bytes: Number(commitRes.data.total_transfer_bytes) || verifiedBytes,
+          total_transfer_count: Number(commitRes.data.total_transfer_count) || 1,
+          leaderboard: Array.isArray(commitRes.data.leaderboard) ? commitRes.data.leaderboard : null,
+        });
+      }
+      showDirectToast(activeBroadcast.receiptText, 4800);
+      forceHudRefresh();
+      return {
+        ok: true,
+        verified: true,
+        session_id: sessionId,
+        verified_bytes: verifiedBytes,
+        sha256: verifiedSha,
+        delivered_nodes: deliveredNodes,
+        receipt: rcpt,
+        summary: activeBroadcast.receiptText,
+        state_summary: snapshotSummary(),
+      };
+    } catch (err) {
+      const wasAborted = (err && err.name === 'AbortError') || ac.signal.aborted;
+      activeBroadcast.running = false;
+      activeBroadcast.abortController = null;
+      activeBroadcast.sessionId = '';
+      if (wasAborted) {
+        activeBroadcast.status = 'cancelled';
+        return { ok: false, cancelled: true, error: '已取消传输' };
+      }
+      const errMsg = (err && err.message) ? err.message : '传输中断';
+      activeBroadcast.status = 'error';
+      activeBroadcast.errorText = errMsg;
+      if (wasm && lastVm) {
+        dispatch({ type: 'transfer_failed', session_id: sessionId, error: errMsg });
+      }
+      showDirectToast(`传输失败: ${errMsg}`, 4000);
+      forceHudRefresh();
+      return { ok: false, error: errMsg };
+    }
+  }
+
+  // --- Native Chrome Button Listeners (`main_button_pressed` & `secondary_button_pressed`) ---
+  let lastMainBtnAt = 0;
+  let lastSecBtnAt = 0;
+  let tgChromeEventsBound = false;
+  let tgReceiveEventHooked = false;
+
+  async function onNativeMainButtonPressed() {
+    const now = Date.now();
+    if (now - lastMainBtnAt < 180) return;
+    lastMainBtnAt = now;
+    if (!wasm || !lastVm) return;
+    if (activeBroadcast.running) {
+      await cancelRealBroadcast();
+      return;
+    }
+    if (lastVm.active_tab !== 'home') {
+      dispatch({ type: 'select_tab', tab: 'home' });
+    }
+    if (!lastVm.is_dharma_composer_mode) {
+      dispatch({ type: 'activate_dharma_mode' });
+    }
+    const src = resolveRealBroadcastSource();
+    if (!src.ok) {
+      if (!lastVm.is_plus_menu_open) dispatch({ type: 'toggle_plus_menu', open: true });
+      showDirectToast(src.error);
+      return;
+    }
+    await startRealBroadcast();
+  }
+
+  async function sendVerifiedDedicationCard() {
+    if (!wasm || !lastVm) {
+      showDirectToast('小程序尚未就绪');
+      return { ok: false, error: '小程序尚未就绪' };
+    }
+    if (!authState.authenticated && !lastVm.authenticated) {
+      const msg = '请先登录 Fabushi 账号后再发送功德回向卡';
+      showDirectToast(msg);
+      return { ok: false, error: msg };
+    }
+    const p = lastVm.profile || authState.profile || {};
+    const verifiedBytes = Number(p.total_transfer_bytes) || 0;
+    const latestTitle = activeBroadcast.status === 'completed' && activeBroadcast.title
+      ? activeBroadcast.title
+      : (lastVm.locked_practice?.title || lastVm.current_sending_scripture || '');
+    const shaLine = activeBroadcast.sha256 ? `SHA-256: ${activeBroadcast.sha256.slice(0, 16)}…` : '';
+    const todayChants = Number(lastVm.practice_stats?.today_count) || 0;
+    const cardTitle = '🪷 全球法布施功德回向卡';
+    const cardText = [
+      cardTitle,
+      latestTitle ? `内容：《${latestTitle}》` : '内容：全球法布施回向',
+      `已验证累计传输：${formatBytesShort(verifiedBytes)}`,
+      shaLine,
+      `今日禅室诵持：${todayChants} 遍`,
+      '愿以此功德，普及于一切，我等与众生，皆共成佛道。',
+    ].filter(Boolean).join('\n');
+
+    const uiSchema = {
+      title: cardTitle,
+      subtitle: '愿以此功德，普及于一切，我等与众生，皆共成佛道',
+      widgets: [
+        {
+          id: 'verified_bytes',
+          kind: 'MetricCard',
+          label: '服务器已验证传输',
+          value: formatBytesShort(verifiedBytes),
+          subtitle: shaLine || `账号：${p.display_name || p.username || 'Fabushi 用户'}`,
+        },
+        {
+          id: 'today_chants',
+          kind: 'MetricCard',
+          label: '今日禅室诵持',
+          value: `${todayChants} 遍`,
+          subtitle: latestTitle ? `法宝：《${latestTitle}》` : '已同步真实功德记录',
+        },
+      ],
+    };
+
+    try {
+      if (hostBridge.isAvailable()) {
+        await hostBridge.call('chat.sendCard', { uiSchema, text: cardText }, 10_000);
+        showDirectToast('✅ 功德回向卡已发送至对话');
+        return { ok: true };
+      }
+      const tg = getTg();
+      if (tg && typeof tg.sendData === 'function') {
+        tg.sendData(JSON.stringify({
+          type: 'dharma_dedication_card',
+          appId: APP_ID,
+          title: latestTitle || null,
+          verifiedBytes,
+          sha256: activeBroadcast.sha256 || null,
+          todayChants,
+          text: cardText,
+        }));
+        showDirectToast('✅ 功德回向卡已发送至对话');
+        return { ok: true };
+      }
+      throw new Error('当前环境未连接聊天对话通道');
+    } catch (err) {
+      const msg = (err && err.message) ? err.message : '发送失败';
+      showDirectToast(`❌ 发送功德回向卡失败: ${msg}`, 4000);
+      return { ok: false, error: msg };
+    }
+  }
+
+  async function onNativeSecondaryButtonPressed() {
+    const now = Date.now();
+    if (now - lastSecBtnAt < 180) return;
+    lastSecBtnAt = now;
+    await sendVerifiedDedicationCard();
+  }
+
+  function handleNativeChromeEvent(eventType, eventData) {
+    if (eventType === 'main_button_pressed') {
+      onNativeMainButtonPressed();
+    } else if (eventType === 'secondary_button_pressed') {
+      onNativeSecondaryButtonPressed();
+    } else if (eventType === 'invoice_closed' && eventData && eventData.order_id && eventData.status === 'paid') {
+      verifyPaymentOrder(String(eventData.order_id), 0);
+    }
+  }
+
+  function bindTelegramChromeEvents() {
+    const tg = getTg();
+    if (tg && typeof tg.onEvent === 'function' && !tgChromeEventsBound) {
+      tgChromeEventsBound = true;
+      tg.onEvent('main_button_pressed', () => onNativeMainButtonPressed());
+      tg.onEvent('secondary_button_pressed', () => onNativeSecondaryButtonPressed());
+      tg.onEvent('invoice_closed', data => handleNativeChromeEvent('invoice_closed', data));
+    }
+    // Wrap/install window.Telegram.WebView.receiveEvent so macOS WKWebView `dispatch_telegram_event`
+    // reaches us even in `.fapp` mode where `/js/telegram-web-app.js` is not loaded.
+    if (!tgReceiveEventHooked) {
+      tgReceiveEventHooked = true;
+      window.Telegram = window.Telegram || {};
+      window.Telegram.WebView = window.Telegram.WebView || {};
+      const prevRecv = window.Telegram.WebView.receiveEvent;
+      window.Telegram.WebView.receiveEvent = (eventType, eventData) => {
+        if (typeof prevRecv === 'function') {
+          try { prevRecv(eventType, eventData); } catch (_) {}
+        }
+        handleNativeChromeEvent(eventType, eventData);
+      };
+    }
+  }
+  bindTelegramChromeEvents();
+  hostBridge.on('main_button_pressed', () => onNativeMainButtonPressed());
+  hostBridge.on('secondary_button_pressed', () => onNativeSecondaryButtonPressed());
+  hostBridge.on('host.invoiceClosed', data => handleNativeChromeEvent('invoice_closed', data));
+
+  // --- Local Zen-Room Draft Storage (`storage.local` 64 KiB + `storage.sync` <=4 KiB mirror -> `localStorage`) ---
   const SYNC_STORAGE_MAX_BYTES = 4096;
   const utf8ByteLen = s => {
     const str = String(s || '');
@@ -273,12 +1664,14 @@
     return {
       schema_version: 1,
       profile: {
-        user_id: 1,
-        username: 'dharma_practitioner',
-        display_name: '修行行者',
+        authenticated: false,
+        openid: '',
+        user_id: 0,
+        username: '',
+        display_name: '',
         avatar_url: '',
-        bio: '愿以此功德，普及于一切',
-        user_no: 10001,
+        bio: '',
+        user_no: 0,
         is_vip: false,
         vip_plan: 'free',
         vip_expires_at: null,
@@ -289,7 +1682,7 @@
         total_practice_sessions: 0,
         total_practice_minutes: 0,
         total_practice_chants: 0,
-        consecutive_days: 1,
+        consecutive_days: 0,
         locked_practice_title: null,
       },
       locked_practice: null,
@@ -308,12 +1701,10 @@
   }
 
   let localStore = defaultLocalStore();
-  let lastAppliedTransferId = null;
   let isReconcilingPersistedState = false;
-  let skipInitialTransferCreditTxId = null;
 
   function computePracticeStats(records) {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = formatLocalYMD(new Date());
     let today_count = 0, today_duration_minutes = 0, total_count = 0, total_duration_minutes = 0;
     let today_sutra = null;
     const days = new Set(), bySub = new Map();
@@ -340,23 +1731,23 @@
       total_count,
       total_duration_minutes,
       total_days: days.size,
-      consecutive_days: Math.max(days.size, 0),
+      consecutive_days: computeContiguousStreak(days, today),
       by_subject: Array.from(bySub.values()).map(s => ({ sutra_name: s.sutra_name, count: s.count, duration_minutes: s.duration_minutes, days: s.daysSet.size })),
     };
   }
 
   async function storageReadKey(key, opts = {}) {
-    const preferLocal = Boolean(opts && opts.preferLocal) || isOfflineFappMode();
+    const preferLocal = Boolean(opts && opts.preferLocal);
     if (hostBridge.isAvailable()) {
       let localVal = null;
       let syncVal = null;
       try {
-        const res = await hostBridge.call('storage.local.get', { keys: [key] }, 800);
+        const res = await hostBridge.call('storage.local.get', { keys: [key] }, 3000);
         const v = res?.items?.[key] ?? res?.[key];
         if (typeof v === 'string' && v.length > 0) localVal = v;
       } catch (_) {}
       try {
-        const res = await hostBridge.call('storage.sync.get', { keys: [key] }, 800);
+        const res = await hostBridge.call('storage.sync.get', { keys: [key] }, 3000);
         const v = res?.items?.[key] ?? res?.[key];
         if (typeof v === 'string' && v.length > 0) syncVal = v;
       } catch (_) {}
@@ -406,17 +1797,17 @@
     const byteLen = utf8ByteLen(value);
     if (hostBridge.isAvailable()) {
       const items = { [key]: value };
-      hostBridge.call('storage.local.set', { items }, 1000).catch(() => {});
-      if (byteLen <= SYNC_STORAGE_MAX_BYTES) {
-        hostBridge.call('storage.sync.set', { items }, 1000).catch(() => {
-          hostBridge.call('storage.sync.remove', { keys: [key] }, 800).catch(() => {});
+      hostBridge.call('storage.local.set', { items }, 3000).catch(() => {});
+      if (key !== AUTH_SESSION_KEY && byteLen <= SYNC_STORAGE_MAX_BYTES) {
+        hostBridge.call('storage.sync.set', { items }, 3000).catch(() => {
+          hostBridge.call('storage.sync.remove', { keys: [key] }, 3000).catch(() => {});
         });
-      } else {
-        hostBridge.call('storage.sync.remove', { keys: [key] }, 800).catch(() => {});
+      } else if (key !== AUTH_SESSION_KEY) {
+        hostBridge.call('storage.sync.remove', { keys: [key] }, 3000).catch(() => {});
       }
     }
     const tg = getTg();
-    if (byteLen <= SYNC_STORAGE_MAX_BYTES && tg && tg.CloudStorage && typeof tg.CloudStorage.setItem === 'function') {
+    if (key !== AUTH_SESSION_KEY && byteLen <= SYNC_STORAGE_MAX_BYTES && tg && tg.CloudStorage && typeof tg.CloudStorage.setItem === 'function') {
       try { tg.CloudStorage.setItem(key, value); } catch (_) {}
     }
   }
@@ -458,7 +1849,11 @@
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
           const defaults = defaultLocalStore();
-          const mergedProfile = Object.assign({}, defaults.profile, (parsed.profile && typeof parsed.profile === 'object') ? parsed.profile : {});
+          const parsedProf = (parsed.profile && typeof parsed.profile === 'object') ? parsed.profile : {};
+          const isUnauthLegacy = !parsedProf.authenticated && !parsedProf.openid;
+          const mergedProfile = isUnauthLegacy
+            ? defaults.profile
+            : Object.assign({}, defaults.profile, parsedProf);
           localStore = Object.assign(defaults, parsed, { profile: mergedProfile });
         }
       } catch (_) {}
@@ -473,8 +1868,6 @@
         localStore.country_list = lastVm.country_list.slice();
       }
       localStore.is_looping = !!lastVm.is_looping;
-      localStore.is_field_energy_mode = !!lastVm.is_field_energy_mode;
-      localStore.is_local_loopback_enabled = !!lastVm.is_local_loopback_enabled;
       localStore.chant_count = Number(lastVm.chant_count) || 0;
       localStore.is_in_session = !!lastVm.is_in_session;
     }
@@ -482,171 +1875,6 @@
     storageWriteKey(LOCAL_STATE_KEY, JSON.stringify(localStore), immediate);
   }
 
-  function handleOfflineEffect(ef) {
-    const body = ef.body || {};
-    if (ef.response_type === 'bootstrap') {
-      const stats = computePracticeStats(localStore.practice_records);
-      return {
-        response_type: 'bootstrap',
-        ok: true,
-        payload: {
-          profile: localStore.profile,
-          locked_practice: localStore.locked_practice,
-          leaderboard: [{
-            user_id: localStore.profile.user_id,
-            username: localStore.profile.username,
-            display_name: localStore.profile.display_name,
-            avatar: null,
-            total_bytes: localStore.profile.total_transfer_bytes,
-            total_bytes_formatted: `${localStore.profile.total_transfer_bytes} B`,
-            total_records: localStore.practice_records.length,
-            total_count: stats.total_count,
-            total_duration: stats.total_duration_minutes,
-            total_days: stats.total_days,
-            latest_sutra: stats.today_sutra,
-            latest_record_date: localStore.practice_records[0]?.record_date || null,
-            rank: 1,
-            follower_count: 0,
-            following_count: 0,
-            is_following: false,
-            is_self: true,
-          }],
-          practice_leaderboard: [],
-          practice_records: localStore.practice_records,
-          practice_stats: stats,
-          unlocked_achievement_ids: localStore.unlocked_achievement_ids,
-          online_global_sending_count: 1,
-          online_zen_room_count: 1,
-        },
-      };
-    }
-    if (ef.response_type === 'transfer_recorded') {
-      if (isReconcilingPersistedState) {
-        return {
-          response_type: 'transfer_recorded',
-          ok: true,
-          payload: {
-            total_transfer_bytes: localStore.profile.total_transfer_bytes,
-            total_transfer_count: localStore.profile.total_transfer_count,
-          },
-        };
-      }
-      if (skipInitialTransferCreditTxId !== null && skipInitialTransferCreditTxId === lastAppliedTransferId) {
-        skipInitialTransferCreditTxId = null;
-        return {
-          response_type: 'transfer_recorded',
-          ok: true,
-          payload: {
-            total_transfer_bytes: localStore.profile.total_transfer_bytes,
-            total_transfer_count: localStore.profile.total_transfer_count,
-          },
-        };
-      }
-      localStore.profile.total_transfer_bytes += Number(body.bytes_sent) || 0;
-      localStore.profile.total_transfer_count += Number(body.beam_count) || 1;
-      persistLocalStore();
-      return {
-        response_type: 'transfer_recorded',
-        ok: true,
-        payload: {
-          total_transfer_bytes: localStore.profile.total_transfer_bytes,
-          total_transfer_count: localStore.profile.total_transfer_count,
-        },
-      };
-    }
-    if (ef.response_type === 'practice_session_saved') {
-      const today = new Date().toISOString().slice(0, 10);
-      const rec = {
-        id: localStore.next_record_id++,
-        sutra_name: body.sutra || localStore.locked_practice?.title || '心经',
-        sutra_source: 'zen_room',
-        duration_minutes: Number(body.duration_minutes) || 1,
-        chant_count: Number(body.chant_count) || 1,
-        record_date: today,
-        local_time: new Date().toTimeString().slice(0, 5),
-        is_manual: false,
-        notes: body.notes || null,
-        start_time: null,
-        end_time: null,
-        created_at: new Date().toISOString(),
-      };
-      localStore.practice_records.unshift(rec);
-      localStore.profile.total_practice_sessions += 1;
-      localStore.profile.total_practice_minutes += rec.duration_minutes;
-      localStore.profile.total_practice_chants += rec.chant_count;
-      persistLocalStore();
-      return {
-        response_type: 'practice_session_saved',
-        ok: true,
-        payload: { record: rec, practice_stats: computePracticeStats(localStore.practice_records), profile: localStore.profile },
-      };
-    }
-    if (ef.response_type === 'practice_records_refreshed') {
-      if (ef.method === 'POST') {
-        localStore.practice_records.unshift({
-          id: localStore.next_record_id++,
-          sutra_name: body.sutra_name || '心经',
-          sutra_source: 'manual',
-          duration_minutes: Number(body.duration_minutes) || 0,
-          chant_count: Number(body.chant_count) || 1,
-          record_date: body.record_date || new Date().toISOString().slice(0, 10),
-          local_time: body.local_time || '08:00',
-          is_manual: true,
-          notes: body.notes || null,
-          start_time: null,
-          end_time: null,
-          created_at: new Date().toISOString(),
-        });
-      } else if (ef.method === 'PUT') {
-        const id = Number((ef.url || '').split('/').pop());
-        const idx = localStore.practice_records.findIndex(r => r.id === id);
-        if (idx >= 0) {
-          localStore.practice_records[idx] = Object.assign({}, localStore.practice_records[idx], body);
-        }
-      } else if (ef.method === 'DELETE') {
-        const id = Number((ef.url || '').split('/').pop());
-        localStore.practice_records = localStore.practice_records.filter(r => r.id !== id);
-      }
-      persistLocalStore();
-      return {
-        response_type: 'practice_records_refreshed',
-        ok: true,
-        payload: { practice_records: localStore.practice_records, practice_stats: computePracticeStats(localStore.practice_records) },
-      };
-    }
-    if (ef.response_type === 'profile_updated') {
-      if (body.display_name) localStore.profile.display_name = body.display_name;
-      if (body.bio != null) localStore.profile.bio = body.bio;
-      if (body.locale) localStore.profile.locale = body.locale;
-      if (body.locked_practice) {
-        localStore.locked_practice = body.locked_practice;
-        localStore.profile.locked_practice_title = body.locked_practice.title;
-      }
-      persistLocalStore();
-      return { response_type: 'profile_updated', ok: true, payload: { profile: localStore.profile, locked_practice: localStore.locked_practice } };
-    }
-    if (ef.response_type === 'membership_activated') {
-      localStore.profile.is_vip = true;
-      localStore.profile.vip_plan = body.plan || 'yearly';
-      persistLocalStore();
-      return { response_type: 'membership_activated', ok: true, payload: { profile: localStore.profile } };
-    }
-    if (ef.response_type === 'leaderboard_fetched') {
-      return { response_type: 'leaderboard_fetched', ok: true, payload: { kind: ef.url.includes('practice') ? 'practice' : 'global', entries: [] } };
-    }
-    if (ef.response_type === 'heartbeat_ack') {
-      return { response_type: 'heartbeat_ack', ok: true, payload: { activity_type: body.activity_type || 'global', online_count: 1 } };
-    }
-    if (ef.response_type === 'ai_chat_reply') {
-      const q = String(body.message || '').trim();
-      return {
-        response_type: 'ai_chat_reply',
-        ok: true,
-        payload: { reply: `南无阿弥陀佛。当前处于离线优先 (.fapp) 本地禅室模式，已收到您的提问「${q || '修行指引'}」。您可以随时在本地诵读八大经典、开启全球法布施或记录共修，联网后将自动同步功德数据。` },
-      };
-    }
-    return { response_type: ef.response_type, ok: true, payload: {} };
-  }
 
   const canvas = document.getElementById('scene');
   const ctx = (canvas && (canvas.getContext('2d', { alpha: false }) || canvas.getContext('2d'))) || null;
@@ -1422,41 +2650,180 @@
     }
   }
 
-  function emitHostSendData(dataStr) {
-    if (hostBridge.isAvailable()) {
-      hostBridge.call('chat.sendData', { data: dataStr }, 1000).catch(() => {});
+  async function emitHostSendData(dataStr) {
+    try {
+      if (hostBridge.isAvailable()) {
+        await hostBridge.call('chat.sendData', { data: dataStr }, 10_000);
+        showDirectToast('✅ 数据已发送至对话');
+        return;
+      }
+      const tg = getTg();
+      if (tg && typeof tg.sendData === 'function') {
+        tg.sendData(dataStr);
+        showDirectToast('✅ 数据已发送至对话');
+        return;
+      }
+      throw new Error('当前环境未连接聊天对话通道');
+    } catch (err) {
+      showDirectToast(`❌ 发送至对话失败: ${(err && err.message) || '未知错误'}`, 4000);
     }
-    const tg = getTg();
-    if (tg && typeof tg.sendData === 'function') {
-      try { tg.sendData(dataStr); } catch (_) {}
+  }
+
+  function saveOfflineZenDraftEffect(ef) {
+    const body = ef.body || {};
+    const now = new Date();
+    const today = formatLocalYMD(now);
+    const nowHm = formatLocalHHMM(now);
+    if (ef.response_type === 'practice_session_saved') {
+      const rec = {
+        id: localStore.next_record_id++,
+        sutra_name: body.sutra || localStore.locked_practice?.title || '未命名功课',
+        sutra_source: 'zen_room',
+        duration_minutes: Number(body.duration_minutes) || 1,
+        chant_count: Number(body.chant_count) || 1,
+        record_date: today,
+        local_time: nowHm,
+        is_manual: false,
+        notes: body.notes || null,
+        start_time: null,
+        end_time: null,
+        created_at: now.toISOString(),
+      };
+      localStore.practice_records.unshift(rec);
+      localStore.profile.total_practice_sessions += 1;
+      localStore.profile.total_practice_minutes += rec.duration_minutes;
+      localStore.profile.total_practice_chants += rec.chant_count;
+      const stats = computePracticeStats(localStore.practice_records);
+      localStore.profile.consecutive_days = stats.consecutive_days;
+      persistLocalStore();
+      showDirectToast('已保存至本机（离线，未同步云端）');
+      return {
+        response_type: 'practice_session_saved',
+        ok: true,
+        payload: { record: rec, practice_stats: stats, profile: localStore.profile, synced_to_cloud: false },
+      };
     }
+    if (ef.response_type === 'practice_records_refreshed') {
+      if (ef.method === 'POST') {
+        localStore.practice_records.unshift({
+          id: localStore.next_record_id++,
+          sutra_name: body.sutra_name || localStore.locked_practice?.title || '未命名功课',
+          sutra_source: 'manual',
+          duration_minutes: Number(body.duration_minutes) || 0,
+          chant_count: Number(body.chant_count) || 1,
+          record_date: body.record_date || today,
+          local_time: body.local_time || nowHm,
+          is_manual: true,
+          notes: body.notes || null,
+          start_time: null,
+          end_time: null,
+          created_at: now.toISOString(),
+        });
+      } else if (ef.method === 'PUT') {
+        const id = Number((ef.url || '').split('/').pop());
+        const idx = localStore.practice_records.findIndex(r => r.id === id);
+        if (idx >= 0) localStore.practice_records[idx] = Object.assign({}, localStore.practice_records[idx], body);
+      } else if (ef.method === 'DELETE') {
+        const id = Number((ef.url || '').split('/').pop());
+        localStore.practice_records = localStore.practice_records.filter(r => r.id !== id);
+      }
+      const stats = computePracticeStats(localStore.practice_records);
+      localStore.profile.consecutive_days = stats.consecutive_days;
+      persistLocalStore();
+      showDirectToast('功课记录已保存至本机（离线，未同步云端）');
+      return {
+        response_type: 'practice_records_refreshed',
+        ok: true,
+        payload: { practice_records: localStore.practice_records, practice_stats: stats },
+      };
+    }
+    return null;
   }
 
   function runEffects(effects) {
     for (const ef of (effects || [])) {
-      if (ef.kind === 'http') {
-        if (isOfflineFappMode() || !navigator.onLine) {
-          const offlineRes = handleOfflineEffect(ef);
-          setTimeout(() => applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify(offlineRes))), 0);
+      if (ef.kind === 'start_real_broadcast') {
+        startRealBroadcast();
+      } else if (ef.kind === 'cancel_real_broadcast') {
+        cancelRealBroadcast(ef.session_id || null);
+      } else if (ef.kind === 'create_payment_order') {
+        startRealPayment(ef.sku_id, ef.preferred_rail || null, ef.currency || null);
+      } else if (ef.kind === 'verify_payment_order') {
+        if (ef.order_id) verifyPaymentOrder(ef.order_id, 0);
+      } else if (ef.kind === 'http') {
+        if (ef.response_type === 'bootstrap') {
+          if (bootSettled) {
+            refreshAuthoritativeBootstrap();
+          }
           continue;
         }
-        const headers = { 'X-Telegram-Init-Data': getInitData() };
-        if (window.__TG_AUTH_TOKEN__) headers['Authorization'] = 'Bearer ' + window.__TG_AUTH_TOKEN__;
-        if (ef.body) headers['Content-Type'] = 'application/json';
-        fetch(ef.url, { method: ef.method, headers, body: ef.body ? JSON.stringify(ef.body) : undefined })
-          .then(async r => ({ response_type: ef.response_type, ok: r.ok, payload: await r.json().catch(() => ({})) }))
-          .then(res => {
-            if (!res.ok) return handleOfflineEffect(ef);
-            if (res.response_type === 'bootstrap' && res.payload?.profile) {
-              localStore.profile = res.payload.profile;
-              localStore.locked_practice = res.payload.locked_practice || null;
-              localStore.practice_records = res.payload.practice_records || [];
-              persistLocalStore();
+        if (ef.response_type === 'nodes_loaded') {
+          if (bootSettled) probeServerHealthAndNodes();
+          continue;
+        }
+        if (ef.response_type === 'plans_loaded') {
+          if (bootSettled) loadPaymentPlans().then(() => forceHudRefresh());
+          continue;
+        }
+        if (!apiBaseUrl || !serverReachable) {
+          const localDraft = saveOfflineZenDraftEffect(ef);
+          if (localDraft) {
+            setTimeout(() => applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify(localDraft))), 0);
+          } else {
+            const errMsg = ef.response_type === 'ai_chat_reply'
+              ? '当前处于离线状态，无法连接 AI 服务'
+              : '当前处于离线状态，无法连接服务器';
+            setTimeout(() => applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify({
+              response_type: ef.response_type,
+              ok: false,
+              error: errMsg,
+            }))), 0);
+          }
+          continue;
+        }
+        apiFetchJson(ef.url, {
+          method: ef.method,
+          body: ef.body ? JSON.stringify(ef.body) : undefined,
+        }).then(res => {
+          if (!res.ok) {
+            if (res.status === 0 && (ef.response_type === 'practice_session_saved' || ef.response_type === 'practice_records_refreshed')) {
+              const localDraft = saveOfflineZenDraftEffect(ef);
+              if (localDraft) {
+                applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify(localDraft)));
+                return;
+              }
             }
-            return res;
-          })
-          .catch(() => handleOfflineEffect(ef))
-          .then(res => applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify(res))));
+            if (ef.response_type === 'ai_chat_reply' && res.status === 503) {
+              applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify({
+                response_type: 'ai_chat_unavailable',
+                ok: true,
+                payload: { message: res.error || 'AI 服务当前未配置或不可用' },
+              })));
+              return;
+            }
+            applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify({
+              response_type: ef.response_type,
+              ok: false,
+              error: res.error || '服务器请求失败',
+            })));
+            return;
+          }
+          const rawPayload = (res.data && res.data.payload && typeof res.data.payload === 'object' && !Array.isArray(res.data.payload))
+            ? res.data.payload
+            : (res.data || {});
+          const payload = Object.assign({}, rawPayload);
+          if (ef.response_type === 'practice_session_saved') {
+            payload.synced_to_cloud = true;
+            if (payload.profile) authState.profile = payload.profile;
+          } else if (ef.response_type === 'profile_updated' && payload.profile) {
+            authState.profile = payload.profile;
+          }
+          applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify({
+            response_type: ef.response_type,
+            ok: true,
+            payload,
+          })));
+        });
       } else if (ef.kind === 'cloud_storage_set') {
         storageWriteKey(ef.key, ef.value);
       } else if (ef.kind === 'send_data') {
@@ -1467,43 +2834,47 @@
 
   const segPill = (mode, can3d, cmdType, isZen) => h('div', { class: 'seg' + (isZen ? ' zen-seg' : '') }, ['two_d', 'three_d'].map(m => h('button', { class: mode === m ? 'on' : '', 'data-mode': m, text: (m === 'three_d' && !can3d ? '🔒 ' : '') + (m === 'two_d' ? '2D' : '3D'), onClick: () => dispatch({ type: cmdType, mode: m }) })));
 
-  let activeLoopMaxRounds = 0, activeLoopIntervalSecs = 0;
-
   const snapshotSummary = () => {
     if (!lastVm) {
       if (bootError) return { ok: false, boot_error: bootError, status_text: 'WASM 加载失败: ' + bootError };
       return null;
     }
+    const isAuthed = !!(authState.authenticated || lastVm.authenticated);
+    const isTx = !!(activeBroadcast.running || lastVm.is_transferring);
+    const verifiedBytes = Number(lastVm.profile?.total_transfer_bytes) || 0;
     let status_text = '';
-    if (lastVm.is_transferring) {
-      const loopTag = lastVm.is_looping
-        ? ` · 循环第 ${lastVm.loop_count || 1} 轮${activeLoopMaxRounds > 0 ? '/' + activeLoopMaxRounds : ''}`
-        : '';
-      status_text = `发送中: 《${lastVm.current_sending_scripture || '经典'}》 → ${lastVm.current_sending_country || 'ALL'}${loopTag} · 已传 ${lastVm.global_data_sent_formatted || '0 B'}`;
+    if (isTx) {
+      const sent = activeBroadcast.uploadedBytes || lastVm.verified_bytes_sent || 0;
+      const tot = activeBroadcast.totalBytes || lastVm.total_bytes_to_send || 0;
+      status_text = `真实传输中: 《${activeBroadcast.title || lastVm.current_sending_scripture || '文件'}》 · ${formatBytesShort(sent)} / ${formatBytesShort(tot)}`;
+    } else if (activeBroadcast.status === 'completed' && activeBroadcast.receiptText) {
+      status_text = activeBroadcast.receiptText;
     } else if (lastVm.is_in_session) {
       status_text = `禅室共修进行中 · 念诵 ${lastVm.chant_count || 0} 遍`;
-    } else if (lastVm.global_data_sent_formatted && lastVm.global_sent_count > 0) {
-      status_text = `已累计传经: ${lastVm.global_data_sent_formatted} · 页面: ${lastVm.active_tab || 'home'}`;
+    } else if (!serverReachable) {
+      status_text = '离线 · 无法连接服务器';
+    } else if (!isAuthed) {
+      status_text = '未登录 · 请使用 Fabushi 账号登录';
+    } else if (verifiedBytes > 0) {
+      status_text = `已验证累计传输: ${formatBytesShort(verifiedBytes)} · 页面: ${lastVm.active_tab || 'home'}`;
+    } else {
+      status_text = `已连接 ${serverHostLabel || 'Fabushi'} · 就绪`;
     }
     return {
       appId: APP_ID,
-      offlineMode: isOfflineFappMode(),
+      offlineMode: !serverReachable,
+      serverReachable,
+      serverHost: serverHostLabel || null,
+      authenticated: isAuthed,
       active_tab: lastVm.active_tab,
       activeTab: lastVm.active_tab,
-      is_transferring: lastVm.is_transferring,
-      isTransferring: lastVm.is_transferring,
-      is_looping: !!lastVm.is_looping,
-      isLooping: !!lastVm.is_looping,
-      loop_count: lastVm.loop_count || 0,
-      loopCount: lastVm.loop_count || 0,
-      max_rounds: activeLoopMaxRounds,
-      maxRounds: activeLoopMaxRounds,
-      interval_secs: activeLoopIntervalSecs,
-      intervalSecs: activeLoopIntervalSecs,
-      current_sending_scripture: lastVm.current_sending_scripture,
-      currentSendingScripture: lastVm.current_sending_scripture,
-      current_sending_country: lastVm.current_sending_country,
-      currentSendingCountry: lastVm.current_sending_country,
+      is_transferring: isTx,
+      isTransferring: isTx,
+      current_sending_scripture: activeBroadcast.title || lastVm.current_sending_scripture,
+      currentSendingScripture: activeBroadcast.title || lastVm.current_sending_scripture,
+      verified_bytes_sent: activeBroadcast.uploadedBytes || lastVm.verified_bytes_sent || 0,
+      total_bytes_to_send: activeBroadcast.totalBytes || lastVm.total_bytes_to_send || 0,
+      last_verified_sha256: activeBroadcast.sha256 || lastVm.last_verified_sha256 || null,
       global_sent_count: lastVm.global_sent_count,
       globalSentCount: lastVm.global_sent_count,
       global_data_sent_formatted: lastVm.global_data_sent_formatted,
@@ -1516,10 +2887,10 @@
       todayChants: lastVm.practice_stats?.today_count || 0,
       consecutiveDays: lastVm.practice_stats?.consecutive_days || 0,
       locked_practice: lastVm.locked_practice,
-      total_transfer_bytes: lastVm.profile?.total_transfer_bytes,
-      total_transfer_count: lastVm.profile?.total_transfer_count,
-      total_practice_sessions: lastVm.profile?.total_practice_sessions,
-      total_practice_chants: lastVm.profile?.total_practice_chants,
+      total_transfer_bytes: verifiedBytes,
+      total_transfer_count: lastVm.profile?.total_transfer_count || 0,
+      total_practice_sessions: lastVm.profile?.total_practice_sessions || 0,
+      total_practice_chants: lastVm.profile?.total_practice_chants || 0,
       status_text,
       statusText: status_text,
     };
@@ -1559,7 +2930,7 @@
   }
 
   let liveEls = {};
-  let lastLiveRendered = { oh: null, xt: null, xs: null, xb: null, xp: null, oz: null, zt: null };
+  let lastLiveRendered = { oh: null, ohCls: null, xt: null, xs: null, xb: null, xp: null, oz: null, zt: null };
   function resetLiveElCache() {
     liveEls = {
       oh: document.getElementById('online-home-pill'),
@@ -1570,7 +2941,7 @@
       oz: document.getElementById('online-zen-pill'),
       zt: document.getElementById('zen-timer'),
     };
-    lastLiveRendered = { oh: null, xt: null, xs: null, xb: null, xp: null, oz: null, zt: null };
+    lastLiveRendered = { oh: null, ohCls: null, xt: null, xs: null, xb: null, xp: null, oz: null, zt: null };
   }
 
   function mergeLiveIntoVm(live) {
@@ -1583,8 +2954,6 @@
     lastVm.online_zen_room_count = live.online_zen_room_count;
     lastVm.is_transferring = live.is_transferring;
     lastVm.is_looping = live.is_looping;
-    lastVm.is_field_energy_mode = live.is_field_energy_mode;
-    lastVm.is_local_loopback_enabled = live.is_local_loopback_enabled;
     lastVm.current_sending_scripture = live.current_sending_scripture;
     lastVm.current_sending_country = live.current_sending_country;
     lastVm.current_country_progress = live.current_country_progress;
@@ -1592,8 +2961,6 @@
     lastVm.global_sent_count = live.global_sent_count;
     lastVm.global_data_sent_formatted = live.global_data_sent_formatted;
     lastVm.loop_count = live.loop_count;
-    lastVm.loopback_count = live.loopback_count;
-    lastVm.field_broadcast_count = live.field_broadcast_count;
     lastVm.is_in_session = live.is_in_session;
     lastVm.is_paused = live.is_paused;
     lastVm.session_elapsed_secs = live.session_elapsed_secs;
@@ -1602,6 +2969,13 @@
     lastVm.is_circumambulating = live.is_circumambulating;
     lastVm.incense_progress = live.incense_progress;
     lastVm.globe_rot_lon_deg = live.globe_rot_lon_deg;
+    if (live.authenticated !== undefined) lastVm.authenticated = live.authenticated;
+    if (live.verified_bytes_sent !== undefined) lastVm.verified_bytes_sent = live.verified_bytes_sent;
+    if (live.total_bytes_to_send !== undefined) lastVm.total_bytes_to_send = live.total_bytes_to_send;
+    if (live.transfer_throughput_bps !== undefined) lastVm.transfer_throughput_bps = live.transfer_throughput_bps;
+    if (live.transfer_chunks_acked !== undefined) lastVm.transfer_chunks_acked = live.transfer_chunks_acked;
+    if (live.transfer_total_chunks !== undefined) lastVm.transfer_total_chunks = live.transfer_total_chunks;
+    if (live.last_verified_sha256 !== undefined) lastVm.last_verified_sha256 = live.last_verified_sha256;
     if (lastVm.profile) {
       lastVm.profile.total_transfer_bytes = live.total_transfer_bytes;
       lastVm.profile.total_transfer_count = live.total_transfer_count;
@@ -1611,40 +2985,56 @@
   let lastReportedStatus = '', lastStatusPushAt = 0;
   function syncLiveMetrics(vm, forceReport = false) {
     if (!vm) return;
-    if (vm.is_transferring && vm.is_looping && activeLoopMaxRounds > 0 && vm.loop_count > activeLoopMaxRounds) {
-      activeLoopMaxRounds = 0;
-      activeLoopIntervalSecs = 0;
-      setTimeout(() => { if (wasm && lastVm && lastVm.is_transferring) dispatch({ type: 'stop_transfer' }); }, 0);
-    } else if (!vm.is_transferring && (activeLoopMaxRounds > 0 || activeLoopIntervalSecs > 0)) {
-      activeLoopMaxRounds = 0;
-      activeLoopIntervalSecs = 0;
-    }
-    const s = vm.strings || {};
+    const isAuthed = !!(authState.authenticated || vm.authenticated);
     if (liveEls.oh) {
-      const v = isOfflineFappMode() ? `🪷 离线禅境 · ${vm.global_sent_count} 国` : `${s.online_global_prefix || ''} ${vm.online_global_sending_count}`;
-      if (v !== lastLiveRendered.oh) { lastLiveRendered.oh = v; liveEls.oh.textContent = v; }
+      let txt, cls;
+      if (!apiBaseUrl || !serverReachable) {
+        txt = '⚠️ 离线 · 无法连接服务器';
+        cls = 'pill pill-err';
+      } else if (!isAuthed) {
+        txt = '🔐 未登录 · Fabushi';
+        cls = 'pill pill-warn';
+      } else {
+        const nodeCnt = activeNodes.length || (Array.isArray(vm.nodes) && vm.nodes.length) || 1;
+        txt = `🟢 已连接 · ${serverHostLabel || 'Fabushi'} · ${nodeCnt} 节点`;
+        cls = 'pill pill-ok';
+      }
+      if (txt !== lastLiveRendered.oh) { lastLiveRendered.oh = txt; liveEls.oh.textContent = txt; }
+      if (cls !== lastLiveRendered.ohCls) { lastLiveRendered.ohCls = cls; liveEls.oh.className = cls; }
     }
+    const sent = activeBroadcast.running ? activeBroadcast.uploadedBytes : (vm.verified_bytes_sent || 0);
+    const total = activeBroadcast.running ? activeBroadcast.totalBytes : (vm.total_bytes_to_send || 0);
+    const chunksAcked = activeBroadcast.running ? activeBroadcast.chunksAcked : (vm.transfer_chunks_acked || 0);
+    const totalChunks = activeBroadcast.running ? activeBroadcast.totalChunks : (vm.transfer_total_chunks || 0);
+    const bps = activeBroadcast.running ? activeBroadcast.speedBps : (vm.transfer_throughput_bps || 0);
+    const ratio = total > 0 ? Math.max(0, Math.min(1, sent / total)) : 0;
+    const pct = Math.round(ratio * 100);
     if (liveEls.xt) {
-      const v = `${vm.is_current_material_completed ? '已完成' : '正在发送'}《${vm.current_sending_scripture}》`;
+      const title = activeBroadcast.title || vm.current_sending_scripture || '文件';
+      const prefix = activeBroadcast.status === 'committing'
+        ? '正在校验 SHA-256'
+        : (activeBroadcast.status === 'starting' ? '正在创建会话' : '正在真实传输');
+      const v = `${prefix}《${title}》`;
       if (v !== lastLiveRendered.xt) { lastLiveRendered.xt = v; liveEls.xt.textContent = v; }
     }
     if (liveEls.xs) {
-      const v = `${vm.global_sent_count} 国 · ${vm.global_data_sent_formatted}`;
+      const v = `${formatBytesShort(sent)} / ${formatBytesShort(total)} (${pct}%)`;
       if (v !== lastLiveRendered.xs) { lastLiveRendered.xs = v; liveEls.xs.textContent = v; }
     }
     if (liveEls.xb) {
-      const v = `发送到 ${vm.current_sending_country}${vm.is_looping ? ` · 第 ${vm.loop_count} 轮${activeLoopMaxRounds > 0 ? '/' + activeLoopMaxRounds : ''}` : ''}${vm.is_field_energy_mode ? ` · 场能 ${vm.field_broadcast_count}` : ''}${vm.is_local_loopback_enabled ? ` · 转经轮 ${vm.loopback_count}` : ''}`;
+      const speedTxt = bps > 0 ? formatSpeed(bps) : '等待服务器确认...';
+      const v = `分片 ${chunksAcked} / ${totalChunks || '?'} · ${speedTxt} · ${activeBroadcast.nodeLabel || serverHostLabel || '主节点'}`;
       if (v !== lastLiveRendered.xb) { lastLiveRendered.xb = v; liveEls.xb.textContent = v; }
     }
     if (liveEls.xp) {
-      const pct = Math.max(0, Math.min(100, Math.round((vm.current_country_progress || 0) * 100)));
-      if (pct !== lastLiveRendered.xp) {
-        lastLiveRendered.xp = pct;
-        liveEls.xp.style.transform = `scaleX(${(pct / 100).toFixed(2)})`;
+      const scaled = ratio.toFixed(4);
+      if (scaled !== lastLiveRendered.xp) {
+        lastLiveRendered.xp = scaled;
+        liveEls.xp.style.transform = `scaleX(${scaled})`;
       }
     }
     if (liveEls.oz) {
-      const v = `🧘 ${vm.online_zen_room_count}`;
+      const v = serverReachable ? `🧘 ${Number(vm.online_zen_room_count) || 0}` : '🧘 离线';
       if (v !== lastLiveRendered.oz) { lastLiveRendered.oz = v; liveEls.oz.textContent = v; }
     }
     if (liveEls.zt) {
@@ -1661,7 +3051,7 @@
           navigator.modelContext.reportStatus(snap);
         }
         if (hostBridge.isAvailable()) {
-          hostBridge.call('ai.emitState', { state: snap }, 500).catch(() => {});
+          hostBridge.call('ai.emitState', { state: snap }, 1500).catch(() => {});
         }
       }
     }
@@ -1670,6 +3060,7 @@
   function renderHud(vm) {
     perfStats.hudRebuildCount += 1;
     const s = vm.strings;
+    const isAuthed = !!(authState.authenticated || vm.authenticated);
     const compFocused = document.activeElement?.id === 'composer-input' && canRestoreMiniAppFocus();
     if (document.activeElement?.id === 'composer-input' && !compFocused) {
       perfStats.focusStealBlockedCount += 1;
@@ -1680,8 +3071,7 @@
     const savedVal = keepInp ? existingInp.value : vm.composer_text;
     lastTab = vm.active_tab;
     hud.innerHTML = '';
-    if (vm.toast_message) { toastEl.textContent = vm.toast_message; toastEl.style.display = 'block'; clearTimeout(toastEl._t); toastEl._t = setTimeout(() => { toastEl.style.display = 'none'; dispatch({ type: 'clear_toast' }); }, 2800); }
-    else { toastEl.style.display = 'none'; }
+    if (vm.toast_message) { toastEl.textContent = vm.toast_message; toastEl.style.display = 'block'; clearTimeout(toastEl._t); toastEl._t = setTimeout(() => { toastEl.style.display = 'none'; dispatch({ type: 'clear_toast' }); }, 3200); }
     if (vm.recent_unlocked_achievement) {
       const a = vm.recent_unlocked_achievement;
       hud.append(h('div', { class: 'ach-pop pe', onClick: () => dispatch({ type: 'dismiss_achievement_popup' }) }, h('span', { style: 'font-size:24px', text: a.icon }), h('div', null, h('div', { style: 'font-weight:700;color:#FFD700', text: a.title }), h('div', { style: 'font-size:12px;opacity:.8', text: a.description }))));
@@ -1689,16 +3079,56 @@
     if (vm.active_tab === 'home') {
       const top = h('div', { class: 'row sp pe' },
         h('div', { class: 'row' },
-          h('div', { id: 'online-home-pill', class: 'pill' }),
-          isOfflineFappMode() && h('span', { class: 'mode-badge', text: '.fapp' })
+          h('button', {
+            id: 'online-home-pill',
+            class: 'pill',
+            onClick: async () => {
+              if (!serverReachable) {
+                const ok = await probeServerHealthAndNodes();
+                if (ok) { await attemptSilentLoginOnBoot(); showDirectToast(`已重新连接 ${serverHostLabel}`); }
+                else showDirectToast('仍无法连接服务器，请检查网络');
+                forceHudRefresh();
+              } else if (!isAuthed) {
+                await loginWithFabushi();
+              }
+            },
+          }),
+          isPackagedFappBundle() && h('span', { class: 'mode-badge', text: '.fapp' })
         ),
         h('button', { class: 'pill', text: '🏆 排行榜', onClick: () => dispatch({ type: 'open_leaderboard', open: true }) })
       );
-      const mid = vm.is_transferring ? h('div', { class: 'glass col pe', style: 'padding:10px 14px;align-self:center;width:min(96%,400px)' },
-        h('div', { class: 'row sp' }, h('strong', { id: 'xfer-title', style: 'font-size:13px' }), h('span', { id: 'xfer-stat', style: 'font-size:12px;color:#FFD700' })),
-        h('div', { id: 'xfer-sub', style: 'font-size:12px;opacity:.82' }),
-        h('div', { class: 'prog' }, h('i', { id: 'xfer-prog-bar' }))
-      ) : null;
+
+      let mid = null;
+      if (activeBroadcast.running || vm.is_transferring) {
+        mid = h('div', { class: 'glass col pe', style: 'padding:10px 14px;align-self:center;width:min(96%,420px)' },
+          h('div', { class: 'row sp' }, h('strong', { id: 'xfer-title', style: 'font-size:13px' }), h('span', { id: 'xfer-stat', style: 'font-size:12px;color:#FFD700' })),
+          h('div', { id: 'xfer-sub', style: 'font-size:12px;opacity:.85' }),
+          h('div', { class: 'prog' }, h('i', { id: 'xfer-prog-bar' }))
+        );
+      } else if (activeBroadcast.status === 'completed' && activeBroadcast.receiptText) {
+        mid = h('div', { class: 'receipt-card col pe', style: 'align-self:center;width:min(96%,420px)' },
+          h('div', { class: 'row sp' },
+            h('strong', { text: '✅ 真实传输完成' }),
+            h('button', { class: 'btn', style: 'padding:2px 8px;font-size:11px', text: '关闭', onClick: () => { activeBroadcast.status = 'idle'; activeBroadcast.receiptText = ''; forceHudRefresh(); } })
+          ),
+          h('div', { text: activeBroadcast.receiptText }),
+          activeBroadcast.sha256 && h('div', { style: 'font-size:11px;opacity:.85;font-family:monospace', text: `SHA-256: ${activeBroadcast.sha256.slice(0, 24)}…` })
+        );
+      } else if (activeBroadcast.status === 'error' && activeBroadcast.errorText) {
+        mid = h('div', { class: 'err-card row sp pe', style: 'align-self:center;width:min(96%,420px)' },
+          h('span', { text: `⚠️ ${activeBroadcast.errorText}` }),
+          h('button', { class: 'btn', style: 'padding:2px 8px;font-size:11px', text: '×', onClick: () => { activeBroadcast.status = 'idle'; activeBroadcast.errorText = ''; forceHudRefresh(); } })
+        );
+      } else if (serverReachable && !isAuthed) {
+        mid = h('div', { class: 'glass row sp pe', style: 'padding:10px 14px;align-self:center;width:min(96%,420px)' },
+          h('div', { class: 'col', style: 'gap:2px' },
+            h('strong', { style: 'font-size:13px', text: '使用 Fabushi 账号登录' }),
+            h('span', { style: 'font-size:11.5px;opacity:.78', text: '登录后可真实传输文件、同步功德与开通会员' })
+          ),
+          h('button', { class: 'btn btn-gold', disabled: authState.loading, text: authState.loading ? '登录中...' : '登录', onClick: () => loginWithFabushi() })
+        );
+      }
+
       const inp = keepInp ? existingInp : h('input', {
         id: 'composer-input',
         class: 'inp-bare',
@@ -1717,22 +3147,34 @@
       if (!keepInp || vm.composer_text === '') inp.value = vm.composer_text;
       hud.append(top, mid || h('div'), h('div', { class: 'glass col pe', style: 'padding:12px' },
         h('div', { class: 'row sp' }, h('strong', { style: 'font-size:14px', text: s.global_pudu }), segPill(vm.home_render_mode, vm.can_use_3d, 'select_home_render_mode', false)),
-        !vm.is_dharma_composer_mode && (vm.ai_messages.length > 0 || vm.is_ai_generating) && h('div', { class: 'chat-box col' }, vm.ai_messages.map(m => h('div', { class: 'bub ' + (m.is_user ? 'u' : 'a'), text: m.text })), vm.is_ai_generating && h('div', { class: 'bub a', text: '...' })),
+        !vm.is_dharma_composer_mode && (vm.ai_messages.length > 0 || vm.is_ai_generating) && h('div', { class: 'chat-box col' }, vm.ai_messages.map(m => h('div', { class: 'bub ' + (m.is_user ? 'u' : 'a'), style: m.is_error ? 'border:1px solid rgba(248,113,113,.5);color:#FECACA' : '', text: m.text })), vm.is_ai_generating && h('div', { class: 'bub a', text: '...' })),
         vm.is_plus_menu_open && h('div', { class: 'menu col' },
-          h('div', { class: 'row sp' }, h('button', { class: 'btn btn-purple grow', text: '🙏 全球法布施', onClick: () => dispatch({ type: 'activate_dharma_mode' }) }), h('button', { class: 'btn', text: '📎 添加图片和文件', onClick: () => filePicker.click() })),
-          h('div', { style: 'font-size:11px;opacity:.7', text: '八大经典' }), h('div', { class: 'wrap' }, vm.sutras.map(su => h('button', { class: 'chip', text: su.title, onClick: () => dispatch({ type: 'select_dharma_sutra', title: su.title }) }))),
-          h('div', { style: 'font-size:11px;opacity:.7', text: 'R2 法宝包' }), h('div', { class: 'wrap' }, vm.dharma_packages.map(pk => h('button', { class: 'chip', text: pk.display_name, onClick: () => dispatch({ type: 'select_dharma_package', key: pk.key }) })))
+          h('div', { class: 'row sp' }, h('button', { class: 'btn btn-purple grow', text: '🙏 全球法布施', onClick: () => dispatch({ type: 'activate_dharma_mode' }) }), h('button', { class: 'btn', text: '📎 选择本机文件', onClick: () => filePicker.click() })),
+          h('div', { style: 'font-size:11px;opacity:.7', text: '八大经典（真实 UTF-8 原文传输）' }),
+          h('div', { class: 'wrap' }, vm.sutras.map(su => h('button', {
+            class: 'chip',
+            text: su.title,
+            onClick: () => {
+              selectedLocalFile = null;
+              selectedInlineBytes = null;
+              selectedInlineMeta = null;
+              dispatch({ type: 'select_dharma_sutra', title: su.title });
+            },
+          })))
         ),
         vm.is_dharma_composer_mode && h('div', { class: 'wrap' },
-          h('span', { class: 'chip', text: '🙏 法布施 ×', onClick: () => dispatch({ type: 'clear_dharma_mode' }) }),
+          h('span', { class: 'chip', text: '🙏 法布施 ×', onClick: () => { selectedLocalFile = null; selectedInlineBytes = null; selectedInlineMeta = null; dispatch({ type: 'clear_dharma_mode' }); } }),
           h('span', { class: 'chip', text: `🌐 地区 ${vm.region_summary}`, onClick: () => dispatch({ type: 'open_region_selector', open: true }) }),
-          h('span', { class: 'chip', text: `🔁 ${vm.is_looping ? '循环' : '单轮'}`, onClick: () => dispatch({ type: 'toggle_looping' }) }),
-          vm.selected_content && h('span', { class: 'chip', text: `${vm.selected_content.kind === '本机文件' ? '📎' : '📖'} ${vm.selected_content.title} ×`, onClick: () => dispatch({ type: 'clear_selected_content' }) })
+          vm.selected_content && h('span', {
+            class: 'chip',
+            text: `${vm.selected_content.kind === '本机文件' ? '📎' : '📖'} ${vm.selected_content.title} (${formatBytesShort(vm.selected_content.size_bytes)}) ×`,
+            onClick: () => { selectedLocalFile = null; selectedInlineBytes = null; selectedInlineMeta = null; dispatch({ type: 'clear_selected_content' }); },
+          })
         ),
         h('div', { class: 'composer row' },
           h('button', { id: 'btn-plus', class: 'icon-btn', text: '+', onClick: () => dispatch({ type: 'toggle_plus_menu', open: null }) }), inp,
-          (vm.is_transferring || vm.is_ai_generating)
-            ? h('button', { id: 'btn-stop', class: 'icon-btn btn-red', text: '■', onClick: () => dispatch({ type: vm.is_transferring ? 'stop_transfer' : 'stop_ai_generation' }) })
+          (activeBroadcast.running || vm.is_transferring || vm.is_ai_generating)
+            ? h('button', { id: 'btn-stop', class: 'icon-btn btn-red', text: '■', onClick: () => (activeBroadcast.running || vm.is_transferring) ? cancelRealBroadcast() : dispatch({ type: 'stop_ai_generation' }) })
             : h('button', { id: 'btn-submit', class: 'icon-btn btn-gold', text: '↑', onClick: () => { syncComposerTextFast(inp.value); dispatch({ type: 'submit_composer' }); } })
         )
       ));
@@ -1750,20 +3192,75 @@
       );
       hud.append(top, center, bottom);
     } else {
-      const p = vm.profile, nextLoc = vm.locale === 'en' ? 'zh-CN' : 'en', canSend = hostBridge.isAvailable() || !!getTg()?.sendData;
-      hud.append(h('div', { class: 'col pe', style: 'padding-bottom:16px' },
-        h('div', { class: 'card row sp' },
-          h('div', { class: 'row grow' }, h('div', { class: 'icon-btn btn-purple', style: 'width:54px;height:54px;font-size:22px', text: (p.display_name || '?')[0].toUpperCase() }), h('div', { class: 'col grow', style: 'gap:2px' }, h('strong', { style: 'font-size:17px', text: p.display_name }), h('span', { style: 'font-size:12px;opacity:.7', text: `@${p.username} · 学号 ${p.user_no}` }), h('span', { style: 'font-size:12px;color:#FFD700', text: `一门深入: ${vm.locked_practice ? vm.locked_practice.title : '未选择'}` }))),
-          h('div', { class: 'col', style: 'gap:6px' }, h('button', { class: 'btn', text: s.edit_profile, onClick: () => dispatch({ type: 'open_edit_profile', open: true }) }), h('button', { class: 'btn', text: vm.locale === 'en' ? '中文' : 'EN', onClick: () => dispatch({ type: 'set_locale', locale: nextLoc }) }))
-        ),
-        h('div', { class: 'card row sp', style: 'background:linear-gradient(135deg,#B71C1C,#6A1B1A);cursor:pointer', onClick: () => dispatch({ type: 'open_practice_records', open: true }) }, h('div', null, h('div', { style: 'font-size:13px;opacity:.85', text: `${s.practice_records_title} · 今日 ${vm.practice_stats.today_count} 遍` }), h('strong', { style: 'font-size:18px', text: `累计 ${vm.practice_stats.total_count} 遍 · ${vm.practice_stats.consecutive_days} 天连续` })), h('span', { text: '›' })),
-        h('div', { class: 'card row sp', style: 'background:linear-gradient(135deg,#8B6A12,#4A3505)' }, h('div', null, h('strong', { text: p.is_vip ? `💎 ${s.membership_title} (${p.vip_plan})` : '普通用户' }), h('div', { style: 'font-size:12px;opacity:.85', text: p.is_vip ? '已解锁 3D 场景与本地转经轮' : '升级解锁 3D 地球、3D 佛像与转经轮' })), h('button', { class: 'btn btn-gold', text: p.is_vip ? '查看' : '升级', onClick: () => dispatch({ type: 'open_membership', open: true }) })),
-        h('div', { class: 'grid3' }, h('button', { class: 'card', text: '💎 会员', onClick: () => dispatch({ type: 'open_membership', open: true }) }), h('button', { class: 'card', text: '📊 修行记录', onClick: () => dispatch({ type: 'open_practice_records', open: true }) }), h('button', { class: 'card', text: '📖 藏经阁', onClick: () => dispatch({ type: 'open_sutra_reader', open: true, title: null }) })),
-        h('div', { class: 'card col' },
-          h('div', { class: 'row sp' }, h('strong', { style: 'font-size:13px', text: `🏆 修行成就 (${vm.achievements.filter(a => a.unlocked).length}/${vm.achievements.length})` }), canSend && h('button', { class: 'btn', style: 'padding:4px 10px;font-size:11px', text: '📤 回向对话', onClick: () => emitHostSendData(JSON.stringify({ type: 'dharma_summary', appId: APP_ID, sutra: vm.locked_practice?.title, transferBytes: p.total_transfer_bytes, chants: p.total_practice_chants })) })),
-          h('div', { class: 'wrap' }, vm.achievements.map(a => h('span', { class: 'chip', style: a.unlocked ? '' : 'opacity:.38;border-color:rgba(255,255,255,.15);color:#fff', text: `${a.icon} ${a.title}` })))
-        )
-      ));
+      const p = vm.profile || {}, nextLoc = vm.locale === 'en' ? 'zh-CN' : 'en';
+      const canSend = hostBridge.isAvailable() || !!getTg()?.sendData;
+      const safeAvatar = (typeof p.avatar_url === 'string' && /^https?:\/\//i.test(p.avatar_url.trim())) ? p.avatar_url.trim() : '';
+      const shortOpenId = (p.openid || authState.openid || '').slice(0, 14);
+      const vipSub = p.is_vip
+        ? `已验证会员${p.vip_expires_at ? ` · 有效期至 ${String(p.vip_expires_at).slice(0, 10)}` : ''}`
+        : '通过 Fabushi 支付（Stars / 支付宝 / 微信 / Stripe）开通';
+
+      if (!isAuthed) {
+        hud.append(h('div', { class: 'col pe', style: 'padding-bottom:16px' },
+          h('div', { class: 'card col', style: 'gap:10px' },
+            h('div', { class: 'row sp' },
+              h('strong', { style: 'font-size:17px', text: '未登录 · Fabushi 账号' }),
+              h('button', { class: 'btn', text: vm.locale === 'en' ? '中文' : 'EN', onClick: () => dispatch({ type: 'set_locale', locale: nextLoc }) })
+            ),
+            h('div', { style: 'font-size:12.5px;opacity:.82;line-height:1.5', text: serverReachable ? '使用您的 Fabushi 账号登录后，可发起真实分片法布施传输、同步功德与禅修档案，并支持 Stars / 支付宝 / 微信 / Stripe 实名支付。' : '当前处于离线状态，请连接服务器后再登录 Fabushi 账号。' }),
+            authState.error && h('div', { class: 'err-card', text: authState.error }),
+            h('button', { class: 'btn btn-gold', disabled: authState.loading, text: authState.loading ? '正在连接 Fabushi 授权...' : '使用 Fabushi 账号登录', onClick: () => loginWithFabushi() })
+          ),
+          h('div', { class: 'grid3' },
+            h('button', { class: 'card', text: '💎 会员', onClick: () => { dispatch({ type: 'open_membership', open: true }); loadPaymentPlans(); } }),
+            h('button', { class: 'card', text: '📊 本机记录', onClick: () => dispatch({ type: 'open_practice_records', open: true }) }),
+            h('button', { class: 'card', text: '📖 藏经阁', onClick: () => dispatch({ type: 'open_sutra_reader', open: true, title: null }) })
+          )
+        ));
+      } else {
+        const avatarEl = safeAvatar
+          ? h('img', { class: 'avatar-img', src: safeAvatar, alt: p.display_name || 'avatar' })
+          : h('div', { class: 'icon-btn btn-purple', style: 'width:54px;height:54px;font-size:22px', text: ((p.display_name || p.username || 'F')[0] || 'F').toUpperCase() });
+        const identityMeta = [
+          p.username ? `@${p.username}` : '',
+          shortOpenId ? `ID ${shortOpenId}…` : '',
+        ].filter(Boolean).join(' · ') || 'Fabushi 已认证账号';
+
+        hud.append(h('div', { class: 'col pe', style: 'padding-bottom:16px' },
+          h('div', { class: 'card row sp' },
+            h('div', { class: 'row grow' },
+              avatarEl,
+              h('div', { class: 'col grow', style: 'gap:2px' },
+                h('strong', { style: 'font-size:17px', text: p.display_name || p.username || 'Fabushi 用户' }),
+                h('span', { style: 'font-size:11.5px;opacity:.72', text: identityMeta }),
+                h('span', { style: 'font-size:12px;color:#FFD700', text: `已验证传输: ${formatBytesShort(p.total_transfer_bytes || 0)} · 一门深入: ${vm.locked_practice ? vm.locked_practice.title : '未选择'}` })
+              )
+            ),
+            h('div', { class: 'col', style: 'gap:6px' },
+              h('button', { class: 'btn', text: s.edit_profile, onClick: () => dispatch({ type: 'open_edit_profile', open: true }) }),
+              h('button', { class: 'btn', text: vm.locale === 'en' ? '中文' : 'EN', onClick: () => dispatch({ type: 'set_locale', locale: nextLoc }) }),
+              h('button', { class: 'btn btn-red', style: 'padding:5px 10px;font-size:11.5px', text: '退出登录', onClick: () => logoutFromFabushi() })
+            )
+          ),
+          h('div', { class: 'card row sp', style: 'background:linear-gradient(135deg,#B71C1C,#6A1B1A);cursor:pointer', onClick: () => dispatch({ type: 'open_practice_records', open: true }) }, h('div', null, h('div', { style: 'font-size:13px;opacity:.85', text: `${s.practice_records_title} · 今日 ${vm.practice_stats.today_count} 遍` }), h('strong', { style: 'font-size:18px', text: `累计 ${vm.practice_stats.total_count} 遍 · ${vm.practice_stats.consecutive_days} 天连续` })), h('span', { text: '›' })),
+          h('div', { class: 'card row sp', style: 'background:linear-gradient(135deg,#8B6A12,#4A3505)' },
+            h('div', null,
+              h('strong', { text: p.is_vip ? `💎 ${s.membership_title} (${p.vip_plan})` : '普通用户' }),
+              h('div', { style: 'font-size:12px;opacity:.85', text: vipSub })
+            ),
+            h('button', { class: 'btn btn-gold', text: p.is_vip ? '查看' : '升级', onClick: () => { dispatch({ type: 'open_membership', open: true }); loadPaymentPlans(); } })
+          ),
+          h('div', { class: 'grid3' },
+            h('button', { class: 'card', text: '💎 会员', onClick: () => { dispatch({ type: 'open_membership', open: true }); loadPaymentPlans(); } }),
+            h('button', { class: 'card', text: '📊 修行记录', onClick: () => dispatch({ type: 'open_practice_records', open: true }) }),
+            h('button', { class: 'card', text: '📖 藏经阁', onClick: () => dispatch({ type: 'open_sutra_reader', open: true, title: null }) })
+          ),
+          h('div', { class: 'card col' },
+            h('div', { class: 'row sp' }, h('strong', { style: 'font-size:13px', text: `🏆 修行成就 (${vm.achievements.filter(a => a.unlocked).length}/${vm.achievements.length})` }), canSend && h('button', { class: 'btn', style: 'padding:4px 10px;font-size:11px', text: '📤 回向对话', onClick: () => sendVerifiedDedicationCard() })),
+            h('div', { class: 'wrap' }, vm.achievements.map(a => h('span', { class: 'chip', style: a.unlocked ? '' : 'opacity:.38;border-color:rgba(255,255,255,.15);color:#fff', text: `${a.icon} ${a.title}` })))
+          )
+        ));
+      }
     }
     tabsEl.innerHTML = '';
     [['home', '🌍', s.tab_home], ['zen_room', '🧘', s.tab_zen], ['profile', '👤', s.tab_profile]].forEach(([id, ic, lbl]) => tabsEl.append(h('button', { class: vm.active_tab === id ? 'on' : '', 'data-tab': id, onClick: () => dispatch({ type: 'select_tab', tab: id }) }, h('span', { text: ic }), h('span', { text: lbl }))));
@@ -1777,30 +3274,42 @@
     if (modal === 'reg') {
       if (lastSheetKey !== 'reg') {
         lastSheetKey = 'reg'; lastRegListKey = ''; sheetEl.innerHTML = '';
-        sheetEl.append(h('div', { class: 'sheet-card' }, h('div', { class: 'row sp' }, h('strong', { text: '地区选择 (245+ 节点)' }), h('button', { class: 'btn btn-gold', text: '完成', onClick: () => dispatch({ type: 'open_region_selector', open: false }) })), h('input', { id: 'region-q', class: 'inp', placeholder: '搜索国家或代码', value: vm.region_search_query, onInput: e => dispatch({ type: 'set_region_search_query', query: e.target.value }) }), h('div', { id: 'reg-list', class: 'scroll' })));
+        const nodeSummary = serverReachable ? `在线节点: ${activeNodes.length || 1} (${serverHostLabel || '主节点'})` : '当前离线 · 无可用传输节点';
+        sheetEl.append(h('div', { class: 'sheet-card' },
+          h('div', { class: 'row sp' }, h('strong', { text: '回向目标地区选择' }), h('button', { class: 'btn btn-gold', text: '完成', onClick: () => dispatch({ type: 'open_region_selector', open: false }) })),
+          h('div', { style: 'font-size:11.5px;opacity:.75', text: nodeSummary }),
+          h('input', { id: 'region-q', class: 'inp', placeholder: '搜索国家或代码', value: vm.region_search_query, onInput: e => dispatch({ type: 'set_region_search_query', query: e.target.value }) }),
+          h('div', { id: 'reg-list', class: 'scroll' })
+        ));
       }
-      const regKey = `${vm.region_search_query}|${(vm.country_list || []).join(',')}|${vm.is_field_energy_mode ? 1 : 0}|${vm.is_local_loopback_enabled ? 1 : 0}|${vm.can_use_3d ? 1 : 0}`;
+      const regKey = `${vm.region_search_query}|${(vm.country_list || []).join(',')}`;
       if (regKey === lastRegListKey) return;
       lastRegListKey = regKey;
       const list = document.getElementById('reg-list');
       if (list) {
         const frag = document.createDocumentFragment();
         const rowTile = (lbl, sub, on, fn) => h('div', { class: 'card row sp', style: on ? 'border-color:#FFD700;cursor:pointer' : 'cursor:pointer', onClick: fn }, h('div', null, h('div', { text: lbl }), h('div', { style: 'font-size:11px;opacity:.65', text: sub })), h('span', { text: on ? '✅' : '⬜' }));
-        frag.append(rowTile('🌍 全球 (ALL)', '全部国家节点发送', vm.country_list.includes('ALL'), () => dispatch({ type: 'toggle_region_all', selected: !vm.country_list.includes('ALL') })), rowTile('📡 本地场能', '向周围广播经文能量', vm.is_field_energy_mode, () => dispatch({ type: 'set_field_energy_mode', enabled: !vm.is_field_energy_mode })), rowTile((vm.can_use_3d ? '☸️ ' : '🔒 ') + '本地转经轮', vm.can_use_3d ? '本地回环独立运行' : '会员专享', vm.is_local_loopback_enabled, () => dispatch({ type: 'set_local_loopback_enabled', enabled: !vm.is_local_loopback_enabled })));
+        frag.append(rowTile('🌍 全球 (ALL)', '向已配置真实中继节点回向全球', vm.country_list.includes('ALL'), () => dispatch({ type: 'toggle_region_all', selected: !vm.country_list.includes('ALL') })));
         vm.region_countries.forEach(c => frag.append(rowTile(`${c.name_zh} (${c.code})`, `${c.name_en} · ${c.continent}`, c.selected, () => dispatch({ type: 'toggle_region_country', code: c.code }))));
         list.innerHTML = '';
         list.append(frag);
       }
       return;
     }
-    const key = `${modal}:${uiRev}:${editRec ? editRec.id : ''}`; if (key === lastSheetKey) return;
+    const vipKeyExtra = modal === 'vip' ? `:${paymentState.selectedRail}:${paymentState.inFlightPlanId || ''}:${paymentState.plans.length}:${paymentState.statusText}:${paymentState.error}:${paymentState.pendingOrder ? paymentState.pendingOrder.order_id : ''}:${paymentState.lastReceipt ? paymentState.lastReceipt.orderId : ''}:${authState.authenticated ? 1 : 0}` : '';
+    const key = `${modal}:${uiRev}:${editRec ? editRec.id : ''}${vipKeyExtra}`;
+    if (key === lastSheetKey) return;
     lastSheetKey = key; sheetEl.innerHTML = '';
     const hdr = (t, closeCmd, extra) => h('div', { class: 'row sp' }, h('strong', { style: 'font-size:16px', text: t }), h('div', { class: 'row' }, extra, h('button', { class: 'btn', text: '关闭', onClick: () => dispatch(closeCmd) })));
     if (modal === 'lb' || modal === 'plb') {
       const isP = modal === 'plb', entries = isP ? vm.practice_leaderboard : vm.leaderboard;
       sheetEl.append(h('div', { class: 'sheet-card' }, hdr(isP ? '禅室修行榜单' : s.leaderboard_title, { type: isP ? 'open_practice_leaderboard' : 'open_leaderboard', open: false }, h('button', { class: 'btn', text: '🔄', onClick: () => dispatch({ type: 'refresh_leaderboard' }) })),
         vm.selected_leaderboard_entry && h('div', { class: 'card col', style: 'border-color:#FFD700' }, h('strong', { text: `${vm.selected_leaderboard_entry.display_name} (@${vm.selected_leaderboard_entry.username})` }), h('span', { style: 'font-size:12px', text: `排名 #${vm.selected_leaderboard_entry.rank} · 累计 ${vm.selected_leaderboard_entry.total_bytes_formatted} · 修行 ${vm.selected_leaderboard_entry.total_duration} 分钟` })),
-        h('div', { class: 'scroll' }, entries.map(e => h('div', { class: 'card row sp', onClick: () => dispatch({ type: 'select_leaderboard_user', username: e.username }) }, h('div', { class: 'row grow' }, h('span', { class: 'pill', text: `#${e.rank}` }), h('div', { class: 'grow' }, h('div', { text: e.display_name || e.username }), h('div', { style: 'font-size:11px;opacity:.65', text: `${e.follower_count} 粉丝 · @${e.username}` }))), h('div', { class: 'row' }, h('span', { style: 'color:#FFD700;font-size:12px', text: isP ? `${e.total_duration} 分钟` : e.total_bytes_formatted }), !e.is_self && h('button', { class: 'btn ' + (e.is_following ? '' : 'btn-purple'), text: e.is_following ? '已关注' : '+ 关注', onClick: ev => { ev.stopPropagation(); dispatch({ type: 'toggle_follow', target_username: e.username }); } })))))
+        h('div', { class: 'scroll' },
+          entries.length === 0
+            ? h('div', { class: 'card', style: 'text-align:center;opacity:.75;font-size:13px', text: serverReachable ? '暂无真实排行记录（完成真实法布施或共修后上榜）' : '离线状态，无法加载排行榜' })
+            : entries.map(e => h('div', { class: 'card row sp', onClick: () => dispatch({ type: 'select_leaderboard_user', username: e.username }) }, h('div', { class: 'row grow' }, h('span', { class: 'pill', text: `#${e.rank}` }), h('div', { class: 'grow' }, h('div', { text: e.display_name || e.username }), h('div', { style: 'font-size:11px;opacity:.65', text: `${e.follower_count} 粉丝 · @${e.username}` }))), h('div', { class: 'row' }, h('span', { style: 'color:#FFD700;font-size:12px', text: isP ? `${e.total_duration} 分钟` : e.total_bytes_formatted }), !e.is_self && h('button', { class: 'btn ' + (e.is_following ? '' : 'btn-purple'), text: e.is_following ? '已关注' : '+ 关注', onClick: ev => { ev.stopPropagation(); dispatch({ type: 'toggle_follow', target_username: e.username }); } }))))
+        )
       ));
     } else if (modal === 'psel') {
       const inp = h('input', { class: 'inp', placeholder: '输入或选择主修功课（如：金刚经、心经）' });
@@ -1811,13 +3320,115 @@
       const pr = vm.pending_reflection || {}, ta = h('textarea', { class: 'inp', rows: 4, placeholder: '今日修行有何感悟？仅自己可见...' });
       sheetEl.append(h('div', { class: 'sheet-card' }, h('strong', { style: 'font-size:18px', text: '🙏 功德圆满' }), h('div', { class: 'card', text: `功课：《${pr.sutra || ''}》 · 时长 ${pr.duration_minutes || 0} 分钟 · 念诵 ${pr.chant_count || 0} 遍` }), ta, h('div', { class: 'row' }, h('button', { class: 'btn grow', text: '跳过', onClick: () => dispatch({ type: 'skip_reflection' }) }), h('button', { class: 'btn btn-gold grow', text: '保存心得', onClick: () => dispatch({ type: 'save_reflection', notes: ta.value }) }))));
     } else if (modal === 'rec') {
-      const rS = h('input', { class: 'inp', placeholder: '功课名称', value: editRec ? editRec.sutra_name : (vm.locked_practice?.title || '心经') }), rC = h('input', { class: 'inp', type: 'number', value: String(editRec ? editRec.chant_count : 1) }), rD = h('input', { class: 'inp', type: 'number', value: String(editRec ? editRec.duration_minutes : 15) }), rN = h('input', { class: 'inp', placeholder: '心得备注(可选)', value: editRec?.notes || '' }), today = new Date().toISOString().slice(0, 10);
+      const now = new Date();
+      const today = formatLocalYMD(now);
+      const nowHm = formatLocalHHMM(now);
+      const rS = h('input', { class: 'inp', placeholder: '功课名称（必填）', value: editRec ? editRec.sutra_name : (vm.locked_practice?.title || '') });
+      const rC = h('input', { class: 'inp', type: 'number', value: String(editRec ? editRec.chant_count : 1) });
+      const rD = h('input', { class: 'inp', type: 'number', value: String(editRec ? editRec.duration_minutes : 15) });
+      const rN = h('input', { class: 'inp', placeholder: '心得备注(可选)', value: editRec?.notes || '' });
       sheetEl.append(h('div', { class: 'sheet-card' }, hdr(s.practice_records_title, { type: 'open_practice_records', open: false }), h('div', { class: 'card row sp', text: `今日 ${vm.practice_stats.today_count} 遍 · 累计 ${vm.practice_stats.total_count} 遍 · ${vm.practice_stats.total_duration_minutes} 分钟` }),
-        h('div', { class: 'card col' }, h('div', { class: 'row' }, rS, rC, rD), h('div', { class: 'row' }, rN, h('button', { class: 'btn btn-gold', text: editRec ? '保存修改' : '补录功课', onClick: () => { const p = { sutra_name: rS.value, chant_count: +rC.value || 1, duration_minutes: +rD.value || 0, record_date: editRec?.record_date || today, local_time: editRec?.local_time || '08:00', notes: rN.value || null }; dispatch(editRec ? { type: 'update_practice_record', id: editRec.id, ...p } : { type: 'add_practice_record', ...p }); editRec = null; } }))),
+        h('div', { class: 'card col' }, h('div', { class: 'row' }, rS, rC, rD), h('div', { class: 'row' }, rN, h('button', {
+          class: 'btn btn-gold',
+          text: editRec ? '保存修改' : '补录功课',
+          onClick: () => {
+            const name = rS.value.trim();
+            if (!name) { showDirectToast('请填写功课名称'); return; }
+            const p = {
+              sutra_name: name,
+              chant_count: +rC.value || 1,
+              duration_minutes: +rD.value || 0,
+              record_date: editRec?.record_date || today,
+              local_time: editRec?.local_time || nowHm,
+              notes: rN.value || null,
+            };
+            dispatch(editRec ? { type: 'update_practice_record', id: editRec.id, ...p } : { type: 'add_practice_record', ...p });
+            editRec = null;
+          },
+        }))),
         h('div', { class: 'scroll' }, vm.practice_records.map(r => h('div', { class: 'card row sp' }, h('div', { class: 'grow' }, h('strong', { text: `${r.sutra_name} · ${r.chant_count} 遍` }), h('div', { style: 'font-size:11px;opacity:.7', text: `${r.record_date} ${r.local_time} · ${r.duration_minutes} 分钟${r.notes ? ' · ' + r.notes : ''}` })), h('div', { class: 'row' }, h('button', { class: 'btn', text: '编辑', onClick: () => { editRec = r; lastSheetKey = ''; renderSheet(vm, uiRev); } }), h('button', { class: 'btn btn-red', text: '删除', onClick: () => dispatch({ type: 'delete_practice_record', id: r.id }) })))))
       ));
     } else if (modal === 'vip') {
-      sheetEl.append(h('div', { class: 'sheet-card' }, hdr(s.membership_title, { type: 'open_membership', open: false }), h('div', { class: 'scroll' }, vm.membership_plans.map(pl => h('div', { class: 'card col', style: pl.recommended ? 'border-color:#FFD700' : '' }, h('div', { class: 'row sp' }, h('strong', { text: `${pl.name} (${pl.duration_label})` }), h('strong', { style: 'color:#FFD700', text: pl.price })), h('div', { style: 'font-size:12px;opacity:.8', text: pl.features.join(' · ') }), h('button', { class: 'btn btn-gold', text: '立即开通', onClick: () => dispatch({ type: 'unlock_membership', plan: pl.id }) }))))));
+      const isAuthed = !!(authState.authenticated || vm.authenticated);
+      const plans = paymentState.plans.length ? paymentState.plans : (Array.isArray(vm.payment_plans) ? vm.payment_plans : []);
+      const railInfo = PAYMENT_RAILS.find(r => r.id === paymentState.selectedRail) || PAYMENT_RAILS[0];
+      const bodyKids = [];
+      if (!serverReachable) {
+        bodyKids.push(h('div', { class: 'err-card', text: '当前处于离线状态，无法加载实时支付套餐或发起支付。' }));
+      } else if (!isAuthed) {
+        bodyKids.push(h('div', { class: 'card col' },
+          h('div', { style: 'font-size:13px', text: '请先登录 Fabushi 账号后再查看订单并完成支付。' }),
+          h('button', { class: 'btn btn-gold', disabled: authState.loading, text: authState.loading ? '登录中...' : '使用 Fabushi 账号登录', onClick: () => loginWithFabushi() })
+        ));
+      }
+      bodyKids.push(
+        h('div', { class: 'col', style: 'gap:6px' },
+          h('div', { style: 'font-size:11.5px;opacity:.75', text: '选择支付方式（Fabushi 双轨支付）' }),
+          h('div', { class: 'wrap' }, PAYMENT_RAILS.map(r => h('button', {
+            class: 'rail-btn' + (paymentState.selectedRail === r.id ? ' on' : ''),
+            text: r.label,
+            onClick: () => { paymentState.selectedRail = r.id; lastSheetKey = ''; renderSheet(vm, uiRev); },
+          })))
+        )
+      );
+      if (paymentState.statusText) {
+        bodyKids.push(h('div', { class: 'card', style: 'border-color:#FFD700;font-size:12.5px', text: `⏳ ${paymentState.statusText}` }));
+      }
+      if (paymentState.lastReceipt) {
+        const rc = paymentState.lastReceipt;
+        bodyKids.push(h('div', { class: 'receipt-card', text: `✅ 支付已由服务器验证 · 订单 ${rc.orderId} · 渠道 ${rc.rail} · 套餐 ${rc.plan}${rc.expiresAt ? ' · 到期 ' + String(rc.expiresAt).slice(0, 10) : ''}` }));
+      }
+      if (paymentState.error) {
+        bodyKids.push(h('div', { class: 'err-card', text: `⚠️ ${paymentState.error}` }));
+      }
+      if (paymentState.pendingOrder) {
+        bodyKids.push(h('div', { class: 'card row sp' },
+          h('span', { style: 'font-size:12px', text: `待确认订单: ${paymentState.pendingOrder.order_id}` }),
+          h('button', { class: 'btn btn-gold', text: '刷新验证状态', onClick: () => verifyPaymentOrder(paymentState.pendingOrder.order_id, 0) })
+        ));
+      }
+      if (paymentState.loading && plans.length === 0) {
+        bodyKids.push(h('div', { class: 'card', style: 'text-align:center;opacity:.75', text: '正在加载服务器套餐...' }));
+      } else if (plans.length === 0) {
+        bodyKids.push(h('div', { class: 'card row sp' },
+          h('span', { style: 'font-size:12.5px;opacity:.8', text: '未获取到可用套餐' }),
+          h('button', { class: 'btn', text: '重新加载', onClick: () => loadPaymentPlans().then(() => forceHudRefresh()) })
+        ));
+      } else {
+        for (const pl of plans) {
+          const skuId = pl.sku_id || pl.id;
+          let priceLabel = pl.price || '';
+          if (paymentState.selectedRail === 'stars' && pl.price_stars != null) {
+            priceLabel = formatMinorPrice(pl.price_stars, 'XTR');
+          } else if (paymentState.selectedRail === 'stripe' && pl.price_usd_minor != null) {
+            priceLabel = formatMinorPrice(pl.price_usd_minor, 'USD');
+          } else if (pl.price_cny_minor != null) {
+            priceLabel = formatMinorPrice(pl.price_cny_minor, 'CNY');
+          }
+          const durLabel = pl.duration_label || (pl.duration_days > 0 ? `${pl.duration_days}天` : (pl.kind === 'merit' ? '随喜护持' : ''));
+          const allowedRails = Array.isArray(pl.allowed_rails) ? pl.allowed_rails.map(x => String(x).toLowerCase()) : null;
+          const railAllowed = !allowedRails || allowedRails.includes(paymentState.selectedRail);
+          const busy = paymentState.inFlightPlanId === skuId;
+          bodyKids.push(h('div', { class: 'card col', style: pl.recommended ? 'border-color:#FFD700' : '' },
+            h('div', { class: 'row sp' },
+              h('strong', { text: `${pl.name}${durLabel ? ` (${durLabel})` : ''}` }),
+              h('strong', { style: 'color:#FFD700', text: priceLabel })
+            ),
+            pl.description && h('div', { style: 'font-size:11.5px;opacity:.72', text: pl.description }),
+            Array.isArray(pl.features) && pl.features.length > 0 && h('div', { style: 'font-size:12px;opacity:.85', text: pl.features.join(' · ') }),
+            h('button', {
+              class: 'btn btn-gold',
+              disabled: !serverReachable || !isAuthed || !railAllowed || !!paymentState.inFlightPlanId,
+              text: busy ? '支付处理中...' : (!railAllowed ? `该套餐不支持 ${railInfo.label}` : `使用 ${railInfo.label} 支付`),
+              onClick: () => startRealPayment(skuId, paymentState.selectedRail),
+            })
+          ));
+        }
+      }
+      sheetEl.append(h('div', { class: 'sheet-card' },
+        hdr(s.membership_title, { type: 'open_membership', open: false }),
+        h('div', { class: 'scroll' }, bodyKids)
+      ));
     } else if (modal === 'prof') {
       const nI = h('input', { class: 'inp', value: vm.profile.display_name, placeholder: '昵称' }), bI = h('input', { class: 'inp', value: vm.profile.bio, placeholder: '修行签名' });
       sheetEl.append(h('div', { class: 'sheet-card' }, hdr(s.edit_profile, { type: 'open_edit_profile', open: false }), nI, bI, h('button', { class: 'btn btn-gold', text: '保存', onClick: () => dispatch({ type: 'update_profile', display_name: nI.value, bio: bI.value }) })));
@@ -1926,7 +3537,19 @@
     scheduleHook();
   });
   canvas.addEventListener('pointercancel', () => { drag = null; pendingDx = 0; pendingDy = 0; });
-  filePicker.addEventListener('change', async () => { const f = filePicker.files && filePicker.files[0]; if (!f) return; let preview = null; if (f.size < 65536 && /text|json|md/.test(f.type || f.name)) preview = await f.text().catch(() => null); dispatch({ type: 'attach_custom_file', name: f.name, size_bytes: f.size, preview_text: preview }); filePicker.value = ''; });
+  filePicker.addEventListener('change', async () => {
+    const f = filePicker.files && filePicker.files[0];
+    if (!f) return;
+    selectedLocalFile = f;
+    selectedInlineBytes = null;
+    selectedInlineMeta = null;
+    let preview = null;
+    if (f.size < 65536 && /text|json|md/.test(f.type || f.name)) {
+      preview = await f.text().catch(() => null);
+    }
+    dispatch({ type: 'attach_custom_file', name: f.name, size_bytes: f.size, preview_text: preview });
+    filePicker.value = '';
+  });
 
   let resolveBootReady = () => {};
   const bootReadyPromise = new Promise(resolve => { resolveBootReady = resolve; });
@@ -2142,7 +3765,10 @@
         return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
       }
     } catch (_) {}
-    return null;
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const hasher = createSha256Stream();
+    hasher.update(u8);
+    return hasher.hex();
   }
 
   function formatBytesShort(bytes) {
@@ -2199,15 +3825,16 @@
         }
       } else if (typeof att.toBytes === 'function' && att.inline_content_available) {
         try { decodedBytes = att.toBytes(); } catch (_) {}
+      } else if (hasPreviewStr && att.inline_content_available && att.encoding === 'utf8') {
+        decodedBytes = enc.encode(att.text_preview);
       }
       const explicitSize = Number(att.size_bytes != null ? att.size_bytes : (att.sizeBytes != null ? att.sizeBytes : att.size));
-      const size_bytes = Number.isFinite(explicitSize) && explicitSize >= 0
-        ? Math.round(explicitSize)
-        : (decodedBytes ? decodedBytes.byteLength : (hasPreviewStr ? enc.encode(att.text_preview).byteLength : 0));
+      const size_bytes = decodedBytes
+        ? decodedBytes.byteLength
+        : (Number.isFinite(explicitSize) && explicitSize >= 0 ? Math.round(explicitSize) : 0);
       let sha256 = (typeof att.sha256 === 'string' && att.sha256.trim()) ? att.sha256.trim() : null;
-      if (!sha256) {
-        if (decodedBytes) sha256 = await sha256HexFromBytes(decodedBytes);
-        else if (hasPreviewStr && att.inline_content_available && att.encoding === 'utf8') sha256 = await sha256HexFromBytes(enc.encode(att.text_preview));
+      if (!sha256 && decodedBytes) {
+        sha256 = await sha256HexFromBytes(decodedBytes);
       }
       let preview_text = null;
       if (isTextLikeFile(name, mime_type)) {
@@ -2217,7 +3844,7 @@
           preview_text = truncateUtf8Bytes(dec.decode(decodedBytes.subarray(0, MAX_FILE_PREVIEW_BYTES)), MAX_FILE_PREVIEW_BYTES);
         }
       }
-      return { ok: true, file: { name, mime_type, size_bytes, sha256, preview_text } };
+      return { ok: true, file: { name, mime_type, size_bytes, sha256, preview_text, bytes: decodedBytes } };
     }
 
     const hasInlineName = rawFileName != null && String(rawFileName).trim() !== '';
@@ -2241,7 +3868,7 @@
         if (isTextLikeFile(name, mime_type) && decodedBytes.byteLength > 0 && !hasNulByte(decodedBytes)) {
           preview_text = truncateUtf8Bytes(dec.decode(decodedBytes.subarray(0, MAX_FILE_PREVIEW_BYTES)), MAX_FILE_PREVIEW_BYTES);
         }
-        return { ok: true, file: { name, mime_type, size_bytes, sha256, preview_text } };
+        return { ok: true, file: { name, mime_type, size_bytes, sha256, preview_text, bytes: decodedBytes } };
       }
 
       const fallbackText = hasInlineText
@@ -2259,19 +3886,19 @@
         const preview_text = isTextLikeFile(name, mime_type)
           ? truncateUtf8Bytes(fallbackText, MAX_FILE_PREVIEW_BYTES)
           : null;
-        return { ok: true, file: { name, mime_type, size_bytes, sha256, preview_text } };
+        return { ok: true, file: { name, mime_type, size_bytes, sha256, preview_text, bytes: textBytes } };
       }
 
       if (hasInlineSize) {
-        const name = sanitizeFileName(rawFileName || args.custom_title || args.customTitle || 'local_file') || 'local_file';
-        const mime_type = inferFileMimeType(name, rawFileMime, false);
-        const size_bytes = Math.round(Number(rawFileSize));
-        return { ok: true, file: { name, mime_type, size_bytes, sha256: null, preview_text: null } };
+        return {
+          ok: false,
+          error: '仅提供 file_size_bytes 缺少真实文件内容字节，无法发起真实传输；请传入 file_text / file_base64 或通过文件选择器选取本机文件。',
+        };
       }
 
       return {
         ok: false,
-        error: '已提供 file_name 但缺少文件内容；请传入 file_text、file_base64、file_size_bytes，或通过宿主 WebMCP 传入 file_path。',
+        error: '已提供 file_name 但缺少文件内容；请传入 file_text、file_base64，或通过宿主 WebMCP 传入 file_path。',
       };
     }
 
@@ -2301,16 +3928,10 @@
       url,
       target_country,
       targetCountry,
-      looping,
-      interval_secs,
-      intervalSecs,
-      max_rounds,
-      maxRounds,
       note,
     } = rawArgs || {};
 
     const availableSutras = (lastVm.sutras || []).map(su => su.title);
-    const availablePackages = (lastVm.dharma_packages || []).map(p => p.display_name);
 
     const fileRes = await resolveSendFilePayload(rawArgs);
     if (!fileRes.ok) {
@@ -2325,7 +3946,6 @@
     const resolvedFile = fileRes.file;
 
     let matchedSutra = null;
-    let matchedPkg = null;
     let cleanCustom = '';
     let resolvedCustomTitle = '';
 
@@ -2339,19 +3959,13 @@
     const hasSutra = sutra != null && String(sutra).trim() !== '';
 
     if (resolvedFile) {
-      // File sending takes priority when host-resolved `_fabushi_files` or inline file args are present.
-    } else if (hasPkg) {
-      matchedPkg = matchDharmaPackage(pkgArg);
-      if (!matchedPkg) {
-        return {
-          ok: false,
-          dispatched: false,
-          error: `未找到该法宝包: ${String(pkgArg)}`,
-          available_packages: availablePackages,
-          summary: `未找到 R2 法宝包「${String(pkgArg)}」`,
-          state_summary: snapshotSummary(),
-        };
+      if (!(resolvedFile.bytes instanceof Uint8Array) || resolvedFile.bytes.byteLength === 0) {
+        const msg = `附件「${resolvedFile.name}」不含真实可读字节（大文件请在小程序界面点击「选择本机文件」进行真实分片流式上传）`;
+        return { ok: false, dispatched: false, error: msg, summary: msg, state_summary: snapshotSummary() };
       }
+    } else if (hasPkg) {
+      const msg = '静态 R2 法宝包无真实可传输源字节，请改用内置经典（sutra）、自定义经文（custom_text）或本机文件';
+      return { ok: false, dispatched: false, error: msg, summary: msg, state_summary: snapshotSummary() };
     } else if (hasCustom) {
       cleanCustom = String(customTextArg).trim();
       resolvedCustomTitle = deriveCustomTitle(customTitleArg, hasSutra ? sutra : '', cleanCustom);
@@ -2363,7 +3977,7 @@
           dispatched: false,
           error: `未找到该经典: ${String(sutra)}`,
           available_sutras: availableSutras,
-          summary: `未找到经典「${String(sutra)}」。全球法布施内置 8 部规范佛经：${availableSutras.join('、')}；如需发送其他经典（如《僧伽吒经》），请改用 custom_title + custom_text 传入经名与正文，或通过 file_path / file_name 直接发送文件。`,
+          summary: `未找到经典「${String(sutra)}」。全球法布施内置 8 部规范佛经：${availableSutras.join('、')}；如需发送其他经典，请传入 custom_title + custom_text 或本机文件。`,
           state_summary: snapshotSummary(),
         };
       }
@@ -2371,17 +3985,8 @@
       cleanCustom = String(note).trim();
       resolvedCustomTitle = deriveCustomTitle(customTitleArg, '', cleanCustom);
     } else {
-      matchedSutra = matchSutra('心经') || (lastVm.sutras || [])[0] || null;
-      if (!matchedSutra) {
-        return {
-          ok: false,
-          dispatched: false,
-          error: '未找到可用的规范佛经目录',
-          available_sutras: availableSutras,
-          summary: '未找到可用的规范佛经目录',
-          state_summary: snapshotSummary(),
-        };
-      }
+      const msg = '请指定要布施的经典（sutra）、自定义经文（custom_text）或文件';
+      return { ok: false, dispatched: false, error: msg, available_sutras: availableSutras, summary: msg, state_summary: snapshotSummary() };
     }
 
     const targetRes = resolveTargetCountries(targetArg);
@@ -2399,184 +4004,86 @@
     dispatch({ type: 'activate_dharma_mode' });
     dispatch({ type: 'set_composer_text', text: '' });
     dispatch({ type: 'clear_selected_content' });
+    selectedLocalFile = null;
+    selectedInlineBytes = null;
+    selectedInlineMeta = null;
 
+    let payloadBytes;
     let contentLabel = '';
-    let contentBytes = 0;
     let contentKind = '佛典经文';
+    let mimeType = 'text/plain; charset=utf-8';
     if (resolvedFile) {
+      payloadBytes = resolvedFile.bytes;
       contentLabel = resolvedFile.name;
-      contentBytes = resolvedFile.size_bytes;
       contentKind = '本机文件';
+      mimeType = resolvedFile.mime_type;
+      selectedInlineBytes = payloadBytes;
+      selectedInlineMeta = { name: contentLabel, contentKind, mimeType };
       dispatch({
         type: 'attach_custom_file',
         name: resolvedFile.name,
         size_bytes: resolvedFile.size_bytes,
         preview_text: resolvedFile.preview_text,
       });
-    } else if (matchedPkg) {
-      dispatch({ type: 'select_dharma_package', key: matchedPkg.key });
-      contentLabel = matchedPkg.display_name;
-      contentBytes = matchedPkg.size_bytes || 0;
-      contentKind = '素材文件';
     } else if (cleanCustom) {
+      payloadBytes = enc.encode(cleanCustom);
       contentLabel = resolvedCustomTitle;
-      contentBytes = enc.encode(cleanCustom).length;
       contentKind = '佛典经文';
+      selectedInlineBytes = payloadBytes;
+      selectedInlineMeta = { name: contentLabel, contentKind, mimeType };
       const previewCap = cleanCustom.length > 4096 ? cleanCustom.slice(0, 4096) + '…' : cleanCustom;
       dispatch({
         type: 'attach_custom_file',
         name: contentLabel,
-        size_bytes: Math.max(contentBytes, 256),
+        size_bytes: payloadBytes.byteLength,
         preview_text: previewCap,
       });
     } else {
-      dispatch({ type: 'select_dharma_sutra', title: matchedSutra.title });
+      payloadBytes = enc.encode(matchedSutra.content || '');
       contentLabel = matchedSutra.title;
-      contentBytes = enc.encode(matchedSutra.content || '').length;
       contentKind = '佛典经文';
+      dispatch({ type: 'select_dharma_sutra', title: matchedSutra.title });
     }
 
-    // Use idempotent `apply_region_selection` instead of `toggle_region_country` so repeating e.g. "CN" never unselects it.
     const targetCodes = targetRes.codes || ((lastVm.country_list && lastVm.country_list.length) ? lastVm.country_list.slice() : ['ALL']);
     dispatch({
       type: 'apply_region_selection',
       country_codes: targetCodes,
-      field_energy: !!lastVm.is_field_energy_mode,
-      local_loopback: !!lastVm.is_local_loopback_enabled,
+      field_energy: false,
+      local_loopback: false,
     });
 
-    if (typeof looping === 'boolean' && lastVm.is_looping !== looping) {
-      dispatch({ type: 'toggle_looping' });
-    }
-
-    const rawMaxRounds = max_rounds != null ? max_rounds : maxRounds;
-    const rawInterval = interval_secs != null ? interval_secs : intervalSecs;
-    activeLoopMaxRounds = (lastVm.is_looping && Number(rawMaxRounds) > 0)
-      ? Math.min(100000, Math.round(Number(rawMaxRounds)))
-      : 0;
-    activeLoopIntervalSecs = (lastVm.is_looping && Number(rawInterval) > 0)
-      ? Math.max(5, Math.min(86400, Math.round(Number(rawInterval))))
-      : 0;
-
-    dispatch({ type: 'submit_composer' });
-
-    const snap = snapshotSummary();
-    if (!lastVm || !lastVm.is_transferring) {
-      activeLoopMaxRounds = 0;
-      activeLoopIntervalSecs = 0;
-      const errMsg = (lastVm && lastVm.toast_message) || '法布施未能启动，请检查经典与地区配置';
-      return {
-        ok: false,
-        dispatched: false,
-        error: errMsg,
-        summary: errMsg,
-        state_summary: snap,
-      };
-    }
-
-    const resolvedTarget = targetCodes.join(',');
-    skipInitialTransferCreditTxId = null;
-    if (isOfflineFappMode()) {
-      const txId = `web_${Date.now()}`;
-      lastAppliedTransferId = txId;
-      localStore.active_transfer = {
-        transfer_id: txId,
-        active: true,
-        content_title: contentLabel,
-        content_kind: contentKind,
-        sutra: matchedSutra ? matchedSutra.title : null,
-        dharma_package: matchedPkg ? matchedPkg.key : null,
-        file_name: resolvedFile ? resolvedFile.name : null,
-        file_mime_type: resolvedFile ? resolvedFile.mime_type : null,
-        file_size_bytes: resolvedFile ? resolvedFile.size_bytes : null,
-        file_sha256: resolvedFile ? resolvedFile.sha256 : null,
-        preview_text: resolvedFile
-          ? (typeof resolvedFile.preview_text === 'string' ? resolvedFile.preview_text.slice(0, 4096) : null)
-          : (cleanCustom ? cleanCustom.slice(0, 4096) : null),
-        target_countries: targetCodes.slice(),
-        is_looping: !!lastVm.is_looping,
-        max_rounds: activeLoopMaxRounds,
-        interval_secs: activeLoopIntervalSecs,
-        started_at_ms: Date.now(),
-        credited_initial_round: false,
-      };
-      persistLocalStore(true);
-    }
-    const loopLabel = lastVm.is_looping
-      ? (activeLoopMaxRounds > 0 ? `（循环模式 · 上限 ${activeLoopMaxRounds} 轮）` : '（持续循环模式）')
-      : '';
-    const summary = resolvedFile
-      ? `已启动全球法布施：本机文件「${contentLabel}」（${formatBytesShort(contentBytes)}） → ${lastVm.region_summary || resolvedTarget}${loopLabel}`
-      : `已启动全球法布施：《${contentLabel}》 → ${lastVm.region_summary || resolvedTarget}${loopLabel}`;
-    return {
-      ok: true,
-      dispatched: true,
+    const result = await startRealBroadcast({
+      bytes: payloadBytes,
+      title: contentLabel,
+      contentKind,
+      mimeType,
+      targetCountries: targetCodes,
+    });
+    return Object.assign({
+      dispatched: !!result.ok,
       sutra: matchedSutra ? matchedSutra.title : contentLabel,
-      dharma_package: matchedPkg ? matchedPkg.display_name : null,
-      custom_title: cleanCustom ? contentLabel : null,
       content_title: contentLabel,
       content_kind: contentKind,
-      contentKind: contentKind,
-      file_name: resolvedFile ? resolvedFile.name : null,
-      fileName: resolvedFile ? resolvedFile.name : null,
-      file_mime_type: resolvedFile ? resolvedFile.mime_type : null,
-      fileMimeType: resolvedFile ? resolvedFile.mime_type : null,
-      file_size_bytes: resolvedFile ? resolvedFile.size_bytes : null,
-      fileSizeBytes: resolvedFile ? resolvedFile.size_bytes : null,
-      file_sha256: resolvedFile ? resolvedFile.sha256 : null,
-      fileSha256: resolvedFile ? resolvedFile.sha256 : null,
-      bytes_size: contentBytes,
-      bytesSize: contentBytes,
-      target_country: resolvedTarget,
-      targetCountry: resolvedTarget,
-      looping: !!lastVm.is_looping,
-      max_rounds: activeLoopMaxRounds,
-      maxRounds: activeLoopMaxRounds,
-      interval_secs: activeLoopIntervalSecs,
-      intervalSecs: activeLoopIntervalSecs,
-      globalSentCount: lastVm.global_sent_count || 0,
-      statusText: (snap && snap.status_text) || summary,
-      summary,
-      state_summary: snap,
-      status: snap,
-    };
+      target_country: targetCodes.join(','),
+      bytes_size: payloadBytes.byteLength,
+    }, result);
   }
 
   async function executeStopDharma() {
     await ensureReady();
-    const wasTransferring = !!lastVm.is_transferring;
-    const prevScripture = lastVm.current_sending_scripture || '';
-    const prevRounds = lastVm.loop_count || 0;
-    activeLoopMaxRounds = 0;
-    activeLoopIntervalSecs = 0;
-    skipInitialTransferCreditTxId = null;
-    dispatch({ type: 'stop_transfer' });
-    if (isOfflineFappMode()) {
-      const stopId = `stop_${Date.now()}`;
-      lastAppliedTransferId = stopId;
-      localStore.active_transfer = {
-        transfer_id: stopId,
-        active: false,
-        content_title: prevScripture,
-        content_kind: '',
-        target_countries: (lastVm && Array.isArray(lastVm.country_list) && lastVm.country_list.length) ? lastVm.country_list.slice() : ['ALL'],
-        is_looping: false,
-        max_rounds: 0,
-        interval_secs: 0,
-        started_at_ms: Date.now(),
-        credited_initial_round: false,
-      };
-      persistLocalStore(true);
+    const wasRunning = !!(activeBroadcast.running || lastVm.is_transferring);
+    const prevTitle = activeBroadcast.title || lastVm.current_sending_scripture || '';
+    if (wasRunning) {
+      await cancelRealBroadcast();
     }
     const snap = snapshotSummary();
-    const summary = wasTransferring
-      ? `已停止《${prevScripture || '经典'}》的全球法布施传输${prevRounds > 0 ? `（已完成 ${prevRounds} 轮）` : ''}。`
+    const summary = wasRunning
+      ? `已停止《${prevTitle || '内容'}》的真实法布施传输（未完成字节未计入）。`
       : '当前没有正在进行的法布施传输。';
     return Object.assign({
       ok: true,
-      stopped: wasTransferring,
-      completed_rounds: prevRounds,
-      completedRounds: prevRounds,
+      stopped: wasRunning,
       statusText: (snap && snap.status_text) || summary,
       summary,
       state_summary: snap,
@@ -2587,28 +4094,24 @@
   const flagshipTools = [
     {
       name: 'dedicate_merit',
-      description: '向全球或指定国家/地区节点发起经典、法宝包、本机/自定义文件（支持 file_path 或 file_name + file_text/file_base64 直发，无需系统文件选择器）或任意自定义经文的法布施与持续循环回向（离线优先）',
+      description: '通过 Fabushi 服务器分片流式上传并 SHA-256 校验，向真实节点发起内置经典、自定义经文或本机/内联文件的法布施传输',
       inputSchema: {
         type: 'object',
         properties: {
           sutra: { type: 'string' },
-          dharmaPackage: { type: 'string' },
           customTitle: { type: 'string' },
           customText: { type: 'string' },
-          filePath: { type: 'string', description: '本机文件路径（Host local file path，宿主安全注入，无需 OS File Picker）' },
-          file_path: { type: 'string', description: 'Local host file path resolved by Fabushi host without OS File Picker' },
-          fileName: { type: 'string', description: '内联/自定义文件名（Inline file name，如 经文.txt / 法宝.pdf）' },
+          filePath: { type: 'string', description: '本机文件路径（Host local file path，宿主安全注入）' },
+          file_path: { type: 'string', description: 'Local host file path resolved by Fabushi host' },
+          fileName: { type: 'string', description: '内联/自定义文件名（如 经文.txt / 法宝.pdf）' },
           file_name: { type: 'string', description: 'Inline or custom file name (combine with file_text / file_base64)' },
-          fileText: { type: 'string', description: '内联 UTF-8 文本文件内容（Inline UTF-8 file text）' },
+          fileText: { type: 'string', description: '内联 UTF-8 文本文件内容' },
           file_text: { type: 'string', description: 'Inline UTF-8 text content to send directly as a file' },
-          fileBase64: { type: 'string', description: '内联 Base64 文件字节（Inline Base64-encoded file bytes）' },
+          fileBase64: { type: 'string', description: '内联 Base64 文件字节' },
           file_base64: { type: 'string', description: 'Inline Base64-encoded binary/text file bytes' },
-          fileMimeType: { type: 'string', description: '可选文件 MIME 类型（Optional MIME type）' },
-          file_mime_type: { type: 'string', description: 'Optional file MIME type (e.g. text/plain, application/pdf)' },
+          fileMimeType: { type: 'string', description: '可选文件 MIME 类型' },
+          file_mime_type: { type: 'string', description: 'Optional file MIME type' },
           targetCountry: { type: 'string' },
-          looping: { type: 'boolean' },
-          intervalSecs: { type: 'integer' },
-          maxRounds: { type: 'integer' },
           note: { type: 'string' },
         },
       },
@@ -2616,19 +4119,19 @@
     },
     {
       name: 'stop_dharma',
-      description: '停止当前正在进行的全球法布施单轮或持续循环发送任务并结算功德回执',
+      description: '取消当前正在进行的真实分片法布施传输任务',
       inputSchema: { type: 'object', properties: {} },
       execute: executeStopDharma,
     },
     {
       name: 'select_country',
-      description: '在 249+ 全球国家与地区节点中选择法布施目标国家或 ALL',
-      inputSchema: { type: 'object', required: ['countryCode'], properties: { countryCode: { type: 'string' }, fieldEnergy: { type: 'boolean' }, localLoopback: { type: 'boolean' } } },
-      execute: async ({ countryCode = 'ALL', fieldEnergy, localLoopback } = {}) => {
+      description: '选择全球法布施目标回向国家代码或 ALL',
+      inputSchema: { type: 'object', required: ['countryCode'], properties: { countryCode: { type: 'string' } } },
+      execute: async ({ countryCode = 'ALL' } = {}) => {
         await ensureReady();
         const code = String(countryCode).trim().toUpperCase();
         if (code === 'ALL') dispatch({ type: 'toggle_region_all', selected: true });
-        else dispatch({ type: 'apply_region_selection', country_codes: [code], field_energy: typeof fieldEnergy === 'boolean' ? fieldEnergy : !!lastVm.is_field_energy_mode, local_loopback: typeof localLoopback === 'boolean' ? localLoopback : !!lastVm.is_local_loopback_enabled });
+        else dispatch({ type: 'apply_region_selection', country_codes: [code], field_energy: false, local_loopback: false });
         return { regionSummary: lastVm.region_summary, countryList: lastVm.country_list, status: snapshotSummary() };
       },
     },
@@ -2641,26 +4144,27 @@
         dispatch({ type: 'select_tab', tab: 'zen_room' });
         if (sutra) {
           const clean = String(sutra).replace(/[《》\s]/g, '').trim();
-          if (!lastVm.locked_practice) dispatch({ type: 'select_and_lock_practice', title: clean });
-          else dispatch({ type: 'open_sutra_reader', open: true, title: clean });
+          if (clean) {
+            if (!lastVm.locked_practice) dispatch({ type: 'select_and_lock_practice', title: clean });
+            else dispatch({ type: 'open_sutra_reader', open: true, title: clean });
+          }
         }
-        if (startSession && !lastVm.is_in_session) {
-          if (!lastVm.locked_practice) dispatch({ type: 'select_and_lock_practice', title: '心经' });
+        const steps = Math.min(Math.max(Number(chantIncrement) || 0, 0), 1080);
+        if ((startSession || steps > 0) && !lastVm.locked_practice) {
+          dispatch({ type: 'open_practice_selector', open: true });
+          return { ok: false, needs_practice_selection: true, error: '首次进入禅室需先选定一门深入主修功课，请传入 sutra 参数' };
+        }
+        if ((startSession || steps > 0) && !lastVm.is_in_session) {
           dispatch({ type: 'start_practice_session' });
         }
         if (typeof circumambulate === 'boolean' && lastVm.is_circumambulating !== circumambulate) dispatch({ type: 'toggle_circumambulation' });
-        const steps = Math.min(Math.max(Number(chantIncrement) || 0, 0), 1080);
-        if (steps > 0 && !lastVm.is_in_session) {
-          if (!lastVm.locked_practice) dispatch({ type: 'select_and_lock_practice', title: '心经' });
-          dispatch({ type: 'start_practice_session' });
-        }
         for (let i = 0; i < steps; i++) dispatch({ type: 'increment_chant' });
         return { activeTab: lastVm.active_tab, isInSession: lastVm.is_in_session, chantCount: lastVm.chant_count, lockedPractice: lastVm.locked_practice?.title || null };
       },
     },
     {
       name: 'get_offering_summary',
-      description: '读取今日法布施累计字节、覆盖国家数、循环发送轮次、禅室念诵遍数与成就',
+      description: '读取服务器已验证的法布施累计字节、禅室念诵遍数、登录状态与成就',
       inputSchema: { type: 'object', properties: {} },
       annotations: { readOnlyHint: true },
       execute: async () => { await ensureReady(); return snapshotSummary(); },
@@ -2668,21 +4172,20 @@
     // Backward-compatible legacy WebMCP tool aliases
     {
       name: 'fabushi_get_status',
-      description: '读取全球法布施小程序当前实时状态（标签页、循环轮次、正在发送的经文与地区、累计字节、禅修会话与功德档案）',
+      description: '读取全球法布施小程序当前实时状态（连接/登录状态、真实传输进度、已验证累计字节、禅修会话与功德档案）',
       inputSchema: { type: 'object', properties: {} },
       annotations: { readOnlyHint: true },
       execute: async () => { await ensureReady(); return snapshotSummary(); },
     },
     {
       name: 'fabushi_list_sutras',
-      description: `列出全球法布施内置的 8 部规范佛经（${CANONICAL_SUTRAS.join('、')}）与 12 个 R2 法宝包目录`,
+      description: `列出全球法布施内置的 8 部规范佛经（${CANONICAL_SUTRAS.join('、')}）`,
       inputSchema: { type: 'object', properties: {} },
       annotations: { readOnlyHint: true },
       execute: async () => {
         await ensureReady();
         const sutras = (lastVm.sutras || []).map(su => ({ id: su.id, title: su.title, category: su.category, char_count: (su.content || '').length }));
-        const dharma_packages = (lastVm.dharma_packages || []).map(p => ({ key: p.key, display_name: p.display_name, size_bytes: p.size_bytes, uploaded: p.uploaded }));
-        return { ok: true, sutras, dharma_packages, total_sutras: sutras.length, total_packages: dharma_packages.length, state_summary: snapshotSummary() };
+        return { ok: true, sutras, total_sutras: sutras.length, state_summary: snapshotSummary() };
       },
     },
     {
@@ -2712,30 +4215,26 @@
     },
     {
       name: 'fabushi_send_dharma',
-      description: `直接在小程序界面选择指定内置经典（${CANONICAL_SUTRAS.join('、')}）、R2 法宝包、本机/自定义文件（file_path 或 file_name + file_text/file_base64，无需系统文件选择器）或自定义/下载经文（custom_title + custom_text）与目标国家/全球节点（ALL），并发起单轮或持续循环法布施传输`,
+      description: `发起真实分片流式法布施传输（支持内置 8 部经典：${CANONICAL_SUTRAS.join('、')}、自定义经文 custom_title + custom_text 或含真实字节的本机/内联文件）`,
       inputSchema: {
         type: 'object',
         properties: {
           sutra: { type: 'string', enum: CANONICAL_SUTRAS },
-          dharma_package: { type: 'string' },
           custom_title: { type: 'string' },
           custom_text: { type: 'string' },
-          file_path: { type: 'string', description: '本机文件路径（Direct local file path resolved by host without OS File Picker; combinable with target_country / looping / interval_secs / max_rounds）' },
-          file_name: { type: 'string', description: '自定义/内联文件名（Custom/inline file name, e.g. 经文.txt / 法宝.pdf; pair with file_text or file_base64）' },
-          file_text: { type: 'string', description: '内联 UTF-8 文本文件内容（Inline UTF-8 file text sent directly without OS File Picker）' },
-          file_base64: { type: 'string', description: '内联 Base64 文件内容（Inline Base64-encoded file bytes sent directly without OS File Picker）' },
-          file_mime_type: { type: 'string', description: '可选文件 MIME 类型（Optional MIME type, e.g. text/plain, application/pdf, application/zip）' },
+          file_path: { type: 'string' },
+          file_name: { type: 'string' },
+          file_text: { type: 'string' },
+          file_base64: { type: 'string' },
+          file_mime_type: { type: 'string' },
           target_country: { type: 'string' },
-          looping: { type: 'boolean' },
-          interval_secs: { type: 'integer' },
-          max_rounds: { type: 'integer' },
         },
       },
       execute: executeSendDharma,
     },
     {
       name: 'fabushi_stop_dharma',
-      description: '停止当前正在进行的全球法布施单轮或循环传输',
+      description: '停止并取消当前正在进行的真实分片法布施传输',
       inputSchema: { type: 'object', properties: {} },
       execute: executeStopDharma,
     },
@@ -2745,14 +4244,18 @@
       inputSchema: { type: 'object', properties: { sutra: { type: 'string' }, chant_count: { type: 'integer' }, duration_minutes: { type: 'integer' }, note: { type: 'string' } } },
       execute: async ({ sutra, chant_count, duration_minutes, note } = {}) => {
         await ensureReady();
-        const today = new Date().toISOString().slice(0, 10);
+        const chosen = String(sutra || lastVm.locked_practice?.title || '').replace(/[《》\s]/g, '').trim();
+        if (!chosen) {
+          return { ok: false, error: '请先选定主修功课或传入 sutra 参数' };
+        }
+        const now = new Date();
         dispatch({
           type: 'add_practice_record',
-          sutra_name: String(sutra || lastVm.locked_practice?.title || '心经').replace(/[《》\s]/g, ''),
+          sutra_name: chosen,
           chant_count: Number(chant_count) || 108,
           duration_minutes: Number(duration_minutes) || 15,
-          record_date: today,
-          local_time: '08:00',
+          record_date: formatLocalYMD(now),
+          local_time: formatLocalHHMM(now),
           notes: note || 'AI WebMCP 共修记录',
         });
         return snapshotSummary();
@@ -2806,13 +4309,13 @@
       {
         name: 'fabushi_get_status',
         title: '查询法布施与修行状态',
-        description: '读取全球法布施小程序当前实时状态（标签页、循环发送轮次、正在发送的经文与地区、累计字节、禅修会话与功德档案）',
+        description: '读取全球法布施小程序当前实时状态（连接登录状态、真实分片传输进度、服务器已验证累计字节、禅修会话与功德档案）',
         inputSchema: { type: 'object', properties: {} },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         execution_surface: 'hybrid',
         ui_mode: 'silent',
-        intents: ['查询法布施状态', '查询循环进度', '循环发送状态', '查看我的功德', '查询修行统计', '当前发送进度'],
-        examples: ['查询我当前的法布施进度', '看看循环发送到了第几轮'],
+        intents: ['查询法布施状态', '查看我的功德', '查询修行统计', '当前传输进度'],
+        examples: ['查询我当前的法布施进度', '查看我的真实累计字节'],
         execute: async () => {
           await ensureReady();
           const snap = snapshotSummary();
@@ -2821,13 +4324,13 @@
       },
       {
         name: 'fabushi_list_sutras',
-        title: '列出全部佛经与法宝包',
-        description: `列出全球法布施内置的 8 部规范佛经（${sutrasDesc}）与 12 个 R2 法宝包目录`,
+        title: '列出全部规范佛经',
+        description: `列出全球法布施内置的 8 部规范佛经（${sutrasDesc}）`,
         inputSchema: { type: 'object', properties: {} },
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         execution_surface: 'hybrid',
         ui_mode: 'silent',
-        intents: ['有哪些佛经', '列出佛经目录', '有哪些法宝包', '支持发送哪些经典'],
+        intents: ['有哪些佛经', '列出佛经目录', '支持发送哪些经典'],
         examples: ['列出所有可以布施的经典'],
         execute: async () => {
           await ensureReady();
@@ -2837,19 +4340,11 @@
             category: su.category,
             char_count: (su.content || '').length,
           }));
-          const dharma_packages = (lastVm.dharma_packages || []).map(p => ({
-            key: p.key,
-            display_name: p.display_name,
-            size_bytes: p.size_bytes,
-            uploaded: p.uploaded,
-          }));
           return {
             ok: true,
-            summary: `全球法布施内置 ${sutras.length} 部规范佛经（${sutras.map(s => s.title).join('、')}）与 ${dharma_packages.length} 个 R2 法宝包。`,
+            summary: `全球法布施内置 ${sutras.length} 部规范佛经（${sutras.map(s => s.title).join('、')}）。`,
             sutras,
-            dharma_packages,
             total_sutras: sutras.length,
-            total_packages: dharma_packages.length,
             state_summary: snapshotSummary(),
           };
         },
@@ -2901,43 +4396,39 @@
       },
       {
         name: 'fabushi_send_dharma',
-        title: '发起全球法布施（支持内置经典、本机/自定义文件、自定义经文与持续循环发送）',
-        description: `在小程序界面选择指定内置经典（${sutrasDesc}）、R2 法宝包、本机/自定义文件（file_path 或 file_name + file_text / file_base64 直发，无需系统文件选择器）或任意网上下载/自定义经文（custom_title + custom_text）与目标国家/全球节点（ALL），并发起单轮或持续循环法布施传输`,
+        title: '发起全球法布施（真实分片传输与 SHA-256 校验）',
+        description: `通过 Fabushi 服务器分片流式上传并 SHA-256 校验，向真实节点发起内置经典（${sutrasDesc}）、自定义经文（custom_title + custom_text）或含真实字节的本机/内联文件（file_path 或 file_name + file_text / file_base64）的法布施传输`,
         inputSchema: {
           type: 'object',
           properties: {
-            sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要布施的 8 部内置规范佛经（${sutrasDesc}；发送其他经典请使用 custom_title + custom_text，发送文件请使用 file_path 或 file_name，默认 心经）` },
-            dharma_package: { type: 'string', description: '要布施的 12 种 R2 法宝包名称或对象键（可选）' },
-            custom_title: { type: 'string', description: '自定义或网上下载经文的经名/标题（如 僧伽吒经，与 custom_text 搭配使用）' },
-            custom_text: { type: 'string', description: '自定义或网上下载的完整/节选经文文本、佛号或链接（可选）' },
-            file_path: { type: 'string', description: '要直接法布施的本机文件路径（Direct local file path resolved by host without OS File Picker; supports .txt/.md/.pdf/.zip/images/audio, combinable with target_country, looping, interval_secs, max_rounds）' },
-            file_name: { type: 'string', description: '内联/自定义文件名（Custom/inline file name, e.g. 经文.txt or 法宝.pdf; pair with file_text or file_base64 to send directly without OS File Picker）' },
-            file_text: { type: 'string', description: '内联 UTF-8 文本文件内容（Inline UTF-8 text content paired with file_name, combinable with target_country & looping）' },
-            file_base64: { type: 'string', description: '内联二进制或文本文件的 Base64 内容（Inline Base64-encoded file bytes paired with file_name, without OS File Picker）' },
-            file_mime_type: { type: 'string', description: '可选文件 MIME 类型（Optional MIME type, e.g. text/plain, application/pdf, application/zip, image/png, audio/mpeg）' },
-            target_country: { type: 'string', description: '目标地区 ISO 代码或中文名，ALL 代表全球（默认 ALL，如 CN / US / JP）' },
-            looping: { type: 'boolean', description: '是否开启持续循环布施（默认 false）' },
-            interval_secs: { type: 'integer', minimum: 5, maximum: 86400, description: '后台循环每轮间隔秒数（默认 60）' },
-            max_rounds: { type: 'integer', minimum: 0, maximum: 100000, description: '最大循环轮次（0 表示无限持续循环）' },
+            sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要布施的 8 部内置规范佛经（${sutrasDesc}；发送其他经典请使用 custom_title + custom_text，发送文件请使用 file_path 或 file_name）` },
+            custom_title: { type: 'string', description: '自定义经文的经名/标题（如 僧伽吒经，与 custom_text 搭配使用）' },
+            custom_text: { type: 'string', description: '自定义经文正文或佛号文本（可选）' },
+            file_path: { type: 'string', description: '要直接法布施的本机文件路径（由宿主安全解析注入）' },
+            file_name: { type: 'string', description: '内联/自定义文件名（如 经文.txt / 法宝.pdf，需配合 file_text 或 file_base64）' },
+            file_text: { type: 'string', description: '内联 UTF-8 文本文件内容' },
+            file_base64: { type: 'string', description: '内联二进制或文本文件的 Base64 内容' },
+            file_mime_type: { type: 'string', description: '可选文件 MIME 类型（如 text/plain, application/pdf, video/mp4）' },
+            target_country: { type: 'string', description: '回向目标地区 ISO 代码或中文名，ALL 代表全球（默认 ALL，如 CN / US / JP）' },
           },
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         execution_surface: 'hybrid',
         ui_mode: 'pip',
-        intents: ['发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '发送经文', '发送文件', '发文件', '发送本地文件', '布施文件', '上传文件', '循环发送', '循环布施', '持续发送', '自动发送', 'send file', 'send dharma'],
-        examples: ['发送金刚经', '向全球发送心经', '布施地藏经到中国', '循环发送僧伽吒经', '把本地经文.txt发送到全球'],
+        intents: ['发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '发送经文', '发送文件', '发文件', '发送本地文件', '布施文件', '上传文件', 'send file', 'send dharma'],
+        examples: ['发送金刚经', '向全球发送心经', '布施地藏经到中国', '把本地经文.txt发送到全球'],
         execute: executeSendDharma,
       },
       {
         name: 'fabushi_stop_dharma',
-        title: '停止全球法布施',
-        description: '停止当前正在进行的全球法布施单轮或循环发送传输',
+        title: '取消全球法布施传输',
+        description: '取消当前正在进行的真实分片法布施传输（未完成分片不计入功德字节）',
         inputSchema: { type: 'object', properties: {} },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         execution_surface: 'hybrid',
         ui_mode: 'pip',
-        intents: ['停止法布施', '停止发送经文', '停止循环发送', '结束法布施'],
-        examples: ['停止法布施', '停止循环发送'],
+        intents: ['停止法布施', '取消法布施传输', '停止发送经文', '结束法布施'],
+        examples: ['停止法布施', '取消当前传输'],
         execute: executeStopDharma,
       },
       {
@@ -3018,10 +4509,13 @@
         examples: ['记录今天念了108遍心经'],
         execute: async ({ sutra, chant_count, duration_minutes, note } = {}) => {
           await ensureReady();
-          const today = new Date().toISOString().slice(0, 10);
-          const rawName = String(sutra || (lastVm.locked_practice && lastVm.locked_practice.title) || '心经');
-          const matched = matchSutra(rawName);
-          const cleanName = matched ? matched.title : (normalizeScripture(rawName) || '心经');
+          const rawName = String(sutra || (lastVm.locked_practice && lastVm.locked_practice.title) || '').trim();
+          const matched = rawName ? matchSutra(rawName) : null;
+          const cleanName = matched ? matched.title : normalizeScripture(rawName);
+          if (!cleanName) {
+            return { ok: false, error: '请先选定主修功课或传入 sutra 参数', state_summary: snapshotSummary() };
+          }
+          const now = new Date();
           const count = Math.max(1, Math.min(100000, Math.round(Number(chant_count) || 108)));
           const mins = Math.max(0, Math.min(1440, Math.round(Number(duration_minutes) || 15)));
           dispatch({
@@ -3029,8 +4523,8 @@
             sutra_name: cleanName,
             chant_count: count,
             duration_minutes: mins,
-            record_date: today,
-            local_time: '08:00',
+            record_date: formatLocalYMD(now),
+            local_time: formatLocalHHMM(now),
             notes: note || 'AI WebMCP 共修记录',
           });
           const snap = snapshotSummary();
@@ -3139,20 +4633,9 @@
           },
         },
         {
-          uri: 'miniapp://fabushi/packages',
-          name: 'R2 法宝包目录',
-          description: '全球法布施内置的 12 个 R2 弘法法宝包',
-          mimeType: 'application/json',
-          read: async () => {
-            await ensureReady();
-            const dharma_packages = lastVm.dharma_packages || [];
-            return { dharma_packages, count: dharma_packages.length };
-          },
-        },
-        {
           uri: 'miniapp://fabushi/state',
           name: '用户法布施与修行实时状态',
-          description: '当前用户的法布施实时进度、累计功德与禅室共修状态',
+          description: '当前用户的连接登录状态、真实传输进度、已验证功德与禅室共修状态',
           mimeType: 'application/json',
           read: async () => {
             await ensureReady();
@@ -3179,14 +4662,14 @@
       hostBridge.call('ai.emitState', {
         state: Object.assign({}, snap || {}, { __aiToolResult: { callId, toolName: tool.name, ok: true, output: result } }),
         lastToolResult: { id: callId, tool: tool.name, ok: true, result },
-      }, 800).catch(() => {});
+      }, 2000).catch(() => {});
     } catch (err) {
       const errStr = err && err.message ? err.message : String(err);
       const snap = snapshotSummary();
       hostBridge.call('ai.emitState', {
         state: Object.assign({}, snap || {}, { __aiToolResult: { callId, toolName: tool.name, ok: false, error: errStr } }),
         lastToolResult: { id: callId, tool: tool.name, ok: false, error: errStr },
-      }, 800).catch(() => {});
+      }, 2000).catch(() => {});
     }
   });
   hostBridge.on('host.themeChanged', payload => {
@@ -3201,14 +4684,14 @@
         const stats = computePracticeStats(localStore.practice_records || []);
         const snapPayload = {
           schema_version: 1,
-          profile: localStore.profile,
+          profile: authState.authenticated && authState.profile ? authState.profile : localStore.profile,
           locked_practice: localStore.locked_practice || null,
           practice_records: localStore.practice_records || [],
           practice_stats: stats,
           country_list: Array.isArray(localStore.country_list) && localStore.country_list.length ? localStore.country_list : ['ALL'],
-          is_looping: !!localStore.is_looping,
-          is_field_energy_mode: !!localStore.is_field_energy_mode,
-          is_local_loopback_enabled: !!localStore.is_local_loopback_enabled,
+          is_looping: false,
+          is_field_energy_mode: false,
+          is_local_loopback_enabled: false,
           unlocked_achievement_ids: Array.isArray(localStore.unlocked_achievement_ids) ? localStore.unlocked_achievement_ids : [],
           next_record_id: Number(localStore.next_record_id) || 1,
           updated_at_ms: Number(localStore.updated_at_ms) || 0,
@@ -3218,66 +4701,10 @@
         };
         if (typeof wasm.fabushi_wasm_hydrate_storage_state === 'function') {
           applyResult(callStr('fabushi_wasm_hydrate_storage_state', JSON.stringify(snapPayload)));
-        } else {
-          applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify(handleOfflineEffect({ response_type: 'bootstrap' }))));
         }
-
         const at = localStore.active_transfer;
-        if (at && at.active === true) {
-          const txId = String(at.transfer_id || `tx_${at.started_at_ms || 0}`);
-          if (txId !== lastAppliedTransferId) {
-            lastAppliedTransferId = txId;
-            skipInitialTransferCreditTxId = at.credited_initial_round === true ? txId : null;
-            const targetCodes = Array.isArray(at.target_countries) && at.target_countries.length
-              ? at.target_countries.slice()
-              : (Array.isArray(localStore.country_list) && localStore.country_list.length ? localStore.country_list.slice() : ['ALL']);
-            dispatch({ type: 'select_tab', tab: 'home' });
-            dispatch({ type: 'activate_dharma_mode' });
-            dispatch({ type: 'set_composer_text', text: '' });
-            dispatch({ type: 'clear_selected_content' });
-            if (at.file_name) {
-              dispatch({
-                type: 'attach_custom_file',
-                name: String(at.file_name),
-                size_bytes: Math.max(Number(at.file_size_bytes) || 0, 0),
-                preview_text: typeof at.preview_text === 'string' && at.preview_text.length > 0 ? at.preview_text : null,
-              });
-            } else if (at.dharma_package) {
-              const matchedPkg = matchDharmaPackage(at.dharma_package);
-              dispatch({ type: 'select_dharma_package', key: matchedPkg ? matchedPkg.key : String(at.dharma_package) });
-            } else if (at.sutra) {
-              const matchedSutra = matchSutra(at.sutra);
-              dispatch({ type: 'select_dharma_sutra', title: matchedSutra ? matchedSutra.title : String(at.sutra) });
-            } else if (at.content_title) {
-              dispatch({
-                type: 'attach_custom_file',
-                name: String(at.content_title),
-                size_bytes: Math.max(Number(at.file_size_bytes) || (typeof at.preview_text === 'string' ? utf8ByteLen(at.preview_text) : 256), 256),
-                preview_text: typeof at.preview_text === 'string' && at.preview_text.length > 0 ? at.preview_text : null,
-              });
-            }
-            dispatch({
-              type: 'apply_region_selection',
-              country_codes: targetCodes,
-              field_energy: !!localStore.is_field_energy_mode,
-              local_loopback: !!localStore.is_local_loopback_enabled,
-            });
-            const wantLoop = !!at.is_looping;
-            if (lastVm && !!lastVm.is_looping !== wantLoop) {
-              dispatch({ type: 'toggle_looping' });
-            }
-            activeLoopMaxRounds = (wantLoop && Number(at.max_rounds) > 0) ? Math.min(100000, Math.round(Number(at.max_rounds))) : 0;
-            activeLoopIntervalSecs = (wantLoop && Number(at.interval_secs) > 0) ? Math.max(5, Math.min(86400, Math.round(Number(at.interval_secs)))) : 0;
-            dispatch({ type: 'submit_composer' });
-          }
-        } else if (at && at.active === false) {
-          if (at.transfer_id) lastAppliedTransferId = String(at.transfer_id);
-          skipInitialTransferCreditTxId = null;
-          if (lastVm && lastVm.is_transferring) {
-            activeLoopMaxRounds = 0;
-            activeLoopIntervalSecs = 0;
-            dispatch({ type: 'stop_transfer' });
-          }
+        if (at && at.status === 'staged_for_upload' && at.content_title) {
+          showDirectToast(`已暂存待上传清单《${at.content_title}》（${formatBytesShort(at.verified_local_bytes || at.file_size_bytes || 0)}），请在联网登录后发起真实分片上传`, 4200);
         }
         rescheduleTick(true);
         const mc = getModelContext();
@@ -3298,8 +4725,8 @@
     }
   });
   hostBridge.on('host.syncUpdated', async () => {
-    await loadLocalStore({ preferLocal: isOfflineFappMode() });
-    if (wasm && lastVm && isOfflineFappMode()) {
+    await loadLocalStore({ preferLocal: isPackagedFappBundle() });
+    if (wasm && lastVm && !serverReachable) {
       await reconcilePersistedStateIntoWasm();
     }
   });
@@ -3537,7 +4964,17 @@
       return withFocusRestoreSuppressed(() => t.execute(args));
     },
     bridge: hostBridge,
-    isOfflineMode: isOfflineFappMode,
+    isOfflineMode: () => !serverReachable,
+    isPackagedFappBundle,
+    getAuthState: () => Object.assign({}, authState),
+    getBroadcastState: () => Object.assign({}, activeBroadcast, { abortController: null }),
+    getPaymentState: () => Object.assign({}, paymentState, { verifyRetryTimer: null }),
+    loginWithFabushi,
+    logoutFromFabushi,
+    startRealBroadcast,
+    cancelRealBroadcast,
+    startRealPayment,
+    sendVerifiedDedicationCard,
     getPerfStats: () => Object.assign({}, perfStats),
     getSchedulerPlan: () => computeTickPlan(),
     getSchedulerState: () => {
@@ -3584,7 +5021,7 @@
   }
 
   async function fetchWasmBytes() {
-    const candidates = isOfflineFappMode()
+    const candidates = isPackagedFappBundle()
       ? [
           resolveAssetUrl('logic/plugin.wasm', '/api/v1/fabushi-miniapp/app.wasm'),
           '/logic/plugin.wasm',
@@ -3606,7 +5043,7 @@
       } catch (err) {
         lastErr = err;
       }
-      if (isOfflineFappMode()) {
+      if (isPackagedFappBundle()) {
         try {
           const buf = await xhrArrayBuffer(url);
           if (buf && buf.byteLength >= 8) return buf;
@@ -3624,17 +5061,20 @@
     const nextInit = getInitData();
     if (nextInit && nextInit !== lastInitData && wasm) {
       lastInitData = nextInit;
-      runEffects([{ kind: 'http', method: 'GET', url: '/api/v1/fabushi-miniapp/bootstrap', response_type: 'bootstrap' }]);
+      attemptSilentLoginOnBoot().then(() => forceHudRefresh());
     }
   });
 
   async function boot() {
     await hostBridge.negotiate();
+    discoverApiBaseUrl();
+    bindTelegramChromeEvents();
     if (hostBridge.isAvailable()) {
-      hostBridge.call('ui.setChrome', { title: '全球法布施 / 禅房', headerColor: '#0B0E14', backgroundColor: '#0B0E14' }, 500).catch(() => {});
+      hostBridge.call('ui.setChrome', { title: '全球法布施 / 禅房', headerColor: '#0B0E14', backgroundColor: '#0B0E14' }, 2000).catch(() => {});
       registerFabushiWebMcpTools();
     }
-    await loadLocalStore({ preferLocal: isOfflineFappMode() });
+    await loadAuthSession();
+    await loadLocalStore({ preferLocal: isPackagedFappBundle() });
     const buf = await fetchWasmBytes();
     const wasmHostImports = {
       fabushi_host: {
@@ -3653,12 +5093,17 @@
     let res = readResult(wasm.fabushi_wasm_init(Date.now(), -new Date().getTimezoneOffset(), safeCanvasWidth(), safeCanvasHeight()));
     if (tab) res = callStr('fabushi_wasm_set_initial_tab', tab);
     applyResult(res);
-    if (isOfflineFappMode() || (Number(localStore.updated_at_ms) || 0) > 0) {
+    if ((Number(localStore.updated_at_ms) || 0) > 0) {
       await reconcilePersistedStateIntoWasm();
+    }
+    const reachable = await probeServerHealthAndNodes();
+    if (reachable) {
+      await attemptSilentLoginOnBoot();
     }
     bootSettled = true;
     resolveBootReady();
     registerFabushiWebMcpTools();
+    forceHudRefresh();
     const mc = getModelContext();
     if (mc && typeof mc.reportStatus === 'function') {
       const snap = snapshotSummary();

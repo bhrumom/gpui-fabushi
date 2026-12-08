@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "fabushi_miniapp"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_miniapp_wasm"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "fabushi_miniapp",
  "serde",

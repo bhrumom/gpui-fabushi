@@ -3,8 +3,8 @@
   "id": "com.fabushi.global-dharma",
   "slug": "global-dharma",
   "name": "全球法布施 / 禅房",
-  "version": "1.4.0",
-  "description": "全球法布施与净心禅室 — 离线可用的 2D/3D 地球弘法传递、八大经典藏经阁、禅室共修与每日功德回向工作流",
+  "version": "1.5.0",
+  "description": "全球法布施与净心禅室 — 真实流式传输、Fabushi 账号登录、双轨支付会员、八大经典藏经阁与禅室共修",
   "author": {
     "name": "Fabushi Official",
     "url": "https://fabushi.app",
@@ -27,11 +27,11 @@
   "i18n": {
     "zh-CN": {
       "name": "全球法布施 / 禅房",
-      "description": "全球法布施与净心禅室 — 3D/2D 地球弘法传递、八部经典诵读、禅坐敲木鱼与每日功德回向"
+      "description": "全球法布施与净心禅室 — 真实分片流式法布施、Fabushi 登录与支付、八部经典诵读、禅坐共修"
     },
     "en": {
       "name": "Global Dharma & Zen Room",
-      "description": "Offline-first Global Dharma offering globe, 8 classical sutras, Zen Room chant studio, and daily merit dedication"
+      "description": "Global Dharma chunked streaming broadcast, Fabushi login & payments, 8 classical sutras, and Zen Room chant studio"
     }
   },
   "entry": {
@@ -44,10 +44,13 @@
   "capabilities": {
     "required": [
       "identity.read",
+      "identity.profile",
       "theme.read",
       "ui.toast",
       "ui.chrome",
       "storage.local",
+      "net.fetch",
+      "payments",
       "ai.tools"
     ],
     "optional": [
@@ -56,13 +59,14 @@
       "ui.modal",
       "chat.sendCard",
       "chat.sendMessage",
-      "net.fetch",
       "workflow.trigger"
     ]
   },
   "network": {
     "allowHosts": [
       "connect.ombhrum.com",
+      "api.ombhrum.com",
+      "dharma.fabushi.app",
       "api.fabushi.app"
     ],
     "allowSubdomains": false,
@@ -113,7 +117,7 @@
     "aiTools": [
       {
         "name": "dedicate_merit",
-        "description": "向全球或指定国家/地区节点发起经典、法宝包、本机/自定义文件（支持 filePath/file_path 或 fileName/file_name + fileText/fileBase64 直发，无需系统文件选择器）或任意自定义经文的法布施与持续循环回向（离线 .fapp 本地通过 WebMCP 即时执行并排队同步）",
+        "description": "向全球或指定国家/地区节点发起八大经典、本机/自定义文件（支持 filePath/file_path 或 fileName/file_name + fileText/fileBase64 直发）或任意自定义经文的真实流式法布施（离线无头模式仅校验 SHA-256 并暂存，真实传输需经联网分片上传校验）",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -123,11 +127,11 @@
             },
             "dharmaPackage": {
               "type": "string",
-              "description": "可选 R2 法宝包名称或对象键"
+              "description": "保留兼容字段（静态远程法宝包无本地载荷源，不会虚计字节）"
             },
             "dharma_package": {
               "type": "string",
-              "description": "可选 R2 法宝包名称或对象键（snake_case 别名）"
+              "description": "保留兼容字段（snake_case 别名；静态远程法宝包无本地载荷源）"
             },
             "customTitle": {
               "type": "string",
@@ -305,7 +309,7 @@
       },
       {
         "name": "select_country",
-        "description": "在 249+ 全球国家与地区节点中选择法布施目标国家、全球 ALL 模式或本地场能/转经轮",
+        "description": "选择法布施目标国家/地区（ISO-2 代码）或全球 ALL 模式（仅统计经服务端真实校验的传输字节）",
         "inputSchema": {
           "type": "object",
           "required": ["countryCode"],
@@ -316,11 +320,11 @@
             },
             "fieldEnergy": {
               "type": "boolean",
-              "description": "是否开启本地场能广播"
+              "description": "保留兼容字段（已停用纯本地模拟场能，不计入传输字节）"
             },
             "localLoopback": {
               "type": "boolean",
-              "description": "是否开启本地转经轮回环"
+              "description": "保留兼容字段（已停用纯本地模拟回环，不计入传输字节）"
             }
           },
           "additionalProperties": false

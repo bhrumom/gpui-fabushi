@@ -11,6 +11,7 @@
 //!   MiniApp Catalog installed entries, and the shared `FabushiToolCatalog`
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use fabushi_harness::apps::{
     AppAuthorSpec, AppDistributionKind as HarnessDistributionKind,
@@ -21,11 +22,13 @@ use fabushi_harness::apps::{
     RPC_ERR_PAYMENT_FAILED, RPC_ERR_PERMISSION_DENIED, RPC_ERR_SCOPE_DENIED,
 };
 use gpui::{AsyncApp, Context, WeakEntity};
+use gpui_telegram_client::net::RichSendMessageRequest;
+use gpui_telegram_proto::message::MessageContent;
 use gpui_telegram_proto::miniapp_auth_payments_contracts::{
-    CancelMiniAppOrderRequest, MiniAppOrderStatus, MiniAppPaymentRail, MiniAppPlatform,
-    PayMiniAppOrderRequest,
+    CancelMiniAppOrderRequest, MiniAppOrderDetailResponse, MiniAppOrderStatus, MiniAppPaymentRail,
+    MiniAppPlatform, PayMiniAppOrderRequest,
 };
-use gpui_telegram_proto::miniapp_contracts::MiniAppLaunchMode;
+use gpui_telegram_proto::miniapp_contracts::{MiniAppActionRequest, MiniAppLaunchMode};
 use gpui_telegram_proto::miniapp_package_contracts::{
     AppCatalogItemDto, AppDistributionKind as ProtoDistributionKind,
 };
@@ -36,10 +39,11 @@ use crate::components::bots::fapp_host::{
     DesktopFappHost, DesktopFappInstallResult, DesktopHostedLaunchPlan, NativePaymentOrigin,
     PendingAuthScopeConsentModal, PendingNativePaymentSheet, fapp_matches_miniapp,
     is_fabushi_app_uri, parse_desktop_fapp_uri, pay_response_to_bridge_json,
-    set_active_desktop_fapp_host,
+    sanitized_fapp_compat_bot_and_short, set_active_desktop_fapp_host,
 };
 use crate::components::bots::fapp_host_sync::DesktopFappSyncCoordinator;
 use crate::components::bots::fapp_host_ui::FappManageAction;
+use crate::views::app_shell::shell_actions::resolve_active_target_chat_id;
 use crate::views::app_shell::shell_floating_tabs::{FloatingTabContent, SidePanelMiniAppTab};
 use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::side_panel::BROWSER_SIDE_PANEL_DEFAULT;
@@ -49,7 +53,10 @@ impl AppShell {
     /// Returns (or lazily initializes) the single [`DesktopFappHost`] anchored at
     /// `~/.fabushi/apps` via `BrandConfigPaths` (or under an isolated test dir when running tests).
     pub fn ensure_fapp_host(&mut self) -> Arc<DesktopFappHost> {
+        let server_url = (!self.client.config.server_url.trim().is_empty())
+            .then(|| self.client.config.server_url.clone());
         if let Some(ref existing) = self.miniapps.fapp_host {
+            existing.set_host_server_url(server_url);
             if self.is_authenticated && self.client.token().is_some() {
                 existing.attach_auth_payment_client(Some(Arc::clone(&self.client)));
             } else {
@@ -81,6 +88,7 @@ impl AppShell {
             });
 
         let host_arc = Arc::new(host);
+        host_arc.set_host_server_url(server_url);
         if self.is_authenticated && self.client.token().is_some() {
             host_arc.attach_auth_payment_client(Some(Arc::clone(&self.client)));
         }
@@ -90,10 +98,14 @@ impl AppShell {
         host_arc
     }
 
-    /// Synchronizes the Desktop `HostAuthPaymentDelegate` on the active [`DesktopFappHost`]
-    /// whenever the user logs in, switches accounts, refreshes tokens, or logs out.
+    /// Synchronizes the Desktop `HostAuthPaymentDelegate` and connected server base URL on the
+    /// active [`DesktopFappHost`] whenever the user logs in, switches accounts, refreshes tokens,
+    /// or logs out.
     pub fn sync_fapp_host_auth_delegate(&mut self) {
+        let server_url = (!self.client.config.server_url.trim().is_empty())
+            .then(|| self.client.config.server_url.clone());
         if let Some(ref host) = self.miniapps.fapp_host {
+            host.set_host_server_url(server_url);
             if self.is_authenticated && self.client.token().is_some() {
                 host.attach_auth_payment_client(Some(Arc::clone(&self.client)));
             } else {
@@ -1366,9 +1378,7 @@ impl AppShell {
     pub fn handle_fapp_shell_action(&mut self, action: HostShellAction, cx: &mut Context<Self>) {
         match action.method.as_str() {
             "chat.sendCard" | "chat.sendData" => {
-                let msg = format!("应用 {} 已提交消息卡片数据", action.app_id);
-                self.miniapps.fapp_status_notice = Some(msg.clone());
-                self.show_toast(msg, 3_000, cx);
+                self.dispatch_fapp_chat_action(&action, cx);
             }
             "workflow.trigger" => {
                 let wf = action
@@ -1376,9 +1386,12 @@ impl AppShell {
                     .get("workflowId")
                     .and_then(|v| v.as_str())
                     .unwrap_or("workflow");
-                let msg = format!("已触发工作流 {}::{}", action.app_id, wf);
+                let msg = format!(
+                    "工作流 {}::{} 需要后台工作流引擎执行（桌面端当前未本地运行该工作流）",
+                    action.app_id, wf
+                );
                 self.miniapps.fapp_status_notice = Some(msg.clone());
-                self.show_toast(msg, 3_000, cx);
+                self.show_toast(msg, 3_500, cx);
             }
             "host.appQuarantined" => {
                 let msg = action
@@ -1451,6 +1464,274 @@ impl AppShell {
             }
             _ => {}
         }
+    }
+
+    /// Dispatches a `.fapp` `chat.sendCard` or `chat.sendData` shell action through the real
+    /// authenticated messaging / MiniApp action pipeline, failing honestly when unauthenticated,
+    /// missing a target chat, or encountering a server error.
+    fn dispatch_fapp_chat_action(&mut self, action: &HostShellAction, cx: &mut Context<Self>) {
+        let Some(fence) = self.capture_client_fence() else {
+            let msg = "请先登录并打开对话后再发送".to_string();
+            self.miniapps.fapp_status_notice = Some(msg.clone());
+            self.show_toast(msg, 3_500, cx);
+            return;
+        };
+
+        let installed = self
+            .miniapps
+            .fapp_host
+            .as_ref()
+            .and_then(|host| host.get_installed(&action.app_id));
+        let (bot_username, short_name, app_name) = match installed {
+            Some(ref rec) => {
+                let (bot, short) = sanitized_fapp_compat_bot_and_short(rec);
+                (bot, short, rec.name.clone())
+            }
+            None => (String::new(), String::new(), action.app_id.clone()),
+        };
+        let target_chat_id = action
+            .payload
+            .get("chatId")
+            .or_else(|| action.payload.get("chat_id"))
+            .and_then(|v| v.as_i64())
+            .filter(|&id| id > 0)
+            .map(|id| id as u64)
+            .or_else(|| {
+                resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                )
+            });
+
+        if action.method == "chat.sendCard" {
+            let Some(card_text) = format_fapp_chat_card_message(&app_name, &action.payload) else {
+                let msg = "无法发送卡片：缺少有效内容".to_string();
+                self.miniapps.fapp_status_notice = Some(msg.clone());
+                self.show_toast(msg, 3_000, cx);
+                return;
+            };
+            if let Some(cid) = target_chat_id {
+                let msg_req = RichSendMessageRequest {
+                    chat_id: cid as i64,
+                    text: Some(card_text.clone()),
+                    content: Some(MessageContent::plain_text(card_text)),
+                    client_nonce: Some(fence.client.next_client_nonce()),
+                    ..Default::default()
+                };
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let res = fence
+                        .client
+                        .send_message_durable_with_token(&fence.token, fence.client_epoch, msg_req)
+                        .await;
+                    let _ = weak.update(app, |this, cx| {
+                        if !fence.is_valid(this) {
+                            return;
+                        }
+                        match res {
+                            Ok(_) => {
+                                if this.stage.read(cx).active_chat_id == Some(cid) {
+                                    this.load_historical_messages(cid, cx);
+                                }
+                                this.refresh_chats(cx);
+                                let msg = "已发送卡片至当前对话".to_string();
+                                this.miniapps.fapp_status_notice = Some(msg.clone());
+                                this.show_toast(msg, 3_000, cx);
+                            }
+                            Err(err) => {
+                                let msg = format!("发送卡片到对话失败: {err}");
+                                this.miniapps.fapp_status_notice = Some(msg.clone());
+                                this.show_toast(msg, 4_000, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
+            }
+            if !bot_username.is_empty() && !short_name.is_empty() {
+                let req = MiniAppActionRequest::send_data(card_text, None);
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    let res = fence
+                        .client
+                        .send_mini_app_action_with_token(
+                            &fence.token,
+                            fence.client_epoch,
+                            &bot_username,
+                            &short_name,
+                            &req,
+                        )
+                        .await;
+                    let _ = weak.update(app, |this, cx| {
+                        if !fence.is_valid(this) {
+                            return;
+                        }
+                        match res {
+                            Ok(resp) => {
+                                if let Some(cid) = resp
+                                    .companion_chat_id
+                                    .filter(|&id| id > 0)
+                                    .map(|id| id as u64)
+                                {
+                                    if this.stage.read(cx).active_chat_id == Some(cid) {
+                                        this.load_historical_messages(cid, cx);
+                                    }
+                                    this.refresh_chats(cx);
+                                }
+                                let msg = resp
+                                    .toast
+                                    .filter(|t| !t.trim().is_empty())
+                                    .unwrap_or_else(|| "已发送卡片至对话".to_string());
+                                this.miniapps.fapp_status_notice = Some(msg.clone());
+                                this.show_toast(msg, 3_000, cx);
+                            }
+                            Err(err) => {
+                                let msg = format!("发送卡片到对话失败: {err}");
+                                this.miniapps.fapp_status_notice = Some(msg.clone());
+                                this.show_toast(msg, 4_000, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
+            }
+            let msg = "请先登录并打开对话后再发送".to_string();
+            self.miniapps.fapp_status_notice = Some(msg.clone());
+            self.show_toast(msg, 3_500, cx);
+            return;
+        }
+
+        // `chat.sendData`
+        let data = action
+            .payload
+            .get("data")
+            .and_then(|v| {
+                v.as_str()
+                    .map(|s| s.trim().to_string())
+                    .or_else(|| (!v.is_null()).then(|| v.to_string()))
+            })
+            .filter(|s| !s.is_empty());
+        let Some(data_str) = data else {
+            let msg = "无法发送：数据内容为空".to_string();
+            self.miniapps.fapp_status_notice = Some(msg.clone());
+            self.show_toast(msg, 3_000, cx);
+            return;
+        };
+
+        if !bot_username.is_empty() && !short_name.is_empty() {
+            let req = MiniAppActionRequest::send_data(
+                data_str,
+                target_chat_id.map(|id| id as i64),
+            );
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                if !fence.preflight_ui(&weak, app).await {
+                    return;
+                }
+                let res = fence
+                    .client
+                    .send_mini_app_action_with_token(
+                        &fence.token,
+                        fence.client_epoch,
+                        &bot_username,
+                        &short_name,
+                        &req,
+                    )
+                    .await;
+                let _ = weak.update(app, |this, cx| {
+                    if !fence.is_valid(this) {
+                        return;
+                    }
+                    match res {
+                        Ok(resp) => {
+                            if let Some(cid) = resp
+                                .companion_chat_id
+                                .filter(|&id| id > 0)
+                                .map(|id| id as u64)
+                            {
+                                if this.stage.read(cx).active_chat_id == Some(cid) {
+                                    this.load_historical_messages(cid, cx);
+                                }
+                                this.refresh_chats(cx);
+                            }
+                            if let Some(scid) = target_chat_id {
+                                if this.stage.read(cx).active_chat_id == Some(scid) {
+                                    this.load_historical_messages(scid, cx);
+                                }
+                            }
+                            let msg = resp
+                                .toast
+                                .filter(|t| !t.trim().is_empty())
+                                .unwrap_or_else(|| "已发送应用数据至对话".to_string());
+                            this.miniapps.fapp_status_notice = Some(msg.clone());
+                            this.show_toast(msg, 3_000, cx);
+                        }
+                        Err(err) => {
+                            let msg = format!("发送数据到对话失败: {err}");
+                            this.miniapps.fapp_status_notice = Some(msg.clone());
+                            this.show_toast(msg, 4_000, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        if let Some(cid) = target_chat_id {
+            let msg_req = RichSendMessageRequest {
+                chat_id: cid as i64,
+                text: Some(data_str.clone()),
+                content: Some(MessageContent::plain_text(data_str)),
+                client_nonce: Some(fence.client.next_client_nonce()),
+                ..Default::default()
+            };
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                if !fence.preflight_ui(&weak, app).await {
+                    return;
+                }
+                let res = fence
+                    .client
+                    .send_message_durable_with_token(&fence.token, fence.client_epoch, msg_req)
+                    .await;
+                let _ = weak.update(app, |this, cx| {
+                    if !fence.is_valid(this) {
+                        return;
+                    }
+                    match res {
+                        Ok(_) => {
+                            if this.stage.read(cx).active_chat_id == Some(cid) {
+                                this.load_historical_messages(cid, cx);
+                            }
+                            this.refresh_chats(cx);
+                            let msg = "已发送应用数据至当前对话".to_string();
+                            this.miniapps.fapp_status_notice = Some(msg.clone());
+                            this.show_toast(msg, 3_000, cx);
+                        }
+                        Err(err) => {
+                            let msg = format!("发送数据到对话失败: {err}");
+                            this.miniapps.fapp_status_notice = Some(msg.clone());
+                            this.show_toast(msg, 4_000, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let msg = "请先登录并打开对话后再发送".to_string();
+        self.miniapps.fapp_status_notice = Some(msg.clone());
+        self.show_toast(msg, 3_500, cx);
     }
 
     fn deliver_fapp_rpc_reply_to_miniapps(
@@ -1997,8 +2278,9 @@ impl AppShell {
         let order_id = sheet.order_id.clone();
         let pay_token = sheet.pay_token.clone();
         let host_clone = Arc::clone(&host);
+        let origin = sheet.origin.clone();
 
-        match sheet.origin.clone() {
+        match origin.clone() {
             NativePaymentOrigin::FabushiHostRpc { method, .. } => {
                 let Some(canonical_req) = sheet.build_canonical_rpc_request_json() else {
                     host.update_pending_native_payment_sheet(|s| {
@@ -2055,11 +2337,24 @@ impl AppShell {
                                         gpui_telegram_proto::miniapp_auth_payments_contracts::PayMiniAppOrderResponse,
                                     >(val)
                                 {
+                                    let has_fiat_handoff = pay_dto.checkout_url.is_some()
+                                        || pay_dto.qr_code_url.is_some();
                                     host_clone.update_pending_native_payment_sheet(|s| {
                                         if s.order_id == order_id {
                                             s.apply_pay_response(pay_dto);
                                         }
                                     });
+                                    if has_fiat_handoff {
+                                        this.start_native_payment_sheet_auto_poll(
+                                            Arc::clone(&host_clone),
+                                            order_id.clone(),
+                                            app_id.clone(),
+                                            origin.clone(),
+                                            Some(selected_rail),
+                                            auth_gen,
+                                            cx,
+                                        );
+                                    }
                                 } else {
                                     host_clone.update_pending_native_payment_sheet(|s| {
                                         s.submitting_payment = false;
@@ -2128,11 +2423,24 @@ impl AppShell {
                                     );
                                     this.show_toast("支付成功", 3_000, cx);
                                 } else {
+                                    let has_fiat_handoff = paid.checkout_url.is_some()
+                                        || paid.qr_code_url.is_some();
                                     host_clone.update_pending_native_payment_sheet(|s| {
                                         if s.order_id == order_id {
                                             s.apply_pay_response(paid);
                                         }
                                     });
+                                    if has_fiat_handoff {
+                                        this.start_native_payment_sheet_auto_poll(
+                                            Arc::clone(&host_clone),
+                                            order_id.clone(),
+                                            app_id.clone(),
+                                            origin.clone(),
+                                            Some(selected_rail),
+                                            auth_gen,
+                                            cx,
+                                        );
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -2150,6 +2458,217 @@ impl AppShell {
                 .detach();
             }
         }
+    }
+
+    /// Applies an authoritative polled [`MiniAppOrderDetailResponse`] to the open Native Payment Sheet.
+    ///
+    /// Returns `true` when the polling lifecycle should stop (sheet closed/replaced or order settled/terminal).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_polled_payment_order_detail(
+        &mut self,
+        host: &Arc<DesktopFappHost>,
+        order_id: &str,
+        app_id: &str,
+        origin: &NativePaymentOrigin,
+        selected_rail: Option<MiniAppPaymentRail>,
+        detail: MiniAppOrderDetailResponse,
+        notify_pending: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let still_open_same_order = host
+            .pending_native_payment_sheet()
+            .is_some_and(|s| s.order_id == order_id);
+        if !still_open_same_order {
+            return true;
+        }
+        if detail.status == MiniAppOrderStatus::Paid {
+            host.set_pending_native_payment_sheet(None);
+            let rail = detail.selected_rail.or(selected_rail);
+            if rail == Some(MiniAppPaymentRail::Stars) {
+                self.refresh_wallet(cx);
+            }
+            let paid_dto = gpui_telegram_proto::miniapp_auth_payments_contracts::PayMiniAppOrderResponse {
+                order_id: detail.order_id.clone(),
+                status: detail.status,
+                rail: rail.unwrap_or(MiniAppPaymentRail::Stripe),
+                currency: detail.currency.clone(),
+                amount_minor: detail.amount_minor,
+                paid_at_ms: detail.paid_at_ms,
+                receipt_id: detail.receipt_id.clone(),
+                checkout_url: None,
+                qr_code_url: None,
+                client_secret: None,
+                order_string: None,
+                buyer_stars_balance_after: detail.buyer_stars_balance,
+            };
+            if let NativePaymentOrigin::FabushiHostRpc { request_id, .. } = origin {
+                self.deliver_fapp_rpc_reply_to_miniapps(
+                    app_id,
+                    HostBridgeResponse::ok(request_id, pay_response_to_bridge_json(&paid_dto)),
+                    cx,
+                );
+            }
+            let raw_url = match origin {
+                NativePaymentOrigin::TelegramWebAppInvoice { raw_url } => Some(raw_url.as_str()),
+                NativePaymentOrigin::FabushiHostRpc { .. } => None,
+            };
+            self.emit_invoice_closed_to_miniapps(
+                app_id,
+                raw_url,
+                Some(&detail.order_id),
+                "paid",
+                rail.map(|r| r.as_str()),
+                detail.receipt_id.as_deref(),
+                cx,
+            );
+            self.show_toast("支付已确认完成", 3_000, cx);
+            true
+        } else if detail.status.is_terminal() {
+            host.set_pending_native_payment_sheet(None);
+            let closed_status = if detail.status == MiniAppOrderStatus::Closed {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            if let NativePaymentOrigin::FabushiHostRpc { request_id, .. } = origin {
+                self.deliver_fapp_rpc_reply_to_miniapps(
+                    app_id,
+                    HostBridgeResponse::err(
+                        request_id,
+                        RPC_ERR_PAYMENT_FAILED,
+                        "PAYMENT_FAILED",
+                        format!("order ended in status `{}`", detail.status.as_str()),
+                        None,
+                    ),
+                    cx,
+                );
+            }
+            let raw_url = match origin {
+                NativePaymentOrigin::TelegramWebAppInvoice { raw_url } => Some(raw_url.as_str()),
+                NativePaymentOrigin::FabushiHostRpc { .. } => None,
+            };
+            self.emit_invoice_closed_to_miniapps(
+                app_id,
+                raw_url,
+                Some(&detail.order_id),
+                closed_status,
+                None,
+                None,
+                cx,
+            );
+            true
+        } else {
+            host.update_pending_native_payment_sheet(|s| {
+                if s.order_id == order_id {
+                    s.authoritative_order = Some(detail);
+                    s.error_message = None;
+                }
+            });
+            if notify_pending {
+                self.show_toast("订单等待支付渠道确认中...", 2_500, cx);
+            }
+            false
+        }
+    }
+
+    /// Spawns a bounded background poller (every 3s, up to 10 minutes / order expiry) that
+    /// automatically settles the deferred payment RPC once the PSP webhook marks the order paid.
+    #[allow(clippy::too_many_arguments)]
+    fn start_native_payment_sheet_auto_poll(
+        &mut self,
+        host: Arc<DesktopFappHost>,
+        order_id: String,
+        app_id: String,
+        origin: NativePaymentOrigin,
+        selected_rail: Option<MiniAppPaymentRail>,
+        auth_gen: u64,
+        cx: &mut Context<Self>,
+    ) {
+        const POLL_INTERVAL: Duration = Duration::from_secs(3);
+        const MAX_POLL_ITERATIONS: usize = 200; // 200 * 3s = 10 minutes hard upper bound
+
+        let client = Arc::clone(&self.client);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut consecutive_errors: u32 = 0;
+            for _ in 0..MAX_POLL_ITERATIONS {
+                app.background_executor().timer(POLL_INTERVAL).await;
+                let keep_polling = weak
+                    .update(app, |this, _| {
+                        if !this.session_sync.is_account_generation_current(auth_gen) {
+                            return false;
+                        }
+                        let Some(sheet) = host.pending_native_payment_sheet() else {
+                            return false;
+                        };
+                        if sheet.order_id != order_id
+                            || (sheet.fiat_checkout_url.is_none()
+                                && sheet.fiat_qr_code_url.is_none())
+                        {
+                            return false;
+                        }
+                        if let Some(ref auth_order) = sheet.authoritative_order {
+                            if auth_order.expires_at_ms > 0
+                                && chrono::Utc::now().timestamp_millis()
+                                    > auth_order.expires_at_ms.saturating_add(5_000)
+                            {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_polling {
+                    break;
+                }
+
+                let res = client
+                    .get_miniapp_payment_order(&order_id, Some(MiniAppPlatform::Desktop))
+                    .await;
+
+                let done = weak
+                    .update(app, |this, cx| {
+                        if !this.session_sync.is_account_generation_current(auth_gen) {
+                            return true;
+                        }
+                        match res {
+                            Ok(detail) => {
+                                consecutive_errors = 0;
+                                let finished = this.apply_polled_payment_order_detail(
+                                    &host,
+                                    &order_id,
+                                    &app_id,
+                                    &origin,
+                                    selected_rail,
+                                    detail,
+                                    false,
+                                    cx,
+                                );
+                                cx.notify();
+                                finished
+                            }
+                            Err(err) => {
+                                consecutive_errors = consecutive_errors.saturating_add(1);
+                                if consecutive_errors >= 3 {
+                                    host.update_pending_native_payment_sheet(|s| {
+                                        if s.order_id == order_id {
+                                            s.error_message = Some(format!(
+                                                "自动刷新订单状态暂不可用，可点击手动刷新: {err}"
+                                            ));
+                                        }
+                                    });
+                                    cx.notify();
+                                }
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Refreshes the authoritative status of a pending fiat checkout order in the Native Payment Sheet.
@@ -2176,95 +2695,16 @@ impl AppShell {
                 }
                 match res {
                     Ok(detail) => {
-                        if detail.status == MiniAppOrderStatus::Paid {
-                            host_clone.set_pending_native_payment_sheet(None);
-                            let rail = detail.selected_rail.or(selected_rail);
-                            if rail == Some(MiniAppPaymentRail::Stars) {
-                                this.refresh_wallet(cx);
-                            }
-                            let paid_dto = gpui_telegram_proto::miniapp_auth_payments_contracts::PayMiniAppOrderResponse {
-                                order_id: detail.order_id.clone(),
-                                status: detail.status,
-                                rail: rail.unwrap_or(MiniAppPaymentRail::Stripe),
-                                currency: detail.currency.clone(),
-                                amount_minor: detail.amount_minor,
-                                paid_at_ms: detail.paid_at_ms,
-                                receipt_id: detail.receipt_id.clone(),
-                                checkout_url: None,
-                                qr_code_url: None,
-                                client_secret: None,
-                                order_string: None,
-                                buyer_stars_balance_after: detail.buyer_stars_balance,
-                            };
-                            if let NativePaymentOrigin::FabushiHostRpc { ref request_id, .. } = origin {
-                                this.deliver_fapp_rpc_reply_to_miniapps(
-                                    &app_id,
-                                    HostBridgeResponse::ok(
-                                        request_id,
-                                        pay_response_to_bridge_json(&paid_dto),
-                                    ),
-                                    cx,
-                                );
-                            }
-                            let raw_url = match &origin {
-                                NativePaymentOrigin::TelegramWebAppInvoice { raw_url } => {
-                                    Some(raw_url.as_str())
-                                }
-                                NativePaymentOrigin::FabushiHostRpc { .. } => None,
-                            };
-                            this.emit_invoice_closed_to_miniapps(
-                                &app_id,
-                                raw_url,
-                                Some(&detail.order_id),
-                                "paid",
-                                rail.map(|r| r.as_str()),
-                                detail.receipt_id.as_deref(),
-                                cx,
-                            );
-                            this.show_toast("支付已确认完成", 3_000, cx);
-                        } else if detail.status.is_terminal() {
-                            host_clone.set_pending_native_payment_sheet(None);
-                            let closed_status = if detail.status == MiniAppOrderStatus::Closed {
-                                "cancelled"
-                            } else {
-                                "failed"
-                            };
-                            if let NativePaymentOrigin::FabushiHostRpc { ref request_id, .. } = origin {
-                                this.deliver_fapp_rpc_reply_to_miniapps(
-                                    &app_id,
-                                    HostBridgeResponse::err(
-                                        request_id,
-                                        RPC_ERR_PAYMENT_FAILED,
-                                        "PAYMENT_FAILED",
-                                        format!("order ended in status `{}`", detail.status.as_str()),
-                                        None,
-                                    ),
-                                    cx,
-                                );
-                            }
-                            let raw_url = match &origin {
-                                NativePaymentOrigin::TelegramWebAppInvoice { raw_url } => {
-                                    Some(raw_url.as_str())
-                                }
-                                NativePaymentOrigin::FabushiHostRpc { .. } => None,
-                            };
-                            this.emit_invoice_closed_to_miniapps(
-                                &app_id,
-                                raw_url,
-                                Some(&detail.order_id),
-                                closed_status,
-                                None,
-                                None,
-                                cx,
-                            );
-                        } else {
-                            host_clone.update_pending_native_payment_sheet(|s| {
-                                if s.order_id == order_id {
-                                    s.authoritative_order = Some(detail);
-                                }
-                            });
-                            this.show_toast("订单等待支付渠道确认中...", 2_500, cx);
-                        }
+                        let _ = this.apply_polled_payment_order_detail(
+                            &host_clone,
+                            &order_id,
+                            &app_id,
+                            &origin,
+                            selected_rail,
+                            detail,
+                            true,
+                            cx,
+                        );
                     }
                     Err(err) => {
                         host_clone.update_pending_native_payment_sheet(|s| {
@@ -2560,3 +3000,122 @@ pub fn catalog_item_to_hosted_manifest(
         ..FabushiAppManifestV1::default()
     })
 }
+
+/// Formats a `.fapp` `chat.sendCard` payload into a truthful, UTF-8-safe chat message string
+/// using only supplied `text`, `uiSchema` (`title`, `subtitle`, `widgets`), `summary`, or `data`.
+pub(crate) fn format_fapp_chat_card_message(
+    app_name: &str,
+    payload: &serde_json::Value,
+) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let explicit_text = payload
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let schema = payload
+        .get("uiSchema")
+        .or_else(|| payload.get("ui_schema"))
+        .and_then(|v| v.as_object());
+
+    if let Some(schema_obj) = schema {
+        let title = schema_obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let subtitle = schema_obj
+            .get("subtitle")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(t) = title {
+            lines.push(t.to_string());
+        }
+        if let Some(sub) = subtitle {
+            lines.push(sub.to_string());
+        }
+        if let Some(widgets) = schema_obj.get("widgets").and_then(|v| v.as_array()) {
+            for widget in widgets.iter().take(12) {
+                let Some(w_obj) = widget.as_object() else {
+                    continue;
+                };
+                let label = w_obj
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let value = w_obj
+                    .get("value")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(|s| s.trim().to_string())
+                            .or_else(|| (!v.is_null()).then(|| v.to_string()))
+                    })
+                    .unwrap_or_default();
+                match (!label.is_empty(), !value.is_empty()) {
+                    (true, true) => lines.push(format!("{label}: {value}")),
+                    (false, true) => lines.push(value),
+                    (true, false) => lines.push(label.to_string()),
+                    (false, false) => {}
+                }
+            }
+        }
+    }
+
+    if let Some(text) = explicit_text {
+        if lines.is_empty() {
+            lines.push(text.to_string());
+        } else if !lines.iter().any(|l| l == text) {
+            lines.insert(0, text.to_string());
+        }
+    }
+
+    if lines.is_empty() {
+        let title = payload
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let summary = payload
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let data = payload
+            .get("data")
+            .and_then(|v| {
+                v.as_str()
+                    .map(|s| s.trim().to_string())
+                    .or_else(|| (!v.is_null()).then(|| v.to_string()))
+            })
+            .filter(|s| !s.is_empty());
+        if let Some(t) = title {
+            lines.push(t.to_string());
+        }
+        if let Some(s) = summary {
+            lines.push(s.to_string());
+        }
+        if lines.is_empty() {
+            if let Some(d) = data {
+                lines.push(d);
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+
+    let clean_app = app_name.trim();
+    let body = lines.join("\n");
+    let combined = if clean_app.is_empty() || body.contains(clean_app) {
+        body
+    } else {
+        format!("[{clean_app}]\n{body}")
+    };
+    let bounded: String = combined.chars().take(4000).collect();
+    (!bounded.trim().is_empty()).then_some(bounded)
+}
+

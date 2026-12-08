@@ -1198,6 +1198,31 @@ async fn test_miniapp_pre_checkout_signed_merchant_webhook_and_fiat_psp_settleme
                 },
             ),
         )
+        .route(
+            "/v1/checkout/sessions",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "id": "cs_mapp_mock_001",
+                        "url": "https://checkout.stripe.com/c/pay/cs_mapp_mock_001"
+                    })),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/v3/pay/transactions/native",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "code_url": "weixin://wxpay/bizpayurl?pr=mock_native_001"
+                    })),
+                )
+                    .into_response()
+            }),
+        )
         .with_state(Arc::clone(&mock_state));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1328,14 +1353,16 @@ async fn test_miniapp_pre_checkout_signed_merchant_webhook_and_fiat_psp_settleme
     let _env = ScopedEnvVars::set(&[
         ("STRIPE_SECRET_KEY", Some("sk_test_miniapp_fiat")),
         ("STRIPE_WEBHOOK_SECRET", Some("whsec_miniapp_stripe_test")),
-        ("STRIPE_API_BASE", None),
+        ("STRIPE_API_BASE", Some(&base_mock)),
         ("ALIPAY_PRIVATE_KEY", Some(&rsa_priv)),
         ("ALIPAY_PUBLIC_KEY", Some(&rsa_spki)),
         ("WECHAT_MCH_ID", Some("1900001234")),
+        ("WECHAT_APP_ID", Some("wx_test_miniapp_001")),
+        ("WECHAT_SERIAL_NO", Some("SERIAL_TEST_001")),
         ("WECHAT_PRIVATE_KEY", Some(&rsa_priv)),
         ("WECHAT_API_V3_KEY", Some(wechat_v3_key)),
         ("WECHAT_PLATFORM_PUBLIC_KEY", Some(&rsa_spki)),
-        ("WECHAT_API_BASE", None),
+        ("WECHAT_API_BASE", Some(&base_mock)),
     ]);
 
     // 3a. Stripe USD order ($20.00 = 2000 cents -> fee 100, net 1900).
@@ -2356,4 +2383,309 @@ async fn test_sec2_terminal_order_pay_rejected_before_pre_checkout_and_paid_idem
     assert_eq!(mock_state.pre_checkouts.lock().len(), 1);
 
     mock_task.abort();
+}
+
+#[tokio::test]
+async fn test_miniapp_fiat_checkout_fail_closed_when_unconfigured() {
+    let _env_guard = ENV_RWLOCK.write().await;
+    let (_dir, _state, app) = boot_test_server(true);
+    let (_mch_uid, tok_mch) = register_user(&app, "failclosed_mch").await;
+    let (_buyer_uid, tok_buyer) = register_user(&app, "failclosed_buyer").await;
+
+    let (st_reg, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/fabushi/merchants/register",
+        Some(&tok_mch),
+        &[],
+        Some(json!({ "merchant_name": "FailClosed Shop", "settlement_currency": "CNY" })),
+    )
+    .await;
+    assert_eq!(st_reg, StatusCode::OK);
+
+    let (_, cred) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/fabushi/apps/com.failclosed.shop/credentials",
+        Some(&tok_mch),
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    let app_secret = cred["app_secret"].as_str().unwrap().to_string();
+
+    // 1. Unconfigured WeChat & Stripe MUST fail closed with 503 (never synthesize fake checkout/QR URLs).
+    {
+        let _env = ScopedEnvVars::set(&[
+            ("STRIPE_SECRET_KEY", None),
+            ("STRIPE_API_BASE", None),
+            ("WECHAT_MCH_ID", None),
+            ("WECHAT_APP_ID", None),
+            ("WECHAT_SERIAL_NO", None),
+            ("WECHAT_PRIVATE_KEY", None),
+            ("WECHAT_API_BASE", None),
+        ]);
+
+        let (st_ord_wx, ord_wx) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/apps/payments/orders",
+            None,
+            &[],
+            Some(json!({
+                "app_id": "com.failclosed.shop",
+                "app_secret": app_secret,
+                "out_trade_no": "fc_wx_001",
+                "title": "Unconfigured WeChat Order",
+                "amount_minor": 1000,
+                "currency": "CNY",
+                "goods_type": "physical"
+            })),
+        )
+        .await;
+        assert_eq!(st_ord_wx, StatusCode::CREATED);
+        let (st_wpay, wpay) = send_json(
+            &app,
+            Method::POST,
+            &format!(
+                "/api/v1/fabushi/apps/payments/orders/{}/pay",
+                ord_wx["order_id"].as_str().unwrap()
+            ),
+            Some(&tok_buyer),
+            &[],
+            Some(json!({
+                "pay_token": ord_wx["pay_token"].as_str().unwrap(),
+                "rail": "wechat",
+                "platform": "desktop"
+            })),
+        )
+        .await;
+        assert_eq!(st_wpay, StatusCode::SERVICE_UNAVAILABLE, "wechat unconfigured: {wpay}");
+        assert_eq!(wpay["error"].as_str(), Some("wechat_not_configured"));
+        assert!(wpay.get("qr_code_url").is_none());
+
+        let (st_ord_st, ord_st) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/apps/payments/orders",
+            None,
+            &[],
+            Some(json!({
+                "app_id": "com.failclosed.shop",
+                "app_secret": app_secret,
+                "out_trade_no": "fc_stripe_001",
+                "title": "Unconfigured Stripe Order",
+                "amount_minor": 2000,
+                "currency": "USD",
+                "goods_type": "physical"
+            })),
+        )
+        .await;
+        assert_eq!(st_ord_st, StatusCode::CREATED);
+        let (st_spay, spay) = send_json(
+            &app,
+            Method::POST,
+            &format!(
+                "/api/v1/fabushi/apps/payments/orders/{}/pay",
+                ord_st["order_id"].as_str().unwrap()
+            ),
+            Some(&tok_buyer),
+            &[],
+            Some(json!({
+                "pay_token": ord_st["pay_token"].as_str().unwrap(),
+                "rail": "stripe",
+                "platform": "desktop"
+            })),
+        )
+        .await;
+        assert_eq!(st_spay, StatusCode::SERVICE_UNAVAILABLE, "stripe unconfigured: {spay}");
+        assert_eq!(spay["error"].as_str(), Some("stripe_not_configured"));
+        assert!(spay.get("checkout_url").is_none());
+    }
+
+    // 2. Malformed upstream responses missing url / code_url MUST return 502 (zero synthetic fallback).
+    let bad_psp_router = Router::new()
+        .route(
+            "/v1/checkout/sessions",
+            post(|| async { (StatusCode::OK, Json(json!({ "id": "cs_missing_url" }))).into_response() }),
+        )
+        .route(
+            "/v3/pay/transactions/native",
+            post(|| async { (StatusCode::OK, Json(json!({ "ok": true }))).into_response() }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind bad psp mock");
+    let addr = listener.local_addr().unwrap();
+    let bad_psp_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, bad_psp_router).await;
+    });
+    let bad_base = format!("http://127.0.0.1:{}", addr.port());
+    let (rsa_priv, _) = generate_ephemeral_rsa2048_keypair();
+    {
+        let _env = ScopedEnvVars::set(&[
+            ("STRIPE_SECRET_KEY", Some("sk_test_missing_url")),
+            ("STRIPE_API_BASE", Some(&bad_base)),
+            ("WECHAT_MCH_ID", Some("1900001234")),
+            ("WECHAT_APP_ID", Some("wx_bad_resp")),
+            ("WECHAT_SERIAL_NO", Some("SERIAL_BAD")),
+            ("WECHAT_PRIVATE_KEY", Some(&rsa_priv)),
+            ("WECHAT_API_BASE", Some(&bad_base)),
+        ]);
+
+        let (_, ord_wx2) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/apps/payments/orders",
+            None,
+            &[],
+            Some(json!({
+                "app_id": "com.failclosed.shop",
+                "app_secret": app_secret,
+                "out_trade_no": "fc_wx_missing_code_url",
+                "title": "WeChat Missing Code URL",
+                "amount_minor": 1000,
+                "currency": "CNY",
+                "goods_type": "physical"
+            })),
+        )
+        .await;
+        let (st_wx2, val_wx2) = send_json(
+            &app,
+            Method::POST,
+            &format!(
+                "/api/v1/fabushi/apps/payments/orders/{}/pay",
+                ord_wx2["order_id"].as_str().unwrap()
+            ),
+            Some(&tok_buyer),
+            &[],
+            Some(json!({
+                "pay_token": ord_wx2["pay_token"].as_str().unwrap(),
+                "rail": "wechat",
+                "platform": "desktop"
+            })),
+        )
+        .await;
+        assert_eq!(st_wx2, StatusCode::BAD_GATEWAY, "wechat missing code_url: {val_wx2}");
+        assert_eq!(val_wx2["error"].as_str(), Some("wechat_upstream_error"));
+
+        let (_, ord_st2) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/apps/payments/orders",
+            None,
+            &[],
+            Some(json!({
+                "app_id": "com.failclosed.shop",
+                "app_secret": app_secret,
+                "out_trade_no": "fc_stripe_missing_url",
+                "title": "Stripe Missing URL",
+                "amount_minor": 2000,
+                "currency": "USD",
+                "goods_type": "physical"
+            })),
+        )
+        .await;
+        let (st_st2, val_st2) = send_json(
+            &app,
+            Method::POST,
+            &format!(
+                "/api/v1/fabushi/apps/payments/orders/{}/pay",
+                ord_st2["order_id"].as_str().unwrap()
+            ),
+            Some(&tok_buyer),
+            &[],
+            Some(json!({
+                "pay_token": ord_st2["pay_token"].as_str().unwrap(),
+                "rail": "stripe",
+                "platform": "desktop"
+            })),
+        )
+        .await;
+        assert_eq!(st_st2, StatusCode::BAD_GATEWAY, "stripe missing url: {val_st2}");
+        assert_eq!(val_st2["error"].as_str(), Some("stripe_upstream_error"));
+    }
+
+    bad_psp_task.abort();
+}
+
+#[tokio::test]
+async fn test_flagship_official_merchant_and_credentials_seeded_idempotently() {
+    let _env_guard = ENV_RWLOCK.write().await;
+    let custom_secret = "fb_app_flagship_env_secret_test_2026";
+    let _env = ScopedEnvVars::set(&[("FABUSHI_GLOBAL_DHARMA_APP_SECRET", Some(custom_secret))]);
+    let (_dir, state, app) = boot_test_server(false);
+
+    // 1. Official flagship merchant & credentials MUST be seeded automatically on startup.
+    let merchant = state
+        .db
+        .miniapp_get_merchant_by_id("mch_fabushi_official")
+        .expect("query official merchant")
+        .expect("mch_fabushi_official must be seeded");
+    assert_eq!(merchant.status, "active");
+    assert_eq!(merchant.developer_org_id, "org_fabushi_official");
+
+    let cred = state
+        .db
+        .miniapp_get_app_credentials("com.fabushi.global-dharma")
+        .expect("query flagship credentials")
+        .expect("com.fabushi.global-dharma credentials must be seeded");
+    assert_eq!(cred.merchant_id.as_deref(), Some("mch_fabushi_official"));
+    assert_eq!(cred.owner_user_id, 0);
+
+    // Second invocation MUST be strictly idempotent (no change).
+    let changed_again = state
+        .db
+        .seed_flagship_official_merchant_and_credentials(&state.miniapp_identity_secret)
+        .expect("idempotent re-seed");
+    assert!(!changed_again);
+
+    // 2. Out-of-the-box order creation + code2session work immediately with configured secret.
+    let (_uid, tok_user) = register_user(&app, "flagship_seed_user").await;
+    let (st_code, code_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/fabushi/apps/com.fabushi.global-dharma/auth/code",
+        Some(&tok_user),
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_code, StatusCode::OK, "flagship auth code: {code_val}");
+    let (st_c2s, c2s_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/fabushi/apps/auth/code2session",
+        None,
+        &[],
+        Some(json!({
+            "app_id": "com.fabushi.global-dharma",
+            "app_secret": custom_secret,
+            "code": code_val["code"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_c2s, StatusCode::OK, "flagship code2session: {c2s_val}");
+    assert!(c2s_val["openid"].as_str().unwrap().starts_with("fb_oid_"));
+    assert!(c2s_val["unionid"].as_str().unwrap().starts_with("fb_uid_"));
+
+    let (st_ord, ord_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/fabushi/apps/payments/orders",
+        None,
+        &[],
+        Some(json!({
+            "app_id": "com.fabushi.global-dharma",
+            "app_secret": custom_secret,
+            "out_trade_no": "flagship_seed_ord_001",
+            "title": "Global Dharma VIP",
+            "amount_minor": 100,
+            "currency": "XTR",
+            "goods_type": "digital"
+        })),
+    )
+    .await;
+    assert_eq!(st_ord, StatusCode::CREATED, "flagship order: {ord_val}");
+    assert_eq!(ord_val["merchant_id"].as_str(), Some("mch_fabushi_official"));
 }

@@ -16,9 +16,9 @@ use sha2::{Digest, Sha256};
 
 pub const FLAGSHIP_APP_ID: &str = "com.fabushi.global-dharma";
 pub const FLAGSHIP_APP_SLUG: &str = "global-dharma";
-pub const FLAGSHIP_APP_VERSION: &str = "1.4.0";
+pub const FLAGSHIP_APP_VERSION: &str = "1.5.0";
 pub const FLAGSHIP_BUILTIN_KEY_ID: &str = "fabushi-official-v1";
-pub const FLAGSHIP_DEFAULT_SIGNED_AT: &str = "2026-12-06T00:00:00Z";
+pub const FLAGSHIP_DEFAULT_SIGNED_AT: &str = "2026-12-08T00:00:00Z";
 
 /// Embedded canonical `fabushi.app/v1` manifest for 全球法布施 / 禅房.
 pub fn flagship_manifest_json() -> &'static str {

@@ -27,6 +27,10 @@ fn parse_config() -> Result<FabushiServerConfig, String> {
         .unwrap_or_else(|| "fabushi_bot".to_string());
     let mut short_name = env_non_empty("FABUSHI_MINIAPP_SHORT_NAME")
         .unwrap_or_else(|| "fabushi".to_string());
+    let app_secret = env_non_empty("FABUSHI_GLOBAL_DHARMA_APP_SECRET")
+        .or_else(|| env_non_empty("MINIAPP_APP_SECRET"));
+    let session_secret = env_non_empty("FABUSHI_MINIAPP_SESSION_SECRET");
+    let relay_nodes_json = env_non_empty("FABUSHI_RELAY_NODES_JSON");
     let ai_base_url = env_non_empty("FABUSHI_AI_BASE_URL");
     let ai_api_key = env_non_empty("FABUSHI_AI_API_KEY");
     let ai_model = env_non_empty("FABUSHI_AI_MODEL");
@@ -101,6 +105,9 @@ fn parse_config() -> Result<FabushiServerConfig, String> {
         bot_username,
         short_name,
         db_path,
+        app_secret,
+        session_secret,
+        relay_nodes_json,
         ai_base_url,
         ai_api_key,
         ai_model,

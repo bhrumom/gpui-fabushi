@@ -54,6 +54,9 @@ pub use projections::{
     validate_fapp_bridge_frame_origin, validate_fapp_scheme_pinning,
 };
 
+/// Default canonical Fabushi production server origin used when no custom server URL is attached.
+pub const DEFAULT_FABUSHI_SERVER_ORIGIN: &str = "https://connect.ombhrum.com";
+
 static ACTIVE_DESKTOP_FAPP_HOST: Mutex<Option<Arc<DesktopFappHost>>> = Mutex::new(None);
 
 /// Registers the active process-level [`DesktopFappHost`] used by macOS `WKURLSchemeHandler`
@@ -65,6 +68,11 @@ pub fn set_active_desktop_fapp_host(host: Option<Arc<DesktopFappHost>>) {
 /// Returns the currently registered process-level [`DesktopFappHost`], if any.
 pub fn active_desktop_fapp_host() -> Option<Arc<DesktopFappHost>> {
     ACTIVE_DESKTOP_FAPP_HOST.lock().clone()
+}
+
+/// Returns the active [`DesktopFappHost`]'s connected Fabushi server base URL, if configured.
+pub fn active_host_server_base_url() -> Option<String> {
+    active_desktop_fapp_host().and_then(|host| host.host_server_url())
 }
 
 /// Resolves a `fabushi-app://<app_id>/<rel_path>` URI against the active [`DesktopFappHost`].
@@ -316,10 +324,14 @@ impl DesktopFappHost {
 
     /// Attaches or clears the live [`TelegramClient`] backing the Desktop `HostAuthPaymentDelegate`.
     /// Passing `None` (e.g. on logout) detaches the delegate fail-closed and dismisses any pending
-    /// auth/payment confirmation modals.
+    /// auth/payment confirmation modals while preserving the configured server base URL.
     pub fn attach_auth_payment_client(&self, client: Option<Arc<TelegramClient>>) {
         match client {
             Some(c) => {
+                if !c.config.server_url.trim().is_empty() {
+                    self.dispatcher
+                        .set_host_server_url(Some(c.config.server_url.clone()));
+                }
                 self.auth_payment_delegate.set_client(Some(c));
                 let delegate_trait: Arc<dyn HostAuthPaymentDelegate> =
                     self.auth_payment_delegate.clone();
@@ -333,6 +345,17 @@ impl DesktopFappHost {
                 *self.pending_native_payment_sheet.lock() = None;
             }
         }
+    }
+
+    /// Configures the connected Fabushi server base URL exposed to `.fapp` MiniApps via
+    /// `host.getContext` (`serverBaseUrl`) and appended to dynamic `fabushi-app://` CSP headers.
+    pub fn set_host_server_url(&self, url: Option<String>) {
+        self.dispatcher.set_host_server_url(url);
+    }
+
+    /// Returns the normalized connected Fabushi server base URL (without trailing `/`), if set.
+    pub fn host_server_url(&self) -> Option<String> {
+        self.dispatcher.host_server_url()
     }
 
     /// Installs a custom [`HostAuthPaymentDelegate`] (e.g. deterministic headless test harness).
@@ -564,19 +587,30 @@ impl DesktopFappHost {
             .as_str()
     }
 
-    /// Installs the bundled official flagship `.fapp` (`com.fabushi.global-dharma` v1.4.0) via
-    /// `fabushi_miniapp::build_flagship_fapp_bytes()` if not already installed, and transparently
-    /// refreshes stale bundled installs when `ui/web/app.js` is missing, `integrity.sha256` or the
-    /// embedded package SHA-256 differs, or any bundled runtime asset (`ui/web/index.html`,
-    /// `ui/web/app.js`, `logic/plugin.wasm`) digest differs.
+    /// Installs the bundled official flagship `.fapp` (`com.fabushi.global-dharma`) via
+    /// `fabushi_miniapp::build_flagship_fapp_bytes()` if not already installed, auto-upgrades any
+    /// older installed SemVer (e.g. `1.4.0` -> `1.5.0`) without downgrading newer installs, and
+    /// transparently refreshes stale same-version bundled installs when `ui/web/app.js` is missing,
+    /// `integrity.sha256` or the embedded package SHA-256 differs, or any bundled runtime asset
+    /// (`ui/web/index.html`, `ui/web/app.js`, `logic/plugin.wasm`) digest differs.
     pub fn ensure_flagship_installed(&self) -> Result<InstalledAppRecord, String> {
         let app_id = fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID;
+        let bundled_version = fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION;
         let bundled_bytes = fabushi_miniapp::build_flagship_fapp_bytes()?;
         let expected_sha = fabushi_harness::apps::sha256_hex(&bundled_bytes);
         if let Some(rec) = self.installer.get_installed(app_id) {
             let bundled_integrity = Self::bundled_flagship_integrity_sha256();
-            let needs_bundle_refresh = rec.version
-                == fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION
+            let version_cmp = match (
+                fabushi_harness::apps::SemVer::parse(&rec.version),
+                fabushi_harness::apps::SemVer::parse(bundled_version),
+            ) {
+                (Some(installed_sv), Some(bundled_sv)) => Some(installed_sv.cmp(&bundled_sv)),
+                _ => None,
+            };
+            let installed_is_older = matches!(version_cmp, Some(std::cmp::Ordering::Less));
+            let installed_is_same =
+                matches!(version_cmp, Some(std::cmp::Ordering::Equal)) || rec.version == bundled_version;
+            let same_version_stale = installed_is_same
                 && (rec.integrity_sha256 != bundled_integrity
                     || !rec.package_sha256.eq_ignore_ascii_case(&expected_sha)
                     || self
@@ -589,6 +623,7 @@ impl DesktopFappHost {
                             rec.file_hashes.get(*path).map(String::as_str)
                                 != Some(asset_sha.as_str())
                         }));
+            let needs_bundle_refresh = installed_is_older || same_version_stale;
             if !needs_bundle_refresh {
                 let _ = self.dispatcher.activate_app_contributions(app_id);
                 return Ok(rec);
@@ -1393,7 +1428,12 @@ pub fn fapp_record_online_target(rec: &InstalledAppRecord) -> Option<(String, St
             "fabushi_bot".to_string(),
             "fabushi".to_string(),
             fallback.or_else(|| {
-                Some("https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi".to_string())
+                let base = active_host_server_base_url()
+                    .unwrap_or_else(|| DEFAULT_FABUSHI_SERVER_ORIGIN.to_string());
+                Some(format!(
+                    "{}/miniapps/fabushi_bot/fabushi",
+                    base.trim_end_matches('/')
+                ))
             }),
         )),
         _ => None,
@@ -1429,7 +1469,12 @@ pub fn fapp_catalog_item_online_target(
             "fabushi_bot".to_string(),
             "fabushi".to_string(),
             fallback.or_else(|| {
-                Some("https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi".to_string())
+                let base = active_host_server_base_url()
+                    .unwrap_or_else(|| DEFAULT_FABUSHI_SERVER_ORIGIN.to_string());
+                Some(format!(
+                    "{}/miniapps/fabushi_bot/fabushi",
+                    base.trim_end_matches('/')
+                ))
             }),
         )),
         _ => None,

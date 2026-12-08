@@ -16,9 +16,10 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::{
-    DesktopFappHost, DesktopFappInstallResult, build_fabushi_host_event_js,
-    build_fabushi_host_receive_js, encode_js_string_literal, fapp_catalog_item_matches_miniapp,
-    fapp_catalog_item_online_target, is_fabushi_app_uri, merge_available_fapp_catalog,
+    DEFAULT_FABUSHI_SERVER_ORIGIN, DesktopFappHost, DesktopFappInstallResult,
+    build_fabushi_host_event_js, build_fabushi_host_receive_js, encode_js_string_literal,
+    fapp_catalog_item_matches_miniapp, fapp_catalog_item_online_target, fapp_record_online_target,
+    is_fabushi_app_uri, merge_available_fapp_catalog,
 };
 use crate::components::bots::bot_attach_web_view::{BotAttachWebView, BotWebViewPendingAction};
 use crate::components::bots::fapp_host_sync::{DesktopFappSyncCoordinator, FappServerEndpoints};
@@ -135,7 +136,7 @@ fn flagship_install_offline_asset_resolution_and_tamper_rejection() {
         .ensure_flagship_installed()
         .expect("install flagship .fapp");
     assert_eq!(rec.app_id, "com.fabushi.global-dharma");
-    assert_eq!(rec.version, "1.4.0");
+    assert_eq!(rec.version, fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION);
     assert_eq!(rec.trust_tier, AppTrustTier::Official);
     assert_eq!(rec.status, InstalledAppStatus::Active);
 
@@ -608,7 +609,7 @@ fn contribution_projection_navrail_composer_inspector_aitools_and_sync() {
     let plan = coordinator.plan_desired_state_reconcile(&[
         InstalledAppDesiredState {
             app_id: "com.fabushi.global-dharma".to_string(),
-            version: "1.4.0".to_string(),
+            version: fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION.to_string(),
             enabled: true,
             pinned_nav_rail: true,
             granted_capabilities: vec![],
@@ -1173,7 +1174,10 @@ fn regression_42_6_navrail_inspector_and_catalog_surface_wiring() {
     hub.installed_fapp_records = host.list_installed();
     assert_eq!(hub.installed_fapp_records.len(), 1);
     assert_eq!(hub.installed_fapp_records[0].app_id, "com.fabushi.global-dharma");
-    assert_eq!(hub.installed_fapp_records[0].version, "1.4.0");
+    assert_eq!(
+        hub.installed_fapp_records[0].version,
+        fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION
+    );
     assert!(hub.remote_fapp_catalog.is_empty());
 
     // Installed entries projection for MiniApp catalog preserves `fabushi-app://` URI & installed flag.
@@ -3858,4 +3862,211 @@ fn bot_attach_webview_notify_fapp_state_invalidated_only_targets_offline_fapp_vi
     );
     assert!(!offline_view.native_keyboard_focused);
 }
+
+#[test]
+fn desktop_fapp_host_exposes_server_base_url_and_dynamic_csp_and_truthful_card_format() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open");
+    let mut rec = host
+        .ensure_flagship_installed()
+        .expect("install flagship .fapp");
+
+    // 1. Before setting server_url, host.getContext returns null serverBaseUrl.
+    let ctx_req = json!({
+        "protocol": "fabushi.host.v1",
+        "id": "ctx_before",
+        "appId": "com.fabushi.global-dharma",
+        "method": "host.getContext",
+        "params": {}
+    })
+    .to_string();
+    let resp_before = host.dispatch_bridge_rpc_bound("com.fabushi.global-dharma", &ctx_req);
+    assert!(resp_before.ok);
+    assert!(resp_before.result.as_ref().unwrap()["serverBaseUrl"].is_null());
+
+    // 2. Setting connected server_url exposes serverBaseUrl and enriches dynamic CSP connect-src/img-src.
+    host.set_host_server_url(Some("https://connect.ombhrum.com/".to_string()));
+    assert_eq!(
+        host.host_server_url().as_deref(),
+        Some("https://connect.ombhrum.com")
+    );
+    let resp_after = host.dispatch_bridge_rpc_bound("com.fabushi.global-dharma", &ctx_req);
+    assert!(resp_after.ok);
+    assert_eq!(
+        resp_after.result.as_ref().unwrap()["serverBaseUrl"].as_str(),
+        Some("https://connect.ombhrum.com")
+    );
+
+    let asset = host
+        .resolve_fabushi_app_uri("fabushi-app://com.fabushi.global-dharma/ui/web/index.html")
+        .expect("resolve verified flagship html");
+    assert!(asset.csp_header.contains("https://connect.ombhrum.com"));
+
+    // Local dev server URLs (http://127.0.0.1:8080) are also safely normalized for local testing.
+    host.set_host_server_url(Some("http://127.0.0.1:8080/".to_string()));
+    let dev_asset = host
+        .resolve_fabushi_app_uri("fabushi-app://com.fabushi.global-dharma/ui/web/index.html")
+        .expect("resolve verified flagship html for local dev server");
+    assert!(dev_asset.csp_header.contains("http://127.0.0.1:8080"));
+
+    // 3. Flagship fallback online target never falls back to unreachable dharma.fabushi.app when
+    //    manifest fallback_web_url & compat are cleared.
+    rec.manifest.entry.fallback_web_url = None;
+    rec.manifest.compat = None;
+    let (bot_un, short_nm, url_opt) =
+        fapp_record_online_target(&rec).expect("flagship online target");
+    assert_eq!(bot_un, "fabushi_bot");
+    assert_eq!(short_nm, "fabushi");
+    let resolved_url = url_opt.expect("fallback server url");
+    assert!(!resolved_url.contains("dharma.fabushi.app"));
+    assert!(
+        resolved_url == DEFAULT_FABUSHI_SERVER_ORIGIN
+            || resolved_url.starts_with("http://")
+            || resolved_url.starts_with("https://")
+    );
+
+    // 4. format_fapp_chat_card_message returns None for empty payloads and preserves truthful fields.
+    assert!(
+        crate::views::app_shell::shell_fapp_host::format_fapp_chat_card_message(
+            "全球法布施",
+            &json!({})
+        )
+        .is_none()
+    );
+    let formatted = crate::views::app_shell::shell_fapp_host::format_fapp_chat_card_message(
+        "全球法布施",
+        &json!({
+            "text": "功德回向：已完成真实传输",
+            "uiSchema": {
+                "title": "全球法布施回执",
+                "widgets": [
+                    { "label": "文件", "value": "dharma.mp4" },
+                    { "label": "真实传输", "value": "47.0 MB" }
+                ]
+            }
+        }),
+    )
+    .expect("formatted card message");
+    assert!(formatted.contains("功德回向：已完成真实传输"));
+    assert!(formatted.contains("文件: dharma.mp4"));
+    assert!(formatted.contains("真实传输: 47.0 MB"));
+}
+
+#[test]
+fn ensure_flagship_installed_auto_upgrades_v1_4_0_to_bundled_v1_5_0_and_never_downgrades_newer() {
+    let tmp = TempDir::new().expect("tempdir");
+    let host = DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open");
+
+    let (sk, vk) = generate_ed25519_keypair().expect("generate keypair");
+    host.add_trusted_public_key("test-flagship-upgrade-key", &bytes_to_hex(vk.as_bytes()))
+        .expect("add trusted key");
+
+    // 1. Pre-install a legacy v1.4.0 flagship package WITHOUT v1.5.0's new payments/identity/net caps.
+    let mut legacy_manifest: fabushi_harness::apps::FabushiAppManifestV1 =
+        serde_json::from_str(fabushi_miniapp::flagship_fapp::flagship_manifest_json())
+            .expect("parse flagship manifest");
+    legacy_manifest.version = "1.4.0".to_string();
+    legacy_manifest.author.public_key_id = Some("test-flagship-upgrade-key".to_string());
+    legacy_manifest
+        .capabilities
+        .required
+        .retain(|c| c != "payments" && c != "identity.profile" && c != "net.fetch");
+    legacy_manifest
+        .capabilities
+        .optional
+        .retain(|c| c != "payments" && c != "identity.profile" && c != "net.fetch");
+
+    let mut legacy_builder = FappPackageBuilder::new(legacy_manifest).expect("new legacy builder");
+    for (path, bytes) in fabushi_miniapp::flagship_fapp::flagship_payload_files() {
+        if path == "manifest.json" {
+            continue;
+        }
+        legacy_builder
+            .add_file(&path, bytes)
+            .expect("add legacy payload file");
+    }
+    let legacy_bytes = legacy_builder
+        .build_signed(&sk, "test-flagship-upgrade-key")
+        .expect("sign legacy v1.4.0 flagship");
+    let DesktopFappInstallResult::Installed(legacy_out) = host
+        .install_package_with_gate(&legacy_bytes, true)
+        .expect("install legacy v1.4.0 flagship")
+    else {
+        panic!("expected Installed outcome for initial legacy v1.4.0 flagship");
+    };
+    assert_eq!(legacy_out.record.version, "1.4.0");
+    assert!(
+        !legacy_out
+            .record
+            .granted_capabilities
+            .iter()
+            .any(|c| c == "payments")
+    );
+
+    // 2. Startup ensure_flagship_installed() MUST auto-upgrade 1.4.0 -> bundled v1.5.0
+    //    (auto-approving the official bundled flagship permission diff) and grant new capabilities.
+    let upgraded = host
+        .ensure_flagship_installed()
+        .expect("ensure_flagship_installed must upgrade v1.4.0 to bundled v1.5.0");
+    assert_eq!(
+        upgraded.version,
+        fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_VERSION
+    );
+    assert_eq!(
+        upgraded.integrity_sha256,
+        DesktopFappHost::bundled_flagship_integrity_sha256()
+    );
+    assert_ne!(upgraded.active_slot, legacy_out.record.active_slot);
+    assert!(
+        upgraded
+            .granted_capabilities
+            .iter()
+            .any(|c| c == "payments"),
+        "upgraded v1.5.0 flagship must grant payments capability"
+    );
+
+    // 3. Subsequent call is an idempotent fast-path no-op.
+    let again = host
+        .ensure_flagship_installed()
+        .expect("idempotent ensure_flagship_installed");
+    assert_eq!(again.active_slot, upgraded.active_slot);
+    assert_eq!(again.installed_at_ms, upgraded.installed_at_ms);
+
+    // 4. Newer installed version (e.g. remote v9.9.0) MUST NOT be downgraded to bundled v1.5.0.
+    let mut newer_manifest: fabushi_harness::apps::FabushiAppManifestV1 =
+        serde_json::from_str(fabushi_miniapp::flagship_fapp::flagship_manifest_json())
+            .expect("parse flagship manifest");
+    newer_manifest.version = "9.9.0".to_string();
+    newer_manifest.author.public_key_id = Some("test-flagship-upgrade-key".to_string());
+    let mut newer_builder = FappPackageBuilder::new(newer_manifest).expect("new newer builder");
+    for (path, bytes) in fabushi_miniapp::flagship_fapp::flagship_payload_files() {
+        if path == "manifest.json" {
+            continue;
+        }
+        newer_builder
+            .add_file(&path, bytes)
+            .expect("add newer payload file");
+    }
+    let newer_bytes = newer_builder
+        .build_signed(&sk, "test-flagship-upgrade-key")
+        .expect("sign newer v9.9.0 flagship");
+    match host
+        .install_package_with_gate(&newer_bytes, true)
+        .expect("install newer v9.9.0 flagship")
+    {
+        DesktopFappInstallResult::Installed(out) => assert_eq!(out.record.version, "9.9.0"),
+        DesktopFappInstallResult::PendingPermissionDiff(_) => {
+            let out = host
+                .approve_pending_permission_diff()
+                .expect("approve newer v9.9.0");
+            assert_eq!(out.record.version, "9.9.0");
+        }
+    }
+    let kept = host
+        .ensure_flagship_installed()
+        .expect("ensure_flagship_installed must preserve newer version");
+    assert_eq!(kept.version, "9.9.0");
+}
+
+
 

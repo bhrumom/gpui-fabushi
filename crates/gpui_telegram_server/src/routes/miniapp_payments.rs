@@ -221,11 +221,11 @@ fn build_order_detail_response(
     }
 }
 
-fn sign_pay_token_for_order(
+pub(crate) fn sign_pay_token_claims_for_order(
     state: &AppState,
     order: &MiniAppPaymentOrderRecord,
     now_secs: i64,
-) -> Result<String, Response> {
+) -> Result<String, String> {
     let exp = (order.expires_at_ms / 1000).max(now_secs + 60);
     let claims = MiniAppPayTokenClaims {
         order_id: order.order_id.clone(),
@@ -237,13 +237,16 @@ fn sign_pay_token_for_order(
         iat: now_secs,
         exp,
     };
-    sign_miniapp_pay_token(&state.billing_actor_signer, &claims).map_err(|e| {
-        err_resp(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "pay_token_sign_failed",
-            &e.to_string(),
-        )
-    })
+    sign_miniapp_pay_token(&state.billing_actor_signer, &claims).map_err(|e| e.to_string())
+}
+
+fn sign_pay_token_for_order(
+    state: &AppState,
+    order: &MiniAppPaymentOrderRecord,
+    now_secs: i64,
+) -> Result<String, Response> {
+    sign_pay_token_claims_for_order(state, order, now_secs)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "pay_token_sign_failed", &e))
 }
 
 // ---------------------------------------------------------------------------
@@ -1049,10 +1052,20 @@ async fn initiate_fiat_checkout_for_order(
                     "WeChat Pay private key (WECHAT_PRIVATE_KEY) is not configured",
                 )
             })?;
-            let wx_app_id =
-                env_non_empty("WECHAT_APP_ID").unwrap_or_else(|| "wx_fabushi".to_string());
-            let serial_no =
-                env_non_empty("WECHAT_SERIAL_NO").unwrap_or_else(|| "SERIAL01".to_string());
+            let wx_app_id = env_non_empty("WECHAT_APP_ID").ok_or_else(|| {
+                err_resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "wechat_not_configured",
+                    "WeChat Pay app id (WECHAT_APP_ID) is not configured",
+                )
+            })?;
+            let serial_no = env_non_empty("WECHAT_SERIAL_NO").ok_or_else(|| {
+                err_resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "wechat_not_configured",
+                    "WeChat Pay certificate serial number (WECHAT_SERIAL_NO) is not configured",
+                )
+            })?;
             let now_secs = chrono::Utc::now().timestamp();
             let notify_url = format!("{base_url}/api/v1/billing/webhooks/wechat");
             let req_body = json!({
@@ -1080,42 +1093,58 @@ async fn initiate_fiat_checkout_for_order(
                 )
             })?;
 
-            let mut qr_code_url = format!("weixin://wxpay/bizpayurl?pr={}", order.order_id);
-            if let Some(api_base) = env_non_empty("WECHAT_API_BASE") {
-                let auth_header = format!(
-                    "WECHATPAY2-SHA256-RSA2048 mchid=\"{mch_id}\",nonce_str=\"{nonce}\",signature=\"{signature}\",timestamp=\"{now_secs}\",serial_no=\"{serial_no}\""
-                );
-                let url = format!(
-                    "{}/v3/pay/transactions/native",
-                    api_base.trim_end_matches('/')
-                );
-                let resp = crate::security::ssrf::shared_http_client()
-                    .post(url)
-                    .header("Authorization", auth_header)
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "application/json")
-                    .body(req_body)
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        err_resp(
-                            StatusCode::BAD_GATEWAY,
-                            "wechat_upstream_error",
-                            &format!("WeChat Pay native order request failed: {e}"),
-                        )
-                    })?;
-                if !resp.status().is_success() {
-                    return Err(err_resp(
+            let api_base = env_non_empty("WECHAT_API_BASE")
+                .unwrap_or_else(|| "https://api.mch.weixin.qq.com".to_string());
+            let auth_header = format!(
+                "WECHATPAY2-SHA256-RSA2048 mchid=\"{mch_id}\",nonce_str=\"{nonce}\",signature=\"{signature}\",timestamp=\"{now_secs}\",serial_no=\"{serial_no}\""
+            );
+            let url = format!(
+                "{}/v3/pay/transactions/native",
+                api_base.trim_end_matches('/')
+            );
+            let resp = crate::security::ssrf::shared_http_client()
+                .post(url)
+                .header("Authorization", auth_header)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .body(req_body)
+                .send()
+                .await
+                .map_err(|e| {
+                    err_resp(
                         StatusCode::BAD_GATEWAY,
                         "wechat_upstream_error",
-                        "WeChat Pay native transaction creation failed",
-                    ));
-                }
-                let val: Value = resp.json().await.unwrap_or(Value::Null);
-                if let Some(code_url) = val.get("code_url").and_then(|v| v.as_str()) {
-                    qr_code_url = code_url.to_string();
-                }
+                        &format!("WeChat Pay native order request failed: {e}"),
+                    )
+                })?;
+            let status = resp.status();
+            let resp_bytes = crate::security::ssrf::read_response_bytes_bounded(
+                resp,
+                MAX_CALLBACK_RESPONSE_BYTES,
+            )
+            .await
+            .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, "wechat_upstream_error", &e))?;
+            if !status.is_success() {
+                return Err(err_resp(
+                    StatusCode::BAD_GATEWAY,
+                    "wechat_upstream_error",
+                    "WeChat Pay native transaction creation failed",
+                ));
             }
+            let val: Value = serde_json::from_slice(&resp_bytes).unwrap_or(Value::Null);
+            let qr_code_url = val
+                .get("code_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    err_resp(
+                        StatusCode::BAD_GATEWAY,
+                        "wechat_upstream_error",
+                        "WeChat Pay native transaction response missing code_url",
+                    )
+                })?;
 
             Ok(FiatCheckoutArtifacts {
                 checkout_url: None,
@@ -1132,78 +1161,82 @@ async fn initiate_fiat_checkout_for_order(
                     "Stripe API key (STRIPE_SECRET_KEY) is not configured",
                 )
             })?;
-            let mut checkout_id = format!("cs_mapp_{}", Uuid::new_v4().simple());
-            let mut checkout_url = format!("{base_url}/billing/checkout/{checkout_id}");
-            let explicit_api_base = env_non_empty("STRIPE_API_BASE");
-            let use_upstream = explicit_api_base.is_some() || secret_key.starts_with("sk_live_");
-
-            if use_upstream {
-                let api_base = explicit_api_base
-                    .unwrap_or_else(|| "https://api.stripe.com".to_string())
-                    .trim_end_matches('/')
-                    .to_string();
-                let success_url = return_url
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("{base_url}/billing/success?order_id={}", order.order_id));
-                let cancel_url = format!("{base_url}/billing/cancel?order_id={}", order.order_id);
-                let form: Vec<(String, String)> = vec![
-                    ("mode".into(), "payment".into()),
-                    ("success_url".into(), success_url),
-                    ("cancel_url".into(), cancel_url),
-                    ("client_reference_id".into(), order.order_id.clone()),
-                    ("metadata[order_id]".into(), order.order_id.clone()),
-                    ("metadata[app_id]".into(), order.app_id.clone()),
-                    ("metadata[merchant_id]".into(), order.merchant_id.clone()),
-                    (
-                        "line_items[0][price_data][currency]".into(),
-                        order.currency.to_ascii_lowercase(),
-                    ),
-                    (
-                        "line_items[0][price_data][unit_amount]".into(),
-                        order.amount_minor.to_string(),
-                    ),
-                    (
-                        "line_items[0][price_data][product_data][name]".into(),
-                        order.title.clone(),
-                    ),
-                    ("line_items[0][quantity]".into(), "1".into()),
-                ];
-                let resp = crate::security::ssrf::shared_http_client()
-                    .post(format!("{api_base}/v1/checkout/sessions"))
-                    .bearer_auth(&secret_key)
-                    .header("Idempotency-Key", &order.order_id)
-                    .form(&form)
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        err_resp(
-                            StatusCode::BAD_GATEWAY,
-                            "stripe_upstream_error",
-                            &format!("Stripe checkout request failed: {e}"),
-                        )
-                    })?;
-                let status = resp.status();
-                let payload: Value = resp.json().await.unwrap_or(Value::Null);
-                if !status.is_success() {
-                    let msg = payload
-                        .pointer("/error/message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Stripe checkout session creation failed");
-                    return Err(err_resp(
+            let api_base = env_non_empty("STRIPE_API_BASE")
+                .unwrap_or_else(|| "https://api.stripe.com".to_string())
+                .trim_end_matches('/')
+                .to_string();
+            let success_url = return_url
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{base_url}/billing/success?order_id={}", order.order_id));
+            let cancel_url = format!("{base_url}/billing/cancel?order_id={}", order.order_id);
+            let form: Vec<(String, String)> = vec![
+                ("mode".into(), "payment".into()),
+                ("success_url".into(), success_url),
+                ("cancel_url".into(), cancel_url),
+                ("client_reference_id".into(), order.order_id.clone()),
+                ("metadata[order_id]".into(), order.order_id.clone()),
+                ("metadata[app_id]".into(), order.app_id.clone()),
+                ("metadata[merchant_id]".into(), order.merchant_id.clone()),
+                (
+                    "line_items[0][price_data][currency]".into(),
+                    order.currency.to_ascii_lowercase(),
+                ),
+                (
+                    "line_items[0][price_data][unit_amount]".into(),
+                    order.amount_minor.to_string(),
+                ),
+                (
+                    "line_items[0][price_data][product_data][name]".into(),
+                    order.title.clone(),
+                ),
+                ("line_items[0][quantity]".into(), "1".into()),
+            ];
+            let resp = crate::security::ssrf::shared_http_client()
+                .post(format!("{api_base}/v1/checkout/sessions"))
+                .bearer_auth(&secret_key)
+                .header("Idempotency-Key", &order.order_id)
+                .form(&form)
+                .send()
+                .await
+                .map_err(|e| {
+                    err_resp(
                         StatusCode::BAD_GATEWAY,
                         "stripe_upstream_error",
-                        msg,
-                    ));
-                }
-                if let Some(id) = payload.get("id").and_then(|v| v.as_str()) {
-                    checkout_id = id.to_string();
-                }
-                if let Some(url) = payload.get("url").and_then(|v| v.as_str()) {
-                    checkout_url = url.to_string();
-                } else {
-                    checkout_url = format!("{base_url}/billing/checkout/{checkout_id}");
-                }
+                        &format!("Stripe checkout request failed: {e}"),
+                    )
+                })?;
+            let status = resp.status();
+            let resp_bytes = crate::security::ssrf::read_response_bytes_bounded(
+                resp,
+                MAX_CALLBACK_RESPONSE_BYTES,
+            )
+            .await
+            .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, "stripe_upstream_error", &e))?;
+            let payload: Value = serde_json::from_slice(&resp_bytes).unwrap_or(Value::Null);
+            if !status.is_success() {
+                let msg = payload
+                    .pointer("/error/message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Stripe checkout session creation failed");
+                return Err(err_resp(
+                    StatusCode::BAD_GATEWAY,
+                    "stripe_upstream_error",
+                    msg,
+                ));
             }
+            let checkout_url = payload
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    err_resp(
+                        StatusCode::BAD_GATEWAY,
+                        "stripe_upstream_error",
+                        "Stripe checkout session response missing checkout url",
+                    )
+                })?;
 
             Ok(FiatCheckoutArtifacts {
                 checkout_url: Some(checkout_url),

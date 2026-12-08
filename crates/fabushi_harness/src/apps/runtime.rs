@@ -49,6 +49,34 @@ pub fn parse_fabushi_app_uri(uri: &str) -> Result<(String, String), String> {
     Ok((app_id.to_string(), rel_path.to_string()))
 }
 
+/// Normalizes a connected Fabushi server base URL (`http://` or `https://`, without trailing `/`),
+/// rejecting embedded credentials, queries, fragments, or control characters.
+pub(super) fn normalize_host_server_base_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.host_str().is_none_or(|h| h.is_empty())
+    {
+        return None;
+    }
+    let origin = super::installer_assets::normalize_csp_connect_origin(trimmed)?;
+    let clean_path = parsed.path().trim_end_matches('/');
+    if clean_path.is_empty() || clean_path == "/" {
+        Some(origin)
+    } else {
+        Some(format!("{origin}{clean_path}"))
+    }
+}
+
 /// Unified `fabushi.host.v1` security-enforcing bridge runtime.
 pub struct HostBridgeDispatcher {
     pub(super) installer: Arc<FabushiAppInstaller>,
@@ -63,6 +91,7 @@ pub struct HostBridgeDispatcher {
     pub(super) skills_manager: Option<Arc<FabushiSkillsManager>>,
     pub(super) vault_backend: Option<Arc<dyn KeyringBackend>>,
     pub(super) auth_payment_delegate: RwLock<Option<Arc<dyn HostAuthPaymentDelegate>>>,
+    pub(super) host_server_url: RwLock<Option<String>>,
     pub(super) http_client: Option<SafeHttpClient>,
     pub(super) wasm_runtime: WasmLogicRuntime,
     pub(super) wasmi_cache: Arc<WasmiModuleCache>,
@@ -92,6 +121,7 @@ impl HostBridgeDispatcher {
             skills_manager: None,
             vault_backend: None,
             auth_payment_delegate: RwLock::new(None),
+            host_server_url: RwLock::new(None),
             http_client: SafeHttpClient::default_pooled().ok().cloned(),
             wasm_runtime: WasmLogicRuntime::default(),
             wasmi_cache: Arc::new(WasmiModuleCache::new()),
@@ -133,6 +163,24 @@ impl HostBridgeDispatcher {
     /// Returns `true` when an auth & payment delegate is currently attached.
     pub fn has_auth_payment_delegate(&self) -> bool {
         self.auth_payment_delegate.read().is_some()
+    }
+
+    /// Configures the connected Fabushi server base URL exposed to `.fapp` MiniApps via
+    /// `host.getContext` (`serverBaseUrl`) and appended to dynamic `fabushi-app://` CSP `connect-src`.
+    pub fn set_host_server_url(&self, url: Option<String>) {
+        let normalized = url.and_then(|raw| normalize_host_server_base_url(&raw));
+        *self.host_server_url.write() = normalized;
+    }
+
+    /// Builder variant of [`Self::set_host_server_url`].
+    pub fn with_host_server_url(mut self, url: impl Into<String>) -> Self {
+        *self.host_server_url.get_mut() = normalize_host_server_base_url(&url.into());
+        self
+    }
+
+    /// Returns the normalized connected Fabushi server base URL (without trailing `/`), if set.
+    pub fn host_server_url(&self) -> Option<String> {
+        self.host_server_url.read().clone()
     }
 
     pub(super) fn get_auth_payment_delegate(&self) -> Option<Arc<dyn HostAuthPaymentDelegate>> {
@@ -197,14 +245,25 @@ impl HostBridgeDispatcher {
         self.root_capability.derive_child(&req)
     }
 
-    /// Resolves a `fabushi-app://<app_id>/<rel_path>` URI into constant-time verified offline bytes.
+    /// Resolves a `fabushi-app://<app_id>/<rel_path>` URI into constant-time verified offline bytes,
+    /// enriching `csp_header` with the host's connected `host_server_url` origin when configured.
     pub fn resolve_app_uri(&self, uri: &str) -> Result<VerifiedAsset, InstallerError> {
         let (app_id, rel_path) =
             parse_fabushi_app_uri(uri).map_err(|reason| InstallerError::InvalidAssetPath {
                 rel_path: uri.to_string(),
                 reason,
             })?;
-        self.installer.resolve_verified_asset(&app_id, &rel_path)
+        let mut asset = self.installer.resolve_verified_asset(&app_id, &rel_path)?;
+        if let Some(server_url) = self.host_server_url() {
+            if let Some(rec) = self.installer.get_installed(&app_id) {
+                asset.csp_header =
+                    super::installer_assets::build_strict_csp_with_extra_connect_origins(
+                        &rec.manifest,
+                        &[server_url],
+                    );
+            }
+        }
+        Ok(asset)
     }
 
     /// Drains host-shell UI/chat/workflow actions emitted by `.fapp` RPC calls.

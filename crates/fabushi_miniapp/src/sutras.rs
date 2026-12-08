@@ -12,13 +12,16 @@ pub struct Sutra {
     pub content: String,
 }
 
-/// Dharma ritual package entry parsed from `r2-files-list.json`.
+/// Dharma ritual package catalog metadata parsed from `r2-files-list.json`.
+/// These entries represent remote catalog metadata only and do not bundle local payload bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DharmaPackage {
     pub key: String,
     pub display_name: String,
     pub size_bytes: u64,
     pub uploaded: String,
+    #[serde(default)]
+    pub available_for_local_transfer: bool,
 }
 
 #[derive(Deserialize)]
@@ -170,6 +173,7 @@ fn build_packages() -> Vec<DharmaPackage> {
             key: entry.key,
             size_bytes: entry.size,
             uploaded: entry.uploaded,
+            available_for_local_transfer: false,
         })
         .collect()
 }

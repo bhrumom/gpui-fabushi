@@ -2377,6 +2377,7 @@ impl AppShell {
             let mut guard = self.miniapps.local_bridge_state.write();
             guard.fapp_host = Some(Arc::clone(&fapp_host));
             guard.webmcp_tx.is_some()
+                && guard.webmcp_cancel_tx.is_some()
                 && guard.takeover_tx.is_some()
                 && guard.state_invalidated_tx.is_some()
                 && self.miniapps.local_webmcp_listener_generation > 0
@@ -2397,6 +2398,8 @@ impl AppShell {
                 gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpResponse,
             >,
         )>();
+        let (webmcp_cancel_tx, mut webmcp_cancel_rx) =
+            tokio::sync::mpsc::unbounded_channel::<String>();
         let (takeover_tx, mut takeover_rx) = tokio::sync::mpsc::unbounded_channel::<(
             gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand,
             tokio::sync::oneshot::Sender<
@@ -2410,6 +2413,7 @@ impl AppShell {
             let mut guard = self.miniapps.local_bridge_state.write();
             guard.fapp_host = Some(fapp_host);
             guard.webmcp_tx = Some(webmcp_tx);
+            guard.webmcp_cancel_tx = Some(webmcp_cancel_tx);
             guard.takeover_tx = Some(takeover_tx);
             guard.state_invalidated_tx = Some(state_inv_tx);
         }
@@ -2434,6 +2438,68 @@ impl AppShell {
                             .local_webmcp_waiters
                             .insert(cmd.request_id.clone(), resp_tx);
                         shell.launch_miniapp_for_webmcp(cmd, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            while let Some(cancelled_req_id) = webmcp_cancel_rx.recv().await {
+                let keep_going = weak
+                    .update(app, |shell, cx| {
+                        if shell.miniapps.local_webmcp_listener_generation != expected_gen {
+                            return false;
+                        }
+                        shell.miniapps.local_webmcp_waiters.remove(&cancelled_req_id);
+                        shell
+                            .miniapps
+                            .pending_webmcp_commands
+                            .retain(|c| c.request_id != cancelled_req_id);
+                        if shell.miniapps.local_webmcp_waiters.is_empty() {
+                            let is_user_takeover = shell
+                                .miniapps
+                                .floating_pip_status
+                                .as_ref()
+                                .is_some_and(|s| {
+                                    matches!(
+                                        s.mode,
+                                        gpui_telegram_proto::miniapp_contracts::MiniAppControlMode::UserTakeover
+                                            | gpui_telegram_proto::miniapp_contracts::MiniAppControlMode::WaitingForTakeover
+                                    )
+                                });
+                            if !is_user_takeover {
+                                if let Some(ref mut ps) = shell.miniapps.floating_pip_status {
+                                    if ps.mode
+                                        == gpui_telegram_proto::miniapp_contracts::MiniAppControlMode::AiControlling
+                                    {
+                                        ps.mode = gpui_telegram_proto::miniapp_contracts::MiniAppControlMode::Idle;
+                                        ps.active_tool = None;
+                                        ps.status_text = "小程序响应超时".to_string();
+                                    }
+                                }
+                                let entities = shell.all_miniapp_entities();
+                                for ov in entities {
+                                    let should_clear = ov.read(cx).control_mode
+                                        == gpui_telegram_proto::miniapp_contracts::MiniAppControlMode::AiControlling;
+                                    if should_clear {
+                                        ov.update(cx, |w, wcx| {
+                                            w.apply_control_status(
+                                                gpui_telegram_proto::miniapp_contracts::MiniAppControlMode::Idle,
+                                                "小程序响应超时",
+                                                None,
+                                            );
+                                            wcx.notify();
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        cx.notify();
                         true
                     })
                     .unwrap_or(false);

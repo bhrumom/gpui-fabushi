@@ -279,6 +279,9 @@ impl MiniAppWebMcpBroker {
         cmd.short_name = cmd.short_name.trim().to_string();
         let target_bot_username = cmd.bot_username.clone();
         let target_short_name = cmd.short_name.clone();
+        let target_chat_id = ChatId(cmd.chat_id);
+        let target_bot_user_id = UserId(cmd.bot_user_id.max(0) as u64);
+        let target_app_title = cmd.app_title.clone();
         let op_for_log = cmd.operation.clone();
         let app_id_for_log = cmd.app_id.clone();
 
@@ -304,9 +307,9 @@ impl MiniAppWebMcpBroker {
             user_id,
             &cmd.bot_username,
             &cmd.short_name,
-            ChatId(cmd.chat_id),
-            UserId(cmd.bot_user_id.max(0) as u64),
-            &cmd.app_title,
+            target_chat_id,
+            target_bot_user_id,
+            &target_app_title,
             MiniAppControlMode::AiControlling,
             &status_text,
             cmd.tool_name.as_deref(),
@@ -358,6 +361,15 @@ impl MiniAppWebMcpBroker {
             let _ = pending_tx.send(err_resp);
         }
         if delivered == 0 && delivered_zero_cancelled {
+            self.reset_ai_controlling_to_idle(
+                user_id,
+                &target_bot_username,
+                &target_short_name,
+                target_chat_id,
+                target_bot_user_id,
+                &target_app_title,
+                "当前无可用桌面窗口",
+            );
             warn!(
                 request_id = %request_id,
                 user_id = user_id.0,
@@ -410,9 +422,29 @@ impl MiniAppWebMcpBroker {
                 }
                 Ok(Some(resp))
             }
-            Ok(Err(_)) => Err("WebMCP client RPC channel dropped".to_string()),
+            Ok(Err(_)) => {
+                self.reset_ai_controlling_to_idle(
+                    user_id,
+                    &target_bot_username,
+                    &target_short_name,
+                    target_chat_id,
+                    target_bot_user_id,
+                    &target_app_title,
+                    "小程序连接已中断",
+                );
+                Err("WebMCP client RPC channel dropped".to_string())
+            }
             Err(_) => {
                 if let Some(best_err) = leftover.and_then(|p| p.best_error_response) {
+                    self.reset_ai_controlling_to_idle(
+                        user_id,
+                        &target_bot_username,
+                        &target_short_name,
+                        target_chat_id,
+                        target_bot_user_id,
+                        &target_app_title,
+                        "小程序执行返回错误",
+                    );
                     warn!(
                         request_id = %request_id,
                         user_id = user_id.0,
@@ -425,6 +457,15 @@ impl MiniAppWebMcpBroker {
                     );
                     return Ok(Some(best_err));
                 }
+                self.reset_ai_controlling_to_idle(
+                    user_id,
+                    &target_bot_username,
+                    &target_short_name,
+                    target_chat_id,
+                    target_bot_user_id,
+                    &target_app_title,
+                    "小程序桌面窗口响应超时",
+                );
                 warn!(
                     request_id = %request_id,
                     user_id = user_id.0,
@@ -441,6 +482,35 @@ impl MiniAppWebMcpBroker {
                 ))
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reset_ai_controlling_to_idle(
+        &self,
+        user_id: UserId,
+        bot_username: &str,
+        short_name: &str,
+        chat_id: ChatId,
+        bot_user_id: UserId,
+        app_title: &str,
+        status_text: &str,
+    ) {
+        if self.current_mode(user_id.0 as i64, bot_username, short_name)
+            != MiniAppControlMode::AiControlling
+        {
+            return;
+        }
+        self.broadcast_control_status(
+            user_id,
+            bot_username,
+            short_name,
+            chat_id,
+            bot_user_id,
+            app_title,
+            MiniAppControlMode::Idle,
+            status_text,
+            None,
+        );
     }
 
     /// Requests human takeover in the client UI and pauses AI until the user finishes takeover.
@@ -760,3 +830,79 @@ fn build_takeover_resume_prompt(evt: &MiniAppTakeoverEvent) -> String {
     }
     prompt
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn test_dispatch_to_client_resets_ai_controlling_banner_on_timeout_and_preserves_takeover()
+    {
+        let hub = Arc::new(GatewayHub::new());
+        let broker = MiniAppWebMcpBroker::new(Arc::downgrade(&hub), Arc::new(OnceLock::new()));
+        let user_id = UserId(42);
+        let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+        hub.register(user_id, ws_tx);
+
+        // 1. Timeout must transition AiControlling -> Idle so desktop banners never stick.
+        let cmd = MiniAppWebMcpCommand {
+            request_id: "req_srv_timeout_1".to_string(),
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            chat_id: 1001,
+            bot_user_id: 777002,
+            app_title: "全球法布施".to_string(),
+            operation: "discover".to_string(),
+            ..Default::default()
+        };
+        let err = broker
+            .dispatch_to_client(user_id, cmd, Duration::from_millis(25))
+            .await
+            .expect_err("unanswered WebMCP dispatch must time out");
+        assert!(err.contains("Timed out"), "unexpected error: {err}");
+        assert_eq!(
+            broker.current_mode(user_id.0 as i64, "fabushi_bot", "fabushi"),
+            MiniAppControlMode::Idle
+        );
+
+        let mut observed_modes = Vec::new();
+        while let Ok(frame) = ws_rx.try_recv() {
+            if let WsServerFrame::Update(UpdateEvent::MiniAppControlStatus { mode, .. }) = frame {
+                observed_modes.push(mode);
+            }
+        }
+        assert_eq!(
+            observed_modes,
+            vec![MiniAppControlMode::AiControlling, MiniAppControlMode::Idle],
+            "socket must receive AiControlling followed by Idle on timeout"
+        );
+
+        // 2. reset_ai_controlling_to_idle must NOT override an active UserTakeover.
+        broker.broadcast_control_status(
+            user_id,
+            "fabushi_bot",
+            "fabushi",
+            ChatId(1001),
+            UserId(777002),
+            "全球法布施",
+            MiniAppControlMode::UserTakeover,
+            "用户正在手动接管",
+            None,
+        );
+        broker.reset_ai_controlling_to_idle(
+            user_id,
+            "fabushi_bot",
+            "fabushi",
+            ChatId(1001),
+            UserId(777002),
+            "全球法布施",
+            "超时不应覆盖接管",
+        );
+        assert_eq!(
+            broker.current_mode(user_id.0 as i64, "fabushi_bot", "fabushi"),
+            MiniAppControlMode::UserTakeover
+        );
+    }
+}
+

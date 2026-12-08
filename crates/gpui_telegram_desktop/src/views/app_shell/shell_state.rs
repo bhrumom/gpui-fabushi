@@ -514,6 +514,7 @@ pub struct LocalMiniAppBridgeState {
     /// Shared Desktop `.fapp` host enabling Tier-1 Headless WASM direct invocation without WebView launch.
     pub fapp_host: Option<Arc<crate::components::bots::fapp_host::DesktopFappHost>>,
     pub webmcp_tx: Option<LocalWebMcpDispatchTx>,
+    pub webmcp_cancel_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     pub takeover_tx: Option<LocalTakeoverDispatchTx>,
     pub state_invalidated_tx: Option<LocalFappStateInvalidatedTx>,
 }

@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.26.3",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.26.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "加固 macOS 12+ 嵌入式 `WKWebView` 深/浅色页面底层背景：在 `attach` 与主题切换 `set_color_scheme` 时同步设置 `underPageBackgroundColor`（深色 `#0B0E14` / 浅色 `#F7F8FA`），彻底消除深色模式下小程序加载与弹性滚动瞬间的白闪问题。",
+            "修复 WebMCP 调用超时、断连或启动失败后 `[AI 正在操控]` 横幅与状态栏偶发卡死的问题：服务端 `MiniAppWebMcpBroker::dispatch_to_client` 在 0 套接字投递、通道断开或超时时自动将 `AiControlling` 回退至 `Idle`（严格保护用户手动接管状态不被覆盖）；桌面端新增事件驱动 `webmcp_cancel_tx` 取消通道并联动 `fail_pending_webmcp_commands_all`，零轮询即时清理过期等待者与控制横幅。",
+            "完善 AI 按需离线打开官方旗舰小程序（`@fabushi_bot/fabushi` / `com.fabushi.global-dharma`）的冷启动体验：在本地 `.fapp` 记录尚未初始化时，AI 请求离线模式将自动调用 `ensure_flagship_fapp_ready` 按需安装内置离线包（仍严格尊重用户主动卸载记录），避免误报未安装离线版。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Hardened macOS 12+ embedded `WKWebView` dark/light backdrop appearance by synchronizing `underPageBackgroundColor` (`#0B0E14` dark / `#F7F8FA` light) alongside `NSAppearance` during both `attach` and `set_color_scheme`, eliminating dark-mode white flashes during Mini App loads and rubber-band scrolling.",
+            "Fixed stuck `[AI Controlling]` banners after WebMCP RPC timeouts, socket drops, or launch failures: server `MiniAppWebMcpBroker::dispatch_to_client` now resets `AiControlling` back to `Idle` on zero-socket delivery, channel drops, or timeouts without overriding active user takeover, and desktop adds a reactive zero-polling `webmcp_cancel_tx` cleanup path alongside `fail_pending_webmcp_commands_all`.",
+            "Improved cold-start AI offline launch for the official bundled flagship Mini App (`@fabushi_bot/fabushi` / `com.fabushi.global-dharma`): when AI requests offline mode before local `.fapp` hydration completes, desktop now invokes `ensure_flagship_fapp_ready` on demand while strictly respecting explicit user uninstall tombstones."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.26.2",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.26.2",

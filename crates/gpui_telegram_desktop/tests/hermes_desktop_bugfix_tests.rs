@@ -963,4 +963,40 @@ fn test_webmcp_d1_d2_d3_d4_root_cause_invariants() {
     assert!(bots_src.contains("if !self.client.send_webmcp_result(resp)"));
 }
 
+#[test]
+fn test_miniapp_dark_underpage_banner_cleanup_and_flagship_autoinstall_invariants() {
+    let root = desktop_src_root();
+
+    // 1. macOS 12+ WKWebView sets `underPageBackgroundColor` alongside `NSAppearance` in both
+    //    `attach` and `set_color_scheme` to eliminate dark-mode white flashes.
+    let wk_src = std::fs::read_to_string(root.join("components/bots/macos_wkwebview.rs")).unwrap();
+    assert!(wk_src.contains("fn apply_webview_background_appearance("));
+    assert!(wk_src.contains("setUnderPageBackgroundColor:"));
+    assert!(wk_src.contains("Self::apply_webview_background_appearance(webview, config.is_dark_mode);"));
+    assert!(wk_src.contains("Self::apply_webview_background_appearance(self.webview, is_dark);"));
+
+    // 2. Reactive `webmcp_cancel_tx` clears stuck `[AI 正在操控]` banners and expired waiters
+    //    on local WebMCP timeout/drop without polling or clobbering manual takeover.
+    let state_src = std::fs::read_to_string(root.join("views/app_shell/shell_state.rs")).unwrap();
+    assert!(state_src.contains("pub webmcp_cancel_tx:"));
+
+    let browser_src =
+        std::fs::read_to_string(root.join("views/app_shell/shell_bot_browser.rs")).unwrap();
+    assert!(browser_src.contains("guard.webmcp_cancel_tx = Some(webmcp_cancel_tx);"));
+    assert!(browser_src.contains("while let Some(cancelled_req_id) = webmcp_cancel_rx.recv().await"));
+
+    let bridge_src =
+        std::fs::read_to_string(root.join("views/app_shell/local_miniapp_bridge.rs")).unwrap();
+    assert!(bridge_src.contains("async fn dispatch_webmcp_with_timeout("));
+    assert!(bridge_src.contains("guard.webmcp_cancel_tx.clone()"));
+
+    // 3. `launch_miniapp_for_webmcp` auto-hydrates the bundled flagship `.fapp` on demand via
+    //    `ensure_flagship_fapp_ready(cx)` (respecting user uninstall tombstones) and clears
+    //    stuck `AiControlling` banners when failing pending commands.
+    let catalog_src =
+        std::fs::read_to_string(root.join("views/app_shell/shell_miniapp_catalog.rs")).unwrap();
+    assert!(catalog_src.contains("if targets_flagship && self.ensure_flagship_fapp_ready(cx).is_ok()"));
+    assert!(catalog_src.contains("if ps.mode == MiniAppControlMode::AiControlling"));
+}
+
 

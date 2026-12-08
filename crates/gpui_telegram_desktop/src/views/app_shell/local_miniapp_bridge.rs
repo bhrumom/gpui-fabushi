@@ -1808,14 +1808,26 @@ impl LocalDesktopMiniAppBridge {
         &self,
         cmd: MiniAppWebMcpCommand,
     ) -> Result<MiniAppWebMcpResponse, String> {
+        self.dispatch_webmcp_with_timeout(cmd, LOCAL_WEBMCP_RPC_TIMEOUT)
+            .await
+    }
+
+    async fn dispatch_webmcp_with_timeout(
+        &self,
+        cmd: MiniAppWebMcpCommand,
+        timeout: Duration,
+    ) -> Result<MiniAppWebMcpResponse, String> {
         self.wait_if_user_taking_over(&cmd.bot_username, &cmd.short_name, LOCAL_TAKEOVER_WAIT_TIMEOUT)
             .await?;
-        let tx = self
-            .state
-            .read()
-            .webmcp_tx
-            .clone()
-            .ok_or_else(|| "Desktop Mini App bridge is not attached to AppShell".to_string())?;
+        let (tx, cancel_tx) = {
+            let guard = self.state.read();
+            let tx = guard
+                .webmcp_tx
+                .clone()
+                .ok_or_else(|| "Desktop Mini App bridge is not attached to AppShell".to_string())?;
+            (tx, guard.webmcp_cancel_tx.clone())
+        };
+        let req_id = cmd.request_id.clone();
         let app_title = if cmd.app_title.trim().is_empty() {
             cmd.short_name.clone()
         } else {
@@ -1824,15 +1836,25 @@ impl LocalDesktopMiniAppBridge {
         let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
         tx.send((cmd, resp_tx))
             .map_err(|_| "Desktop Mini App bridge channel closed".to_string())?;
-        match tokio::time::timeout(LOCAL_WEBMCP_RPC_TIMEOUT, resp_rx).await {
+        match tokio::time::timeout(timeout, resp_rx).await {
             Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(_)) => Err(format!(
-                "小程序「{app_title}」桌面窗口已关闭，无法完成 WebMCP 调用"
-            )),
-            Err(_) => Err(format!(
-                "小程序「{app_title}」桌面窗口未在 {} 秒超时时间内响应，请确认页面加载正常后重试",
-                LOCAL_WEBMCP_RPC_TIMEOUT.as_secs()
-            )),
+            Ok(Err(_)) => {
+                if let Some(cancel) = cancel_tx {
+                    let _ = cancel.send(req_id);
+                }
+                Err(format!(
+                    "小程序「{app_title}」桌面窗口已关闭，无法完成 WebMCP 调用"
+                ))
+            }
+            Err(_) => {
+                if let Some(cancel) = cancel_tx {
+                    let _ = cancel.send(req_id);
+                }
+                Err(format!(
+                    "小程序「{app_title}」桌面窗口未在 {} 秒超时时间内响应，请确认页面加载正常后重试",
+                    timeout.as_secs()
+                ))
+            }
         }
     }
 }
@@ -5455,4 +5477,73 @@ mod tests {
             bridge.mark_takeover_finished("fabushi_bot", "fabushi");
         });
     }
+
+    #[test]
+    fn test_local_desktop_miniapp_bridge_emits_cancel_notice_on_timeout_and_drop() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let (webmcp_tx, mut webmcp_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (cancel_tx, mut cancel_rx) = tokio::sync::mpsc::unbounded_channel();
+            let state = Arc::new(SyncRwLock::new(LocalMiniAppBridgeState {
+                webmcp_tx: Some(webmcp_tx),
+                webmcp_cancel_tx: Some(cancel_tx),
+                ..Default::default()
+            }));
+            let bridge = LocalDesktopMiniAppBridge::new_shared(state);
+
+            // 1. Timeout emits reactive cancel notice with the exact timed-out request_id.
+            let timeout_cmd = MiniAppWebMcpCommand {
+                request_id: "req_timeout_v2232".to_string(),
+                bot_username: "fabushi_bot".to_string(),
+                short_name: "fabushi".to_string(),
+                app_title: "全球法布施".to_string(),
+                operation: "discover".to_string(),
+                ..Default::default()
+            };
+            let err = bridge
+                .dispatch_webmcp_with_timeout(timeout_cmd, Duration::from_millis(25))
+                .await
+                .expect_err("unanswered WebMCP command must time out");
+            assert!(err.contains("超时"), "expected timeout error, got: {err}");
+            let (_received_cmd, _held_resp_tx) =
+                webmcp_rx.try_recv().expect("command should reach listener");
+            assert_eq!(
+                cancel_rx.try_recv().expect("cancel notice on timeout"),
+                "req_timeout_v2232"
+            );
+
+            // 2. Dropped waiter (window closed) also emits reactive cancel notice.
+            let drop_cmd = MiniAppWebMcpCommand {
+                request_id: "req_drop_v2232".to_string(),
+                bot_username: "fabushi_bot".to_string(),
+                short_name: "fabushi".to_string(),
+                app_title: "全球法布施".to_string(),
+                operation: "discover".to_string(),
+                ..Default::default()
+            };
+            let dropper = tokio::spawn(async move {
+                if let Some((_cmd, resp_tx)) = webmcp_rx.recv().await {
+                    drop(resp_tx);
+                }
+            });
+            let drop_err = bridge
+                .dispatch_webmcp_with_timeout(drop_cmd, Duration::from_secs(2))
+                .await
+                .expect_err("dropped waiter must fail cleanly");
+            dropper.await.expect("dropper task");
+            assert!(
+                drop_err.contains("桌面窗口已关闭"),
+                "expected closed window error, got: {drop_err}"
+            );
+            assert_eq!(
+                cancel_rx.try_recv().expect("cancel notice on waiter drop"),
+                "req_drop_v2232"
+            );
+        });
+    }
 }
+

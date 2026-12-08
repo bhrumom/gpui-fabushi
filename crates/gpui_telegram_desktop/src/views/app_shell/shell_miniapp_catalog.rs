@@ -2859,6 +2859,15 @@ impl AppShell {
                 });
             }
         }
+        if !cmds.is_empty() && self.miniapps.local_webmcp_waiters.is_empty() {
+            if let Some(ref mut ps) = self.miniapps.floating_pip_status {
+                if ps.mode == MiniAppControlMode::AiControlling {
+                    ps.mode = MiniAppControlMode::Idle;
+                    ps.active_tool = None;
+                    ps.status_text = error.to_string();
+                }
+            }
+        }
     }
 
     pub fn launch_miniapp_for_webmcp(
@@ -2942,13 +2951,41 @@ impl AppShell {
             );
         }
 
-        let installed_fapp = self
+        let mut installed_fapp = self
             .resolve_installed_fapp_for_webmcp(&cmd.bot_username, &cmd.short_name)
             .or_else(|| {
                 cmd_app_id
                     .as_deref()
                     .and_then(|aid| self.resolve_installed_fapp_for_webmcp(aid, aid))
             });
+
+        // If AI explicitly requested offline mode for the bundled official flagship Mini App
+        // before local `.fapp` hydration completed, install/sync it on demand (respecting explicit
+        // user uninstall tombstones via `ensure_flagship_fapp_ready`).
+        if want_offline && installed_fapp.is_none() {
+            let targets_flagship = cmd_app_id
+                .as_deref()
+                .is_some_and(|aid| {
+                    aid.eq_ignore_ascii_case(fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID)
+                })
+                || crate::components::bots::fapp_host::fapp_matches_miniapp(
+                    fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID,
+                    Some("fabushi_bot"),
+                    Some("fabushi"),
+                    &cmd.bot_username,
+                    &cmd.short_name,
+                );
+            if targets_flagship && self.ensure_flagship_fapp_ready(cx).is_ok() {
+                installed_fapp = self
+                    .resolve_installed_fapp_for_webmcp(&cmd.bot_username, &cmd.short_name)
+                    .or_else(|| {
+                        self.resolve_installed_fapp_for_webmcp(
+                            fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID,
+                            fabushi_miniapp::flagship_fapp::FLAGSHIP_APP_ID,
+                        )
+                    });
+            }
+        }
 
         let matched_ov = self.find_miniapp_entity_for_target_with_app_id(
             preferred_chat,

@@ -4861,18 +4861,9 @@ impl EmbeddedWkWebView {
                 }
             }
 
-            // Sync dark/light macOS NSAppearance so `prefers-color-scheme` matches Fabushi theme.
-            let appearance_name = alloc_nsstring(if config.is_dark_mode {
-                "NSAppearanceNameDarkAqua"
-            } else {
-                "NSAppearanceNameAqua"
-            });
-            let appearance: *mut Object =
-                msg_send![class!(NSAppearance), appearanceNamed: appearance_name];
-            let _: () = msg_send![appearance_name, release];
-            if !appearance.is_null() {
-                let _: () = msg_send![webview, setAppearance: appearance];
-            }
+            // Sync dark/light macOS NSAppearance and underPageBackgroundColor so WKWebView never
+            // paints stark default #FFFFFF behind or during dark Mini App loads.
+            Self::apply_webview_background_appearance(webview, config.is_dark_mode);
 
             let _: () = msg_send![webview, setHidden: YES];
             let _: () = msg_send![parent_ns_view, addSubview: webview];
@@ -4928,6 +4919,45 @@ impl EmbeddedWkWebView {
         }
     }
 
+    unsafe fn apply_webview_background_appearance(webview: *mut Object, is_dark: bool) {
+        if webview.is_null() {
+            return;
+        }
+        unsafe {
+            let appearance_name = alloc_nsstring(if is_dark {
+                "NSAppearanceNameDarkAqua"
+            } else {
+                "NSAppearanceNameAqua"
+            });
+            let appearance: *mut Object =
+                msg_send![class!(NSAppearance), appearanceNamed: appearance_name];
+            let _: () = msg_send![appearance_name, release];
+            if !appearance.is_null() {
+                let _: () = msg_send![webview, setAppearance: appearance];
+            }
+            let responds_under_page: BOOL =
+                msg_send![webview, respondsToSelector: sel!(setUnderPageBackgroundColor:)];
+            if responds_under_page != NO {
+                let (r, g, b): (f64, f64, f64) = if is_dark {
+                    // Cosmic deep background (#0B0E14) matching dark Mini App & shell surfaces.
+                    (0.0431, 0.0549, 0.0784)
+                } else {
+                    (0.9686, 0.9725, 0.9804)
+                };
+                let bg_color: *mut Object = msg_send![
+                    class!(NSColor),
+                    colorWithSRGBRed: r
+                    green: g
+                    blue: b
+                    alpha: 1.0f64
+                ];
+                if !bg_color.is_null() {
+                    let _: () = msg_send![webview, setUnderPageBackgroundColor: bg_color];
+                }
+            }
+        }
+    }
+
     pub fn has_telegram_bridge(&self) -> bool {
         self.is_miniapp
     }
@@ -4953,16 +4983,7 @@ impl EmbeddedWkWebView {
             return;
         }
         unsafe {
-            let name = alloc_nsstring(if is_dark {
-                "NSAppearanceNameDarkAqua"
-            } else {
-                "NSAppearanceNameAqua"
-            });
-            let appearance: *mut Object = msg_send![class!(NSAppearance), appearanceNamed: name];
-            let _: () = msg_send![name, release];
-            if !appearance.is_null() {
-                let _: () = msg_send![self.webview, setAppearance: appearance];
-            }
+            Self::apply_webview_background_appearance(self.webview, is_dark);
         }
     }
 

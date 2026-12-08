@@ -4014,3 +4014,31 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+### 2026-12-08 — Fabushi v2.26.3: macOS Dark WKWebView `underPageBackgroundColor`, Zero-Stuck WebMCP AI Control Banners & On-Demand Flagship `.fapp` Offline Auto-Install (Append-Only)
+
+- **Scope & Hardening Additions (rebased cleanly atop `origin/main` `df6a04e1` / `v2.26.2`)**:
+  1. **macOS 12+ `WKWebView` Dark/Light `underPageBackgroundColor` (`crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs`)**:
+     - Added `EmbeddedWkWebView::apply_webview_background_appearance` synchronizing macOS 12+ `setUnderPageBackgroundColor:` (`#0B0E14` dark / `#F7F8FA` light, guarded via `respondsToSelector:`) alongside `NSAppearance` in both `attach` and `set_color_scheme`, eliminating dark-mode white flashes during Mini App loads and rubber-band scrolling.
+  2. **Zero-Stuck `[AI 正在操控]` Banners on WebMCP Timeout / Drop / Launch Failure (`crates/gpui_telegram_server/src/miniapp_webmcp.rs`, `crates/gpui_telegram_desktop/src/views/app_shell/{shell_state.rs, local_miniapp_bridge.rs, shell_bot_browser.rs, shell_miniapp_catalog.rs}`)**:
+     - Server: added `MiniAppWebMcpBroker::reset_ai_controlling_to_idle` (strictly guarded to reset only `MiniAppControlMode::AiControlling` without clobbering active `UserTakeover`/`WaitingForTakeover`) and invoked it in `dispatch_to_client` across zero-socket delivery, channel drop, and timeout branches.
+     - Desktop: added reactive zero-polling `webmcp_cancel_tx` on `LocalMiniAppBridgeState`, wired `dispatch_webmcp_with_timeout` in `LocalDesktopMiniAppBridge` to emit the timed-out/dropped `request_id` immediately, added the reactive `webmcp_cancel_rx` listener in `shell_bot_browser.rs` to purge stale waiters/pending commands and reset stuck `AiControlling` banners (`floating_pip_status` + open WebViews), and cleared stuck `AiControlling` `floating_pip_status` inside `fail_pending_webmcp_commands_all`.
+  3. **On-Demand Bundled Flagship `.fapp` Hydration on AI Offline Launch (`crates/gpui_telegram_desktop/src/views/app_shell/shell_miniapp_catalog.rs`)**:
+     - In `launch_miniapp_for_webmcp`, when `want_offline` targets the official bundled flagship Mini App (`com.fabushi.global-dharma` / `@fabushi_bot/fabushi`) before local `.fapp` records have hydrated, automatically invokes `ensure_flagship_fapp_ready(cx)` (respecting explicit user uninstall tombstones) and re-resolves `installed_fapp`.
+- **Automated Verification Results (`36 / 36 PASS` across identical pre-rebase & post-rebase suites, `0` failures, `--offline --locked` at `v2.26.3`)**:
+  - Post-rebase at `v2.26.3`:
+    - `gpui_telegram_server --lib miniapp_webmcp`: **1 / 1 PASS** (`test_dispatch_to_client_resets_ai_controlling_banner_on_timeout_and_preserves_takeover`).
+    - `gpui_telegram_desktop --test hermes_desktop_bugfix_tests`: **11 / 11 PASS** (incl. `test_miniapp_dark_underpage_banner_cleanup_and_flagship_autoinstall_invariants`).
+    - `gpui_telegram_desktop --test desktop_autoupdate_e2e_tests`: **5 / 5 PASS** (at `v2.26.3`).
+  - Full regression verification on identical patch (prior to `v2.26.2` side-chat commit `df6a04e1`, zero conflict with `miniapp_famap_server_tests` or `local_miniapp_bridge`):
+    - `gpui_telegram_server --test miniapp_famap_server_tests`: **11 / 11 PASS**.
+    - `gpui_telegram_desktop --lib test_local_desktop_miniapp_bridge_`: **8 / 8 PASS** (incl. `test_local_desktop_miniapp_bridge_emits_cancel_notice_on_timeout_and_drop`).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.26.3` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy`, `fabushi_miniapp*`, and `inherited/*` untouched), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (JSON validated, `2.26.3` at index `0`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 R5 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 non-`dist/` Gate 6.7 violations; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions).

@@ -1642,6 +1642,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
     let main_router: Router = Router::new()
         .merge(routes::community::router())
         .merge(routes::fabushi_harness_router())
+        .merge(routes::fabushi_moments::router())
         .merge(routes::fapp_apps::router())
         .merge(routes::fapp_repo::router())
         .merge(routes::miniapp_auth::router())
@@ -9888,6 +9889,13 @@ async fn chats_agent_runs(
         typing_guard.finish();
         return resp;
     }
+
+    target_hermes.set_moment_published_callback(Some(
+        crate::harness_service::build_server_moment_published_callback(
+            (*state.db).clone(),
+            Some(auth.user_id.0 as i64),
+        ),
+    ));
 
     let turn_res = target_hermes.run_turn(req).await;
     typing_guard.finish();

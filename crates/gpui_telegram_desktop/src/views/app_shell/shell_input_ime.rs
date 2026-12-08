@@ -817,7 +817,15 @@ impl AppShell {
             ShellInputTarget::InspectorBot => ImeAnchorKey::InspectorBot,
             ShellInputTarget::BotAssistCard => ImeAnchorKey::BotAssistCard,
             ShellInputTarget::BrowserInput => ImeAnchorKey::BrowserInput,
-            ShellInputTarget::CommunityInput => ImeAnchorKey::CommunityInput,
+            ShellInputTarget::CommunityInput => {
+                if self.active_panel == ActiveWorkspacePanel::Chats
+                    && self.is_side_panel_feed_visible(cx)
+                {
+                    ImeAnchorKey::SidePanelEditor
+                } else {
+                    ImeAnchorKey::CommunityInput
+                }
+            }
             ShellInputTarget::OpenBotInput => ImeAnchorKey::OpenBotInput,
             ShellInputTarget::SidebarSearch => ImeAnchorKey::SidebarSearch,
             ShellInputTarget::StageSearch => ImeAnchorKey::StageSearch,
@@ -2228,6 +2236,13 @@ impl AppShell {
         }
         if self.active_panel != ActiveWorkspacePanel::Chats {
             return false;
+        }
+        if self.is_side_panel_feed_visible(cx) {
+            if let Some(cw) = self.community_workspace.clone() {
+                if cw.update(cx, |w, wcx| w.handle_escape_key(wcx)) {
+                    return true;
+                }
+            }
         }
         if self.stage.read(cx).active_context_menu.is_some()
             || self.stage.read(cx).reaction_picker_msg_id.is_some()

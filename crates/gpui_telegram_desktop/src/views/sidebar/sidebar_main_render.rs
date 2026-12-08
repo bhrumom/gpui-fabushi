@@ -14,8 +14,8 @@ use crate::views::sidebar::dialogs_overlays::{
 };
 use crate::views::sidebar::dialogs_renderer::{
     compute_sidebar_empty_state_layout, render_archived_header_row,
-    render_pinned_chats_grid_localized_with_drop, render_plus_dropdown, render_stories_strip,
-    render_suggestion_bar,
+    render_pinned_chats_grid_localized_with_drop, render_plus_dropdown,
+    render_stories_strip_interactive, render_suggestion_bar,
 };
 use crate::views::sidebar::dialogs_row_view::{
     render_dialog_row_item_with_drop, SidebarDialogMeta,
@@ -459,7 +459,7 @@ impl Render for ChatSidebar {
         let stories_strip = {
             let stories_ui = self.stories.clone();
             let show_add = self.stories_tray_enabled;
-            render_stories_strip(
+            render_stories_strip_interactive(
                 &stories_ui,
                 show_add,
                 &palette,
@@ -477,6 +477,12 @@ impl Render for ChatSidebar {
                     this.story_clicked_user_id = Some(sid);
                     this.story_clicked_peer = Some(peer);
                     this.stories.active_story_id = Some(sid);
+                    cx.notify();
+                },
+                |this, cx| {
+                    this.story_clicked_user_id = Some(0);
+                    this.story_clicked_peer =
+                        Some("__fabushi_open_global_moments__".to_string());
                     cx.notify();
                 },
             )

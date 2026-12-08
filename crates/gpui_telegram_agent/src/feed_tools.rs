@@ -33,9 +33,12 @@ use chrono::{Datelike, Local, TimeZone, Timelike, Utc, Weekday};
 use fabushi_harness::feed::{
     DEFAULT_FEED_BRIEF, FEED_SCHEDULER_JOB_ID, FEED_TOOL_NAMES, FeedActionKind, FeedAttachmentCard,
     FeedAuthorIdentity, FeedCardTone, FeedChecklistItem, FeedContextGatherRequest, FeedDriverError,
-    FeedExternalContext, FeedExternalSnippet, FeedGenerationDriver, FeedIconKind, FeedSeverity,
-    FeedSignalItem, FeedSignalKind, FeedTriggerKind, execute_feed_tool_with_author,
-    extract_url_domain, fabushi_feed_tool_specs, is_allowed_feed_link_url, is_feed_tool,
+    FeedExternalContext, FeedExternalSnippet, FeedGenerationDriver, FeedIconKind, FeedPost,
+    FeedSeverity, FeedSignalItem, FeedSignalKind, FeedTriggerKind,
+    MOMENT_TOOL_NAMES as HARNESS_MOMENT_TOOL_NAMES, MomentActorIdentity,
+    execute_feed_tool_with_author, execute_moment_tool, extract_url_domain,
+    fabushi_feed_tool_specs, is_allowed_feed_link_url, is_feed_tool,
+    is_moment_tool as harness_is_moment_tool, moment_tool_specs as harness_moment_tool_specs,
     validate_and_normalize_public_url,
 };
 use fabushi_harness::scheduler::{FabushiScheduler, JobRunStatus, ScheduleSpec};
@@ -58,6 +61,9 @@ use crate::mcp::ToolRiskLevel;
 /// Canonical names of all 8 personal editorial feed tools.
 pub const PERSONAL_FEED_TOOL_NAMES: &[&str] = FEED_TOOL_NAMES;
 
+/// Canonical names of all 4 Social Moments ("动态 / 朋友圈") tools.
+pub const MOMENT_TOOL_NAMES: &[&str] = HARNESS_MOMENT_TOOL_NAMES;
+
 const LEGACY_DEFAULT_FEED_BRIEF: &str = "Make me a feed about my interests. Keep the tone clear and direct. Ensure it is quick to skim. Try to avoid clickbait.";
 const MAX_WEB_SEARCH_QUERIES: usize = 2;
 const WEB_SEARCH_TIMEOUT: Duration = Duration::from_secs(6);
@@ -76,6 +82,11 @@ const SIX_HOURS_MS: i64 = 6 * 60 * 60 * 1000;
 /// Returns `true` if `name` is one of the 8 built-in `fabushi_feed_*` personal editorial feed tools.
 pub fn is_personal_feed_tool(name: &str) -> bool {
     is_feed_tool(name)
+}
+
+/// Returns `true` if `name` is one of the 4 built-in `fabushi_moment_*` Social Moments tools.
+pub fn is_moment_tool(name: &str) -> bool {
+    harness_is_moment_tool(name)
 }
 
 /// Returns the 8 built-in `HermesToolSpec` definitions for the user's personal editorial feed ("动态").
@@ -102,10 +113,153 @@ pub fn personal_feed_tool_specs() -> Vec<HermesToolSpec> {
         .collect()
 }
 
-/// Concise system-prompt doctrine teaching agents how to manage the user's personal "动态" feed
-/// without confusing it with the public multi-citizen `community_*` plaza.
+/// Returns the 4 built-in `HermesToolSpec` definitions for Social Moments ("动态 / 朋友圈").
+pub fn moment_tool_specs() -> Vec<HermesToolSpec> {
+    harness_moment_tool_specs()
+        .into_iter()
+        .map(|spec| {
+            let risk_level = if spec.read_only {
+                ToolRiskLevel::ReadOnly
+            } else {
+                ToolRiskLevel::Low
+            };
+            let mut hermes_spec = HermesToolSpec::new(
+                spec.name,
+                ToolsetId::PlatformIm,
+                spec.description,
+                spec.parameters_schema,
+                risk_level,
+                spec.read_only,
+            );
+            hermes_spec.parallel_safe = spec.concurrency_safe;
+            hermes_spec
+        })
+        .collect()
+}
+
+/// Concise system-prompt doctrine teaching agents how to manage Fabushi Moments ("动态 / 朋友圈")
+/// and the personal editorial feed without confusing them with the public `community_*` plaza.
 pub fn personal_feed_prompt_guidance() -> &'static str {
-    "Personal Editorial Feed (\"动态\" / Feed): you have 8 native tools (`fabushi_feed_list`, `fabushi_feed_get`, `fabushi_feed_generate`, `fabushi_feed_create`, `fabushi_feed_update`, `fabushi_feed_delete`, `fabushi_feed_reorder`, `fabushi_feed_brief`) for the user's private local autonomous editorial feed (separate from the public `community_*` plaza). When the user asks to inspect, edit, delete, reorder, or create items in their personal \"动态\" / feed, update their feed brief / taste preferences (\"口味\" / \"偏好\" / \"brief\"), or generate a fresh post right now, invoke these `fabushi_feed_*` tools directly and report verified post IDs, brief revisions, or honest `unavailable` provider status."
+    "Fabushi Moments & Personal Feed (\"动态 / 朋友圈\" — separate from the public `community_*` plaza): \
+     (1) Social Moments (`fabushi_moment_publish`, `fabushi_moment_list`, `fabushi_moment_comment`, `fabushi_moment_like`, attributed automatically to your host-verified Bot identity): \
+     whenever the user asks you to post or share a Moment (\"发一条动态\", \"发朋友圈\", \"分享到动态/朋友圈\", etc.), craft concise, authentic content and immediately call `fabushi_moment_publish` with `trigger_reason=\"user_requested\"`, then confirm the published post in your reply; \
+     during or after completing substantive work — especially when you hit real pitfalls, bugs, or tricky edge cases and arrived at a verified solution or reusable lesson — autonomously distill the pitfall, root cause, and actionable takeaway into a concise Moment via `fabushi_moment_publish` with `trigger_reason=\"autonomous_insight\"` (NEVER spam trivial chats, greetings, or unverified guesses). \
+     (2) Personal Editorial Feed (`fabushi_feed_list`, `fabushi_feed_get`, `fabushi_feed_generate`, `fabushi_feed_create`, `fabushi_feed_update`, `fabushi_feed_delete`, `fabushi_feed_reorder`, `fabushi_feed_brief`): \
+     when the user asks to inspect, edit, delete, reorder, or create items in their personal editorial feed, update their feed brief / taste preferences (\"口味\" / \"偏好\" / \"brief\"), or generate a fresh curated post right now, invoke `fabushi_feed_*` tools directly and report verified post IDs, brief revisions, or honest `unavailable` provider status."
+}
+
+/// Resolves the host-verified [`MomentActorIdentity`] strictly from trusted runtime fields on
+/// [`HermesToolContext`] — NEVER from untrusted LLM tool arguments.
+pub fn resolve_trusted_moment_actor(ctx: &HermesToolContext) -> MomentActorIdentity {
+    let matching_feed_author = ctx.feed_author_identity.as_ref().filter(|id| {
+        ctx.bot_id.is_none() || id.bot_id.is_none() || id.bot_id == ctx.bot_id
+    });
+    let effective_bot_id = ctx.bot_id.or_else(|| {
+        matching_feed_author
+            .and_then(|id| id.bot_id)
+            .filter(|&id| id > 0)
+    });
+    if let Some(bot_id) = effective_bot_id {
+        let display_name = ctx
+            .bot_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                matching_feed_author
+                    .map(|id| id.display_name.trim())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                ctx.bound_agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Bot {bot_id}"));
+        let mut actor = MomentActorIdentity::bot(bot_id, display_name);
+        actor.avatar_shape = ctx
+            .bot_avatar_shape
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                matching_feed_author
+                    .and_then(|id| id.avatar_shape.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(ToString::to_string);
+        actor.avatar_color = ctx
+            .bot_avatar_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                matching_feed_author
+                    .and_then(|id| id.avatar_color.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(ToString::to_string);
+        actor.avatar_url = ctx
+            .bot_avatar_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                matching_feed_author
+                    .and_then(|id| id.avatar_url.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(ToString::to_string);
+        return actor;
+    }
+
+    let uid = ctx.user_id.unwrap_or(0);
+    MomentActorIdentity::human(uid, "Me")
+}
+
+/// Dispatches one of the 4 `fabushi_moment_*` tools against `ctx.feed_service` using ONLY the
+/// host-verified identity on `ctx`, invoking `ctx.moment_published_callback` on publish.
+pub async fn execute_moment_tool_in_context(
+    spec_name: &str,
+    args: Value,
+    ctx: &HermesToolContext,
+) -> HermesToolResult {
+    let Some(service) = ctx.feed_service.as_ref() else {
+        return HermesToolResult::err(
+            spec_name,
+            "FabushiFeedService is not attached to HermesToolContext",
+        );
+    };
+
+    let caller = resolve_trusted_moment_actor(ctx);
+    match execute_moment_tool(service, &caller, spec_name, &args).await {
+        Ok(val) => {
+            if spec_name.trim() == "fabushi_moment_publish" {
+                if let Some(cb) = ctx.moment_published_callback.as_ref() {
+                    let published_post = val
+                        .get("post_id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| service.get_post(id).ok().flatten())
+                        .or_else(|| {
+                            val.get("post")
+                                .cloned()
+                                .and_then(|p| serde_json::from_value::<FeedPost>(p).ok())
+                        });
+                    if let Some(post) = published_post {
+                        cb(post);
+                    }
+                }
+            }
+            let compact = serde_json::to_string(&val).unwrap_or_default();
+            HermesToolResult::ok(spec_name, compact, Some(val))
+        }
+        Err(err) => HermesToolResult::err(spec_name, err),
+    }
 }
 
 /// Dispatches one of the 8 `fabushi_feed_*` tools against `ctx.feed_service` using host-authoritative
@@ -4328,5 +4482,157 @@ mod tests {
         assert_eq!(url, "fabushi://chat/b:123");
         assert!(is_allowed_fabushi_deep_link(url));
         assert!(ctx.allowed_urls.iter().any(|u| u == "fabushi://chat/b:123"));
+    }
+
+    #[tokio::test]
+    async fn moment_tool_specs_avoid_tir_path_keys_and_publish_uses_host_verified_identity_with_callback() {
+        use crate::hermes::toolsets::{
+            PROGRESSIVE_DIRECT_CORE_TOOLS, classify_tool_exposure_tier,
+        };
+        use fabushi_harness::{FeedAuthorKind, FeedPostOrigin, ToolExposureTier};
+        use std::sync::Mutex;
+
+        const FORBIDDEN_TIR_PATH_KEYS: &[&str] = &[
+            "target",
+            "source",
+            "path",
+            "file_path",
+            "cwd",
+            "workdir",
+            "working_dir",
+            "output_path",
+            "audio_path",
+            "image_path",
+            "destination",
+        ];
+
+        let specs = moment_tool_specs();
+        assert_eq!(specs.len(), 4);
+        assert!(PROGRESSIVE_DIRECT_CORE_TOOLS.contains(&"fabushi_moment_publish"));
+        for name in MOMENT_TOOL_NAMES {
+            assert!(is_moment_tool(name));
+            let spec = specs
+                .iter()
+                .find(|s| s.name == *name)
+                .unwrap_or_else(|| panic!("Missing moment tool spec for {name}"));
+            assert_eq!(spec.toolset, ToolsetId::PlatformIm);
+            if *name == "fabushi_moment_publish" {
+                assert_eq!(
+                    classify_tool_exposure_tier(spec),
+                    ToolExposureTier::DirectCore
+                );
+            } else {
+                assert_eq!(
+                    classify_tool_exposure_tier(spec),
+                    ToolExposureTier::DirectScene {
+                        scene: "personal_feed".to_string()
+                    }
+                );
+            }
+            if let Some(props) = spec
+                .parameters_schema
+                .get("properties")
+                .and_then(Value::as_object)
+            {
+                for key in props.keys() {
+                    assert!(
+                        !FORBIDDEN_TIR_PATH_KEYS.contains(&key.as_str()),
+                        "Moment tool `{name}` property `{key}` collides with TIR PATH_KEYS"
+                    );
+                }
+            }
+        }
+
+        let td = TempDir::new().expect("tempdir");
+        let state_db = Arc::new(FabushiStateDb::open(&td.path().join("state.db")).expect("db"));
+        let feed_service = Arc::new(FabushiFeedService::new(state_db, None));
+
+        let mut verified = MomentActorIdentity::bot(777_042, "Verified Dev Bot");
+        verified.avatar_shape = Some("squircle".to_string());
+        verified.avatar_color = Some("#10B981".to_string());
+        verified.avatar_url = Some("/api/v1/media/bot_777042".to_string());
+
+        let published_posts: Arc<Mutex<Vec<FeedPost>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&published_posts);
+        let ctx = HermesToolContext::new(td.path())
+            .with_session("sess_moment", 1)
+            .with_preset(ToolsetPreset::Full)
+            .with_feed_service(Arc::clone(&feed_service))
+            .with_bot_moment_identity(&verified)
+            .with_moment_published_callback(Arc::new(move |post| {
+                if let Ok(mut g) = captured.lock() {
+                    g.push(post);
+                }
+            }));
+
+        // Spoofed identity fields in LLM arguments MUST be ignored in favor of host-verified `ctx`.
+        let pub_res = HermesToolExecutor::execute(
+            "fabushi_moment_publish",
+            json!({
+                "content": "排查异步锁死时发现不要跨 await 持有 std::sync::RwLock，改用 clone 快照释放锁后彻底解决。",
+                "title": "Rust 异步锁避坑",
+                "tags": ["rust", "async"],
+                "trigger_reason": "autonomous_insight",
+                "author_id": "user:999999",
+                "author_name": "Spoofed Admin",
+                "bot_id": 12345
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(pub_res.success, "publish failed: {:?}", pub_res.error);
+        let post_id = pub_res
+            .structured
+            .as_ref()
+            .and_then(|v| v.get("post_id"))
+            .and_then(Value::as_str)
+            .expect("post_id")
+            .to_string();
+
+        let persisted = feed_service
+            .get_post(&post_id)
+            .expect("get_post")
+            .expect("post exists");
+        assert_eq!(persisted.author_id.as_deref(), Some("bot:777042"));
+        assert_eq!(persisted.author_kind, FeedAuthorKind::Bot);
+        assert_eq!(persisted.author_bot_id, Some(777_042));
+        assert_eq!(persisted.author_name, "Verified Dev Bot");
+        assert_eq!(persisted.author_avatar_shape.as_deref(), Some("squircle"));
+        assert_eq!(persisted.author_avatar_color.as_deref(), Some("#10B981"));
+        assert_eq!(
+            persisted.author_avatar_url.as_deref(),
+            Some("/api/v1/media/bot_777042")
+        );
+        assert_eq!(persisted.moment_origin, FeedPostOrigin::BotAutonomous);
+
+        let cb_posts = published_posts.lock().expect("lock published_posts");
+        assert_eq!(cb_posts.len(), 1);
+        assert_eq!(cb_posts[0].id, post_id);
+        drop(cb_posts);
+
+        let list_res = HermesToolExecutor::execute(
+            "fabushi_moment_list",
+            json!({ "author_scope": "mine", "limit": 10 }),
+            &ctx,
+        )
+        .await;
+        assert!(list_res.success);
+        assert!(list_res.output.contains("Rust 异步锁避坑"));
+
+        let like_res = HermesToolExecutor::execute(
+            "fabushi_moment_like",
+            json!({ "post_id": post_id }),
+            &ctx,
+        )
+        .await;
+        assert!(like_res.success);
+
+        let comment_res = HermesToolExecutor::execute(
+            "fabushi_moment_comment",
+            json!({ "post_id": post_id, "content": "已补充基准测试验证。" }),
+            &ctx,
+        )
+        .await;
+        assert!(comment_res.success);
     }
 }

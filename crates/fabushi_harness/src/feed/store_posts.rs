@@ -1,31 +1,20 @@
-//! SQLite `feed_posts` CRUD, v6 bot-author/engagement + v7 proactive intelligence column
-//! persistence, dismissal, and dedup-key upsert methods on [`FeedStore`].
+//! SQLite `feed_posts` CRUD, unified v4..v8 column persistence, dismissal,
+//! and dedup-key upsert methods on [`FeedStore`].
 
 use std::collections::HashSet;
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::feed::author::{
-    apply_update_patch_to_post, increment_reply_count_in_db, row_to_post,
-    sync_author_bot_identity_in_db,
+    apply_update_patch_to_post, increment_reply_count_in_db, sync_author_bot_identity_in_db,
+};
+use crate::feed::moments_store::{
+    FEED_POST_SELECT_COLS, hydrate_posts_social_conn, insert_post_on_conn, row_to_post,
 };
 use crate::feed::store::FeedStore;
 use crate::feed::types::{
     FeedAuthorIdentity, FeedError, FeedPost, RECENT_WINDOW_MS, UpdateFeedPostPatch,
 };
-
-const POST_SELECT_COLUMNS: &str = "
-    id, title, body, icon, category, why_shown,
-    source_links_json, preview_cards_json,
-    action_kind, action_label, action_prompt, deadline_at_ms,
-    is_read, is_liked, manual_rank, author_name, trigger_kind,
-    created_at_ms, updated_at_ms, deleted_at_ms,
-    author_bot_id, author_agent_id, author_handle,
-    author_avatar_shape, author_avatar_color, author_avatar_url,
-    is_bookmarked, is_reposted, like_count, reply_count, repost_count,
-    signal_kind, severity, icon_kind, attachment_cards_json,
-    source_origin, dedup_key, dismissed, target_chat_hint
-";
 
 /// Outcome of [`FeedStore::upsert_by_dedup_key`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,90 +27,23 @@ pub enum UpsertPostOutcome {
 
 impl FeedStore {
     pub fn insert_post(&self, post: &FeedPost) -> Result<(), FeedError> {
-        let source_links_json = serde_json::to_string(&post.source_links)?;
-        let preview_cards_json = serde_json::to_string(&post.preview_cards)?;
-        let attachment_cards_json = serde_json::to_string(&post.attachment_cards)?;
-        self.db.with_conn_mut(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "INSERT INTO feed_posts (
-                    id, title, body, icon, category, why_shown,
-                    source_links_json, preview_cards_json,
-                    action_kind, action_label, action_prompt, deadline_at_ms,
-                    is_read, is_liked, manual_rank, author_name, trigger_kind,
-                    created_at_ms, updated_at_ms, deleted_at_ms,
-                    author_bot_id, author_agent_id, author_handle,
-                    author_avatar_shape, author_avatar_color, author_avatar_url,
-                    is_bookmarked, is_reposted, like_count, reply_count, repost_count,
-                    signal_kind, severity, icon_kind, attachment_cards_json,
-                    source_origin, dedup_key, dismissed, target_chat_hint
-                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6,
-                    ?7, ?8,
-                    ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17,
-                    ?18, ?19, ?20,
-                    ?21, ?22, ?23,
-                    ?24, ?25, ?26,
-                    ?27, ?28, ?29, ?30, ?31,
-                    ?32, ?33, ?34, ?35,
-                    ?36, ?37, ?38, ?39
-                 )",
-            )?;
-            stmt.execute(params![
-                post.id,
-                post.title,
-                post.body,
-                post.icon,
-                post.category,
-                post.why_shown,
-                source_links_json,
-                preview_cards_json,
-                post.action_kind.as_str(),
-                post.action_label,
-                post.action_prompt,
-                post.deadline_at_ms,
-                i64::from(post.is_read),
-                i64::from(post.is_liked),
-                post.manual_rank,
-                post.author_name,
-                post.trigger_kind.as_str(),
-                post.created_at_ms,
-                post.updated_at_ms,
-                post.deleted_at_ms,
-                post.author_bot_id,
-                post.author_agent_id,
-                post.author_handle,
-                post.author_avatar_shape,
-                post.author_avatar_color,
-                post.author_avatar_url,
-                i64::from(post.is_bookmarked),
-                i64::from(post.is_reposted),
-                i64::from(post.like_count),
-                i64::from(post.reply_count),
-                i64::from(post.repost_count),
-                post.signal_kind.as_str(),
-                post.severity.as_str(),
-                post.icon_kind.as_str(),
-                attachment_cards_json,
-                post.source_origin,
-                post.dedup_key,
-                i64::from(post.dismissed),
-                post.target_chat_hint,
-            ])?;
-            Ok(())
-        })?;
+        self.db
+            .with_conn_mut(|conn| insert_post_on_conn(conn, post))?;
         Ok(())
     }
 
     pub fn get_post(&self, post_id: &str) -> Result<Option<FeedPost>, FeedError> {
         let sql = format!(
-            "SELECT {POST_SELECT_COLUMNS}
+            "SELECT {FEED_POST_SELECT_COLS}
              FROM feed_posts
              WHERE id = ?1 AND deleted_at_ms IS NULL"
         );
         let row = self.db.with_reader(|conn| {
             let mut stmt = conn.prepare_cached(&sql)?;
-            let item = stmt.query_row(params![post_id], row_to_post).optional()?;
+            let mut item = stmt.query_row(params![post_id], row_to_post).optional()?;
+            if let Some(ref mut post) = item {
+                hydrate_posts_social_conn(conn, std::slice::from_mut(post))?;
+            }
             Ok(item)
         })?;
         Ok(row)
@@ -131,7 +53,7 @@ impl FeedStore {
     pub fn list_active_posts(&self, limit: usize) -> Result<Vec<FeedPost>, FeedError> {
         let sql_limit = i64::try_from(limit.clamp(1, 500)).unwrap_or(200);
         let sql = format!(
-            "SELECT {POST_SELECT_COLUMNS}
+            "SELECT {FEED_POST_SELECT_COLS}
              FROM feed_posts
              WHERE deleted_at_ms IS NULL AND dismissed = 0
              ORDER BY created_at_ms DESC
@@ -144,6 +66,7 @@ impl FeedStore {
             for item in mapped {
                 out.push(item?);
             }
+            hydrate_posts_social_conn(conn, &mut out)?;
             Ok(out)
         })?;
         Ok(rows)
@@ -154,7 +77,7 @@ impl FeedStore {
     pub fn list_recent_for_dedup(&self, limit: usize) -> Result<Vec<FeedPost>, FeedError> {
         let sql_limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
         let sql = format!(
-            "SELECT {POST_SELECT_COLUMNS}
+            "SELECT {FEED_POST_SELECT_COLS}
              FROM feed_posts
              WHERE deleted_at_ms IS NULL
              ORDER BY created_at_ms DESC
@@ -179,7 +102,7 @@ impl FeedStore {
             return Ok(None);
         }
         let sql = format!(
-            "SELECT {POST_SELECT_COLUMNS}
+            "SELECT {FEED_POST_SELECT_COLS}
              FROM feed_posts
              WHERE deleted_at_ms IS NULL AND dedup_key = ?1
              ORDER BY updated_at_ms DESC
@@ -187,7 +110,10 @@ impl FeedStore {
         );
         let row = self.db.with_reader(|conn| {
             let mut stmt = conn.prepare_cached(&sql)?;
-            let item = stmt.query_row(params![key], row_to_post).optional()?;
+            let mut item = stmt.query_row(params![key], row_to_post).optional()?;
+            if let Some(ref mut post) = item {
+                hydrate_posts_social_conn(conn, std::slice::from_mut(post))?;
+            }
             Ok(item)
         })?;
         Ok(row)

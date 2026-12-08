@@ -287,6 +287,15 @@ pub fn register_feed_tools_into_catalog(
     Ok(added)
 }
 
+/// Registers both the 8 `fabushi_feed_*` editorial tools and the 4 `fabushi_moment_*` social tools.
+pub fn register_feed_and_moment_tools_into_catalog(
+    catalog: &mut FabushiToolCatalog,
+) -> Result<usize, CatalogError> {
+    let feed_added = register_feed_tools_into_catalog(catalog)?;
+    let moments_added = crate::feed::moments_tools::register_moment_tools_into_catalog(catalog)?;
+    Ok(feed_added + moments_added)
+}
+
 /// Executes one of the 8 `fabushi_feed_*` tools against `service` after sanitizing untrusted args.
 pub async fn execute_feed_tool(
     service: &Arc<FabushiFeedService>,

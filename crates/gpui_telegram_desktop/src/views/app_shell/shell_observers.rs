@@ -1322,13 +1322,15 @@ impl AppShell {
                 shell_dirty = true;
             }
             if open_create_story {
-                let title =
-                    tr_str(shell.active_lang_id(), "发布新动态", "Create Story").to_string();
-                shell.open_modal_dialog(title, ModalDialogKind::CreateStory, 480.0, 560.0, cx);
+                shell.open_global_moments_workspace(true, cx);
                 shell_dirty = true;
             }
             if let Some(peer) = story_peer {
-                shell.open_stories_viewer_for_peer(story_uid, peer, cx);
+                if peer == "__fabushi_open_global_moments__" {
+                    shell.open_global_moments_workspace(false, cx);
+                } else {
+                    shell.open_stories_viewer_for_peer(story_uid, peer, cx);
+                }
                 shell_dirty = true;
             }
             let cur_compose_or_modal = shell.is_compose_or_creation_modal_active(cx);

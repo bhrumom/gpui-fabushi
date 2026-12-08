@@ -28,6 +28,12 @@ pub mod explore_search_view;
 pub mod feed_view;
 pub mod left_nav;
 pub mod mod_queue_view;
+pub mod moments_album;
+pub mod moments_composer;
+pub mod moments_header;
+pub mod moments_state;
+pub mod moments_sync;
+pub mod moments_view;
 pub mod notifications_view;
 pub mod post_card;
 pub mod post_detail_view;
@@ -57,6 +63,13 @@ pub use editorial_feed_controls::{
 pub use editorial_feed_icons::{
     icon_badge_palette, render_editorial_icon_badge, FeedIconBadgePalette,
 };
+pub use moments_state::{
+    MOMENT_COVER_PRESETS, MomentAlbumDateGroup, MomentCoverPreset, MomentDraftMediaItem,
+    MomentsEntryContext, MomentsIdentityOption, MomentsSubView, MomentsUiState,
+    effective_post_author_id, group_album_posts_by_date, is_actor_post, parse_tags_input,
+    resolve_cover_preset,
+};
+pub use moments_view::render_moments_surface;
 
 pub use actor_profile_view::{
     build_chat_with_bot_action, compute_bsky_profile_visibility,

@@ -111,6 +111,11 @@ impl FabushiFeedService {
         } else {
             raw_icon
         };
+        let trigger_kind = input.trigger_kind.unwrap_or(FeedTriggerKind::UserCreated);
+        let moment_origin = match trigger_kind {
+            FeedTriggerKind::UserCreated => crate::feed::moments_types::FeedPostOrigin::Manual,
+            _ => crate::feed::moments_types::FeedPostOrigin::EditorialCurated,
+        };
         let mut post = FeedPost {
             id: format!("fpost_{}", Uuid::new_v4().simple()),
             title: title.to_string(),
@@ -125,13 +130,6 @@ impl FabushiFeedService {
             action_label: String::new(),
             action_prompt: clean_opt_str(input.action_prompt.as_deref()),
             deadline_at_ms: input.deadline_at_ms.filter(|&ms| ms > 0),
-            is_read: false,
-            is_liked: false,
-            is_bookmarked: false,
-            is_reposted: false,
-            like_count: 0,
-            reply_count: 0,
-            repost_count: 0,
             manual_rank: input.manual_rank,
             author_bot_id: input.author_bot_id.filter(|&id| id > 0),
             author_agent_id: clean_opt_str(input.author_agent_id.as_deref()),
@@ -141,10 +139,10 @@ impl FabushiFeedService {
             author_avatar_shape: clean_opt_str(input.author_avatar_shape.as_deref()),
             author_avatar_color: clean_opt_str(input.author_avatar_color.as_deref()),
             author_avatar_url: sanitize_author_avatar_url(input.author_avatar_url.as_deref()),
-            trigger_kind: input.trigger_kind.unwrap_or(FeedTriggerKind::UserCreated),
+            moment_origin,
+            trigger_kind,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
-            deleted_at_ms: None,
             signal_kind,
             severity,
             icon_kind,
@@ -153,6 +151,7 @@ impl FabushiFeedService {
             dedup_key: clean_opt_str(input.dedup_key.as_deref()),
             dismissed: input.dismissed,
             target_chat_hint: clean_opt_str(input.target_chat_hint.as_deref()),
+            ..Default::default()
         };
         normalize_and_enrich_post(&mut post, zh, None, now_ms);
         self.store.insert_post(&post)?;

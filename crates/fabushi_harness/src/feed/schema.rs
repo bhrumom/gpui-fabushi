@@ -1,4 +1,5 @@
 //! SQLite schema v4, v6, and v7 migrations for the Fabushi Proactive Intelligence Feed.
+//! Extended in schema v8 by [`crate::feed::moments_schema::migrate_v8`] for Social Moments.
 
 use std::collections::HashSet;
 

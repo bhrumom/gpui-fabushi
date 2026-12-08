@@ -407,6 +407,7 @@ pub(crate) fn materialize_grounded_post(
         dedup_key: clean_opt(draft.dedup_key),
         dismissed: false,
         target_chat_hint: clean_opt(draft.target_chat_hint),
+        ..Default::default()
     };
     if let Some(identity) = author {
         apply_author_identity_to_post(&mut post, identity);

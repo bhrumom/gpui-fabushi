@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use fabushi_harness::feed::{FeedAuthorIdentity, FeedEvent};
+use fabushi_harness::feed::{FeedAuthorIdentity, FeedAuthorKind, FeedEvent};
 use gpui::{
     AnyElement, App, AppContext, AsyncApp, Context, Entity, InteractiveElement, IntoElement,
     ParentElement, Styled, WeakEntity, div, px,
@@ -20,8 +20,9 @@ use crate::views::app_shell::provider_reauth::open_external_url_in_system_browse
 use crate::views::apple_sidebar::AppleSidebarSection;
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::community::{
-    ActiveCommunityInput, CommunityWorkspace, CommunityWorkspaceAction, EditorialBotProfile,
-    EditorialFeedDisplayMode,
+    ActiveCommunityInput, CommunityRoute, CommunityWorkspace, CommunityWorkspaceAction,
+    EditorialBotProfile, EditorialFeedDisplayMode, MomentsEntryContext, MomentsIdentityOption,
+    MomentsSubView,
 };
 use crate::views::content_hub::{ContentHubInputTarget, MarketplaceNavTab};
 use crate::views::nav_rail::NavDestination;
@@ -230,7 +231,8 @@ impl AppShell {
         .detach();
     }
 
-    /// Renders the minimalist Editorial Feed (`动态`) docked inside the Messages right sidebar (`image_3.png`).
+    /// Renders the WeChat-Moments-style `动态` pane docked inside the Messages right sidebar,
+    /// binding immediately to the active Bot chat's avatar & identity (or Global mode for non-bot chats).
     pub fn render_docked_feed_side_pane(
         &mut self,
         pal: &TdesktopThemePalette,
@@ -238,17 +240,32 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cw = self.ensure_community_workspace_background(cx);
+        let active_cid = self
+            .bot_fusion
+            .active_side_panel_chat_id
+            .or_else(|| self.stage.read(cx).active_chat_id)
+            .or_else(|| self.sidebar.read(cx).active_chat_id);
+        let (human, identities) = self.build_moments_identity_catalog(cx);
+        let (entry_ctx, bound_bot) = match active_cid {
+            Some(cid) => self.resolve_moments_context_for_chat(cid, cx),
+            None => (MomentsEntryContext::Global, None),
+        };
         let needs_sync = {
             let r = cw.read(cx);
             r.state.editorial.display_mode != EditorialFeedDisplayMode::DockedSidebar
                 || r.palette != *pal
                 || r.language_id != lang
+                || r.state.moments.entry_context != entry_ctx
+                || r.state.moments.bound_bot_identity != bound_bot
+                || r.state.moments.human_identity.as_ref() != Some(&human)
+                || r.state.moments.identities != identities
         };
         if needs_sync {
             let lang_owned = lang.to_string();
             cw.update(cx, |w, wcx| {
                 w.set_editorial_display_mode(EditorialFeedDisplayMode::DockedSidebar, wcx);
                 w.sync_theme_and_locale(*pal, lang_owned, wcx);
+                w.sync_moments_identities_and_context(human, identities, entry_ctx, bound_bot, wcx);
             });
         }
         div()
@@ -263,7 +280,398 @@ impl AppShell {
             .into_any_element()
     }
 
-    /// Opens or focuses the standalone Editorial Feed (`动态`, `image.png`) / Community main-pane panel.
+    /// Opens Global Moments (`动态`) from left-sidebar `动态` row / `+` button or far-left rail,
+    /// defaulting to the current human user with the `切换身份 ▾` switcher across self and all Bots.
+    pub fn open_global_moments_workspace(
+        &mut self,
+        open_composer: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<CommunityWorkspace> {
+        let cw = self.open_community_workspace(cx);
+        let (human, identities) = self.build_moments_identity_catalog(cx);
+        cw.update(cx, |w, wcx| {
+            w.sync_moments_identities_and_context(
+                human,
+                identities,
+                MomentsEntryContext::Global,
+                None,
+                wcx,
+            );
+            w.open_global_moments_view(open_composer, wcx);
+        });
+        cw
+    }
+
+    /// Builds the live Moments identity catalog `[current human user, ...all Bots]` with exact
+    /// sidebar-matching avatars (`render_canonical_bot_avatar` specs & cached user avatar photo).
+    pub fn build_moments_identity_catalog(
+        &self,
+        cx: &App,
+    ) -> (MomentsIdentityOption, Vec<MomentsIdentityOption>) {
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let uid = self.session_sync.user_id.unwrap_or(0);
+        let display_name = self
+            .client
+            .local_store
+            .get_cached_user_display_name()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let acc = self.nav_rail.read(cx).account_name.clone();
+                (!acc.trim().is_empty()).then_some(acc)
+            })
+            .or_else(|| {
+                self.session_sync
+                    .username
+                    .clone()
+                    .filter(|u| !u.trim().is_empty())
+            })
+            .unwrap_or_else(|| {
+                if is_zh {
+                    "我".to_string()
+                } else {
+                    "Me".to_string()
+                }
+            });
+        let human_avatar_url = self
+            .session_sync
+            .my_avatar_media_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|fid| {
+                crate::views::stage::rich_meta::lookup_local_media_path(fid)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| self.client.http_client.media_stream_url(fid))
+            });
+
+        let human = MomentsIdentityOption {
+            actor_id: format!("user:{uid}"),
+            actor_kind: FeedAuthorKind::Human,
+            display_name,
+            bio: String::new(),
+            bot_id: None,
+            chat_id: None,
+            avatar_seed: format!("user:{uid}"),
+            avatar_shape: None,
+            avatar_color: Some("#3B82F6".to_string()),
+            avatar_url: human_avatar_url,
+        };
+
+        let sb = self.sidebar.read(cx);
+        let mut identities = vec![human.clone()];
+        let mut seen_bot_ids: HashSet<i64> = HashSet::new();
+
+        for fb in &self.miniapps.fabushi_bots {
+            if fb.bot_user_id <= 0 || !seen_bot_ids.insert(fb.bot_user_id) {
+                continue;
+            }
+            let chat_id = fb
+                .companion_chat_id
+                .filter(|&c| c > 0)
+                .map(|c| c as u64)
+                .or_else(|| {
+                    self.session_sync
+                        .chat_peer_user_ids
+                        .iter()
+                        .find(|(_, pid)| **pid == fb.bot_user_id as u64)
+                        .map(|(&cid, _)| cid)
+                });
+            let (seed, shape, color) = self
+                .resolve_bot_avatar_spec(
+                    chat_id.unwrap_or(fb.bot_user_id as u64),
+                    Some(fb.bot_user_id as u64),
+                    &sb,
+                )
+                .unwrap_or_else(|| {
+                    let s = if !fb.agent_id.trim().is_empty() {
+                        fb.agent_id.clone()
+                    } else {
+                        format!("bot-{}", fb.bot_user_id)
+                    };
+                    (s, fb.avatar_shape.clone(), fb.avatar_color.clone())
+                });
+            let dname = if !fb.display_name.trim().is_empty() {
+                fb.display_name.clone()
+            } else if !fb.username.trim().is_empty() {
+                fb.username.clone()
+            } else {
+                format!("Bot {}", fb.bot_user_id)
+            };
+            let bio = if !fb.title.trim().is_empty() {
+                fb.title.clone()
+            } else {
+                fb.description.clone()
+            };
+            identities.push(MomentsIdentityOption {
+                actor_id: format!("bot:{}", fb.bot_user_id),
+                actor_kind: FeedAuthorKind::Bot,
+                display_name: dname,
+                bio,
+                bot_id: Some(fb.bot_user_id),
+                chat_id,
+                avatar_seed: seed,
+                avatar_shape: (!shape.trim().is_empty()).then_some(shape),
+                avatar_color: (!color.trim().is_empty()).then_some(color),
+                avatar_url: None,
+            });
+        }
+
+        for mb in &self.miniapps.my_bots {
+            if mb.bot_user_id <= 0 || !seen_bot_ids.insert(mb.bot_user_id) {
+                continue;
+            }
+            let chat_id = self
+                .session_sync
+                .chat_peer_user_ids
+                .iter()
+                .find(|(_, pid)| **pid == mb.bot_user_id as u64)
+                .map(|(&cid, _)| cid);
+            let (seed, shape, color) = self
+                .resolve_bot_avatar_spec(
+                    chat_id.unwrap_or(mb.bot_user_id as u64),
+                    Some(mb.bot_user_id as u64),
+                    &sb,
+                )
+                .unwrap_or_else(|| {
+                    (
+                        format!("bot-{}", mb.bot_user_id),
+                        mb.avatar_shape.clone(),
+                        mb.avatar_color.clone(),
+                    )
+                });
+            let dname = if !mb.display_name.trim().is_empty() {
+                mb.display_name.clone()
+            } else if !mb.username.trim().is_empty() {
+                mb.username.clone()
+            } else {
+                format!("Bot {}", mb.bot_user_id)
+            };
+            let bio = if !mb.description.trim().is_empty() {
+                mb.description.clone()
+            } else {
+                mb.about.clone()
+            };
+            identities.push(MomentsIdentityOption {
+                actor_id: format!("bot:{}", mb.bot_user_id),
+                actor_kind: FeedAuthorKind::Bot,
+                display_name: dname,
+                bio,
+                bot_id: Some(mb.bot_user_id),
+                chat_id,
+                avatar_seed: seed,
+                avatar_shape: (!shape.trim().is_empty()).then_some(shape),
+                avatar_color: (!color.trim().is_empty()).then_some(color),
+                avatar_url: None,
+            });
+        }
+
+        for d in &sb.dialogs {
+            let is_group_or_channel = sb.group_chat_ids.contains(&d.id)
+                || sb.channel_chat_ids.contains(&d.id)
+                || self
+                    .session_sync
+                    .rich_chats_by_id
+                    .get(&d.id)
+                    .is_some_and(|rc| rc.is_group || rc.is_channel);
+            if is_group_or_channel || !self.is_chat_bot(d.id, cx) {
+                continue;
+            }
+            let bot_uid = self
+                .session_sync
+                .rich_chats_by_id
+                .get(&d.id)
+                .and_then(|rc| rc.peer_user_id)
+                .or_else(|| self.session_sync.chat_peer_user_ids.get(&d.id).copied())
+                .unwrap_or(d.id) as i64;
+            if bot_uid <= 0 || !seen_bot_ids.insert(bot_uid) {
+                continue;
+            }
+            let (seed, shape, color) = self
+                .resolve_bot_avatar_spec(d.id, Some(bot_uid as u64), &sb)
+                .unwrap_or_else(|| (format!("bot-{bot_uid}"), String::new(), String::new()));
+            identities.push(MomentsIdentityOption {
+                actor_id: format!("bot:{bot_uid}"),
+                actor_kind: FeedAuthorKind::Bot,
+                display_name: d.peer_name.clone(),
+                bio: String::new(),
+                bot_id: Some(bot_uid),
+                chat_id: Some(d.id),
+                avatar_seed: seed,
+                avatar_shape: (!shape.trim().is_empty()).then_some(shape),
+                avatar_color: (!color.trim().is_empty()).then_some(color),
+                avatar_url: None,
+            });
+        }
+
+        (human, identities)
+    }
+
+    /// Resolves whether a chat ID is a 1:1 Bot chat (returning `MomentsEntryContext::Bot` and
+    /// that bot's exact avatar/identity) or a non-bot chat (`MomentsEntryContext::Global`).
+    pub fn resolve_moments_context_for_chat(
+        &self,
+        chat_id: u64,
+        cx: &App,
+    ) -> (MomentsEntryContext, Option<MomentsIdentityOption>) {
+        let sb = self.sidebar.read(cx);
+        let is_group_or_channel = sb.group_chat_ids.contains(&chat_id)
+            || sb.channel_chat_ids.contains(&chat_id)
+            || self
+                .session_sync
+                .rich_chats_by_id
+                .get(&chat_id)
+                .is_some_and(|rc| rc.is_group || rc.is_channel);
+        if is_group_or_channel || !self.is_chat_bot(chat_id, cx) {
+            return (MomentsEntryContext::Global, None);
+        }
+
+        let fb_match = self.miniapps.fabushi_bots.iter().find(|fb| {
+            fb.companion_chat_id == Some(chat_id as i64)
+                || (fb.bot_user_id > 0 && fb.bot_user_id as u64 == chat_id)
+                || self
+                    .session_sync
+                    .chat_peer_user_ids
+                    .get(&chat_id)
+                    .is_some_and(|&pid| pid > 0 && fb.bot_user_id == pid as i64)
+                || self
+                    .session_sync
+                    .rich_chats_by_id
+                    .get(&chat_id)
+                    .and_then(|rc| rc.peer_user_id)
+                    .is_some_and(|pid| pid > 0 && fb.bot_user_id == pid as i64)
+        });
+
+        let bot_user_id = fb_match
+            .map(|fb| fb.bot_user_id)
+            .or_else(|| {
+                self.session_sync
+                    .rich_chats_by_id
+                    .get(&chat_id)
+                    .and_then(|rc| rc.peer_user_id)
+                    .filter(|&u| u > 0)
+                    .map(|u| u as i64)
+            })
+            .or_else(|| {
+                self.session_sync
+                    .chat_peer_user_ids
+                    .get(&chat_id)
+                    .copied()
+                    .filter(|&u| u > 0)
+                    .map(|u| u as i64)
+            })
+            .unwrap_or(chat_id as i64);
+
+        let mb_match = self
+            .miniapps
+            .my_bots
+            .iter()
+            .find(|mb| mb.bot_user_id == bot_user_id);
+
+        let (seed, shape, color) = self
+            .resolve_bot_avatar_spec(
+                chat_id,
+                (bot_user_id > 0).then_some(bot_user_id as u64),
+                &sb,
+            )
+            .unwrap_or_else(|| {
+                if let Some(fb) = fb_match {
+                    let s = if !fb.agent_id.trim().is_empty() {
+                        fb.agent_id.clone()
+                    } else {
+                        format!("bot-{bot_user_id}")
+                    };
+                    (s, fb.avatar_shape.clone(), fb.avatar_color.clone())
+                } else if let Some(mb) = mb_match {
+                    (
+                        format!("bot-{bot_user_id}"),
+                        mb.avatar_shape.clone(),
+                        mb.avatar_color.clone(),
+                    )
+                } else {
+                    (format!("bot-{bot_user_id}"), String::new(), String::new())
+                }
+            });
+
+        let display_name = fb_match
+            .map(|fb| fb.display_name.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                mb_match
+                    .map(|mb| mb.display_name.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                sb.dialogs
+                    .iter()
+                    .find(|d| d.id == chat_id)
+                    .map(|d| d.peer_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| format!("Bot {bot_user_id}"));
+
+        let bio = fb_match
+            .map(|fb| {
+                if !fb.title.trim().is_empty() {
+                    fb.title.clone()
+                } else {
+                    fb.description.clone()
+                }
+            })
+            .or_else(|| {
+                mb_match.map(|mb| {
+                    if !mb.description.trim().is_empty() {
+                        mb.description.clone()
+                    } else {
+                        mb.about.clone()
+                    }
+                })
+            })
+            .unwrap_or_default();
+
+        let bot_identity = MomentsIdentityOption {
+            actor_id: format!("bot:{bot_user_id}"),
+            actor_kind: FeedAuthorKind::Bot,
+            display_name,
+            bio,
+            bot_id: Some(bot_user_id),
+            chat_id: Some(chat_id),
+            avatar_seed: seed,
+            avatar_shape: (!shape.trim().is_empty()).then_some(shape),
+            avatar_color: (!color.trim().is_empty()).then_some(color),
+            avatar_url: None,
+        };
+        (
+            MomentsEntryContext::Bot {
+                chat_id,
+                bot_user_id,
+            },
+            Some(bot_identity),
+        )
+    }
+
+    /// Synchronizes `CommunityWorkspace` Moments context to the specified chat (called whenever
+    /// switching chats in the sidebar or opening the right-sidebar `动态` tab).
+    pub fn sync_moments_context_for_active_chat(
+        &mut self,
+        chat_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cw) = self.community_workspace.clone() else {
+            return;
+        };
+        let (human, identities) = self.build_moments_identity_catalog(cx);
+        let (entry_ctx, bound_bot) = match chat_id {
+            Some(cid) => self.resolve_moments_context_for_chat(cid, cx),
+            None => (MomentsEntryContext::Global, None),
+        };
+        cw.update(cx, |w, wcx| {
+            w.sync_moments_identities_and_context(human, identities, entry_ctx, bound_bot, wcx);
+        });
+    }
+
+    /// Opens or focuses the standalone Global Moments (`动态`) / Community main-pane panel.
     pub fn open_community_workspace(
         &mut self,
         cx: &mut Context<Self>,
@@ -330,11 +738,26 @@ impl AppShell {
 
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
+        let (human, identities) = self.build_moments_identity_catalog(cx);
         let cw = self.ensure_community_workspace_background(cx);
         cw.update(cx, |w, wcx| {
             w.set_editorial_display_mode(EditorialFeedDisplayMode::Standalone, wcx);
             w.sync_theme_and_locale(pal, lang, wcx);
+            w.state.editorial.legacy_community_mode = false;
+            w.state.route = CommunityRoute::Feed;
+            w.state.moments.sub_view = MomentsSubView::Feed;
+            w.state.moments.expanded_album_post_id = None;
+            w.state.moments.editing_bio = false;
+            w.state.moments.close_transient_popovers();
+            w.sync_moments_identities_and_context(
+                human,
+                identities,
+                MomentsEntryContext::Global,
+                None,
+                wcx,
+            );
             w.refresh_editorial_feed(wcx);
+            w.sync_moments_from_server(wcx);
         });
 
         self.sync_community_identities(cx);
@@ -715,8 +1138,29 @@ impl AppShell {
             return;
         };
         let owned_actor_ids = self.collect_shell_owned_community_actor_ids();
-        cw.update(cx, |w, _| {
+        let (moments_human, moments_identities) = self.build_moments_identity_catalog(cx);
+        let (entry_ctx, bound_bot) = if self.active_panel == ActiveWorkspacePanel::Community {
+            (MomentsEntryContext::Global, None)
+        } else {
+            let active_cid = self
+                .bot_fusion
+                .active_side_panel_chat_id
+                .or_else(|| self.stage.read(cx).active_chat_id)
+                .or_else(|| self.sidebar.read(cx).active_chat_id);
+            match active_cid {
+                Some(cid) => self.resolve_moments_context_for_chat(cid, cx),
+                None => (MomentsEntryContext::Global, None),
+            }
+        };
+        cw.update(cx, |w, wcx| {
             w.set_known_owned_actor_ids(owned_actor_ids);
+            w.sync_moments_identities_and_context(
+                moments_human,
+                moments_identities,
+                entry_ctx,
+                bound_bot,
+                wcx,
+            );
         });
         let Some((human, bots)) = self.build_community_identity_sync_inputs(cx) else {
             return;
@@ -852,7 +1296,12 @@ impl AppShell {
                     return;
                 }
                 let raw_lower = raw.to_ascii_lowercase();
-                let resolved_url = if raw_lower.starts_with("http://")
+                let resolved_url = if let Some(cached) =
+                    crate::views::community::moments_sync::extract_moment_media_file_id(raw)
+                        .and_then(|fid| crate::views::stage::rich_meta::lookup_local_media_path(&fid))
+                {
+                    cached.to_string_lossy().to_string()
+                } else if raw_lower.starts_with("http://")
                     || raw_lower.starts_with("https://")
                     || raw_lower.starts_with("file://")
                     || Path::new(raw).exists()
@@ -1199,6 +1648,81 @@ impl AppShell {
             CommunityWorkspaceAction::OpenProviderSettings => {
                 self.open_ai_providers_settings(cx);
             }
+            CommunityWorkspaceAction::AskBotPublishMoment {
+                bot_user_id,
+                chat_id,
+                bot_name,
+            } => {
+                let target_cid = chat_id
+                    .filter(|&c| c > 0)
+                    .or_else(|| {
+                        self.miniapps
+                            .fabushi_bots
+                            .iter()
+                            .find(|b| b.bot_user_id == bot_user_id)
+                            .and_then(|b| b.companion_chat_id)
+                            .filter(|&c| c > 0)
+                            .map(|c| c as u64)
+                    })
+                    .or_else(|| {
+                        let uid = bot_user_id.max(0) as u64;
+                        self.session_sync
+                            .chat_peer_user_ids
+                            .iter()
+                            .find(|(_, pid)| **pid == uid)
+                            .map(|(&cid, _)| cid)
+                    })
+                    .or_else(|| {
+                        let uid = bot_user_id.max(0) as u64;
+                        self.session_sync
+                            .rich_chats_by_id
+                            .iter()
+                            .find(|(_, rc)| !rc.is_group && !rc.is_channel && rc.peer_user_id == Some(uid))
+                            .map(|(&cid, _)| cid)
+                    })
+                    .or_else(|| {
+                        self.resolve_primary_fabushi_bot_chat_target(
+                            (bot_user_id > 0).then_some(bot_user_id),
+                            cx,
+                        )
+                        .map(|(c, _, _)| c)
+                    });
+
+                self.leave_community_panel_if_active(cx);
+                let prompt = if lang.starts_with("zh") {
+                    "请总结你最近帮我完成的重要工作、解决的关键问题或踩坑经验，提炼成一条简洁真实、有干货的朋友圈动态，并立即调用 fabushi_moment_publish 工具发布到动态中。".to_string()
+                } else {
+                    "Please summarize your recent substantive work, key bugs solved, or reusable lessons learned into a concise, authentic Moment post and immediately call fabushi_moment_publish to publish it.".to_string()
+                };
+
+                if let Some(cid) = target_cid {
+                    let title_hint = (!bot_name.trim().is_empty()).then_some(bot_name);
+                    if self.active_panel != ActiveWorkspacePanel::Chats
+                        || self.stage.read(cx).active_chat_id != Some(cid)
+                    {
+                        self.open_or_select_chat(cid, title_hint, true, cx);
+                    }
+                    self.sync_apple_sidebar_to_active_panel(cx);
+                    self.open_unified_side_panel_pane(SidePanelPaneKind::Feed, cx);
+                    self.sync_moments_context_for_active_chat(Some(cid), cx);
+                    if let Some(cw) = self.community_workspace.clone() {
+                        cw.update(cx, |w, wcx| w.blur_active_input(wcx));
+                        self.community_ime_preedit_input_gen = None;
+                    }
+                    self.send_rich_text_options(prompt, false, None, cx);
+                } else {
+                    self.show_non_chat_toast(
+                        tr_str(
+                            lang,
+                            "未找到该 Bot 的对话窗口，请先打开与该 Bot 的会话",
+                            "Could not find a chat for this Bot; open its chat first",
+                        ),
+                        2800,
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -1483,7 +2007,7 @@ impl AppShell {
     }
 
     /// Switches to `ActiveWorkspacePanel::Chats`, ensures a target chat is selected, and opens
-    /// `动态` (`SidePanelPaneKind::Feed`) docked inside the Messages right sidebar (`image_3.png`).
+    /// `动态` (`SidePanelPaneKind::Feed`) docked inside the Messages right sidebar.
     pub fn dock_feed_into_messages(
         &mut self,
         prefer_primary_bot: bool,
@@ -1556,6 +2080,7 @@ impl AppShell {
             w.set_editorial_display_mode(EditorialFeedDisplayMode::DockedSidebar, wcx);
         });
         self.open_unified_side_panel_pane(SidePanelPaneKind::Feed, cx);
+        self.sync_moments_context_for_active_chat(resolved_cid, cx);
         resolved_cid
     }
 

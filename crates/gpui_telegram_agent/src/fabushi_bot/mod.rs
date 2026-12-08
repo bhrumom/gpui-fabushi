@@ -51,7 +51,8 @@ use mahayana_host_runtime::agents::agent_messaging::{
     build_mentioned_agents_context, render_agent_directory_system_prompt,
 };
 use mahayana_host_runtime::agents::agent_profile::{
-    SandAgentProfile, get_sand_profile_path, read_sand_profile_file, write_sand_profile_file,
+    SandAgentProfile, get_sand_profile_path, read_legacy_profile_avatar_field,
+    read_sand_profile_file, write_sand_profile_file,
 };
 use mahayana_host_runtime::agents::agent_roster::normalize_agent_id;
 use mahayana_host_runtime::agents::settings_file::{
@@ -454,6 +455,8 @@ pub struct FabushiBotHost {
     workflow_service: RwLock<Option<Arc<fabushi_harness::FabushiWorkflowService>>>,
     workflow_scheduler_started: std::sync::atomic::AtomicBool,
     feed_service: RwLock<Option<Arc<fabushi_harness::feed::FabushiFeedService>>>,
+    moment_published_callback:
+        RwLock<Option<Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync>>>,
     miniapp_studio_bridge: RwLock<Option<Arc<dyn MiniAppStudioHostBridge>>>,
     instances: RwLock<HashMap<i64, Arc<FabushiBotInstance>>>,
     user_bot_engines: RwLock<HashMap<(u64, i64), Arc<HermesEngine>>>,
@@ -515,6 +518,7 @@ impl FabushiBotHost {
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             feed_service: RwLock::new(None),
+            moment_published_callback: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
             instances: RwLock::new(HashMap::new()),
             user_bot_engines: RwLock::new(HashMap::new()),
@@ -568,6 +572,7 @@ impl FabushiBotHost {
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             feed_service: RwLock::new(None),
+            moment_published_callback: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
             instances: RwLock::new(HashMap::new()),
             user_bot_engines: RwLock::new(HashMap::new()),
@@ -608,6 +613,7 @@ impl FabushiBotHost {
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             feed_service: RwLock::new(None),
+            moment_published_callback: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
             instances: RwLock::new(HashMap::new()),
             user_bot_engines: RwLock::new(HashMap::new()),
@@ -766,6 +772,17 @@ impl FabushiBotHost {
         {
             engine.set_feed_service(feed);
         }
+        if engine.moment_published_callback().is_none() {
+            if let Some(cb) = self
+                .moment_published_callback
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .or_else(|| self.core_engine.moment_published_callback())
+            {
+                engine.set_moment_published_callback(Some(cb));
+            }
+        }
         if let Some(bridge) = self.miniapp_studio_bridge() {
             engine.set_miniapp_studio_bridge(bridge);
         }
@@ -825,6 +842,9 @@ impl FabushiBotHost {
             self.touch_user_bot_lru(key);
             existing.sync_providers_from(self.core_engine.providers());
             existing.share_user_providers_from(&self.core_engine);
+            if let Some(moment_id) = inst.hermes.bot_moment_identity() {
+                existing.set_bot_moment_identity(moment_id);
+            }
             return Some(existing);
         }
 
@@ -892,6 +912,9 @@ impl FabushiBotHost {
         };
         created.set_bound_agent_id(&agent_id);
         created.set_bot_author_identity(inst.author_identity());
+        if let Some(moment_id) = inst.hermes.bot_moment_identity() {
+            created.set_bot_moment_identity(moment_id);
+        }
         self.wire_host_bridges_to_engine(&created);
 
         if !profile.description.trim().is_empty() && !created.memory().has_soul() {
@@ -1386,6 +1409,61 @@ impl FabushiBotHost {
 
     pub fn feed_service(&self) -> Option<Arc<fabushi_harness::feed::FabushiFeedService>> {
         self.feed_service.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Registers an optional host callback fired whenever any managed bot engine publishes a
+    /// Fabushi Moment ("动态"), propagating immediately to the core engine and all provisioned bots.
+    pub fn set_moment_published_callback(
+        &self,
+        callback: Option<Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync>>,
+    ) {
+        if let Ok(mut guard) = self.moment_published_callback.write() {
+            *guard = callback.clone();
+        }
+        self.core_engine
+            .set_moment_published_callback(callback.clone());
+        self.for_each_non_core_engine(|engine| {
+            engine.set_moment_published_callback(callback.clone());
+        });
+    }
+
+    fn is_valid_avatar_url_ref(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || trimmed.starts_with("/api/v1/media/")
+            || lower.starts_with("data:image/")
+    }
+
+    fn sync_bot_moment_identity(instance: &FabushiBotInstance) {
+        let profile = instance.profile();
+        let settings = instance.settings();
+        let bot_user_id = settings.bot_user_id;
+        let display_name = if !profile.name.trim().is_empty() {
+            profile.name.trim().to_string()
+        } else if !settings.username.trim().is_empty() {
+            settings.username.trim().to_string()
+        } else {
+            format!("Bot {bot_user_id}")
+        };
+        let existing_avatar_url = instance
+            .hermes
+            .bot_moment_identity()
+            .filter(|id| id.bot_id == Some(bot_user_id))
+            .and_then(|id| id.avatar_url);
+        let custom_avatar_url = existing_avatar_url.or_else(|| {
+            read_legacy_profile_avatar_field(get_sand_profile_path(&instance.agent_dir))
+                .filter(|val| Self::is_valid_avatar_url_ref(val))
+        });
+
+        let mut identity = fabushi_harness::MomentActorIdentity::bot(bot_user_id, display_name);
+        identity.avatar_shape = (!profile.avatar_shape.trim().is_empty())
+            .then(|| profile.avatar_shape.trim().to_string());
+        identity.avatar_color = (!profile.avatar_color.trim().is_empty())
+            .then(|| profile.avatar_color.trim().to_string());
+        identity.avatar_url = custom_avatar_url;
+        instance.hermes.set_bot_moment_identity(identity);
     }
 
     /// Constructs a real [`fabushi_harness::feed::FeedGenerationDriver`] backed by the specified
@@ -1971,6 +2049,7 @@ impl FabushiBotHost {
             if !Arc::ptr_eq(&existing.hermes, &self.core_engine) {
                 self.wire_host_bridges_to_engine(&existing.hermes);
             }
+            Self::sync_bot_moment_identity(&existing);
             let prof_snap = existing.profile();
             self.register_in_core_registry(
                 spec.bot_user_id,
@@ -2177,6 +2256,7 @@ impl FabushiBotHost {
             profile_snapshots: Mutex::new(HashMap::new()),
             active_executions: AtomicUsize::new(0),
         });
+        Self::sync_bot_moment_identity(&instance);
 
         self.register_in_core_registry(
             spec.bot_user_id,
@@ -2296,6 +2376,7 @@ impl FabushiBotHost {
             Self::write_settings_json(get_sand_settings_path(&instance.agent_dir).as_path(), &st);
         }
 
+        Self::sync_bot_moment_identity(&instance);
         let updated_profile = instance.profile();
         self.register_in_core_registry(
             bot_user_id,
@@ -2813,5 +2894,85 @@ mod user_isolation_tests {
         let resynced = host.provision_or_sync_bot(spec).expect("resync");
         assert!(resynced.hermes().platform_im_bridge().is_some());
         assert!(resynced.hermes().computer_provider().is_some());
+    }
+}
+
+#[cfg(test)]
+mod moment_identity_tests {
+    use super::*;
+
+    #[test]
+    fn bot_moment_identity_tracks_provision_rename_profile_and_callback() {
+        let host = FabushiBotHost::new_unified_ephemeral("hermes-local-v1").expect("host");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        host.set_moment_published_callback(Some(Arc::new(move |_post| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        let inst = host
+            .provision_or_sync_bot(FabushiBotProvisionSpec {
+                bot_user_id: 777_888,
+                owner_user_id: 1,
+                username: "rust_helper_bot".to_string(),
+                display_name: "Rust Helper".to_string(),
+                description: "Systems engineering assistant".to_string(),
+                title: "Engineer".to_string(),
+                agent_id: None,
+                avatar_shape: Some("hexagon".to_string()),
+                avatar_color: Some("#2563EB".to_string()),
+                preferred_model: None,
+                thinking_level: None,
+                approval_mode: None,
+                toolset_preset: None,
+                commands: Vec::new(),
+                inline_mode_enabled: false,
+            })
+            .expect("provision bot");
+
+        let id = inst
+            .hermes()
+            .bot_moment_identity()
+            .expect("bot moment identity populated on provision");
+        assert_eq!(id.actor_id, "bot:777888");
+        assert_eq!(id.actor_kind, fabushi_harness::FeedAuthorKind::Bot);
+        assert_eq!(id.bot_id, Some(777_888));
+        assert_eq!(id.display_name, "Rust Helper");
+        assert!(id.avatar_shape.is_some());
+        assert!(id.avatar_color.is_some());
+        assert!(inst.hermes().moment_published_callback().is_some());
+
+        // Trigger inherited callback to prove propagation worked.
+        if let Some(cb) = inst.hermes().moment_published_callback() {
+            cb(fabushi_harness::FeedPost::default());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Update/rename bot profile and verify Moment identity refreshes automatically.
+        let updated = host
+            .update_bot(
+                777_888,
+                FabushiBotPatch {
+                    display_name: Some("Rust Architect".to_string()),
+                    avatar_shape: Some("diamond".to_string()),
+                    avatar_color: Some("#10B981".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("update bot");
+        let updated_id = updated
+            .hermes()
+            .bot_moment_identity()
+            .expect("updated bot moment identity");
+        assert_eq!(updated_id.actor_id, "bot:777888");
+        assert_eq!(updated_id.display_name, "Rust Architect");
+        assert_eq!(
+            updated_id.avatar_shape.as_deref(),
+            Some(updated.profile().avatar_shape.as_str())
+        );
+        assert_eq!(
+            updated_id.avatar_color.as_deref(),
+            Some(updated.profile().avatar_color.as_str())
+        );
     }
 }

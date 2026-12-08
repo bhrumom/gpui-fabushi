@@ -83,3 +83,6 @@ pub use miniapp_auth_payments_contracts::*;
 pub mod miniapp_repo_contracts;
 pub use miniapp_repo_contracts::*;
 
+pub mod fabushi_moments_contracts;
+pub use fabushi_moments_contracts::*;
+

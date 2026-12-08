@@ -3948,6 +3948,9 @@ pub(crate) struct HermesEngineInner {
     workflow_scheduler_started: AtomicBool,
     feed_service: RwLock<Option<Arc<fabushi_harness::feed::FabushiFeedService>>>,
     bot_author_identity: RwLock<Option<fabushi_harness::feed::FeedAuthorIdentity>>,
+    bot_moment_identity: RwLock<Option<fabushi_harness::MomentActorIdentity>>,
+    moment_published_callback:
+        RwLock<Option<Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync>>>,
     miniapp_studio_bridge: RwLock<Option<Arc<dyn MiniAppStudioHostBridge>>>,
     cached_progressive_catalog: RwLock<Option<CachedProgressiveToolCatalog>>,
 }
@@ -4276,6 +4279,8 @@ impl HermesEngine {
             workflow_scheduler_started: AtomicBool::new(false),
             feed_service: RwLock::new(None),
             bot_author_identity: RwLock::new(None),
+            bot_moment_identity: RwLock::new(None),
+            moment_published_callback: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
             cached_progressive_catalog: RwLock::new(None),
             config,
@@ -5260,6 +5265,42 @@ impl HermesEngine {
     pub fn bot_author_identity(&self) -> Option<fabushi_harness::feed::FeedAuthorIdentity> {
         self.inner
             .bot_author_identity
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Sets the host-verified Bot identity used for Fabushi Moments ("动态") attribution.
+    pub fn set_bot_moment_identity(&self, identity: fabushi_harness::MomentActorIdentity) {
+        if let Ok(mut guard) = self.inner.bot_moment_identity.write() {
+            *guard = Some(identity);
+        }
+    }
+
+    pub fn bot_moment_identity(&self) -> Option<fabushi_harness::MomentActorIdentity> {
+        self.inner
+            .bot_moment_identity
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Registers an optional host callback fired whenever a Moment post is published during
+    /// a turn or via post-turn autonomous reflection (for immediate server sync).
+    pub fn set_moment_published_callback(
+        &self,
+        callback: Option<std::sync::Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync>>,
+    ) {
+        if let Ok(mut guard) = self.inner.moment_published_callback.write() {
+            *guard = callback;
+        }
+    }
+
+    pub fn moment_published_callback(
+        &self,
+    ) -> Option<std::sync::Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync>> {
+        self.inner
+            .moment_published_callback
             .read()
             .ok()
             .and_then(|g| g.clone())
@@ -6260,6 +6301,23 @@ impl HermesEngine {
         ctx.platform_im_bridge = self.platform_im_bridge();
         ctx.feed_service = self.feed_service();
         ctx.feed_author_identity = self.bot_author_identity();
+        if let Some(identity) = self.bot_moment_identity() {
+            let identity_matches_bot = ctx.bot_id.is_none()
+                || identity.bot_id.is_none()
+                || identity.bot_id == ctx.bot_id;
+            if identity_matches_bot {
+                if ctx.bot_id.is_none() {
+                    ctx.bot_id = identity.bot_id;
+                }
+                if !identity.display_name.trim().is_empty() {
+                    ctx.bot_name = Some(identity.display_name);
+                }
+                ctx.bot_avatar_shape = identity.avatar_shape;
+                ctx.bot_avatar_color = identity.avatar_color;
+                ctx.bot_avatar_url = identity.avatar_url;
+            }
+        }
+        ctx.moment_published_callback = self.moment_published_callback();
         ctx.group_workspace_bridge = self.group_workspace_bridge();
         ctx.permission_dock = self.permission_dock();
         ctx.bound_agent_id = self.bound_agent_id();
@@ -6299,6 +6357,21 @@ impl HermesEngine {
             }
         }
         ctx.active_model = active_model;
+        if ctx
+            .bot_name
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            if let Some(name) = req
+                .bot_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ctx.bot_name = Some(name.to_string());
+            }
+        }
         if let Some(ref binding) = req.browser_subagent_runtime {
             ctx.workspace_root = binding.sandbox.references_dir();
             ctx.browser_subagent_manager = None;
@@ -7767,6 +7840,12 @@ impl HermesEngine {
         let mut total_usage = TokenUsage::default();
         let mut collected_buttons: Vec<Vec<InlineActionButton>> = Vec::new();
         let mut tool_calls_count = 0usize;
+        let mut published_moment_in_turn = false;
+        let mut had_tool_error = false;
+        let mut reflection_tool_signals: Vec<crate::moments_reflection::TurnToolSignal> =
+            Vec::new();
+        let mut turn_suspended = false;
+        let mut grace_synthesis_failed = false;
         let mut final_response_text = String::new();
         let mut combined_reasoning: Option<String> = None;
         let mut iterations_executed = 0usize;
@@ -8529,6 +8608,32 @@ impl HermesEngine {
 
                 for (idx, start_args_val, result, canonical_args) in executed_slice {
                     let tc = &normalized_calls[idx];
+                    let invoked_moment_publish = tc.name == "fabushi_moment_publish"
+                        || (tc.name == fabushi_harness::tools::catalog::META_TOOL_CALL
+                            && start_args_val
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|n| n.trim() == "fabushi_moment_publish"));
+                    if invoked_moment_publish && result.success {
+                        published_moment_in_turn = true;
+                    }
+                    if !result.success {
+                        had_tool_error = true;
+                    }
+                    if reflection_tool_signals.len() < 12 {
+                        let detail_src = if result.success {
+                            result.output.as_str()
+                        } else {
+                            result.error.as_deref().unwrap_or(result.output.as_str())
+                        };
+                        reflection_tool_signals.push(
+                            crate::moments_reflection::TurnToolSignal::from_raw(
+                                &tc.name,
+                                result.success,
+                                detail_src,
+                            ),
+                        );
+                    }
                     if continuation::tool_yielded_to_user(
                         &tc.name,
                         result.success,
@@ -8845,6 +8950,7 @@ impl HermesEngine {
             }
 
             if let Some(spec) = suspended_spec {
+                turn_suspended = true;
                 final_response_text = spec.user_message.clone();
                 let _ = self.inner.store.append_message(AppendMessageRequest {
                     id: None,
@@ -9218,6 +9324,7 @@ impl HermesEngine {
                         });
                     }
                     Err(err) => {
+                        grace_synthesis_failed = true;
                         final_response_text = format!(
                             "Completed {tool_calls_count} tool call(s); grace synthesis encountered an upstream error: {err}"
                         );
@@ -9241,7 +9348,7 @@ impl HermesEngine {
         let done_ev = HermesEvent::Done {
             session_id: session_id.to_string(),
             turn_id: turn_id.to_string(),
-            response_text: final_response_text,
+            response_text: final_response_text.clone(),
             reasoning: combined_reasoning,
             iterations: iterations_executed,
             tool_calls_count,
@@ -9250,6 +9357,42 @@ impl HermesEngine {
         };
         recorded.push(done_ev.clone());
         let _ = tx.send(done_ev).await;
+
+        let turn_succeeded = !cancel_flag.load(Ordering::SeqCst)
+            && !turn_suspended
+            && !turn_awaits_user
+            && !grace_synthesis_failed;
+        if turn_succeeded && !published_moment_in_turn && tool_ctx.caller_depth == 0 {
+            if let Some(feed_service) = tool_ctx.feed_service.clone() {
+                let author = crate::feed_tools::resolve_trusted_moment_actor(&tool_ctx);
+                let telemetry = crate::moments_reflection::CompletedTurnTelemetry {
+                    session_id: session_id.to_string(),
+                    caller_depth: tool_ctx.caller_depth,
+                    turn_succeeded,
+                    published_moment_in_turn,
+                    tool_calls_count,
+                    had_tool_error,
+                    user_prompt: req.prompt.clone(),
+                    response_text: final_response_text,
+                    tool_signals: reflection_tool_signals,
+                    preferred_model: Some(effective_display_model),
+                    author,
+                };
+                if crate::moments_reflection::check_turn_eligibility(&telemetry).is_ok() {
+                    let providers_for_reflection = turn_providers.clone();
+                    let on_published = tool_ctx.moment_published_callback.clone();
+                    tokio::spawn(async move {
+                        let _ = crate::moments_reflection::maybe_reflect_and_publish_moment(
+                            feed_service,
+                            providers_for_reflection,
+                            telemetry,
+                            on_published,
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
     }
 
     pub fn assemble_prompt_for_session(

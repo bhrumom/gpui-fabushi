@@ -7074,6 +7074,7 @@ impl AppShell {
         self.sync_unified_side_panel_flags(cx);
         self.sync_floating_counts_to_sidebar(cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
+        self.sync_moments_context_for_active_chat(Some(chat_id), cx);
     }
 
     /// Ensures `bot_fusion.active_side_panel_chat_id` is bound to the currently active chat.
@@ -8558,7 +8559,14 @@ impl AppShell {
                 {
                     self.bot_fusion.side_panel.state.width_px = FEED_SIDE_PANEL_DEFAULT;
                 }
-                let _ = self.ensure_community_workspace_background(cx);
+                let cw = self.ensure_community_workspace_background(cx);
+                let active_cid = self
+                    .bot_fusion
+                    .active_side_panel_chat_id
+                    .or_else(|| self.stage.read(cx).active_chat_id)
+                    .or_else(|| self.sidebar.read(cx).active_chat_id);
+                self.sync_moments_context_for_active_chat(active_cid, cx);
+                cw.update(cx, |w, wcx| w.sync_moments_from_server(wcx));
             } else if self.bot_fusion.side_panel.split_bottom_pane != Some(SidePanelPaneKind::Feed)
             {
                 if let Some(cw) = self.community_workspace.clone() {

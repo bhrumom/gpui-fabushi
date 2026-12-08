@@ -1,19 +1,26 @@
 //! Unified local autonomous Proactive Intelligence Feed ("动态") engine inside `fabushi_harness`.
 //!
 //! Coordinates:
-//! - Versioned SQLite v4 -> v6 -> v7 persistence ([`store::FeedStore`]) inside [`crate::storage::FabushiStateDb`].
+//! - Versioned SQLite v4 -> v6 -> v7 -> v8 persistence ([`store::FeedStore`]) inside [`crate::storage::FabushiStateDb`].
 //! - Rich structured attachment cards (`Deadline`, `Status`, `Checklist`), semantic signal kinds,
 //!   contextual vector icon keys, and validated `https://` + `fabushi://` link allowlists ([`cards`]).
+//! - Social Moments timeline, multi-actor likes, inline comments, profiles, and remote sync ([`moments_types`], [`moments_tools`]).
 //! - Deterministic operational signal surfacing & dedup-key upserts ([`signals`]).
 //! - Clean taste hygiene filtering casual chat filler & self-healing legacy profiles ([`taste`]).
 //! - Muse-grade prompt assembly + deterministic anti-platitude & evidence quality gate ([`prompt`], [`quality`]).
 //! - Two-bucket severity/deadline/usefulness ranking excluding dismissed items ([`ranking`]).
 //! - Adaptive local morning/evening scheduling on [`crate::scheduler::FabushiScheduler`] ([`scheduler`]).
-//! - 8 progressive `fabushi_feed_*` agent tools ([`tools`]).
+//! - 8 progressive `fabushi_feed_*` editorial tools ([`tools`]) + 4 `fabushi_moment_*` social tools ([`moments_tools`]).
 
 pub mod author;
 pub mod cards;
 pub mod generator;
+pub mod moments_schema;
+mod moments_service;
+mod moments_store;
+mod moments_store_sync;
+pub mod moments_tools;
+pub mod moments_types;
 pub mod parser;
 mod pipeline;
 pub mod prompt;
@@ -54,6 +61,16 @@ pub use parser::{GeneratedPostDraft, parse_llm_post_payload};
 pub use quality::{
     QualityContext, QualityVerdict, evaluate_draft_quality, normalize_and_enrich_post,
 };
+pub use moments_tools::{
+    MOMENT_TOOL_NAMES, MomentToolSpec, execute_moment_tool, is_moment_tool, moment_tool_specs,
+    register_moment_tools_into_catalog,
+};
+pub use moments_types::{
+    AddMomentCommentInput, BOT_AUTONOMOUS_DEDUP_WINDOW_MS, DEFAULT_COVER_PRESET, FeedAuthorKind,
+    FeedMomentComment, FeedMomentLike, FeedMomentMedia, FeedMomentProfile, FeedPostOrigin,
+    MAX_MOMENT_BODY_CHARS, MAX_MOMENT_COMMENT_CHARS, MAX_MOMENT_MEDIA_ITEMS, MAX_MOMENT_TAGS,
+    MAX_MOMENT_TITLE_CHARS, MomentActorIdentity, MomentsListFilter, PublishMomentInput,
+};
 pub use ranking::{compute_usefulness_score, is_in_recent_bucket, rank_posts};
 pub use scheduler::{
     EditorialWindow, FeedSchedulerJobExecutor, PlannedEditorialSlot, compute_next_local_slot,
@@ -71,7 +88,8 @@ pub use taste::{
 };
 pub use tools::{
     FEED_TOOL_NAMES, FeedToolSpec, execute_feed_tool, execute_feed_tool_with_author,
-    fabushi_feed_tool_specs, is_feed_tool, register_feed_tools_into_catalog,
+    fabushi_feed_tool_specs, is_feed_tool, register_feed_and_moment_tools_into_catalog,
+    register_feed_tools_into_catalog,
 };
 pub use types::{
     CreateFeedPostInput, DEFAULT_FEED_BRIEF, FEED_SCHEDULER_JOB_ID, FeedActionKind,
@@ -460,6 +478,13 @@ impl FabushiFeedService {
         scheduler::record_run_skipped(self, trigger, reason, now_ms);
     }
 
+    pub(crate) fn emit_posts_changed(&self, reason: &str, post_id: Option<String>) {
+        let _ = self.events_tx.send(FeedEvent::PostsChanged {
+            reason: reason.to_string(),
+            post_id,
+        });
+    }
+
     fn record_generation_failure(
         &self,
         trigger: FeedTriggerKind,
@@ -482,3 +507,5 @@ mod quality_tests;
 mod tests;
 #[cfg(test)]
 mod tests_author;
+#[cfg(test)]
+mod moments_tests;

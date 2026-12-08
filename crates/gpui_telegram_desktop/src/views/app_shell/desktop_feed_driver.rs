@@ -406,6 +406,7 @@ pub(crate) fn feed_post_from_dto(dto: FabushiFeedPostDto) -> FeedPost {
         created_at_ms: dto.created_at_ms,
         updated_at_ms: dto.updated_at_ms,
         deleted_at_ms: None,
+        ..Default::default()
     }
 }
 

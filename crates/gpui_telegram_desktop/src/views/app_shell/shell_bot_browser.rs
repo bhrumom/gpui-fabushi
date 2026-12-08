@@ -2276,9 +2276,63 @@ impl AppShell {
         *self.bot_browser.shared_local_fabushi.write() = Some(Arc::clone(&host));
         self.sync_browser_subagent_preferences_to_host(&host);
         let feed_service = Arc::clone(self.ensure_fabushi_harness().feed_service());
-        host.attach_feed_service(feed_service);
+        host.attach_feed_service(Arc::clone(&feed_service));
+        let moment_cb = self.build_bot_moment_published_callback(Arc::clone(&feed_service));
+        host.set_moment_published_callback(Some(moment_cb));
         self.bot_browser.local_fabushi = Some(host);
         self.sync_local_fabushi_provider_preferences();
+    }
+
+    /// Builds a host callback that mirrors autonomous/tool-published bot Moments to
+    /// `/api/v1/fabushi/moments` idempotently using the local post ID and reconciles the response.
+    pub(crate) fn build_bot_moment_published_callback(
+        &self,
+        feed_service: Arc<fabushi_harness::feed::FabushiFeedService>,
+    ) -> Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync> {
+        let client = Arc::clone(&self.client);
+        let rt_handle = self.client.community().runtime_handle().clone();
+        Arc::new(move |mut post: fabushi_harness::FeedPost| {
+            if std::env::var_os("GPUI_OFFLINE_TEST").is_some() || client.token().is_none() {
+                return;
+            }
+            let client_bg = Arc::clone(&client);
+            let svc_bg = Arc::clone(&feed_service);
+            rt_handle.spawn(async move {
+                let local_id = post.id.clone();
+                for m in &mut post.media {
+                    if m.url.is_none() {
+                        if let Some(ref lp) = m.local_path {
+                            m.url =
+                                crate::views::community::moments_sync::upload_local_image_for_moment(
+                                    &client_bg, lp,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                let uploaded_local_media = post.media.clone();
+                let req =
+                    crate::views::community::moments_sync::publish_request_from_feed_post(&post);
+                if let Ok(resp) = client_bg
+                    .fabushi_moments_publish_with_id_with_active_token(Some(&local_id), &req)
+                    .await
+                {
+                    let remote_post =
+                        crate::views::community::moments_sync::feed_post_from_moment_dto(resp.post);
+                    let remote_id = remote_post.id.clone();
+                    if !crate::views::community::moments_sync::reconcile_published_moment_in_store(
+                        &svc_bg,
+                        &local_id,
+                        &uploaded_local_media,
+                        remote_post,
+                    ) {
+                        let _ = client_bg
+                            .fabushi_moments_delete_with_active_token(&remote_id)
+                            .await;
+                    }
+                }
+            });
+        })
     }
 
     /// Starts (idempotently) the GPUI foreground listener draining in-process Local Fabushi Bot
@@ -6724,6 +6778,25 @@ impl AppShell {
             let active_turns_bg = Arc::clone(&active_turns_arc);
             let fence_for_bundle = fence.clone();
             let live_state_summaries_bg = self.miniapps.live_state_summaries.clone();
+            let (default_bot_avatar_shape, default_bot_avatar_color) =
+                if bot_user_id == OFFICIAL_DEFAULT_BOT_USER_ID {
+                    let sb = self.sidebar.read(cx);
+                    match self.resolve_bot_avatar_spec(
+                        chat_id,
+                        Some(OFFICIAL_DEFAULT_BOT_USER_ID as u64),
+                        &sb,
+                    ) {
+                        Some((_, shape, color)) => (
+                            (!shape.trim().is_empty()).then_some(shape),
+                            (!color.trim().is_empty()).then_some(color),
+                        ),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+            let feed_service_bg = Arc::clone(self.ensure_fabushi_harness().feed_service());
+            let moment_cb_bg = self.build_bot_moment_published_callback(feed_service_bg);
             runtime_bg.spawn(async move {
                 let uid_str = user_id.to_string();
                 let core = host.core_engine();
@@ -6873,8 +6946,51 @@ impl AppShell {
                         host.engine_for_bot(Some(bot_user_id))
                     }
                 } else {
+                    let display_name = provision_spec_mut
+                        .as_ref()
+                        .map(|s| s.display_name.trim())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            provision_spec_mut
+                                .as_ref()
+                                .map(|s| s.username.trim())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            let trimmed = bot_display_name_bg.trim();
+                            if !trimmed.is_empty() {
+                                trimmed.to_string()
+                            } else {
+                                "Fabushi AI".to_string()
+                            }
+                        });
+                    let mut identity = fabushi_harness::feed::MomentActorIdentity::bot(
+                        OFFICIAL_DEFAULT_BOT_USER_ID,
+                        display_name,
+                    );
+                    identity.avatar_shape = provision_spec_mut
+                        .as_ref()
+                        .and_then(|s| s.avatar_shape.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or(default_bot_avatar_shape);
+                    identity.avatar_color = provision_spec_mut
+                        .as_ref()
+                        .and_then(|s| s.avatar_color.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or(default_bot_avatar_color);
+                    identity.avatar_url = core
+                        .bot_moment_identity()
+                        .filter(|id| id.bot_id == Some(OFFICIAL_DEFAULT_BOT_USER_ID))
+                        .and_then(|id| id.avatar_url);
+                    core.set_bot_moment_identity(identity);
                     core
                 };
+                engine.set_moment_published_callback(Some(moment_cb_bg));
 
                 let (bundle_prompt_override, bundle_structured_sections) =
                     if let Some(ref bundle) = fetched_bundle {

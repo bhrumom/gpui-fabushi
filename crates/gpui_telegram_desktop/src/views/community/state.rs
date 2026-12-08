@@ -27,6 +27,7 @@ use super::editorial_feed_controls::EditorialFeedUiState;
 use super::mod_queue_view::{
     BskyOzoneConsoleState, BskyReportDialogState, BskyUserModerationPrefsState,
 };
+use super::moments_state::MomentsUiState;
 
 /// Active route inside the Community workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -87,6 +88,11 @@ pub enum CommunityWorkspaceAction {
         uri: String,
     },
     OpenProviderSettings,
+    AskBotPublishMoment {
+        bot_user_id: i64,
+        chat_id: Option<u64>,
+        bot_name: String,
+    },
 }
 
 /// Focused text input field inside Community for centralized English + CJK IME routing.
@@ -202,6 +208,11 @@ pub enum ActiveCommunityInput {
     EditorialEditBody,
     EditorialEditWhyShown,
     EditorialEditDeadline,
+    // WeChat-Moments-style Social Moments (`动态`) inputs
+    MomentComposerBody,
+    MomentComposerTags,
+    MomentCommentInput,
+    MomentProfileBio,
 }
 
 impl ActiveCommunityInput {
@@ -217,6 +228,10 @@ impl ActiveCommunityInput {
                 | Self::EditorialEditBody
                 | Self::EditorialEditWhyShown
                 | Self::EditorialEditDeadline
+                | Self::MomentComposerBody
+                | Self::MomentComposerTags
+                | Self::MomentCommentInput
+                | Self::MomentProfileBio
         )
     }
 
@@ -249,6 +264,7 @@ impl ActiveCommunityInput {
                 | Self::EditorialBrief
                 | Self::EditorialManualBody
                 | Self::EditorialEditBody
+                | Self::MomentComposerBody
         )
     }
 
@@ -1900,6 +1916,8 @@ pub struct CommunityWorkspaceState {
     pub bsky_atproto_account: BskyAtprotoAccountState,
     // Minimalist Muse-style Editorial Feed (`动态`) UI state
     pub editorial: EditorialFeedUiState,
+    // WeChat-Moments-style Social Moments (`动态`) UI state
+    pub moments: MomentsUiState,
 }
 
 impl Default for CommunityWorkspaceState {
@@ -2223,6 +2241,7 @@ impl Default for CommunityWorkspaceState {
             bsky_bot_studio_tab: BotStudioPanelTab::AiBotStudio,
             bsky_atproto_account: BskyAtprotoAccountState::default(),
             editorial: EditorialFeedUiState::default(),
+            moments: MomentsUiState::default(),
         }
     }
 }
@@ -2485,6 +2504,10 @@ impl CommunityWorkspaceState {
             ActiveCommunityInput::EditorialEditBody => &self.editorial.edit_body_draft,
             ActiveCommunityInput::EditorialEditWhyShown => &self.editorial.edit_why_draft,
             ActiveCommunityInput::EditorialEditDeadline => &self.editorial.edit_deadline_draft,
+            ActiveCommunityInput::MomentComposerBody => &self.moments.composer_body_draft,
+            ActiveCommunityInput::MomentComposerTags => &self.moments.composer_tags_draft,
+            ActiveCommunityInput::MomentCommentInput => &self.moments.comment_draft,
+            ActiveCommunityInput::MomentProfileBio => &self.moments.bio_draft,
         }
     }
 
@@ -2637,6 +2660,10 @@ impl CommunityWorkspaceState {
             ActiveCommunityInput::EditorialEditDeadline => {
                 Some(&mut self.editorial.edit_deadline_draft)
             }
+            ActiveCommunityInput::MomentComposerBody => Some(&mut self.moments.composer_body_draft),
+            ActiveCommunityInput::MomentComposerTags => Some(&mut self.moments.composer_tags_draft),
+            ActiveCommunityInput::MomentCommentInput => Some(&mut self.moments.comment_draft),
+            ActiveCommunityInput::MomentProfileBio => Some(&mut self.moments.bio_draft),
         }
     }
 

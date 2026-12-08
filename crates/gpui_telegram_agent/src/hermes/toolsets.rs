@@ -1354,6 +1354,14 @@ pub struct HermesToolContext {
     pub session_id: String,
     pub chat_id: Option<i64>,
     pub bot_id: Option<i64>,
+    /// Host-verified bot display name (NEVER populated from untrusted LLM tool arguments).
+    pub bot_name: Option<String>,
+    /// Host-verified bot avatar shape (NEVER populated from untrusted LLM tool arguments).
+    pub bot_avatar_shape: Option<String>,
+    /// Host-verified bot avatar color (NEVER populated from untrusted LLM tool arguments).
+    pub bot_avatar_color: Option<String>,
+    /// Host-verified bot custom avatar URL/media ref (NEVER populated from untrusted LLM tool arguments).
+    pub bot_avatar_url: Option<String>,
     pub bound_agent_id: Option<String>,
     pub user_id: Option<u64>,
     pub turn_index: u64,
@@ -1412,6 +1420,8 @@ pub struct HermesToolContext {
     pub feed_service: Option<Arc<fabushi_harness::feed::FabushiFeedService>>,
     /// Host-authoritative Bot identity stamped onto `fabushi_feed_create` posts.
     pub feed_author_identity: Option<fabushi_harness::feed::FeedAuthorIdentity>,
+    /// Host callback invoked whenever a Moment post is published during or after a turn.
+    pub moment_published_callback: Option<Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync>>,
     pub miniapp_studio_bridge: Option<Arc<dyn super::miniapp_studio_tools::MiniAppStudioHostBridge>>,
 }
 
@@ -1430,6 +1440,10 @@ impl HermesToolContext {
             session_id: "default".into(),
             chat_id: None,
             bot_id: None,
+            bot_name: None,
+            bot_avatar_shape: None,
+            bot_avatar_color: None,
+            bot_avatar_url: None,
             bound_agent_id: None,
             user_id: None,
             turn_index: 1,
@@ -1485,6 +1499,7 @@ impl HermesToolContext {
             projected_miniapp_tools: Vec::new(),
             feed_service: None,
             feed_author_identity: None,
+            moment_published_callback: None,
             miniapp_studio_bridge: None,
         }
     }
@@ -1570,6 +1585,30 @@ impl HermesToolContext {
         identity: fabushi_harness::feed::FeedAuthorIdentity,
     ) -> Self {
         self.feed_author_identity = Some(identity);
+        self
+    }
+
+    pub fn with_bot_moment_identity(
+        mut self,
+        identity: &fabushi_harness::MomentActorIdentity,
+    ) -> Self {
+        if identity.bot_id.is_some() {
+            self.bot_id = identity.bot_id;
+        }
+        if !identity.display_name.trim().is_empty() {
+            self.bot_name = Some(identity.display_name.clone());
+        }
+        self.bot_avatar_shape = identity.avatar_shape.clone();
+        self.bot_avatar_color = identity.avatar_color.clone();
+        self.bot_avatar_url = identity.avatar_url.clone();
+        self
+    }
+
+    pub fn with_moment_published_callback(
+        mut self,
+        callback: Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync>,
+    ) -> Self {
+        self.moment_published_callback = Some(callback);
         self
     }
 
@@ -3023,6 +3062,7 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
     ];
     specs.extend(crate::community_tools::community_tool_specs());
     specs.extend(crate::feed_tools::personal_feed_tool_specs());
+    specs.extend(crate::feed_tools::moment_tool_specs());
     specs.extend(super::miniapp_studio_tools::miniapp_studio_tool_specs());
     specs
 }
@@ -3591,7 +3631,10 @@ impl HermesToolExecutor {
             | ToolsetId::Honcho
             | ToolsetId::Voice => execute_agentic_tool(effective_name, args, ctx).await,
             ToolsetId::PlatformIm => {
-                if crate::feed_tools::is_personal_feed_tool(effective_name) {
+                if fabushi_harness::is_moment_tool(effective_name) {
+                    crate::feed_tools::execute_moment_tool_in_context(effective_name, args, ctx)
+                        .await
+                } else if crate::feed_tools::is_personal_feed_tool(effective_name) {
                     crate::feed_tools::execute_personal_feed_tool(effective_name, args, ctx).await
                 } else {
                     execute_platform_im_tool(effective_name, args, ctx).await
@@ -3766,6 +3809,7 @@ pub const PROGRESSIVE_DIRECT_CORE_TOOLS: &[&str] = &[
     "think",
     "web_search",
     "web_extract",
+    "fabushi_moment_publish",
 ];
 
 pub const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
@@ -3831,8 +3875,19 @@ const PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS: &[&str] = &[
     "computer_verify_state",
 ];
 
-const PROGRESSIVE_PERSONAL_FEED_SCENE_TOOLS: &[&str] =
-    crate::feed_tools::PERSONAL_FEED_TOOL_NAMES;
+const PROGRESSIVE_PERSONAL_FEED_SCENE_TOOLS: &[&str] = &[
+    "fabushi_feed_list",
+    "fabushi_feed_get",
+    "fabushi_feed_generate",
+    "fabushi_feed_create",
+    "fabushi_feed_update",
+    "fabushi_feed_delete",
+    "fabushi_feed_reorder",
+    "fabushi_feed_brief",
+    "fabushi_moment_list",
+    "fabushi_moment_comment",
+    "fabushi_moment_like",
+];
 
 /// Dual-track MiniApp Studio & Official App Store publishing tools promoted via the `"miniapp_studio"` scene.
 pub const PROGRESSIVE_MINIAPP_STUDIO_SCENE_TOOLS: &[&str] =
@@ -3905,6 +3960,9 @@ fn prompt_mentions_personal_feed(prompt: &str, lower: &str) -> bool {
     const CN_KEYWORDS: &[&str] = &[
         "动态",
         "个人动态",
+        "朋友圈",
+        "发动态",
+        "发一条动态",
         "信息流",
         "口味",
         "偏好",
@@ -3922,6 +3980,9 @@ fn prompt_mentions_personal_feed(prompt: &str, lower: &str) -> bool {
     }
     const EN_KEYWORDS: &[&str] = &[
         "feed",
+        "moment",
+        "moments",
+        "fabushi_moment",
         "brief",
         "taste",
         "editorial",
@@ -4087,11 +4148,11 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
         scenes.push("browser");
     }
     if ctx.feed_service.is_some() {
-        let has_hydrated_feed = ctx
-            .hydrated_tools
-            .read()
-            .ok()
-            .is_some_and(|h| h.iter().any(|t| crate::feed_tools::is_personal_feed_tool(t)));
+        let has_hydrated_feed = ctx.hydrated_tools.read().ok().is_some_and(|h| {
+            h.iter().any(|t| {
+                crate::feed_tools::is_personal_feed_tool(t) || fabushi_harness::is_moment_tool(t)
+            })
+        });
         if has_hydrated_feed || prompt_mentions_personal_feed(prompt, &lower) {
             scenes.push("personal_feed");
         }
@@ -4221,6 +4282,25 @@ pub fn build_progressive_tool_catalog(
                     "版本",
                     "回滚",
                     "二创",
+                ]
+                .into_iter()
+                .map(ToString::to_string),
+            );
+        }
+        if fabushi_harness::is_moment_tool(&spec.name) {
+            tags.extend(
+                [
+                    "moments",
+                    "feed",
+                    "publish",
+                    "comment",
+                    "like",
+                    "insight",
+                    "动态",
+                    "朋友圈",
+                    "发动态",
+                    "评论",
+                    "点赞",
                 ]
                 .into_iter()
                 .map(ToString::to_string),

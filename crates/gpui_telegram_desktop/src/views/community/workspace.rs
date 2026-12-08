@@ -8,7 +8,7 @@ use std::sync::Arc;
 use fabushi_harness::feed::{
     CreateFeedPostInput, FabushiFeedService, FeedActionKind, FeedDriverError, FeedEvent,
     FeedGenerationOutcome, FeedGenerationStage, FeedPreviewCard, FeedRankedItem, FeedSnapshot,
-    FeedSourceLink, FeedTriggerKind, UpdateFeedPostPatch,
+    FeedSourceLink, FeedTriggerKind, MomentsListFilter, UpdateFeedPostPatch,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -44,9 +44,7 @@ use super::community_page_view::{
     render_create_community_modal,
 };
 use super::composer_modal::{compute_composer_autocomplete, render_composer_modal};
-use super::editorial_feed::{
-    extract_domain_label, is_safe_http_url, render_editorial_feed,
-};
+use super::editorial_feed::{extract_domain_label, is_safe_http_url};
 use super::editorial_feed_controls::{
     format_deadline_input_ms, parse_deadline_input_ms, EditorialActionKind, EditorialBotProfile,
     EditorialFeedDisplayMode, EditorialFeedFilter, EditorialPostItem, EditorialPreviewCard,
@@ -61,6 +59,7 @@ use super::feed_view::{
 };
 use super::left_nav::{render_compact_top_nav, render_left_nav};
 use super::mod_queue_view::{render_bsky_report_dialog_modal, render_mod_queue_view};
+use super::moments_view::render_moments_surface;
 use super::notifications_view::render_notifications_view;
 use super::post_card::{
     render_award_popover, render_explain_popover, render_quote_popover,
@@ -95,8 +94,9 @@ where
         .map_err(|_| "community tokio task cancelled".to_string())
 }
 
-/// Root GPUI desktop view for the minimalist Editorial Feed (`动态`) & legacy Community workspace.
+/// Root GPUI desktop view for the WeChat-Moments-style Social Moments (`动态`) & legacy Community workspace.
 pub struct CommunityWorkspace {
+    pub client: Arc<TelegramClient>,
     pub facade: CommunityClientFacade,
     pub feed_service: Option<Arc<FabushiFeedService>>,
     feed_event_sub_gen: u64,
@@ -129,6 +129,7 @@ impl CommunityWorkspace {
             state.active_actor_id = aid;
         }
         let mut ws = Self {
+            client,
             facade,
             feed_service: None,
             feed_event_sub_gen: 0,
@@ -998,6 +999,16 @@ impl CommunityWorkspace {
                     | ActiveCommunityInput::EditorialEditDeadline => {
                         self.save_edit_editorial_post(cx);
                     }
+                    ActiveCommunityInput::MomentComposerBody
+                    | ActiveCommunityInput::MomentComposerTags => {
+                        self.submit_moment_post(cx);
+                    }
+                    ActiveCommunityInput::MomentCommentInput => {
+                        self.submit_moment_comment(cx);
+                    }
+                    ActiveCommunityInput::MomentProfileBio => {
+                        self.save_moment_profile_bio(cx);
+                    }
                     ActiveCommunityInput::None => return false,
                 }
                 true
@@ -1106,6 +1117,12 @@ impl CommunityWorkspace {
                     ActiveCommunityInput::EditorialEditDeadline => {
                         ActiveCommunityInput::EditorialEditTitle
                     }
+                    ActiveCommunityInput::MomentComposerBody => {
+                        ActiveCommunityInput::MomentComposerTags
+                    }
+                    ActiveCommunityInput::MomentComposerTags => {
+                        ActiveCommunityInput::MomentComposerBody
+                    }
                     other => other,
                 };
                 self.state.focus_input(next);
@@ -1147,6 +1164,14 @@ impl CommunityWorkspace {
     }
 
     fn dismiss_editorial_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.moments.close_transient_popovers() {
+            cx.notify();
+            return true;
+        }
+        if self.state.moments.editing_bio {
+            self.cancel_edit_moment_bio(cx);
+            return true;
+        }
         if self.state.editorial.open_menu_post_id.take().is_some() {
             cx.notify();
             return true;
@@ -1160,6 +1185,14 @@ impl CommunityWorkspace {
             cx.notify();
             return true;
         }
+        if self.state.moments.commenting_post_id.is_some() {
+            self.cancel_moment_comment(cx);
+            return true;
+        }
+        if self.state.moments.composer_open {
+            self.close_moment_composer(cx);
+            return true;
+        }
         if self.state.editorial.manual_composer_open {
             self.state.editorial.manual_composer_open = false;
             self.state.editorial.manual_error = None;
@@ -1169,6 +1202,13 @@ impl CommunityWorkspace {
         if self.state.editorial.controls_open {
             self.state.editorial.controls_open = false;
             cx.notify();
+            return true;
+        }
+        if matches!(
+            self.state.moments.sub_view,
+            super::moments_state::MomentsSubView::ProfileAlbum { .. }
+        ) {
+            self.return_to_moments_feed(cx);
             return true;
         }
         false
@@ -5408,13 +5448,34 @@ impl CommunityWorkspace {
         }
     }
 
-    /// Reloads the ranked editorial feed, brief, taste profile, and local schedule from `FabushiFeedService`.
+    /// Reloads the ranked editorial feed, brief, taste profile, local schedule, and chronological
+    /// Social Moments posts & actor profiles from `FabushiFeedService`.
     pub fn refresh_editorial_feed(&mut self, cx: &mut Context<Self>) {
         let Some(svc) = self.feed_service.clone() else {
             return;
         };
+        let mut changed = false;
         if let Ok(snap) = svc.snapshot(120) {
             self.apply_feed_snapshot(snap);
+            changed = true;
+        }
+        if let Ok(moments_posts) = svc.list_moments(MomentsListFilter {
+            author_id: None,
+            author_bot_id: None,
+            include_editorial: true,
+            limit: 150,
+        }) {
+            self.state.moments.posts = moments_posts;
+            changed = true;
+        }
+        if let Ok(profiles) = svc.list_moment_profiles() {
+            self.state.moments.profiles = profiles
+                .into_iter()
+                .map(|p| (p.actor_id.clone(), p))
+                .collect();
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -5459,7 +5520,7 @@ impl CommunityWorkspace {
         }
     }
 
-    /// Sets whether the unified editorial renderer paints in Standalone (`image.png`) or DockedSidebar (`image_3.png`) layout.
+    /// Sets whether the unified Moments renderer paints in Standalone or DockedSidebar layout.
     pub fn set_editorial_display_mode(
         &mut self,
         mode: EditorialFeedDisplayMode,
@@ -5468,26 +5529,27 @@ impl CommunityWorkspace {
         if self.state.editorial.display_mode != mode {
             self.state.editorial.display_mode = mode;
             self.state.editorial.open_menu_post_id = None;
+            self.state.moments.close_transient_popovers();
             cx.notify();
         }
     }
 
-    /// Renders the minimalist editorial feed tuned for the Messages right sidebar (`image_3.png`).
+    /// Renders the WeChat-Moments-style feed tuned for the Messages right sidebar.
     pub fn render_docked_editorial_feed(
         &mut self,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        render_editorial_feed(self, EditorialFeedDisplayMode::DockedSidebar, cx)
+        render_moments_surface(self, EditorialFeedDisplayMode::DockedSidebar, cx)
     }
 
-    /// Renders the minimalist editorial feed for an explicit display mode without requiring `&mut Window`.
+    /// Renders the WeChat-Moments-style feed for an explicit display mode without requiring `&mut Window`.
     pub fn render_editorial_for_mode(
         &mut self,
         mode: EditorialFeedDisplayMode,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        render_editorial_feed(self, mode, cx)
+        render_moments_surface(self, mode, cx)
     }
 
     pub fn editorial_unread_count(&self) -> u32 {
@@ -6089,22 +6151,47 @@ impl CommunityWorkspace {
             .posts
             .iter()
             .find(|p| p.id == post_id)
-            .is_some_and(|p| !p.is_read);
+            .map(|p| !p.is_read)
+            .or_else(|| {
+                self.state
+                    .moments
+                    .posts
+                    .iter()
+                    .find(|p| p.id == post_id)
+                    .map(|p| !p.is_read)
+            })
+            .unwrap_or(false);
         if !is_unread {
             return;
         }
         if let Some(svc) = self.feed_service.clone() {
             let _ = svc.mark_read(&post_id, true);
             self.refresh_editorial_feed(cx);
-        } else if let Some(post) = self
-            .state
-            .editorial
-            .posts
-            .iter_mut()
-            .find(|p| p.id == post_id)
-        {
-            post.is_read = true;
-            cx.notify();
+        } else {
+            let mut changed = false;
+            if let Some(post) = self
+                .state
+                .editorial
+                .posts
+                .iter_mut()
+                .find(|p| p.id == post_id)
+            {
+                post.is_read = true;
+                changed = true;
+            }
+            if let Some(post) = self
+                .state
+                .moments
+                .posts
+                .iter_mut()
+                .find(|p| p.id == post_id)
+            {
+                post.is_read = true;
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
         }
     }
 
@@ -6137,6 +6224,29 @@ impl CommunityWorkspace {
                     author.bot_user_id,
                     p.target_chat_hint.clone(),
                 )
+            })
+            .or_else(|| {
+                self.state
+                    .moments
+                    .posts
+                    .iter()
+                    .find(|p| p.id == post_id)
+                    .map(|p| {
+                        let title = if !p.title.trim().is_empty() {
+                            p.title.clone()
+                        } else if !p.author_name.trim().is_empty() {
+                            p.author_name.clone()
+                        } else {
+                            p.body.chars().take(48).collect()
+                        };
+                        let snip: String = p.body.chars().take(140).collect();
+                        let bot_id = p.author_bot_id.filter(|&id| id > 0).or_else(|| {
+                            p.author_id
+                                .as_deref()
+                                .and_then(super::moments_state::parse_bot_id_from_actor_id)
+                        });
+                        (title, snip, bot_id, p.target_chat_hint.clone())
+                    })
             })
         else {
             return;
@@ -6210,6 +6320,40 @@ impl CommunityWorkspace {
                     author.bot_user_id,
                     p.target_chat_hint.clone(),
                 )
+            })
+            .or_else(|| {
+                self.state
+                    .moments
+                    .posts
+                    .iter()
+                    .find(|p| p.id == post_id)
+                    .map(|p| {
+                        let title = if !p.title.trim().is_empty() {
+                            p.title.clone()
+                        } else {
+                            p.body.chars().take(48).collect()
+                        };
+                        let explicit = p
+                            .action_prompt
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let prompt = explicit.unwrap_or_else(|| {
+                            let snip: String = p.body.chars().take(160).collect();
+                            if is_zh {
+                                format!("请帮我立即开始处理这条动态：{title}\n{snip}")
+                            } else {
+                                format!("Help me start on this feed item: {title}\n{snip}")
+                            }
+                        });
+                        let bot_id = p.author_bot_id.filter(|&id| id > 0).or_else(|| {
+                            p.author_id
+                                .as_deref()
+                                .and_then(super::moments_state::parse_bot_id_from_actor_id)
+                        });
+                        (title, prompt, bot_id, p.target_chat_hint.clone())
+                    })
             })
         else {
             return;
@@ -6394,7 +6538,7 @@ impl CommunityWorkspace {
             || self.state.active_popover.is_some();
 
         if !showing_legacy_surface {
-            return render_editorial_feed(self, self.state.editorial.display_mode, cx);
+            return render_moments_surface(self, self.state.editorial.display_mode, cx);
         }
 
         let bsky = self.bsky_palette();

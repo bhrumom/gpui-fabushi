@@ -104,6 +104,11 @@ impl ServerDatabase {
             if !is_chat_media
                 && gpui_telegram_community::store::ops::is_media_referenced_publicly_conn(conn, media_id)?
             { return Ok(true); }
+            // Fabushi Moments rule: allow non-chat uploads referenced by active Moments posts,
+            // profiles, likes, or active comments (photos, covers, and actor avatars).
+            if !is_chat_media
+                && crate::db::moments_store::is_media_referenced_in_moments_conn(conn, media_id)?
+            { return Ok(true); }
             // Creations rule: any media (incl. chat uploads) referenced by a published public creation.
             let in_creations: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM creation_public_assets WHERE media_id = ?1)",
@@ -712,5 +717,184 @@ impl StoryPrivacyPolicy {
             allow_user_ids: Vec::new(),
             deny_user_ids: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::moments_store::{
+        ServerMomentPostInput, ServerMomentProfileUpsert, scoped_default_bot_actor_id,
+    };
+    use crate::db::schema::UserRecord;
+    use gpui_telegram_proto::fabushi_moments_contracts::{
+        FabushiMomentAuthorKindDto, FabushiMomentMediaDto, FabushiMomentOriginDto,
+    };
+
+    fn seed_test_user(db: &ServerDatabase, uid: u64, username: &str) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        db.create_user(&UserRecord {
+            user_id: UserId(uid),
+            username: Some(username.to_string()),
+            phone: None,
+            first_name: username.to_string(),
+            last_name: None,
+            bio: None,
+            password_hash: Some("hash".to_string()),
+            is_bot: false,
+            is_verified: false,
+            is_support: false,
+            is_scam: false,
+            is_fake: false,
+            profile_photo_file_id: None,
+            account_generation: 1,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        })
+        .expect("seed user");
+    }
+
+    fn seed_media(db: &ServerDatabase, media_id: &str, uploader: UserId, chat_id: Option<ChatId>) {
+        db.save_media_file(
+            &MediaMetadataDto {
+                media_id: media_id.to_string(),
+                filename: format!("{media_id}.png"),
+                mime_type: "image/png".to_string(),
+                size_bytes: 128,
+                sha256: media_id.to_string(),
+                width: Some(640),
+                height: Some(480),
+                duration_seconds: None,
+                waveform: None,
+                thumbnail_data_url: None,
+                is_voice: false,
+                is_video_note: false,
+                created_at_ms: chrono::Utc::now().timestamp_millis(),
+            },
+            uploader,
+            chat_id,
+        )
+        .expect("save media");
+    }
+
+    #[test]
+    fn user_can_access_media_allows_active_moments_photos_covers_and_avatars_only() {
+        let db = ServerDatabase::open_in_memory().expect("open in-memory db");
+        let alice = UserId(7101);
+        let bob = UserId(7102);
+        seed_test_user(&db, alice.0, "alice_acl");
+        seed_test_user(&db, bob.0, "bob_acl");
+
+        // Non-chat media uploaded by Alice.
+        seed_media(&db, "moment_photo_1", alice, None);
+        seed_media(&db, "moment_avatar_1", alice, None);
+        seed_media(&db, "moment_cover_1", alice, None);
+        seed_media(&db, "moment_prof_av_1", alice, None);
+        seed_media(&db, "moment_bot_cover_1", alice, None);
+        seed_media(&db, "private_unreferenced", alice, None);
+        seed_media(&db, "moment_photo_10", alice, None);
+        // Private chat media uploaded by Alice (must NEVER be exposed via Moments).
+        seed_media(&db, "private_chat_photo", alice, Some(ChatId(88_001)));
+
+        // Before referencing in Moments, Bob is denied all of Alice's uploads.
+        assert!(db.user_can_access_media(alice, "moment_photo_1").unwrap());
+        assert!(!db.user_can_access_media(bob, "moment_photo_1").unwrap());
+        assert!(!db.user_can_access_media(bob, "moment_avatar_1").unwrap());
+        assert!(!db.user_can_access_media(bob, "moment_cover_1").unwrap());
+        assert!(!db.user_can_access_media(bob, "private_unreferenced").unwrap());
+
+        // Alice publishes a Moment with a stream photo URL, author avatar, and a caption
+        // mentioning another media_id (caption text must NOT grant ACL).
+        let post = db
+            .upsert_moment_post(&ServerMomentPostInput {
+                id: Some("fpost_acl_1".to_string()),
+                owner_user_id: alice.0 as i64,
+                author_id: format!("user:{}", alice.0),
+                author_kind: FabushiMomentAuthorKindDto::Human,
+                author_name: "Alice".to_string(),
+                author_bot_id: None,
+                author_avatar_shape: None,
+                author_avatar_color: None,
+                author_avatar_url: Some("/api/v1/media/moment_avatar_1".to_string()),
+                title: "ACL Test".to_string(),
+                body: "Sharing a photo".to_string(),
+                media: vec![
+                    FabushiMomentMediaDto {
+                        id: "m1".to_string(),
+                        url: Some("/api/v1/media/stream/moment_photo_1".to_string()),
+                        caption: Some("/api/v1/media/private_unreferenced".to_string()),
+                        ..Default::default()
+                    },
+                    FabushiMomentMediaDto {
+                        id: "m2".to_string(),
+                        url: Some("/api/v1/media/stream/private_chat_photo".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                tags: Vec::new(),
+                source_origin: FabushiMomentOriginDto::Manual,
+                created_at_ms: None,
+            })
+            .expect("publish moment");
+
+        // Alice updates her human profile cover/avatar and her scoped 777_000 bot cover.
+        db.upsert_moment_profile(
+            &ServerMomentProfileUpsert {
+                owner_user_id: alice.0 as i64,
+                actor_id: format!("user:{}", alice.0),
+                actor_kind: FabushiMomentAuthorKindDto::Human,
+                display_name: "Alice".to_string(),
+                bio: "Moments cover".to_string(),
+                cover_image_url: Some("/api/v1/media/stream/moment_cover_1".to_string()),
+                cover_preset: "cosmic_nebula".to_string(),
+                avatar_shape: None,
+                avatar_color: None,
+                avatar_url: Some("/api/v1/media/moment_prof_av_1".to_string()),
+                bot_id: None,
+            },
+            false,
+        )
+        .expect("upsert human profile");
+
+        db.upsert_moment_profile(
+            &ServerMomentProfileUpsert {
+                owner_user_id: alice.0 as i64,
+                actor_id: scoped_default_bot_actor_id(alice.0 as i64),
+                actor_kind: FabushiMomentAuthorKindDto::Bot,
+                display_name: "Fabushi AI".to_string(),
+                bio: "Bot cover".to_string(),
+                cover_image_url: Some("/api/v1/media/stream/moment_bot_cover_1".to_string()),
+                cover_preset: "cosmic_nebula".to_string(),
+                avatar_shape: None,
+                avatar_color: None,
+                avatar_url: None,
+                bot_id: Some(777_000),
+            },
+            false,
+        )
+        .expect("upsert scoped default bot profile");
+
+        // Bob CAN now read active Moment photos, author avatar, and profile covers/avatars.
+        assert!(db.user_can_access_media(bob, "moment_photo_1").unwrap());
+        assert!(db.user_can_access_media(bob, "moment_avatar_1").unwrap());
+        assert!(db.user_can_access_media(bob, "moment_cover_1").unwrap());
+        assert!(db.user_can_access_media(bob, "moment_prof_av_1").unwrap());
+        assert!(db.user_can_access_media(bob, "moment_bot_cover_1").unwrap());
+
+        // Bob is STILL denied unreferenced media, prefix-collision IDs, caption-only refs, and
+        // private chat media.
+        assert!(!db.user_can_access_media(bob, "private_unreferenced").unwrap());
+        assert!(!db.user_can_access_media(bob, "moment_photo_10").unwrap());
+        assert!(!db.user_can_access_media(bob, "private_chat_photo").unwrap());
+
+        // Soft-deleting the Moment revokes Bob's access to the deleted post's photo & avatar.
+        assert!(
+            db.delete_moment_post(&post.id, alice.0 as i64, false)
+                .expect("delete moment")
+        );
+        assert!(!db.user_can_access_media(bob, "moment_photo_1").unwrap());
+        assert!(!db.user_can_access_media(bob, "moment_avatar_1").unwrap());
+        // Profile cover remains accessible while still referenced by the active profile.
+        assert!(db.user_can_access_media(bob, "moment_cover_1").unwrap());
     }
 }

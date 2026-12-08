@@ -123,6 +123,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             61,
             crate::db::fapp_repo_store::MIGRATION_V61_MINIAPP_REPOS_AND_CHANNELS,
         ),
+        (
+            62,
+            crate::db::moments_store::MIGRATION_V62_FABUSHI_MOMENTS,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

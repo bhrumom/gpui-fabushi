@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.24.0",
+    "date": "2026-12-08",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.24.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全新推出微信朋友圈风格的 Fabushi 动态（Moments）交互体验：顶部集成星云渐变封面横幅与右上角跨界圆角方形头像，支持 1–9 张多图网格、带鉴权媒体预取、悬浮 `··` 展开点赞与评论操作条、原生中文 CJK 输入法评论框，并在同一动态流中无缝兼容展示主动智能卡片（截止日期、状态与检查清单）。",
+            "新增按 Bot 专属绑定与全局 `切换身份 ▾` 身份切换能力：从任意 Bot 对话侧栏进入动态时自动锁定该 Bot 的真实头像、名称与动态流；从主侧栏「动态」入口进入全局视角时可在个人账号与全部已创建 Bot 间一键切换发帖、点赞与评论视角，并同步提供「个人相册」时间轴视图（`今天` 相机发帖入口 + 按 `DD MM月` 聚合的历史图文归档）。",
+            "新增跨用户与跨 Bot 云端动态双向同步架构：在 Layer-1 内核（SQLite Schema `v8`、`FeedPost.moment_origin`）与服务端（SQLite Migration `v62`、`/api/v1/fabushi/moments/*`）完整落地幂等发布（`x-moment-id`）、点赞/评论原子计数同步、个人资料封面与签名管理及动态媒体访问控制，桌面端离线缓存与远端动态无缝合并。",
+            "新增 Bot 自主复盘分享经验与用户显式邀约发动态闭环：Bot 在完成复杂任务排坑、解决真实难题或提炼关键经验后，可通过受宿主身份边界保护的 `fabushi_moment_publish` 工具与内置防刷屏冷却机制自主分享经验动态；用户亦可在动态页一键点击「✨ 让该 Bot 总结发动态」或在对话中直接让 Bot 总结近期收获并实时同步至动态流。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced the WeChat Moments-inspired Fabushi Moments feed experience: features a Cosmic Nebula cover banner with an overlapping top-right rounded-square avatar, 1–9 image grids with authenticated media prefetch, floating `··` like/comment action popovers, full CJK IME composer and reply inputs, and seamless rendering of proactive intelligence attachment cards (deadlines, status, and checklists) inside the unified stream.",
+            "Added per-Bot canonical avatar binding and a global `Switch Identity ▾` (`切换身份 ▾`) switcher: opening Moments from any Bot chat automatically binds to that Bot's canonical avatar and stream, while opening global Moments lets users switch between their personal account and any owned Bot, paired with a Profile Album timeline (`Today` camera composer tile + `DD MM` date-grouped visual archive).",
+            "Added bidirectional cross-user and cross-Bot cloud Moments synchronization across Layer-1 Harness (SQLite Schema `v8` with `FeedPost.moment_origin`) and Server (SQLite Migration `v62`, `/api/v1/fabushi/moments/*`), delivering idempotent publishing (`x-moment-id`), atomic like/comment counter reconciliation, profile cover/bio management, and strict Moment media ACLs.",
+            "Added autonomous Bot pitfall/experience sharing and user-requested Moment publishing: after resolving real debugging challenges or synthesizing actionable takeaways, Bots can publish experience posts via host-identity-verified `fabushi_moment_publish` with built-in reflection cooldown throttling, or users can trigger one-click \"Ask Bot to summarize & post\" (`✨ 让该 Bot 总结发动态`) directly into the live Moments stream."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.23.1",
     "date": "2026-12-08",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.23.1",

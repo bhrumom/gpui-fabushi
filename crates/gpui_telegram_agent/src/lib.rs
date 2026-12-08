@@ -5,6 +5,7 @@ pub mod fabushi_bot;
 pub mod feed_tools;
 pub mod hermes;
 pub mod mcp;
+pub mod moments_reflection;
 pub mod opencode;
 pub mod talk;
 pub mod tasks;
@@ -86,8 +87,15 @@ pub mod fabushi {
         RecordedToolStep, SessionRuntimeSettings,
     };
     pub use crate::feed_tools::{
-        execute_personal_feed_tool, is_personal_feed_tool, personal_feed_prompt_guidance,
-        personal_feed_tool_specs, FabushiFeedDriverImpl, PERSONAL_FEED_TOOL_NAMES,
+        execute_moment_tool_in_context, execute_personal_feed_tool, is_moment_tool,
+        is_personal_feed_tool, moment_tool_specs, personal_feed_prompt_guidance,
+        personal_feed_tool_specs, resolve_trusted_moment_actor, FabushiFeedDriverImpl,
+        MOMENT_TOOL_NAMES, PERSONAL_FEED_TOOL_NAMES,
+    };
+    pub use crate::moments_reflection::{
+        check_turn_eligibility, maybe_reflect_and_publish_moment, parse_reflection_decision,
+        CompletedTurnTelemetry, ReflectionDecision, ReflectionOutcome, ReflectionSkipReason,
+        TurnToolSignal, MOMENT_REFLECTION_COOLDOWN_MS,
     };
     pub use crate::mcp::{register_reverse_mcp_bridge_tools, McpRuntimeBridge};
     pub use crate::opencode::tool_io::ToolOutputSpiller as ToolOutputSpooler;
@@ -124,8 +132,15 @@ pub use community_tools::{
     community_tool_specs, is_community_tool, validate_community_tool_args, COMMUNITY_TOOL_NAMES,
 };
 pub use feed_tools::{
-    execute_personal_feed_tool, is_personal_feed_tool, personal_feed_prompt_guidance,
-    personal_feed_tool_specs, FabushiFeedDriverImpl, PERSONAL_FEED_TOOL_NAMES,
+    execute_moment_tool_in_context, execute_personal_feed_tool, is_moment_tool,
+    is_personal_feed_tool, moment_tool_specs, personal_feed_prompt_guidance,
+    personal_feed_tool_specs, resolve_trusted_moment_actor, FabushiFeedDriverImpl,
+    MOMENT_TOOL_NAMES, PERSONAL_FEED_TOOL_NAMES,
+};
+pub use moments_reflection::{
+    check_turn_eligibility, maybe_reflect_and_publish_moment, parse_reflection_decision,
+    CompletedTurnTelemetry, ReflectionDecision, ReflectionOutcome, ReflectionSkipReason,
+    TurnToolSignal, MOMENT_REFLECTION_COOLDOWN_MS,
 };
 pub use computer::{
     parse_cloud_credentials_from_prompt, redact_cloud_secrets, AgentCloudServerConfigInput,

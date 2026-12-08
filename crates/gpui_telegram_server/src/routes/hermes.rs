@@ -3634,6 +3634,13 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
         return;
     }
 
+    target_engine.set_moment_published_callback(Some(
+        crate::harness_service::build_server_moment_published_callback(
+            (*state.db).clone(),
+            Some(params.sender_id.0 as i64),
+        ),
+    ));
+
     let mut rx = match target_engine.start_turn_stream(req) {
         Ok(rx) => rx,
         Err(err) => {

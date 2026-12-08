@@ -53,7 +53,7 @@ fn v5_to_v7_migration_preserves_existing_posts_and_upgrades_untouched_default_br
     }
 
     let db = Arc::new(crate::storage::FabushiStateDb::open(&path).expect("open upgraded"));
-    assert_eq!(db.schema_version().expect("ver"), 7);
+    assert_eq!(db.schema_version().expect("ver"), 8);
     let svc = FabushiFeedService::new(db, None);
 
     let brief = svc.get_brief().expect("upgraded brief");

@@ -1,0 +1,1833 @@
+//! Wire-to-domain conversion and media upload helpers synchronizing local
+//! `fabushi_harness::feed::FabushiFeedService` with `/api/v1/fabushi/moments/*`.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+
+use fabushi_harness::feed::{
+    AddMomentCommentInput, FabushiFeedService, FeedActionKind, FeedAuthorKind, FeedMomentComment,
+    FeedMomentLike, FeedMomentMedia, FeedMomentProfile, FeedPost, FeedPostOrigin, FeedPreviewCard,
+    FeedSourceLink, FeedTriggerKind, MomentActorIdentity,
+};
+use gpui_telegram_client::TelegramClient;
+use gpui_telegram_proto::fabushi_moments_contracts::{
+    FabushiMomentAddCommentRequest, FabushiMomentAuthorKindDto, FabushiMomentCommentDto,
+    FabushiMomentLikeDto, FabushiMomentMediaDto, FabushiMomentOriginDto, FabushiMomentPostDto,
+    FabushiMomentProfileDto, FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest,
+    FabushiMomentToggleLikeRequest,
+};
+
+use super::moments_state::guess_image_mime;
+
+pub fn author_kind_to_dto(kind: FeedAuthorKind) -> FabushiMomentAuthorKindDto {
+    match kind {
+        FeedAuthorKind::Human => FabushiMomentAuthorKindDto::Human,
+        FeedAuthorKind::Bot => FabushiMomentAuthorKindDto::Bot,
+        FeedAuthorKind::SystemEditorial => FabushiMomentAuthorKindDto::SystemEditorial,
+    }
+}
+
+pub fn author_kind_from_dto(dto: FabushiMomentAuthorKindDto) -> FeedAuthorKind {
+    match dto {
+        FabushiMomentAuthorKindDto::Human => FeedAuthorKind::Human,
+        FabushiMomentAuthorKindDto::Bot => FeedAuthorKind::Bot,
+        FabushiMomentAuthorKindDto::SystemEditorial => FeedAuthorKind::SystemEditorial,
+    }
+}
+
+pub fn origin_to_dto(origin: FeedPostOrigin) -> FabushiMomentOriginDto {
+    match origin {
+        FeedPostOrigin::Manual => FabushiMomentOriginDto::Manual,
+        FeedPostOrigin::BotAutonomous => FabushiMomentOriginDto::BotAutonomous,
+        FeedPostOrigin::BotUserRequested => FabushiMomentOriginDto::BotUserRequested,
+        FeedPostOrigin::EditorialCurated => FabushiMomentOriginDto::EditorialCurated,
+    }
+}
+
+pub fn origin_from_dto(dto: FabushiMomentOriginDto) -> FeedPostOrigin {
+    match dto {
+        FabushiMomentOriginDto::Manual => FeedPostOrigin::Manual,
+        FabushiMomentOriginDto::BotAutonomous => FeedPostOrigin::BotAutonomous,
+        FabushiMomentOriginDto::BotUserRequested => FeedPostOrigin::BotUserRequested,
+        FabushiMomentOriginDto::EditorialCurated => FeedPostOrigin::EditorialCurated,
+    }
+}
+
+pub fn media_to_dto(item: &FeedMomentMedia) -> FabushiMomentMediaDto {
+    FabushiMomentMediaDto {
+        id: item.id.clone(),
+        url: item.url.clone(),
+        local_path: None,
+        caption: item.caption.clone(),
+        width: item.width,
+        height: item.height,
+        mime_type: item.mime_type.clone(),
+    }
+}
+
+pub fn media_from_dto(dto: FabushiMomentMediaDto) -> FeedMomentMedia {
+    FeedMomentMedia {
+        id: dto.id,
+        url: dto.url,
+        local_path: dto.local_path,
+        caption: dto.caption,
+        width: dto.width,
+        height: dto.height,
+        mime_type: dto.mime_type,
+    }
+}
+
+pub fn like_from_dto(dto: FabushiMomentLikeDto) -> FeedMomentLike {
+    FeedMomentLike {
+        post_id: dto.post_id,
+        actor_id: dto.actor_id,
+        actor_kind: author_kind_from_dto(dto.actor_kind),
+        actor_name: dto.actor_name,
+        actor_avatar_shape: dto.actor_avatar_shape,
+        actor_avatar_color: dto.actor_avatar_color,
+        actor_avatar_url: dto.actor_avatar_url,
+        created_at_ms: dto.created_at_ms,
+    }
+}
+
+pub fn comment_from_dto(dto: FabushiMomentCommentDto) -> FeedMomentComment {
+    FeedMomentComment {
+        id: dto.id,
+        post_id: dto.post_id,
+        author_id: dto.author_id,
+        author_kind: author_kind_from_dto(dto.author_kind),
+        author_name: dto.author_name,
+        author_avatar_shape: dto.author_avatar_shape,
+        author_avatar_color: dto.author_avatar_color,
+        author_avatar_url: dto.author_avatar_url,
+        reply_to_comment_id: dto.reply_to_comment_id,
+        reply_to_author_name: dto.reply_to_author_name,
+        body: dto.body,
+        created_at_ms: dto.created_at_ms,
+    }
+}
+
+pub fn feed_profile_from_moment_dto(dto: FabushiMomentProfileDto) -> FeedMomentProfile {
+    FeedMomentProfile {
+        actor_id: dto.actor_id,
+        actor_kind: author_kind_from_dto(dto.actor_kind),
+        display_name: dto.display_name,
+        bio: dto.bio,
+        cover_image_url: dto.cover_image_url,
+        cover_preset: dto.cover_preset,
+        avatar_shape: dto.avatar_shape,
+        avatar_color: dto.avatar_color,
+        avatar_url: dto.avatar_url,
+        bot_id: dto.bot_id,
+        updated_at_ms: dto.updated_at_ms,
+    }
+}
+
+pub fn feed_post_from_moment_dto(dto: FabushiMomentPostDto) -> FeedPost {
+    let likes: Vec<FeedMomentLike> = dto.likes.into_iter().map(like_from_dto).collect();
+    let comments: Vec<FeedMomentComment> = dto.comments.into_iter().map(comment_from_dto).collect();
+    let like_count = likes.len().min(u32::MAX as usize) as u32;
+    let reply_count = comments.len().min(u32::MAX as usize) as u32;
+    FeedPost {
+        id: dto.id,
+        title: dto.title,
+        body: dto.body,
+        icon: dto.icon,
+        category: dto.category,
+        why_shown: dto.why_shown,
+        source_links: dto
+            .source_links
+            .into_iter()
+            .map(|l| FeedSourceLink {
+                label: l.label,
+                url: l.url,
+                domain: l.domain,
+            })
+            .collect(),
+        preview_cards: dto
+            .preview_cards
+            .into_iter()
+            .map(|c| FeedPreviewCard {
+                title: c.title,
+                excerpt: c.excerpt,
+                url: c.url,
+                site_name: c.site_name,
+                domain: c.domain,
+                image_url: c.image_url,
+            })
+            .collect(),
+        action_kind: FeedActionKind::parse(&dto.action_kind),
+        action_label: dto.action_label,
+        action_prompt: dto.action_prompt,
+        deadline_at_ms: dto.deadline_at_ms,
+        is_read: dto.is_read,
+        is_liked: dto.is_liked,
+        like_count,
+        reply_count,
+        manual_rank: dto.manual_rank,
+        author_name: dto.author_name,
+        trigger_kind: FeedTriggerKind::parse(&dto.trigger_kind),
+        created_at_ms: dto.created_at_ms,
+        updated_at_ms: dto.updated_at_ms,
+        deleted_at_ms: None,
+        author_id: dto.author_id,
+        author_kind: author_kind_from_dto(dto.author_kind),
+        author_bot_id: dto.author_bot_id,
+        author_avatar_shape: dto.author_avatar_shape,
+        author_avatar_color: dto.author_avatar_color,
+        author_avatar_url: dto.author_avatar_url,
+        media: dto.media.into_iter().map(media_from_dto).collect(),
+        tags: dto.tags,
+        moment_origin: origin_from_dto(dto.source_origin),
+        likes,
+        comments,
+        ..Default::default()
+    }
+}
+
+pub fn publish_request_from_feed_post(post: &FeedPost) -> FabushiMomentPublishRequest {
+    let title = post.title.trim();
+    FabushiMomentPublishRequest {
+        author_kind: author_kind_to_dto(post.author_kind),
+        author_bot_id: post.author_bot_id,
+        author_name: (!post.author_name.trim().is_empty()).then(|| post.author_name.clone()),
+        author_avatar_shape: post.author_avatar_shape.clone(),
+        author_avatar_color: post.author_avatar_color.clone(),
+        author_avatar_url: post.author_avatar_url.clone(),
+        title: (!title.is_empty()).then(|| title.to_string()),
+        body: post.body.clone(),
+        media: post
+            .media
+            .iter()
+            .filter(|m| m.url.as_deref().is_some_and(|u| !u.trim().is_empty()))
+            .map(media_to_dto)
+            .collect(),
+        tags: post.tags.clone(),
+        source_origin: origin_to_dto(post.moment_origin),
+    }
+}
+
+pub fn toggle_like_request_from_identity(
+    actor: &MomentActorIdentity,
+) -> FabushiMomentToggleLikeRequest {
+    FabushiMomentToggleLikeRequest {
+        actor_kind: author_kind_to_dto(actor.actor_kind),
+        actor_bot_id: actor.bot_id,
+        actor_name: (!actor.display_name.trim().is_empty()).then(|| actor.display_name.clone()),
+        actor_avatar_shape: actor.avatar_shape.clone(),
+        actor_avatar_color: actor.avatar_color.clone(),
+        actor_avatar_url: actor.avatar_url.clone(),
+    }
+}
+
+pub fn add_comment_request_from_input(
+    input: &AddMomentCommentInput,
+) -> FabushiMomentAddCommentRequest {
+    FabushiMomentAddCommentRequest {
+        author_kind: author_kind_to_dto(input.author.actor_kind),
+        author_bot_id: input.author.bot_id,
+        author_name: (!input.author.display_name.trim().is_empty())
+            .then(|| input.author.display_name.clone()),
+        author_avatar_shape: input.author.avatar_shape.clone(),
+        author_avatar_color: input.author.avatar_color.clone(),
+        author_avatar_url: input.author.avatar_url.clone(),
+        body: input.body.clone(),
+        reply_to_comment_id: input.reply_to_comment_id.clone(),
+        reply_to_author_name: input.reply_to_author_name.clone(),
+    }
+}
+
+pub fn profile_update_request_from_profile(
+    profile: &FeedMomentProfile,
+) -> FabushiMomentProfileUpdateRequest {
+    FabushiMomentProfileUpdateRequest {
+        actor_kind: author_kind_to_dto(profile.actor_kind),
+        bot_id: profile.bot_id,
+        display_name: (!profile.display_name.trim().is_empty())
+            .then(|| profile.display_name.clone()),
+        bio: Some(profile.bio.clone()),
+        cover_image_url: profile.cover_image_url.clone(),
+        cover_preset: Some(profile.cover_preset.clone()),
+        avatar_shape: profile.avatar_shape.clone(),
+        avatar_color: profile.avatar_color.clone(),
+        avatar_url: profile.avatar_url.clone(),
+    }
+}
+
+/// Uploads a local image file to `/api/v1/media` when authenticated and returns its
+/// relative server stream URL (`/api/v1/media/stream/<file_id>`), registering local cache path.
+pub async fn upload_local_image_for_moment(
+    client: &Arc<TelegramClient>,
+    local_path: &str,
+) -> Option<String> {
+    if std::env::var_os("GPUI_OFFLINE_TEST").is_some() || client.token().is_none() {
+        return None;
+    }
+    let path = Path::new(local_path);
+    let mime = guess_image_mime(path)?;
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("moment.png")
+        .to_string();
+    let uploaded = client.upload_media(&fname, mime, bytes).await.ok()?;
+    let fid = uploaded.file_id.trim().to_string();
+    if fid.is_empty() {
+        return None;
+    }
+    crate::views::stage::rich_meta::register_local_media_path(&fid, path.to_path_buf());
+    Some(format!("/api/v1/media/stream/{fid}"))
+}
+
+/// Extracts the bare `<file_id>` from authenticated server media references such as
+/// `/api/v1/media/stream/<fid>`, `/api/v1/media/<fid>`, or `http(s)://.../api/v1/media/(stream/)?<fid>`.
+pub fn extract_moment_media_file_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let lower = without_query.to_ascii_lowercase();
+    let path = if lower.starts_with("http://") || lower.starts_with("https://") {
+        let (_, after_scheme) = without_query.split_once("://")?;
+        let slash_idx = after_scheme.find('/')?;
+        &after_scheme[slash_idx..]
+    } else {
+        without_query
+    };
+    let rest = path
+        .strip_prefix("/api/v1/media/stream/")
+        .or_else(|| path.strip_prefix("/api/v1/media/"))?;
+    let fid = rest.trim_matches('/');
+    if fid.is_empty()
+        || fid.eq_ignore_ascii_case("stream")
+        || fid.eq_ignore_ascii_case("upload")
+        || fid.contains('/')
+        || fid.contains('\\')
+        || fid.contains("..")
+        || fid.contains('\0')
+    {
+        return None;
+    }
+    Some(fid.to_string())
+}
+
+fn safe_moment_media_cache_filename(fid: &str) -> String {
+    let safe: String = fid
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("moment_{safe}.img")
+}
+
+/// Merges server-returned Moment media items with originally staged local media items so
+/// `local_path` entries stay intact in their original slots even when remote uploads fail.
+pub fn merge_local_and_remote_moment_media(
+    original_local: &[FeedMomentMedia],
+    remote: Vec<FeedMomentMedia>,
+) -> Vec<FeedMomentMedia> {
+    if original_local.is_empty() {
+        return remote;
+    }
+    let mut unused_remote: Vec<Option<FeedMomentMedia>> = remote.into_iter().map(Some).collect();
+    let mut merged = Vec::with_capacity(original_local.len().max(unused_remote.len()));
+
+    for orig in original_local {
+        let orig_fid = orig
+            .url
+            .as_deref()
+            .and_then(extract_moment_media_file_id);
+        let matched_idx = unused_remote.iter().position(|slot| {
+            let Some(rm) = slot.as_ref() else {
+                return false;
+            };
+            (!orig.id.trim().is_empty() && rm.id == orig.id)
+                || (orig.url.is_some() && rm.url == orig.url)
+                || (orig_fid.is_some()
+                    && rm.url.as_deref().and_then(extract_moment_media_file_id) == orig_fid)
+        });
+        if let Some(idx) = matched_idx {
+            if let Some(mut rm) = unused_remote[idx].take() {
+                if rm.local_path.is_none() {
+                    rm.local_path = orig.local_path.clone();
+                }
+                if rm.mime_type.is_none() {
+                    rm.mime_type = orig.mime_type.clone();
+                }
+                if rm.caption.is_none() {
+                    rm.caption = orig.caption.clone();
+                }
+                merged.push(rm);
+                continue;
+            }
+        }
+        // Upload failed or omitted by server: keep the local staged image intact.
+        merged.push(orig.clone());
+    }
+
+    for leftover in unused_remote.into_iter().flatten() {
+        merged.push(leftover);
+    }
+    merged
+}
+
+/// Reconciles the server response of an idempotent Moments publish back into local SQLite,
+/// preserving local media paths and any in-flight likes/comments.
+/// Returns `false` if the user already deleted the local post before publish returned.
+pub(crate) fn reconcile_published_moment_in_store(
+    svc: &FabushiFeedService,
+    local_id: &str,
+    uploaded_local_media: &[FeedMomentMedia],
+    mut remote_post: FeedPost,
+) -> bool {
+    remote_post.media =
+        merge_local_and_remote_moment_media(uploaded_local_media, remote_post.media);
+
+    let Some(cur_local) = svc.get_post(local_id).ok().flatten() else {
+        return false;
+    };
+
+    if remote_post.id == local_id {
+        for like in cur_local.likes {
+            if !remote_post
+                .likes
+                .iter()
+                .any(|l| l.actor_id == like.actor_id)
+            {
+                remote_post.likes.push(like);
+            }
+        }
+        for cmt in cur_local.comments {
+            if !remote_post.comments.iter().any(|c| c.id == cmt.id) {
+                remote_post.comments.push(cmt);
+            }
+        }
+        remote_post.is_liked = remote_post.is_liked || cur_local.is_liked;
+        remote_post.like_count = remote_post.likes.len().min(u32::MAX as usize) as u32;
+        remote_post.reply_count = remote_post.comments.len().min(u32::MAX as usize) as u32;
+        if remote_post.media != cur_local.media
+            && remote_post.updated_at_ms <= cur_local.updated_at_ms
+        {
+            remote_post.updated_at_ms = cur_local.updated_at_ms.saturating_add(1);
+        }
+        let _ = svc.upsert_remote_moments(vec![remote_post]);
+        true
+    } else {
+        for like in cur_local.likes {
+            if !remote_post
+                .likes
+                .iter()
+                .any(|l| l.actor_id == like.actor_id)
+            {
+                let mut migrated = like;
+                migrated.post_id = remote_post.id.clone();
+                remote_post.likes.push(migrated);
+            }
+        }
+        for cmt in cur_local.comments {
+            if !remote_post.comments.iter().any(|c| c.id == cmt.id) {
+                let mut migrated = cmt;
+                migrated.post_id = remote_post.id.clone();
+                remote_post.comments.push(migrated);
+            }
+        }
+        remote_post.is_liked = remote_post.is_liked || cur_local.is_liked;
+        remote_post.like_count = remote_post.likes.len().min(u32::MAX as usize) as u32;
+        remote_post.reply_count = remote_post.comments.len().min(u32::MAX as usize) as u32;
+        let _ = svc.delete_moment_post(local_id);
+        let _ = svc.upsert_remote_moments(vec![remote_post]);
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommentReconcileOutcome {
+    AlreadyMatched,
+    Reconciled,
+    DeletedLocallyBeforeSync,
+    PostMissing,
+}
+
+/// Atomically replaces the optimistic local comment ID (`local_comment_id`) with the canonical
+/// server `canonical_comment` so comments never duplicate on subsequent syncs and remote comment
+/// deletion always targets the canonical server comment ID.
+pub(crate) fn reconcile_added_moment_comment_in_store(
+    svc: &FabushiFeedService,
+    post_id: &str,
+    local_comment_id: &str,
+    canonical_comment: FeedMomentComment,
+) -> CommentReconcileOutcome {
+    if canonical_comment.id == local_comment_id {
+        return CommentReconcileOutcome::AlreadyMatched;
+    }
+    let Ok(Some(mut post)) = svc.get_post(post_id) else {
+        return CommentReconcileOutcome::PostMissing;
+    };
+    let Some(local_idx) = post.comments.iter().position(|c| c.id == local_comment_id) else {
+        if post.comments.iter().any(|c| c.id == canonical_comment.id) {
+            return CommentReconcileOutcome::AlreadyMatched;
+        }
+        return CommentReconcileOutcome::DeletedLocallyBeforeSync;
+    };
+
+    post.comments.remove(local_idx);
+    if !post.comments.iter().any(|c| c.id == canonical_comment.id) {
+        let insert_at = local_idx.min(post.comments.len());
+        post.comments.insert(insert_at, canonical_comment);
+    }
+    post.reply_count = post.comments.len().min(u32::MAX as usize) as u32;
+    let _ = svc.upsert_remote_moments(vec![post]);
+    CommentReconcileOutcome::Reconciled
+}
+
+/// Reconciles the authoritative likes list returned by `POST /api/v1/fabushi/moments/{id}/like`
+/// back into local SQLite (both additions and unlikes).
+pub(crate) fn reconcile_toggled_moment_likes_in_store(
+    svc: &FabushiFeedService,
+    post_id: &str,
+    server_likes: Vec<FeedMomentLike>,
+    liked_flag: bool,
+    human_actor_id: Option<&str>,
+    actor_kind: FeedAuthorKind,
+) {
+    let Ok(Some(mut post)) = svc.get_post(post_id) else {
+        return;
+    };
+    post.likes = server_likes;
+    post.like_count = post.likes.len().min(u32::MAX as usize) as u32;
+    if let Some(h_aid) = human_actor_id.map(str::trim).filter(|s| !s.is_empty()) {
+        post.is_liked = post.likes.iter().any(|l| l.actor_id == h_aid);
+    } else if actor_kind == FeedAuthorKind::Human {
+        post.is_liked = liked_flag;
+    }
+    let _ = svc.upsert_remote_moments(vec![post]);
+}
+
+fn can_sync_moments_remote(client: &TelegramClient) -> bool {
+    std::env::var_os("GPUI_OFFLINE_TEST").is_none() && client.token().is_some()
+}
+
+impl super::workspace::CommunityWorkspace {
+    /// Synchronizes live Human + Bot identities and Global vs Per-Bot entry context from `AppShell`.
+    pub fn sync_moments_identities_and_context(
+        &mut self,
+        human: super::moments_state::MomentsIdentityOption,
+        identities: Vec<super::moments_state::MomentsIdentityOption>,
+        entry_context: super::moments_state::MomentsEntryContext,
+        bound_bot: Option<super::moments_state::MomentsIdentityOption>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        use super::moments_state::{MomentsEntryContext, MomentsSubView};
+
+        let mut changed = false;
+        let prev_entry = self.state.moments.entry_context.clone();
+        let prev_bound_id = self
+            .state
+            .moments
+            .bound_bot_identity
+            .as_ref()
+            .map(|b| b.actor_id.clone());
+
+        if self.state.moments.human_identity.as_ref() != Some(&human) {
+            self.state.moments.human_identity = Some(human.clone());
+            changed = true;
+        }
+        if self.state.moments.identities != identities {
+            self.state.moments.identities = identities;
+            changed = true;
+        }
+        if self.state.moments.active_identity_id.trim().is_empty()
+            || !self
+                .state
+                .moments
+                .identities
+                .iter()
+                .any(|i| i.actor_id == self.state.moments.active_identity_id)
+        {
+            self.state.moments.active_identity_id = human.actor_id.clone();
+            changed = true;
+        }
+        if self.state.moments.entry_context != entry_context {
+            self.state.moments.entry_context = entry_context.clone();
+            self.state.moments.close_transient_popovers();
+            changed = true;
+        }
+        if self.state.moments.bound_bot_identity != bound_bot {
+            self.state.moments.bound_bot_identity = bound_bot.clone();
+            changed = true;
+        }
+
+        // Prevent stale `ProfileAlbum` / bio-edit state from leaking across any entry context
+        // transition (Bot A -> Global, Bot A -> Human/Group chat, Global -> Bot B, Bot A -> Bot B).
+        if prev_entry != entry_context {
+            if self.state.moments.editing_bio {
+                self.state.moments.editing_bio = false;
+                changed = true;
+            }
+            if self.state.active_input == super::state::ActiveCommunityInput::MomentProfileBio {
+                self.state.blur_input();
+                changed = true;
+            }
+            if let MomentsSubView::ProfileAlbum { actor_id } = &self.state.moments.sub_view {
+                if let (MomentsEntryContext::Bot { .. }, Some(new_bot)) =
+                    (&entry_context, &bound_bot)
+                {
+                    if prev_bound_id.as_deref() == Some(actor_id.as_str())
+                        && new_bot.actor_id != *actor_id
+                    {
+                        self.state.moments.sub_view = MomentsSubView::ProfileAlbum {
+                            actor_id: new_bot.actor_id.clone(),
+                        };
+                        self.state.moments.expanded_album_post_id = None;
+                        changed = true;
+                    } else if new_bot.actor_id != *actor_id {
+                        self.state.moments.sub_view = MomentsSubView::Feed;
+                        self.state.moments.expanded_album_post_id = None;
+                        changed = true;
+                    }
+                } else {
+                    self.state.moments.sub_view = MomentsSubView::Feed;
+                    self.state.moments.expanded_album_post_id = None;
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Enters Global Moments (`动态`) mode, defaulting to the current human user, and optionally
+    /// opening the Moments Composer right away (e.g. when clicking `+` in the left sidebar).
+    pub fn open_global_moments_view(
+        &mut self,
+        open_composer: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        use super::moments_state::{MomentsEntryContext, MomentsSubView};
+
+        self.state.editorial.legacy_community_mode = false;
+        self.state.route = super::state::CommunityRoute::Feed;
+        self.state.moments.entry_context = MomentsEntryContext::Global;
+        self.state.moments.bound_bot_identity = None;
+        self.state.moments.sub_view = MomentsSubView::Feed;
+        self.state.moments.expanded_album_post_id = None;
+        self.state.moments.editing_bio = false;
+        self.state.moments.close_transient_popovers();
+        if let Some(ref human) = self.state.moments.human_identity {
+            if self.state.moments.active_identity_id.trim().is_empty() {
+                self.state.moments.active_identity_id = human.actor_id.clone();
+            }
+        }
+        if open_composer {
+            self.state.moments.composer_open = true;
+            self.state.moments.composer_error = None;
+            self.state
+                .focus_input(super::state::ActiveCommunityInput::MomentComposerBody);
+        }
+        self.refresh_editorial_feed(cx);
+        self.prefetch_visible_moment_media(cx);
+        self.sync_moments_from_server(cx);
+        cx.notify();
+    }
+
+    /// Prefetches authenticated `/api/v1/media/(stream/)?<fid>` assets referenced by visible
+    /// Moment posts, actor avatars, and cover profiles into `<temp_dir>/fabushi_media_cache/moment_<safe>.img`,
+    /// registering each path in `rich_meta::register_local_media_path` so GPUI renders them cleanly.
+    pub(super) fn prefetch_visible_moment_media(&mut self, cx: &mut gpui::Context<Self>) {
+        if !can_sync_moments_remote(&self.client) {
+            return;
+        }
+        let Ok((expected_epoch, token)) = self.client.snapshot_pinned_session() else {
+            return;
+        };
+
+        let mut candidate_urls: Vec<&str> = Vec::new();
+        for post in &self.state.moments.posts {
+            for m in &post.media {
+                if let Some(ref u) = m.url {
+                    candidate_urls.push(u.as_str());
+                }
+            }
+            if let Some(ref u) = post.author_avatar_url {
+                candidate_urls.push(u.as_str());
+            }
+            for like in &post.likes {
+                if let Some(ref u) = like.actor_avatar_url {
+                    candidate_urls.push(u.as_str());
+                }
+            }
+            for cmt in &post.comments {
+                if let Some(ref u) = cmt.author_avatar_url {
+                    candidate_urls.push(u.as_str());
+                }
+            }
+        }
+        for prof in self.state.moments.profiles.values() {
+            if let Some(ref u) = prof.cover_image_url {
+                candidate_urls.push(u.as_str());
+            }
+            if let Some(ref u) = prof.avatar_url {
+                candidate_urls.push(u.as_str());
+            }
+        }
+        for ident in &self.state.moments.identities {
+            if let Some(ref u) = ident.avatar_url {
+                candidate_urls.push(u.as_str());
+            }
+        }
+        if let Some(ref human) = self.state.moments.human_identity {
+            if let Some(ref u) = human.avatar_url {
+                candidate_urls.push(u.as_str());
+            }
+        }
+        if let Some(ref bot) = self.state.moments.bound_bot_identity {
+            if let Some(ref u) = bot.avatar_url {
+                candidate_urls.push(u.as_str());
+            }
+        }
+
+        const MAX_PREFETCH_BATCH: usize = 64;
+        let mut to_fetch: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for raw in candidate_urls {
+            let Some(fid) = extract_moment_media_file_id(raw) else {
+                continue;
+            };
+            if !seen.insert(fid.clone()) {
+                continue;
+            }
+            if crate::views::stage::rich_meta::lookup_local_media_path(&fid).is_some()
+                || self.state.moments.prefetching_media_ids.contains(&fid)
+            {
+                continue;
+            }
+            to_fetch.push(fid);
+            if to_fetch.len() >= MAX_PREFETCH_BATCH {
+                break;
+            }
+        }
+        if to_fetch.is_empty() {
+            return;
+        }
+        for fid in &to_fetch {
+            self.state.moments.prefetching_media_ids.insert(fid.clone());
+        }
+
+        let client = Arc::clone(&self.client);
+        let rt_handle = self.facade.runtime_handle().clone();
+        cx.spawn(
+            async move |weak: gpui::WeakEntity<Self>, app: &mut gpui::AsyncApp| {
+                for chunk in to_fetch.chunks(4) {
+                    let chunk_ids: Vec<String> = chunk.to_vec();
+                    let chunk_for_tokio = chunk_ids.clone();
+                    let client_bg = Arc::clone(&client);
+                    let token_bg = token.clone();
+                    let downloaded_res =
+                        super::workspace::run_on_community_tokio(&rt_handle, async move {
+                            let cache_dir = std::env::temp_dir().join("fabushi_media_cache");
+                            let _ = std::fs::create_dir_all(&cache_dir);
+                            let futs = chunk_for_tokio.into_iter().map(|fid| {
+                                let c = Arc::clone(&client_bg);
+                                let tok = token_bg.clone();
+                                let dir = cache_dir.clone();
+                                async move {
+                                    let bytes = match c
+                                        .get_media_bytes_with_token(&tok, expected_epoch, &fid)
+                                        .await
+                                    {
+                                        Ok(b) if !b.is_empty() => b,
+                                        _ => return false,
+                                    };
+                                    let dest = dir.join(safe_moment_media_cache_filename(&fid));
+                                    if std::fs::write(&dest, &bytes).is_ok() {
+                                        crate::views::stage::rich_meta::register_local_media_path(
+                                            &fid, dest,
+                                        );
+                                        return true;
+                                    }
+                                    false
+                                }
+                            });
+                            futures::future::join_all(futs)
+                                .await
+                                .into_iter()
+                                .any(|ok| ok)
+                        })
+                        .await;
+
+                    let any_registered = downloaded_res.unwrap_or(false);
+                    let alive = weak
+                        .update(app, |this, cx| {
+                            for fid in &chunk_ids {
+                                this.state.moments.prefetching_media_ids.remove(fid);
+                            }
+                            if any_registered {
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// Pulls latest Moments posts (other humans & Bots) and profiles from `/api/v1/fabushi/moments`
+    /// and merges them idempotently into the local `FabushiFeedService`.
+    pub fn sync_moments_from_server(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.state.moments.is_syncing || !can_sync_moments_remote(&self.client) {
+            return;
+        }
+        let Some(svc) = self.feed_service.clone() else {
+            return;
+        };
+        self.state.moments.is_syncing = true;
+        self.state.moments.sync_error = None;
+        cx.notify();
+
+        let client = Arc::clone(&self.client);
+        let rt_handle = self.facade.runtime_handle().clone();
+        cx.spawn(
+            async move |weak: gpui::WeakEntity<Self>, app: &mut gpui::AsyncApp| {
+                let res = super::workspace::run_on_community_tokio(&rt_handle, async move {
+                    client
+                        .fabushi_moments_list_with_active_token(None, Some(120))
+                        .await
+                })
+                .await;
+
+                let _ = weak.update(app, |this, cx| {
+                    this.state.moments.is_syncing = false;
+                    match res {
+                        Ok(Ok(resp)) => {
+                            let mapped_posts: Vec<FeedPost> = resp
+                                .posts
+                                .into_iter()
+                                .map(feed_post_from_moment_dto)
+                                .collect();
+                            let _ = svc.upsert_remote_moments(mapped_posts);
+                            for prof_dto in resp.profiles {
+                                let remote = feed_profile_from_moment_dto(prof_dto);
+                                let should_apply = svc
+                                    .get_moment_profile(&remote.actor_id)
+                                    .ok()
+                                    .flatten()
+                                    .is_none_or(|local| remote.updated_at_ms >= local.updated_at_ms);
+                                if should_apply {
+                                    let _ = svc.upsert_moment_profile(remote);
+                                }
+                            }
+                            this.state.moments.last_sync_ms =
+                                chrono::Utc::now().timestamp_millis();
+                            this.state.moments.sync_error = None;
+                            this.refresh_editorial_feed(cx);
+                            this.prefetch_visible_moment_media(cx);
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            // Local-first: stay cleanly operational offline without noisy popups.
+                            this.prefetch_visible_moment_media(cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+    }
+
+    pub(super) fn refresh_moments_with_sync(&mut self, cx: &mut gpui::Context<Self>) {
+        self.refresh_editorial_feed(cx);
+        self.sync_moments_from_server(cx);
+    }
+
+    pub(super) fn open_moment_profile_album(
+        &mut self,
+        actor_id: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let trimmed = actor_id.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.state.moments.close_transient_popovers();
+        self.state.moments.editing_bio = false;
+        self.state.moments.expanded_album_post_id = None;
+        self.state.moments.sub_view = super::moments_state::MomentsSubView::ProfileAlbum {
+            actor_id: trimmed.clone(),
+        };
+        if self.has_active_editorial_input() {
+            self.state.blur_input();
+        }
+        cx.notify();
+
+        // Opportunistically hydrate remote cover & bio for this actor when authenticated.
+        if can_sync_moments_remote(&self.client) {
+            if let Some(svc) = self.feed_service.clone() {
+                let client = Arc::clone(&self.client);
+                let rt_handle = self.facade.runtime_handle().clone();
+                cx.spawn(
+                    async move |weak: gpui::WeakEntity<Self>, app: &mut gpui::AsyncApp| {
+                        let res = super::workspace::run_on_community_tokio(&rt_handle, async move {
+                            client
+                                .fabushi_moments_get_profile_with_active_token(Some(&trimmed))
+                                .await
+                        })
+                        .await;
+                        if let Ok(Ok(resp)) = res {
+                            let remote = feed_profile_from_moment_dto(resp.profile);
+                            let should_apply = svc
+                                .get_moment_profile(&remote.actor_id)
+                                .ok()
+                                .flatten()
+                                .is_none_or(|local| remote.updated_at_ms >= local.updated_at_ms);
+                            if should_apply {
+                                let _ = svc.upsert_moment_profile(remote);
+                            }
+                            let _ = weak.update(app, |this, cx| {
+                                this.refresh_editorial_feed(cx);
+                                this.prefetch_visible_moment_media(cx);
+                            });
+                        }
+                    },
+                )
+                .detach();
+            }
+        }
+    }
+
+    pub(super) fn return_to_moments_feed(&mut self, cx: &mut gpui::Context<Self>) {
+        self.state.moments.sub_view = super::moments_state::MomentsSubView::Feed;
+        self.state.moments.expanded_album_post_id = None;
+        self.state.moments.editing_bio = false;
+        self.state.moments.close_transient_popovers();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_moment_identity_switcher(&mut self, cx: &mut gpui::Context<Self>) {
+        let next = !self.state.moments.identity_switcher_open;
+        self.state.moments.close_transient_popovers();
+        self.state.moments.identity_switcher_open = next;
+        cx.notify();
+    }
+
+    pub(super) fn select_moment_identity(
+        &mut self,
+        actor_id: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.state.moments.active_identity_id = actor_id.clone();
+        self.state.moments.close_transient_popovers();
+        self.state.moments.editing_bio = false;
+        if matches!(
+            self.state.moments.sub_view,
+            super::moments_state::MomentsSubView::ProfileAlbum { .. }
+        ) {
+            self.state.moments.sub_view =
+                super::moments_state::MomentsSubView::ProfileAlbum { actor_id };
+            self.state.moments.expanded_album_post_id = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_moment_cover_picker(&mut self, cx: &mut gpui::Context<Self>) {
+        let next = !self.state.moments.cover_picker_open;
+        self.state.moments.close_transient_popovers();
+        self.state.moments.cover_picker_open = next;
+        cx.notify();
+    }
+
+    fn build_updated_header_profile(
+        &self,
+        cover_preset: Option<String>,
+        cover_image_url: Option<Option<String>>,
+        bio: Option<String>,
+    ) -> FeedMomentProfile {
+        let is_zh = self.language_id.starts_with("zh");
+        let actor = self.state.moments.header_actor(is_zh);
+        let existing = self.state.moments.profile_for_actor(&actor.actor_id).cloned();
+        let mut profile = existing.unwrap_or_else(|| FeedMomentProfile {
+            actor_id: actor.actor_id.clone(),
+            actor_kind: actor.actor_kind,
+            display_name: actor.display_name.clone(),
+            bio: actor.bio.clone(),
+            cover_image_url: None,
+            cover_preset: fabushi_harness::feed::DEFAULT_COVER_PRESET.to_string(),
+            avatar_shape: actor.avatar_shape.clone(),
+            avatar_color: actor.avatar_color.clone(),
+            avatar_url: actor.avatar_url.clone(),
+            bot_id: actor.bot_id,
+            updated_at_ms: chrono::Utc::now().timestamp_millis(),
+        });
+        profile.display_name = actor.display_name;
+        profile.actor_kind = actor.actor_kind;
+        profile.bot_id = actor.bot_id;
+        if let Some(p) = cover_preset {
+            profile.cover_preset = p;
+        }
+        if let Some(img_opt) = cover_image_url {
+            profile.cover_image_url = img_opt;
+        }
+        if let Some(b) = bio {
+            profile.bio = b;
+        }
+        profile.updated_at_ms = chrono::Utc::now().timestamp_millis();
+        profile
+    }
+
+    fn persist_and_sync_moment_profile(
+        &mut self,
+        profile: FeedMomentProfile,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if let Some(svc) = self.feed_service.clone() {
+            if let Ok(saved) = svc.upsert_moment_profile(profile.clone()) {
+                self.state
+                    .moments
+                    .profiles
+                    .insert(saved.actor_id.clone(), saved.clone());
+                self.refresh_editorial_feed(cx);
+                if can_sync_moments_remote(&self.client) {
+                    let client = Arc::clone(&self.client);
+                    let rt_handle = self.facade.runtime_handle().clone();
+                    rt_handle.spawn(async move {
+                        let mut remote_prof = saved;
+                        if let Some(cover) = remote_prof.cover_image_url.clone() {
+                            let is_local_file = !cover.starts_with("http://")
+                                && !cover.starts_with("https://")
+                                && !cover.starts_with("/api/v1/media/")
+                                && Path::new(&cover).is_file();
+                            if is_local_file {
+                                remote_prof.cover_image_url =
+                                    upload_local_image_for_moment(&client, &cover).await;
+                            }
+                        }
+                        let req = profile_update_request_from_profile(&remote_prof);
+                        let _ = client
+                            .fabushi_moments_update_profile_with_active_token(&req)
+                            .await;
+                    });
+                }
+            }
+        } else {
+            self.state
+                .moments
+                .profiles
+                .insert(profile.actor_id.clone(), profile);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_moment_cover_preset(
+        &mut self,
+        preset_id: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.state.moments.cover_picker_open = false;
+        let profile = self.build_updated_header_profile(Some(preset_id), Some(None), None);
+        self.persist_and_sync_moment_profile(profile, cx);
+    }
+
+    pub(super) fn clear_moment_cover_image(&mut self, cx: &mut gpui::Context<Self>) {
+        self.state.moments.cover_picker_open = false;
+        let profile = self.build_updated_header_profile(
+            Some(fabushi_harness::feed::DEFAULT_COVER_PRESET.to_string()),
+            Some(None),
+            None,
+        );
+        self.persist_and_sync_moment_profile(profile, cx);
+    }
+
+    pub(super) fn pick_moment_cover_image(&mut self, cx: &mut gpui::Context<Self>) {
+        self.state.moments.cover_picker_open = false;
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(
+            async move |weak: gpui::WeakEntity<Self>, app: &mut gpui::AsyncApp| {
+                if let Ok(Ok(Some(paths))) = rx.await {
+                    if let Some(first) = paths.into_iter().find(|p| guess_image_mime(p).is_some()) {
+                        let path_str = first.to_string_lossy().to_string();
+                        let _ = weak.update(app, |this, cx| {
+                            let profile =
+                                this.build_updated_header_profile(None, Some(Some(path_str)), None);
+                            this.persist_and_sync_moment_profile(profile, cx);
+                        });
+                    }
+                }
+            },
+        )
+        .detach();
+    }
+
+    pub(super) fn begin_edit_moment_bio(&mut self, cx: &mut gpui::Context<Self>) {
+        let is_zh = self.language_id.starts_with("zh");
+        let actor = self.state.moments.header_actor(is_zh);
+        let cur = self
+            .state
+            .moments
+            .bio_for_actor(&actor.actor_id, &actor.bio);
+        self.state.moments.bio_draft = cur;
+        self.state.moments.editing_bio = true;
+        self.state.moments.close_transient_popovers();
+        self.state
+            .focus_input(super::state::ActiveCommunityInput::MomentProfileBio);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_edit_moment_bio(&mut self, cx: &mut gpui::Context<Self>) {
+        self.state.moments.editing_bio = false;
+        if self.state.active_input == super::state::ActiveCommunityInput::MomentProfileBio {
+            self.state.blur_input();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn save_moment_profile_bio(&mut self, cx: &mut gpui::Context<Self>) {
+        let bio = self.state.moments.bio_draft.trim().to_string();
+        self.state.moments.editing_bio = false;
+        if self.state.active_input == super::state::ActiveCommunityInput::MomentProfileBio {
+            self.state.blur_input();
+        }
+        let profile = self.build_updated_header_profile(None, None, Some(bio));
+        self.persist_and_sync_moment_profile(profile, cx);
+    }
+
+    pub(super) fn toggle_moment_composer(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.state.moments.composer_open {
+            self.close_moment_composer(cx);
+        } else {
+            self.open_moment_composer(cx);
+        }
+    }
+
+    pub(super) fn open_moment_composer(&mut self, cx: &mut gpui::Context<Self>) {
+        self.state.moments.close_transient_popovers();
+        self.state.moments.composer_open = true;
+        self.state.moments.composer_error = None;
+        self.state
+            .focus_input(super::state::ActiveCommunityInput::MomentComposerBody);
+        cx.notify();
+    }
+
+    pub(super) fn close_moment_composer(&mut self, cx: &mut gpui::Context<Self>) {
+        self.state.moments.composer_open = false;
+        self.state.moments.composer_error = None;
+        if matches!(
+            self.state.active_input,
+            super::state::ActiveCommunityInput::MomentComposerBody
+                | super::state::ActiveCommunityInput::MomentComposerTags
+        ) {
+            self.state.blur_input();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn pick_moment_composer_images(&mut self, cx: &mut gpui::Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(
+            async move |weak: gpui::WeakEntity<Self>, app: &mut gpui::AsyncApp| {
+                if let Ok(Ok(Some(paths))) = rx.await {
+                    let _ = weak.update(app, |this, cx| {
+                        let mut added = false;
+                        for path in paths {
+                            if this.state.moments.composer_media.len()
+                                >= fabushi_harness::feed::MAX_MOMENT_MEDIA_ITEMS
+                            {
+                                break;
+                            }
+                            let Some(mime) = guess_image_mime(&path) else {
+                                continue;
+                            };
+                            let lp = path.to_string_lossy().to_string();
+                            if this
+                                .state
+                                .moments
+                                .composer_media
+                                .iter()
+                                .any(|m| m.local_path == lp)
+                            {
+                                continue;
+                            }
+                            let filename = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("photo.png")
+                                .to_string();
+                            this.state.moments.composer_media.push(
+                                super::moments_state::MomentDraftMediaItem {
+                                    local_path: lp,
+                                    filename,
+                                    mime_type: mime.to_string(),
+                                },
+                            );
+                            added = true;
+                        }
+                        if added {
+                            this.state.moments.composer_error = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+        )
+        .detach();
+    }
+
+    pub(super) fn remove_moment_composer_image(
+        &mut self,
+        idx: usize,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if idx < self.state.moments.composer_media.len() {
+            self.state.moments.composer_media.remove(idx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn submit_moment_post(&mut self, cx: &mut gpui::Context<Self>) {
+        let lang = self.language_id.as_str();
+        let is_zh = lang.starts_with("zh");
+        let body = self.state.moments.composer_body_draft.trim().to_string();
+        if body.is_empty() {
+            self.state.moments.composer_error = Some(
+                crate::i18n::tr_str(lang, "请输入动态正文内容", "Please enter some text to post")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(svc) = self.feed_service.clone() else {
+            self.state.moments.composer_error = Some(
+                crate::i18n::tr_str(lang, "本地动态服务尚未就绪", "Local feed service not ready")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+
+        let actor = self.state.moments.active_identity(is_zh);
+        let tags = super::moments_state::parse_tags_input(&self.state.moments.composer_tags_draft);
+        let staged_media = self.state.moments.composer_media.clone();
+        let media: Vec<FeedMomentMedia> = staged_media
+            .iter()
+            .enumerate()
+            .map(|(i, item)| FeedMomentMedia {
+                id: format!("local_img_{i}"),
+                url: None,
+                local_path: Some(item.local_path.clone()),
+                caption: None,
+                width: None,
+                height: None,
+                mime_type: Some(item.mime_type.clone()),
+            })
+            .collect();
+
+        let input = fabushi_harness::feed::PublishMomentInput {
+            author: actor.to_moment_actor_identity(),
+            title: None,
+            body,
+            media,
+            tags,
+            moment_origin: FeedPostOrigin::Manual,
+            ..Default::default()
+        };
+
+        match svc.publish_moment(input) {
+            Ok(created) => {
+                self.state.moments.composer_body_draft.clear();
+                self.state.moments.composer_tags_draft.clear();
+                self.state.moments.composer_media.clear();
+                self.state.moments.composer_error = None;
+                self.state.moments.composer_open = false;
+                self.state.blur_input();
+                self.refresh_editorial_feed(cx);
+
+                if can_sync_moments_remote(&self.client) {
+                    let client = Arc::clone(&self.client);
+                    let svc_bg = Arc::clone(&svc);
+                    let rt_handle = self.facade.runtime_handle().clone();
+                    rt_handle.spawn(async move {
+                        let local_id = created.id.clone();
+                        let mut post_for_remote = created;
+                        for m in &mut post_for_remote.media {
+                            if m.url.is_none() {
+                                if let Some(ref lp) = m.local_path {
+                                    m.url = upload_local_image_for_moment(&client, lp).await;
+                                }
+                            }
+                        }
+                        let uploaded_local_media = post_for_remote.media.clone();
+                        let req = publish_request_from_feed_post(&post_for_remote);
+                        if let Ok(resp) = client
+                            .fabushi_moments_publish_with_id_with_active_token(Some(&local_id), &req)
+                            .await
+                        {
+                            let remote_post = feed_post_from_moment_dto(resp.post);
+                            let remote_id = remote_post.id.clone();
+                            if !reconcile_published_moment_in_store(
+                                &svc_bg,
+                                &local_id,
+                                &uploaded_local_media,
+                                remote_post,
+                            ) {
+                                let _ = client
+                                    .fabushi_moments_delete_with_active_token(&remote_id)
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            }
+            Err(err) => {
+                self.state.moments.composer_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn toggle_moment_post_action_popover(
+        &mut self,
+        post_id: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.state.moments.action_popover_post_id.as_deref() == Some(post_id.as_str()) {
+            self.state.moments.action_popover_post_id = None;
+        } else {
+            self.state.moments.close_transient_popovers();
+            self.state.moments.action_popover_post_id = Some(post_id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_moment_like(&mut self, post_id: String, cx: &mut gpui::Context<Self>) {
+        self.state.moments.action_popover_post_id = None;
+        let is_zh = self.language_id.starts_with("zh");
+        let actor = self
+            .state
+            .moments
+            .active_identity(is_zh)
+            .to_moment_actor_identity();
+        let svc_opt = self.feed_service.clone();
+        if let Some(ref svc) = svc_opt {
+            let _ = svc.toggle_moment_like(&post_id, actor.clone());
+            self.refresh_editorial_feed(cx);
+        }
+        if can_sync_moments_remote(&self.client) {
+            let client = Arc::clone(&self.client);
+            let req = toggle_like_request_from_identity(&actor);
+            let actor_kind = actor.actor_kind;
+            let human_actor_id = self
+                .state
+                .moments
+                .human_identity
+                .as_ref()
+                .map(|h| h.actor_id.clone());
+            let pid = post_id;
+            self.facade.runtime_handle().spawn(async move {
+                if let Ok(resp) = client
+                    .fabushi_moments_toggle_like_with_active_token(&pid, &req)
+                    .await
+                {
+                    if let Some(svc_bg) = svc_opt {
+                        let server_likes: Vec<FeedMomentLike> =
+                            resp.likes.into_iter().map(like_from_dto).collect();
+                        reconcile_toggled_moment_likes_in_store(
+                            &svc_bg,
+                            &pid,
+                            server_likes,
+                            resp.liked,
+                            human_actor_id.as_deref(),
+                            actor_kind,
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    pub(super) fn begin_moment_comment(
+        &mut self,
+        post_id: String,
+        reply_to_comment_id: Option<String>,
+        reply_to_author_name: Option<String>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.state.moments.close_transient_popovers();
+        if self.state.moments.commenting_post_id.as_deref() != Some(post_id.as_str()) {
+            self.state.moments.comment_draft.clear();
+        }
+        self.state.moments.commenting_post_id = Some(post_id);
+        self.state.moments.comment_reply_to_id = reply_to_comment_id;
+        self.state.moments.comment_reply_to_name = reply_to_author_name;
+        self.state
+            .focus_input(super::state::ActiveCommunityInput::MomentCommentInput);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_moment_comment(&mut self, cx: &mut gpui::Context<Self>) {
+        self.state.moments.commenting_post_id = None;
+        self.state.moments.comment_reply_to_id = None;
+        self.state.moments.comment_reply_to_name = None;
+        self.state.moments.comment_draft.clear();
+        if self.state.active_input == super::state::ActiveCommunityInput::MomentCommentInput {
+            self.state.blur_input();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_moment_comment(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(post_id) = self.state.moments.commenting_post_id.clone() else {
+            return;
+        };
+        let body = self.state.moments.comment_draft.trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        let is_zh = self.language_id.starts_with("zh");
+        let actor = self
+            .state
+            .moments
+            .active_identity(is_zh)
+            .to_moment_actor_identity();
+        let input = AddMomentCommentInput {
+            post_id: post_id.clone(),
+            author: actor,
+            body,
+            reply_to_comment_id: self.state.moments.comment_reply_to_id.clone(),
+            reply_to_author_name: self.state.moments.comment_reply_to_name.clone(),
+        };
+        if let Some(svc) = self.feed_service.clone() {
+            if let Ok(local_comment) = svc.add_moment_comment(input.clone()) {
+                let local_comment_id = local_comment.id.clone();
+                self.cancel_moment_comment(cx);
+                self.refresh_editorial_feed(cx);
+                if can_sync_moments_remote(&self.client) {
+                    let client = Arc::clone(&self.client);
+                    let svc_bg = Arc::clone(&svc);
+                    let req = add_comment_request_from_input(&input);
+                    self.facade.runtime_handle().spawn(async move {
+                        if let Ok(resp) = client
+                            .fabushi_moments_add_comment_with_active_token(&post_id, &req)
+                            .await
+                        {
+                            let canonical = comment_from_dto(resp.comment);
+                            let canonical_id = canonical.id.clone();
+                            let outcome = reconcile_added_moment_comment_in_store(
+                                &svc_bg,
+                                &post_id,
+                                &local_comment_id,
+                                canonical,
+                            );
+                            if outcome == CommentReconcileOutcome::DeletedLocallyBeforeSync {
+                                let _ = client
+                                    .fabushi_moments_delete_comment_with_active_token(
+                                        &post_id,
+                                        &canonical_id,
+                                    )
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn delete_moment_comment(
+        &mut self,
+        post_id: String,
+        comment_id: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.delete_moment_comment(&comment_id, None);
+            self.refresh_editorial_feed(cx);
+        }
+        if can_sync_moments_remote(&self.client) {
+            let client = Arc::clone(&self.client);
+            self.facade.runtime_handle().spawn(async move {
+                let _ = client
+                    .fabushi_moments_delete_comment_with_active_token(&post_id, &comment_id)
+                    .await;
+            });
+        }
+    }
+
+    pub(super) fn delete_moment_post(&mut self, post_id: String, cx: &mut gpui::Context<Self>) {
+        self.state.moments.action_popover_post_id = None;
+        if self.state.moments.expanded_album_post_id.as_deref() == Some(post_id.as_str()) {
+            self.state.moments.expanded_album_post_id = None;
+        }
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.delete_moment_post(&post_id);
+            self.refresh_editorial_feed(cx);
+        } else {
+            self.state.moments.posts.retain(|p| p.id != post_id);
+            cx.notify();
+        }
+        if can_sync_moments_remote(&self.client) {
+            let client = Arc::clone(&self.client);
+            self.facade.runtime_handle().spawn(async move {
+                let _ = client
+                    .fabushi_moments_delete_with_active_token(&post_id)
+                    .await;
+            });
+        }
+    }
+
+    pub(super) fn ask_active_bot_publish_moment(&mut self, cx: &mut gpui::Context<Self>) {
+        let is_zh = self.language_id.starts_with("zh");
+        let active = self.state.moments.active_identity(is_zh);
+        if let Some(bot_user_id) = active.bot_id {
+            self.ask_specific_bot_publish_moment(
+                bot_user_id,
+                active.chat_id,
+                active.display_name,
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn ask_specific_bot_publish_moment(
+        &mut self,
+        bot_user_id: i64,
+        chat_id: Option<u64>,
+        bot_name: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.state.moments.composer_open = false;
+        self.state.moments.close_transient_popovers();
+        self.state.blur_input();
+        self.emit_action(
+            super::state::CommunityWorkspaceAction::AskBotPublishMoment {
+                bot_user_id,
+                chat_id,
+                bot_name,
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn toggle_moment_body_expanded(
+        &mut self,
+        post_id: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if !self.state.moments.expanded_body_post_ids.remove(&post_id) {
+            self.state.moments.expanded_body_post_ids.insert(post_id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_moment_comments_expanded(
+        &mut self,
+        post_id: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if !self
+            .state
+            .moments
+            .expanded_comments_post_ids
+            .remove(&post_id)
+        {
+            self.state
+                .moments
+                .expanded_comments_post_ids
+                .insert(post_id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_album_post_expanded(
+        &mut self,
+        post_id: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.state.moments.expanded_album_post_id.as_deref() == Some(post_id.as_str()) {
+            self.state.moments.expanded_album_post_id = None;
+        } else {
+            self.state.moments.expanded_album_post_id = Some(post_id);
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moment_dto_converts_cleanly_to_domain_feed_post_and_publish_request() {
+        let dto = FabushiMomentPostDto {
+            id: "fpost_sync_1".into(),
+            title: "Zero-copy fix".into(),
+            body: "Resolved WAL contention in SQLite.".into(),
+            author_id: Some("bot:7".into()),
+            author_name: "BuilderBot".into(),
+            author_kind: FabushiMomentAuthorKindDto::Bot,
+            author_bot_id: Some(7),
+            author_avatar_shape: Some("plush:nexo".into()),
+            author_avatar_color: Some("blue".into()),
+            media: vec![FabushiMomentMediaDto {
+                id: "m1".into(),
+                url: Some("/api/v1/media/stream/abc".into()),
+                mime_type: Some("image/png".into()),
+                ..Default::default()
+            }],
+            tags: vec!["rust".into()],
+            source_origin: FabushiMomentOriginDto::BotAutonomous,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+            ..Default::default()
+        };
+        let post = feed_post_from_moment_dto(dto);
+        assert_eq!(post.author_kind, FeedAuthorKind::Bot);
+        assert_eq!(post.author_bot_id, Some(7));
+        assert_eq!(post.moment_origin, FeedPostOrigin::BotAutonomous);
+        assert_eq!(post.media.len(), 1);
+
+        let req = publish_request_from_feed_post(&post);
+        assert_eq!(req.author_kind, FabushiMomentAuthorKindDto::Bot);
+        assert_eq!(req.author_bot_id, Some(7));
+        assert_eq!(req.source_origin, FabushiMomentOriginDto::BotAutonomous);
+        assert_eq!(req.media.len(), 1);
+        assert_eq!(req.tags, vec!["rust"]);
+    }
+
+    #[test]
+    fn extract_moment_media_file_id_parses_stream_and_direct_refs_and_rejects_unsafe() {
+        assert_eq!(
+            extract_moment_media_file_id("/api/v1/media/stream/abc-123"),
+            Some("abc-123".to_string())
+        );
+        assert_eq!(
+            extract_moment_media_file_id("/api/v1/media/avatar_99"),
+            Some("avatar_99".to_string())
+        );
+        assert_eq!(
+            extract_moment_media_file_id(
+                "http://127.0.0.1:8080/api/v1/media/stream/img_42?size=orig#top"
+            ),
+            Some("img_42".to_string())
+        );
+        assert_eq!(
+            extract_moment_media_file_id("https://api.fabushi.example/api/v1/media/cover_7"),
+            Some("cover_7".to_string())
+        );
+        assert_eq!(
+            extract_moment_media_file_id("https://cdn.example.com/photo.png"),
+            None
+        );
+        assert_eq!(
+            extract_moment_media_file_id("/api/v1/media/stream/../secret"),
+            None
+        );
+        assert_eq!(extract_moment_media_file_id("/api/v1/media/stream/"), None);
+        assert_eq!(extract_moment_media_file_id("/api/v1/media/stream"), None);
+    }
+
+    #[test]
+    fn merge_local_and_remote_moment_media_preserves_local_paths_when_uploads_fail() {
+        let local_staged = vec![
+            FeedMomentMedia {
+                id: "local_img_0".into(),
+                url: None, // simulated failed upload
+                local_path: Some("/tmp/photo_0.png".into()),
+                caption: None,
+                width: None,
+                height: None,
+                mime_type: Some("image/png".into()),
+            },
+            FeedMomentMedia {
+                id: "local_img_1".into(),
+                url: Some("/api/v1/media/stream/fid_ok_1".into()),
+                local_path: Some("/tmp/photo_1.png".into()),
+                caption: None,
+                width: None,
+                height: None,
+                mime_type: Some("image/png".into()),
+            },
+        ];
+
+        // Server returns only item 1 (with a server-rewritten media id).
+        let remote_partial = vec![FeedMomentMedia {
+            id: "fmedia_srv_1".into(),
+            url: Some("/api/v1/media/stream/fid_ok_1".into()),
+            local_path: None,
+            caption: None,
+            width: Some(800),
+            height: Some(600),
+            mime_type: None,
+        }];
+        let merged = merge_local_and_remote_moment_media(&local_staged, remote_partial);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].local_path.as_deref(), Some("/tmp/photo_0.png"));
+        assert_eq!(merged[0].url, None);
+        assert_eq!(merged[1].id, "fmedia_srv_1");
+        assert_eq!(
+            merged[1].url.as_deref(),
+            Some("/api/v1/media/stream/fid_ok_1")
+        );
+        assert_eq!(merged[1].local_path.as_deref(), Some("/tmp/photo_1.png"));
+        assert_eq!(merged[1].mime_type.as_deref(), Some("image/png"));
+
+        // Full upload failure keeps every local image intact.
+        let merged_all_failed = merge_local_and_remote_moment_media(&local_staged, Vec::new());
+        assert_eq!(merged_all_failed.len(), 2);
+        assert_eq!(
+            merged_all_failed[0].local_path.as_deref(),
+            Some("/tmp/photo_0.png")
+        );
+        assert_eq!(
+            merged_all_failed[1].local_path.as_deref(),
+            Some("/tmp/photo_1.png")
+        );
+    }
+
+    #[test]
+    fn reconcile_comment_like_and_publish_eliminates_duplicates_and_preserves_inflight_state() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = Arc::new(
+            fabushi_harness::storage::FabushiStateDb::open(
+                dir.path().join("moments_sync_reconcile.db"),
+            )
+            .expect("db"),
+        );
+        let svc = Arc::new(FabushiFeedService::new(db, None));
+
+        let alice = MomentActorIdentity {
+            actor_id: "user:42".into(),
+            actor_kind: FeedAuthorKind::Human,
+            display_name: "Alice".into(),
+            bot_id: None,
+            avatar_shape: None,
+            avatar_color: None,
+            avatar_url: None,
+        };
+
+        let created = svc
+            .publish_moment(fabushi_harness::feed::PublishMomentInput {
+                author: alice.clone(),
+                title: None,
+                body: "Testing Moments sync reconciliation".into(),
+                media: vec![FeedMomentMedia {
+                    id: "local_img_0".into(),
+                    url: None,
+                    local_path: Some("/tmp/local_only.png".into()),
+                    caption: None,
+                    width: None,
+                    height: None,
+                    mime_type: Some("image/png".into()),
+                }],
+                tags: vec!["sync".into()],
+                moment_origin: FeedPostOrigin::Manual,
+                ..Default::default()
+            })
+            .expect("publish local moment");
+
+        // User likes the post while publish is still in flight.
+        let _ = svc
+            .toggle_moment_like(&created.id, alice.clone())
+            .expect("local like");
+
+        // Server acknowledges the exact same post ID (`?id=<local_id>`) with empty media/likes.
+        let mut remote_ack = created.clone();
+        remote_ack.media.clear();
+        remote_ack.likes.clear();
+        remote_ack.is_liked = false;
+        assert!(reconcile_published_moment_in_store(
+            &svc,
+            &created.id,
+            &created.media,
+            remote_ack
+        ));
+
+        let after_pub = svc.get_post(&created.id).expect("get").expect("present");
+        assert_eq!(after_pub.id, created.id);
+        assert_eq!(after_pub.media.len(), 1);
+        assert_eq!(
+            after_pub.media[0].local_path.as_deref(),
+            Some("/tmp/local_only.png")
+        );
+        assert_eq!(after_pub.likes.len(), 1);
+        assert!(after_pub.is_liked);
+
+        // User adds a comment locally, then server returns canonical ID `fcmt_server_1`.
+        let local_cmt = svc
+            .add_moment_comment(AddMomentCommentInput {
+                post_id: created.id.clone(),
+                author: alice.clone(),
+                body: "Great progress!".into(),
+                reply_to_comment_id: None,
+                reply_to_author_name: None,
+            })
+            .expect("add local comment");
+
+        let canonical_cmt = FeedMomentComment {
+            id: "fcmt_server_1".into(),
+            post_id: created.id.clone(),
+            author_id: alice.actor_id.clone(),
+            author_kind: alice.actor_kind,
+            author_name: alice.display_name.clone(),
+            author_avatar_shape: None,
+            author_avatar_color: None,
+            author_avatar_url: None,
+            reply_to_comment_id: None,
+            reply_to_author_name: None,
+            body: "Great progress!".into(),
+            created_at_ms: local_cmt.created_at_ms + 1,
+        };
+        assert_eq!(
+            reconcile_added_moment_comment_in_store(
+                &svc,
+                &created.id,
+                &local_cmt.id,
+                canonical_cmt.clone()
+            ),
+            CommentReconcileOutcome::Reconciled
+        );
+
+        let after_cmt = svc.get_post(&created.id).expect("get").expect("present");
+        assert_eq!(after_cmt.comments.len(), 1);
+        assert_eq!(after_cmt.comments[0].id, "fcmt_server_1");
+
+        // Subsequent remote sync with the same server comment never duplicates it.
+        let mut remote_sync_post = after_cmt.clone();
+        remote_sync_post.comments = vec![canonical_cmt];
+        let _ = svc.upsert_remote_moments(vec![remote_sync_post]);
+        let after_sync = svc.get_post(&created.id).expect("get").expect("present");
+        assert_eq!(after_sync.comments.len(), 1);
+        assert_eq!(after_sync.comments[0].id, "fcmt_server_1");
+
+        // Reconciling a remote unlike removes the like cleanly.
+        reconcile_toggled_moment_likes_in_store(
+            &svc,
+            &created.id,
+            Vec::new(),
+            false,
+            Some("user:42"),
+            FeedAuthorKind::Human,
+        );
+        let after_unlike = svc.get_post(&created.id).expect("get").expect("present");
+        assert!(after_unlike.likes.is_empty());
+        assert!(!after_unlike.is_liked);
+    }
+}

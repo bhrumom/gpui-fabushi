@@ -56,6 +56,7 @@ const DIRECT_CORE_TOOL_NAMES: &[&str] = &[
     "session_search",
     "todo",
     "clarify",
+    "fabushi_moment_publish",
 ];
 
 /// Per-user account-isolated Fabushi harness operations handle backed by one per-user
@@ -255,6 +256,8 @@ impl FabushiHarnessService {
             Some(Arc::clone(&memory_service)),
         ));
         let _ = fabushi_bots.attach_feed_service_with_driver(Arc::clone(&feed_service), None, None);
+        let server_moment_cb = build_server_moment_published_callback(db.clone(), None);
+        fabushi_bots.set_moment_published_callback(Some(server_moment_cb));
 
         let workflows_root = bootstrap.data_root.join("workflows");
         std::fs::create_dir_all(&workflows_root).map_err(|e| {
@@ -617,7 +620,12 @@ impl FabushiHarnessService {
         engine.providers().set_multi_tenant_server_mode(true);
         engine.set_bound_agent_id(format!("user_{}_core", user_id.0));
         engine.set_computer_provider(computers);
+        let moment_cb_db = (*db).clone();
         engine.set_agentic_backend(db);
+        engine.set_moment_published_callback(Some(build_server_moment_published_callback(
+            moment_cb_db,
+            Some(user_id.0 as i64),
+        )));
         engine.set_workflow_service(Arc::clone(&self.workflow_service));
         engine.set_permission_dock(permission_dock);
         engine.set_shared_mcp_registry(mcp_registry);
@@ -944,6 +952,7 @@ impl FabushiHarnessService {
                 "reactive_scheduler",
                 "unified_rpc_v3",
                 "personal_editorial_feed",
+                "social_moments",
             ]
             .into_iter()
             .map(str::to_string)
@@ -951,6 +960,21 @@ impl FabushiHarnessService {
             deprecated_routes,
         }
     }
+}
+
+/// Builds a server-side callback for `HermesEngine::set_moment_published_callback` that
+/// idempotently mirrors published `fabushi_harness::FeedPost` items into V62 `fabushi_moments_posts`.
+pub fn build_server_moment_published_callback(
+    db: crate::db::ServerDatabase,
+    fallback_owner_user_id: Option<i64>,
+) -> Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync> {
+    Arc::new(move |post: fabushi_harness::FeedPost| {
+        crate::routes::fabushi_moments::persist_harness_feed_post_to_server_moments(
+            &db,
+            fallback_owner_user_id,
+            &post,
+        );
+    })
 }
 
 fn workspace_init_err(user_id: UserId, stage: &str, err: &dyn std::fmt::Display) -> Response {
@@ -979,7 +1003,9 @@ fn build_initial_tool_catalog() -> FabushiToolCatalog {
             ToolExposureTier::DirectScene {
                 scene: "browser".to_string(),
             }
-        } else if gpui_telegram_agent::is_personal_feed_tool(&spec.name) {
+        } else if gpui_telegram_agent::is_personal_feed_tool(&spec.name)
+            || fabushi_harness::is_moment_tool(&spec.name)
+        {
             ToolExposureTier::DirectScene {
                 scene: "personal_feed".to_string(),
             }
@@ -997,6 +1023,7 @@ fn build_initial_tool_catalog() -> FabushiToolCatalog {
             concurrency_safe: spec.read_only && spec.parallel_safe,
         });
     }
+    let _ = fabushi_harness::register_moment_tools_into_catalog(&mut catalog);
     catalog
 }
 
@@ -1120,6 +1147,12 @@ mod tests {
         assert!(catalog_resp.summary.total_registered > catalog_resp.summary.direct_schema_count);
         assert!(catalog_resp.summary.deferred_directory_count > 0);
         assert!(!catalog_resp.search_hits.is_empty());
+        assert!(
+            catalog_resp
+                .direct_tools
+                .iter()
+                .any(|name| name == "fabushi_moment_publish")
+        );
 
         let u1 = svc
             .try_workspace_for_user(UserId(1001), "https://connect.example.com", None)
@@ -1129,5 +1162,31 @@ mod tests {
             .expect("user 1002 workspace");
         assert_ne!(u1.data_dir, u2.data_dir);
         assert_eq!(svc.health_dto().active_user_workspaces, 2);
+
+        // Verify server moment callback mirrors harness FeedPost into V62 moments store.
+        let cb = build_server_moment_published_callback(db.clone(), Some(1001));
+        cb(fabushi_harness::FeedPost {
+            id: "fpost_srv_cb_1".to_string(),
+            title: "Server Bot Insight".to_string(),
+            body: "Batch SQLite hydration avoids N+1 latency.".to_string(),
+            author_id: Some("bot:600042".to_string()),
+            author_name: "OpsBot".to_string(),
+            author_kind: fabushi_harness::FeedAuthorKind::Bot,
+            author_bot_id: Some(600_042),
+            moment_origin: fabushi_harness::FeedPostOrigin::BotAutonomous,
+            created_at_ms: 1_700_000_010_000,
+            updated_at_ms: 1_700_000_010_000,
+            ..Default::default()
+        });
+        let listed = db
+            .list_moments(&crate::db::moments_store::ServerMomentListQuery {
+                viewer_user_id: 1002,
+                author_id: None,
+                author_bot_id: Some(600_042),
+                limit: 10,
+            })
+            .expect("list persisted bot moment");
+        assert_eq!(listed.posts.len(), 1);
+        assert_eq!(listed.posts[0].id, "fpost_srv_cb_1");
     }
 }

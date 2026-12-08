@@ -275,8 +275,8 @@ pub struct FeedAuthorIdentity {
     pub avatar_url: Option<String>,
 }
 
-/// Canonical proactive editorial feed post persisted in `feed_posts`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Canonical proactive editorial feed & Social Moments post persisted in `feed_posts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedPost {
     pub id: String,
     pub title: String,
@@ -309,6 +309,10 @@ pub struct FeedPost {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_rank: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
+    #[serde(default)]
+    pub author_kind: crate::feed::moments_types::FeedAuthorKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_bot_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_agent_id: Option<String>,
@@ -321,6 +325,16 @@ pub struct FeedPost {
     pub author_avatar_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_avatar_url: Option<String>,
+    #[serde(default)]
+    pub media: Vec<crate::feed::moments_types::FeedMomentMedia>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub moment_origin: crate::feed::moments_types::FeedPostOrigin,
+    #[serde(default)]
+    pub likes: Vec<crate::feed::moments_types::FeedMomentLike>,
+    #[serde(default)]
+    pub comments: Vec<crate::feed::moments_types::FeedMomentComment>,
     pub trigger_kind: FeedTriggerKind,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,

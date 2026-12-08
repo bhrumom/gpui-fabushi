@@ -209,6 +209,12 @@ pub(crate) fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> 
         tx.pragma_update(None, "user_version", 7u32)?;
         tx.commit()?;
     }
+    if current < 8 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::feed::moments_schema::migrate_v8(&tx)?;
+        tx.pragma_update(None, "user_version", 8u32)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -233,6 +239,26 @@ pub(crate) fn seed_v5_schema_for_test(conn: &mut Connection) -> Result<(), Stora
         tx.pragma_update(None, "user_version", 5u32)?;
         tx.commit()?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn init_v6_schema_for_test(conn: &mut Connection) -> Result<(), StorageError> {
+    seed_v5_schema_for_test(conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::feed::schema::migrate_v6(&tx)?;
+    tx.pragma_update(None, "user_version", 6u32)?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn init_v7_schema_for_test(conn: &mut Connection) -> Result<(), StorageError> {
+    init_v6_schema_for_test(conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::feed::schema::migrate_v7(&tx)?;
+    tx.pragma_update(None, "user_version", 7u32)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -557,12 +583,12 @@ mod tests {
             .expect("query before");
         assert_eq!(has_drafts_before, 0);
 
-        run_migrations(&mut conn).expect("upgrade v4 -> v7");
+        run_migrations(&mut conn).expect("upgrade v4 -> v8");
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("version");
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
 
         let has_drafts_after: i64 = conn
             .query_row(
@@ -592,5 +618,115 @@ mod tests {
             )
             .expect("query feed_posts v7 cols");
         assert_eq!(has_v7_cols, 8);
+
+        let has_v8_cols: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('feed_posts')
+                 WHERE name IN ('author_id', 'author_kind', 'media_json', 'tags_json', 'moment_origin')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query feed_posts v8 cols");
+        assert_eq!(has_v8_cols, 5);
+
+        let has_moments_likes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'feed_post_likes'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query likes table");
+        assert_eq!(has_moments_likes, 1);
+    }
+
+    #[test]
+    fn v6_and_v7_feed_databases_upgrade_cleanly_to_v8_and_fresh_v8_init_works() {
+        let mut conn_v6 = Connection::open_in_memory().expect("in-memory v6 sqlite");
+        init_v6_schema_for_test(&mut conn_v6).expect("init v6");
+        let v6_ver: u32 = conn_v6
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("v6 version");
+        assert_eq!(v6_ver, 6);
+        run_migrations(&mut conn_v6).expect("upgrade v6 -> v8");
+        let v6_after: u32 = conn_v6
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("v8 version from v6");
+        assert_eq!(v6_after, 8);
+        let v6_cols: i64 = conn_v6
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('feed_posts')", [], |r| r.get(0))
+            .expect("v6->v8 col count");
+        assert_eq!(v6_cols, 44);
+
+        let mut conn_v7 = Connection::open_in_memory().expect("in-memory v7 sqlite");
+        init_v7_schema_for_test(&mut conn_v7).expect("init v7");
+        let v7_ver: u32 = conn_v7
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("v7 version");
+        assert_eq!(v7_ver, 7);
+        let v7_cols_before: i64 = conn_v7
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('feed_posts')", [], |r| r.get(0))
+            .expect("v7 col count");
+        assert_eq!(v7_cols_before, 39);
+
+        run_migrations(&mut conn_v7).expect("upgrade v7 -> v8");
+        let after_ver: u32 = conn_v7
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("v8 version");
+        assert_eq!(after_ver, 8);
+
+        for col in [
+            "author_bot_id",
+            "author_agent_id",
+            "author_handle",
+            "is_bookmarked",
+            "is_reposted",
+            "like_count",
+            "reply_count",
+            "repost_count",
+            "signal_kind",
+            "severity",
+            "icon_kind",
+            "attachment_cards_json",
+            "source_origin",
+            "dedup_key",
+            "dismissed",
+            "target_chat_hint",
+            "author_id",
+            "author_kind",
+            "media_json",
+            "tags_json",
+            "moment_origin",
+        ] {
+            let present: i64 = conn_v7
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('feed_posts') WHERE name = ?1",
+                    rusqlite::params![col],
+                    |row| row.get(0),
+                )
+                .expect("query feed_posts col");
+            assert_eq!(present, 1, "expected feed_posts.{col} after v7 -> v8");
+        }
+        for table in ["feed_post_likes", "feed_post_comments", "feed_profiles"] {
+            let present: i64 = conn_v7
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    rusqlite::params![table],
+                    |row| row.get(0),
+                )
+                .expect("query v8 table");
+            assert_eq!(present, 1, "expected table {table} after v7 -> v8");
+        }
+
+        // Fresh in-memory database initializes directly to v8 with all 44 columns & Moments tables.
+        let mut fresh = Connection::open_in_memory().expect("fresh sqlite");
+        run_migrations(&mut fresh).expect("fresh v8 init");
+        let fresh_ver: u32 = fresh
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("fresh version");
+        assert_eq!(fresh_ver, 8);
+        let col_count: i64 = fresh
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('feed_posts')", [], |r| r.get(0))
+            .expect("col count");
+        assert_eq!(col_count, 44);
     }
 }

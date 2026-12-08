@@ -186,7 +186,7 @@ struct EditorialBodyLruCache {
     tick: u64,
 }
 
-fn cached_parse_editorial_body_links(
+pub(super) fn cached_parse_editorial_body_links(
     post_id: &str,
     body: &str,
     source_links: &[EditorialSourceLink],
@@ -2029,7 +2029,7 @@ fn render_editorial_post_item(
         .into_any_element()
 }
 
-fn render_editorial_preview_cards(
+pub(super) fn render_editorial_preview_cards(
     post_id: &str,
     cards: &[EditorialPreviewCard],
     post_idx: usize,

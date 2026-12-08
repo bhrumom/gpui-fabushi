@@ -153,9 +153,9 @@ fn schema_v5_database_upgrades_to_v6_and_backfills_like_and_reply_counts() {
         tx.commit().expect("commit v5");
     }
 
-    let db = Arc::new(FabushiStateDb::open(&path).expect("upgrade v5 -> v7"));
+    let db = Arc::new(FabushiStateDb::open(&path).expect("upgrade v5 -> v8"));
     assert_eq!(db.schema_version().expect("version"), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 7);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 8);
 
     let svc = FabushiFeedService::new(db, None);
     let post = svc

@@ -1,0 +1,370 @@
+//! Canonical async HTTP client for Fabushi Social Moments ("动态" / `/api/v1/fabushi/moments/*`).
+
+use gpui_telegram_proto::fabushi_moments_contracts::{
+    FabushiMomentAddCommentRequest, FabushiMomentAddCommentResponse, FabushiMomentDeleteResponse,
+    FabushiMomentProfileResponse, FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest,
+    FabushiMomentPublishResponse, FabushiMomentToggleLikeRequest, FabushiMomentToggleLikeResponse,
+    FabushiMomentsListResponse,
+};
+use reqwest::Method;
+
+use crate::net::http_client::{HttpClient, HttpClientError};
+use crate::net::http_helpers::{decode_json_response, percent_encode_rfc3986};
+
+/// Typed client wrapper for `/api/v1/fabushi/moments/*` endpoints.
+#[derive(Clone)]
+pub struct MomentsClient {
+    http: HttpClient,
+}
+
+impl MomentsClient {
+    pub fn new(http: HttpClient) -> Self {
+        Self { http }
+    }
+
+    pub async fn list_moments(
+        &self,
+        token: &str,
+        author_id: Option<&str>,
+        author_bot_id: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<FabushiMomentsListResponse, HttpClientError> {
+        let path = build_moments_list_path(author_id, author_bot_id, limit);
+        self.http
+            .request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    pub async fn publish_moment(
+        &self,
+        token: &str,
+        req: &FabushiMomentPublishRequest,
+    ) -> Result<FabushiMomentPublishResponse, HttpClientError> {
+        self.publish_moment_with_id(token, None, req).await
+    }
+
+    pub async fn publish_moment_with_id(
+        &self,
+        token: &str,
+        moment_id: Option<&str>,
+        req: &FabushiMomentPublishRequest,
+    ) -> Result<FabushiMomentPublishResponse, HttpClientError> {
+        let normalized_id = moment_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let path = build_moment_publish_path(normalized_id.as_deref());
+        let Some(mid) = normalized_id else {
+            return self
+                .http
+                .request_json(Method::POST, &path, Some(token), Some(req))
+                .await;
+        };
+
+        let client = self.http.client.clone();
+        let url = self.http.endpoint_url(&path);
+        let bearer = token.to_string();
+        let json_body = serde_json::to_value(req)?;
+        self.http
+            .run_on_tokio(async move {
+                let mut builder = client
+                    .request(Method::POST, &url)
+                    .bearer_auth(&bearer)
+                    .json(&json_body);
+                if let Ok(val) = reqwest::header::HeaderValue::from_str(&mid) {
+                    builder = builder.header("x-moment-id", val);
+                }
+                let resp = builder.send().await?;
+                let status = resp.status();
+                let text = resp.text().await?;
+                decode_json_response(status, text)
+            })
+            .await
+    }
+
+    pub async fn delete_moment(
+        &self,
+        token: &str,
+        post_id: &str,
+    ) -> Result<FabushiMomentDeleteResponse, HttpClientError> {
+        let path = build_moment_item_path(post_id);
+        self.http
+            .request_json(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    pub async fn toggle_like(
+        &self,
+        token: &str,
+        post_id: &str,
+        req: &FabushiMomentToggleLikeRequest,
+    ) -> Result<FabushiMomentToggleLikeResponse, HttpClientError> {
+        let path = build_moment_like_path(post_id);
+        self.http
+            .request_json(Method::POST, &path, Some(token), Some(req))
+            .await
+    }
+
+    pub async fn add_comment(
+        &self,
+        token: &str,
+        post_id: &str,
+        req: &FabushiMomentAddCommentRequest,
+    ) -> Result<FabushiMomentAddCommentResponse, HttpClientError> {
+        let path = build_moment_comments_path(post_id);
+        self.http
+            .request_json(Method::POST, &path, Some(token), Some(req))
+            .await
+    }
+
+    pub async fn delete_comment(
+        &self,
+        token: &str,
+        post_id: &str,
+        comment_id: &str,
+    ) -> Result<FabushiMomentDeleteResponse, HttpClientError> {
+        let path = build_moment_comment_item_path(post_id, comment_id);
+        self.http
+            .request_json(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    pub async fn get_profile(
+        &self,
+        token: &str,
+        actor_id: Option<&str>,
+    ) -> Result<FabushiMomentProfileResponse, HttpClientError> {
+        let path = build_moment_profile_path(actor_id);
+        self.http
+            .request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    pub async fn update_profile(
+        &self,
+        token: &str,
+        req: &FabushiMomentProfileUpdateRequest,
+    ) -> Result<FabushiMomentProfileResponse, HttpClientError> {
+        self.http
+            .request_json(
+                Method::PUT,
+                "/api/v1/fabushi/moments/profile",
+                Some(token),
+                Some(req),
+            )
+            .await
+    }
+}
+
+pub(crate) fn build_moment_publish_path(moment_id: Option<&str>) -> String {
+    match moment_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(mid) => format!(
+            "/api/v1/fabushi/moments?id={}",
+            percent_encode_rfc3986(mid)
+        ),
+        None => "/api/v1/fabushi/moments".to_string(),
+    }
+}
+
+pub(crate) fn build_moments_list_path(
+    author_id: Option<&str>,
+    author_bot_id: Option<i64>,
+    limit: Option<usize>,
+) -> String {
+    let mut query_parts = Vec::new();
+    if let Some(aid) = author_id.map(str::trim).filter(|s| !s.is_empty()) {
+        query_parts.push(format!("author_id={}", percent_encode_rfc3986(aid)));
+    }
+    if let Some(bid) = author_bot_id {
+        query_parts.push(format!("author_bot_id={bid}"));
+    }
+    if let Some(lim) = limit {
+        query_parts.push(format!("limit={lim}"));
+    }
+    if query_parts.is_empty() {
+        "/api/v1/fabushi/moments".to_string()
+    } else {
+        format!("/api/v1/fabushi/moments?{}", query_parts.join("&"))
+    }
+}
+
+pub(crate) fn build_moment_item_path(post_id: &str) -> String {
+    format!(
+        "/api/v1/fabushi/moments/{}",
+        percent_encode_rfc3986(post_id.trim())
+    )
+}
+
+pub(crate) fn build_moment_like_path(post_id: &str) -> String {
+    format!(
+        "/api/v1/fabushi/moments/{}/like",
+        percent_encode_rfc3986(post_id.trim())
+    )
+}
+
+pub(crate) fn build_moment_comments_path(post_id: &str) -> String {
+    format!(
+        "/api/v1/fabushi/moments/{}/comments",
+        percent_encode_rfc3986(post_id.trim())
+    )
+}
+
+pub(crate) fn build_moment_comment_item_path(post_id: &str, comment_id: &str) -> String {
+    format!(
+        "/api/v1/fabushi/moments/{}/comments/{}",
+        percent_encode_rfc3986(post_id.trim()),
+        percent_encode_rfc3986(comment_id.trim()),
+    )
+}
+
+pub(crate) fn build_moment_profile_path(actor_id: Option<&str>) -> String {
+    match actor_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(aid) => format!(
+            "/api/v1/fabushi/moments/profile?actor_id={}",
+            percent_encode_rfc3986(aid)
+        ),
+        None => "/api/v1/fabushi/moments/profile".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use axum::extract::Query;
+    use axum::http::{HeaderMap, header};
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentPostDto;
+    use parking_lot::Mutex;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn moments_client_paths_encode_actor_and_resource_ids() {
+        assert_eq!(build_moment_publish_path(None), "/api/v1/fabushi/moments");
+        assert_eq!(
+            build_moment_publish_path(Some("   ")),
+            "/api/v1/fabushi/moments"
+        );
+        assert_eq!(
+            build_moment_publish_path(Some("fpost_local_42")),
+            "/api/v1/fabushi/moments?id=fpost_local_42"
+        );
+        assert_eq!(
+            build_moment_publish_path(Some("fpost:a/b")),
+            "/api/v1/fabushi/moments?id=fpost%3Aa%2Fb"
+        );
+        assert_eq!(
+            build_moments_list_path(None, None, None),
+            "/api/v1/fabushi/moments"
+        );
+        assert_eq!(
+            build_moments_list_path(Some("bot:600001"), None, Some(50)),
+            "/api/v1/fabushi/moments?author_id=bot%3A600001&limit=50"
+        );
+        assert_eq!(
+            build_moment_profile_path(Some("user:42")),
+            "/api/v1/fabushi/moments/profile?actor_id=user%3A42"
+        );
+        assert_eq!(
+            build_moment_profile_path(None),
+            "/api/v1/fabushi/moments/profile"
+        );
+        assert_eq!(
+            build_moment_comment_item_path("fpost_1", "fcmt_2"),
+            "/api/v1/fabushi/moments/fpost_1/comments/fcmt_2"
+        );
+    }
+
+    #[tokio::test]
+    async fn moments_client_publish_with_id_sends_query_and_header() {
+        #[derive(Debug, Default, Clone)]
+        struct Captured {
+            query_id: Option<String>,
+            header_id: Option<String>,
+            auth: Option<String>,
+            body: String,
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::<Captured>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let app = Router::new().route(
+            "/api/v1/fabushi/moments",
+            post(
+                move |Query(q): Query<HashMap<String, String>>,
+                      headers: HeaderMap,
+                      Json(req): Json<FabushiMomentPublishRequest>| {
+                    let captured_inner = Arc::clone(&captured_srv);
+                    async move {
+                        let query_id = q.get("id").cloned();
+                        let header_id = headers
+                            .get("x-moment-id")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let post_id = query_id
+                            .clone()
+                            .or_else(|| header_id.clone())
+                            .unwrap_or_else(|| "fpost_generated".to_string());
+                        captured_inner.lock().push(Captured {
+                            query_id,
+                            header_id,
+                            auth,
+                            body: req.body.clone(),
+                        });
+                        Json(FabushiMomentPublishResponse {
+                            post: FabushiMomentPostDto {
+                                id: post_id,
+                                body: req.body,
+                                ..Default::default()
+                            },
+                        })
+                    }
+                },
+            ),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = MomentsClient::new(HttpClient::new(format!("http://{addr}")));
+        let req = FabushiMomentPublishRequest {
+            body: "Idempotent moment".to_string(),
+            ..Default::default()
+        };
+
+        let resp_with_id = client
+            .publish_moment_with_id("tok_abc", Some("fpost_local_42"), &req)
+            .await
+            .expect("publish with id");
+        assert_eq!(resp_with_id.post.id, "fpost_local_42");
+
+        let resp_without_id = client
+            .publish_moment("tok_abc", &req)
+            .await
+            .expect("publish without id");
+        assert_eq!(resp_without_id.post.id, "fpost_generated");
+
+        let log = captured.lock().clone();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].query_id.as_deref(), Some("fpost_local_42"));
+        assert_eq!(log[0].header_id.as_deref(), Some("fpost_local_42"));
+        assert_eq!(log[0].auth.as_deref(), Some("Bearer tok_abc"));
+        assert_eq!(log[0].body, "Idempotent moment");
+
+        assert_eq!(log[1].query_id, None);
+        assert_eq!(log[1].header_id, None);
+        assert_eq!(log[1].auth.as_deref(), Some("Bearer tok_abc"));
+
+        srv.abort();
+    }
+}

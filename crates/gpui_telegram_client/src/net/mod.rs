@@ -21,6 +21,7 @@ pub mod http_client_m2_parity;
 pub mod http_helpers;
 pub mod integrations_client;
 pub mod m2_dtos;
+pub mod moments_client;
 pub mod orca_client;
 pub mod proxy;
 pub mod tailnet;
@@ -241,6 +242,15 @@ pub use integrations_client::{
 };
 pub use m2_dtos::*;
 pub use fabushi_client::{FabushiClient, FabushiClientError};
+pub use moments_client::MomentsClient;
+pub use gpui_telegram_proto::fabushi_moments_contracts::{
+    FabushiMomentAddCommentRequest, FabushiMomentAddCommentResponse, FabushiMomentAuthorKindDto,
+    FabushiMomentCommentDto, FabushiMomentDeleteResponse, FabushiMomentLikeDto,
+    FabushiMomentMediaDto, FabushiMomentOriginDto, FabushiMomentPostDto, FabushiMomentProfileDto,
+    FabushiMomentProfileResponse, FabushiMomentProfileUpdateRequest, FabushiMomentPublishRequest,
+    FabushiMomentPublishResponse, FabushiMomentToggleLikeRequest, FabushiMomentToggleLikeResponse,
+    FabushiMomentsListResponse,
+};
 pub use orca_client::{OrcaClient, OrcaClientError};
 pub use ws_channel::WsChannel;
 pub use ws_transport::{connect_ws_with_proxy, ConnectionStatus, WsConnectError, WsTransport};

@@ -748,10 +748,36 @@ pub fn render_stories_strip<V: 'static>(
     on_click_add_story: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_click_story: impl Fn(&mut V, u64, String, &mut Context<V>) + Clone + 'static,
 ) -> Option<AnyElement> {
+    render_stories_strip_interactive(
+        stories,
+        show_add_button,
+        palette,
+        lang_id,
+        cx,
+        on_toggle_expand,
+        on_click_add_story,
+        on_click_story,
+        |_, _| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_stories_strip_interactive<V: 'static>(
+    stories: &DialogsStoriesListUi,
+    show_add_button: bool,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_toggle_expand: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_click_add_story: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_click_story: impl Fn(&mut V, u64, String, &mut Context<V>) + Clone + 'static,
+    on_click_moments_header: impl Fn(&mut V, &mut Context<V>) + 'static,
+) -> Option<AnyElement> {
     if stories.elements.is_empty() && !show_add_button {
         return None;
     }
     let is_apple = palette.is_apple_style();
+    let hover_bg = palette.dialogs_hover_bg;
     let limit = if stories.is_expanded { stories.elements.len() } else { 4 };
     let shown: Vec<_> = stories.elements.iter().take(limit).cloned().collect();
     let story_buttons: Vec<AnyElement> = shown
@@ -768,6 +794,7 @@ pub fn render_stories_strip<V: 'static>(
                 .items_center()
                 .gap(px(2.0))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _w, cx| {
+                    cx.stop_propagation();
                     cb(this, sid, peer.clone(), cx);
                 }))
                 .child(
@@ -799,10 +826,7 @@ pub fn render_stories_strip<V: 'static>(
         .bg(palette.card_surface_rgba())
         .border_1()
         .border_color(rgb(palette.accent))
-        .hover({
-            let hover_bg = palette.dialogs_hover_bg;
-            move |s| s.bg(rgb(hover_bg))
-        })
+        .hover(move |s| s.bg(rgb(hover_bg)))
         .flex()
         .items_center()
         .justify_center()
@@ -812,10 +836,33 @@ pub fn render_stories_strip<V: 'static>(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _ev, _w, cx| {
+                cx.stop_propagation();
                 on_click_add_story(this, cx);
             }),
         )
         .child("+");
+
+    let moments_header_btn = div()
+        .id("sidebar-stories-moments-btn")
+        .cursor_pointer()
+        .px(px(6.0))
+        .py(px(3.0))
+        .rounded(px(6.0))
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        .flex()
+        .items_center()
+        .gap(px(3.0))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(palette.text_secondary))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _ev, _w, cx| {
+                cx.stop_propagation();
+                on_click_moments_header(this, cx);
+            }),
+        )
+        .child(tr_str(lang_id, "动态", "MOMENTS"));
 
     Some(
         div()
@@ -837,7 +884,7 @@ pub fn render_stories_strip<V: 'static>(
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .child(div().text_size(px(11.0)).font_weight(FontWeight::BOLD).text_color(rgb(palette.text_secondary)).child(tr_str(lang_id, "动态", "STORIES")))
+                    .child(moments_header_btn)
                     .child(add_btn)
                     .children(story_buttons),
             )
@@ -846,6 +893,7 @@ pub fn render_stories_strip<V: 'static>(
                     .id("sidebar-stories-expand-btn")
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _w, cx| {
+                        cx.stop_propagation();
                         on_toggle_expand(this, cx);
                     }))
                     .child(tg_icon(

@@ -1,0 +1,510 @@
+//! High-level Social Moments operations on [`FabushiFeedService`]:
+//! validation, SSRF sanitization, 10-minute autonomous bot deduplication,
+//! multi-actor likes/comments, profile management, and remote sync merge.
+
+use std::collections::HashSet;
+
+use chrono::Utc;
+use uuid::Uuid;
+
+use crate::feed::FabushiFeedService;
+use crate::feed::generator::{
+    sanitize_manual_links, sanitize_manual_preview_cards, validate_and_normalize_public_url,
+};
+use crate::feed::moments_store::normalize_dedup;
+use crate::feed::moments_types::{
+    AddMomentCommentInput, BOT_AUTONOMOUS_DEDUP_WINDOW_MS, DEFAULT_COVER_PRESET, FeedAuthorKind,
+    FeedMomentComment, FeedMomentLike, FeedMomentMedia, FeedMomentProfile, FeedPostOrigin,
+    MAX_MOMENT_BODY_CHARS, MAX_MOMENT_COMMENT_CHARS, MAX_MOMENT_MEDIA_ITEMS, MAX_MOMENT_TAGS,
+    MAX_MOMENT_TITLE_CHARS, MomentActorIdentity, MomentsListFilter, PublishMomentInput,
+};
+use crate::feed::types::{FeedError, FeedPost, FeedTriggerKind};
+
+impl FabushiFeedService {
+    /// Publishes a Human or Bot Moment post with strict validation, SSRF URL sanitization,
+    /// 10-minute identical `BotAutonomous` deduplication, and `FeedEvent::PostsChanged` emission.
+    pub fn publish_moment(&self, input: PublishMomentInput) -> Result<FeedPost, FeedError> {
+        let body = input.body.trim();
+        if body.is_empty() {
+            return Err(FeedError::InvalidArgument(
+                "moment body cannot be empty".to_string(),
+            ));
+        }
+        if body.chars().count() > MAX_MOMENT_BODY_CHARS {
+            return Err(FeedError::InvalidArgument(format!(
+                "moment body exceeds maximum length of {MAX_MOMENT_BODY_CHARS} characters"
+            )));
+        }
+
+        let author = sanitize_actor_identity(input.author)?;
+        let title = input
+            .title
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .chars()
+            .take(MAX_MOMENT_TITLE_CHARS)
+            .collect::<String>();
+
+        let media = sanitize_moment_media_list(input.media)?;
+        let tags = sanitize_moment_tags(input.tags);
+        let now_ms = Utc::now().timestamp_millis();
+
+        if input.moment_origin == FeedPostOrigin::BotAutonomous {
+            let since_ms = now_ms.saturating_sub(BOT_AUTONOMOUS_DEDUP_WINDOW_MS);
+            if let Some(existing) = self.store().find_recent_bot_autonomous_duplicate(
+                &author.actor_id,
+                &normalize_dedup(&title),
+                &normalize_dedup(body),
+                since_ms,
+            )? {
+                return Ok(existing);
+            }
+        }
+
+        let default_icon = match author.actor_kind {
+            FeedAuthorKind::Human => "💬",
+            FeedAuthorKind::Bot => "🤖",
+            FeedAuthorKind::SystemEditorial => "✨",
+        };
+        let icon = input
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_icon)
+            .to_string();
+        let category = input
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(match input.moment_origin {
+                FeedPostOrigin::BotAutonomous => "insight",
+                FeedPostOrigin::BotUserRequested => "moment",
+                FeedPostOrigin::Manual => "moment",
+                FeedPostOrigin::EditorialCurated => "general",
+            })
+            .to_string();
+        let action_label = input
+            .action_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| input.action_kind.default_label())
+            .to_string();
+        let trigger_kind = match input.moment_origin {
+            FeedPostOrigin::Manual => FeedTriggerKind::UserCreated,
+            FeedPostOrigin::BotAutonomous | FeedPostOrigin::BotUserRequested => {
+                FeedTriggerKind::AgentCreated
+            }
+            FeedPostOrigin::EditorialCurated => FeedTriggerKind::OnDemand,
+        };
+
+        let post = FeedPost {
+            id: format!("fpost_{}", Uuid::new_v4().simple()),
+            title,
+            body: body.to_string(),
+            icon,
+            category,
+            why_shown: input
+                .why_shown
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string(),
+            source_links: sanitize_manual_links(input.source_links),
+            preview_cards: sanitize_manual_preview_cards(input.preview_cards),
+            action_kind: input.action_kind,
+            action_label,
+            action_prompt: input
+                .action_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            is_read: author.actor_kind == FeedAuthorKind::Human,
+            author_id: Some(author.actor_id),
+            author_kind: author.actor_kind,
+            author_bot_id: author.bot_id,
+            author_name: author.display_name.clone(),
+            author_avatar_shape: author.avatar_shape,
+            author_avatar_color: author.avatar_color,
+            author_avatar_url: author.avatar_url,
+            media,
+            tags,
+            moment_origin: input.moment_origin,
+            trigger_kind,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            ..Default::default()
+        };
+
+        self.store().insert_post(&post)?;
+        self.emit_posts_changed("moment_published", Some(post.id.clone()));
+        Ok(post)
+    }
+
+    /// Lists Moments filtered by author/bot/editorial scope with batch-hydrated likes & comments.
+    pub fn list_moments(&self, filter: MomentsListFilter) -> Result<Vec<FeedPost>, FeedError> {
+        self.store().list_moments(&filter)
+    }
+
+    /// Toggles a multi-actor like on a Moment post, syncing `is_liked` for Human actors.
+    pub fn toggle_moment_like(
+        &self,
+        post_id: &str,
+        actor: MomentActorIdentity,
+    ) -> Result<(bool, Vec<FeedMomentLike>), FeedError> {
+        let post_id = post_id.trim();
+        if post_id.is_empty() {
+            return Err(FeedError::InvalidArgument(
+                "post_id cannot be empty".to_string(),
+            ));
+        }
+        let clean_actor = sanitize_actor_identity(actor)?;
+        let now_ms = Utc::now().timestamp_millis();
+        let (liked, likes) = self
+            .store()
+            .toggle_moment_like(post_id, &clean_actor, now_ms)?;
+        self.emit_posts_changed("moment_liked", Some(post_id.to_string()));
+        Ok((liked, likes))
+    }
+
+    /// Adds a validated inline comment or reply to a Moment post (1..=1500 chars).
+    pub fn add_moment_comment(
+        &self,
+        input: AddMomentCommentInput,
+    ) -> Result<FeedMomentComment, FeedError> {
+        let post_id = input.post_id.trim();
+        if post_id.is_empty() {
+            return Err(FeedError::InvalidArgument(
+                "post_id cannot be empty".to_string(),
+            ));
+        }
+        let body = input.body.trim();
+        if body.is_empty() {
+            return Err(FeedError::InvalidArgument(
+                "comment body cannot be empty".to_string(),
+            ));
+        }
+        if body.chars().count() > MAX_MOMENT_COMMENT_CHARS {
+            return Err(FeedError::InvalidArgument(format!(
+                "comment body exceeds maximum length of {MAX_MOMENT_COMMENT_CHARS} characters"
+            )));
+        }
+        let author = sanitize_actor_identity(input.author)?;
+        let clean_input = AddMomentCommentInput {
+            post_id: post_id.to_string(),
+            author,
+            body: body.to_string(),
+            reply_to_comment_id: input.reply_to_comment_id,
+            reply_to_author_name: input.reply_to_author_name,
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        let comment = self.store().add_moment_comment(&clean_input, now_ms)?;
+        self.emit_posts_changed("moment_commented", Some(post_id.to_string()));
+        Ok(comment)
+    }
+
+    /// Soft-deletes a Moment comment with optional actor ownership check.
+    pub fn delete_moment_comment(
+        &self,
+        comment_id: &str,
+        requester_actor_id: Option<&str>,
+    ) -> Result<bool, FeedError> {
+        let cid = comment_id.trim();
+        if cid.is_empty() {
+            return Err(FeedError::InvalidArgument(
+                "comment_id cannot be empty".to_string(),
+            ));
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let Some(post_id) = self
+            .store()
+            .delete_moment_comment(cid, requester_actor_id, now_ms)?
+        else {
+            return Ok(false);
+        };
+        self.emit_posts_changed("moment_comment_deleted", Some(post_id));
+        Ok(true)
+    }
+
+    /// Soft-deletes a Moment post without polluting Editorial Feed negative taste signals.
+    pub fn delete_moment_post(&self, post_id: &str) -> Result<bool, FeedError> {
+        let pid = post_id.trim();
+        if pid.is_empty() {
+            return Err(FeedError::InvalidArgument(
+                "post_id cannot be empty".to_string(),
+            ));
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let Some(_) = self.store().soft_delete_post(pid, now_ms)? else {
+            return Ok(false);
+        };
+        self.emit_posts_changed("moment_deleted", Some(pid.to_string()));
+        Ok(true)
+    }
+
+    pub fn get_moment_profile(
+        &self,
+        actor_id: &str,
+    ) -> Result<Option<FeedMomentProfile>, FeedError> {
+        let aid = actor_id.trim();
+        if aid.is_empty() {
+            return Ok(None);
+        }
+        self.store().get_moment_profile(aid)
+    }
+
+    pub fn list_moment_profiles(&self) -> Result<Vec<FeedMomentProfile>, FeedError> {
+        self.store().list_moment_profiles()
+    }
+
+    pub fn upsert_moment_profile(
+        &self,
+        mut profile: FeedMomentProfile,
+    ) -> Result<FeedMomentProfile, FeedError> {
+        profile.actor_id = profile.actor_id.trim().to_string();
+        profile.display_name = profile.display_name.trim().to_string();
+        if profile.actor_id.is_empty() || profile.display_name.is_empty() {
+            return Err(FeedError::InvalidArgument(
+                "profile actor_id and display_name must be non-empty".to_string(),
+            ));
+        }
+        profile.bio = profile.bio.trim().chars().take(300).collect();
+        if profile.cover_preset.trim().is_empty() {
+            profile.cover_preset = DEFAULT_COVER_PRESET.to_string();
+        } else {
+            profile.cover_preset = profile.cover_preset.trim().to_string();
+        }
+        profile.cover_image_url =
+            sanitize_optional_media_ref(profile.cover_image_url, "cover_image_url")?;
+        profile.avatar_url = sanitize_optional_media_ref(profile.avatar_url, "avatar_url")?;
+        profile.avatar_shape = profile
+            .avatar_shape
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        profile.avatar_color = profile
+            .avatar_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        profile.updated_at_ms = Utc::now().timestamp_millis();
+
+        let saved = self.store().upsert_moment_profile(&profile)?;
+        self.emit_posts_changed("moment_profile_updated", None);
+        Ok(saved)
+    }
+
+    /// Idempotently merges remote server posts, likes, and comments into local storage.
+    pub fn upsert_remote_moments(&self, posts: Vec<FeedPost>) -> Result<usize, FeedError> {
+        let mut sanitized = Vec::with_capacity(posts.len());
+        for mut post in posts {
+            if post.id.trim().is_empty() || post.body.trim().is_empty() {
+                continue;
+            }
+            post.id = post.id.trim().to_string();
+            post.title = post.title.trim().to_string();
+            post.body = post.body.trim().to_string();
+            post.source_links = sanitize_manual_links(post.source_links);
+            post.preview_cards = sanitize_manual_preview_cards(post.preview_cards);
+            post.author_avatar_url = sanitize_optional_media_ref_lenient(post.author_avatar_url);
+            post.media = sanitize_remote_media_list(post.media);
+            post.tags = sanitize_moment_tags(post.tags);
+            sanitized.push(post);
+        }
+        let changed = self.store().upsert_remote_moments(&sanitized)?;
+        if changed > 0 {
+            self.emit_posts_changed("remote_moments_synced", None);
+        }
+        Ok(changed)
+    }
+
+    /// Returns `true` if `bot_id` has published any active Moment within `within_ms`.
+    pub fn has_recent_bot_moment(&self, bot_id: i64, within_ms: i64) -> Result<bool, FeedError> {
+        let now_ms = Utc::now().timestamp_millis();
+        self.store()
+            .has_recent_bot_moment_at(bot_id, within_ms, now_ms)
+    }
+}
+
+fn sanitize_actor_identity(mut actor: MomentActorIdentity) -> Result<MomentActorIdentity, FeedError> {
+    actor.actor_id = actor.actor_id.trim().to_string();
+    actor.display_name = actor.display_name.trim().to_string();
+    if actor.actor_id.is_empty() || actor.display_name.is_empty() {
+        return Err(FeedError::InvalidArgument(
+            "actor_id and display_name must be non-empty".to_string(),
+        ));
+    }
+    actor.avatar_shape = actor
+        .avatar_shape
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    actor.avatar_color = actor
+        .avatar_color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    actor.avatar_url = sanitize_optional_media_ref(actor.avatar_url, "avatar_url")?;
+    Ok(actor)
+}
+
+fn sanitize_moment_media_list(
+    media: Vec<FeedMomentMedia>,
+) -> Result<Vec<FeedMomentMedia>, FeedError> {
+    if media.len() > MAX_MOMENT_MEDIA_ITEMS {
+        return Err(FeedError::InvalidArgument(format!(
+            "at most {MAX_MOMENT_MEDIA_ITEMS} media attachments are allowed per moment"
+        )));
+    }
+    let mut out = Vec::with_capacity(media.len());
+    for item in media {
+        let url = sanitize_optional_media_ref(item.url, "media.url")?;
+        let local_path = sanitize_local_media_path(item.local_path)?;
+        if url.is_none() && local_path.is_none() {
+            return Err(FeedError::InvalidArgument(
+                "each moment media item must specify a valid url or local_path".to_string(),
+            ));
+        }
+        let id = if item.id.trim().is_empty() {
+            format!("fmedia_{}", Uuid::new_v4().simple())
+        } else {
+            item.id.trim().to_string()
+        };
+        out.push(FeedMomentMedia {
+            id,
+            url,
+            local_path,
+            caption: item
+                .caption
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(240).collect()),
+            width: item.width,
+            height: item.height,
+            mime_type: item
+                .mime_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        });
+    }
+    Ok(out)
+}
+
+fn sanitize_remote_media_list(media: Vec<FeedMomentMedia>) -> Vec<FeedMomentMedia> {
+    let mut out = Vec::new();
+    for item in media.into_iter().take(MAX_MOMENT_MEDIA_ITEMS) {
+        let url = sanitize_optional_media_ref_lenient(item.url);
+        let local_path = sanitize_local_media_path(item.local_path).ok().flatten();
+        if url.is_none() && local_path.is_none() {
+            continue;
+        }
+        let id = if item.id.trim().is_empty() {
+            format!("fmedia_{}", Uuid::new_v4().simple())
+        } else {
+            item.id.trim().to_string()
+        };
+        out.push(FeedMomentMedia {
+            id,
+            url,
+            local_path,
+            caption: item.caption,
+            width: item.width,
+            height: item.height,
+            mime_type: item.mime_type,
+        });
+    }
+    out
+}
+
+/// Validates a media URL strictly:
+/// - External `http://` or `https://` URLs MUST pass [`validate_and_normalize_public_url`] (SSRF check).
+/// - Relative server media refs (`/api/v1/media/<id>`) without traversal are allowed.
+/// - Safe `data:image/` URIs are allowed for avatars/covers; other schemes (e.g. `javascript:`, `file://`) are rejected.
+pub(crate) fn sanitize_optional_media_ref(
+    raw: Option<String>,
+    field_name: &str,
+) -> Result<Option<String>, FeedError> {
+    let Some(text) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return validate_and_normalize_public_url(text)
+            .map(Some)
+            .ok_or_else(|| {
+                FeedError::InvalidArgument(format!(
+                    "{field_name} rejected by public HTTP(S) SSRF policy"
+                ))
+            });
+    }
+    if text.starts_with("/api/v1/media/") && !text.contains("..") && !text.contains('\0') {
+        return Ok(Some(text.to_string()));
+    }
+    if lower.starts_with("data:image/") && !text.contains('\0') {
+        return Ok(Some(text.to_string()));
+    }
+    if !text.contains("://")
+        && !lower.starts_with("javascript:")
+        && !lower.starts_with("vbscript:")
+        && !lower.starts_with("data:")
+        && !text.contains("..")
+        && !text.contains('\0')
+    {
+        return Ok(Some(text.to_string()));
+    }
+    Err(FeedError::InvalidArgument(format!(
+        "{field_name} must be a valid public http(s) URL or verified media reference"
+    )))
+}
+
+fn sanitize_optional_media_ref_lenient(raw: Option<String>) -> Option<String> {
+    sanitize_optional_media_ref(raw, "media_ref").ok().flatten()
+}
+
+fn sanitize_local_media_path(raw: Option<String>) -> Result<Option<String>, FeedError> {
+    let Some(path) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if path.contains('\0') || path.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(FeedError::InvalidArgument(
+            "local_path contains unsafe traversal or NUL byte".to_string(),
+        ));
+    }
+    Ok(Some(path.to_string()))
+}
+
+pub(crate) fn sanitize_moment_tags(tags: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in tags {
+        let cleaned = raw
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(40)
+            .collect::<String>();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let key = cleaned.to_lowercase();
+        if seen.insert(key) {
+            out.push(cleaned);
+            if out.len() >= MAX_MOMENT_TAGS {
+                break;
+            }
+        }
+    }
+    out
+}

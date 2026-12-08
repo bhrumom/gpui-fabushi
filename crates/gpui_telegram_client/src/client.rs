@@ -982,6 +982,154 @@ impl TelegramClient {
         self.fabushi_feed_dismiss_with_active_token(post_id).await
     }
 
+    pub fn moments(&self) -> crate::net::MomentsClient {
+        crate::net::MomentsClient::new(self.http_client.clone())
+    }
+
+    pub async fn fabushi_moments_list_with_active_token(
+        &self,
+        author_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentsListResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .list_moments(&token, author_id, None, limit)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_moments_publish_with_active_token(
+        &self,
+        req: &gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentPublishRequest,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentPublishResponse,
+        String,
+    > {
+        self.fabushi_moments_publish_with_id_with_active_token(None, req)
+            .await
+    }
+
+    pub async fn fabushi_moments_publish_with_id_with_active_token(
+        &self,
+        moment_id: Option<&str>,
+        req: &gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentPublishRequest,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentPublishResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .publish_moment_with_id(&token, moment_id, req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_moments_delete_with_active_token(
+        &self,
+        post_id: &str,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentDeleteResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .delete_moment(&token, post_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_moments_toggle_like_with_active_token(
+        &self,
+        post_id: &str,
+        req: &gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentToggleLikeRequest,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentToggleLikeResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .toggle_like(&token, post_id, req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_moments_add_comment_with_active_token(
+        &self,
+        post_id: &str,
+        req: &gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentAddCommentRequest,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentAddCommentResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .add_comment(&token, post_id, req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_moments_delete_comment_with_active_token(
+        &self,
+        post_id: &str,
+        comment_id: &str,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentDeleteResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .delete_comment(&token, post_id, comment_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_moments_get_profile_with_active_token(
+        &self,
+        actor_id: Option<&str>,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentProfileResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .get_profile(&token, actor_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fabushi_moments_update_profile_with_active_token(
+        &self,
+        req: &gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentProfileUpdateRequest,
+    ) -> std::result::Result<
+        gpui_telegram_proto::fabushi_moments_contracts::FabushiMomentProfileResponse,
+        String,
+    > {
+        let token = self
+            .token()
+            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
+        self.moments()
+            .update_profile(&token, req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn hermes_magpie_update_masking_with_token(
         &self,
         token: &str,

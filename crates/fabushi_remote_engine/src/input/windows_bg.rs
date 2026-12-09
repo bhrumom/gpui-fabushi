@@ -822,7 +822,7 @@ fn inject_pen_click(
     let iy = sy.saturating_sub(vtop);
     let prev_fg = unsafe { GetForegroundWindow() };
 
-    let pen_res: Result<(), String> = {
+    let pen_res: Result<(), String> = (|| {
         let _noact = NoActivateGuard::arm(target);
         let dev = unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT) }
             .map_err(|e| format!("CreateSyntheticPointerDevice(PT_PEN) failed: {e}"))?;
@@ -869,7 +869,7 @@ fn inject_pen_click(
             DestroySyntheticPointerDevice(dev);
         }
         status
-    };
+    })();
 
     let focus_restored = restore_fg_if_stolen(prev_fg, target);
     match pen_res {

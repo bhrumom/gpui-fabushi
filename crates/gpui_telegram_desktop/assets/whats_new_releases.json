@@ -1,5 +1,32 @@
 [
   {
+    "version": "2.33.1",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.33.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "完善 Fabushi Native CUA 2.0 跨平台真后台电脑操控的 macOS 与 Windows 原生编译与发布打包兼容性：修复 macOS 焦点守卫信任检测语句解析边界与 Windows 合成笔后台输入错误闭包传播，确保 macOS Apple Silicon、Windows x86_64 与 Linux 全平台原生 CUA 2.0 后台截图、后台输入、焦点自动恢复与无障碍操控正式发布包完整就绪。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Completed macOS and Windows native release packaging compatibility for Fabushi Native CUA 2.0 background-first computer control: fixed the macOS focus-guard trust expression boundary and Windows synthetic-pen background error propagation so full cross-platform background window capture, background input delivery, focus auto-restore, and native accessibility control ship cleanly across macOS Apple Silicon, Windows x86_64, and Linux."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.33.0",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.33.0",

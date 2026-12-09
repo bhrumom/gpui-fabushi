@@ -338,7 +338,8 @@ mod macos_focus {
         }
 
         fn supports_focus_restore(&self) -> bool {
-            unsafe { AXIsProcessTrusted() } || crate::input::macos_bg::frontmost_pid_live().is_some()
+            let ax_trusted = unsafe { AXIsProcessTrusted() };
+            ax_trusted || crate::input::macos_bg::frontmost_pid_live().is_some()
         }
 
         fn current_cursor_position(&self) -> Option<(i32, i32)> {

@@ -4589,3 +4589,19 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
   - `python3 scripts/clean_build_garbage.py`: **PASS**.
+
+
+
+### 2026-12-09 — Fabushi v2.33.1: macOS & Windows CUA 2.0 Native Build Fixes & Release Lockstep (Append-Only)
+
+- **Fixes (`2` files atop `v2.33.0` `228db325`)**:
+  - `crates/fabushi_remote_engine/src/focus_guard.rs:341`: bound `let ax_trusted = unsafe { AXIsProcessTrusted() };` before `ax_trusted || crate::input::macos_bg::frontmost_pid_live().is_some()` (resolves macOS `E0308` where `unsafe { ... } || ...` parsed as statement + zero-arg closure).
+  - `crates/fabushi_remote_engine/src/input/windows_bg.rs:825-872`: wrapped `pen_res: Result<(), String>` in an IIFE `(|| { ... })()` so `?` returns `Err(String)` into `pen_res` instead of escaping into `inject_pen_click(...) -> Result<BackgroundInputOutcome, BackgroundRefusal>` (resolves Windows `E0277`).
+- **Verification & Mandatory Gates**:
+  - Synchronized version `2.33.1` across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.33.0 -> 2.33.1`, `0` third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`138` entries, `2.33.1` at index `0`).
+  - `cargo check --workspace --lib --offline`: **PASS** (`0` warnings in `fabushi_remote_engine`); `cargo test --offline -p fabushi_remote_engine --test cua_v2_tests`: **13 / 13 PASS**.
+  - `python3 scripts/run_fabushi_e2e.py --compile-only`: **PASS** (`17` E2E Python files).
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.

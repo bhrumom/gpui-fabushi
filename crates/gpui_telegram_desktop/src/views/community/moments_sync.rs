@@ -946,7 +946,7 @@ impl super::workspace::CommunityWorkspace {
         cx.notify();
     }
 
-    pub(super) fn set_moment_profile_tab(
+    pub fn set_moment_profile_tab(
         &mut self,
         tab: super::moments_state::MomentsProfileTab,
         cx: &mut gpui::Context<Self>,
@@ -954,11 +954,18 @@ impl super::workspace::CommunityWorkspace {
         if self.state.moments.profile_tab != tab {
             self.state.moments.profile_tab = tab;
             self.state.moments.close_transient_popovers();
+            if tab.is_vertical_tab() {
+                self.state.moments.composer_open = false;
+            }
+            if self.has_active_editorial_input() {
+                self.state.blur_input();
+            }
+            self.emit_profile_vertical_tab_refresh(tab, cx);
             cx.notify();
         }
     }
 
-    pub(super) fn set_moment_feed_tab(
+    pub fn set_moment_feed_tab(
         &mut self,
         tab: super::moments_state::MomentsFeedTab,
         cx: &mut gpui::Context<Self>,
@@ -967,11 +974,38 @@ impl super::workspace::CommunityWorkspace {
         if changed {
             self.state.moments.feed_tab = tab;
             self.state.moments.close_transient_popovers();
+            if tab.is_vertical_tab() {
+                self.state.moments.composer_open = false;
+            }
             if self.has_active_editorial_input() {
                 self.state.blur_input();
             }
             self.emit_vertical_tab_refresh(tab, cx);
             cx.notify();
+        }
+    }
+
+    fn emit_profile_vertical_tab_refresh(
+        &mut self,
+        tab: super::moments_state::MomentsProfileTab,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        use super::moments_state::MomentsProfileTab;
+        use super::state::CommunityWorkspaceAction;
+        match tab {
+            MomentsProfileTab::Music => {
+                self.emit_action(CommunityWorkspaceAction::RefreshMomentsMusic, cx);
+            }
+            MomentsProfileTab::Books => {
+                self.emit_action(CommunityWorkspaceAction::RefreshMomentsBooks, cx);
+            }
+            MomentsProfileTab::Games => {
+                self.emit_action(CommunityWorkspaceAction::RefreshMomentsGames, cx);
+            }
+            MomentsProfileTab::Shop => {
+                self.emit_action(CommunityWorkspaceAction::RefreshShopGoods, cx);
+            }
+            MomentsProfileTab::Posts | MomentsProfileTab::Media | MomentsProfileTab::Likes => {}
         }
     }
 
@@ -1210,6 +1244,12 @@ impl super::workspace::CommunityWorkspace {
             return;
         }
         self.state.moments.close_transient_popovers();
+        if self.state.moments.feed_tab.is_vertical_tab() {
+            self.state.moments.feed_tab = super::moments_state::MomentsFeedTab::All;
+        }
+        if self.state.moments.profile_tab.is_vertical_tab() {
+            self.state.moments.profile_tab = super::moments_state::MomentsProfileTab::Posts;
+        }
         self.state.moments.composer_open = true;
         self.state.moments.composer_error = None;
         self.state
@@ -1709,6 +1749,11 @@ impl super::workspace::CommunityWorkspace {
         self.state.route = super::state::CommunityRoute::Feed;
         self.state.moments.sub_view = super::moments_state::MomentsSubView::Feed;
         self.state.moments.feed_tab = tab;
+        self.state.moments.profile_tab =
+            super::moments_state::MomentsProfileTab::from_feed_tab(tab);
+        if tab.is_vertical_tab() {
+            self.state.moments.composer_open = false;
+        }
         self.state.moments.editing_bio = false;
         self.state.moments.close_transient_popovers();
         if self.has_active_editorial_input() {
@@ -2697,5 +2742,157 @@ mod tests {
             FabushiShopGoodsStatus::SoldOut,
             MomentsShopFilter::All
         ));
+    }
+
+    #[test]
+    fn set_moment_profile_tab_closes_composer_and_emits_vertical_refreshes() {
+        const HEADLESS_ENV: &str = "GPUI_MOMENTS_PROFILE_TAB_SYNC_HEADLESS";
+        if std::env::var(HEADLESS_ENV).as_deref() == Ok("1") {
+            use gpui::{App, AppContext as _, Application};
+            use gpui_telegram_client::ClientConfig;
+
+            use super::super::moments_state::{MomentsFeedTab, MomentsProfileTab, MomentsSubView};
+            use super::super::state::CommunityWorkspaceAction;
+            use super::super::workspace::CommunityWorkspace;
+            use crate::theme::TdesktopThemePalette;
+
+            Application::headless().run(|cx: &mut App| {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut cfg = ClientConfig::default();
+                    cfg.server_url = "http://127.0.0.1:9".to_string();
+                    cfg.max_reconnect_attempts = 0;
+                    let client = Arc::new(TelegramClient::new(cfg));
+                    let _rt_guard = client.runtime().enter();
+
+                    let ws = cx.new(|wcx| {
+                        CommunityWorkspace::new(
+                            client.clone(),
+                            TdesktopThemePalette::default(),
+                            "zh-CN",
+                            wcx,
+                        )
+                    });
+
+                    ws.update(cx, |w, wcx| {
+                        let _ = w.take_pending_actions();
+                        w.state.moments.sub_view = MomentsSubView::ProfileAlbum {
+                            actor_id: "bot:1001".to_string(),
+                        };
+                        w.state.moments.profile_tab = MomentsProfileTab::Posts;
+                        w.state.moments.composer_open = true;
+
+                        // Switching to Music closes composer and emits RefreshMomentsMusic.
+                        w.set_moment_profile_tab(MomentsProfileTab::Music, wcx);
+                        assert_eq!(w.state.moments.profile_tab, MomentsProfileTab::Music);
+                        assert!(!w.state.moments.composer_open);
+                        let actions = w.take_pending_actions();
+                        assert!(
+                            matches!(
+                                actions.as_slice(),
+                                [CommunityWorkspaceAction::RefreshMomentsMusic]
+                            ),
+                            "expected [RefreshMomentsMusic], got {actions:?}"
+                        );
+
+                        // Books
+                        w.state.moments.composer_open = true;
+                        w.set_moment_profile_tab(MomentsProfileTab::Books, wcx);
+                        assert_eq!(w.state.moments.profile_tab, MomentsProfileTab::Books);
+                        assert!(!w.state.moments.composer_open);
+                        let actions = w.take_pending_actions();
+                        assert!(
+                            matches!(
+                                actions.as_slice(),
+                                [CommunityWorkspaceAction::RefreshMomentsBooks]
+                            ),
+                            "expected [RefreshMomentsBooks], got {actions:?}"
+                        );
+
+                        // Games
+                        w.state.moments.composer_open = true;
+                        w.set_moment_profile_tab(MomentsProfileTab::Games, wcx);
+                        assert_eq!(w.state.moments.profile_tab, MomentsProfileTab::Games);
+                        assert!(!w.state.moments.composer_open);
+                        let actions = w.take_pending_actions();
+                        assert!(
+                            matches!(
+                                actions.as_slice(),
+                                [CommunityWorkspaceAction::RefreshMomentsGames]
+                            ),
+                            "expected [RefreshMomentsGames], got {actions:?}"
+                        );
+
+                        // Shop
+                        w.state.moments.composer_open = true;
+                        w.set_moment_profile_tab(MomentsProfileTab::Shop, wcx);
+                        assert_eq!(w.state.moments.profile_tab, MomentsProfileTab::Shop);
+                        assert!(!w.state.moments.composer_open);
+                        let actions = w.take_pending_actions();
+                        assert!(
+                            matches!(
+                                actions.as_slice(),
+                                [CommunityWorkspaceAction::RefreshShopGoods]
+                            ),
+                            "expected [RefreshShopGoods], got {actions:?}"
+                        );
+
+                        // Opening composer from a vertical profile tab switches back to Posts.
+                        w.open_moment_composer(wcx);
+                        assert_eq!(w.state.moments.profile_tab, MomentsProfileTab::Posts);
+                        assert!(w.state.moments.composer_open);
+                        let _ = w.take_pending_actions();
+
+                        // Non-vertical profile tabs do not emit vertical refreshes.
+                        w.set_moment_profile_tab(MomentsProfileTab::Media, wcx);
+                        assert!(w.take_pending_actions().is_empty());
+                        w.set_moment_profile_tab(MomentsProfileTab::Likes, wcx);
+                        assert!(w.take_pending_actions().is_empty());
+
+                        // open_moments_tab from ProfileAlbum switches cleanly to Feed and syncs profile_tab.
+                        w.open_moments_tab(MomentsFeedTab::Games, wcx);
+                        assert_eq!(w.state.moments.sub_view, MomentsSubView::Feed);
+                        assert_eq!(w.state.moments.feed_tab, MomentsFeedTab::Games);
+                        assert_eq!(w.state.moments.profile_tab, MomentsProfileTab::Games);
+                        assert!(!w.state.moments.composer_open);
+                        let actions = w.take_pending_actions();
+                        assert!(
+                            matches!(
+                                actions.as_slice(),
+                                [CommunityWorkspaceAction::RefreshMomentsGames]
+                            ),
+                            "expected [RefreshMomentsGames] from open_moments_tab, got {actions:?}"
+                        );
+                    });
+                }));
+                match res {
+                    Ok(()) => std::process::exit(0),
+                    Err(payload) => {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+                            .unwrap_or("panic");
+                        eprintln!("[moments_profile_tab_sync_test panic] {msg}");
+                        std::process::exit(101);
+                    }
+                }
+            });
+        }
+
+        let exe = std::env::current_exe().expect("current test exe");
+        let out = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("views::community::moments_sync::tests::set_moment_profile_tab_closes_composer_and_emits_vertical_refreshes")
+            .arg("--nocapture")
+            .env(HEADLESS_ENV, "1")
+            .env("GPUI_OFFLINE_TEST", "1")
+            .output()
+            .expect("spawn headless moments profile tab test subprocess");
+        assert!(
+            out.status.success(),
+            "headless set_moment_profile_tab test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

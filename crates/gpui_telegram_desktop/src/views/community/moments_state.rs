@@ -32,7 +32,8 @@ pub enum MomentsSubView {
     /// Unified X/Twitter timeline displaying posts from self, other users, Bots, and curated briefings.
     #[default]
     Feed,
-    /// X/Twitter Profile Home Page for a specific Human or Bot actor (`动态` / `图文` / `赞过`).
+    /// X/Twitter Profile Home Page for a specific Human or Bot actor
+    /// (`动态` / `图文` / `音乐` / `图书` / `游戏` / `商品` / `赞过`).
     ProfileAlbum { actor_id: String },
 }
 
@@ -42,7 +43,37 @@ pub enum MomentsProfileTab {
     #[default]
     Posts,
     Media,
+    /// Integrated Music (`音乐`) works & albums tab.
+    Music,
+    /// Integrated Books (`图书`) library & reader tab.
+    Books,
+    /// Integrated Games (`游戏`) tab unified with MiniApps `category = "game"`.
+    Games,
+    /// Integrated WeChat-Shop-style Goods (`商品`) tab.
+    Shop,
     Likes,
+}
+
+impl MomentsProfileTab {
+    /// Returns `true` for the four integrated vertical tabs (`Music`, `Books`, `Games`, `Shop`)
+    /// that replace the post composer and post timeline with dedicated vertical surfaces.
+    pub const fn is_vertical_tab(self) -> bool {
+        matches!(self, Self::Music | Self::Books | Self::Games | Self::Shop)
+    }
+
+    /// Maps a [`MomentsFeedTab`] onto the corresponding [`MomentsProfileTab`] so deep links
+    /// and view transitions stay aligned across Feed and Profile views.
+    pub const fn from_feed_tab(tab: MomentsFeedTab) -> Self {
+        match tab {
+            MomentsFeedTab::Media => Self::Media,
+            MomentsFeedTab::Music => Self::Music,
+            MomentsFeedTab::Books => Self::Books,
+            MomentsFeedTab::Games => Self::Games,
+            MomentsFeedTab::Shop => Self::Shop,
+            MomentsFeedTab::Liked => Self::Likes,
+            MomentsFeedTab::All | MomentsFeedTab::ActorPosts => Self::Posts,
+        }
+    }
 }
 
 /// Active underline tab on the main Moments (`动态`) timeline (Global or Per-Bot).
@@ -768,8 +799,12 @@ impl MomentsUiState {
     }
 
     /// Filters posts for an actor's X/Twitter Profile Home Page tabs (`动态` / `图文` / `赞过`)
-    /// in reverse-chronological order.
+    /// in reverse-chronological order. Returns an empty `Vec` for integrated vertical tabs
+    /// (`音乐` / `图书` / `游戏` / `商品`).
     pub fn filter_profile_posts(&self, actor_id: &str, tab: MomentsProfileTab) -> Vec<&FeedPost> {
+        if tab.is_vertical_tab() {
+            return Vec::new();
+        }
         let mut matched: Vec<&FeedPost> = self
             .posts
             .iter()
@@ -781,6 +816,10 @@ impl MomentsUiState {
                     MomentsProfileTab::Posts => is_actor_post(p, actor_id),
                     MomentsProfileTab::Media => is_actor_post(p, actor_id) && !p.media.is_empty(),
                     MomentsProfileTab::Likes => self.is_post_liked_by(p, actor_id),
+                    MomentsProfileTab::Music
+                    | MomentsProfileTab::Books
+                    | MomentsProfileTab::Games
+                    | MomentsProfileTab::Shop => false,
                 }
             })
             .collect();
@@ -1162,6 +1201,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["p2"]
         );
+        for vertical in [
+            MomentsProfileTab::Music,
+            MomentsProfileTab::Books,
+            MomentsProfileTab::Games,
+            MomentsProfileTab::Shop,
+        ] {
+            assert!(
+                st.filter_profile_posts("bot:9", vertical).is_empty(),
+                "vertical profile tab {vertical:?} must not return timeline posts"
+            );
+        }
         assert_eq!(st.resolve_actor("bot:9", true).display_handle(), "@nexo_bot");
     }
 
@@ -1169,6 +1219,50 @@ mod tests {
     fn parse_tags_input_strips_hashes_and_deduplicates() {
         let parsed = parse_tags_input("#Rust, #SQLite，gpui #rust  #动态");
         assert_eq!(parsed, vec!["Rust", "SQLite", "gpui", "动态"]);
+    }
+
+    #[test]
+    fn moments_profile_tab_vertical_classification_and_feed_tab_mapping() {
+        assert!(!MomentsProfileTab::Posts.is_vertical_tab());
+        assert!(!MomentsProfileTab::Media.is_vertical_tab());
+        assert!(!MomentsProfileTab::Likes.is_vertical_tab());
+        assert!(MomentsProfileTab::Music.is_vertical_tab());
+        assert!(MomentsProfileTab::Books.is_vertical_tab());
+        assert!(MomentsProfileTab::Games.is_vertical_tab());
+        assert!(MomentsProfileTab::Shop.is_vertical_tab());
+
+        assert_eq!(
+            MomentsProfileTab::from_feed_tab(MomentsFeedTab::All),
+            MomentsProfileTab::Posts
+        );
+        assert_eq!(
+            MomentsProfileTab::from_feed_tab(MomentsFeedTab::ActorPosts),
+            MomentsProfileTab::Posts
+        );
+        assert_eq!(
+            MomentsProfileTab::from_feed_tab(MomentsFeedTab::Media),
+            MomentsProfileTab::Media
+        );
+        assert_eq!(
+            MomentsProfileTab::from_feed_tab(MomentsFeedTab::Music),
+            MomentsProfileTab::Music
+        );
+        assert_eq!(
+            MomentsProfileTab::from_feed_tab(MomentsFeedTab::Books),
+            MomentsProfileTab::Books
+        );
+        assert_eq!(
+            MomentsProfileTab::from_feed_tab(MomentsFeedTab::Games),
+            MomentsProfileTab::Games
+        );
+        assert_eq!(
+            MomentsProfileTab::from_feed_tab(MomentsFeedTab::Shop),
+            MomentsProfileTab::Shop
+        );
+        assert_eq!(
+            MomentsProfileTab::from_feed_tab(MomentsFeedTab::Liked),
+            MomentsProfileTab::Likes
+        );
     }
 
     #[test]

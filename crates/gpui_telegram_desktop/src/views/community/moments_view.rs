@@ -83,8 +83,19 @@ pub fn render_moments_surface(
             let is_bot_context = matches!(moments.entry_context, MomentsEntryContext::Bot { .. });
             let active_feed_tab = moments.feed_tab;
 
+            let all_tab_label = if docked {
+                tr_str(lang, "全部", "All").to_string()
+            } else {
+                tr_str(lang, "全部动态", "For You").to_string()
+            };
             let actor_posts_tab_label = if is_bot_context || active_identity.is_bot() {
-                tr_str(lang, "TA 的动态", "Bot Posts").to_string()
+                if docked {
+                    tr_str(lang, "TA的", "Bot").to_string()
+                } else {
+                    tr_str(lang, "TA 的动态", "Bot Posts").to_string()
+                }
+            } else if docked {
+                tr_str(lang, "我的", "Mine").to_string()
             } else {
                 tr_str(lang, "我的动态", "My Posts").to_string()
             };
@@ -92,7 +103,7 @@ pub fn render_moments_surface(
             let feed_tabs = vec![
                 XUnderlineTabItem {
                     id: SharedString::from("moments-x-feed-tab-all"),
-                    label: tr_str(lang, "全部动态", "For You").to_string(),
+                    label: all_tab_label,
                     active: active_feed_tab == MomentsFeedTab::All,
                     on_select: Box::new(|this, cx| {
                         this.set_moment_feed_tab(MomentsFeedTab::All, cx);
@@ -175,7 +186,7 @@ pub fn render_moments_surface(
             }
 
             // Underline Tabs Bar (WeChat Channels clean scrollable strip)
-            feed_col = feed_col.child(render_x_underline_tabs_bar(feed_tabs, &pal, cx));
+            feed_col = feed_col.child(render_x_underline_tabs_bar(feed_tabs, docked, &pal, cx));
 
             // Dedicated vertical tabs (`音乐` / `图书` / `游戏` / `商品`) hide the post composer
             // and render their clean showcase directly below the underline tabs bar.

@@ -172,6 +172,7 @@ impl AppShell {
             })
             .detach();
             self.community_workspace = Some(created.clone());
+            self.sync_moments_vertical_snapshots(cx);
             created
         };
 
@@ -292,7 +293,7 @@ impl AppShell {
                 w.sync_theme_and_locale(*pal, lang_owned, wcx);
                 w.sync_moments_identities_and_context(human, identities, entry_ctx, bound_bot, wcx);
             });
-            self.sync_moments_vertical_snapshots(cx);
+            self.hydrate_moments_verticals_if_needed(cx);
         }
         div()
             .id("openbot-sp-feed-body")
@@ -723,6 +724,13 @@ impl AppShell {
         cw.update(cx, |w, wcx| {
             w.sync_moments_identities_and_context(human, identities, entry_ctx, bound_bot, wcx);
         });
+        if self.is_side_panel_feed_visible(cx)
+            || self.active_panel == ActiveWorkspacePanel::Community
+        {
+            self.hydrate_moments_verticals_if_needed(cx);
+        } else {
+            self.sync_moments_vertical_snapshots(cx);
+        }
     }
 
     /// Opens or focuses the standalone Global Moments (`动态`) / Community main-pane panel.
@@ -815,11 +823,9 @@ impl AppShell {
             w.sync_moments_from_server(wcx);
         });
 
+        // `sync_community_identities` also hydrates Music/Books/Games/Shop snapshots and empty caches
+        // because `active_panel == ActiveWorkspacePanel::Community`.
         self.sync_community_identities(cx);
-        self.sync_moments_vertical_snapshots(cx);
-        if self.content_hub_state.shop_goods_cache.is_empty() {
-            self.refresh_moments_shop_goods(cx);
-        }
         self.reconcile_chat_scoped_toasts(cx);
         cx.notify();
         cw
@@ -915,6 +921,71 @@ impl AppShell {
             w.sync_moments_active_book(active_book_cid, wcx);
             w.sync_moments_active_game(active_game_id, wcx);
         });
+    }
+
+    /// Synchronizes local Music/Books/Games/Shop snapshots into `CommunityWorkspace` and triggers
+    /// background refreshes for any vertical whose cache is still empty (e.g. when opening
+    /// Moments directly from a docked Bot profile pane or after switching accounts).
+    /// Respects guest-first auth gating: local `.fapp` games and cached snapshots sync immediately
+    /// for unauthenticated guests, while cloud RPC refreshes run only when authenticated & unlocked.
+    pub fn hydrate_moments_verticals_if_needed(&mut self, cx: &mut Context<Self>) {
+        let local_games_empty = self.miniapps.installed_miniapps.is_empty()
+            && self.miniapps.fapp_installed_records.is_empty();
+        if local_games_empty {
+            self.sync_fapp_contributions(cx);
+            self.sync_local_miniapps_to_content_hub(cx);
+        }
+        self.sync_moments_vertical_snapshots(cx);
+
+        if !self.is_authenticated || self.overlays.is_passcode_locked {
+            return;
+        }
+
+        let (music_empty, books_empty, games_empty, creations_empty, loading_creations) = {
+            let h = self.content_hub.read(cx);
+            let has_my_music = h
+                .my_creations
+                .iter()
+                .any(|c| c.deleted_at_ms.is_none() && c.kind == CreationKind::Music);
+            let has_my_books = h
+                .my_creations
+                .iter()
+                .any(|c| c.deleted_at_ms.is_none() && c.kind == CreationKind::Book);
+            let has_my_games = h
+                .my_creations
+                .iter()
+                .any(|c| c.deleted_at_ms.is_none() && c.kind == CreationKind::Game);
+            (
+                !has_my_music && h.music_catalog.is_empty(),
+                !has_my_books && h.books_catalog.is_empty(),
+                !has_my_games
+                    && h.games_catalog.is_empty()
+                    && self.miniapps.installed_miniapps.is_empty()
+                    && self.miniapps.catalog_miniapps.is_empty(),
+                h.my_creations.is_empty(),
+                h.is_loading_creations,
+            )
+        };
+        if creations_empty && !loading_creations && (music_empty || books_empty) {
+            self.refresh_my_creations(cx);
+        }
+        if music_empty {
+            self.refresh_content_hub_catalog(ContentHubSection::Music, cx);
+        }
+        if books_empty {
+            self.refresh_content_hub_catalog(ContentHubSection::Books, cx);
+        }
+        if games_empty {
+            self.refresh_content_hub_catalog(ContentHubSection::AppStore, cx);
+            self.refresh_content_hub_catalog(ContentHubSection::Games, cx);
+        }
+        let shop_loading = self
+            .community_workspace
+            .as_ref()
+            .is_some_and(|cw| cw.read(cx).state.moments.shop_loading);
+        if self.content_hub_state.shop_goods_cache.is_empty() && !shop_loading {
+            self.refresh_moments_shop_goods(cx);
+        }
     }
 
     /// Merges live `my_creations` + `public_catalog` + MiniApp Game registries + cached Shop goods
@@ -1476,11 +1547,11 @@ impl AppShell {
             w.sync_moments_music_snapshot(music_tracks, music_albums, wcx);
             w.sync_moments_books_snapshot(books, wcx);
             w.sync_moments_games_snapshot(games, wcx);
-            if w.state.moments.shop_goods.is_empty() && !cached_shop.is_empty() {
-                w.sync_moments_shop_goods(cached_shop, viewer_uid, None, wcx);
-            } else if w.state.moments.viewer_user_id != viewer_uid {
+            if w.state.moments.viewer_user_id != viewer_uid {
                 w.state.moments.viewer_user_id = viewer_uid;
-                wcx.notify();
+                w.sync_moments_shop_goods(cached_shop, viewer_uid, None, wcx);
+            } else if w.state.moments.shop_goods.is_empty() && !cached_shop.is_empty() {
+                w.sync_moments_shop_goods(cached_shop, viewer_uid, None, wcx);
             }
         });
         self.sync_moments_active_media_status(cx);
@@ -1936,6 +2007,13 @@ impl AppShell {
                 wcx,
             );
         });
+        if self.active_panel == ActiveWorkspacePanel::Community
+            || self.is_side_panel_feed_visible(cx)
+        {
+            self.hydrate_moments_verticals_if_needed(cx);
+        } else {
+            self.sync_moments_vertical_snapshots(cx);
+        }
         let Some((human, bots)) = self.build_community_identity_sync_inputs(cx) else {
             return;
         };

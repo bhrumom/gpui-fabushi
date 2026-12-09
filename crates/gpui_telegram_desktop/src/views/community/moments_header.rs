@@ -1198,10 +1198,16 @@ pub(super) struct XUnderlineTabItem {
 
 pub(super) fn render_x_underline_tabs_bar(
     tabs: Vec<XUnderlineTabItem>,
+    docked: bool,
     pal: &TdesktopThemePalette,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let ob = pal.openbot_palette();
+    let bar_px = if docked { 4.0 } else { 6.0 };
+    let tab_gap = if docked { 1.0 } else { 2.0 };
+    let tab_px = if docked { 8.5 } else { 12.0 };
+    let tab_text_px = if docked { 13.0 } else { 13.5 };
+    let underline_w = if docked { 20.0 } else { 24.0 };
     let mut bar = div()
         .id("moments-x-underline-tabs-scroll")
         .w_full()
@@ -1209,11 +1215,11 @@ pub(super) fn render_x_underline_tabs_bar(
         .border_b_1()
         .border_color(ob.border_hairline())
         .bg(ob.bg_canvas())
-        .px(px(6.0))
+        .px(px(bar_px))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(2.0))
+        .gap(px(tab_gap))
         .overflow_x_scroll();
 
     for tab in tabs {
@@ -1226,7 +1232,7 @@ pub(super) fn render_x_underline_tabs_bar(
                 .cursor_pointer()
                 .relative()
                 .h(px(42.0))
-                .px(px(12.0))
+                .px(px(tab_px))
                 .hover(|s| s.bg(ob.hover()))
                 .flex()
                 .flex_col()
@@ -1242,7 +1248,7 @@ pub(super) fn render_x_underline_tabs_bar(
                 .child(
                     div()
                         .whitespace_nowrap()
-                        .text_size(px(13.5))
+                        .text_size(px(tab_text_px))
                         .font_weight(if is_active {
                             FontWeight::BOLD
                         } else {
@@ -1260,7 +1266,7 @@ pub(super) fn render_x_underline_tabs_bar(
                         div()
                             .absolute()
                             .bottom_0()
-                            .w(px(24.0))
+                            .w(px(underline_w))
                             .h(px(2.5))
                             .rounded_full()
                             .bg(ob.accent()),

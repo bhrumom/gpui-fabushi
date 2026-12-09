@@ -1,7 +1,7 @@
 //! X/Twitter-style Profile Home Page for any Human or AI Bot actor:
 //! 3:1 cover banner, left-aligned circular overlapping avatar, right-aligned action pills,
 //! bold name + `BOT` badge + `@handle` + inline-editable bio + live stats (`动态 / 图文 / 获赞`),
-//! X underline tabs (`动态 / 图文 / 赞过`), and full X post cards.
+//! X underline tabs (`动态 / 图文 / 音乐 / 图书 / 游戏 / 商品 / 赞过`), vertical showcases, and full X post cards.
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -13,11 +13,15 @@ use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_
 use super::editorial_feed_controls::{
     EditorialFeedDisplayMode, render_editorial_controls_panel,
 };
+use super::moments_books_tab::render_moments_books_tab;
 use super::moments_composer::render_moments_composer;
+use super::moments_games_tab::render_moments_games_tab;
 use super::moments_header::{
     XUnderlineTabItem, render_x_identity_switcher_if_open, render_x_profile_header,
     render_x_underline_tabs_bar,
 };
+use super::moments_music_tab::render_moments_music_tab;
+use super::moments_shop_tab::render_moments_shop_tab;
 use super::moments_state::MomentsProfileTab;
 use super::moments_view::render_moment_feed_card;
 use super::workspace::CommunityWorkspace;
@@ -33,6 +37,7 @@ pub(super) fn render_moments_profile_album(
     let ob = pal.openbot_palette();
     let lang = ws.language_id.as_str();
     let is_zh = lang.starts_with("zh");
+    let docked = mode == EditorialFeedDisplayMode::DockedSidebar;
     let moments = &ws.state.moments;
     let ed = &ws.state.editorial;
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -43,8 +48,6 @@ pub(super) fn render_moments_profile_album(
     let is_controlled_bot =
         profile_actor.is_bot() && moments.is_controlled_actor(&profile_actor.actor_id);
     let active_tab = moments.profile_tab;
-
-    let visible_posts = moments.filter_profile_posts(actor_id, active_tab);
 
     let tabs = vec![
         XUnderlineTabItem {
@@ -61,6 +64,38 @@ pub(super) fn render_moments_profile_album(
             active: active_tab == MomentsProfileTab::Media,
             on_select: Box::new(|this, cx| {
                 this.set_moment_profile_tab(MomentsProfileTab::Media, cx);
+            }),
+        },
+        XUnderlineTabItem {
+            id: SharedString::from("moments-x-profile-tab-music"),
+            label: tr_str(lang, "音乐", "Music").to_string(),
+            active: active_tab == MomentsProfileTab::Music,
+            on_select: Box::new(|this, cx| {
+                this.set_moment_profile_tab(MomentsProfileTab::Music, cx);
+            }),
+        },
+        XUnderlineTabItem {
+            id: SharedString::from("moments-x-profile-tab-books"),
+            label: tr_str(lang, "图书", "Books").to_string(),
+            active: active_tab == MomentsProfileTab::Books,
+            on_select: Box::new(|this, cx| {
+                this.set_moment_profile_tab(MomentsProfileTab::Books, cx);
+            }),
+        },
+        XUnderlineTabItem {
+            id: SharedString::from("moments-x-profile-tab-games"),
+            label: tr_str(lang, "游戏", "Games").to_string(),
+            active: active_tab == MomentsProfileTab::Games,
+            on_select: Box::new(|this, cx| {
+                this.set_moment_profile_tab(MomentsProfileTab::Games, cx);
+            }),
+        },
+        XUnderlineTabItem {
+            id: SharedString::from("moments-x-profile-tab-shop"),
+            label: tr_str(lang, "商品", "Shop").to_string(),
+            active: active_tab == MomentsProfileTab::Shop,
+            on_select: Box::new(|this, cx| {
+                this.set_moment_profile_tab(MomentsProfileTab::Shop, cx);
             }),
         },
         XUnderlineTabItem {
@@ -86,42 +121,56 @@ pub(super) fn render_moments_profile_album(
 
     page = page
         .child(render_x_profile_header(ws, &profile_actor, mode, true, cx))
-        .child(render_x_underline_tabs_bar(tabs, &pal, cx));
+        .child(render_x_underline_tabs_bar(tabs, docked, &pal, cx));
 
-    if ed.controls_open {
-        page = page.child(
-            div()
-                .w_full()
-                .px(px(14.0))
-                .pt(px(10.0))
-                .child(render_editorial_controls_panel(ws, mode, cx)),
-        );
-    }
-
-    if moments.composer_open {
-        page = page.child(render_moments_composer(ws, mode, false, cx));
-    }
-
-    if visible_posts.is_empty() {
-        page = page.child(render_x_profile_empty_state(
-            active_tab,
-            is_own_profile,
-            is_controlled_bot,
-            profile_actor.bot_id,
-            profile_actor.chat_id,
-            profile_actor.display_name,
-            &pal,
-            lang,
-            cx,
-        ));
+    if active_tab.is_vertical_tab() {
+        let vertical_body = match active_tab {
+            MomentsProfileTab::Music => render_moments_music_tab(ws, mode, cx),
+            MomentsProfileTab::Books => render_moments_books_tab(ws, mode, cx),
+            MomentsProfileTab::Games => render_moments_games_tab(ws, mode, cx),
+            MomentsProfileTab::Shop => render_moments_shop_tab(ws, mode, cx),
+            MomentsProfileTab::Posts | MomentsProfileTab::Media | MomentsProfileTab::Likes => {
+                div().into_any_element()
+            }
+        };
+        page = page.child(vertical_body);
     } else {
-        let mut list = div().w_full().min_w(px(0.0)).flex().flex_col();
-        for (idx, post) in visible_posts.into_iter().enumerate() {
-            list = list.child(render_moment_feed_card(
-                ws, post, idx, mode, now_ms, is_zh, "profile", cx,
-            ));
+        if ed.controls_open {
+            page = page.child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .pt(px(10.0))
+                    .child(render_editorial_controls_panel(ws, mode, cx)),
+            );
         }
-        page = page.child(list);
+
+        if moments.composer_open {
+            page = page.child(render_moments_composer(ws, mode, false, cx));
+        }
+
+        let visible_posts = moments.filter_profile_posts(actor_id, active_tab);
+        if visible_posts.is_empty() {
+            page = page.child(render_x_profile_empty_state(
+                active_tab,
+                is_own_profile,
+                is_controlled_bot,
+                profile_actor.bot_id,
+                profile_actor.chat_id,
+                profile_actor.display_name,
+                &pal,
+                lang,
+                cx,
+            ));
+        } else {
+            let mut list = div().w_full().min_w(px(0.0)).flex().flex_col();
+            for (idx, post) in visible_posts.into_iter().enumerate() {
+                list = list.child(render_moment_feed_card(
+                    ws, post, idx, mode, now_ms, is_zh, "profile", cx,
+                ));
+            }
+            page = page.child(list);
+        }
     }
 
     page.into_any_element()
@@ -141,7 +190,11 @@ fn render_x_profile_empty_state(
 ) -> AnyElement {
     let ob = pal.openbot_palette();
     let (icon, title, subtitle) = match tab {
-        MomentsProfileTab::Posts => (
+        MomentsProfileTab::Posts
+        | MomentsProfileTab::Music
+        | MomentsProfileTab::Books
+        | MomentsProfileTab::Games
+        | MomentsProfileTab::Shop => (
             IconName::ComposePen,
             tr_str(lang, "还没有发布过动态", "No posts yet"),
             if is_own_profile {

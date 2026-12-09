@@ -4524,3 +4524,34 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).
+
+
+---
+
+### Release v2.32.1: Moments Profile Homepage Vertical Tabs (`音乐` / `图书` / `游戏` / `商品`), Compact Docked Tab Bar & Cross-Entry Snapshot Hydration (2026-12-09)
+- **Scope**:
+  - **Moments Actor/Bot Profile Vertical Tabs (`crates/gpui_telegram_desktop/src/views/community/{moments_state.rs, moments_album.rs, moments_sync.rs}`)**:
+    - Extended `MomentsProfileTab` from `Posts | Media | Likes` to `Posts | Media | Music | Books | Games | Shop | Likes` with `MomentsProfileTab::is_vertical_tab()` and `MomentsProfileTab::from_feed_tab()`, updating `filter_profile_posts` to short-circuit cleanly on vertical tabs with zero dead branches or warnings.
+    - Updated `render_moments_profile_album` (`MomentsSubView::ProfileAlbum`) to render all 7 underline tabs (`动态 | 图文 | 音乐 | 图书 | 游戏 | 商品 | 赞过`), hide the post composer and editorial controls on vertical tabs, and render `render_moments_music_tab`, `render_moments_books_tab`, `render_moments_games_tab`, and `render_moments_shop_tab` directly below the underline tabs bar.
+    - Updated `set_moment_profile_tab` (and `set_moment_feed_tab`) to close `composer_open`, blur active editorial inputs, and emit `RefreshMomentsMusic` / `RefreshMomentsBooks` / `RefreshMomentsGames` / `RefreshShopGoods`; updated `open_moments_tab` to transition cleanly from `ProfileAlbum` to `Feed` with `profile_tab` kept in sync; updated `open_moment_composer` to leave vertical tabs so tapping `发动态` always displays the composer.
+  - **Docked Right-Pane Tab Visibility (`crates/gpui_telegram_desktop/src/views/community/{moments_header.rs, moments_view.rs}`)**:
+    - Parameterized `render_x_underline_tabs_bar` with `docked: bool` using compact docked padding (`px(8.5)`), `13.0px` typography, `px(1.0)` tab gap, `px(4.0)` outer padding, and `20px` active underline (vs `px(12.0)` / `13.5px` standalone), and adopted compact docked feed labels (`全部`/`All`, `TA的`/`Bot`, `我的`/`Mine`) so all 7 Profile tabs and 8 Feed tabs remain 100% visible inside 380–420px docked right panes without clipping.
+  - **Cross-Entry Vertical Hydration & Guest-First Parity (`crates/gpui_telegram_desktop/src/views/app_shell/shell_community.rs`)**:
+    - Added `AppShell::hydrate_moments_verticals_if_needed` (syncing offline `.fapp` games and snapshots for both guests and authenticated users, while gating cloud catalog/shop refreshes behind authentication & lock checks), wired across `ensure_community_workspace_background`, `render_docked_feed_side_pane`, `sync_moments_context_for_active_chat`, `open_community_workspace`, and `sync_community_identities`.
+    - Fixed `sync_moments_vertical_snapshots` to clear stale `shop_goods` immediately on `viewer_user_id` changes during account switch or logout while preserving 100% of `v2.32.0` guest-first login gating.
+- **Automated Verification (`--offline --locked`, `v2.32.1` atop `2700c0f6`)**:
+  - `CARGO_BUILD_JOBS=2 cargo check --offline --locked --workspace --lib --bins`: **PASS** (`0` errors, `0` new warnings in modified files).
+  - `CARGO_BUILD_JOBS=2 cargo test --offline --locked -p gpui_telegram_desktop --lib moments -- --test-threads=2`: **12 / 12 PASS** (including new `moments_profile_tab_vertical_classification_and_feed_tab_mapping` and headless GPUI `set_moment_profile_tab_closes_composer_and_emits_vertical_refreshes`).
+  - `CARGO_BUILD_JOBS=2 cargo test --offline --locked -p gpui_telegram_desktop --lib shell_floating_dock -- --test-threads=2`: **4 / 4 PASS**.
+  - `CARGO_BUILD_JOBS=2 cargo test --offline --locked -p gpui_telegram_desktop --test openbot_marketplace_alignment_tests -- --test-threads=2`: **5 / 5 PASS**.
+  - `CARGO_BUILD_JOBS=2 cargo test --offline --locked -p gpui_telegram_desktop --test guest_entry_and_login_modal_tests -- --test-threads=2`: **1 / 1 PASS**.
+  - `CARGO_BUILD_JOBS=2 cargo test --offline --locked -p gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests test_whats_new_releases_v2_20_0_present_and_branded_fabushi -- --test-threads=2`: **1 / 1 PASS**.
+  - `CARGO_BUILD_JOBS=2 cargo test --offline --locked -p gpui_telegram_desktop --test desktop_autoupdate_e2e_tests -- --test-threads=2`: **5 / 5 PASS** (at `v2.32.1`).
+  - `python3 scripts/run_fabushi_e2e.py --compile-only`: **PASS** (`17` Fabushi E2E Python files syntax-verified).
+  - **Total Verified at `v2.32.1`: 28 / 28 Rust tests PASS (`0` failures) + 17 / 17 Python E2E files compile-verified**.
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.32.1` atop `v2.32.0` `2700c0f6` across `Cargo.toml`, `Cargo.lock` (28 workspace crates `2.32.0 -> 2.32.1`, `0` third-party drift), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and bilingual `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`136` entries, `2.32.1` at index `0`, `2.32.0` at index `1`).
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (`0` non-`dist/` Gate 6.7 violations; `inherited/` & `crates/browser-policy/` untouched; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only with `0` deletions vs `origin/main`).

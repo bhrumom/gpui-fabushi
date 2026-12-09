@@ -1,5 +1,44 @@
 [
   {
+    "version": "2.32.1",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.32.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复在聊天右侧栏或个人/Bot 动态主页（`ProfileAlbum`）中仅显示「动态 / 图文 / 赞过」三个标签页、缺失「音乐 / 图书 / 游戏 / 商品」垂直板块的问题：现在无论是独立「动态」页还是任意用户/Bot 个人主页，下划线标签栏均完整展示「动态 / 图文 / 音乐 / 图书 / 游戏 / 商品 / 赞过」，切换至任意垂直板块时自动收起发动态输入框并实时触发对应内容同步刷新；点击头部「发动态」按钮也会自动切回动态流并展开编辑框。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "优化 Fabushi 右侧停靠栏「动态」标签栏的紧凑排版与实时数据预热：停靠模式下自适应收紧标签间距与字号（并使用「全部 / TA的 / 我的」紧凑标签），在常见 380–420px 右侧栏宽度下所有 7 个主页标签与 8 个动态流标签均可一次完整呈现无右侧裁切；同时统一所有动态入口与账号切换流程的音乐、图书、本地 `.fapp` 游戏与商品快照同步，在完整保留访客免登录浏览与按需登录弹窗体验的前提下消除空白与陈旧数据。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed missing `Music`, `Books`, `Games`, and `Shop` tabs on the Moments actor & Bot Profile Homepage (`ProfileAlbum`): both standalone Moments and docked User/Bot profile views now display all seven underline tabs (`Posts / Media / Music / Books / Games / Shop / Likes`), hide the post composer while rendering each vertical showcase directly below the tab bar, trigger live vertical refreshes on switch, and return cleanly to the post stream when tapping Post."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Refined compact docked tab-bar spacing and cross-entry vertical snapshot hydration in Fabushi: docked right panes now use tighter tab padding, 13px typography, and compact feed labels (`All / Bot / Mine`) so every Profile and Feed tab remains immediately visible inside 380–420px side panels without right-edge clipping, while unifying Music, Books, offline `.fapp` Games, and Shop snapshot syncing across docked Bot profiles, standalone Moments, and account switches with guest-first browsing preserved."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.32.0",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.32.0",

@@ -26,7 +26,9 @@ use crate::hermes::toolsets::{
     AgenticStateBackend, FabushiTeammateHandler, PlatformImBridge, ToolsetId, ToolsetPreset,
 };
 use crate::hermes::{
+    FabushiBotWorkflowAiDriver, FabushiBotWorkflowComputerBackend, FabushiBotWorkflowToolExecutor,
     HermesEngine, HermesEngineConfig, MiniAppStudioHostBridge, WatchRuntime, WatchRuntimeEvent,
+    WorkflowRuntimeResolver,
 };
 use crate::mcp::{McpRegistry, ToolPermissionDock};
 use bot_browser::backend::BrowserSessionBackend;
@@ -442,7 +444,10 @@ pub struct FabushiBotHost {
     _ephemeral_dir: Option<TempDir>,
     core_engine: Arc<HermesEngine>,
     acp_runner: RwLock<Arc<AcpRunner>>,
-    computer_provider: RwLock<Option<Arc<dyn ComputerCloudProvider>>>,
+    computer_provider: Arc<RwLock<Option<Arc<dyn ComputerCloudProvider>>>>,
+    bot_policies: Arc<RwLock<Option<Arc<fabushi_harness::security::BotPolicyStore>>>>,
+    activity_store: Arc<RwLock<Option<Arc<fabushi_harness::BotActivityStore>>>>,
+    default_workflow_user_id: Arc<RwLock<Option<String>>>,
     bot_browser: RwLock<Option<Arc<bot_browser::orchestrator::BotBrowserOrchestrator>>>,
     browser_registry: RwLock<Arc<BrowserSessionRegistry>>,
     watch_runtime: RwLock<Arc<WatchRuntime>>,
@@ -452,18 +457,18 @@ pub struct FabushiBotHost {
     group_workspace_bridge: RwLock<Option<Arc<dyn GroupWorkspaceBridge>>>,
     permission_dock: RwLock<Option<Arc<ToolPermissionDock>>>,
     tool_approval_gate: RwLock<Option<Arc<crate::hermes::LiveToolApprovalGate>>>,
-    shared_mcp_registry: RwLock<Option<Arc<RwLock<McpRegistry>>>>,
+    shared_mcp_registry: Arc<RwLock<Option<Arc<RwLock<McpRegistry>>>>>,
     workflow_service: RwLock<Option<Arc<fabushi_harness::FabushiWorkflowService>>>,
     workflow_scheduler_started: std::sync::atomic::AtomicBool,
     feed_service: RwLock<Option<Arc<fabushi_harness::feed::FabushiFeedService>>>,
     moment_published_callback:
         RwLock<Option<Arc<dyn Fn(fabushi_harness::FeedPost) + Send + Sync>>>,
     miniapp_studio_bridge: RwLock<Option<Arc<dyn MiniAppStudioHostBridge>>>,
-    instances: RwLock<HashMap<i64, Arc<FabushiBotInstance>>>,
-    user_bot_engines: RwLock<HashMap<(u64, i64), Arc<HermesEngine>>>,
+    instances: Arc<RwLock<HashMap<i64, Arc<FabushiBotInstance>>>>,
+    user_bot_engines: Arc<RwLock<HashMap<(u64, i64), Arc<HermesEngine>>>>,
     user_bot_engine_lru: Mutex<VecDeque<(u64, i64)>>,
-    agent_id_index: RwLock<HashMap<String, i64>>,
-    username_index: RwLock<HashMap<String, i64>>,
+    agent_id_index: Arc<RwLock<HashMap<String, i64>>>,
+    username_index: Arc<RwLock<HashMap<String, i64>>>,
     core_registry: Arc<Mutex<BotRegistry>>,
 }
 
@@ -501,12 +506,15 @@ impl FabushiBotHost {
         let watch_runtime = core_engine.watch_runtime();
         let acp_runner =
             Arc::new(AcpRunner::new(&default_model).with_hermes_engine(Arc::clone(&core_engine)));
-        Ok(Self {
+        let host = Self {
             agents_root: root,
             _ephemeral_dir: None,
             core_engine,
             acp_runner: RwLock::new(acp_runner),
-            computer_provider: RwLock::new(None),
+            computer_provider: Arc::new(RwLock::new(None)),
+            bot_policies: Arc::new(RwLock::new(None)),
+            activity_store: Arc::new(RwLock::new(None)),
+            default_workflow_user_id: Arc::new(RwLock::new(None)),
             bot_browser: RwLock::new(None),
             browser_registry: RwLock::new(browser_registry),
             watch_runtime: RwLock::new(watch_runtime),
@@ -516,19 +524,21 @@ impl FabushiBotHost {
             group_workspace_bridge: RwLock::new(None),
             permission_dock: RwLock::new(None),
             tool_approval_gate: RwLock::new(None),
-            shared_mcp_registry: RwLock::new(None),
+            shared_mcp_registry: Arc::new(RwLock::new(None)),
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             feed_service: RwLock::new(None),
             moment_published_callback: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
-            instances: RwLock::new(HashMap::new()),
-            user_bot_engines: RwLock::new(HashMap::new()),
+            instances: Arc::new(RwLock::new(HashMap::new())),
+            user_bot_engines: Arc::new(RwLock::new(HashMap::new())),
             user_bot_engine_lru: Mutex::new(VecDeque::new()),
-            agent_id_index: RwLock::new(HashMap::new()),
-            username_index: RwLock::new(HashMap::new()),
+            agent_id_index: Arc::new(RwLock::new(HashMap::new())),
+            username_index: Arc::new(RwLock::new(HashMap::new())),
             core_registry: Arc::new(Mutex::new(BotRegistry::default())),
-        })
+        };
+        host.attach_workflow_backends_to(&host.core_engine.workflow_service());
+        Ok(host)
     }
 
     /// Constructs an ephemeral in-memory unified Fabushi Agent Host for tests and sandboxes.
@@ -556,12 +566,15 @@ impl FabushiBotHost {
         let watch_runtime = core_engine.watch_runtime();
         let acp_runner =
             Arc::new(AcpRunner::new(&model).with_hermes_engine(Arc::clone(&core_engine)));
-        Ok(Self {
+        let host = Self {
             agents_root: root,
             _ephemeral_dir: Some(temp_dir),
             core_engine,
             acp_runner: RwLock::new(acp_runner),
-            computer_provider: RwLock::new(None),
+            computer_provider: Arc::new(RwLock::new(None)),
+            bot_policies: Arc::new(RwLock::new(None)),
+            activity_store: Arc::new(RwLock::new(None)),
+            default_workflow_user_id: Arc::new(RwLock::new(None)),
             bot_browser: RwLock::new(None),
             browser_registry: RwLock::new(browser_registry),
             watch_runtime: RwLock::new(watch_runtime),
@@ -571,19 +584,21 @@ impl FabushiBotHost {
             group_workspace_bridge: RwLock::new(None),
             permission_dock: RwLock::new(None),
             tool_approval_gate: RwLock::new(None),
-            shared_mcp_registry: RwLock::new(None),
+            shared_mcp_registry: Arc::new(RwLock::new(None)),
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             feed_service: RwLock::new(None),
             moment_published_callback: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
-            instances: RwLock::new(HashMap::new()),
-            user_bot_engines: RwLock::new(HashMap::new()),
+            instances: Arc::new(RwLock::new(HashMap::new())),
+            user_bot_engines: Arc::new(RwLock::new(HashMap::new())),
             user_bot_engine_lru: Mutex::new(VecDeque::new()),
-            agent_id_index: RwLock::new(HashMap::new()),
-            username_index: RwLock::new(HashMap::new()),
+            agent_id_index: Arc::new(RwLock::new(HashMap::new())),
+            username_index: Arc::new(RwLock::new(HashMap::new())),
             core_registry: Arc::new(Mutex::new(BotRegistry::default())),
-        })
+        };
+        host.attach_workflow_backends_to(&host.core_engine.workflow_service());
+        Ok(host)
     }
 
     pub fn new_ephemeral(core_engine: Arc<HermesEngine>) -> Result<Self> {
@@ -599,12 +614,15 @@ impl FabushiBotHost {
         let tool_approval_gate = core_engine.tool_approval_gate();
         let acp_runner =
             Arc::new(AcpRunner::new(&default_model).with_hermes_engine(Arc::clone(&core_engine)));
-        Ok(Self {
+        let host = Self {
             agents_root: root,
             _ephemeral_dir: Some(temp_dir),
             core_engine,
             acp_runner: RwLock::new(acp_runner),
-            computer_provider: RwLock::new(None),
+            computer_provider: Arc::new(RwLock::new(None)),
+            bot_policies: Arc::new(RwLock::new(None)),
+            activity_store: Arc::new(RwLock::new(None)),
+            default_workflow_user_id: Arc::new(RwLock::new(None)),
             bot_browser: RwLock::new(None),
             browser_registry: RwLock::new(browser_registry),
             watch_runtime: RwLock::new(watch_runtime),
@@ -614,19 +632,21 @@ impl FabushiBotHost {
             group_workspace_bridge: RwLock::new(None),
             permission_dock: RwLock::new(None),
             tool_approval_gate: RwLock::new(tool_approval_gate),
-            shared_mcp_registry: RwLock::new(None),
+            shared_mcp_registry: Arc::new(RwLock::new(None)),
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             feed_service: RwLock::new(None),
             moment_published_callback: RwLock::new(None),
             miniapp_studio_bridge: RwLock::new(None),
-            instances: RwLock::new(HashMap::new()),
-            user_bot_engines: RwLock::new(HashMap::new()),
+            instances: Arc::new(RwLock::new(HashMap::new())),
+            user_bot_engines: Arc::new(RwLock::new(HashMap::new())),
             user_bot_engine_lru: Mutex::new(VecDeque::new()),
-            agent_id_index: RwLock::new(HashMap::new()),
-            username_index: RwLock::new(HashMap::new()),
+            agent_id_index: Arc::new(RwLock::new(HashMap::new())),
+            username_index: Arc::new(RwLock::new(HashMap::new())),
             core_registry: Arc::new(Mutex::new(BotRegistry::default())),
-        })
+        };
+        host.attach_workflow_backends_to(&host.core_engine.workflow_service());
+        Ok(host)
     }
 
     pub fn core_engine(&self) -> Arc<HermesEngine> {
@@ -1121,6 +1141,81 @@ impl FabushiBotHost {
         });
     }
 
+    pub fn set_bot_policies(&self, policies: Arc<fabushi_harness::security::BotPolicyStore>) {
+        if let Ok(mut guard) = self.bot_policies.write() {
+            *guard = Some(policies);
+        }
+    }
+
+    pub fn bot_policies(&self) -> Option<Arc<fabushi_harness::security::BotPolicyStore>> {
+        self.bot_policies.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Attaches the durable per-bot SQLite [`fabushi_harness::BotActivityStore`] so autonomous
+    /// workflow AI tool executions are recorded directly into the bot's activity journal.
+    pub fn set_activity_store(&self, store: Arc<fabushi_harness::BotActivityStore>) {
+        if let Ok(mut guard) = self.activity_store.write() {
+            *guard = Some(store);
+        }
+    }
+
+    pub fn activity_store(&self) -> Option<Arc<fabushi_harness::BotActivityStore>> {
+        self.activity_store.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Optionally sets the active Desktop single-user `user_id` fallback used ONLY when a
+    /// workflow AI step omits an explicit `owner_user_id`. Multi-tenant Server hosts leave this
+    /// unset (`None`) so strict tenant isolation is always enforced.
+    pub fn set_default_workflow_user_id(&self, user_id: Option<String>) {
+        let normalized = user_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Ok(mut guard) = self.default_workflow_user_id.write() {
+            *guard = normalized;
+        }
+    }
+
+    pub fn default_workflow_user_id(&self) -> Option<String> {
+        self.default_workflow_user_id
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Builds a canonical [`FabushiBotWorkflowAiDriver`] bound to this host's live Weak slots.
+    pub fn build_workflow_ai_driver(&self) -> FabushiBotWorkflowAiDriver {
+        let svc = self.workflow_service();
+        FabushiBotWorkflowAiDriver::new(self.build_workflow_resolver(&svc))
+    }
+
+    fn build_workflow_resolver(
+        &self,
+        service: &fabushi_harness::FabushiWorkflowService,
+    ) -> WorkflowRuntimeResolver {
+        WorkflowRuntimeResolver::for_host(
+            self.core_engine.downgrade_inner(),
+            Arc::downgrade(&self.instances),
+            Arc::downgrade(&self.user_bot_engines),
+            Arc::downgrade(&self.agent_id_index),
+            Arc::downgrade(&self.username_index),
+            Arc::downgrade(&self.computer_provider),
+            Arc::downgrade(&self.bot_policies),
+            Arc::downgrade(&self.activity_store),
+            Arc::downgrade(&self.default_workflow_user_id),
+            Arc::downgrade(&self.shared_mcp_registry),
+            Some(Arc::downgrade(service.state_db())),
+        )
+    }
+
+    fn attach_workflow_backends_to(&self, service: &fabushi_harness::FabushiWorkflowService) {
+        let resolver = self.build_workflow_resolver(service);
+        service.set_ai_driver(Arc::new(FabushiBotWorkflowAiDriver::new(resolver.clone())));
+        service.set_computer_backend(Arc::new(FabushiBotWorkflowComputerBackend::new(
+            resolver.clone(),
+        )));
+        service.set_tool_executor(Arc::new(FabushiBotWorkflowToolExecutor::new(resolver)));
+    }
+
     pub fn workflow_service(&self) -> Arc<fabushi_harness::FabushiWorkflowService> {
         if let Ok(guard) = self.workflow_service.read() {
             if let Some(svc) = guard.as_ref() {
@@ -1131,6 +1226,10 @@ impl FabushiBotHost {
     }
 
     pub fn set_workflow_service(&self, service: Arc<fabushi_harness::FabushiWorkflowService>) {
+        // Always bind live multi-bot host backends (AI driver, 0-Token Computer backend,
+        // and Tool/MCP executor) BEFORE propagating to child engines so late-bound providers,
+        // bot policies, and hydrated bot instances resolve dynamically regardless of attach order.
+        self.attach_workflow_backends_to(&service);
         if let Ok(mut guard) = self.workflow_service.write() {
             *guard = Some(Arc::clone(&service));
         }
@@ -1139,6 +1238,122 @@ impl FabushiBotHost {
         self.for_each_non_core_engine(|engine| {
             engine.set_workflow_service(Arc::clone(&service));
         });
+    }
+
+    /// Idempotent, non-destructive migration of legacy `hermes_cron_jobs` records across all
+    /// host engines into the unified Layer-1 [`fabushi_harness::FabushiWorkflowService`].
+    ///
+    /// Legacy rows are preserved untouched for backward compatibility while newly migrated
+    /// records receive deterministic `legacy_cron_<id>` workflow IDs and never duplicate on repeat calls.
+    pub fn migrate_legacy_cron_jobs_to_workflows(&self) -> usize {
+        let svc = self.workflow_service();
+        let mut seen_engine_ptrs: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        let mut sources: Vec<(Option<u64>, Option<i64>, Arc<HermesEngine>)> = Vec::new();
+        for (bot_uid, engine) in self.all_engines() {
+            let ptr = Arc::as_ptr(&engine) as usize;
+            if seen_engine_ptrs.insert(ptr) {
+                sources.push((None, bot_uid, engine));
+            }
+        }
+        if let Ok(user_engines) = self.user_bot_engines.read() {
+            for ((user_uid, bot_uid), engine) in user_engines.iter() {
+                let ptr = Arc::as_ptr(engine) as usize;
+                if seen_engine_ptrs.insert(ptr) {
+                    sources.push((Some(*user_uid), Some(*bot_uid), Arc::clone(engine)));
+                }
+            }
+        }
+
+        let mut migrated = 0usize;
+        for (owner_user_uid, bot_uid, engine) in sources {
+            let Ok(legacy_jobs) = engine.store().list_cron_jobs(false) else {
+                continue;
+            };
+            for job in legacy_jobs {
+                let sanitized: String = job
+                    .id
+                    .trim()
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                if sanitized.is_empty() {
+                    continue;
+                }
+                let wf_id = format!("legacy_cron_{sanitized}");
+                if svc.get_workflow(&wf_id).ok().flatten().is_some()
+                    || svc.get_workflow(&job.id).ok().flatten().is_some()
+                {
+                    continue;
+                }
+                if job.prompt.trim().is_empty() {
+                    continue;
+                }
+                let raw_sched = job.schedule.trim();
+                let schedule = if let Some(ms_str) = raw_sched.strip_prefix("once@") {
+                    match ms_str.trim().parse::<i64>() {
+                        Ok(run_at_ms) => fabushi_harness::ScheduleSpec::OnceAt { run_at_ms },
+                        Err(_) => continue,
+                    }
+                } else {
+                    fabushi_harness::ScheduleSpec::Cron {
+                        expression: raw_sched.to_string(),
+                        timezone: job.timezone.clone(),
+                    }
+                };
+
+                let mut wf = fabushi_harness::DurableWorkflow::ai_prompt(
+                    wf_id.clone(),
+                    if job.name.trim().is_empty() {
+                        format!("Scheduled Task {}", job.id)
+                    } else {
+                        job.name.clone()
+                    },
+                    "schedule",
+                    job.prompt.clone(),
+                    job.model.clone(),
+                    None,
+                );
+                wf.description = format!("Migrated legacy scheduled task `{}`", job.id);
+
+                let target_chat_id = job.target_chat_id.or(job.origin_chat_id);
+                let owner_bot_id = job
+                    .deliver_to
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| bot_uid.map(|id| id.to_string()))
+                    .or_else(|| engine.bound_agent_id());
+                let input = fabushi_harness::CreateWorkflowInput {
+                    owner_bot_id,
+                    owner_user_id: owner_user_uid.map(|u| u.to_string()),
+                    target_chat_id,
+                    deliver_to_chat: target_chat_id.is_some(),
+                    mode: fabushi_harness::WorkflowExecutionMode::AiPrompt,
+                    workflow: wf,
+                    schedule: Some(schedule),
+                    misfire_policy: fabushi_harness::MisfirePolicy::default(),
+                    enabled: job.enabled,
+                };
+                match svc.create_workflow(input) {
+                    Ok(_) => migrated += 1,
+                    Err(err) => {
+                        tracing::warn!(
+                            legacy_cron_id = %job.id,
+                            workflow_id = %wf_id,
+                            error = %err,
+                            "Skipping unmigratable legacy cron job"
+                        );
+                    }
+                }
+            }
+        }
+        migrated
     }
 
     pub fn attach_browser_orchestrator_to_workflows(

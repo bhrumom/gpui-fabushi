@@ -1,6 +1,7 @@
 //! Thin Layer-2 adapters connecting `gpui_telegram_agent` LLM tools (`workflow_manage`,
-//! `replay_browser_script_app`, and zero-token `cronjob_manage` routing) directly to the
-//! canonical Layer-1 `fabushi_harness::FabushiWorkflowService` and `bot-browser`.
+//! `distill_automation_workflow`, `replay_browser_script_app`, and unified `cronjob_manage`
+//! routing) directly to the canonical Layer-1 `fabushi_harness::FabushiWorkflowService`
+//! and `bot-browser`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,20 +10,23 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use bot_browser::orchestrator::BotBrowserOrchestrator;
 use bot_browser::script_app::{
-    AutomationScriptApp, SCRIPT_APP_SCHEMA_VERSION, ScriptRunOptions, ScriptStep,
+    AutomationScriptApp, SCRIPT_APP_SCHEMA_VERSION, ScriptAppMetadata, ScriptRunOptions, ScriptStep,
 };
 use chrono::Utc;
 use fabushi_harness::{
-    BotBrowserWorkflowBackend, BrowserRunOutcome, BrowserRunRequest, CreateWorkflowInput,
+    BotBrowserWorkflowBackend, BrowserRunOutcome, BrowserRunRequest, ComputerParameter,
+    ComputerScriptApp, ComputerStep, CreateWorkflowInput, DistillAutomationRequest, DistillSegment,
     DurableWorkflow, FABUSHI_INTERNAL_RUNTIME, FabushiStateDb, FabushiWorkflowService,
-    MisfirePolicy, QuickBrowserWorkflowRequest, QuickScriptWorkflowRequest, ResumeDecision,
-    ScheduleSpec, UpdateWorkflowInput, VaultWorkflowSecretResolver, WorkflowBrowserBackend,
-    WorkflowExecutionMode, WorkflowRecord, WorkflowRunReport, WorkflowRunStatus,
-    format_schedule_timestamp,
+    MisfirePolicy, QuickBrowserWorkflowRequest, QuickComputerWorkflowRequest,
+    QuickScriptWorkflowRequest, ResumeDecision, ScheduleSpec, SelfHealPolicy, UpdateWorkflowInput,
+    VaultWorkflowSecretResolver, WorkflowBrowserBackend, WorkflowExecutionMode, WorkflowRecord,
+    WorkflowRunOptions, WorkflowRunReport, WorkflowRunStatus, distill_computer_steps_to_app,
+    distill_zero_token_workflow, format_schedule_timestamp, summarize_workflow_report,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::security::{RiskAssessment, evaluate_command_risk_detailed};
 use super::toolsets::{HermesToolContext, HermesToolResult, HermesUiAction};
 
 /// Late-binding [`WorkflowBrowserBackend`] wrapping a shared `RwLock<Option<Arc<BotBrowserOrchestrator>>>`.
@@ -168,6 +172,17 @@ fn parse_misfire_policy(args: &Value) -> MisfirePolicy {
     }
 }
 
+fn has_schedule_arg(args: &Value) -> bool {
+    args.get("schedule_cron")
+        .or_else(|| args.get("cron"))
+        .or_else(|| args.get("schedule"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        || args.get("interval_secs").is_some_and(|v| !v.is_null())
+        || args.get("delay_secs").is_some_and(|v| !v.is_null())
+        || args.get("run_at_ms").is_some_and(|v| !v.is_null())
+}
+
 fn parse_schedule_from_args(args: &Value) -> Result<Option<ScheduleSpec>, String> {
     if let Some(expr) = args
         .get("schedule_cron")
@@ -199,10 +214,101 @@ fn parse_schedule_from_args(args: &Value) -> Result<Option<ScheduleSpec>, String
             first_run_at_ms,
         }));
     }
+    if let Some(delay_val) = args.get("delay_secs").filter(|v| !v.is_null()) {
+        let secs = delay_val
+            .as_i64()
+            .ok_or_else(|| "delay_secs must be a positive integer".to_string())?;
+        if secs <= 0 {
+            return Err("delay_secs must be > 0".to_string());
+        }
+        return Ok(Some(ScheduleSpec::after_secs(secs as u64)));
+    }
     if let Some(run_at_ms) = args.get("run_at_ms").and_then(Value::as_i64) {
         return Ok(Some(ScheduleSpec::OnceAt { run_at_ms }));
     }
     Ok(None)
+}
+
+fn parse_self_heal_from_args(args: &Value) -> SelfHealPolicy {
+    match args.get("self_heal") {
+        Some(Value::Bool(enabled)) => SelfHealPolicy {
+            enabled: *enabled,
+            require_approval: true,
+            max_attempts: 2,
+        },
+        Some(val) if val.is_object() => {
+            serde_json::from_value::<SelfHealPolicy>(val.clone()).unwrap_or_default()
+        }
+        _ => SelfHealPolicy::default(),
+    }
+}
+
+fn resolve_delivery_from_args(
+    args: &Value,
+    ctx: &HermesToolContext,
+    has_schedule: bool,
+) -> (Option<i64>, bool) {
+    let target_chat_id = args
+        .get("target_chat_id")
+        .and_then(Value::as_i64)
+        .or(ctx.chat_id);
+    let deliver_to_chat = args
+        .get("deliver_to_chat")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| has_schedule && target_chat_id.is_some());
+    (target_chat_id, deliver_to_chat)
+}
+
+fn parse_computer_parameters(args: &Value) -> Vec<ComputerParameter> {
+    args.get("parameter_specs")
+        .and_then(|v| serde_json::from_value::<Vec<ComputerParameter>>(v.clone()).ok())
+        .unwrap_or_default()
+}
+
+fn parse_computer_app_from_args(
+    args: &Value,
+    default_name: &str,
+) -> Result<ComputerScriptApp, String> {
+    if let Some(app_val) = args.get("computer_app").filter(|v| !v.is_null()) {
+        return serde_json::from_value::<ComputerScriptApp>(app_val.clone())
+            .map_err(|e| format!("Invalid computer_app JSON: {e}"));
+    }
+    let steps_val = args
+        .get("computer_steps")
+        .or_else(|| args.get("steps"))
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| {
+            "computer_script mode requires either `computer_app` or `computer_steps`".to_string()
+        })?;
+    let steps: Vec<ComputerStep> = serde_json::from_value(steps_val.clone())
+        .map_err(|e| format!("Invalid computer_steps JSON: {e}"))?;
+    let description = args
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let target_app = args
+        .get("target_app")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let computer_node_id = args
+        .get("computer_node_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let parameters = parse_computer_parameters(args);
+    distill_computer_steps_to_app(
+        None,
+        default_name,
+        description,
+        target_app,
+        computer_node_id,
+        steps,
+        parameters,
+    )
 }
 
 fn parse_browser_app_from_args(
@@ -319,8 +425,18 @@ fn workflow_record_to_json(svc: &FabushiWorkflowService, rec: &WorkflowRecord) -
         "runtime": FABUSHI_INTERNAL_RUNTIME,
         "name": rec.name,
         "description": rec.description,
+        "owner_bot_id": rec.owner_bot_id,
+        "owner_user_id": rec.owner_user_id,
+        "target_chat_id": rec.target_chat_id,
+        "deliver_to_chat": rec.deliver_to_chat,
         "mode": rec.mode.as_str(),
         "execution_mode": rec.mode.as_str(),
+        "is_zero_token": rec.mode.is_strictly_zero_token(),
+        "has_computer_script": rec.workflow.has_computer_script(),
+        "has_browser_script": rec.workflow.has_browser_script(),
+        "has_shell_script": rec.workflow.has_shell_script(),
+        "has_ai_step": rec.workflow.has_ai_step(),
+        "self_heal": rec.workflow.self_heal,
         "schedule": schedule_summary_str(rec.schedule.as_ref()),
         "schedule_spec": rec.schedule,
         "timezone": tz,
@@ -341,6 +457,7 @@ fn workflow_record_to_json(svc: &FabushiWorkflowService, rec: &WorkflowRecord) -
 
 fn run_report_to_json(report: &WorkflowRunReport, tz: Option<&str>) -> Value {
     let next_run_formatted = format_next_run(report.next_run_at_ms, tz);
+    let output_summary = summarize_workflow_report(report);
     json!({
         "run_id": report.run_id,
         "workflow_id": report.workflow_id,
@@ -349,6 +466,7 @@ fn run_report_to_json(report: &WorkflowRunReport, tz: Option<&str>) -> Value {
         "dry_run": report.dry_run,
         "trigger_source": report.trigger_source,
         "llm_tokens_used": report.llm_tokens_used,
+        "output_summary": output_summary,
         "steps_executed": report.steps_executed,
         "steps_skipped": report.steps_skipped,
         "steps_replayed_from_checkpoint": report.steps_replayed_from_checkpoint,
@@ -389,6 +507,12 @@ fn build_workflow_from_args(
         .or_else(|| args.get("execution_mode"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase());
+    let self_heal = parse_self_heal_from_args(args);
+    let trigger_src = if has_schedule_arg(args) {
+        "schedule"
+    } else {
+        "manual"
+    };
 
     let wf_id = workflow_id
         .or_else(|| {
@@ -402,6 +526,8 @@ fn build_workflow_from_args(
         .unwrap_or_else(|| format!("wf_{}", Uuid::new_v4().simple()));
 
     let has_workflow_json = args.get("workflow_json").is_some_and(|v| !v.is_null());
+    let has_computer = args.get("computer_app").is_some_and(|v| !v.is_null())
+        || args.get("computer_steps").is_some_and(|v| !v.is_null());
     let has_browser = args.get("browser_app").is_some_and(|v| !v.is_null())
         || args.get("browser_steps").is_some_and(|v| !v.is_null());
     let has_script = args.get("inline_script").is_some_and(|v| !v.is_null())
@@ -409,30 +535,27 @@ fn build_workflow_from_args(
             .get("script_program")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
+    let has_prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
 
     let mode_tag = explicit_mode.as_deref().unwrap_or(if has_workflow_json {
         "workflow"
+    } else if has_computer {
+        "computer_script"
     } else if has_browser {
         "browser_script"
     } else if has_script {
         "script"
+    } else if has_prompt {
+        "ai_prompt"
     } else {
         "workflow"
     });
 
     match mode_tag {
         "script" | "zero_token_script" | "pure_script" => {
-            let trigger_src = if args
-                .get("schedule_cron")
-                .or_else(|| args.get("schedule"))
-                .or_else(|| args.get("interval_secs"))
-                .or_else(|| args.get("run_at_ms"))
-                .is_some()
-            {
-                "schedule"
-            } else {
-                "manual"
-            };
             let env = parse_string_map(args.get("env"));
             let script_args = parse_string_vec(args.get("script_args"));
             let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64);
@@ -484,9 +607,10 @@ fn build_workflow_from_args(
             if !description.trim().is_empty() {
                 wf.description = description;
             }
+            wf.self_heal = self_heal;
             Ok((wf, WorkflowExecutionMode::ZeroTokenScript))
         }
-        "browser_script" | "browser" => {
+        "browser_script" | "browser" | "zero_token_browser" => {
             let app = parse_browser_app_from_args(args, &name)?;
             let params = parse_string_map(args.get("params"));
             let session_namespace = args
@@ -499,17 +623,6 @@ fn build_workflow_from_args(
                 .get("auto_checkpoint_on_protected_page")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let trigger_src = if args
-                .get("schedule_cron")
-                .or_else(|| args.get("schedule"))
-                .or_else(|| args.get("interval_secs"))
-                .or_else(|| args.get("run_at_ms"))
-                .is_some()
-            {
-                "schedule"
-            } else {
-                "manual"
-            };
             let mut wf = DurableWorkflow::browser_script(
                 wf_id,
                 name,
@@ -536,6 +649,36 @@ fn build_workflow_from_args(
             if !description.trim().is_empty() {
                 wf.description = description;
             }
+            wf.self_heal = self_heal;
+            Ok((wf, WorkflowExecutionMode::ZeroTokenWorkflow))
+        }
+        "computer_script" | "desktop_script" | "zero_token_computer" | "computer" => {
+            let app = parse_computer_app_from_args(args, &name)?;
+            let params = parse_string_map(args.get("params"));
+            let auto_cp = args
+                .get("auto_checkpoint_on_blocked")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let mut wf = DurableWorkflow::computer_script(wf_id, name, trigger_src, app, params);
+            if !auto_cp {
+                for node in &mut wf.nodes {
+                    if let fabushi_harness::FlowNodeKind::Run { ops, .. } = &mut node.kind {
+                        for op in ops {
+                            if let fabushi_harness::RunOp::ComputerScript {
+                                auto_checkpoint_on_blocked,
+                                ..
+                            } = op
+                            {
+                                *auto_checkpoint_on_blocked = false;
+                            }
+                        }
+                    }
+                }
+            }
+            if !description.trim().is_empty() {
+                wf.description = description;
+            }
+            wf.self_heal = self_heal;
             Ok((wf, WorkflowExecutionMode::ZeroTokenWorkflow))
         }
         "workflow" | "zero_token_workflow" | "hybrid" | "hybrid_workflow" => {
@@ -554,6 +697,9 @@ fn build_workflow_from_args(
             if wf.description.trim().is_empty() && !description.trim().is_empty() {
                 wf.description = description;
             }
+            if args.get("self_heal").is_some() {
+                wf.self_heal = self_heal;
+            }
             let mode = if matches!(mode_tag, "hybrid" | "hybrid_workflow") {
                 WorkflowExecutionMode::HybridWorkflow
             } else {
@@ -561,7 +707,7 @@ fn build_workflow_from_args(
             };
             Ok((wf, mode))
         }
-        "ai_prompt" | "prompt" => {
+        "ai_prompt" | "prompt" | "ai" => {
             let prompt = args
                 .get("prompt")
                 .and_then(Value::as_str)
@@ -571,38 +717,67 @@ fn build_workflow_from_args(
             let model = args
                 .get("model")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let wf = DurableWorkflow {
-                workflow_id: wf_id,
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let mut wf = DurableWorkflow::ai_prompt(
+                wf_id,
                 name,
-                version: 1,
-                description,
-                nodes: vec![
-                    fabushi_harness::FlowNode::new(
-                        "trigger",
-                        "Trigger",
-                        fabushi_harness::FlowNodeKind::Trigger {
-                            source: "schedule".to_string(),
-                        },
-                    ),
-                    fabushi_harness::FlowNode::new(
-                        "ai_prompt",
-                        "AI Prompt Step",
-                        fabushi_harness::FlowNodeKind::AiStep {
-                            prompt_template: prompt.to_string(),
-                            model,
-                            max_tokens: None,
-                        },
-                    ),
-                ],
-                self_heal: Default::default(),
-            };
+                trigger_src,
+                prompt.to_string(),
+                model,
+                max_tokens,
+            );
+            if !description.trim().is_empty() {
+                wf.description = description;
+            }
+            wf.self_heal = self_heal;
             Ok((wf, WorkflowExecutionMode::AiPrompt))
         }
         other => Err(format!(
-            "Unsupported workflow mode '{other}' (expected 'script', 'browser_script', 'workflow', 'hybrid_workflow', or 'ai_prompt')"
+            "Unsupported workflow mode '{other}' (expected 'script', 'browser_script', 'computer_script', 'workflow', 'hybrid_workflow', or 'ai_prompt')"
         )),
     }
+}
+
+fn ensure_workflow_caller_access(
+    ctx: &HermesToolContext,
+    rec: &WorkflowRecord,
+) -> Result<(), String> {
+    if let Some(uid) = ctx.user_id {
+        let uid_str = uid.to_string();
+        if let Some(owner) = rec
+            .owner_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if owner != uid_str {
+                return Err(format!(
+                    "Forbidden: workflow '{}' belongs to another user",
+                    rec.workflow_id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_accessible_workflow(
+    svc: &FabushiWorkflowService,
+    ctx: &HermesToolContext,
+    id: &str,
+) -> Result<WorkflowRecord, String> {
+    let rec = svc
+        .get_workflow(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Workflow '{id}' not found"))?;
+    ensure_workflow_caller_access(ctx, &rec)?;
+    Ok(rec)
 }
 
 /// First-class `workflow_manage` tool backed directly by `fabushi_harness::FabushiWorkflowService`.
@@ -625,11 +800,18 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let bot_filter = args.get("owner_bot_id").and_then(Value::as_str);
-            let user_filter = args.get("owner_user_id").and_then(Value::as_str);
+            // NEVER let untrusted LLM `args["owner_user_id"]` override or query another tenant
+            // when `ctx.user_id` is set.
+            let user_filter = if ctx.user_id.is_some() {
+                None
+            } else {
+                args.get("owner_user_id").and_then(Value::as_str)
+            };
             match svc.list_workflows(bot_filter, user_filter, enabled_only) {
                 Ok(records) => {
                     let items: Vec<Value> = records
                         .iter()
+                        .filter(|r| ensure_workflow_caller_access(ctx, r).is_ok())
                         .map(|r| workflow_record_to_json(&svc, r))
                         .collect();
                     let out = json!({
@@ -677,7 +859,7 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                 Ok(None) => {
                     return HermesToolResult::err(
                         "workflow_manage",
-                        "preview_schedule requires `schedule_cron` (or `interval_secs` / `run_at_ms`)",
+                        "preview_schedule requires `schedule_cron` (or `interval_secs` / `delay_secs` / `run_at_ms`)",
                     );
                 }
                 Err(e) => return HermesToolResult::err("workflow_manage", e),
@@ -716,6 +898,9 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                 .clone()
                 .or_else(|| ctx.bot_id.map(|b| b.to_string()));
             let owner_user_id = ctx.user_id.map(|u| u.to_string());
+            let (target_chat_id, deliver_to_chat) =
+                resolve_delivery_from_args(&args, ctx, schedule.is_some());
+            let has_explicit_self_heal = args.get("self_heal").is_some_and(|v| !v.is_null());
 
             let mode_raw = args
                 .get("mode")
@@ -723,15 +908,16 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase());
 
-            let created_res = if matches!(
-                mode_raw.as_deref(),
-                Some("script" | "zero_token_script" | "pure_script")
-            ) || (mode_raw.is_none()
-                && (args.get("inline_script").is_some_and(|v| !v.is_null())
-                    || args
-                        .get("script_program")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty())))
+            let created_res = if !has_explicit_self_heal
+                && (matches!(
+                    mode_raw.as_deref(),
+                    Some("script" | "zero_token_script" | "pure_script")
+                ) || (mode_raw.is_none()
+                    && (args.get("inline_script").is_some_and(|v| !v.is_null())
+                        || args
+                            .get("script_program")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty()))))
             {
                 svc.create_quick_script_workflow(QuickScriptWorkflowRequest {
                     workflow_id: args
@@ -751,6 +937,8 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                         .to_string(),
                     owner_bot_id,
                     owner_user_id,
+                    target_chat_id,
+                    deliver_to_chat,
                     interpreter: args
                         .get("interpreter")
                         .and_then(Value::as_str)
@@ -775,10 +963,13 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                     misfire_policy,
                     enabled,
                 })
-            } else if matches!(mode_raw.as_deref(), Some("browser_script" | "browser"))
-                || (mode_raw.is_none()
+            } else if !has_explicit_self_heal
+                && (matches!(
+                    mode_raw.as_deref(),
+                    Some("browser_script" | "browser" | "zero_token_browser")
+                ) || (mode_raw.is_none()
                     && (args.get("browser_app").is_some_and(|v| !v.is_null())
-                        || args.get("browser_steps").is_some_and(|v| !v.is_null())))
+                        || args.get("browser_steps").is_some_and(|v| !v.is_null()))))
             {
                 let name = args
                     .get("name")
@@ -803,12 +994,57 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                         .to_string(),
                     owner_bot_id,
                     owner_user_id,
+                    target_chat_id,
+                    deliver_to_chat,
                     app,
                     params: parse_string_map(args.get("params")),
                     session_namespace: args
                         .get("session_namespace")
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
+                    schedule,
+                    misfire_policy,
+                    enabled,
+                })
+            } else if !has_explicit_self_heal
+                && (matches!(
+                    mode_raw.as_deref(),
+                    Some("computer_script" | "desktop_script" | "zero_token_computer" | "computer")
+                ) || (mode_raw.is_none()
+                    && (args.get("computer_app").is_some_and(|v| !v.is_null())
+                        || args.get("computer_steps").is_some_and(|v| !v.is_null()))))
+            {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Fabushi Computer Workflow")
+                    .to_string();
+                let app = match parse_computer_app_from_args(&args, &name) {
+                    Ok(a) => a,
+                    Err(e) => return HermesToolResult::err("workflow_manage", e),
+                };
+                svc.create_computer_script_workflow(QuickComputerWorkflowRequest {
+                    workflow_id: args
+                        .get("workflow_id")
+                        .or_else(|| args.get("id"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    name,
+                    description: args
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    owner_bot_id,
+                    owner_user_id,
+                    target_chat_id,
+                    deliver_to_chat,
+                    app,
+                    params: parse_string_map(args.get("params")),
+                    auto_checkpoint_on_blocked: args
+                        .get("auto_checkpoint_on_blocked")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
                     schedule,
                     misfire_policy,
                     enabled,
@@ -821,6 +1057,8 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                 svc.create_workflow(CreateWorkflowInput {
                     owner_bot_id,
                     owner_user_id,
+                    target_chat_id,
+                    deliver_to_chat,
                     mode,
                     workflow,
                     schedule,
@@ -861,6 +1099,9 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
             else {
                 return HermesToolResult::err("workflow_manage", "Missing required `workflow_id`");
             };
+            if let Err(err) = require_accessible_workflow(&svc, ctx, id) {
+                return HermesToolResult::err("workflow_manage", err);
+            }
             let schedule_patch = if args.get("clear_schedule").and_then(Value::as_bool) == Some(true)
             {
                 Some(None)
@@ -871,10 +1112,22 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                     Err(e) => return HermesToolResult::err("workflow_manage", e),
                 }
             };
+            let target_chat_patch = if args.get("clear_target_chat").and_then(Value::as_bool)
+                == Some(true)
+            {
+                Some(None)
+            } else {
+                args.get("target_chat_id")
+                    .and_then(Value::as_i64)
+                    .map(Some)
+            };
             let has_wf_body = args.get("inline_script").is_some_and(|v| !v.is_null())
                 || args.get("script_program").is_some_and(|v| !v.is_null())
                 || args.get("browser_app").is_some_and(|v| !v.is_null())
                 || args.get("browser_steps").is_some_and(|v| !v.is_null())
+                || args.get("computer_app").is_some_and(|v| !v.is_null())
+                || args.get("computer_steps").is_some_and(|v| !v.is_null())
+                || args.get("prompt").is_some_and(|v| !v.is_null())
                 || args.get("workflow_json").is_some_and(|v| !v.is_null());
             let (wf_opt, mode_opt) = if has_wf_body {
                 match build_workflow_from_args(&args, Some(id.to_string())) {
@@ -906,6 +1159,8 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                     .is_some()
                     .then(|| parse_misfire_policy(&args)),
                 enabled: args.get("enabled").and_then(Value::as_bool),
+                target_chat_id: target_chat_patch,
+                deliver_to_chat: args.get("deliver_to_chat").and_then(Value::as_bool),
             };
             match svc.update_workflow(id, patch) {
                 Ok(rec) => {
@@ -935,8 +1190,8 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
             else {
                 return HermesToolResult::err("workflow_manage", "Missing required `workflow_id`");
             };
-            match svc.get_workflow(id) {
-                Ok(Some(rec)) => {
+            match require_accessible_workflow(&svc, ctx, id) {
+                Ok(rec) => {
                     let mut payload = workflow_record_to_json(&svc, &rec);
                     if let Some(obj) = payload.as_object_mut() {
                         obj.insert(
@@ -950,10 +1205,7 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                         Some(payload),
                     )
                 }
-                Ok(None) => {
-                    HermesToolResult::err("workflow_manage", format!("Workflow '{id}' not found"))
-                }
-                Err(e) => HermesToolResult::err("workflow_manage", e.to_string()),
+                Err(e) => HermesToolResult::err("workflow_manage", e),
             }
         }
         "delete" => {
@@ -966,6 +1218,9 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
             else {
                 return HermesToolResult::err("workflow_manage", "Missing required `workflow_id`");
             };
+            if let Err(err) = require_accessible_workflow(&svc, ctx, id) {
+                return HermesToolResult::err("workflow_manage", err);
+            }
             match svc.delete_workflow(id) {
                 Ok(deleted) => {
                     let payload = json!({
@@ -1005,6 +1260,9 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
             else {
                 return HermesToolResult::err("workflow_manage", "Missing required `workflow_id`");
             };
+            if let Err(err) = require_accessible_workflow(&svc, ctx, id) {
+                return HermesToolResult::err("workflow_manage", err);
+            }
             let res = if action == "pause" {
                 svc.pause_workflow(id)
             } else {
@@ -1038,13 +1296,13 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
             else {
                 return HermesToolResult::err("workflow_manage", "Missing required `workflow_id`");
             };
+            let rec = match require_accessible_workflow(&svc, ctx, id) {
+                Ok(r) => r,
+                Err(err) => return HermesToolResult::err("workflow_manage", err),
+            };
             let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
             let inputs = args.get("inputs").cloned().unwrap_or(Value::Null);
-            let tz = svc
-                .get_workflow(id)
-                .ok()
-                .flatten()
-                .and_then(|r| schedule_timezone(r.schedule.as_ref()).map(ToString::to_string));
+            let tz = schedule_timezone(rec.schedule.as_ref()).map(ToString::to_string);
 
             match svc.run_workflow_now(id, dry_run, inputs).await {
                 Ok(report) => {
@@ -1086,6 +1344,11 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            if let Some(wid) = id_opt {
+                if let Err(err) = require_accessible_workflow(&svc, ctx, wid) {
+                    return HermesToolResult::err("workflow_manage", err);
+                }
+            }
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -1093,7 +1356,15 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
                 .unwrap_or(20)
                 .clamp(1, 100);
             match svc.list_runs(id_opt, limit) {
-                Ok(runs) => {
+                Ok(mut runs) => {
+                    if id_opt.is_none() && ctx.user_id.is_some() {
+                        runs.retain(|run| {
+                            svc.get_workflow(&run.workflow_id)
+                                .ok()
+                                .flatten()
+                                .is_none_or(|rec| ensure_workflow_caller_access(ctx, &rec).is_ok())
+                        });
+                    }
                     let out = json!({
                         "runtime": FABUSHI_INTERNAL_RUNTIME,
                         "workflow_id": id_opt,
@@ -1120,6 +1391,11 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
             };
             match svc.get_run(run_id) {
                 Ok(Some(state)) => {
+                    if let Ok(Some(rec)) = svc.get_workflow(&state.workflow_id) {
+                        if let Err(err) = ensure_workflow_caller_access(ctx, &rec) {
+                            return HermesToolResult::err("workflow_manage", err);
+                        }
+                    }
                     let payload = serde_json::to_value(&state).unwrap_or(Value::Null);
                     HermesToolResult::ok(
                         "workflow_manage",
@@ -1143,6 +1419,13 @@ pub async fn tool_workflow_manage(args: Value, ctx: &HermesToolContext) -> Herme
             else {
                 return HermesToolResult::err("workflow_manage", "Missing required `run_id`");
             };
+            if let Ok(Some(state)) = svc.get_run(run_id) {
+                if let Ok(Some(rec)) = svc.get_workflow(&state.workflow_id) {
+                    if let Err(err) = ensure_workflow_caller_access(ctx, &rec) {
+                        return HermesToolResult::err("workflow_manage", err);
+                    }
+                }
+            }
             let dec_str = args
                 .get("decision")
                 .and_then(Value::as_str)
@@ -1310,11 +1593,554 @@ pub async fn tool_replay_browser_script_app(
     )
 }
 
-/// Intercepts `cronjob_manage` calls that create or target zero-token script/browser/workflow jobs
-/// and routes them DIRECTLY into `FabushiWorkflowService` across Desktop, Server, and standalone modes.
+/// First-class `distill_automation_workflow` tool condensing verified session Web/Computer
+/// action traces OR explicit declarative segments (`segments`, `computer_steps`, `browser_steps`,
+/// `inline_script`) into a validated, parameterized, strictly **0-Token** `DurableWorkflow`.
 ///
-/// Returns `Some(result)` when handled by `FabushiWorkflowService`, or `None` to fall through to
-/// legacy `ai_prompt` cron handling.
+/// Supports optional one-call persistence (`save: true`), dry-run verification (`dry_run: true`),
+/// and scheduling (`schedule_cron`/`interval_secs`/`delay_secs`/`run_at_ms`).
+pub async fn tool_distill_automation_workflow(
+    args: Value,
+    ctx: &HermesToolContext,
+) -> HermesToolResult {
+    let Some(name) = args
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return HermesToolResult::err(
+            "distill_automation_workflow",
+            "Missing required non-empty `name` parameter",
+        );
+    };
+    let description = args
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let workflow_id = args
+        .get("workflow_id")
+        .or_else(|| args.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let schedule = match parse_schedule_from_args(&args) {
+        Ok(s) => s,
+        Err(e) => return HermesToolResult::err("distill_automation_workflow", e),
+    };
+    let parameters = parse_string_map(args.get("parameters").or_else(|| args.get("params")));
+    let self_heal = parse_self_heal_from_args(&args);
+    let target_sid = args
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ctx.session_id.as_str());
+
+    let mut segments: Vec<DistillSegment> = Vec::new();
+    let mut trace_sources: Vec<String> = Vec::new();
+
+    // 1. Explicit declarative `segments` array.
+    if let Some(seg_val) = args.get("segments").filter(|v| !v.is_null()) {
+        match serde_json::from_value::<Vec<DistillSegment>>(seg_val.clone()) {
+            Ok(parsed) => segments.extend(parsed),
+            Err(e) => {
+                return HermesToolResult::err(
+                    "distill_automation_workflow",
+                    format!("Invalid `segments` JSON: {e}"),
+                );
+            }
+        }
+    }
+
+    // 2. Explicit `browser_app` / `browser_steps`.
+    if args.get("browser_app").is_some_and(|v| !v.is_null())
+        || args.get("browser_steps").is_some_and(|v| !v.is_null())
+    {
+        match parse_browser_app_from_args(&args, &name) {
+            Ok(app) => {
+                segments.push(DistillSegment::Browser {
+                    id: None,
+                    title: format!("Web: {}", app.name),
+                    app,
+                    params: parameters.clone(),
+                    route: fabushi_harness::BrowserExecutionTarget::Auto,
+                    has_http_fallback: false,
+                    session_namespace: args
+                        .get("session_namespace")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    auto_checkpoint_on_protected_page: args
+                        .get("auto_checkpoint_on_protected_page")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    output_key: Some("browser".to_string()),
+                });
+            }
+            Err(e) => return HermesToolResult::err("distill_automation_workflow", e),
+        }
+    }
+
+    // 3. Explicit `computer_app` / `computer_steps`.
+    if args.get("computer_app").is_some_and(|v| !v.is_null())
+        || args.get("computer_steps").is_some_and(|v| !v.is_null())
+    {
+        match parse_computer_app_from_args(&args, &name) {
+            Ok(app) => {
+                segments.push(DistillSegment::Computer {
+                    id: None,
+                    title: format!("Computer: {}", app.name),
+                    app,
+                    params: parameters.clone(),
+                    auto_checkpoint_on_blocked: args
+                        .get("auto_checkpoint_on_blocked")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    output_key: Some("computer".to_string()),
+                });
+            }
+            Err(e) => return HermesToolResult::err("distill_automation_workflow", e),
+        }
+    }
+
+    // 4. Explicit `inline_script` / `script_program`.
+    if args.get("inline_script").is_some_and(|v| !v.is_null())
+        || args
+            .get("script_program")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        let inline_script = args
+            .get("inline_script")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let interpreter = args
+            .get("interpreter")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let program = args
+            .get("script_program")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| interpreter.clone())
+            .unwrap_or_else(|| "sh".to_string());
+        segments.push(DistillSegment::Script {
+            id: None,
+            title: format!("Script: {name}"),
+            program,
+            args: parse_string_vec(args.get("script_args")),
+            interpreter,
+            inline_script,
+            cwd: args
+                .get("script_cwd")
+                .or_else(|| args.get("cwd"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            env: parse_string_map(args.get("env")),
+            timeout_secs: args.get("timeout_secs").and_then(Value::as_u64),
+            allow_workspace_write: true,
+            output_key: Some("script".to_string()),
+        });
+    }
+
+    // 5. Condense verified session automation traces when requested or when no explicit segments were passed.
+    let use_session_trace = args
+        .get("from_session_trace")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| segments.is_empty());
+
+    if use_session_trace {
+        let mut added_browser_from_registry = false;
+        if let Some(ref registry) = ctx.browser_sessions {
+            let meta = ScriptAppMetadata {
+                name: name.clone(),
+                slug: None,
+                description: description.clone(),
+                category: "workflow".to_string(),
+                target_domains: parse_string_vec(args.get("target_domains")),
+                ..Default::default()
+            };
+            if let Ok(app) = registry.distill_script(target_sid, meta) {
+                added_browser_from_registry = true;
+                trace_sources.push(format!("browser_session_trace({} steps)", app.steps.len()));
+                segments.push(DistillSegment::Browser {
+                    id: None,
+                    title: format!("Web: {}", app.name),
+                    app,
+                    params: parameters.clone(),
+                    route: fabushi_harness::BrowserExecutionTarget::Auto,
+                    has_http_fallback: false,
+                    session_namespace: args
+                        .get("session_namespace")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    auto_checkpoint_on_protected_page: args
+                        .get("auto_checkpoint_on_protected_page")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    output_key: Some("browser".to_string()),
+                });
+            }
+        }
+
+        let recorded = ctx.automation_traces.snapshot(target_sid);
+        if !recorded.is_empty() {
+            if !added_browser_from_registry {
+                let browser_steps: Vec<ScriptStep> = recorded
+                    .iter()
+                    .flat_map(|r| r.inferred_browser_steps.iter().cloned())
+                    .collect();
+                if !browser_steps.is_empty() {
+                    let mut domains = parse_string_vec(args.get("target_domains"));
+                    for step in &browser_steps {
+                        if let ScriptStep::Navigate { url_template } = step {
+                            if let Ok(parsed) = reqwest::Url::parse(url_template) {
+                                if let Some(host) = parsed.host_str() {
+                                    if !domains.iter().any(|d| d == host) {
+                                        domains.push(host.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let step_len = browser_steps.len();
+                    let raw_slug = name
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() {
+                                c.to_ascii_lowercase()
+                            } else {
+                                '-'
+                            }
+                        })
+                        .collect::<String>()
+                        .trim_matches('-')
+                        .to_string();
+                    let clean_slug = if raw_slug.is_empty() {
+                        format!("browser-wf-{}", &Uuid::new_v4().simple().to_string()[..8])
+                    } else {
+                        raw_slug
+                    };
+                    let app = AutomationScriptApp {
+                        schema_version: SCRIPT_APP_SCHEMA_VERSION,
+                        app_id: format!("app_{}", Uuid::new_v4().simple()),
+                        slug: clean_slug,
+                        name: name.clone(),
+                        version: "1.0.0".to_string(),
+                        description: description.clone(),
+                        category: "workflow".to_string(),
+                        target_domains: domains,
+                        parameters: Vec::new(),
+                        steps: browser_steps,
+                        required_capabilities: Vec::new(),
+                        author_id: None,
+                        source_trace_summary: Some(format!(
+                            "Distilled from {step_len} verified browser tool action(s) in session `{target_sid}`"
+                        )),
+                    };
+                    trace_sources.push(format!("session_browser_trace({step_len} steps)"));
+                    segments.push(DistillSegment::Browser {
+                        id: None,
+                        title: format!("Web: {name}"),
+                        app,
+                        params: parameters.clone(),
+                        route: fabushi_harness::BrowserExecutionTarget::Auto,
+                        has_http_fallback: false,
+                        session_namespace: args
+                            .get("session_namespace")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                        auto_checkpoint_on_protected_page: args
+                            .get("auto_checkpoint_on_protected_page")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true),
+                        output_key: Some("browser".to_string()),
+                    });
+                }
+            }
+
+            let mut computer_steps: Vec<ComputerStep> = Vec::new();
+            let mut inferred_target_app: Option<String> = args
+                .get("target_app")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let mut inferred_node_id: Option<String> = args
+                .get("computer_node_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let mut shell_commands: Vec<String> = Vec::new();
+
+            for rec in &recorded {
+                if inferred_target_app.is_none() {
+                    inferred_target_app = rec.target_app.clone();
+                }
+                if inferred_node_id.is_none() {
+                    inferred_node_id = rec.computer_node_id.clone();
+                }
+                if let Some(ref cstep) = rec.inferred_computer_step {
+                    computer_steps.push(cstep.clone());
+                }
+                if let Some(ref cmd) = rec.inferred_shell_command {
+                    let risk = evaluate_command_risk_detailed(cmd);
+                    if risk.rule_id.as_deref() != Some("external_os_scheduler_persistence")
+                        && !matches!(risk.assessment, RiskAssessment::Dangerous { .. })
+                    {
+                        shell_commands.push(cmd.clone());
+                    }
+                }
+            }
+
+            if !computer_steps.is_empty() {
+                let count = computer_steps.len();
+                match distill_computer_steps_to_app(
+                    None,
+                    name.clone(),
+                    description.clone(),
+                    inferred_target_app,
+                    inferred_node_id,
+                    computer_steps,
+                    parse_computer_parameters(&args),
+                ) {
+                    Ok(mut app) => {
+                        app.source_trace_summary = Some(format!(
+                            "Distilled from {count} verified computer action(s) in session `{target_sid}`"
+                        ));
+                        trace_sources.push(format!("session_computer_trace({count} steps)"));
+                        segments.push(DistillSegment::Computer {
+                            id: None,
+                            title: format!("Computer: {}", app.name),
+                            app,
+                            params: parameters.clone(),
+                            auto_checkpoint_on_blocked: args
+                                .get("auto_checkpoint_on_blocked")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true),
+                            output_key: Some("computer".to_string()),
+                        });
+                    }
+                    Err(e) => return HermesToolResult::err("distill_automation_workflow", e),
+                }
+            }
+
+            if !shell_commands.is_empty() {
+                let joined = format!("set -eu\n{}", shell_commands.join("\n"));
+                trace_sources.push(format!("session_shell_trace({} cmds)", shell_commands.len()));
+                segments.push(DistillSegment::Script {
+                    id: None,
+                    title: format!("Script: {name}"),
+                    program: "sh".to_string(),
+                    args: Vec::new(),
+                    interpreter: Some("sh".to_string()),
+                    inline_script: Some(joined),
+                    cwd: None,
+                    env: parse_string_map(args.get("env")),
+                    timeout_secs: args.get("timeout_secs").and_then(Value::as_u64),
+                    allow_workspace_write: true,
+                    output_key: Some("script".to_string()),
+                });
+            }
+        }
+    }
+
+    if segments.is_empty() {
+        return HermesToolResult::err(
+            "distill_automation_workflow",
+            format!(
+                "No automation segments or verified session actions found for session '{target_sid}'. Execute computer_*/browser_* steps first or pass explicit `segments`, `computer_steps`, `browser_steps`, or `inline_script`."
+            ),
+        );
+    }
+
+    let trigger_source = if schedule.is_some() {
+        "schedule".to_string()
+    } else {
+        "manual".to_string()
+    };
+
+    let artifact = match distill_zero_token_workflow(
+        DistillAutomationRequest {
+            workflow_id,
+            name: name.clone(),
+            description,
+            trigger_source,
+            parameters,
+            segments,
+            self_heal,
+        },
+        schedule.as_ref(),
+    ) {
+        Ok(a) => a,
+        Err(e) => return HermesToolResult::err("distill_automation_workflow", e),
+    };
+
+    let save = args.get("save").and_then(Value::as_bool).unwrap_or(false);
+    let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let owner_bot_id = ctx
+        .bound_agent_id
+        .clone()
+        .or_else(|| ctx.bot_id.map(|b| b.to_string()));
+    let owner_user_id = ctx.user_id.map(|u| u.to_string());
+    let (target_chat_id, deliver_to_chat) =
+        resolve_delivery_from_args(&args, ctx, schedule.is_some());
+
+    let mut saved_record_json: Option<Value> = None;
+    let mut ui_action_opt: Option<HermesUiAction> = None;
+
+    if save {
+        let svc = match resolve_workflow_service("distill_automation_workflow", ctx) {
+            Ok(s) => s,
+            Err(err) => return err,
+        };
+        let misfire_policy = parse_misfire_policy(&args);
+        let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        match svc.create_workflow(CreateWorkflowInput {
+            owner_bot_id: owner_bot_id.clone(),
+            owner_user_id: owner_user_id.clone(),
+            target_chat_id,
+            deliver_to_chat,
+            mode: artifact.mode,
+            workflow: artifact.workflow.clone(),
+            schedule: schedule.clone(),
+            misfire_policy,
+            enabled,
+        }) {
+            Ok(rec) => {
+                saved_record_json = Some(workflow_record_to_json(&svc, &rec));
+                let ui_action = HermesUiAction {
+                    action_type: "workflow_updated".to_string(),
+                    payload: json!({
+                        "action": "distilled_created",
+                        "workflow_id": rec.workflow_id,
+                        "name": rec.name,
+                    }),
+                };
+                ctx.emit_ui(&ui_action);
+                ui_action_opt = Some(ui_action);
+            }
+            Err(e) => return HermesToolResult::err("distill_automation_workflow", e.to_string()),
+        }
+    }
+
+    let mut dry_run_report_json: Option<Value> = None;
+    let mut dry_run_failed_err: Option<String> = None;
+
+    if dry_run {
+        let svc = match resolve_workflow_service("distill_automation_workflow", ctx) {
+            Ok(s) => s,
+            Err(err) => return err,
+        };
+        let report_res = if save {
+            svc.run_workflow_now(&artifact.workflow.workflow_id, true, json!({}))
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            svc.engine()
+                .run_with_options(
+                    &artifact.workflow,
+                    WorkflowRunOptions {
+                        dry_run: true,
+                        trigger_source: "dry_run".to_string(),
+                        inputs: json!({
+                            "workflow_id": artifact.workflow.workflow_id,
+                            "workflow_name": artifact.workflow.name,
+                            "dry_run": true,
+                        }),
+                        strict_zero_token: true,
+                        owner_bot_id,
+                        owner_user_id,
+                        target_chat_id,
+                        ..WorkflowRunOptions::default()
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())
+        };
+        match report_res {
+            Ok(report) => {
+                if report.status == WorkflowRunStatus::Failed {
+                    dry_run_failed_err = Some(
+                        report
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "Distilled workflow dry_run failed".to_string()),
+                    );
+                }
+                dry_run_report_json = Some(run_report_to_json(
+                    &report,
+                    schedule_timezone(schedule.as_ref()),
+                ));
+            }
+            Err(e) => {
+                dry_run_failed_err = Some(e);
+            }
+        }
+    }
+
+    let payload = json!({
+        "runtime": FABUSHI_INTERNAL_RUNTIME,
+        "workflow_id": artifact.workflow.workflow_id,
+        "name": artifact.workflow.name,
+        "mode": artifact.mode.as_str(),
+        "llm_tokens_used": 0,
+        "step_count": artifact.step_count,
+        "has_browser": artifact.has_browser,
+        "has_computer": artifact.has_computer,
+        "has_script": artifact.has_script,
+        "has_http": artifact.has_http,
+        "trace_sources": trace_sources,
+        "validation": artifact.validation,
+        "schedule": schedule,
+        "saved": save,
+        "record": saved_record_json,
+        "dry_run": dry_run,
+        "dry_run_report": dry_run_report_json,
+        "workflow": artifact.workflow,
+    });
+
+    if let Some(err_msg) = dry_run_failed_err {
+        let mut res = HermesToolResult::err("distill_automation_workflow", err_msg);
+        res.structured = Some(payload);
+        if let Some(act) = ui_action_opt {
+            res = res.with_ui_action(act);
+        }
+        return res;
+    }
+
+    let mut res = HermesToolResult::ok(
+        "distill_automation_workflow",
+        serde_json::to_string_pretty(&payload).unwrap_or_default(),
+        Some(payload),
+    );
+    if let Some(act) = ui_action_opt {
+        res = res.with_ui_action(act);
+    }
+    res
+}
+
+/// Intercepts `cronjob_manage` calls and routes creations (zero-token scripts/browser/computer,
+/// `delay_secs`/`run_at_ms`/`interval_secs`, AND `ai_prompt` whenever `svc.has_ai_driver()`)
+/// plus workflow-owned ID operations directly into `FabushiWorkflowService`.
+///
+/// Preserves full backward compatibility for existing legacy cron IDs on
+/// `list`/`get`/`pause`/`resume`/`delete`/`run_now`/`history`/`preview`.
 pub async fn try_handle_cron_via_workflow_service(
     args: &Value,
     ctx: &HermesToolContext,
@@ -1334,9 +2160,22 @@ pub async fn try_handle_cron_via_workflow_service(
                 .or_else(|| args.get("mode"))
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase());
-            let is_workflow_create = matches!(
+            let is_zero_token_or_hybrid = matches!(
                 mode.as_deref(),
-                Some("zero_token_script" | "zero_token_workflow" | "script" | "browser_script" | "workflow")
+                Some(
+                    "zero_token_script"
+                        | "zero_token_workflow"
+                        | "script"
+                        | "pure_script"
+                        | "browser_script"
+                        | "zero_token_browser"
+                        | "computer_script"
+                        | "desktop_script"
+                        | "zero_token_computer"
+                        | "workflow"
+                        | "hybrid"
+                        | "hybrid_workflow"
+                )
             ) || args.get("inline_script").is_some_and(|v| !v.is_null())
                 || args
                     .get("script_program")
@@ -1344,13 +2183,37 @@ pub async fn try_handle_cron_via_workflow_service(
                     .is_some_and(|s| !s.trim().is_empty())
                 || args.get("workflow_json").is_some_and(|v| !v.is_null())
                 || args.get("browser_app").is_some_and(|v| !v.is_null())
-                || args.get("browser_steps").is_some_and(|v| !v.is_null());
-            if !is_workflow_create {
+                || args.get("browser_steps").is_some_and(|v| !v.is_null())
+                || args.get("computer_app").is_some_and(|v| !v.is_null())
+                || args.get("computer_steps").is_some_and(|v| !v.is_null());
+
+            let has_modern_schedule = args.get("delay_secs").is_some_and(|v| !v.is_null())
+                || args.get("run_at_ms").is_some_and(|v| !v.is_null())
+                || args.get("interval_secs").is_some_and(|v| !v.is_null());
+
+            let should_route = is_zero_token_or_hybrid || has_modern_schedule || svc.has_ai_driver();
+            if !should_route {
                 return None;
             }
             let mut forwarded = args.clone();
             if let Some(obj) = forwarded.as_object_mut() {
                 obj.insert("action".to_string(), json!("create"));
+                if !is_zero_token_or_hybrid
+                    && !obj.contains_key("mode")
+                    && !obj.contains_key("execution_mode")
+                    && obj
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    obj.insert("mode".to_string(), json!("ai_prompt"));
+                }
+                if !obj.contains_key("deliver_to_chat")
+                    && (obj.get("target_chat_id").and_then(Value::as_i64).is_some()
+                        || ctx.chat_id.is_some())
+                {
+                    obj.insert("deliver_to_chat".to_string(), json!(true));
+                }
             }
             let mut res = tool_workflow_manage(forwarded, ctx).await;
             res.tool_name = "cronjob_manage".to_string();
@@ -1364,6 +2227,9 @@ pub async fn try_handle_cron_via_workflow_service(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?;
             let rec = svc.get_workflow(id).ok().flatten()?;
+            if let Err(err) = ensure_workflow_caller_access(ctx, &rec) {
+                return Some(HermesToolResult::err("cronjob_manage", err));
+            }
             if action == "preview" {
                 let Some(spec) = rec.schedule.as_ref() else {
                     return Some(HermesToolResult::err(
@@ -1411,6 +2277,7 @@ pub fn list_workflow_jobs_for_cron_merge(ctx: &HermesToolContext) -> Vec<Value> 
     svc.list_workflows(None, None, false)
         .unwrap_or_default()
         .iter()
+        .filter(|rec| ensure_workflow_caller_access(ctx, rec).is_ok())
         .map(|rec| workflow_record_to_json(svc, rec))
         .collect()
 }
@@ -1419,7 +2286,6 @@ pub fn list_workflow_jobs_for_cron_merge(ctx: &HermesToolContext) -> Vec<Value> 
 mod tests {
     use super::*;
     use crate::hermes::context::{PromptBuildInput, PromptBuilder, VolatileRuntimeContext};
-    use crate::hermes::security::{RiskAssessment, evaluate_command_risk_detailed};
     use crate::hermes::toolsets::{HermesStateBridge, HermesToolExecutor, SubagentDelegationOutcome, SubagentDelegationRequest};
     use std::future::Future;
     use std::pin::Pin;

@@ -2535,6 +2535,7 @@ impl AppShell {
         let dir = harness.agent_workspace_dir();
         let wf_service = harness.workflow_service();
         let rt_handle = self.client.runtime().handle().clone();
+        let owner_user_id = self.session_sync.user_id.map(|uid| uid.to_string());
         match FabushiBotFusionRuntime::open(&dir) {
             Ok(rt) => {
                 let rt = rt
@@ -2543,13 +2544,15 @@ impl AppShell {
                         crate::views::app_shell::workflow_executors::HarnessWorkflowStepExecutor::new(
                             Arc::clone(&wf_service),
                             rt_handle.clone(),
-                        ),
+                        )
+                        .with_owner_context(None, owner_user_id.clone()),
                     ))
                     .with_routine_executor(Arc::new(
                         crate::views::app_shell::workflow_executors::HarnessRoutineStepExecutor::new(
                             wf_service,
                             rt_handle,
-                        ),
+                        )
+                        .with_owner_user_id(owner_user_id),
                     ));
                 harness.record_runtime_component("agent_workspace", &dir);
                 self.bot_fusion.last_runtime_error = None;
@@ -3941,6 +3944,43 @@ impl AppShell {
             .allow_local_scripts
     }
 
+    fn sync_bot_fusion_routine_record_to_harness(
+        &mut self,
+        routine: &crate::views::app_shell::bot_fusion_runtime::FusionRoutineRecord,
+        cx: &mut Context<Self>,
+    ) {
+        let fab = self.active_fabushi_bot_for_fusion(cx);
+        let owner_bot_id = fab.as_ref().map(|f| f.bot_user_id.to_string());
+        let owner_user_id = self.session_sync.user_id.map(|u| u.to_string());
+        let target_chat_id = fab
+            .as_ref()
+            .and_then(|f| f.companion_chat_id)
+            .or_else(|| {
+                crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                )
+                .map(|cid| cid as i64)
+            });
+        let svc = self.ensure_fabushi_harness().workflow_service();
+        if let Err(err) = crate::views::app_shell::workflow_executors::sync_fusion_routine_to_harness(
+            &svc,
+            routine,
+            owner_bot_id,
+            owner_user_id,
+            target_chat_id,
+            true,
+        ) {
+            eprintln!(
+                "[FabushiDesktop][WARN][shell_bot_fusion] failed to sync routine into FabushiWorkflowService routine_id={} error={err}",
+                routine.id
+            );
+            return;
+        }
+        self.ensure_workflow_event_sink_and_scheduler(cx);
+        self.sync_local_workflows_to_tasks_workspace(cx);
+    }
+
     pub fn bot_fusion_create_preset_routine(&mut self, preset: &str, cx: &mut Context<Self>) {
         if !self.active_bot_allows_local_scripts(cx) {
             self.enqueue_localized_toast(
@@ -3961,7 +4001,15 @@ impl AppShell {
             fab.display_name.clone()
         };
         let owner_user_id = self.session_sync.user_id.map(|u| u.to_string());
+        let target_chat_id = fab.companion_chat_id.or_else(|| {
+            crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
+                self.stage.read(cx).active_chat_id,
+                self.sidebar.read(cx).active_chat_id,
+            )
+            .map(|cid| cid as i64)
+        });
         let is_zh = self.active_lang_id().starts_with("zh");
+        let tz = if is_zh { "Asia/Shanghai" } else { "UTC" }.to_string();
         let (name, instruction, cron_expr) = match preset {
             "hourly" => (
                 if is_zh {
@@ -4015,11 +4063,13 @@ impl AppShell {
         let input = fabushi_harness::CreateWorkflowInput {
             owner_bot_id: Some(bid_str.clone()),
             owner_user_id,
+            target_chat_id,
+            deliver_to_chat: true,
             mode: fabushi_harness::WorkflowExecutionMode::AiPrompt,
             workflow,
             schedule: Some(fabushi_harness::ScheduleSpec::Cron {
                 expression: cron_expr.to_string(),
-                timezone: Some("Asia/Shanghai".to_string()),
+                timezone: Some(tz),
             }),
             misfire_policy: fabushi_harness::MisfirePolicy::RunOnceOnWake {
                 misfire_grace_secs: Some(3600),
@@ -4040,8 +4090,14 @@ impl AppShell {
                     fabushi_harness::BotActivityStatus::Completed,
                     Some(rec.workflow_id),
                 );
+                self.ensure_workflow_event_sink_and_scheduler(cx);
                 self.sync_local_workflows_to_tasks_workspace(cx);
-                self.enqueue_localized_toast("已创建定时任务", "Created Bot Routine", 1800, cx);
+                self.enqueue_localized_toast(
+                    "已创建定时任务并加入调度",
+                    "Created & scheduled Bot Routine",
+                    1800,
+                    cx,
+                );
             }
             Err(err) => {
                 let err_str = err.to_string();
@@ -4132,7 +4188,7 @@ impl AppShell {
             .into_iter()
             .find(|r| r.id == routine_id)
         {
-            let _ = rt.routines().save_routine(RoutineSaveRequest {
+            if let Ok(updated_routine) = rt.routines().save_routine(RoutineSaveRequest {
                 owner_id: ob_id,
                 routine_id: Some(existing.id),
                 is_channel: false,
@@ -4147,7 +4203,9 @@ impl AppShell {
                 limit_policy: existing.limit_policy.unwrap_or(RoutineLimitPolicy::Skip),
                 missed_policy: existing.missed_policy.unwrap_or(RoutineMissedPolicy::Skip),
                 run_in: existing.run_in.unwrap_or(RoutineRunPlace::Chat),
-            });
+            }) {
+                self.sync_bot_fusion_routine_record_to_harness(&updated_routine, cx);
+            }
         }
         self.refresh_active_bot_fusion_snapshot(cx);
         cx.notify();
@@ -4451,6 +4509,7 @@ impl AppShell {
                                     format!("run {}", outcome.run_id),
                                 );
                             }
+                            shell.sync_local_workflows_to_tasks_workspace(cx);
                             shell.enqueue_localized_toast(
                                 "已立即执行定时任务",
                                 "Routine executed",
@@ -4459,11 +4518,12 @@ impl AppShell {
                             );
                         }
                         Err(err) => {
-                            let status = if err.contains("unavailable") {
-                                "unavailable"
-                            } else {
-                                "error"
-                            };
+                            let status =
+                                if err.contains("unavailable") || err.contains("WorkflowAiDriver") {
+                                    "unavailable"
+                                } else {
+                                    "error"
+                                };
                             eprintln!(
                                 "[FabushiDesktop][WARN][shell_bot_fusion] routine run did not execute routine_id={routine_id} status={status} error={err}"
                             );
@@ -4478,14 +4538,15 @@ impl AppShell {
                                     Some(routine_id.clone()),
                                 );
                             } else {
-                                shell.push_bot_fusion_step("Routine Run", status, err);
+                                shell.push_bot_fusion_step("Routine Run", status, err.clone());
                             }
-                            shell.enqueue_localized_toast(
-                                "定时任务未执行：当前未配置可用的执行引擎",
-                                "Routine unavailable: no execution backend configured",
-                                2600,
-                                cx,
-                            );
+                            shell.sync_local_workflows_to_tasks_workspace(cx);
+                            let toast = if shell.active_lang_id().starts_with("zh") {
+                                format!("定时任务执行失败：{err}")
+                            } else {
+                                format!("Routine execution failed: {err}")
+                            };
+                            shell.show_non_chat_toast(toast, 3000, cx);
                         }
                     }
                     shell.refresh_active_bot_fusion_snapshot(cx);

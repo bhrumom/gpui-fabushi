@@ -43,6 +43,7 @@ pub enum StudioInputTarget {
     HonchoQuery,
     CronName,
     CronSchedule,
+    CronTimezone,
     CronPrompt,
     CronTargetChat,
     SessionSearch,
@@ -91,11 +92,17 @@ pub struct ScheduledWorkflowItem {
     pub id: String,
     pub name: String,
     pub mode_label: String,
+    pub is_zero_token: bool,
     pub schedule_label: String,
     pub next_run_label: Option<String>,
     pub status_label: String,
     pub enabled: bool,
     pub is_local_workflow: bool,
+    pub deliver_to_chat: bool,
+    pub target_chat_id: Option<i64>,
+    pub last_run_status: Option<String>,
+    pub last_run_duration_ms: Option<u64>,
+    pub last_run_tokens: Option<u64>,
     pub last_run_summary: Option<String>,
     pub pending_checkpoint_run_id: Option<String>,
     pub pending_checkpoint_reason: Option<String>,
@@ -154,6 +161,15 @@ pub enum TasksWorkspaceAction {
     PollTerminalProcesses,
     KillTerminalProcess(String),
     SaveCronJob(HermesSaveCronRequest),
+    CreateLocalScheduledWorkflow {
+        name: String,
+        mode: String,
+        schedule: String,
+        timezone: String,
+        content: String,
+        target_chat_id: Option<i64>,
+        deliver_to_chat: bool,
+    },
     ToggleCronJob {
         job_id: String,
         enabled: bool,
@@ -285,9 +301,12 @@ pub struct GlobalTasksWorkspace {
     pub scheduled_workflows: Vec<ScheduledWorkflowItem>,
     pub cron_history: Vec<CronHistoryEntry>,
     pub cron_name_draft: String,
+    pub cron_mode_draft: String,
     pub cron_schedule_draft: String,
+    pub cron_timezone_draft: String,
     pub cron_prompt_draft: String,
     pub cron_chat_draft: String,
+    pub cron_deliver_to_chat: bool,
     pub heartbeat: HermesHeartbeatConfigDto,
     pub sessions: Vec<HermesSessionDto>,
     pub session_search_draft: String,
@@ -361,9 +380,12 @@ impl GlobalTasksWorkspace {
             scheduled_workflows: Vec::new(),
             cron_history: Vec::new(),
             cron_name_draft: String::new(),
-            cron_schedule_draft: "*/15 * * * *".to_string(),
+            cron_mode_draft: "ai_prompt".to_string(),
+            cron_schedule_draft: "0 9 * * *".to_string(),
+            cron_timezone_draft: "Asia/Shanghai".to_string(),
             cron_prompt_draft: String::new(),
             cron_chat_draft: String::new(),
+            cron_deliver_to_chat: true,
             heartbeat: HermesHeartbeatConfigDto {
                 enabled: false,
                 interval_secs: 300,
@@ -698,6 +720,7 @@ impl GlobalTasksWorkspace {
             StudioInputTarget::HonchoQuery => &mut self.honcho_query_draft,
             StudioInputTarget::CronName => &mut self.cron_name_draft,
             StudioInputTarget::CronSchedule => &mut self.cron_schedule_draft,
+            StudioInputTarget::CronTimezone => &mut self.cron_timezone_draft,
             StudioInputTarget::CronPrompt => &mut self.cron_prompt_draft,
             StudioInputTarget::CronTargetChat => &mut self.cron_chat_draft,
             StudioInputTarget::SessionSearch => &mut self.session_search_draft,
@@ -895,6 +918,7 @@ impl Render for GlobalTasksWorkspace {
             TasksWorkspaceTab::Cron => {
                 let is_zh = lang.starts_with("zh");
                 let amber: u32 = 0xD97706;
+                let teal_zero_token: u32 = 0x0D9488;
                 let mut combined: Vec<ScheduledWorkflowItem> = self.scheduled_workflows.clone();
                 for j in &self.cron_jobs {
                     if combined.iter().any(|it| it.id == j.job_id) {
@@ -907,7 +931,8 @@ impl Render for GlobalTasksWorkspace {
                     combined.push(ScheduledWorkflowItem {
                         id: j.job_id.clone(),
                         name: j.name.clone(),
-                        mode_label: tr_str(&lang, "AI 定时", "AI Cron").to_string(),
+                        mode_label: tr_str(&lang, "AI 定时", "AI Scheduled").to_string(),
+                        is_zero_token: false,
                         schedule_label: j.schedule.clone(),
                         next_run_label: next_label,
                         status_label: if j.enabled {
@@ -917,6 +942,11 @@ impl Render for GlobalTasksWorkspace {
                         },
                         enabled: j.enabled,
                         is_local_workflow: false,
+                        deliver_to_chat: j.chat_id.is_some(),
+                        target_chat_id: j.chat_id,
+                        last_run_status: j.last_status.clone(),
+                        last_run_duration_ms: None,
+                        last_run_tokens: None,
                         last_run_summary: j
                             .last_status
                             .clone()
@@ -927,14 +957,400 @@ impl Render for GlobalTasksWorkspace {
                 }
 
                 let mut rows: Vec<AnyElement> = Vec::new();
+
+                // Interactive Create Custom Scheduled Workflow / Routine card wired to FabushiWorkflowService.
+                let active_input = self.active_input;
+                let render_cron_input = |target: StudioInputTarget,
+                                         label: String,
+                                         value: String,
+                                         placeholder: String,
+                                         min_h: f32,
+                                         cx: &mut Context<Self>|
+                 -> AnyElement {
+                    let is_focused = active_input == target;
+                    let display = if value.is_empty() {
+                        if is_focused {
+                            "|".to_string()
+                        } else {
+                            placeholder
+                        }
+                    } else if is_focused {
+                        format!("{value}|")
+                    } else {
+                        value.clone()
+                    };
+                    let text_col = if value.is_empty() && !is_focused {
+                        pal.text_secondary
+                    } else {
+                        pal.text_primary
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.text_secondary))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_h(px(min_h))
+                                .px(px(9.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .bg(rgb(pal.input_bg))
+                                .border_1()
+                                .border_color(rgb(if is_focused {
+                                    pal.accent
+                                } else {
+                                    pal.border_fg
+                                }))
+                                .cursor_text()
+                                .text_size(px(11.5))
+                                .text_color(rgb(text_col))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.active_input = target;
+                                        if let Some(ref fh) = this.focus_handle {
+                                            window.focus(fh);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(display),
+                        )
+                        .into_any_element()
+                };
+
+                let cur_mode = self.cron_mode_draft.clone();
+                let deliver_checked = self.cron_deliver_to_chat;
+                let mut mode_chips = div().flex().items_center().flex_wrap().gap(px(6.0));
+                for (mode_id, zh_lbl, en_lbl) in [
+                    ("ai_prompt", "AI 定时", "AI Scheduled"),
+                    ("zero_token_script", "纯脚本 · 0 Token", "Pure Script · 0 Token"),
+                    (
+                        "computer_script",
+                        "电脑/软件 · 0 Token",
+                        "Computer/App · 0 Token",
+                    ),
+                ] {
+                    let selected = cur_mode == mode_id;
+                    let mid = mode_id.to_string();
+                    mode_chips = mode_chips.child(
+                        div()
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(7.0))
+                            .bg(rgb(if selected {
+                                if mode_id == "ai_prompt" {
+                                    pal.accent
+                                } else {
+                                    teal_zero_token
+                                }
+                            } else {
+                                pal.input_bg
+                            }))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if selected {
+                                pal.active_button_fg
+                            } else {
+                                pal.text_secondary
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.cron_mode_draft = mid.clone();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if is_zh { zh_lbl } else { en_lbl }),
+                    );
+                }
+
+                let mut preset_chips = div().flex().items_center().flex_wrap().gap(px(5.0));
+                for (sched_val, zh_lbl, en_lbl) in [
+                    ("in:60s", "1分钟后", "In 60s"),
+                    ("*/15 * * * *", "每15分钟", "Every 15m"),
+                    ("0 9 * * *", "每天 09:00", "Daily 09:00"),
+                    ("0 9 1 * *", "每月1日 09:00", "Monthly 1st"),
+                ] {
+                    let active = self.cron_schedule_draft.trim() == sched_val;
+                    let val_s = sched_val.to_string();
+                    preset_chips = preset_chips.child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.5))
+                            .rounded(px(6.0))
+                            .bg(if active {
+                                TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.2)
+                            } else {
+                                rgb(pal.input_bg)
+                            })
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(rgb(if active {
+                                pal.accent
+                            } else {
+                                pal.text_secondary
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.cron_schedule_draft = val_s.clone();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if is_zh { zh_lbl } else { en_lbl }),
+                    );
+                }
+
+                let prompt_label = match cur_mode.as_str() {
+                    "zero_token_script" => tr_str(
+                        &lang,
+                        "纯脚本内容 (支持 sh:/bash:/python3:/node: 前缀，0 Token)",
+                        "Script code (optional sh:/bash:/python3:/node: prefix, 0 Token)",
+                    ),
+                    "computer_script" => tr_str(
+                        &lang,
+                        "目标应用名称或 ComputerStep JSON 数组 (0 Token)",
+                        "Target app name or ComputerStep JSON array (0 Token)",
+                    ),
+                    _ => tr_str(
+                        &lang,
+                        "AI 定时执行指令 (如：每天汇总待办、检查邮件或生成简报)",
+                        "AI prompt instruction (e.g. summarize today's agenda & alerts)",
+                    ),
+                };
+                let prompt_placeholder = match cur_mode.as_str() {
+                    "zero_token_script" => tr_str(
+                        &lang,
+                        "例如：python3: print('daily check ok')",
+                        "e.g. python3: print('daily check ok')",
+                    ),
+                    "computer_script" => tr_str(
+                        &lang,
+                        "例如：Calculator 或 [{\"kind\":\"focus_app\",\"app_name\":\"Finder\"}]",
+                        "e.g. Calculator or [{\"kind\":\"focus_app\",\"app_name\":\"Finder\"}]",
+                    ),
+                    _ => tr_str(
+                        &lang,
+                        "输入 AI 需要定时执行的任务指令…",
+                        "Enter scheduled AI task prompt…",
+                    ),
+                };
+
+                let create_card = div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border_fg))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(tr_str(
+                                        &lang,
+                                        "新建自定义定时工作流 / 任务",
+                                        "Create Custom Scheduled Workflow / Routine",
+                                    )),
+                            )
+                            .child(mode_chips),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(render_cron_input(
+                                StudioInputTarget::CronName,
+                                tr_str(&lang, "任务名称", "Workflow Name").to_string(),
+                                self.cron_name_draft.clone(),
+                                tr_str(&lang, "例如：每日早报 / 账单巡检", "e.g. Daily Digest").to_string(),
+                                28.0,
+                                cx,
+                            ))
+                            .child(render_cron_input(
+                                StudioInputTarget::CronSchedule,
+                                tr_str(&lang, "定时规则 (Cron / in:60s / every:15m)", "Schedule (Cron / in:60s / every:15m)")
+                                    .to_string(),
+                                self.cron_schedule_draft.clone(),
+                                "0 9 * * *".to_string(),
+                                28.0,
+                                cx,
+                            ))
+                            .child(render_cron_input(
+                                StudioInputTarget::CronTimezone,
+                                tr_str(&lang, "时区 (IANA)", "Timezone (IANA)").to_string(),
+                                self.cron_timezone_draft.clone(),
+                                "Asia/Shanghai".to_string(),
+                                28.0,
+                                cx,
+                            )),
+                    )
+                    .child(preset_chips)
+                    .child(render_cron_input(
+                        StudioInputTarget::CronPrompt,
+                        prompt_label.to_string(),
+                        self.cron_prompt_draft.clone(),
+                        prompt_placeholder.to_string(),
+                        44.0,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(if deliver_checked {
+                                                TdesktopThemePalette::rgba_with_alpha(
+                                                    pal.success,
+                                                    0.18,
+                                                )
+                                            } else {
+                                                rgb(pal.input_bg)
+                                            })
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(if deliver_checked {
+                                                pal.success
+                                            } else {
+                                                pal.text_secondary
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.cron_deliver_to_chat =
+                                                        !this.cron_deliver_to_chat;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if deliver_checked {
+                                                tr_str(&lang, "✓ 结果投递到对话", "✓ Deliver to Chat")
+                                            } else {
+                                                tr_str(&lang, "仅后台记录", "Background Only")
+                                            }),
+                                    )
+                                    .child(render_cron_input(
+                                        StudioInputTarget::CronTargetChat,
+                                        tr_str(&lang, "目标对话 ID (留空则当前对话)", "Target Chat ID (optional)")
+                                            .to_string(),
+                                        self.cron_chat_draft.clone(),
+                                        tr_str(&lang, "自动使用当前对话", "Active chat").to_string(),
+                                        26.0,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgb(pal.accent))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.active_button_fg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            let content = this.cron_prompt_draft.trim().to_string();
+                                            if content.is_empty() {
+                                                this.error_message = Some(
+                                                    tr_str(
+                                                        &this.language_id,
+                                                        "请先输入任务指令、脚本或电脑操作步骤",
+                                                        "Please enter a prompt, script, or computer automation steps first",
+                                                    )
+                                                    .to_string(),
+                                                );
+                                                cx.notify();
+                                                return;
+                                            }
+                                            let name = {
+                                                let trimmed = this.cron_name_draft.trim();
+                                                if trimmed.is_empty() {
+                                                    content.chars().take(28).collect::<String>()
+                                                } else {
+                                                    trimmed.to_string()
+                                                }
+                                            };
+                                            let target_chat_id = this
+                                                .cron_chat_draft
+                                                .trim()
+                                                .parse::<i64>()
+                                                .ok()
+                                                .filter(|&cid| cid > 0);
+                                            this.error_message = None;
+                                            this.pending_action = Some(
+                                                TasksWorkspaceAction::CreateLocalScheduledWorkflow {
+                                                    name,
+                                                    mode: this.cron_mode_draft.clone(),
+                                                    schedule: this
+                                                        .cron_schedule_draft
+                                                        .trim()
+                                                        .to_string(),
+                                                    timezone: this
+                                                        .cron_timezone_draft
+                                                        .trim()
+                                                        .to_string(),
+                                                    content,
+                                                    target_chat_id,
+                                                    deliver_to_chat: this.cron_deliver_to_chat,
+                                                },
+                                            );
+                                            this.cron_name_draft.clear();
+                                            this.cron_prompt_draft.clear();
+                                            this.active_input = StudioInputTarget::None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tr_str(&lang, "创建并启用", "Create & Schedule")),
+                            ),
+                    );
+                rows.push(create_card.into_any_element());
+
                 if combined.is_empty() {
                     rows.push(summary_row(
                         tr_str(&lang, "定时工作流与调度", "Scheduled Workflows & Cron")
                             .to_string(),
                         tr_str(
                             &lang,
-                            "当前暂无内部定时工作流。在对话中创建纯脚本/浏览器工作流或前往「工作流」画布即可统一调度。",
-                            "No internal scheduled workflows yet. Create a zero-token script/browser workflow in chat or Workflows Studio.",
+                            "当前暂无内部定时工作流。可在上方直接创建，或在对话/「工作流」画布中蒸馏生成 0 Token 自动化工作流。",
+                            "No internal scheduled workflows yet. Create one above or distill a 0-Token workflow in chat or Workflows Studio.",
                         )
                         .to_string(),
                     ));
@@ -947,8 +1363,15 @@ impl Render for GlobalTasksWorkspace {
                         let is_local = item.is_local_workflow;
                         let enabled = item.enabled;
                         let has_cp = item.pending_checkpoint_run_id.is_some();
+                        let mode_color = if item.is_zero_token {
+                            teal_zero_token
+                        } else {
+                            pal.accent
+                        };
                         let status_color = if has_cp {
                             amber
+                        } else if item.last_run_status.as_deref() == Some("failed") {
+                            pal.danger
                         } else if enabled {
                             pal.success
                         } else {
@@ -962,6 +1385,63 @@ impl Render for GlobalTasksWorkspace {
                             } else {
                                 format!("Next: {next_at}")
                             });
+                        }
+
+                        let mut header_badges = div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(item.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(mode_color, 0.16))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(mode_color))
+                                    .child(item.mode_label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(status_color, 0.16))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(status_color))
+                                    .child(item.status_label.clone()),
+                            );
+                        if item.deliver_to_chat {
+                            let chat_tag = match item.target_chat_id {
+                                Some(cid) => {
+                                    if is_zh {
+                                        format!("投递对话 #{cid}")
+                                    } else {
+                                        format!("Chat #{cid}")
+                                    }
+                                }
+                                None => tr_str(&lang, "投递对话", "Chat Delivery").to_string(),
+                            };
+                            header_badges = header_badges.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgb(pal.input_bg))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(chat_tag),
+                            );
                         }
 
                         let mut card = div()
@@ -981,47 +1461,7 @@ impl Render for GlobalTasksWorkspace {
                                     .items_center()
                                     .justify_between()
                                     .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .flex_wrap()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(pal.text_primary))
-                                                    .child(item.name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(px(7.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(TdesktopThemePalette::rgba_with_alpha(
-                                                        pal.accent, 0.16,
-                                                    ))
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(pal.accent))
-                                                    .child(item.mode_label.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(px(7.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(TdesktopThemePalette::rgba_with_alpha(
-                                                        status_color,
-                                                        0.16,
-                                                    ))
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(status_color))
-                                                    .child(item.status_label.clone()),
-                                            ),
-                                    ),
+                                    .child(header_badges),
                             )
                             .child(
                                 div()
@@ -1030,17 +1470,50 @@ impl Render for GlobalTasksWorkspace {
                                     .child(meta_parts.join(" · ")),
                             );
 
-                        if let Some(ref last) = item.last_run_summary {
-                            card = card.child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(pal.text_secondary))
-                                    .child(if is_zh {
-                                        format!("最近结果: {last}")
-                                    } else {
-                                        format!("Last run: {last}")
-                                    }),
-                            );
+                        if item.last_run_status.is_some()
+                            || item.last_run_duration_ms.is_some()
+                            || item.last_run_tokens.is_some()
+                            || item.last_run_summary.is_some()
+                        {
+                            let mut telemetry_parts: Vec<String> = Vec::new();
+                            if let Some(ref st) = item.last_run_status {
+                                telemetry_parts.push(st.clone());
+                            }
+                            if let Some(tokens) = item.last_run_tokens {
+                                telemetry_parts.push(if tokens == 0 {
+                                    "0 Token".to_string()
+                                } else {
+                                    format!("{tokens} Token")
+                                });
+                            }
+                            if let Some(dur) = item.last_run_duration_ms {
+                                telemetry_parts.push(format!("{dur}ms"));
+                            }
+                            let mut last_line = String::new();
+                            if !telemetry_parts.is_empty() {
+                                last_line.push_str(&format!("[{}]", telemetry_parts.join(" · ")));
+                            }
+                            if let Some(ref summary) = item.last_run_summary {
+                                let trimmed = summary.trim();
+                                if !trimmed.is_empty() {
+                                    if !last_line.is_empty() {
+                                        last_line.push(' ');
+                                    }
+                                    last_line.push_str(trimmed);
+                                }
+                            }
+                            if !last_line.is_empty() {
+                                card = card.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(pal.text_secondary))
+                                        .child(if is_zh {
+                                            format!("最近执行: {last_line}")
+                                        } else {
+                                            format!("Last run: {last_line}")
+                                        }),
+                                );
+                            }
                         }
 
                         if let Some(cp_run_id) = item.pending_checkpoint_run_id.clone() {

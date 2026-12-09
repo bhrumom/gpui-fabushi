@@ -138,6 +138,8 @@ async fn managed_inline_script_workflow_runs_dry_and_live_at_zero_tokens_with_06
             description: "Runs purely inside Fabushi with 0 LLM tokens".to_string(),
             owner_bot_id: Some("bot_tax".to_string()),
             owner_user_id: Some("user_1".to_string()),
+            target_chat_id: None,
+            deliver_to_chat: false,
             interpreter: Some("sh".to_string()),
             inline_script: Some(
                 "echo \"WF=$FABUSHI_WORKFLOW_ID DRY=$FABUSHI_WORKFLOW_DRY_RUN PWD=$(pwd)\"\n"
@@ -236,6 +238,8 @@ fn validator_rejects_external_os_schedulers_dag_cycles_and_ai_in_zero_token_mode
                 description: String::new(),
                 owner_bot_id: None,
                 owner_user_id: None,
+                target_chat_id: None,
+                deliver_to_chat: false,
                 interpreter: Some("sh".to_string()),
                 inline_script: Some(bad_script.to_string()),
                 program: None,
@@ -337,6 +341,8 @@ async fn browser_workflow_pauses_on_auth_checkpoint_resumes_from_step_and_suppor
             description: "Logs into tax portal inside Fabushi CEF browser".to_string(),
             owner_bot_id: Some("bot_tax".to_string()),
             owner_user_id: Some("user_1".to_string()),
+            target_chat_id: None,
+            deliver_to_chat: false,
             app: sample_tax_browser_app(),
             params: BTreeMap::from([("company".to_string(), "ACME".to_string())]),
             session_namespace: Some("tax_acme".to_string()),
@@ -477,6 +483,8 @@ async fn retry_error_policy_boot_recovery_and_ssrf_http_backend_are_enforced() {
     svc.create_workflow(CreateWorkflowInput {
         owner_bot_id: None,
         owner_user_id: None,
+        target_chat_id: None,
+        deliver_to_chat: false,
         mode: WorkflowExecutionMode::ZeroTokenWorkflow,
         workflow: wf,
         schedule: None,
@@ -503,6 +511,9 @@ async fn retry_error_policy_boot_recovery_and_ssrf_http_backend_are_enforced() {
         dry_run: false,
         trigger_source: "schedule".to_string(),
         strict_zero_token: true,
+        owner_bot_id: None,
+        owner_user_id: None,
+        target_chat_id: None,
         next_node_index: 0,
         resume_browser_step_index: None,
         step_outputs: BTreeMap::new(),
@@ -633,6 +644,8 @@ async fn owner_bot_id_flows_into_ai_step_context_and_runtime_events() {
     svc.create_workflow(CreateWorkflowInput {
         owner_bot_id: Some("bot_research_42".to_string()),
         owner_user_id: Some("user_1".to_string()),
+        target_chat_id: None,
+        deliver_to_chat: false,
         mode: WorkflowExecutionMode::HybridWorkflow,
         workflow: wf,
         schedule: Some(ScheduleSpec::Cron {

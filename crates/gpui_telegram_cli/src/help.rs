@@ -507,20 +507,22 @@ DESKTOP & LOCAL `.fapp` LIFECYCLE:\n\
         )),
         "workflow" | "workflows" => Some(format!(
             "Usage: {p} workflow <COMMAND> [OPTIONS]\n\
-Manage, validate, schedule, and run internal Fabushi zero-token script & durable workflows on ~/.fabushi/fabushi_state.db.\n\
+Manage, validate, schedule, and run internal Fabushi zero-token script, computer/software, browser & AI workflows on ~/.fabushi/fabushi_state.db.\n\
 \n\
 COMMANDS:\n\
   list [--enabled-only] [--data-dir DIR | --desktop-account SLUG] [--json]\n\
   show <id> [--data-dir DIR | --desktop-account SLUG] [--json]\n\
-  create --name <name> [--script-file <path> | --inline <code>] [--interpreter python3|node|sh|bash]\n\
-         [--file <workflow.json>] [--cron \"<expr>\"] [--tz \"<iana>\"] [--misfire run_once_on_wake|skip] [--disabled] [--data-dir DIR | --desktop-account SLUG] [--json]\n\
-  validate <workflow.json> [--mode script|workflow|hybrid] [--cron \"<expr>\"] [--tz \"<iana>\"] [--json]\n\
+  create --name <name> [--script-file <path> | --inline <code> | --computer-app <app.json> | --computer-steps <json> | --prompt <text>]\n\
+         [--interpreter python3|node|sh|bash] [--target-app <app>] [--file <workflow.json>]\n\
+         [--cron \"<expr>\" | --delay-secs <N> | --run-at-ms <MS>] [--tz \"<iana>\"] [--misfire run_once_on_wake|skip]\n\
+         [--target-chat-id <ID>] [--deliver-to-chat | --no-deliver-to-chat] [--disabled] [--data-dir DIR | --desktop-account SLUG] [--json]\n\
+  validate <workflow.json> [--mode script|browser_script|computer_script|workflow|hybrid|ai_prompt] [--cron \"<expr>\" | --delay-secs <N>] [--tz \"<iana>\"] [--json]\n\
   run <id> [--dry-run] [--inputs JSON] [--data-dir DIR | --desktop-account SLUG] [--json]\n\
   pause <id> [--data-dir DIR | --desktop-account SLUG] [--json]\n\
   resume <id> [--data-dir DIR | --desktop-account SLUG] [--json]\n\
   delete <id> [--data-dir DIR | --desktop-account SLUG] [--json]\n\
   runs <id> [--limit N] [--data-dir DIR | --desktop-account SLUG] [--json]\n\
-  schedule-preview \"<cron>\" [--tz Asia/Shanghai] [--count 5] [--json]\n\
+  schedule-preview \"<cron>\" [--tz Asia/Shanghai] [--count 5] [--json] | schedule-preview --delay-secs <N> [--json]\n\
 \n\
 DATA DIRECTORY DISCOVERY:\n\
   1. --data-dir <DIR>\n\

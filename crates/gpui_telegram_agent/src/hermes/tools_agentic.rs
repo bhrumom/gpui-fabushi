@@ -174,6 +174,9 @@ pub async fn execute_agentic_tool(
     match name {
         "delegate_task" => tool_delegate_task(args, ctx).await,
         "workflow_manage" => super::workflow_tools::tool_workflow_manage(args, ctx).await,
+        "distill_automation_workflow" => {
+            super::workflow_tools::tool_distill_automation_workflow(args, ctx).await
+        }
         "cronjob_manage" => tool_cronjob_manage(args, ctx).await,
         "kanban_list_boards"
         | "kanban_create_board"

@@ -13,11 +13,13 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fabushi_harness::{
-    BrandConfigPaths, BrandEnvResolver, CreateWorkflowInput, DurableWorkflow, ExecutionSurface,
-    FABUSHI_INTERNAL_RUNTIME, FabushiStateDb, FabushiWorkflowService, MisfirePolicy,
+    BrandConfigPaths, BrandEnvResolver, ComputerScriptApp, ComputerStep, CreateWorkflowInput,
+    DurableWorkflow, ExecutionSurface, FABUSHI_INTERNAL_RUNTIME, FabushiStateDb,
+    FabushiWorkflowService, MisfirePolicy, QuickComputerWorkflowRequest,
     QuickScriptWorkflowRequest, SafeWorkflowHttpClient, ScheduleSpec, VaultWorkflowSecretResolver,
     WorkflowExecutionMode, WorkflowRecord, WorkflowRunStatus, WorkflowServiceError,
-    format_schedule_timestamp, preview_next_runs_formatted, validate_workflow,
+    distill_computer_steps_to_app, format_schedule_timestamp, preview_next_runs_formatted,
+    validate_workflow,
 };
 use serde_json::{Map, Value, json};
 
@@ -55,16 +57,29 @@ pub enum WorkflowCliOp {
         cwd: Option<String>,
         timeout_secs: Option<u64>,
         workflow_file: Option<PathBuf>,
+        computer_app_file: Option<PathBuf>,
+        computer_steps_json: Option<String>,
+        target_app: Option<String>,
+        computer_node_id: Option<String>,
+        prompt: Option<String>,
+        model: Option<String>,
+        max_tokens: Option<u32>,
         mode: Option<String>,
         cron: Option<String>,
+        delay_secs: Option<u64>,
+        run_at_ms: Option<i64>,
         timezone: Option<String>,
         misfire: Option<String>,
+        target_chat_id: Option<i64>,
+        deliver_to_chat: Option<bool>,
         enabled: bool,
     },
     Validate {
         workflow_file: PathBuf,
         mode: Option<String>,
         cron: Option<String>,
+        delay_secs: Option<u64>,
+        run_at_ms: Option<i64>,
         timezone: Option<String>,
     },
     Run {
@@ -180,10 +195,21 @@ pub fn parse_workflow_args(
     let mut cwd: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
     let mut workflow_file: Option<PathBuf> = None;
+    let mut computer_app_file: Option<PathBuf> = None;
+    let mut computer_steps_json: Option<String> = None;
+    let mut target_app: Option<String> = None;
+    let mut computer_node_id: Option<String> = None;
+    let mut prompt: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut max_tokens: Option<u32> = None;
     let mut mode: Option<String> = None;
     let mut cron: Option<String> = None;
+    let mut delay_secs: Option<u64> = None;
+    let mut run_at_ms: Option<i64> = None;
     let mut timezone: Option<String> = None;
     let mut misfire: Option<String> = None;
+    let mut target_chat_id: Option<i64> = None;
+    let mut deliver_to_chat: Option<bool> = None;
     let mut enabled = true;
     let mut dry_run = false;
     let mut inputs: Value = Value::Null;
@@ -262,6 +288,40 @@ pub fn parse_workflow_args(
                 workflow_file = Some(PathBuf::from(take_flag_val(args, &mut idx, flag, eq_val)?));
                 idx += 1;
             }
+            "--computer-app" => {
+                computer_app_file = Some(PathBuf::from(take_flag_val(args, &mut idx, flag, eq_val)?));
+                idx += 1;
+            }
+            "--computer-steps" => {
+                computer_steps_json = Some(take_flag_val(args, &mut idx, flag, eq_val)?);
+                idx += 1;
+            }
+            "--target-app" => {
+                target_app = Some(take_flag_val(args, &mut idx, flag, eq_val)?);
+                idx += 1;
+            }
+            "--computer-node-id" => {
+                computer_node_id = Some(take_flag_val(args, &mut idx, flag, eq_val)?);
+                idx += 1;
+            }
+            "--prompt" => {
+                prompt = Some(take_flag_val(args, &mut idx, flag, eq_val)?);
+                idx += 1;
+            }
+            "--model" => {
+                model = Some(take_flag_val(args, &mut idx, flag, eq_val)?);
+                idx += 1;
+            }
+            "--max-tokens" => {
+                let raw_val = take_flag_val(args, &mut idx, flag, eq_val)?;
+                let toks = raw_val.trim().parse::<u32>().map_err(|_| {
+                    CliError::Validation(format!(
+                        "Invalid integer for '--max-tokens': '{raw_val}'"
+                    ))
+                })?;
+                max_tokens = Some(toks);
+                idx += 1;
+            }
             "--mode" | "--execution-mode" => {
                 mode = Some(take_flag_val(args, &mut idx, flag, eq_val)?);
                 idx += 1;
@@ -270,12 +330,55 @@ pub fn parse_workflow_args(
                 cron = Some(take_flag_val(args, &mut idx, flag, eq_val)?);
                 idx += 1;
             }
+            "--delay-secs" => {
+                let raw_val = take_flag_val(args, &mut idx, flag, eq_val)?;
+                let secs = raw_val.trim().parse::<u64>().map_err(|_| {
+                    CliError::Validation(format!(
+                        "Invalid positive integer for '--delay-secs': '{raw_val}'"
+                    ))
+                })?;
+                if secs == 0 {
+                    return Err(CliError::Validation(
+                        "'--delay-secs' must be greater than 0".into(),
+                    ));
+                }
+                delay_secs = Some(secs);
+                idx += 1;
+            }
+            "--run-at-ms" => {
+                let raw_val = take_flag_val(args, &mut idx, flag, eq_val)?;
+                let ts = raw_val.trim().parse::<i64>().map_err(|_| {
+                    CliError::Validation(format!(
+                        "Invalid integer timestamp for '--run-at-ms': '{raw_val}'"
+                    ))
+                })?;
+                run_at_ms = Some(ts);
+                idx += 1;
+            }
             "--tz" | "--timezone" => {
                 timezone = Some(take_flag_val(args, &mut idx, flag, eq_val)?);
                 idx += 1;
             }
             "--misfire" | "--misfire-policy" => {
                 misfire = Some(take_flag_val(args, &mut idx, flag, eq_val)?);
+                idx += 1;
+            }
+            "--target-chat-id" | "--chat-id" => {
+                let raw_val = take_flag_val(args, &mut idx, flag, eq_val)?;
+                let cid = raw_val.trim().parse::<i64>().map_err(|_| {
+                    CliError::Validation(format!(
+                        "Invalid integer for '--target-chat-id': '{raw_val}'"
+                    ))
+                })?;
+                target_chat_id = Some(cid);
+                idx += 1;
+            }
+            "--deliver-to-chat" => {
+                deliver_to_chat = Some(true);
+                idx += 1;
+            }
+            "--no-deliver-to-chat" => {
+                deliver_to_chat = Some(false);
                 idx += 1;
             }
             "--disabled" => {
@@ -365,10 +468,21 @@ pub fn parse_workflow_args(
             cwd,
             timeout_secs,
             workflow_file: workflow_file.or_else(|| positionals.first().map(PathBuf::from)),
+            computer_app_file,
+            computer_steps_json,
+            target_app,
+            computer_node_id,
+            prompt,
+            model,
+            max_tokens,
             mode,
             cron,
+            delay_secs,
+            run_at_ms,
             timezone,
             misfire,
+            target_chat_id,
+            deliver_to_chat,
             enabled,
         },
         "validate" => {
@@ -376,7 +490,7 @@ pub fn parse_workflow_args(
                 .or_else(|| positionals.first().map(PathBuf::from))
                 .ok_or_else(|| {
                     CliError::Usage(
-                        "Usage: fabushi workflow validate <workflow.json> [--cron <expr>] [--tz <iana>] [--json]"
+                        "Usage: fabushi workflow validate <workflow.json> [--cron <expr> | --delay-secs <N> | --run-at-ms <MS>] [--tz <iana>] [--json]"
                             .into(),
                     )
                 })?;
@@ -384,6 +498,8 @@ pub fn parse_workflow_args(
                 workflow_file: file,
                 mode,
                 cron,
+                delay_secs,
+                run_at_ms,
                 timezone,
             }
         }
@@ -439,10 +555,12 @@ pub fn parse_workflow_args(
         }
         "schedule-preview" | "preview-schedule" => {
             let expr = cron
+                .or_else(|| delay_secs.map(|s| format!("delay:{s}")))
+                .or_else(|| run_at_ms.map(|ms| format!("once:{ms}")))
                 .or_else(|| positionals.first().cloned())
                 .ok_or_else(|| {
                     CliError::Usage(
-                        "Usage: fabushi workflow schedule-preview \"<cron>\" [--tz Asia/Shanghai] [--count 5]"
+                        "Usage: fabushi workflow schedule-preview \"<cron>\" [--tz Asia/Shanghai] [--count 5] | --delay-secs <N> | --run-at-ms <MS>"
                             .into(),
                     )
                 })?;
@@ -665,18 +783,17 @@ fn read_text_file_or_stdin(path: &Path) -> Result<String, CliError> {
     })
 }
 
-fn load_workflow_spec_file(
-    path: &Path,
-) -> Result<
-    (
-        DurableWorkflow,
-        Option<WorkflowExecutionMode>,
-        Option<ScheduleSpec>,
-        Option<MisfirePolicy>,
-        Option<bool>,
-    ),
-    CliError,
-> {
+struct LoadedWorkflowSpec {
+    workflow: DurableWorkflow,
+    mode: Option<WorkflowExecutionMode>,
+    schedule: Option<ScheduleSpec>,
+    misfire_policy: Option<MisfirePolicy>,
+    enabled: Option<bool>,
+    target_chat_id: Option<i64>,
+    deliver_to_chat: Option<bool>,
+}
+
+fn load_workflow_spec_file(path: &Path) -> Result<LoadedWorkflowSpec, CliError> {
     let raw = read_text_file_or_stdin(path)?;
     let val: Value = serde_json::from_str(&raw).map_err(|e| {
         CliError::Validation(format!(
@@ -691,13 +808,15 @@ fn load_workflow_spec_file(
                 path.display()
             ))
         })?;
-        return Ok((
-            input.workflow,
-            Some(input.mode),
-            input.schedule,
-            Some(input.misfire_policy),
-            Some(input.enabled),
-        ));
+        return Ok(LoadedWorkflowSpec {
+            workflow: input.workflow,
+            mode: Some(input.mode),
+            schedule: input.schedule,
+            misfire_policy: Some(input.misfire_policy),
+            enabled: Some(input.enabled),
+            target_chat_id: input.target_chat_id,
+            deliver_to_chat: Some(input.deliver_to_chat),
+        });
     }
     let wf: DurableWorkflow = serde_json::from_value(val).map_err(|e| {
         CliError::Validation(format!(
@@ -705,7 +824,59 @@ fn load_workflow_spec_file(
             path.display()
         ))
     })?;
-    Ok((wf, None, None, None, None))
+    Ok(LoadedWorkflowSpec {
+        workflow: wf,
+        mode: None,
+        schedule: None,
+        misfire_policy: None,
+        enabled: None,
+        target_chat_id: None,
+        deliver_to_chat: None,
+    })
+}
+
+fn build_cli_schedule(
+    cron: Option<String>,
+    delay_secs: Option<u64>,
+    run_at_ms: Option<i64>,
+    timezone: Option<String>,
+) -> Result<Option<ScheduleSpec>, CliError> {
+    let count = usize::from(cron.is_some())
+        + usize::from(delay_secs.is_some())
+        + usize::from(run_at_ms.is_some());
+    if count > 1 {
+        return Err(CliError::Validation(
+            "Specify at most one of --cron, --delay-secs, or --run-at-ms".into(),
+        ));
+    }
+    if let Some(expression) = cron {
+        return Ok(Some(ScheduleSpec::Cron {
+            expression,
+            timezone,
+        }));
+    }
+    if let Some(secs) = delay_secs {
+        if secs == 0 {
+            return Err(CliError::Validation(
+                "'--delay-secs' must be greater than 0".into(),
+            ));
+        }
+        return Ok(Some(ScheduleSpec::after_secs(secs)));
+    }
+    if let Some(ts) = run_at_ms {
+        return Ok(Some(ScheduleSpec::OnceAt { run_at_ms: ts }));
+    }
+    Ok(None)
+}
+
+fn workflow_kind_label(rec: &WorkflowRecord) -> &'static str {
+    if rec.workflow.has_computer_script() {
+        "computer_script"
+    } else if rec.workflow.has_browser_script() {
+        "browser_script"
+    } else {
+        rec.mode.as_str()
+    }
 }
 
 fn enrich_record_json(svc: &FabushiWorkflowService, rec: &WorkflowRecord) -> Value {
@@ -737,6 +908,30 @@ fn enrich_record_json(svc: &FabushiWorkflowService, rec: &WorkflowRecord) -> Val
     map.insert(
         "runtime".to_string(),
         Value::String(FABUSHI_INTERNAL_RUNTIME.to_string()),
+    );
+    map.insert(
+        "kind_label".to_string(),
+        Value::String(workflow_kind_label(rec).to_string()),
+    );
+    map.insert(
+        "zero_token".to_string(),
+        Value::Bool(rec.mode.is_strictly_zero_token()),
+    );
+    map.insert(
+        "has_computer_script".to_string(),
+        Value::Bool(rec.workflow.has_computer_script()),
+    );
+    map.insert(
+        "has_browser_script".to_string(),
+        Value::Bool(rec.workflow.has_browser_script()),
+    );
+    map.insert(
+        "has_shell_script".to_string(),
+        Value::Bool(rec.workflow.has_shell_script()),
+    );
+    map.insert(
+        "has_ai_step".to_string(),
+        Value::Bool(rec.workflow.has_ai_step()),
     );
     map.insert(
         "next_run_at_ms".to_string(),
@@ -777,9 +972,26 @@ pub async fn execute_workflow_command(
             timezone,
             count,
         } => {
-            let spec = ScheduleSpec::Cron {
-                expression: cron,
-                timezone,
+            let spec = if let Some(rest) = cron.strip_prefix("delay:") {
+                let secs = rest.trim().parse::<u64>().map_err(|_| {
+                    CliError::Validation(format!("Invalid delay seconds in '{cron}'"))
+                })?;
+                if secs == 0 {
+                    return Err(CliError::Validation(
+                        "'--delay-secs' must be greater than 0".into(),
+                    ));
+                }
+                ScheduleSpec::after_secs(secs)
+            } else if let Some(rest) = cron.strip_prefix("once:") {
+                let run_at_ms = rest.trim().parse::<i64>().map_err(|_| {
+                    CliError::Validation(format!("Invalid once timestamp in '{cron}'"))
+                })?;
+                ScheduleSpec::OnceAt { run_at_ms }
+            } else {
+                ScheduleSpec::Cron {
+                    expression: cron,
+                    timezone,
+                }
             };
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -808,30 +1020,31 @@ pub async fn execute_workflow_command(
             workflow_file,
             mode,
             cron,
+            delay_secs,
+            run_at_ms,
             timezone,
         } => {
-            let (wf, file_mode, file_sched, _, _) = load_workflow_spec_file(&workflow_file)?;
+            let loaded = load_workflow_spec_file(&workflow_file)?;
+            let wf = loaded.workflow;
             let eff_mode = match mode.as_deref() {
                 Some(raw) => WorkflowExecutionMode::parse(raw).ok_or_else(|| {
                     CliError::Validation(format!(
-                        "Invalid --mode '{raw}' (expected script|workflow|hybrid|ai_prompt)"
+                        "Invalid --mode '{raw}' (expected script|browser_script|computer_script|workflow|hybrid|ai_prompt)"
                     ))
                 })?,
-                None => file_mode.unwrap_or(WorkflowExecutionMode::ZeroTokenWorkflow),
+                None => loaded.mode.unwrap_or(WorkflowExecutionMode::ZeroTokenWorkflow),
             };
-            let eff_sched = match cron {
-                Some(expr) => Some(ScheduleSpec::Cron {
-                    expression: expr,
-                    timezone,
-                }),
-                None => file_sched,
-            };
+            let cli_sched = build_cli_schedule(cron, delay_secs, run_at_ms, timezone)?;
+            let eff_sched = cli_sched.or(loaded.schedule);
             let report = validate_workflow(&wf, eff_mode, eff_sched.as_ref());
             let exit_code = if report.valid { 0 } else { 2 };
             let data = json!({
                 "valid": report.valid,
                 "workflow_id": wf.workflow_id,
                 "mode": eff_mode.as_str(),
+                "has_computer_script": wf.has_computer_script(),
+                "has_browser_script": wf.has_browser_script(),
+                "has_ai_step": wf.has_ai_step(),
                 "issues": report.issues,
             });
             render_outcome(opts, data, exit_code, |val| {
@@ -886,14 +1099,24 @@ pub async fn execute_workflow_command(
                 for wf in list {
                     let id = wf["workflow_id"].as_str().unwrap_or("");
                     let name = wf["name"].as_str().unwrap_or("");
-                    let mode = wf["mode"].as_str().unwrap_or("");
+                    let kind = wf["kind_label"]
+                        .as_str()
+                        .or_else(|| wf["mode"].as_str())
+                        .unwrap_or("");
                     let state = if wf["enabled"].as_bool().unwrap_or(false) {
                         "enabled"
                     } else {
                         "paused"
                     };
                     let next = wf["next_run_formatted"].as_str().unwrap_or("manual");
-                    let _ = writeln!(out, "{id}\t{state}\t{mode}\t{next}\t{name}");
+                    let chat_note = match (
+                        wf["deliver_to_chat"].as_bool().unwrap_or(false),
+                        wf["target_chat_id"].as_i64(),
+                    ) {
+                        (true, Some(cid)) => format!("\tchat={cid}"),
+                        _ => String::new(),
+                    };
+                    let _ = writeln!(out, "{id}\t{state}\t{kind}\t{next}\t{name}{chat_note}");
                 }
                 out
             })
@@ -934,22 +1157,30 @@ pub async fn execute_workflow_command(
             cwd,
             timeout_secs,
             workflow_file,
+            computer_app_file,
+            computer_steps_json,
+            target_app,
+            computer_node_id,
+            prompt,
+            model,
+            max_tokens,
             mode,
             cron,
+            delay_secs,
+            run_at_ms,
             timezone,
             misfire,
+            target_chat_id,
+            deliver_to_chat,
             enabled,
         } => {
             let svc = open_local_workflow_service(&data_dir)?;
-            let cli_schedule = cron.map(|expression| ScheduleSpec::Cron {
-                expression,
-                timezone,
-            });
+            let cli_schedule = build_cli_schedule(cron, delay_secs, run_at_ms, timezone)?;
             let cli_misfire = parse_misfire_opt(misfire.as_deref())?;
 
             let record = if let Some(wf_path) = workflow_file {
-                let (mut wf, file_mode, file_sched, file_misfire, file_enabled) =
-                    load_workflow_spec_file(&wf_path)?;
+                let loaded = load_workflow_spec_file(&wf_path)?;
+                let mut wf = loaded.workflow;
                 if let Some(id) = workflow_id {
                     wf.workflow_id = id;
                 }
@@ -963,22 +1194,28 @@ pub async fn execute_workflow_command(
                     Some(raw) => WorkflowExecutionMode::parse(raw).ok_or_else(|| {
                         CliError::Validation(format!("Invalid --mode '{raw}'"))
                     })?,
-                    None => file_mode.unwrap_or(WorkflowExecutionMode::ZeroTokenWorkflow),
+                    None => loaded.mode.unwrap_or(WorkflowExecutionMode::ZeroTokenWorkflow),
                 };
-                let eff_sched = cli_schedule.or(file_sched);
+                let eff_sched = cli_schedule.or(loaded.schedule);
                 let eff_misfire = if misfire.is_some() {
                     cli_misfire
                 } else {
-                    file_misfire.unwrap_or_default()
+                    loaded.misfire_policy.unwrap_or_default()
                 };
                 let eff_enabled = if !enabled {
                     false
                 } else {
-                    file_enabled.unwrap_or(true)
+                    loaded.enabled.unwrap_or(true)
                 };
+                let eff_chat = target_chat_id.or(loaded.target_chat_id);
+                let eff_deliver = deliver_to_chat
+                    .or(loaded.deliver_to_chat)
+                    .unwrap_or(eff_chat.is_some());
                 svc.create_workflow(CreateWorkflowInput {
                     owner_bot_id: None,
                     owner_user_id: None,
+                    target_chat_id: eff_chat,
+                    deliver_to_chat: eff_deliver,
                     mode: eff_mode,
                     workflow: wf,
                     schedule: eff_sched,
@@ -986,10 +1223,109 @@ pub async fn execute_workflow_command(
                     enabled: eff_enabled,
                 })
                 .map_err(map_wf_err)?
+            } else if computer_app_file.is_some() || computer_steps_json.is_some() {
+                let eff_deliver = deliver_to_chat.unwrap_or(target_chat_id.is_some());
+                let desc = description.unwrap_or_default();
+                let app = if let Some(app_path) = computer_app_file {
+                    let raw = read_text_file_or_stdin(&app_path)?;
+                    serde_json::from_str::<ComputerScriptApp>(&raw).map_err(|e| {
+                        CliError::Validation(format!(
+                            "Invalid ComputerScriptApp JSON in '{}': {e}",
+                            app_path.display()
+                        ))
+                    })?
+                } else {
+                    let steps_raw = computer_steps_json.unwrap_or_default();
+                    let raw_text = if let Some(file_path) = steps_raw.strip_prefix('@') {
+                        read_text_file_or_stdin(Path::new(file_path))?
+                    } else {
+                        steps_raw
+                    };
+                    let steps: Vec<ComputerStep> = serde_json::from_str(&raw_text).map_err(|e| {
+                        CliError::Validation(format!("Invalid --computer-steps JSON array: {e}"))
+                    })?;
+                    let app_name = name
+                        .clone()
+                        .unwrap_or_else(|| "Fabushi Computer Workflow".to_string());
+                    distill_computer_steps_to_app(
+                        None,
+                        app_name,
+                        desc.clone(),
+                        target_app,
+                        computer_node_id,
+                        steps,
+                        Vec::new(),
+                    )
+                    .map_err(CliError::Validation)?
+                };
+                let wf_name = name.unwrap_or_else(|| app.name.clone());
+                svc.create_computer_script_workflow(QuickComputerWorkflowRequest {
+                    workflow_id,
+                    name: wf_name,
+                    description: desc,
+                    owner_bot_id: None,
+                    owner_user_id: None,
+                    target_chat_id,
+                    deliver_to_chat: eff_deliver,
+                    app,
+                    params: BTreeMap::new(),
+                    auto_checkpoint_on_blocked: true,
+                    schedule: cli_schedule,
+                    misfire_policy: cli_misfire,
+                    enabled,
+                })
+                .map_err(map_wf_err)?
+            } else if let Some(prompt_text) = prompt {
+                let wf_name = name.ok_or_else(|| {
+                    CliError::Usage("Missing required --name <name> for --prompt workflow".into())
+                })?;
+                let eff_deliver = deliver_to_chat.unwrap_or(target_chat_id.is_some());
+                let wf_id = workflow_id.unwrap_or_else(|| {
+                    let nanos = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    format!("wf_ai_{nanos}")
+                });
+                let trigger_src = if cli_schedule.is_some() {
+                    "schedule"
+                } else {
+                    "manual"
+                };
+                let mut wf = DurableWorkflow::ai_prompt(
+                    wf_id,
+                    wf_name,
+                    trigger_src,
+                    prompt_text,
+                    model,
+                    max_tokens,
+                );
+                if let Some(d) = description.filter(|s| !s.trim().is_empty()) {
+                    wf.description = d;
+                }
+                let eff_mode = match mode.as_deref() {
+                    Some(raw) => WorkflowExecutionMode::parse(raw).ok_or_else(|| {
+                        CliError::Validation(format!("Invalid --mode '{raw}'"))
+                    })?,
+                    None => WorkflowExecutionMode::AiPrompt,
+                };
+                svc.create_workflow(CreateWorkflowInput {
+                    owner_bot_id: None,
+                    owner_user_id: None,
+                    target_chat_id,
+                    deliver_to_chat: eff_deliver,
+                    mode: eff_mode,
+                    workflow: wf,
+                    schedule: cli_schedule,
+                    misfire_policy: cli_misfire,
+                    enabled,
+                })
+                .map_err(map_wf_err)?
             } else {
                 let wf_name = name.ok_or_else(|| {
                     CliError::Usage(
-                        "Missing required --name <name> (or pass --file <workflow.json>)".into(),
+                        "Missing required --name <name> (or pass --file <workflow.json> / --computer-app <app.json>)"
+                            .into(),
                     )
                 })?;
 
@@ -1014,17 +1350,20 @@ pub async fn execute_workflow_command(
 
                 if final_inline.is_none() && final_prog.is_none() {
                     return Err(CliError::Usage(
-                        "Provide --inline <code>, --script-file <path>, --program <bin>, or --file <workflow.json>"
+                        "Provide --inline <code>, --script-file <path>, --program <bin>, --computer-app <path>, --computer-steps <json>, --prompt <text>, or --file <workflow.json>"
                             .into(),
                     ));
                 }
 
+                let eff_deliver = deliver_to_chat.unwrap_or(target_chat_id.is_some());
                 svc.create_quick_script_workflow(QuickScriptWorkflowRequest {
                     workflow_id,
                     name: wf_name,
                     description: description.unwrap_or_default(),
                     owner_bot_id: None,
                     owner_user_id: None,
+                    target_chat_id,
+                    deliver_to_chat: eff_deliver,
                     interpreter: final_interp,
                     inline_script: final_inline,
                     program: final_prog,
@@ -1042,10 +1381,13 @@ pub async fn execute_workflow_command(
             let data = enrich_record_json(&svc, &record);
             render_outcome(opts, data, 0, |val| {
                 format!(
-                    "Created workflow '{}' ({}) mode={} next_run={}\n",
+                    "Created workflow '{}' ({}) kind={} next_run={}\n",
                     val["workflow_id"].as_str().unwrap_or(""),
                     val["name"].as_str().unwrap_or(""),
-                    val["mode"].as_str().unwrap_or(""),
+                    val["kind_label"]
+                        .as_str()
+                        .or_else(|| val["mode"].as_str())
+                        .unwrap_or(""),
                     val["next_run_formatted"].as_str().unwrap_or("manual"),
                 )
             })
@@ -1688,5 +2030,104 @@ mod tests {
         let resolved = resolve_workflow_data_dir_with_env(None, None, |k| env.get(k).cloned())
             .expect("canonical primary db wins");
         assert_eq!(resolved, primary_dir);
+    }
+
+    #[tokio::test]
+    async fn cli_workflow_computer_script_delay_secs_and_delivery_metadata() {
+        let td = tempfile::Builder::new()
+            .prefix("fabushi_cli_wf_v234_")
+            .tempdir()
+            .expect("tempdir");
+        let data_dir = td.path().display().to_string();
+
+        // 1. schedule-preview with --delay-secs emits a OnceAt preview.
+        let prev = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "schedule-preview",
+            "--delay-secs",
+            "60",
+            "--json",
+        ]))
+        .await
+        .expect("schedule-preview --delay-secs");
+        assert_eq!(prev.exit_code, 0);
+        let prev_val: Value = serde_json::from_str(&prev.stdout).expect("preview json");
+        assert_eq!(prev_val["data"]["schedule"]["kind"], "once_at");
+        assert_eq!(prev_val["data"]["count"], 1);
+
+        // 2. Create a 0-token computer_script workflow with --delay-secs & chat delivery metadata.
+        let created = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "create",
+            "--data-dir",
+            &data_dir,
+            "--name",
+            "Desktop Numbers Export",
+            "--target-app",
+            "Numbers",
+            "--computer-steps",
+            r#"[{"kind":"launch_app","app_name":"Numbers"},{"kind":"hotkey","keys":["cmd","s"]}]"#,
+            "--delay-secs",
+            "120",
+            "--target-chat-id",
+            "42",
+            "--deliver-to-chat",
+            "--json",
+        ]))
+        .await
+        .expect("create computer_script workflow");
+        assert_eq!(created.exit_code, 0);
+        let created_val: Value = serde_json::from_str(&created.stdout).expect("created json");
+        let wf_id = created_val["data"]["workflow_id"]
+            .as_str()
+            .expect("workflow_id")
+            .to_string();
+        assert_eq!(created_val["data"]["kind_label"], "computer_script");
+        assert_eq!(created_val["data"]["zero_token"], true);
+        assert_eq!(created_val["data"]["has_computer_script"], true);
+        assert_eq!(created_val["data"]["target_chat_id"], 42);
+        assert_eq!(created_val["data"]["deliver_to_chat"], true);
+        assert_eq!(created_val["data"]["schedule"]["kind"], "once_at");
+
+        // 3. List in text output displays computer_script kind and chat=42.
+        let listed_text = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "list",
+            "--data-dir",
+            &data_dir,
+            "--output",
+            "text",
+        ]))
+        .await
+        .expect("list text");
+        assert_eq!(listed_text.exit_code, 0);
+        assert!(listed_text.stdout.contains(&wf_id));
+        assert!(listed_text.stdout.contains("computer_script"));
+        assert!(listed_text.stdout.contains("chat=42"));
+
+        // 4. Create an ai_prompt workflow with --prompt & --delay-secs.
+        let ai_created = run_cli_with_args_outcome(&args(&[
+            "workflow",
+            "create",
+            "--data-dir",
+            &data_dir,
+            "--name",
+            "Morning Digest",
+            "--prompt",
+            "Summarize unread tasks",
+            "--delay-secs",
+            "45",
+            "--target-chat-id",
+            "42",
+            "--json",
+        ]))
+        .await
+        .expect("create ai_prompt workflow");
+        assert_eq!(ai_created.exit_code, 0);
+        let ai_val: Value = serde_json::from_str(&ai_created.stdout).expect("ai json");
+        assert_eq!(ai_val["data"]["mode"], "ai_prompt");
+        assert_eq!(ai_val["data"]["has_ai_step"], true);
+        assert_eq!(ai_val["data"]["target_chat_id"], 42);
+        assert_eq!(ai_val["data"]["deliver_to_chat"], true);
     }
 }

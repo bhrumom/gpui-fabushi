@@ -14,163 +14,82 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Map, Value, json};
-use thiserror::Error;
 use uuid::Uuid;
 
 use crate::engine::runner::ToolExecutor;
-use crate::storage::{FabushiStateDb, StorageError};
-use crate::workflows::browser_bridge::{
-    BrowserRouteError, ExecutionSurface, WorkflowBrowserBackend,
-};
+use crate::storage::FabushiStateDb;
+use crate::workflows::browser_bridge::{ExecutionSurface, WorkflowBrowserBackend};
+use crate::workflows::computer_bridge::WorkflowComputerBackend;
 use crate::workflows::durable::{
     ResumeClaimFailure, ResumeClaimOutcome, WorkflowBootRecoveryReport, WorkflowStateStore,
 };
+pub use crate::workflows::dynamic_backends::{
+    AiStepOutcome, AiStepRequest, WorkflowAiDriver, WorkflowEngineError, WorkflowHttpClient,
+    WorkflowSecretResolver,
+};
+use crate::workflows::dynamic_backends::WorkflowBackendSlots;
 use crate::workflows::expr::{
     EvalContext, eval_predicate, redact_secrets_in_str, redact_secrets_in_value, resolve_template,
 };
 use crate::workflows::model::{
-    DurableWorkflow, FlowNode, FlowNodeKind, NodeErrorPolicy, ResumeDecision,
-    SelfHealPatchProposal, TakeoverRequest, WorkflowRunOptions, WorkflowRunReport,
-    WorkflowRunState, WorkflowRunStatus,
+    DurableWorkflow, FlowNode, FlowNodeKind, NodeErrorPolicy, ResumeDecision, TakeoverRequest,
+    WorkflowRunOptions, WorkflowRunReport, WorkflowRunState, WorkflowRunStatus,
 };
 use crate::workflows::ops::{OpOutcome, RunNodeTelemetry};
+use crate::workflows::service_types::WorkflowEventSink;
 use crate::workflows::trace::{
     build_report, make_completed_trace, make_continued_error_output, make_error_takeover_request,
     make_error_trace, make_paused_trace, make_skipped_trace, maybe_attach_self_heal_proposal,
 };
 
-/// Errors produced by [`DurableWorkflowEngine`].
-#[derive(Debug, Error)]
-pub enum WorkflowEngineError {
-    #[error("storage error: {0}")]
-    Storage(#[from] StorageError),
-    #[error("workflow run `{run_id}` not found")]
-    RunNotFound { run_id: String },
-    #[error("workflow run `{run_id}` belongs to workflow `{actual_workflow_id}`, not `{expected_workflow_id}`")]
-    WorkflowMismatch {
-        run_id: String,
-        expected_workflow_id: String,
-        actual_workflow_id: String,
-    },
-    #[error("workflow run `{run_id}` has invalid resume state: {reason}")]
-    InvalidResumeState { run_id: String, reason: String },
-    #[error("workflow run `{run_id}` is in terminal state `{status:?}` and cannot be resumed")]
-    RunNotResumable {
-        run_id: String,
-        status: WorkflowRunStatus,
-    },
-    #[error("browser routing error: {0}")]
-    BrowserRoute(#[from] BrowserRouteError),
-    #[error("node `{node_id}` failed: {reason}")]
-    NodeExecutionFailed { node_id: String, reason: String },
-}
-
-/// Pluggable HTTP client for `RunOp::HttpFetch` (production wires [`crate::workflows::SafeWorkflowHttpClient`]).
-#[async_trait]
-pub trait WorkflowHttpClient: Send + Sync {
-    async fn fetch(
-        &self,
-        method: &str,
-        url: &str,
-        headers: &BTreeMap<String, String>,
-        body: Option<&Value>,
-    ) -> Result<Value, String>;
-}
-
-/// Pluggable secret lookup for `{{ $secrets.<key> }}` (production wires [`crate::workflows::VaultWorkflowSecretResolver`]).
-pub trait WorkflowSecretResolver: Send + Sync {
-    fn get_secret(&self, key: &str) -> Option<String>;
-}
-
-/// Output returned by an optional [`WorkflowAiDriver`] for `FlowNodeKind::AiStep`.
-#[derive(Debug, Clone)]
-pub struct AiStepOutcome {
-    pub output: Value,
-    pub tokens_used: u64,
-}
-
-/// Pluggable AI driver used ONLY for explicit `AiStep` nodes and `SelfHealPolicy` proposals.
-#[async_trait]
-pub trait WorkflowAiDriver: Send + Sync {
-    async fn run_ai_step(
-        &self,
-        prompt: &str,
-        model: Option<&str>,
-        max_tokens: Option<u32>,
-    ) -> Result<AiStepOutcome, String>;
-
-    async fn run_ai_step_with_context(
-        &self,
-        prompt: &str,
-        model: Option<&str>,
-        max_tokens: Option<u32>,
-        _owner_bot_id: Option<&str>,
-        _workflow_id: &str,
-    ) -> Result<AiStepOutcome, String> {
-        self.run_ai_step(prompt, model, max_tokens).await
-    }
-
-    async fn propose_self_heal_patch(
-        &self,
-        workflow: &DurableWorkflow,
-        failed_node: &FlowNode,
-        error_summary: &str,
-    ) -> Result<SelfHealPatchProposal, String>;
-}
-
 /// Zero-token durable workflow orchestrator integrating `FabushiStateDb`, `ToolExecutor` (MCP),
-/// HTTP, cross-device `WorkflowBrowserBackend`, managed scripts, and optional AI self-healing.
+/// HTTP, cross-device `WorkflowBrowserBackend`, zero-token `WorkflowComputerBackend`, managed
+/// scripts, and optional AI reasoning/self-healing via late-bindable dynamic backend slots.
 #[derive(Clone)]
 pub struct DurableWorkflowEngine {
     pub(crate) store: WorkflowStateStore,
-    pub(crate) tool_executor: Option<Arc<dyn ToolExecutor>>,
-    pub(crate) http_client: Option<Arc<dyn WorkflowHttpClient>>,
-    pub(crate) browser_backend: Option<Arc<dyn WorkflowBrowserBackend>>,
-    secret_resolver: Option<Arc<dyn WorkflowSecretResolver>>,
-    ai_driver: Option<Arc<dyn WorkflowAiDriver>>,
+    pub(crate) backends: WorkflowBackendSlots,
     pub(crate) managed_scripts_root: Option<PathBuf>,
-    pub(crate) has_remote_daemon: bool,
 }
 
 impl DurableWorkflowEngine {
     pub fn new(db: Arc<FabushiStateDb>) -> Self {
         Self {
             store: WorkflowStateStore::new(db),
-            tool_executor: None,
-            http_client: None,
-            browser_backend: None,
-            secret_resolver: None,
-            ai_driver: None,
+            backends: WorkflowBackendSlots::new(),
             managed_scripts_root: None,
-            has_remote_daemon: false,
         }
     }
 
-    pub fn with_tool_executor(mut self, exec: Arc<dyn ToolExecutor>) -> Self {
-        self.tool_executor = Some(exec);
+    pub fn with_tool_executor(self, exec: Arc<dyn ToolExecutor>) -> Self {
+        self.backends.set_tool_executor(exec);
         self
     }
 
-    pub fn with_http_client(mut self, client: Arc<dyn WorkflowHttpClient>) -> Self {
-        self.http_client = Some(client);
+    pub fn with_http_client(self, client: Arc<dyn WorkflowHttpClient>) -> Self {
+        self.backends.set_http_client(client);
         self
     }
 
-    pub fn with_browser_backend(mut self, backend: Arc<dyn WorkflowBrowserBackend>) -> Self {
-        self.browser_backend = Some(backend);
+    pub fn with_browser_backend(self, backend: Arc<dyn WorkflowBrowserBackend>) -> Self {
+        self.backends.set_browser_backend(backend);
         self
     }
 
-    pub fn with_secret_resolver(mut self, resolver: Arc<dyn WorkflowSecretResolver>) -> Self {
-        self.secret_resolver = Some(resolver);
+    pub fn with_computer_backend(self, backend: Arc<dyn WorkflowComputerBackend>) -> Self {
+        self.backends.set_computer_backend(backend);
         self
     }
 
-    pub fn with_ai_driver(mut self, driver: Arc<dyn WorkflowAiDriver>) -> Self {
-        self.ai_driver = Some(driver);
+    pub fn with_secret_resolver(self, resolver: Arc<dyn WorkflowSecretResolver>) -> Self {
+        self.backends.set_secret_resolver(resolver);
+        self
+    }
+
+    pub fn with_ai_driver(self, driver: Arc<dyn WorkflowAiDriver>) -> Self {
+        self.backends.set_ai_driver(driver);
         self
     }
 
@@ -179,9 +98,65 @@ impl DurableWorkflowEngine {
         self
     }
 
-    pub fn with_remote_daemon_available(mut self, available: bool) -> Self {
-        self.has_remote_daemon = available;
+    pub fn with_remote_daemon_available(self, available: bool) -> Self {
+        self.backends.set_remote_daemon_available(available);
         self
+    }
+
+    pub fn set_tool_executor(&self, exec: Arc<dyn ToolExecutor>) {
+        self.backends.set_tool_executor(exec);
+    }
+
+    pub fn set_http_client(&self, client: Arc<dyn WorkflowHttpClient>) {
+        self.backends.set_http_client(client);
+    }
+
+    pub fn set_browser_backend(&self, backend: Arc<dyn WorkflowBrowserBackend>) {
+        self.backends.set_browser_backend(backend);
+    }
+
+    pub fn set_computer_backend(&self, backend: Arc<dyn WorkflowComputerBackend>) {
+        self.backends.set_computer_backend(backend);
+    }
+
+    pub fn set_secret_resolver(&self, resolver: Arc<dyn WorkflowSecretResolver>) {
+        self.backends.set_secret_resolver(resolver);
+    }
+
+    pub fn set_ai_driver(&self, driver: Arc<dyn WorkflowAiDriver>) {
+        self.backends.set_ai_driver(driver);
+    }
+
+    pub fn set_event_sink(&self, sink: Arc<dyn WorkflowEventSink>) {
+        self.backends.set_event_sink(sink);
+    }
+
+    pub fn set_remote_daemon_available(&self, available: bool) {
+        self.backends.set_remote_daemon_available(available);
+    }
+
+    pub fn has_tool_executor(&self) -> bool {
+        self.backends.has_tool_executor()
+    }
+
+    pub fn has_browser_backend(&self) -> bool {
+        self.backends.has_browser_backend()
+    }
+
+    pub fn has_computer_backend(&self) -> bool {
+        self.backends.has_computer_backend()
+    }
+
+    pub fn has_ai_driver(&self) -> bool {
+        self.backends.has_ai_driver()
+    }
+
+    pub fn has_event_sink(&self) -> bool {
+        self.backends.has_event_sink()
+    }
+
+    pub(crate) fn event_sink(&self) -> Option<Arc<dyn WorkflowEventSink>> {
+        self.backends.event_sink()
     }
 
     pub fn state_store(&self) -> &WorkflowStateStore {
@@ -204,18 +179,16 @@ impl DurableWorkflowEngine {
         self.run_with_options(
             workflow,
             WorkflowRunOptions {
-                dry_run: false,
-                trigger_source: "manual".to_string(),
                 inputs: trigger_payload,
                 surface,
-                strict_zero_token: false,
+                ..WorkflowRunOptions::default()
             },
         )
         .await
     }
 
     /// Starts a fresh durable workflow run with explicit [`WorkflowRunOptions`] (`dry_run`,
-    /// `trigger_source`, `strict_zero_token`, `inputs`, `surface`).
+    /// `trigger_source`, `strict_zero_token`, `owner_*`, `target_chat_id`, `inputs`, `surface`).
     pub async fn run_with_options(
         &self,
         workflow: &DurableWorkflow,
@@ -230,6 +203,9 @@ impl DurableWorkflowEngine {
             dry_run: opts.dry_run,
             trigger_source: opts.trigger_source,
             strict_zero_token: opts.strict_zero_token,
+            owner_bot_id: opts.owner_bot_id,
+            owner_user_id: opts.owner_user_id,
+            target_chat_id: opts.target_chat_id,
             next_node_index: 0,
             resume_browser_step_index: None,
             step_outputs: BTreeMap::new(),
@@ -334,8 +310,8 @@ impl DurableWorkflowEngine {
     ) -> Result<WorkflowRunReport, WorkflowEngineError> {
         let mut steps_executed = 0usize;
         let secret_fn = |key: &str| -> Option<String> {
-            self.secret_resolver
-                .as_ref()
+            self.backends
+                .secret_resolver()
                 .and_then(|r| r.get_secret(key))
         };
 
@@ -546,8 +522,9 @@ impl DurableWorkflowEngine {
                                 None,
                                 safe_err.clone(),
                             ));
+                            let ai_driver = self.backends.ai_driver();
                             maybe_attach_self_heal_proposal(
-                                self.ai_driver.as_deref(),
+                                ai_driver.as_deref(),
                                 workflow,
                                 node,
                                 &mut state,
@@ -680,8 +657,8 @@ impl DurableWorkflowEngine {
                     );
                 }
                 let ai = self
-                    .ai_driver
-                    .as_ref()
+                    .backends
+                    .ai_driver()
                     .ok_or_else(|| "no WorkflowAiDriver configured for AiStep".to_string())?;
                 let prompt = {
                     let empty_locals = BTreeMap::new();
@@ -697,10 +674,22 @@ impl DurableWorkflowEngine {
                     touched_secrets.extend(secrets);
                     prompt
                 };
-                let owner_bot_id = state.trigger_payload.get("owner_bot_id").and_then(Value::as_str);
-                let outcome = ai
-                    .run_ai_step_with_context(&prompt, model.as_deref(), *max_tokens, owner_bot_id, &workflow.workflow_id)
-                    .await?;
+                let req = AiStepRequest {
+                    prompt,
+                    model: model.clone(),
+                    max_tokens: *max_tokens,
+                    workflow_id: workflow.workflow_id.clone(),
+                    workflow_name: workflow.name.clone(),
+                    run_id: state.run_id.clone(),
+                    node_id: node.id.clone(),
+                    owner_bot_id: state.owner_bot_id.clone(),
+                    owner_user_id: state.owner_user_id.clone(),
+                    target_chat_id: state.target_chat_id,
+                    trigger_source: state.trigger_source.clone(),
+                    dry_run: state.dry_run,
+                    inputs: state.trigger_payload.clone(),
+                };
+                let outcome = ai.run_ai_step_with_request(&req).await?;
                 Ok(NodeOutcome::Completed {
                     output: outcome.output,
                     tokens_used: outcome.tokens_used,

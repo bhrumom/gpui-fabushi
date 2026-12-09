@@ -17,7 +17,11 @@
 
 pub mod backends;
 pub mod browser_bridge;
+mod builders;
+pub mod computer_bridge;
+pub mod distill;
 pub mod durable;
+pub mod dynamic_backends;
 pub mod expr;
 pub mod model;
 mod ops;
@@ -36,11 +40,22 @@ mod chaos_tests;
 mod tests;
 #[cfg(test)]
 mod tests_service;
+#[cfg(test)]
+mod tests_v234;
 
 pub use backends::{BotBrowserWorkflowBackend, SafeWorkflowHttpClient, VaultWorkflowSecretResolver};
 pub use browser_bridge::{
     BrowserRouteError, BrowserRunOutcome, BrowserRunRequest, ExecutionSurface,
     ResolvedBrowserRoute, WorkflowBrowserBackend, select_browser_route,
+};
+pub use computer_bridge::{
+    COMPUTER_SCRIPT_SCHEMA_VERSION, ComputerParameter, ComputerRunOutcome, ComputerRunRequest,
+    ComputerScriptApp, ComputerStep, ComputerWorkflowStatus, WorkflowComputerBackend,
+    resolve_computer_param_template,
+};
+pub use distill::{
+    DistillAutomationRequest, DistillSegment, DistilledWorkflowArtifact,
+    distill_computer_steps_to_app, distill_zero_token_workflow,
 };
 pub use durable::{WorkflowBootRecoveryReport, WorkflowStateStore};
 pub use expr::{
@@ -54,7 +69,7 @@ pub use model::{
     WorkflowRunOptions, WorkflowRunReport, WorkflowRunState, WorkflowRunStatus,
 };
 pub use runtime::{
-    AiStepOutcome, DurableWorkflowEngine, WorkflowAiDriver, WorkflowEngineError,
+    AiStepOutcome, AiStepRequest, DurableWorkflowEngine, WorkflowAiDriver, WorkflowEngineError,
     WorkflowHttpClient, WorkflowSecretResolver,
 };
 pub use scheduler_bridge::{
@@ -68,8 +83,8 @@ pub use script_store::{
 };
 pub use service::{
     CreateWorkflowInput, FabushiWorkflowService, QuickBrowserWorkflowRequest,
-    QuickScriptWorkflowRequest, UpdateWorkflowInput, WorkflowEventSink, WorkflowRuntimeEvent,
-    WorkflowServiceError,
+    QuickComputerWorkflowRequest, QuickScriptWorkflowRequest, UpdateWorkflowInput,
+    WorkflowEventSink, WorkflowRuntimeEvent, WorkflowServiceError, summarize_workflow_report,
 };
 pub use store::{WorkflowRecord, WorkflowRegistry};
 pub use validator::{

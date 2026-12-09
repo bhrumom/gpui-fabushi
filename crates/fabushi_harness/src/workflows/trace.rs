@@ -153,6 +153,7 @@ pub(crate) async fn maybe_attach_self_heal_proposal(
     touched_secrets: &[String],
 ) {
     if state.strict_zero_token
+        || state.dry_run
         || !workflow.self_heal.enabled
         || workflow.self_heal.max_attempts == 0
         || !node.kind.is_zero_token()

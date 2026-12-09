@@ -10,6 +10,7 @@ use crate::security::sandbox::{SandboxProfile, SupervisedChild, SupervisedComman
 use crate::workflows::browser_bridge::{
     BrowserRunOutcome, BrowserRunRequest, ExecutionSurface, select_browser_route,
 };
+use crate::workflows::computer_bridge::{ComputerRunRequest, ComputerWorkflowStatus};
 use crate::workflows::expr::{
     EvalContext, extract_path, navigate_json, redact_secrets_in_str, redact_secrets_in_value,
     resolve_template, resolve_value,
@@ -86,8 +87,8 @@ impl DurableWorkflowEngine {
                 output_key,
             } => {
                 let exec = self
-                    .tool_executor
-                    .as_ref()
+                    .backends
+                    .tool_executor()
                     .ok_or_else(|| format!("no ToolExecutor configured for `{tool_name}`"))?;
                 let resolved = {
                     let ctx = EvalContext {
@@ -117,8 +118,8 @@ impl DurableWorkflowEngine {
                 output_key,
             } => {
                 let client = self
-                    .http_client
-                    .as_ref()
+                    .backends
+                    .http_client()
                     .ok_or_else(|| "no WorkflowHttpClient configured for HttpFetch".to_string())?;
                 let (resolved_url, resolved_headers, resolved_body) = {
                     let ctx = EvalContext {
@@ -341,10 +342,10 @@ impl DurableWorkflowEngine {
                     *route,
                     surface,
                     *has_http_fallback,
-                    self.has_remote_daemon,
+                    self.backends.has_remote_daemon(),
                 )
                 .map_err(|e| e.to_string())?;
-                let backend = self.browser_backend.as_ref().ok_or_else(|| {
+                let backend = self.backends.browser_backend().ok_or_else(|| {
                     "no WorkflowBrowserBackend configured for BrowserScript".to_string()
                 })?;
 
@@ -418,6 +419,108 @@ impl DurableWorkflowEngine {
                         }
                         Ok(OpOutcome::PauseTakeover(req))
                     }
+                }
+            }
+            RunOp::ComputerScript {
+                app,
+                params,
+                auto_checkpoint_on_blocked,
+                output_key,
+            } => {
+                let backend = self.backends.computer_backend().ok_or_else(|| {
+                    "no WorkflowComputerBackend configured for ComputerScript".to_string()
+                })?;
+
+                let resolved_params = {
+                    let ctx = EvalContext {
+                        trigger: &state.trigger_payload,
+                        steps: &state.step_outputs,
+                        locals,
+                        kv: kv_live,
+                        item,
+                        secret_resolver: secret_fn,
+                    };
+                    let mut out_params = BTreeMap::new();
+                    for (k, v) in params {
+                        let (rv, s) = resolve_template(v, &ctx);
+                        touched_secrets.extend(s);
+                        out_params.insert(k.clone(), rv);
+                    }
+                    out_params
+                };
+
+                let rendered_app = app.render_with_params(&resolved_params);
+                let computer_node_id = rendered_app
+                    .computer_node_id
+                    .clone()
+                    .or_else(|| resolved_params.get("computer_node_id").cloned());
+                let screenshot_dir = self
+                    .managed_scripts_root
+                    .as_deref()
+                    .and_then(|root| ensure_workflow_screenshot_dir(root, &workflow.workflow_id).ok());
+
+                let req = ComputerRunRequest {
+                    run_id: state.run_id.clone(),
+                    workflow_id: workflow.workflow_id.clone(),
+                    node_id: node_id.to_string(),
+                    owner_bot_id: state.owner_bot_id.clone(),
+                    owner_user_id: state.owner_user_id.clone(),
+                    computer_node_id,
+                    surface,
+                    app: rendered_app,
+                    params: resolved_params,
+                    dry_run: state.dry_run,
+                    auto_checkpoint_on_blocked: *auto_checkpoint_on_blocked,
+                    start_step_index: state.resume_browser_step_index.unwrap_or(0),
+                    screenshot_dir,
+                };
+
+                let outcome = backend.run_computer_script(&req).await?;
+                if let Some(ref sp) = outcome.screenshot_path {
+                    telemetry.screenshot_path = Some(sp.clone());
+                }
+                match outcome.status {
+                    ComputerWorkflowStatus::Completed => {
+                        let val = json!({
+                            "status": "completed",
+                            "outputs": outcome.outputs,
+                            "step_traces": outcome.step_traces,
+                            "screenshot_path": outcome.screenshot_path,
+                            "dry_run": state.dry_run,
+                        });
+                        if let Some(key) = output_key {
+                            locals.insert(key.clone(), val.clone());
+                        }
+                        Ok(OpOutcome::Value(val))
+                    }
+                    ComputerWorkflowStatus::PausedCheckpoint => {
+                        let mut takeover = outcome.checkpoint.unwrap_or_else(|| TakeoverRequest {
+                            run_id: state.run_id.clone(),
+                            node_id: node_id.to_string(),
+                            reason: outcome.error.clone().unwrap_or_else(|| {
+                                "Computer automation paused: OS permission, screen lock, or kill-switch blocked execution".to_string()
+                            }),
+                            page_url: None,
+                            remote_stream_hint: None,
+                            checkpoint_kind: Some("computer_blocked".to_string()),
+                            screenshot_path: outcome.screenshot_path.clone(),
+                            step_index: Some(req.start_step_index),
+                        });
+                        if takeover.checkpoint_kind.is_none() {
+                            takeover.checkpoint_kind = Some("computer_blocked".to_string());
+                        }
+                        if let Some(ref sp) = takeover.screenshot_path {
+                            telemetry.screenshot_path = Some(sp.clone());
+                        }
+                        if *auto_checkpoint_on_blocked {
+                            Ok(OpOutcome::PauseTakeover(takeover))
+                        } else {
+                            Err(takeover.reason)
+                        }
+                    }
+                    ComputerWorkflowStatus::Failed => Err(outcome
+                        .error
+                        .unwrap_or_else(|| "computer workflow script failed".to_string())),
                 }
             }
             RunOp::Sleep { duration_ms } => Ok(OpOutcome::PauseSleep {

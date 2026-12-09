@@ -167,7 +167,14 @@ pub fn parse_cron_expression(expression: &str) -> Result<ParsedCronExpression, S
 /// Validates a [`ScheduleSpec`] (including cron syntax and IANA timezone).
 pub fn validate_schedule_spec(spec: &ScheduleSpec) -> Result<(), SchedulerError> {
     match spec {
-        ScheduleSpec::OnceAt { .. } => Ok(()),
+        ScheduleSpec::OnceAt { run_at_ms } => {
+            if *run_at_ms < 0 {
+                return Err(SchedulerError::InvalidSchedule(
+                    "OnceAt `run_at_ms` cannot be negative".to_string(),
+                ));
+            }
+            Ok(())
+        }
         ScheduleSpec::Interval { every_ms, .. } => {
             if *every_ms < MIN_INTERVAL_MS {
                 return Err(SchedulerError::InvalidSchedule(

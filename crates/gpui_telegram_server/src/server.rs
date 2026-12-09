@@ -1073,6 +1073,12 @@ impl AppState {
             &db,
             Arc::clone(&fabushi_bots),
         )?);
+        harness.set_workflow_event_sink(Arc::new(ServerWorkflowEventSink {
+            db: Arc::downgrade(&db),
+            pipeline: Arc::downgrade(&message_pipeline),
+            gateway_hub: Arc::downgrade(&gateway_hub),
+            fabushi_bots: Arc::downgrade(&fabushi_bots),
+        }));
         if tokio::runtime::Handle::try_current().is_ok() {
             if let Err(err) = harness.start_workflow_scheduler() {
                 tracing::warn!(
@@ -6635,6 +6641,320 @@ fn deliver_proactive_message_raw(
             None,
             gpui_telegram_proto::ws::WsServerFrame::PtsPush(pts_update),
         );
+    }
+}
+
+/// Server-side [`fabushi_harness::WorkflowEventSink`] delivering completed, failed, or
+/// human-checkpoint workflow notifications proactively into authorized target chats.
+struct ServerWorkflowEventSink {
+    db: std::sync::Weak<crate::db::ServerDatabase>,
+    pipeline: std::sync::Weak<crate::messaging::pipeline::MessagePipeline>,
+    gateway_hub: std::sync::Weak<GatewayHub>,
+    fabushi_bots: std::sync::Weak<gpui_telegram_agent::fabushi_bot::FabushiBotHost>,
+}
+
+fn parse_strict_owner_user_id(raw: &str) -> Option<UserId> {
+    let trimmed = raw.trim();
+    let digits = trimmed.strip_prefix("user_").unwrap_or(trimmed);
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|id| *id > 0).map(UserId)
+}
+
+fn parse_user_core_scope_owner(raw: &str) -> Option<UserId> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("user_")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let after = &rest[digits.len()..];
+    if after.is_empty() || after.starts_with('_') || after.starts_with(':') {
+        digits.parse::<u64>().ok().filter(|id| *id > 0).map(UserId)
+    } else {
+        None
+    }
+}
+
+/// Fail-closed multi-tenant authorization check before proactive workflow delivery into `chat_id`.
+///
+/// Guarantees that:
+/// - Unowned workflows NEVER deliver messages into any chat.
+/// - Owner users must still be active chat members (or server admins) at delivery time.
+/// - Bound private bots must be owned by the workflow owner, official, or active chat members.
+fn authorize_workflow_chat_delivery(
+    db: &crate::db::ServerDatabase,
+    fabushi_bots: &gpui_telegram_agent::fabushi_bot::FabushiBotHost,
+    owner_user_id: Option<&str>,
+    owner_bot_id: Option<&str>,
+    chat_id: ChatId,
+) -> Result<Option<String>, &'static str> {
+    let chat = db
+        .get_chat(chat_id)
+        .ok()
+        .flatten()
+        .ok_or("target_chat_not_found")?;
+
+    let mut resolved_owner_user = match owner_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_strict_owner_user_id(raw).ok_or("invalid_owner_user_id")?),
+        None => None,
+    };
+
+    let resolved_owner_bot: Option<u64> =
+        match owner_bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw) => {
+                if let Some(scope_uid) = parse_user_core_scope_owner(raw) {
+                    if let Some(existing_uid) = resolved_owner_user {
+                        if existing_uid != scope_uid {
+                            return Err("owner_user_scope_mismatch");
+                        }
+                    } else {
+                        resolved_owner_user = Some(scope_uid);
+                    }
+                    None
+                } else if let Some(bid) = crate::routes::hermes::parse_bot_id_str_u64(raw) {
+                    Some(bid)
+                } else {
+                    let base = raw.split(':').next().unwrap_or(raw);
+                    if let Some(pos) = raw.find(":user_") {
+                        let scope_uid = parse_user_core_scope_owner(&raw[pos + 1..])
+                            .ok_or("invalid_owner_scope")?;
+                        if let Some(existing_uid) = resolved_owner_user {
+                            if existing_uid != scope_uid {
+                                return Err("owner_user_scope_mismatch");
+                            }
+                        } else {
+                            resolved_owner_user = Some(scope_uid);
+                        }
+                    }
+                    if let Some(bid) = crate::routes::hermes::parse_bot_id_str_u64(base) {
+                        Some(bid)
+                    } else if let Some(inst) = fabushi_bots.get_by_agent_id_or_username(base) {
+                        let bid = u64::try_from(inst.bot_user_id)
+                            .ok()
+                            .filter(|id| *id > 0)
+                            .ok_or("invalid_owner_bot_id")?;
+                        Some(bid)
+                    } else {
+                        return Err("unrecognized_owner_bot_id");
+                    }
+                }
+            }
+        };
+
+    let is_active_member = |uid: UserId| -> bool {
+        chat.creator_id == uid
+            || db
+                .get_chat_member(chat_id, uid)
+                .ok()
+                .flatten()
+                .is_some_and(|m| !crate::db::ServerDatabase::is_inactive_member_role(&m.role))
+    };
+
+    match (resolved_owner_user, resolved_owner_bot) {
+        (None, None) => Err("missing_workflow_owner"),
+        (Some(uid), bot_opt) => {
+            let is_admin = db
+                .get_user(uid)
+                .ok()
+                .flatten()
+                .is_some_and(|u| u.is_support);
+            if !is_admin && !is_active_member(uid) {
+                return Err("owner_user_not_active_chat_member");
+            }
+            if let Some(bid) = bot_opt {
+                let owns_bot = fabushi_bots
+                    .get_by_user_id(bid as i64)
+                    .is_some_and(|i| i.settings().owner_user_id == uid.0 as i64)
+                    || db
+                        .get_bot_by_user_id(bid as i64)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|b| b.owner_user_id == uid.0 as i64);
+                let official = bid == 777_000
+                    || bid == crate::db::miniapp_store::BOTFATHER_USER_ID
+                    || db
+                        .get_bot_by_user_id(bid as i64)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|b| b.is_official);
+                let bot_in_chat = is_active_member(UserId(bid));
+                if !is_admin && !owns_bot && !official && !bot_in_chat {
+                    return Err("owner_bot_unauthorized_for_chat");
+                }
+                return Ok(Some(bid.to_string()));
+            }
+            Ok(None)
+        }
+        (None, Some(bid)) => {
+            if !is_active_member(UserId(bid)) {
+                return Err("owner_bot_not_active_chat_member");
+            }
+            Ok(Some(bid.to_string()))
+        }
+    }
+}
+
+impl fabushi_harness::WorkflowEventSink for ServerWorkflowEventSink {
+    fn on_event(&self, event: fabushi_harness::WorkflowRuntimeEvent) {
+        let (workflow_id, owner_user_id, owner_bot_id, target_chat_id, deliver_to_chat, text) =
+            match event {
+                fabushi_harness::WorkflowRuntimeEvent::RunCompleted {
+                    workflow_id,
+                    workflow_name,
+                    owner_bot_id,
+                    owner_user_id,
+                    target_chat_id,
+                    deliver_to_chat,
+                    trigger_source,
+                    output_summary,
+                    report,
+                } => {
+                    if report.dry_run || !deliver_to_chat {
+                        return;
+                    }
+                    let summary = if !output_summary.trim().is_empty() {
+                        output_summary.trim().to_string()
+                    } else {
+                        fabushi_harness::summarize_workflow_report(&report)
+                    };
+                    let token_label = if report.llm_tokens_used == 0 {
+                        "0 Token".to_string()
+                    } else {
+                        format!("{} tokens", report.llm_tokens_used)
+                    };
+                    let msg = format!(
+                        "【Fabushi 工作流已完成】{workflow_name}\n{summary}\n（触发：{trigger_source} · {token_label} · {}ms）",
+                        report.duration_ms
+                    );
+                    (
+                        workflow_id,
+                        owner_user_id,
+                        owner_bot_id,
+                        target_chat_id,
+                        deliver_to_chat,
+                        msg,
+                    )
+                }
+                fabushi_harness::WorkflowRuntimeEvent::RunFailed {
+                    workflow_id,
+                    workflow_name,
+                    owner_bot_id,
+                    owner_user_id,
+                    target_chat_id,
+                    deliver_to_chat,
+                    trigger_source,
+                    output_summary,
+                    report,
+                } => {
+                    if report.dry_run || !deliver_to_chat {
+                        return;
+                    }
+                    let err_detail = report
+                        .error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let s = output_summary.trim();
+                            (!s.is_empty()).then_some(s)
+                        })
+                        .unwrap_or("Workflow execution failed");
+                    let msg = format!(
+                        "【Fabushi 工作流执行失败】{workflow_name}\n错误：{err_detail}\n（触发：{trigger_source} · run_id={}）",
+                        report.run_id
+                    );
+                    (
+                        workflow_id,
+                        owner_user_id,
+                        owner_bot_id,
+                        target_chat_id,
+                        deliver_to_chat,
+                        msg,
+                    )
+                }
+                fabushi_harness::WorkflowRuntimeEvent::CheckpointRequired {
+                    workflow_id,
+                    workflow_name,
+                    owner_bot_id,
+                    owner_user_id,
+                    target_chat_id,
+                    deliver_to_chat,
+                    trigger_source,
+                    output_summary: _,
+                    run_id,
+                    status,
+                    reason,
+                    page_url,
+                    screenshot_path: _,
+                } => {
+                    if !deliver_to_chat {
+                        return;
+                    }
+                    let mut msg = format!(
+                        "【Fabushi 工作流等待人工介入】{workflow_name}\n状态：{}\n原因：{reason}\n触发：{trigger_source} · run_id={run_id}",
+                        status.as_str()
+                    );
+                    if let Some(url) = page_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        msg.push_str(&format!("\n页面：{url}"));
+                    }
+                    (
+                        workflow_id,
+                        owner_user_id,
+                        owner_bot_id,
+                        target_chat_id,
+                        deliver_to_chat,
+                        msg,
+                    )
+                }
+            };
+
+        if !deliver_to_chat {
+            return;
+        }
+        let Some(cid) = target_chat_id else {
+            return;
+        };
+        let (Some(db), Some(pipeline), Some(gateway_hub), Some(fabushi_bots)) = (
+            self.db.upgrade(),
+            self.pipeline.upgrade(),
+            self.gateway_hub.upgrade(),
+            self.fabushi_bots.upgrade(),
+        ) else {
+            return;
+        };
+
+        match authorize_workflow_chat_delivery(
+            &db,
+            &fabushi_bots,
+            owner_user_id.as_deref(),
+            owner_bot_id.as_deref(),
+            ChatId(cid),
+        ) {
+            Ok(bot_hint) => {
+                deliver_proactive_message_raw(
+                    &db,
+                    &pipeline,
+                    &gateway_hub,
+                    ChatId(cid),
+                    bot_hint.as_deref(),
+                    &text,
+                );
+            }
+            Err(denial_reason) => {
+                tracing::warn!(
+                    workflow_id = %workflow_id,
+                    target_chat_id = cid,
+                    owner_user_id = ?owner_user_id,
+                    owner_bot_id = ?owner_bot_id,
+                    reason = denial_reason,
+                    "Blocked proactive workflow chat delivery (fail-closed multi-tenant check)"
+                );
+            }
+        }
     }
 }
 

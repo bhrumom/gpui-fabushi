@@ -22,10 +22,11 @@ use crate::scheduler::{
 use crate::storage::{FabushiStateDb, StorageError};
 use crate::workflows::backends::SafeWorkflowHttpClient;
 use crate::workflows::browser_bridge::{ExecutionSurface, WorkflowBrowserBackend};
+use crate::workflows::computer_bridge::WorkflowComputerBackend;
 use crate::workflows::durable::WorkflowBootRecoveryReport;
 use crate::workflows::model::{
-    DurableWorkflow, ResumeDecision, WorkflowExecutionMode, WorkflowRunOptions, WorkflowRunReport,
-    WorkflowRunState, WorkflowRunStatus,
+    DurableWorkflow, FlowNodeKind, ResumeDecision, RunOp, WorkflowExecutionMode,
+    WorkflowRunOptions, WorkflowRunReport, WorkflowRunState, WorkflowRunStatus,
 };
 use crate::workflows::runtime::{
     DurableWorkflowEngine, WorkflowAiDriver, WorkflowHttpClient, WorkflowSecretResolver,
@@ -33,11 +34,12 @@ use crate::workflows::runtime::{
 use crate::workflows::scheduler_bridge::{RegistryWorkflowJobPayload, WorkflowSchedulerAdapter};
 use crate::workflows::script_store::cleanup_workflow_dir;
 pub use crate::workflows::service_types::{
-    CreateWorkflowInput, QuickBrowserWorkflowRequest, QuickScriptWorkflowRequest,
-    UpdateWorkflowInput, WorkflowEventSink, WorkflowRuntimeEvent, WorkflowServiceError,
+    CreateWorkflowInput, QuickBrowserWorkflowRequest, QuickComputerWorkflowRequest,
+    QuickScriptWorkflowRequest, UpdateWorkflowInput, WorkflowEventSink, WorkflowRuntimeEvent,
+    WorkflowServiceError, summarize_workflow_report,
 };
 use crate::workflows::service_types::{
-    emit_report_event, materialize_workflow_scripts, scheduler_job_id,
+    WorkflowEventMeta, emit_report_event, materialize_workflow_scripts, scheduler_job_id,
 };
 use crate::workflows::store::{WorkflowRecord, WorkflowRegistry};
 use crate::workflows::validator::{ValidationReport, validate_workflow};
@@ -50,7 +52,6 @@ pub struct FabushiWorkflowService {
     scheduler: Arc<FabushiScheduler>,
     workflows_root: PathBuf,
     default_surface: ExecutionSurface,
-    event_sink: Option<Arc<dyn WorkflowEventSink>>,
 }
 
 impl FabushiWorkflowService {
@@ -76,7 +77,6 @@ impl FabushiWorkflowService {
             scheduler,
             workflows_root: root,
             default_surface: ExecutionSurface::Desktop,
-            event_sink: None,
         };
         svc.sync_scheduler_executor();
         svc
@@ -87,61 +87,112 @@ impl FabushiWorkflowService {
         self
     }
 
-    pub fn with_browser_backend(mut self, backend: Arc<dyn WorkflowBrowserBackend>) -> Self {
-        self.rebuild_engine(|e| e.with_browser_backend(backend));
+    pub fn with_browser_backend(self, backend: Arc<dyn WorkflowBrowserBackend>) -> Self {
+        self.set_browser_backend(backend);
         self
     }
 
-    pub fn with_tool_executor(mut self, exec: Arc<dyn ToolExecutor>) -> Self {
-        self.rebuild_engine(|e| e.with_tool_executor(exec));
+    pub fn with_computer_backend(self, backend: Arc<dyn WorkflowComputerBackend>) -> Self {
+        self.set_computer_backend(backend);
         self
     }
 
-    pub fn with_http_client(mut self, client: Arc<dyn WorkflowHttpClient>) -> Self {
-        self.rebuild_engine(|e| e.with_http_client(client));
+    pub fn with_tool_executor(self, exec: Arc<dyn ToolExecutor>) -> Self {
+        self.set_tool_executor(exec);
         self
     }
 
-    pub fn with_secret_resolver(mut self, resolver: Arc<dyn WorkflowSecretResolver>) -> Self {
-        self.rebuild_engine(|e| e.with_secret_resolver(resolver));
+    pub fn with_http_client(self, client: Arc<dyn WorkflowHttpClient>) -> Self {
+        self.set_http_client(client);
         self
     }
 
-    pub fn with_ai_driver(mut self, driver: Arc<dyn WorkflowAiDriver>) -> Self {
-        self.rebuild_engine(|e| e.with_ai_driver(driver));
+    pub fn with_secret_resolver(self, resolver: Arc<dyn WorkflowSecretResolver>) -> Self {
+        self.set_secret_resolver(resolver);
         self
     }
 
-    pub fn with_remote_daemon_available(mut self, available: bool) -> Self {
-        self.rebuild_engine(|e| e.with_remote_daemon_available(available));
+    pub fn with_ai_driver(self, driver: Arc<dyn WorkflowAiDriver>) -> Self {
+        self.set_ai_driver(driver);
         self
     }
 
-    pub fn with_event_sink(mut self, sink: Arc<dyn WorkflowEventSink>) -> Self {
-        self.event_sink = Some(sink);
-        self.sync_scheduler_executor();
+    pub fn with_remote_daemon_available(self, available: bool) -> Self {
+        self.set_remote_daemon_available(available);
         self
     }
 
-    /// Clones the current [`DurableWorkflowEngine`] configuration, applies `update`, and re-wires
-    /// the scheduler adapter without ever losing previously registered backends.
-    fn rebuild_engine<F>(&mut self, update: F)
-    where
-        F: FnOnce(DurableWorkflowEngine) -> DurableWorkflowEngine,
-    {
-        let next = update((*self.engine).clone());
-        self.engine = Arc::new(next);
-        self.sync_scheduler_executor();
+    pub fn with_event_sink(self, sink: Arc<dyn WorkflowEventSink>) -> Self {
+        self.set_event_sink(sink);
+        self
+    }
+
+    /// Late-binds or replaces the live [`WorkflowAiDriver`] post-init without restarting the scheduler.
+    pub fn set_ai_driver(&self, driver: Arc<dyn WorkflowAiDriver>) {
+        self.engine.set_ai_driver(driver);
+    }
+
+    /// Late-binds or replaces the live [`WorkflowComputerBackend`] post-init without restarting the scheduler.
+    pub fn set_computer_backend(&self, backend: Arc<dyn WorkflowComputerBackend>) {
+        self.engine.set_computer_backend(backend);
+    }
+
+    /// Late-binds or replaces the live [`ToolExecutor`] post-init without restarting the scheduler.
+    pub fn set_tool_executor(&self, exec: Arc<dyn ToolExecutor>) {
+        self.engine.set_tool_executor(exec);
+    }
+
+    /// Late-binds or replaces the live [`WorkflowBrowserBackend`] post-init without restarting the scheduler.
+    pub fn set_browser_backend(&self, backend: Arc<dyn WorkflowBrowserBackend>) {
+        self.engine.set_browser_backend(backend);
+    }
+
+    /// Late-binds or replaces the live [`WorkflowHttpClient`] post-init without restarting the scheduler.
+    pub fn set_http_client(&self, client: Arc<dyn WorkflowHttpClient>) {
+        self.engine.set_http_client(client);
+    }
+
+    /// Late-binds or replaces the live [`WorkflowSecretResolver`] post-init without restarting the scheduler.
+    pub fn set_secret_resolver(&self, resolver: Arc<dyn WorkflowSecretResolver>) {
+        self.engine.set_secret_resolver(resolver);
+    }
+
+    /// Updates whether a paired remote daemon is available for `RemoteDesktop` routing.
+    pub fn set_remote_daemon_available(&self, available: bool) {
+        self.engine.set_remote_daemon_available(available);
+    }
+
+    /// Late-binds or replaces the live [`WorkflowEventSink`] post-init without restarting the scheduler.
+    pub fn set_event_sink(&self, sink: Arc<dyn WorkflowEventSink>) {
+        self.engine.set_event_sink(sink);
+    }
+
+    pub fn has_ai_driver(&self) -> bool {
+        self.engine.has_ai_driver()
+    }
+
+    pub fn has_computer_backend(&self) -> bool {
+        self.engine.has_computer_backend()
+    }
+
+    pub fn has_tool_executor(&self) -> bool {
+        self.engine.has_tool_executor()
+    }
+
+    pub fn has_browser_backend(&self) -> bool {
+        self.engine.has_browser_backend()
+    }
+
+    pub fn has_event_sink(&self) -> bool {
+        self.engine.has_event_sink()
     }
 
     fn build_adapter(&self) -> Arc<WorkflowSchedulerAdapter> {
-        let mut adapter = WorkflowSchedulerAdapter::new(Arc::clone(&self.engine))
-            .with_registry(Arc::clone(&self.registry))
-            .with_scheduler(Arc::downgrade(&self.scheduler));
-        if let Some(ref sink) = self.event_sink {
-            adapter = adapter.with_event_sink(Arc::clone(sink));
-        }
-        Arc::new(adapter)
+        Arc::new(
+            WorkflowSchedulerAdapter::new(Arc::clone(&self.engine))
+                .with_registry(Arc::clone(&self.registry))
+                .with_scheduler(Arc::downgrade(&self.scheduler)),
+        )
     }
 
     fn sync_scheduler_executor(&self) {
@@ -212,6 +263,8 @@ impl FabushiWorkflowService {
             description: input.workflow.description.clone(),
             owner_bot_id: input.owner_bot_id,
             owner_user_id: input.owner_user_id,
+            target_chat_id: input.target_chat_id,
+            deliver_to_chat: input.deliver_to_chat,
             mode: input.mode,
             workflow: input.workflow,
             schedule: input.schedule,
@@ -277,6 +330,8 @@ impl FabushiWorkflowService {
         self.create_workflow(CreateWorkflowInput {
             owner_bot_id: req.owner_bot_id,
             owner_user_id: req.owner_user_id,
+            target_chat_id: req.target_chat_id,
+            deliver_to_chat: req.deliver_to_chat,
             mode: WorkflowExecutionMode::ZeroTokenScript,
             workflow: wf,
             schedule: req.schedule,
@@ -313,6 +368,56 @@ impl FabushiWorkflowService {
         self.create_workflow(CreateWorkflowInput {
             owner_bot_id: req.owner_bot_id,
             owner_user_id: req.owner_user_id,
+            target_chat_id: req.target_chat_id,
+            deliver_to_chat: req.deliver_to_chat,
+            mode: WorkflowExecutionMode::ZeroTokenWorkflow,
+            workflow: wf,
+            schedule: req.schedule,
+            misfire_policy: req.misfire_policy,
+            enabled: req.enabled,
+        })
+    }
+
+    /// Ergonomic 1-call creator for a zero-token desktop/software (`ComputerScript`) workflow.
+    pub fn create_computer_script_workflow(
+        &self,
+        req: QuickComputerWorkflowRequest,
+    ) -> Result<WorkflowRecord, WorkflowServiceError> {
+        let workflow_id = req
+            .workflow_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("wf_{}", Uuid::new_v4().simple()));
+        let trigger_src = if req.schedule.is_some() {
+            "schedule"
+        } else {
+            "manual"
+        };
+        let mut wf = DurableWorkflow::computer_script(
+            workflow_id,
+            req.name,
+            trigger_src,
+            req.app,
+            req.params,
+        );
+        if let Some(node) = wf.nodes.get_mut(1) {
+            if let FlowNodeKind::Run { ops, .. } = &mut node.kind {
+                if let Some(RunOp::ComputerScript {
+                    auto_checkpoint_on_blocked,
+                    ..
+                }) = ops.first_mut()
+                {
+                    *auto_checkpoint_on_blocked = req.auto_checkpoint_on_blocked;
+                }
+            }
+        }
+        if !req.description.trim().is_empty() {
+            wf.description = req.description;
+        }
+        self.create_workflow(CreateWorkflowInput {
+            owner_bot_id: req.owner_bot_id,
+            owner_user_id: req.owner_user_id,
+            target_chat_id: req.target_chat_id,
+            deliver_to_chat: req.deliver_to_chat,
             mode: WorkflowExecutionMode::ZeroTokenWorkflow,
             workflow: wf,
             schedule: req.schedule,
@@ -359,6 +464,12 @@ impl FabushiWorkflowService {
         }
         if let Some(enabled) = patch.enabled {
             record.enabled = enabled;
+        }
+        if let Some(chat_opt) = patch.target_chat_id {
+            record.target_chat_id = chat_opt;
+        }
+        if let Some(deliver) = patch.deliver_to_chat {
+            record.deliver_to_chat = deliver;
         }
 
         validate_workflow(&record.workflow, record.mode, record.schedule.as_ref())
@@ -461,8 +572,7 @@ impl FabushiWorkflowService {
             record.owner_bot_id.as_deref(),
             effective_inputs.as_object_mut(),
         ) {
-            obj.entry("owner_bot_id".to_string())
-                .or_insert_with(|| Value::String(bot_id.to_string()));
+            obj.insert("owner_bot_id".to_string(), Value::String(bot_id.to_string()));
         }
 
         let mut report = self
@@ -475,6 +585,9 @@ impl FabushiWorkflowService {
                     inputs: effective_inputs,
                     surface: self.default_surface,
                     strict_zero_token: record.mode.is_strictly_zero_token(),
+                    owner_bot_id: record.owner_bot_id.clone(),
+                    owner_user_id: record.owner_user_id.clone(),
+                    target_chat_id: record.target_chat_id,
                 },
             )
             .await?;
@@ -521,8 +634,8 @@ impl FabushiWorkflowService {
     }
 
     /// Performs startup boot recovery (marking interrupted `Running` runs as `InterruptedRecovered`,
-    /// re-arming `PausedForSleep` timers, and syncing all enabled scheduled workflows) and starts
-    /// the reactive `FabushiScheduler` background loop.
+    /// re-arming `PausedForSleep` timers, and syncing all enabled scheduled workflows without ever
+    /// re-firing already-completed `OnceAt` timers) and starts the reactive `FabushiScheduler`.
     pub fn start_scheduler_background(
         &self,
     ) -> Result<WorkflowBootRecoveryReport, WorkflowServiceError> {
@@ -530,7 +643,7 @@ impl FabushiWorkflowService {
 
         for record in self.registry.list(None, None, false)? {
             if record.schedule.is_some() {
-                if let Err(err) = self.sync_schedule_for_record(&record) {
+                if let Err(err) = self.sync_schedule_on_boot(&record) {
                     tracing::warn!(
                         workflow_id = %record.workflow_id,
                         error = %err,
@@ -574,15 +687,53 @@ impl FabushiWorkflowService {
             .get_job(&scheduler_job_id(&record.workflow_id))?
             .and_then(|j| j.next_run_at_ms);
 
-        if let Some(ref sink) = self.event_sink {
-            emit_report_event(
-                sink.as_ref(),
-                &record.name,
-                record.owner_bot_id.as_deref(),
-                report,
-            );
+        if let Some(sink) = self.engine.event_sink() {
+            let meta = WorkflowEventMeta::from_record(record);
+            emit_report_event(sink.as_ref(), &meta, report);
         }
         Ok(())
+    }
+
+    /// Startup schedule synchronization that preserves pending overdue deadlines (for misfire
+    /// catch-up) and strictly prevents completed `OnceAt` timers from ever re-firing on restart.
+    fn sync_schedule_on_boot(&self, record: &WorkflowRecord) -> Result<(), WorkflowServiceError> {
+        let Some(ref spec) = record.schedule else {
+            return Ok(());
+        };
+        let job_id = scheduler_job_id(&record.workflow_id);
+        let existing = self.scheduler.get_job(&job_id)?;
+
+        if let ScheduleSpec::OnceAt { run_at_ms } = spec {
+            let already_finished = self
+                .scheduler
+                .store()
+                .latest_finished_scheduled_run_ms(&job_id)?
+                .is_some_and(|ran_ms| ran_ms >= *run_at_ms);
+            let already_disarmed = existing
+                .as_ref()
+                .is_some_and(|j| !j.enabled && j.next_run_at_ms.is_none());
+            if already_finished || already_disarmed {
+                if record.enabled {
+                    let _ = self.registry.set_enabled(&record.workflow_id, false);
+                }
+                if existing.as_ref().is_some_and(|j| j.enabled) {
+                    let _ = self.scheduler.pause_job(&job_id)?;
+                }
+                return Ok(());
+            }
+        }
+
+        if let Some(job) = existing {
+            let matches_cfg = job.schedule == *spec
+                && job.misfire_policy == record.misfire_policy
+                && job.enabled == record.enabled
+                && (!record.enabled || job.next_run_at_ms.is_some());
+            if matches_cfg {
+                return Ok(());
+            }
+        }
+
+        self.sync_schedule_for_record(record)
     }
 
     fn sync_schedule_for_record(

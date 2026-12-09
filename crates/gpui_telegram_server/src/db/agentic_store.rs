@@ -520,7 +520,14 @@ impl AgenticStateBackend for ServerDatabase {
                 }
                 "create" => {
                     if let Some(ref svc) = wf_svc {
-                        if crate::routes::fabushi_workflows::payload_is_workflow_backed(args) {
+                        let has_prompt = args
+                            .get("prompt")
+                            .or_else(|| args.get("prompt_template"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if crate::routes::fabushi_workflows::payload_is_workflow_backed(args)
+                            || (svc.has_ai_driver() && has_prompt)
+                        {
                             let owner_user = extract_owner_user_from_scope(scope_key);
                             let rec = crate::routes::fabushi_workflows::create_workflow_from_json(
                                 svc,
@@ -973,6 +980,38 @@ impl AgenticStateBackend for ServerDatabase {
                             Ok(json!({ "id": id, "enabled": enabled != 0 }))
                         })
                         .map_err(|e| e.to_string())
+                }
+                "update" => {
+                    let id = args
+                        .get("id")
+                        .or_else(|| args.get("workflow_id"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "Missing required 'id'".to_string())?;
+                    if let Some(ref svc) = wf_svc {
+                        if let Some(rec) = svc.get_workflow(id).map_err(|e| e.to_string())? {
+                            if !workflow_matches_scope(&rec, scope_key) {
+                                return Err(format!(
+                                    "Forbidden: workflow '{id}' does not belong to scope '{scope_key}'"
+                                ));
+                            }
+                            let patch =
+                                crate::routes::fabushi_workflows::build_update_input_from_json(args)
+                                    .map_err(|e| e.to_string())?;
+                            let updated = svc
+                                .update_workflow(id, patch)
+                                .map_err(|e| e.to_string())?;
+                            let mut dto =
+                                crate::routes::fabushi_workflows::workflow_record_to_cron_dto(
+                                    svc, &updated,
+                                );
+                            if let Some(obj) = dto.as_object_mut() {
+                                let next_ms = obj.get("next_run_ms").cloned().unwrap_or(Value::Null);
+                                obj.insert("next_run_at".to_string(), next_ms);
+                            }
+                            return Ok(dto);
+                        }
+                    }
+                    Err(format!("Workflow/cron job '{id}' not found"))
                 }
                 "delete" => {
                     let id = args
@@ -1543,6 +1582,12 @@ fn workflow_matches_scope(rec: &fabushi_harness::WorkflowRecord, scope_key: &str
     if scope_key == "host" || scope_key.trim().is_empty() {
         return true;
     }
+    let caller_uid = extract_owner_user_from_scope(scope_key);
+    if let (Some(caller), Some(rec_uid)) = (&caller_uid, &rec.owner_user_id) {
+        if caller != rec_uid {
+            return false;
+        }
+    }
     if rec.owner_bot_id.as_deref() == Some(scope_key) {
         return true;
     }
@@ -1551,7 +1596,7 @@ fn workflow_matches_scope(rec: &fabushi_harness::WorkflowRecord, scope_key: &str
             return true;
         }
     }
-    if let Some(uid) = extract_owner_user_from_scope(scope_key) {
+    if let Some(uid) = caller_uid {
         if rec.owner_user_id.as_deref() == Some(uid.as_str()) {
             return true;
         }
@@ -1562,7 +1607,81 @@ fn workflow_matches_scope(rec: &fabushi_harness::WorkflowRecord, scope_key: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
     use std::sync::Arc;
+
+    struct TestAgenticAiDriver;
+
+    #[async_trait]
+    impl fabushi_harness::WorkflowAiDriver for TestAgenticAiDriver {
+        async fn run_ai_step(
+            &self,
+            prompt: &str,
+            _model: Option<&str>,
+            _max_tokens: Option<u32>,
+        ) -> std::result::Result<fabushi_harness::AiStepOutcome, String> {
+            Ok(fabushi_harness::AiStepOutcome {
+                output: json!({ "response_text": format!("AI_OK:{prompt}") }),
+                tokens_used: 37,
+            })
+        }
+
+        async fn run_ai_step_with_request(
+            &self,
+            req: &fabushi_harness::AiStepRequest,
+        ) -> std::result::Result<fabushi_harness::AiStepOutcome, String> {
+            if req.dry_run {
+                return Ok(fabushi_harness::AiStepOutcome {
+                    output: json!({
+                        "dry_run": true,
+                        "response_text": format!("AI_DRY_OK:{}", req.prompt),
+                    }),
+                    tokens_used: 0,
+                });
+            }
+            Ok(fabushi_harness::AiStepOutcome {
+                output: json!({
+                    "response_text": format!(
+                        "AI_LIVE_OK:{}:user={:?}:chat={:?}",
+                        req.prompt, req.owner_user_id, req.target_chat_id
+                    )
+                }),
+                tokens_used: 42,
+            })
+        }
+
+        async fn propose_self_heal_patch(
+            &self,
+            _workflow: &fabushi_harness::DurableWorkflow,
+            _failed_node: &fabushi_harness::FlowNode,
+            _error_summary: &str,
+        ) -> std::result::Result<fabushi_harness::SelfHealPatchProposal, String> {
+            Err("not used in test".to_string())
+        }
+    }
+
+    struct TestAgenticComputerBackend;
+
+    #[async_trait]
+    impl fabushi_harness::WorkflowComputerBackend for TestAgenticComputerBackend {
+        async fn run_computer_script(
+            &self,
+            req: &fabushi_harness::ComputerRunRequest,
+        ) -> std::result::Result<fabushi_harness::ComputerRunOutcome, String> {
+            Ok(fabushi_harness::ComputerRunOutcome::completed(
+                json!({
+                    "summary": format!(
+                        "COMPUTER_0_TOKEN_OK:app={}:steps={}:dry={}",
+                        req.app.name,
+                        req.app.steps.len(),
+                        req.dry_run
+                    )
+                }),
+                vec![json!({ "step": 0, "ok": true })],
+                None,
+            ))
+        }
+    }
 
     #[tokio::test]
     async fn agentic_store_cron_op_run_now_fails_closed_without_fake_stub() {
@@ -1679,6 +1798,139 @@ mod tests {
             .await
             .expect("history");
         assert_eq!(hist["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn agentic_store_cron_op_supports_computer_script_ai_prompt_delay_secs_and_tenant_isolation() {
+        let td = tempfile::Builder::new()
+            .prefix("agentic_wf_v234_")
+            .tempdir()
+            .expect("tempdir");
+        let state_db = Arc::new(
+            fabushi_harness::FabushiStateDb::open(&td.path().join("fabushi_state.db"))
+                .expect("state db"),
+        );
+        let wf_svc = Arc::new(fabushi_harness::FabushiWorkflowService::new(
+            state_db,
+            td.path().join("workflows"),
+        ));
+        wf_svc.set_ai_driver(Arc::new(TestAgenticAiDriver));
+        wf_svc.set_computer_backend(Arc::new(TestAgenticComputerBackend));
+
+        let db = ServerDatabase::open_in_memory().expect("in-memory ServerDatabase");
+        db.set_workflow_service(Arc::clone(&wf_svc));
+
+        // 1. Create & run 0-token computer_script with delay_secs -> OnceAt schedule
+        let comp = db
+            .cron_op(
+                "user_77_core:chat_900",
+                &json!({
+                    "action": "create",
+                    "name": "Zero Token Excel Export",
+                    "execution_mode": "computer_script",
+                    "target_app": "Numbers",
+                    "target_chat_id": 900,
+                    "deliver_to_chat": true,
+                    "delay_secs": 120,
+                    "computer_steps": [
+                        { "kind": "launch_app", "app_name": "Numbers" },
+                        { "kind": "hotkey", "keys": ["cmd", "s"] }
+                    ]
+                }),
+            )
+            .await
+            .expect("create computer_script cron job");
+        let comp_id = comp["id"].as_str().expect("comp id").to_string();
+        assert_eq!(comp["execution_mode"], "zero_token_workflow");
+        assert_eq!(comp["has_computer_script"], true);
+        assert_eq!(comp["target_chat_id"], 900);
+        assert_eq!(comp["deliver_to_chat"], true);
+        assert_eq!(comp["schedule_spec"]["kind"], "once_at");
+
+        let comp_run = db
+            .cron_op(
+                "user_77_core:chat_900",
+                &json!({ "action": "run_now", "id": comp_id }),
+            )
+            .await
+            .expect("run computer_script");
+        assert_eq!(comp_run["status"], "completed");
+        assert_eq!(comp_run["llm_tokens_used"], 0);
+        assert!(
+            comp_run["output_preview"]
+                .as_str()
+                .unwrap_or("")
+                .contains("COMPUTER_0_TOKEN_OK")
+        );
+
+        // 2. Create & run ai_prompt routed into FabushiWorkflowService via live WorkflowAiDriver
+        let ai_job = db
+            .cron_op(
+                "user_77_core:chat_900",
+                &json!({
+                    "action": "create",
+                    "name": "Morning AI Summary",
+                    "prompt": "Summarize today's tasks",
+                    "target_chat_id": 900,
+                    "delay_secs": 45
+                }),
+            )
+            .await
+            .expect("create ai_prompt workflow");
+        let ai_id = ai_job["id"].as_str().expect("ai id").to_string();
+        assert_eq!(ai_job["execution_mode"], "ai_prompt");
+        assert_eq!(ai_job["has_ai_step"], true);
+        assert_eq!(ai_job["prompt"], "Summarize today's tasks");
+        assert_eq!(ai_job["schedule_spec"]["kind"], "once_at");
+
+        let ai_run = db
+            .cron_op(
+                "user_77_core:chat_900",
+                &json!({ "action": "run_now", "id": ai_id }),
+            )
+            .await
+            .expect("run ai_prompt");
+        assert_eq!(ai_run["status"], "completed");
+        assert_eq!(ai_run["llm_tokens_used"], 42);
+        let preview = ai_run["output_preview"].as_str().unwrap_or("");
+        assert!(
+            preview.contains("AI_LIVE_OK:Summarize today's tasks")
+                && preview.contains("Some(\"77\")")
+                && preview.contains("Some(900)"),
+            "expected live AI driver metadata in preview, got: {preview}"
+        );
+
+        // 3. Cross-tenant isolation: user_88 MUST NOT see, run, update, pause, or delete user_77's workflows
+        let other_list = db
+            .cron_op("user_88_core:chat_901", &json!({ "action": "list" }))
+            .await
+            .expect("list other user");
+        assert_eq!(other_list["total"], 0);
+
+        assert!(
+            db.cron_op(
+                "user_88_core:chat_901",
+                &json!({ "action": "run_now", "id": comp_id }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            db.cron_op(
+                "user_88_core:chat_901",
+                &json!({ "action": "update", "id": comp_id, "name": "Hijacked" }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            db.cron_op(
+                "user_88_core:chat_901",
+                &json!({ "action": "delete", "id": ai_id }),
+            )
+            .await
+            .is_err()
+        );
     }
 }
 

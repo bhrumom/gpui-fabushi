@@ -26,11 +26,11 @@ use fabushi_harness::BotActivityStore;
 use fabushi_harness::security::approval::ApprovalLedger;
 use fabushi_harness::storage::{CrashRecoveryReport, FabushiStateDb, StorageError};
 use fabushi_harness::workflows::{
-    AiStepOutcome, DurableWorkflow, ExecutionSurface, FabushiWorkflowService, FlowNode,
-    SelfHealPatchProposal, VaultWorkflowSecretResolver, WorkflowAiDriver,
-    WorkflowBootRecoveryReport, WorkflowBrowserBackend, WorkflowEventSink, WorkflowRuntimeEvent,
+    ExecutionSurface, FabushiWorkflowService, VaultWorkflowSecretResolver, WorkflowAiDriver,
+    WorkflowBootRecoveryReport, WorkflowBrowserBackend, WorkflowComputerBackend, WorkflowEventSink,
     WorkflowServiceError,
 };
+use fabushi_harness::ToolExecutor;
 use gpui_telegram_agent::hermes::DynamicBotBrowserWorkflowBackend;
 use gpui_telegram_client::net::api_computers::shared_remote_engine;
 use gpui_telegram_proto::computer_contracts::HostCapabilitiesDto;
@@ -225,96 +225,6 @@ impl Drop for EphemeralHarnessDir {
     }
 }
 
-/// Late-binding [`WorkflowEventSink`] allowing Desktop `AppShell` to attach a UI/chat notification
-/// listener to the single long-lived [`FabushiWorkflowService`] without restarting the scheduler.
-#[derive(Default)]
-struct DynamicDesktopWorkflowEventSink {
-    inner: RwLock<Option<Arc<dyn WorkflowEventSink>>>,
-}
-
-impl DynamicDesktopWorkflowEventSink {
-    fn set(&self, sink: Arc<dyn WorkflowEventSink>) {
-        *self.inner.write() = Some(sink);
-    }
-}
-
-impl WorkflowEventSink for DynamicDesktopWorkflowEventSink {
-    fn on_event(&self, event: WorkflowRuntimeEvent) {
-        let sink = self.inner.read().clone();
-        if let Some(s) = sink {
-            s.on_event(event);
-        }
-    }
-}
-
-/// Late-binding [`WorkflowAiDriver`] allowing Desktop `AppShell` to attach the live
-/// [`crate::views::app_shell::workflow_ai_driver::FabushiHostWorkflowAiDriver`] once
-/// `FabushiBotHost` initializes without rebuilding [`FabushiWorkflowService`].
-#[derive(Default)]
-struct DynamicDesktopWorkflowAiDriver {
-    inner: RwLock<Option<Arc<dyn WorkflowAiDriver>>>,
-}
-
-impl DynamicDesktopWorkflowAiDriver {
-    fn set(&self, driver: Arc<dyn WorkflowAiDriver>) {
-        *self.inner.write() = Some(driver);
-    }
-
-    fn is_attached(&self) -> bool {
-        self.inner.read().is_some()
-    }
-}
-
-#[async_trait::async_trait]
-impl WorkflowAiDriver for DynamicDesktopWorkflowAiDriver {
-    async fn run_ai_step(
-        &self,
-        prompt: &str,
-        model: Option<&str>,
-        max_tokens: Option<u32>,
-    ) -> Result<AiStepOutcome, String> {
-        let driver = self.inner.read().clone();
-        match driver {
-            Some(d) => d.run_ai_step(prompt, model, max_tokens).await,
-            None => Err("no WorkflowAiDriver configured for AiStep".to_string()),
-        }
-    }
-
-    async fn run_ai_step_with_context(
-        &self,
-        prompt: &str,
-        model: Option<&str>,
-        max_tokens: Option<u32>,
-        owner_bot_id: Option<&str>,
-        workflow_id: &str,
-    ) -> Result<AiStepOutcome, String> {
-        let driver = self.inner.read().clone();
-        match driver {
-            Some(d) => {
-                d.run_ai_step_with_context(prompt, model, max_tokens, owner_bot_id, workflow_id)
-                    .await
-            }
-            None => Err("no WorkflowAiDriver configured for AiStep".to_string()),
-        }
-    }
-
-    async fn propose_self_heal_patch(
-        &self,
-        workflow: &DurableWorkflow,
-        failed_node: &FlowNode,
-        error_summary: &str,
-    ) -> Result<SelfHealPatchProposal, String> {
-        let driver = self.inner.read().clone();
-        match driver {
-            Some(d) => {
-                d.propose_self_heal_patch(workflow, failed_node, error_summary)
-                    .await
-            }
-            None => Err("no WorkflowAiDriver configured for AiStep".to_string()),
-        }
-    }
-}
-
 /// Single local desktop runtime anchor owned by [`crate::views::shell::AppShell`].
 ///
 /// All local desktop subsystems (`shell_bot_browser`, `shell_bot_fusion`, `shell_orca`,
@@ -326,8 +236,6 @@ pub struct FabushiLocalHarness {
     state_db: Arc<FabushiStateDb>,
     workflow_service: Arc<FabushiWorkflowService>,
     workflow_browser_backend: Arc<DynamicBotBrowserWorkflowBackend>,
-    workflow_event_sink: Arc<DynamicDesktopWorkflowEventSink>,
-    workflow_ai_driver: Arc<DynamicDesktopWorkflowAiDriver>,
     workflow_scheduler_started: Arc<AtomicBool>,
     workflows_root: PathBuf,
     memory_service: Option<Arc<FabushiMemoryService>>,
@@ -364,7 +272,7 @@ impl std::fmt::Debug for FabushiLocalHarness {
                 "workflow_scheduler_started",
                 &self.workflow_scheduler_started.load(Ordering::Acquire),
             )
-            .field("has_workflow_ai_driver", &self.workflow_ai_driver.is_attached())
+            .field("has_workflow_ai_driver", &self.workflow_service.has_ai_driver())
             .field("memory_service_ready", &self.memory_service.is_some())
             .field(
                 "feed_scheduler_started",
@@ -473,19 +381,15 @@ impl FabushiLocalHarness {
         let (state_db, _recovery) = FabushiStateDb::open_with_recovery(db_path)?;
         let state_db = Arc::new(state_db);
         let workflow_browser_backend = Arc::new(DynamicBotBrowserWorkflowBackend::new_empty());
-        let workflow_event_sink = Arc::new(DynamicDesktopWorkflowEventSink::default());
-        let workflow_ai_driver = Arc::new(DynamicDesktopWorkflowAiDriver::default());
         let workflow_service = Arc::new(
             FabushiWorkflowService::new(Arc::clone(&state_db), workflows_root.clone())
                 .with_default_surface(ExecutionSurface::Desktop)
                 .with_browser_backend(
                     Arc::clone(&workflow_browser_backend) as Arc<dyn WorkflowBrowserBackend>
                 )
-                .with_ai_driver(Arc::clone(&workflow_ai_driver) as Arc<dyn WorkflowAiDriver>)
                 .with_secret_resolver(Arc::new(
                     VaultWorkflowSecretResolver::open_default_os_keyring(),
-                ))
-                .with_event_sink(Arc::clone(&workflow_event_sink) as Arc<dyn WorkflowEventSink>),
+                )),
         );
         let memory_l1_dir = db_dir.join("memory");
         let memory_search_cache = db_dir.join("fabushi_search_cache.db");
@@ -548,8 +452,6 @@ impl FabushiLocalHarness {
             state_db,
             workflow_service,
             workflow_browser_backend,
-            workflow_event_sink,
-            workflow_ai_driver,
             workflow_scheduler_started: Arc::new(AtomicBool::new(false)),
             workflows_root,
             memory_service,
@@ -715,20 +617,53 @@ impl FabushiLocalHarness {
     }
 
     /// Installs or replaces the Desktop [`WorkflowEventSink`] receiving scheduled run completions,
-    /// failures, and human-checkpoint takeover alerts.
+    /// failures, and human-checkpoint takeover alerts directly on Layer-1 [`FabushiWorkflowService`].
     pub fn set_event_sink(&self, sink: Arc<dyn WorkflowEventSink>) {
-        self.workflow_event_sink.set(sink);
+        self.workflow_service.set_event_sink(sink);
+    }
+
+    /// Late-binds or replaces the live [`WorkflowAiDriver`] directly on Layer-1
+    /// [`FabushiWorkflowService`] without restarting the scheduler.
+    pub fn set_ai_driver(&self, driver: Arc<dyn WorkflowAiDriver>) {
+        self.workflow_service.set_ai_driver(driver);
+    }
+
+    /// Returns `true` if a live [`WorkflowAiDriver`] is currently bound.
+    pub fn has_ai_driver(&self) -> bool {
+        self.workflow_service.has_ai_driver()
+    }
+
+    /// Late-binds or replaces the live zero-token [`WorkflowComputerBackend`] directly on Layer-1
+    /// [`FabushiWorkflowService`] without restarting the scheduler.
+    pub fn set_computer_backend(&self, backend: Arc<dyn WorkflowComputerBackend>) {
+        self.workflow_service.set_computer_backend(backend);
+    }
+
+    /// Returns `true` if a live [`WorkflowComputerBackend`] is currently bound.
+    pub fn has_computer_backend(&self) -> bool {
+        self.workflow_service.has_computer_backend()
+    }
+
+    /// Late-binds or replaces the live [`ToolExecutor`] directly on Layer-1
+    /// [`FabushiWorkflowService`] without restarting the scheduler.
+    pub fn set_tool_executor(&self, exec: Arc<dyn ToolExecutor>) {
+        self.workflow_service.set_tool_executor(exec);
+    }
+
+    /// Returns `true` if a live [`ToolExecutor`] is currently bound.
+    pub fn has_tool_executor(&self) -> bool {
+        self.workflow_service.has_tool_executor()
     }
 
     /// Late-binds Desktop's live [`WorkflowAiDriver`] into the unified [`FabushiWorkflowService`]
     /// so `AiStep` workflow nodes and natural-language routines execute through the real host LLM.
     pub fn set_workflow_ai_driver(&self, driver: Arc<dyn WorkflowAiDriver>) {
-        self.workflow_ai_driver.set(driver);
+        self.workflow_service.set_ai_driver(driver);
     }
 
     /// Returns `true` if a live [`WorkflowAiDriver`] has already been attached to this harness.
     pub fn has_workflow_ai_driver(&self) -> bool {
-        self.workflow_ai_driver.is_attached()
+        self.workflow_service.has_ai_driver()
     }
 
     /// Idempotently starts the background reactive [`fabushi_harness::FabushiScheduler`] when
@@ -919,7 +854,7 @@ impl FabushiLocalHarness {
 
     /// Returns `true` if a live [`WorkflowEventSink`] has already been bound to this harness.
     pub fn has_event_sink(&self) -> bool {
-        self.workflow_event_sink.inner.read().is_some()
+        self.workflow_service.has_event_sink()
     }
 
     /// Revokes all single-use and session-scoped approvals associated with `session_id`.
@@ -931,9 +866,12 @@ impl FabushiLocalHarness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
     use fabushi_harness::scheduler::{MisfirePolicy, ScheduleSpec};
     use fabushi_harness::workflows::{
-        FABUSHI_INTERNAL_RUNTIME, QuickScriptWorkflowRequest, WorkflowRunStatus,
+        AiStepOutcome, AiStepRequest, ComputerRunOutcome, ComputerRunRequest, DurableWorkflow,
+        FABUSHI_INTERNAL_RUNTIME, FlowNode, QuickScriptWorkflowRequest, SelfHealPatchProposal,
+        WorkflowRunStatus, WorkflowRuntimeEvent,
     };
 
     #[tokio::test]
@@ -965,6 +903,8 @@ mod tests {
                 description: "Desktop local pure-script workflow".to_string(),
                 owner_bot_id: None,
                 owner_user_id: None,
+                target_chat_id: None,
+                deliver_to_chat: false,
                 interpreter: Some("sh".to_string()),
                 inline_script: Some("echo desktop_wf:$FABUSHI_WORKFLOW_DRY_RUN".to_string()),
                 program: None,
@@ -1023,6 +963,165 @@ mod tests {
             .expect("idempotent second call");
         assert!(second.is_none());
         svc.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fabushi_local_harness_dynamic_slots_and_runtime_event_delivery_fields_work() {
+        struct CaptureSink {
+            events: Arc<RwLock<Vec<WorkflowRuntimeEvent>>>,
+        }
+        impl WorkflowEventSink for CaptureSink {
+            fn on_event(&self, event: WorkflowRuntimeEvent) {
+                self.events.write().push(event);
+            }
+        }
+
+        struct TestAiDriver;
+        #[async_trait]
+        impl WorkflowAiDriver for TestAiDriver {
+            async fn run_ai_step(
+                &self,
+                prompt: &str,
+                _model: Option<&str>,
+                _max_tokens: Option<u32>,
+            ) -> Result<AiStepOutcome, String> {
+                Ok(AiStepOutcome {
+                    output: serde_json::json!({ "response_text": format!("ai:{prompt}") }),
+                    tokens_used: 12,
+                })
+            }
+
+            async fn run_ai_step_with_request(
+                &self,
+                req: &AiStepRequest,
+            ) -> Result<AiStepOutcome, String> {
+                Ok(AiStepOutcome {
+                    output: serde_json::json!({
+                        "response_text": format!("ai:{}:dry={}", req.prompt, req.dry_run),
+                        "owner_bot_id": req.owner_bot_id,
+                    }),
+                    tokens_used: if req.dry_run { 0 } else { 15 },
+                })
+            }
+
+            async fn propose_self_heal_patch(
+                &self,
+                _workflow: &DurableWorkflow,
+                _failed_node: &FlowNode,
+                _error_summary: &str,
+            ) -> Result<SelfHealPatchProposal, String> {
+                Err("not used in test".to_string())
+            }
+        }
+
+        struct TestComputerBackend;
+        #[async_trait]
+        impl WorkflowComputerBackend for TestComputerBackend {
+            async fn run_computer_script(
+                &self,
+                req: &ComputerRunRequest,
+            ) -> Result<ComputerRunOutcome, String> {
+                Ok(ComputerRunOutcome::completed(
+                    serde_json::json!({ "app": req.app.target_app, "dry_run": req.dry_run }),
+                    vec![serde_json::json!({ "ok": true })],
+                    None,
+                ))
+            }
+        }
+
+        struct TestToolExecutor;
+        #[async_trait]
+        impl ToolExecutor for TestToolExecutor {
+            async fn execute(
+                &self,
+                _session_id: &str,
+                tool_name: &str,
+                args: serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({ "tool": tool_name, "args": args }))
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let harness = FabushiLocalHarness::open_ephemeral(tmp.path(), tmp.path(), None)
+            .expect("open ephemeral FabushiLocalHarness");
+        let svc = harness.workflow_service();
+
+        assert!(!harness.has_event_sink());
+        assert!(!harness.has_ai_driver());
+        assert!(!harness.has_computer_backend());
+        assert!(!harness.has_tool_executor());
+
+        let captured = Arc::new(RwLock::new(Vec::new()));
+        harness.set_event_sink(Arc::new(CaptureSink {
+            events: Arc::clone(&captured),
+        }));
+        harness.set_ai_driver(Arc::new(TestAiDriver));
+        harness.set_computer_backend(Arc::new(TestComputerBackend));
+        harness.set_tool_executor(Arc::new(TestToolExecutor));
+
+        assert!(harness.has_event_sink());
+        assert!(svc.has_event_sink());
+        assert!(harness.has_ai_driver());
+        assert!(svc.has_ai_driver());
+        assert!(harness.has_computer_backend());
+        assert!(svc.has_computer_backend());
+        assert!(harness.has_tool_executor());
+        assert!(svc.has_tool_executor());
+
+        svc.create_quick_script_workflow(QuickScriptWorkflowRequest {
+            workflow_id: Some("desktop_event_delivery".to_string()),
+            name: "Delivery Test".to_string(),
+            description: "Verifies enriched WorkflowRuntimeEvent fields".to_string(),
+            owner_bot_id: Some("9001".to_string()),
+            owner_user_id: Some("42".to_string()),
+            target_chat_id: Some(777),
+            deliver_to_chat: true,
+            interpreter: Some("sh".to_string()),
+            inline_script: Some("echo delivery_payload_ok".to_string()),
+            program: None,
+            args: Vec::new(),
+            cwd: None,
+            env: Default::default(),
+            timeout_secs: Some(20),
+            schedule: None,
+            misfire_policy: MisfirePolicy::default(),
+            enabled: true,
+        })
+        .expect("create delivery workflow");
+
+        let report = svc
+            .run_workflow_now("desktop_event_delivery", false, serde_json::Value::Null)
+            .await
+            .expect("run delivery workflow");
+        assert_eq!(report.status, WorkflowRunStatus::Completed);
+
+        let events = captured.read();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            WorkflowRuntimeEvent::RunCompleted {
+                workflow_id,
+                owner_bot_id,
+                owner_user_id,
+                target_chat_id,
+                deliver_to_chat,
+                trigger_source,
+                output_summary,
+                ..
+            } => {
+                assert_eq!(workflow_id, "desktop_event_delivery");
+                assert_eq!(owner_bot_id.as_deref(), Some("9001"));
+                assert_eq!(owner_user_id.as_deref(), Some("42"));
+                assert_eq!(*target_chat_id, Some(777));
+                assert!(*deliver_to_chat);
+                assert_eq!(trigger_source, "manual");
+                assert!(
+                    output_summary.contains("delivery_payload_ok"),
+                    "expected stdout in output_summary, got: {output_summary}"
+                );
+            }
+            other => panic!("expected RunCompleted event, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1159,6 +1258,8 @@ mod tests {
                     inputs: serde_json::json!({ "owner_bot_id": "bot-99" }),
                     surface: ExecutionSurface::Desktop,
                     strict_zero_token: false,
+                    owner_bot_id: Some("bot-99".to_string()),
+                    ..WorkflowRunOptions::default()
                 },
             )
             .await
@@ -1188,6 +1289,8 @@ mod tests {
                     inputs: serde_json::json!({ "owner_bot_id": "bot-99" }),
                     surface: ExecutionSurface::Desktop,
                     strict_zero_token: false,
+                    owner_bot_id: Some("bot-99".to_string()),
+                    ..WorkflowRunOptions::default()
                 },
             )
             .await

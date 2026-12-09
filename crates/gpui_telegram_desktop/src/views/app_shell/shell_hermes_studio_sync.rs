@@ -147,63 +147,191 @@ macro_rules! spawn_and_refresh {
     }};
 }
 
-fn summarize_workflow_run_state(run: &fabushi_harness::WorkflowRunState) -> String {
-    let mode_tag = if run.dry_run { "Dry-Run" } else { "Live" };
-    let mut parts = vec![format!("{mode_tag} · {} Token", run.llm_tokens_used)];
+fn extract_display_text_from_json(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        serde_json::Value::Object(map) => {
+            for key in [
+                "response_text",
+                "text",
+                "answer",
+                "summary",
+                "message",
+                "stdout",
+            ] {
+                if let Some(serde_json::Value::String(s)) = map.get(key) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+            for nested_key in ["script", "browser", "computer", "extracted", "outputs", "result"] {
+                if let Some(nested) = map.get(nested_key) {
+                    if let Some(found) = extract_display_text_from_json(nested) {
+                        return Some(found);
+                    }
+                }
+            }
+            serde_json::to_string(val).ok().filter(|s| s != "{}")
+        }
+        other => serde_json::to_string(other).ok(),
+    }
+}
+
+fn extract_run_output_preview(run: &fabushi_harness::WorkflowRunState) -> Option<String> {
     if let Some(ref cp) = run.pending_takeover {
-        parts.push(format!("Takeover: {}", cp.reason));
-    } else if let Some(ref reason) = run.pending_approval_reason {
-        parts.push(format!("Approval: {reason}"));
-    } else if let Some(ref err) = run.last_error {
-        parts.push(format!("Error: {err}"));
-    } else if let Some(last_trace) = run
+        return Some(format!("Takeover: {}", cp.reason));
+    }
+    if let Some(ref reason) = run.pending_approval_reason {
+        return Some(format!("Approval: {reason}"));
+    }
+    if let Some(ref err) = run.last_error {
+        return Some(format!("Error: {err}"));
+    }
+    if let Some(last_trace) = run
         .traces
         .iter()
         .rev()
-        .find(|t| t.node_kind != "trigger")
+        .find(|t| t.node_kind != "trigger" && t.status != "skipped")
     {
         if let Some(ref stdout) = last_trace.stdout_preview {
             let trimmed = stdout.trim();
             if !trimmed.is_empty() {
-                parts.push(trimmed.chars().take(180).collect());
+                return Some(trimmed.chars().take(200).collect());
             }
-        } else if let Some(ref out) = last_trace.output {
-            let s = match out {
-                serde_json::Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            parts.push(s.chars().take(180).collect());
         }
+        if let Some(ref out) = last_trace.output {
+            if let Some(text) = extract_display_text_from_json(out) {
+                return Some(text.chars().take(200).collect());
+            }
+        }
+    }
+    None
+}
+
+fn summarize_workflow_run_state(run: &fabushi_harness::WorkflowRunState) -> String {
+    let mode_tag = if run.dry_run { "Dry-Run" } else { "Live" };
+    let dur_ms = run
+        .finished_at_ms
+        .map(|end| end.saturating_sub(run.started_at_ms).max(0) as u64);
+    let mut parts = match dur_ms {
+        Some(ms) => vec![format!("{mode_tag} · {} Token · {ms}ms", run.llm_tokens_used)],
+        None => vec![format!("{mode_tag} · {} Token", run.llm_tokens_used)],
+    };
+    if let Some(preview) = extract_run_output_preview(run) {
+        parts.push(preview);
     }
     parts.join(" · ")
 }
 
 fn summarize_workflow_run_report(report: &fabushi_harness::WorkflowRunReport) -> String {
     let mode_tag = if report.dry_run { "Dry-Run" } else { "Live" };
-    let mut parts = vec![format!(
+    let head = format!(
         "{} · {} · {} Token · {}ms",
         report.runtime, mode_tag, report.llm_tokens_used, report.duration_ms
-    )];
-    if let Some(ref cp) = report.pending_takeover {
-        parts.push(format!("Takeover: {}", cp.reason));
-    } else if let Some(ref reason) = report.pending_approval_reason {
-        parts.push(format!("Approval: {reason}"));
-    } else if let Some(ref err) = report.error {
-        parts.push(format!("Error: {err}"));
-    } else if let Some(last_trace) = report
-        .traces
-        .iter()
-        .rev()
-        .find(|t| t.node_kind != "trigger")
-    {
-        if let Some(ref stdout) = last_trace.stdout_preview {
-            let trimmed = stdout.trim();
-            if !trimmed.is_empty() {
-                parts.push(trimmed.chars().take(200).collect());
-            }
-        }
+    );
+    let body = fabushi_harness::summarize_workflow_report(report);
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.starts_with(&report.runtime) {
+        head
+    } else {
+        let clipped: String = trimmed.chars().take(220).collect();
+        format!("{head} · {clipped}")
     }
-    parts.join(" · ")
+}
+
+fn parse_duration_secs_shorthand(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(n) = trimmed.strip_suffix('s') {
+        return n.trim().parse::<u64>().ok().filter(|&v| v > 0);
+    }
+    if let Some(n) = trimmed.strip_suffix('m') {
+        return n
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .map(|v| v.saturating_mul(60));
+    }
+    if let Some(n) = trimmed.strip_suffix('h') {
+        return n
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .map(|v| v.saturating_mul(3600));
+    }
+    if let Some(n) = trimmed.strip_suffix('d') {
+        return n
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .map(|v| v.saturating_mul(86_400));
+    }
+    trimmed.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+fn parse_desktop_schedule_input(
+    raw: &str,
+    timezone: &str,
+) -> Result<Option<fabushi_harness::ScheduleSpec>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("manual") {
+        return Ok(None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("in:")
+        .or_else(|| lower.strip_prefix("delay:"))
+    {
+        let secs = parse_duration_secs_shorthand(rest).ok_or_else(|| {
+            format!("Invalid delay duration `{trimmed}` (expected e.g. `in:60s`, `in:5m`, `in:1h`)")
+        })?;
+        return Ok(Some(fabushi_harness::ScheduleSpec::after_secs(secs)));
+    }
+    if let Some(rest) = lower.strip_prefix("every:") {
+        let secs = parse_duration_secs_shorthand(rest).ok_or_else(|| {
+            format!("Invalid interval `{trimmed}` (expected e.g. `every:15m` or `every:300s`)")
+        })?;
+        let every_ms = i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let first_run_at_ms = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_add(every_ms);
+        return Ok(Some(fabushi_harness::ScheduleSpec::Interval {
+            every_ms,
+            first_run_at_ms,
+        }));
+    }
+    if let Some(every_ms) = fabushi_harness::parse_every_interval_ms(trimmed) {
+        let first_run_at_ms = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_add(every_ms);
+        return Ok(Some(fabushi_harness::ScheduleSpec::Interval {
+            every_ms,
+            first_run_at_ms,
+        }));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(Some(fabushi_harness::ScheduleSpec::OnceAt {
+            run_at_ms: dt.timestamp_millis(),
+        }));
+    }
+    let tz = (!timezone.trim().is_empty()).then(|| timezone.trim().to_string());
+    let spec = fabushi_harness::ScheduleSpec::Cron {
+        expression: trimmed.to_string(),
+        timezone: tz,
+    };
+    fabushi_harness::validate_schedule_spec(&spec).map_err(|e| e.to_string())?;
+    Ok(Some(spec))
 }
 
 impl AppShell {
@@ -247,41 +375,55 @@ impl AppShell {
 
         for rec in &records {
             wf_names.insert(rec.workflow_id.clone(), rec.name.clone());
-            let has_browser_op = rec.workflow.nodes.iter().any(|n| {
-                matches!(
-                    &n.kind,
-                    fabushi_harness::FlowNodeKind::Run { ops, .. }
-                        if ops.iter().any(|op| matches!(op, fabushi_harness::RunOp::BrowserScript { .. }))
-                )
-            });
-            let mode_label = match (rec.mode, has_browser_op) {
-                (_, true) => if is_zh {
-                    "浏览器工作流 · 0 Token"
-                } else {
-                    "Browser Workflow · 0 Token"
-                },
-                (fabushi_harness::WorkflowExecutionMode::ZeroTokenScript, false) => if is_zh {
-                    "纯脚本 · 0 Token"
-                } else {
-                    "Pure Script · 0 Token"
-                },
-                (fabushi_harness::WorkflowExecutionMode::ZeroTokenWorkflow, false) => if is_zh {
-                    "纯工作流 · 0 Token"
-                } else {
-                    "Pure Workflow · 0 Token"
-                },
-                (fabushi_harness::WorkflowExecutionMode::HybridWorkflow, false) => if is_zh {
+            let has_computer_op = rec.workflow.has_computer_script();
+            let has_browser_op = rec.workflow.has_browser_script();
+            let has_ai_step = rec.workflow.has_ai_step();
+            let is_zero_token = rec.mode.is_strictly_zero_token() && !has_ai_step;
+
+            let mode_label = match (rec.mode, has_computer_op, has_browser_op) {
+                (fabushi_harness::WorkflowExecutionMode::HybridWorkflow, _, _) => if is_zh {
                     "混合工作流"
                 } else {
                     "Hybrid Workflow"
                 },
-                (fabushi_harness::WorkflowExecutionMode::AiPrompt, false) => if is_zh {
+                (fabushi_harness::WorkflowExecutionMode::AiPrompt, _, _) => if is_zh {
                     "AI 定时"
                 } else {
                     "AI Scheduled"
                 },
+                (_, true, _) => if is_zh {
+                    "电脑/软件工作流 · 0 Token"
+                } else {
+                    "Computer/App Workflow · 0 Token"
+                },
+                (_, false, true) => if is_zh {
+                    "浏览器工作流 · 0 Token"
+                } else {
+                    "Browser Workflow · 0 Token"
+                },
+                (fabushi_harness::WorkflowExecutionMode::ZeroTokenScript, false, false) => {
+                    if is_zh {
+                        "纯脚本 · 0 Token"
+                    } else {
+                        "Pure Script · 0 Token"
+                    }
+                }
+                (fabushi_harness::WorkflowExecutionMode::ZeroTokenWorkflow, false, false) => {
+                    if is_zh {
+                        "纯工作流 · 0 Token"
+                    } else {
+                        "Pure Workflow · 0 Token"
+                    }
+                }
             }
             .to_string();
+
+            let sched_tz = match &rec.schedule {
+                Some(fabushi_harness::ScheduleSpec::Cron { timezone, .. }) => {
+                    timezone.as_deref().filter(|s| !s.trim().is_empty())
+                }
+                _ => None,
+            };
 
             let schedule_label = match &rec.schedule {
                 Some(fabushi_harness::ScheduleSpec::Cron {
@@ -300,20 +442,33 @@ impl AppShell {
                     }
                 }
                 Some(fabushi_harness::ScheduleSpec::OnceAt { run_at_ms }) => {
-                    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(*run_at_ms)
-                        .map(|dt| dt.to_rfc3339())
-                        .unwrap_or_else(|| format!("at {run_at_ms}ms"))
+                    let formatted = fabushi_harness::format_schedule_timestamp(*run_at_ms, None)
+                        .unwrap_or_else(|_| format!("at {run_at_ms}ms"));
+                    if is_zh {
+                        format!("单次定时 ({formatted})")
+                    } else {
+                        format!("One-shot ({formatted})")
+                    }
                 }
                 None => if is_zh { "仅手动触发" } else { "Manual only" }.to_string(),
             };
 
             let next_run_label = if rec.enabled {
-                rec.schedule.as_ref().and_then(|spec| {
-                    svc.preview_schedule(spec, 1)
-                        .ok()
-                        .and_then(|list| list.into_iter().next())
-                        .map(|p| p.rfc3339)
-                })
+                let job_id = format!("wfjob_{}", rec.workflow_id);
+                svc.scheduler()
+                    .get_job(&job_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|job| job.next_run_at_ms)
+                    .and_then(|ms| fabushi_harness::format_schedule_timestamp(ms, sched_tz).ok())
+                    .or_else(|| {
+                        rec.schedule.as_ref().and_then(|spec| {
+                            svc.preview_schedule(spec, 1)
+                                .ok()
+                                .and_then(|list| list.into_iter().next())
+                                .map(|p| p.rfc3339)
+                        })
+                    })
             } else {
                 None
             };
@@ -349,17 +504,31 @@ impl AppShell {
             }
             .to_string();
 
-            let last_run_summary = latest_run.map(summarize_workflow_run_state);
+            let last_run_status = latest_run
+                .map(|r| r.status.as_str().to_string())
+                .or_else(|| rec.last_run_status.map(|s| s.as_str().to_string()));
+            let last_run_duration_ms = latest_run.and_then(|r| {
+                r.finished_at_ms
+                    .map(|end| end.saturating_sub(r.started_at_ms).max(0) as u64)
+            });
+            let last_run_tokens = latest_run.map(|r| r.llm_tokens_used);
+            let last_run_summary = latest_run.and_then(extract_run_output_preview);
 
             items.push(ScheduledWorkflowItem {
                 id: rec.workflow_id.clone(),
                 name: rec.name.clone(),
                 mode_label,
+                is_zero_token,
                 schedule_label,
                 next_run_label,
                 status_label,
                 enabled: rec.enabled,
                 is_local_workflow: true,
+                deliver_to_chat: rec.deliver_to_chat,
+                target_chat_id: rec.target_chat_id,
+                last_run_status,
+                last_run_duration_ms,
+                last_run_tokens,
                 last_run_summary,
                 pending_checkpoint_run_id: pending_cp_run_id,
                 pending_checkpoint_reason: pending_cp_reason,
@@ -652,6 +821,27 @@ impl AppShell {
             return;
         }
         match action {
+            TasksWorkspaceAction::CreateLocalScheduledWorkflow {
+                name,
+                mode,
+                schedule,
+                timezone,
+                content,
+                target_chat_id,
+                deliver_to_chat,
+            } => {
+                self.create_local_scheduled_workflow(
+                    name,
+                    mode,
+                    schedule,
+                    timezone,
+                    content,
+                    target_chat_id,
+                    deliver_to_chat,
+                    cx,
+                );
+                return;
+            }
             TasksWorkspaceAction::DryRunWorkflowOrCron {
                 id,
                 is_local_workflow: true,
@@ -740,6 +930,203 @@ impl AppShell {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn create_local_scheduled_workflow(
+        &mut self,
+        name: String,
+        mode: String,
+        schedule_raw: String,
+        timezone: String,
+        content: String,
+        target_chat_id: Option<i64>,
+        deliver_to_chat: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let schedule = match parse_desktop_schedule_input(&schedule_raw, &timezone) {
+            Ok(spec) => spec,
+            Err(err) => {
+                self.tasks_workspace.update(cx, |w, w_cx| {
+                    w.set_loading(false, Some(err.clone()));
+                    w_cx.notify();
+                });
+                self.show_non_chat_toast(err, 3200, cx);
+                return;
+            }
+        };
+
+        let resolved_chat = target_chat_id.or_else(|| {
+            deliver_to_chat
+                .then(|| {
+                    resolve_active_target_chat_id(
+                        self.stage.read(cx).active_chat_id,
+                        self.sidebar.read(cx).active_chat_id,
+                    )
+                    .map(|cid| cid as i64)
+                })
+                .flatten()
+        });
+        let owner_bot_id = self.active_chat_bot_id(cx).map(|id| id.to_string());
+        let owner_user_id = self.session_sync.user_id.map(|id| id.to_string());
+        let misfire_policy = fabushi_harness::MisfirePolicy::RunOnceOnWake {
+            misfire_grace_secs: None,
+        };
+        let svc = self.ensure_fabushi_harness().workflow_service();
+
+        let create_res: Result<fabushi_harness::WorkflowRecord, String> = match mode.as_str() {
+            "zero_token_script" => {
+                let (interp, code) =
+                    crate::views::app_shell::workflow_executors::parse_prefixed_script(&content)
+                        .unwrap_or_else(|| ("sh".to_string(), content.clone()));
+                svc.create_quick_script_workflow(fabushi_harness::QuickScriptWorkflowRequest {
+                    workflow_id: None,
+                    name: name.clone(),
+                    description: format!("Desktop 0-Token scheduled script: {name}"),
+                    owner_bot_id,
+                    owner_user_id,
+                    target_chat_id: resolved_chat,
+                    deliver_to_chat,
+                    interpreter: Some(interp),
+                    inline_script: Some(code),
+                    program: None,
+                    args: Vec::new(),
+                    cwd: None,
+                    env: std::collections::BTreeMap::new(),
+                    timeout_secs: Some(60),
+                    schedule,
+                    misfire_policy,
+                    enabled: true,
+                })
+                .map_err(|e| e.to_string())
+            }
+            "computer_script" => {
+                let trimmed = content.trim();
+                let app_res: Result<fabushi_harness::ComputerScriptApp, String> =
+                    if trimmed.starts_with('{') {
+                        serde_json::from_str::<fabushi_harness::ComputerScriptApp>(trimmed)
+                            .map_err(|e| format!("Invalid ComputerScriptApp JSON: {e}"))
+                    } else if trimmed.starts_with('[') {
+                        serde_json::from_str::<Vec<fabushi_harness::ComputerStep>>(trimmed)
+                            .map_err(|e| format!("Invalid ComputerStep[] JSON: {e}"))
+                            .map(|steps| fabushi_harness::ComputerScriptApp {
+                                schema_version: fabushi_harness::COMPUTER_SCRIPT_SCHEMA_VERSION,
+                                app_id: format!("cua_{}", uuid::Uuid::new_v4().simple()),
+                                slug: "desktop-computer-workflow".to_string(),
+                                name: name.clone(),
+                                version: "1.0.0".to_string(),
+                                description: format!("Desktop 0-Token computer workflow: {name}"),
+                                target_app: None,
+                                target_bundle_id: None,
+                                computer_node_id: None,
+                                background_preferred: true,
+                                parameters: Vec::new(),
+                                steps,
+                                source_trace_summary: None,
+                            })
+                    } else {
+                        Ok(fabushi_harness::ComputerScriptApp {
+                            schema_version: fabushi_harness::COMPUTER_SCRIPT_SCHEMA_VERSION,
+                            app_id: format!("cua_{}", uuid::Uuid::new_v4().simple()),
+                            slug: "desktop-computer-workflow".to_string(),
+                            name: name.clone(),
+                            version: "1.0.0".to_string(),
+                            description: format!("Desktop 0-Token computer workflow: {name}"),
+                            target_app: Some(trimmed.to_string()),
+                            target_bundle_id: None,
+                            computer_node_id: None,
+                            background_preferred: true,
+                            parameters: Vec::new(),
+                            steps: vec![fabushi_harness::ComputerStep::FocusApp {
+                                app_name: trimmed.to_string(),
+                                window_title: None,
+                            }],
+                            source_trace_summary: None,
+                        })
+                    };
+                app_res.and_then(|app| {
+                    svc.create_computer_script_workflow(
+                        fabushi_harness::QuickComputerWorkflowRequest {
+                            workflow_id: None,
+                            name: name.clone(),
+                            description: format!("Desktop 0-Token computer workflow: {name}"),
+                            owner_bot_id,
+                            owner_user_id,
+                            target_chat_id: resolved_chat,
+                            deliver_to_chat,
+                            app,
+                            params: std::collections::BTreeMap::new(),
+                            auto_checkpoint_on_blocked: true,
+                            schedule,
+                            misfire_policy,
+                            enabled: true,
+                        },
+                    )
+                    .map_err(|e| e.to_string())
+                })
+            }
+            _ => {
+                let wf_id = format!("wf_{}", uuid::Uuid::new_v4().simple());
+                let trigger_src = if schedule.is_some() {
+                    "schedule"
+                } else {
+                    "manual"
+                };
+                let workflow = fabushi_harness::DurableWorkflow::ai_prompt(
+                    wf_id,
+                    name.clone(),
+                    trigger_src,
+                    content,
+                    None,
+                    None,
+                );
+                svc.create_workflow(fabushi_harness::CreateWorkflowInput {
+                    owner_bot_id,
+                    owner_user_id,
+                    target_chat_id: resolved_chat,
+                    deliver_to_chat,
+                    mode: fabushi_harness::WorkflowExecutionMode::AiPrompt,
+                    workflow,
+                    schedule,
+                    misfire_policy,
+                    enabled: true,
+                })
+                .map_err(|e| e.to_string())
+            }
+        };
+
+        match create_res {
+            Ok(rec) => {
+                self.tasks_workspace.update(cx, |w, w_cx| {
+                    w.set_loading(false, None);
+                    w_cx.notify();
+                });
+                self.ensure_workflow_event_sink_and_scheduler(cx);
+                self.sync_local_workflows_to_tasks_workspace(cx);
+                let msg = if is_zh {
+                    format!("已创建并启用定时工作流：{}", rec.name)
+                } else {
+                    format!("Created & scheduled workflow: {}", rec.name)
+                };
+                self.show_non_chat_toast(msg, 2600, cx);
+            }
+            Err(err) => {
+                self.tasks_workspace.update(cx, |w, w_cx| {
+                    w.set_loading(false, Some(err.clone()));
+                    w_cx.notify();
+                });
+                self.show_non_chat_toast(
+                    if is_zh {
+                        format!("创建工作流失败：{err}")
+                    } else {
+                        format!("Failed to create workflow: {err}")
+                    },
+                    3400,
+                    cx,
+                );
+            }
+        }
+    }
+
     fn spawn_local_workflow_run(
         &mut self,
         workflow_id: String,
@@ -763,25 +1150,38 @@ impl AppShell {
                 })
                 .await;
             let _ = weak.update(app, |s, cx| {
-                let (status, summary) = match res {
-                    Ok(Ok(report)) => (
-                        report.status.as_str().to_string(),
-                        summarize_workflow_run_report(&report),
-                    ),
-                    Ok(Err(e)) => ("error".to_string(), e.to_string()),
-                    Err(e) => ("error".to_string(), format!("Task join error: {e}")),
-                };
-                s.tasks_workspace.update(cx, |w, w_cx| {
-                    w.record_cron_history(CronHistoryEntry {
-                        job_id: workflow_id.clone(),
-                        job_name: wf_name.clone(),
-                        status,
-                        summary: summary.clone(),
-                        ran_at_ms: chrono::Utc::now().timestamp_millis(),
-                    });
-                    w_cx.notify();
-                });
                 s.sync_local_workflows_to_tasks_workspace(cx);
+                let summary = match res {
+                    Ok(Ok(report)) => summarize_workflow_run_report(&report),
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        s.tasks_workspace.update(cx, |w, w_cx| {
+                            w.record_cron_history(CronHistoryEntry {
+                                job_id: workflow_id.clone(),
+                                job_name: wf_name.clone(),
+                                status: "error".to_string(),
+                                summary: msg.clone(),
+                                ran_at_ms: chrono::Utc::now().timestamp_millis(),
+                            });
+                            w_cx.notify();
+                        });
+                        msg
+                    }
+                    Err(e) => {
+                        let msg = format!("Task join error: {e}");
+                        s.tasks_workspace.update(cx, |w, w_cx| {
+                            w.record_cron_history(CronHistoryEntry {
+                                job_id: workflow_id.clone(),
+                                job_name: wf_name.clone(),
+                                status: "error".to_string(),
+                                summary: msg.clone(),
+                                ran_at_ms: chrono::Utc::now().timestamp_millis(),
+                            });
+                            w_cx.notify();
+                        });
+                        msg
+                    }
+                };
                 s.show_non_chat_toast(format!("{wf_name}: {summary}"), 3200, cx);
                 cx.notify();
             });
@@ -814,25 +1214,38 @@ impl AppShell {
                 .spawn(async move { svc.resume_checkpoint(&rid, decision).await })
                 .await;
             let _ = weak.update(app, |s, cx| {
-                let (status, summary) = match res {
-                    Ok(Ok(report)) => (
-                        report.status.as_str().to_string(),
-                        summarize_workflow_run_report(&report),
-                    ),
-                    Ok(Err(e)) => ("error".to_string(), e.to_string()),
-                    Err(e) => ("error".to_string(), format!("Task join error: {e}")),
-                };
-                s.tasks_workspace.update(cx, |w, w_cx| {
-                    w.record_cron_history(CronHistoryEntry {
-                        job_id: workflow_id.clone(),
-                        job_name: workflow_id.clone(),
-                        status,
-                        summary: summary.clone(),
-                        ran_at_ms: chrono::Utc::now().timestamp_millis(),
-                    });
-                    w_cx.notify();
-                });
                 s.sync_local_workflows_to_tasks_workspace(cx);
+                let summary = match res {
+                    Ok(Ok(report)) => summarize_workflow_run_report(&report),
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        s.tasks_workspace.update(cx, |w, w_cx| {
+                            w.record_cron_history(CronHistoryEntry {
+                                job_id: workflow_id.clone(),
+                                job_name: workflow_id.clone(),
+                                status: "error".to_string(),
+                                summary: msg.clone(),
+                                ran_at_ms: chrono::Utc::now().timestamp_millis(),
+                            });
+                            w_cx.notify();
+                        });
+                        msg
+                    }
+                    Err(e) => {
+                        let msg = format!("Task join error: {e}");
+                        s.tasks_workspace.update(cx, |w, w_cx| {
+                            w.record_cron_history(CronHistoryEntry {
+                                job_id: workflow_id.clone(),
+                                job_name: workflow_id.clone(),
+                                status: "error".to_string(),
+                                summary: msg.clone(),
+                                ran_at_ms: chrono::Utc::now().timestamp_millis(),
+                            });
+                            w_cx.notify();
+                        });
+                        msg
+                    }
+                };
                 s.show_non_chat_toast(format!("Resume {run_id}: {summary}"), 3200, cx);
                 cx.notify();
             });
@@ -1491,7 +1904,8 @@ impl AppShell {
                 is_local_workflow: true,
                 ..
             }
-            | TasksWorkspaceAction::ResumeWorkflowCheckpoint { .. } => {}
+            | TasksWorkspaceAction::ResumeWorkflowCheckpoint { .. }
+            | TasksWorkspaceAction::CreateLocalScheduledWorkflow { .. } => {}
             TasksWorkspaceAction::SaveHeartbeat(mut cfg) => {
                 if cfg.bot_id.is_none() {
                     cfg.bot_id = active_bot_id;
@@ -1689,5 +2103,65 @@ impl AppShell {
                 self.run_magpie_probe(pid, None, cx);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_desktop_schedule_input_supports_delay_interval_cron_and_rejects_invalid() {
+        assert!(parse_desktop_schedule_input("", "UTC").unwrap().is_none());
+        assert!(
+            parse_desktop_schedule_input("manual", "Asia/Shanghai")
+                .unwrap()
+                .is_none()
+        );
+
+        let delay = parse_desktop_schedule_input("in:90s", "Asia/Shanghai")
+            .expect("in:90s valid")
+            .expect("some spec");
+        assert!(matches!(delay, fabushi_harness::ScheduleSpec::OnceAt { .. }));
+
+        let every = parse_desktop_schedule_input("every:15m", "Asia/Shanghai")
+            .expect("every:15m valid")
+            .expect("some spec");
+        assert!(matches!(
+            every,
+            fabushi_harness::ScheduleSpec::Interval {
+                every_ms: 900_000,
+                ..
+            }
+        ));
+
+        let cron = parse_desktop_schedule_input("0 9 1 * *", "Asia/Shanghai")
+            .expect("monthly cron valid")
+            .expect("some spec");
+        assert_eq!(
+            cron,
+            fabushi_harness::ScheduleSpec::Cron {
+                expression: "0 9 1 * *".to_string(),
+                timezone: Some("Asia/Shanghai".to_string()),
+            }
+        );
+
+        assert!(parse_desktop_schedule_input("not a valid cron", "UTC").is_err());
+    }
+
+    #[test]
+    fn extract_display_text_prefers_response_text_and_nested_outputs() {
+        assert_eq!(
+            extract_display_text_from_json(&json!({ "response_text": "Daily briefing ready" })),
+            Some("Daily briefing ready".to_string())
+        );
+        assert_eq!(
+            extract_display_text_from_json(&json!({ "computer": { "summary": "Clicked OK" } })),
+            Some("Clicked OK".to_string())
+        );
+        assert_eq!(
+            extract_display_text_from_json(&json!({ "script": { "stdout": "tax_ok" } })),
+            Some("tax_ok".to_string())
+        );
     }
 }

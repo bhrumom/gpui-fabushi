@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::scheduler::ScheduleSpec;
 use crate::scheduler::cron::validate_schedule_spec;
+use crate::workflows::computer_bridge::ComputerStep;
 use crate::workflows::model::{
     DurableWorkflow, FlowNodeKind, RunOp, WorkflowExecutionMode,
 };
@@ -280,6 +281,28 @@ fn validate_run_op(op: &RunOp, field: &str, issues: &mut Vec<ValidationIssue>) {
                 });
             }
         }
+        RunOp::ComputerScript { app, .. } => {
+            if app.steps.is_empty() {
+                issues.push(ValidationIssue {
+                    code: "empty_computer_steps".to_string(),
+                    field: format!("{field}.app.steps"),
+                    message:
+                        "ComputerScript app must contain at least one deterministic ComputerStep"
+                            .to_string(),
+                    hint: Some(
+                        "Add LaunchApp/FocusApp/ClickElement/SetElementValue/TypeText/VerifyState steps to `app.steps`"
+                            .to_string(),
+                    ),
+                });
+            }
+            for (step_idx, step) in app.steps.iter().enumerate() {
+                validate_computer_step(
+                    step,
+                    &format!("{field}.app.steps[{step_idx}]"),
+                    issues,
+                );
+            }
+        }
         RunOp::HttpFetch { url, .. } => {
             let trimmed = url.trim();
             if trimmed.is_empty() {
@@ -331,6 +354,127 @@ fn validate_run_op(op: &RunOp, field: &str, issues: &mut Vec<ValidationIssue>) {
         | RunOp::KvDedupe { .. }
         | RunOp::Sleep { .. }
         | RunOp::WaitEvent { .. } => {}
+    }
+}
+
+fn check_computer_external_scheduler(
+    issues: &mut Vec<ValidationIssue>,
+    field: &str,
+    sub_field: &str,
+    text: &str,
+) {
+    if let Some(found) = detect_external_scheduler_command(text) {
+        issues.push(ValidationIssue {
+            code: "external_os_scheduler_forbidden".to_string(),
+            field: format!("{field}.{sub_field}"),
+            message: format!(
+                "external OS scheduler reference ({found}) is forbidden inside ComputerScript steps"
+            ),
+            hint: Some(INTERNAL_SCHEDULE_HINT.to_string()),
+        });
+    }
+}
+
+fn validate_computer_step(step: &ComputerStep, field: &str, issues: &mut Vec<ValidationIssue>) {
+    match step {
+        ComputerStep::LaunchApp { app_name, args, .. } => {
+            if app_name.trim().is_empty() {
+                issues.push(ValidationIssue {
+                    code: "empty_computer_app_name".to_string(),
+                    field: format!("{field}.app_name"),
+                    message: "LaunchApp app_name cannot be empty".to_string(),
+                    hint: None,
+                });
+            }
+            check_computer_external_scheduler(issues, field, "app_name", app_name);
+            for (i, arg) in args.iter().enumerate() {
+                check_computer_external_scheduler(issues, field, &format!("args[{i}]"), arg);
+            }
+        }
+        ComputerStep::FocusApp {
+            app_name,
+            window_title,
+        } => {
+            if app_name.trim().is_empty() {
+                issues.push(ValidationIssue {
+                    code: "empty_computer_app_name".to_string(),
+                    field: format!("{field}.app_name"),
+                    message: "FocusApp app_name cannot be empty".to_string(),
+                    hint: None,
+                });
+            }
+            check_computer_external_scheduler(issues, field, "app_name", app_name);
+            if let Some(wt) = window_title {
+                check_computer_external_scheduler(issues, field, "window_title", wt);
+            }
+        }
+        ComputerStep::SetElementValue { value_template, .. } => {
+            check_computer_external_scheduler(issues, field, "value_template", value_template);
+        }
+        ComputerStep::TypeText { text_template, .. } => {
+            check_computer_external_scheduler(issues, field, "text_template", text_template);
+        }
+        ComputerStep::PressKey { key, .. } => {
+            if key.trim().is_empty() {
+                issues.push(ValidationIssue {
+                    code: "empty_computer_key".to_string(),
+                    field: format!("{field}.key"),
+                    message: "PressKey key cannot be empty".to_string(),
+                    hint: None,
+                });
+            }
+        }
+        ComputerStep::Hotkey { keys, .. } => {
+            if keys.is_empty() || keys.iter().all(|k| k.trim().is_empty()) {
+                issues.push(ValidationIssue {
+                    code: "empty_computer_hotkey".to_string(),
+                    field: format!("{field}.keys"),
+                    message: "Hotkey keys cannot be empty".to_string(),
+                    hint: None,
+                });
+            }
+        }
+        ComputerStep::OpenUrl {
+            url_template,
+            app_name,
+        } => {
+            let trimmed = url_template.trim();
+            if trimmed.is_empty() {
+                issues.push(ValidationIssue {
+                    code: "empty_open_url".to_string(),
+                    field: format!("{field}.url_template"),
+                    message: "OpenUrl url_template cannot be empty".to_string(),
+                    hint: None,
+                });
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("javascript:") || lower.starts_with("vbscript:") {
+                    issues.push(ValidationIssue {
+                        code: "unsafe_open_url".to_string(),
+                        field: format!("{field}.url_template"),
+                        message: format!("OpenUrl rejects unsafe script URL `{trimmed}`"),
+                        hint: Some("Use https://, http://, or a valid app URI".to_string()),
+                    });
+                }
+            }
+            check_computer_external_scheduler(issues, field, "url_template", url_template);
+            if let Some(app) = app_name {
+                check_computer_external_scheduler(issues, field, "app_name", app);
+            }
+        }
+        ComputerStep::FindWindow { .. }
+        | ComputerStep::WaitWindow { .. }
+        | ComputerStep::ClickElement { .. }
+        | ComputerStep::PressElement { .. }
+        | ComputerStep::ClickPoint { .. }
+        | ComputerStep::DoubleClick { .. }
+        | ComputerStep::RightClick { .. }
+        | ComputerStep::MoveCursor { .. }
+        | ComputerStep::Scroll { .. }
+        | ComputerStep::Drag { .. }
+        | ComputerStep::WaitMs { .. }
+        | ComputerStep::VerifyState { .. }
+        | ComputerStep::CaptureScreenshot { .. } => {}
     }
 }
 

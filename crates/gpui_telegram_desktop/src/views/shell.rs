@@ -2489,7 +2489,17 @@ impl AppShell {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Entity<OpenBotWorkspaceShell> {
+        let harness_wf_service = self.ensure_fabushi_harness().workflow_service();
+        let tokio_handle = self.client.runtime().handle().clone();
+        let shared_runtime = self.ensure_native_openbot_runtime();
         if let Some(existing) = self.openbot_workspace.clone() {
+            existing.update(cx, |ws, _| {
+                if let Some(rt) = shared_runtime {
+                    ws.set_workflow_runtime(rt);
+                } else {
+                    ws.set_workflow_service(harness_wf_service, tokio_handle);
+                }
+            });
             return existing;
         }
         let data_dir = self.openbot_data_dir();
@@ -2542,7 +2552,6 @@ impl AppShell {
                     })
             });
         let cached_usage_rings = self.apple_sidebar.read(cx).usage_ring_metrics.clone();
-        let shared_runtime = self.ensure_native_openbot_runtime();
         let created = cx.new(|_| {
             let mut ws = OpenBotWorkspaceShell::with_data_dir(&data_dir);
             ws.set_embedded_in_app_shell(true);
@@ -2552,6 +2561,7 @@ impl AppShell {
             if !cached_usage_rings.is_empty() {
                 ws.usage_rings = cached_usage_rings;
             }
+            ws.set_workflow_service(harness_wf_service, tokio_handle);
             if let Some(rt) = shared_runtime {
                 ws.set_workflow_runtime(rt);
             }

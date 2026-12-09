@@ -6822,7 +6822,10 @@ pub async fn hermes_cron_create(
         .unwrap_or("")
         .to_string();
     let is_admin = caller_is_admin(&state, auth.user_id);
-    let target_chat_patch = match payload.get("chat_id") {
+    let target_chat_patch = match payload
+        .get("target_chat_id")
+        .or_else(|| payload.get("chat_id"))
+    {
         Some(v) if v.is_null() => Some(None),
         Some(v) => match v.as_i64() {
             Some(cid) => {
@@ -6837,7 +6840,7 @@ pub async fn hermes_cron_create(
                 return err_resp(
                     StatusCode::BAD_REQUEST,
                     "invalid_chat_id",
-                    "chat_id must be an integer or null",
+                    "chat_id/target_chat_id must be an integer or null",
                 );
             }
         },
@@ -6876,37 +6879,54 @@ pub async fn hermes_cron_create(
         }
     }
 
-    // Unified Layer-1 path: workflow/script-backed scheduled jobs go directly into FabushiWorkflowService.
-    if crate::routes::fabushi_workflows::payload_is_workflow_backed(&payload) {
-        let wf_svc = state.harness.workflow_service();
-        if let Some(ref existing_id) = job_id {
-            if let Ok(Some(existing)) = wf_svc.get_workflow(existing_id) {
-                if let Err(resp) = crate::routes::fabushi_workflows::authorize_workflow_access(
-                    &state,
-                    auth.user_id,
-                    &existing,
-                ) {
-                    return resp;
-                }
-                let patch =
-                    match crate::routes::fabushi_workflows::build_update_input_from_json(&payload) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            return crate::routes::fabushi_workflows::map_workflow_service_err(e);
-                        }
-                    };
-                return match wf_svc.update_workflow(existing_id, patch) {
-                    Ok(rec) => (
-                        StatusCode::OK,
-                        Json(crate::routes::fabushi_workflows::workflow_record_to_cron_dto(
-                            wf_svc, &rec,
-                        )),
-                    )
-                        .into_response(),
-                    Err(e) => crate::routes::fabushi_workflows::map_workflow_service_err(e),
+    // Unified Layer-1 path: update existing workflow-backed records or route new workflow-backed
+    // (script/browser_script/computer_script/workflow/delay_secs/run_at_ms) and live AI-driver
+    // `ai_prompt` jobs directly into `FabushiWorkflowService`.
+    let wf_svc = state.harness.workflow_service();
+    if let Some(ref existing_id) = job_id {
+        if let Ok(Some(existing)) = wf_svc.get_workflow(existing_id) {
+            if let Err(resp) = crate::routes::fabushi_workflows::authorize_workflow_access(
+                &state,
+                auth.user_id,
+                &existing,
+            ) {
+                return resp;
+            }
+            let patch =
+                match crate::routes::fabushi_workflows::build_update_input_from_json(&payload) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return crate::routes::fabushi_workflows::map_workflow_service_err(e);
+                    }
                 };
+            return match wf_svc.update_workflow(existing_id, patch) {
+                Ok(rec) => (
+                    StatusCode::OK,
+                    Json(crate::routes::fabushi_workflows::workflow_record_to_cron_dto(
+                        wf_svc, &rec,
+                    )),
+                )
+                    .into_response(),
+                Err(e) => crate::routes::fabushi_workflows::map_workflow_service_err(e),
+            };
+        }
+    }
+
+    let updating_legacy_cron = match job_id.as_deref() {
+        Some(existing_id) => {
+            match resolve_engine_for_cron_job(&state, requested_bid.or(q.bot_id), existing_id) {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(resp) => return resp,
             }
         }
+        None => false,
+    };
+    let route_to_workflow_service = !updating_legacy_cron
+        && (crate::routes::fabushi_workflows::payload_is_workflow_backed(&payload)
+            || (wf_svc.has_ai_driver() && !prompt.trim().is_empty()));
+
+    if route_to_workflow_service {
         return match crate::routes::fabushi_workflows::create_workflow_from_json(
             wf_svc,
             &payload,
@@ -7036,6 +7056,13 @@ pub async fn hermes_cron_patch(
             Ok(p) => p,
             Err(e) => return crate::routes::fabushi_workflows::map_workflow_service_err(e),
         };
+        if let Some(Some(cid)) = patch.target_chat_id {
+            if !caller_is_admin(&state, auth.user_id) {
+                if let Err(resp) = check_active_membership(&state, ChatId(cid), auth.user_id) {
+                    return resp;
+                }
+            }
+        }
         return match wf_svc.update_workflow(&job_id, patch) {
             Ok(updated) => (
                 StatusCode::OK,

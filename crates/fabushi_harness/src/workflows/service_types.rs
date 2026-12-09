@@ -6,16 +6,22 @@ use std::path::Path;
 
 use bot_browser::script_app::AutomationScriptApp;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 
+use crate::atomic_io::truncate_utf8_bytes;
 use crate::scheduler::{MisfirePolicy, ScheduleSpec, SchedulerError};
 use crate::storage::StorageError;
+use crate::workflows::computer_bridge::ComputerScriptApp;
 use crate::workflows::model::{
     DurableWorkflow, FlowNodeKind, RunOp, WorkflowExecutionMode, WorkflowRunReport,
     WorkflowRunStatus,
 };
 use crate::workflows::runtime::WorkflowEngineError;
 use crate::workflows::script_store::{ensure_workflow_workdir, materialize_inline_script};
+use crate::workflows::store::WorkflowRecord;
+
+const MAX_EVENT_SUMMARY_BYTES: usize = 2_048;
 
 /// Errors produced by [`super::service::FabushiWorkflowService`].
 #[derive(Debug, Error)]
@@ -38,7 +44,8 @@ pub enum WorkflowServiceError {
     ScriptMaterialization(String),
 }
 
-/// Lifecycle event emitted by [`super::service::FabushiWorkflowService`] for Desktop/Server notifications.
+/// Lifecycle event emitted by [`super::service::FabushiWorkflowService`] for Desktop/Server notifications
+/// and proactive chat delivery.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum WorkflowRuntimeEvent {
@@ -47,6 +54,16 @@ pub enum WorkflowRuntimeEvent {
         workflow_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner_bot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_user_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_chat_id: Option<i64>,
+        #[serde(default)]
+        deliver_to_chat: bool,
+        #[serde(default)]
+        trigger_source: String,
+        #[serde(default)]
+        output_summary: String,
         report: WorkflowRunReport,
     },
     RunFailed {
@@ -54,6 +71,16 @@ pub enum WorkflowRuntimeEvent {
         workflow_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner_bot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_user_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_chat_id: Option<i64>,
+        #[serde(default)]
+        deliver_to_chat: bool,
+        #[serde(default)]
+        trigger_source: String,
+        #[serde(default)]
+        output_summary: String,
         report: WorkflowRunReport,
     },
     CheckpointRequired {
@@ -61,6 +88,16 @@ pub enum WorkflowRuntimeEvent {
         workflow_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner_bot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_user_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_chat_id: Option<i64>,
+        #[serde(default)]
+        deliver_to_chat: bool,
+        #[serde(default)]
+        trigger_source: String,
+        #[serde(default)]
+        output_summary: String,
         run_id: String,
         status: WorkflowRunStatus,
         reason: String,
@@ -82,6 +119,10 @@ pub struct CreateWorkflowInput {
     pub owner_bot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_id: Option<i64>,
+    #[serde(default)]
+    pub deliver_to_chat: bool,
     #[serde(default)]
     pub mode: WorkflowExecutionMode,
     pub workflow: DurableWorkflow,
@@ -108,6 +149,11 @@ pub struct UpdateWorkflowInput {
     pub schedule: Option<Option<ScheduleSpec>>,
     pub misfire_policy: Option<MisfirePolicy>,
     pub enabled: Option<bool>,
+    /// `Some(Some(chat_id))` sets/replaces target chat; `Some(None)` clears it; `None` leaves unchanged.
+    #[serde(default)]
+    pub target_chat_id: Option<Option<i64>>,
+    #[serde(default)]
+    pub deliver_to_chat: Option<bool>,
 }
 
 /// Ergonomic builder input for creating a pure-script scheduled workflow in one call.
@@ -122,6 +168,10 @@ pub struct QuickScriptWorkflowRequest {
     pub owner_bot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_id: Option<i64>,
+    #[serde(default)]
+    pub deliver_to_chat: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interpreter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +206,10 @@ pub struct QuickBrowserWorkflowRequest {
     pub owner_bot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_id: Option<i64>,
+    #[serde(default)]
+    pub deliver_to_chat: bool,
     pub app: AutomationScriptApp,
     #[serde(default)]
     pub params: BTreeMap<String, String>,
@@ -169,56 +223,229 @@ pub struct QuickBrowserWorkflowRequest {
     pub enabled: bool,
 }
 
+/// Ergonomic builder input for creating a 0-token computer/software automation workflow in one call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickComputerWorkflowRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_id: Option<i64>,
+    #[serde(default)]
+    pub deliver_to_chat: bool,
+    pub app: ComputerScriptApp,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub auto_checkpoint_on_blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ScheduleSpec>,
+    #[serde(default)]
+    pub misfire_policy: MisfirePolicy,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 pub(crate) fn scheduler_job_id(workflow_id: &str) -> String {
     format!("wfjob_{workflow_id}")
 }
 
+/// Delivery & ownership metadata attached to emitted [`WorkflowRuntimeEvent`] notifications.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkflowEventMeta {
+    pub workflow_name: String,
+    pub owner_bot_id: Option<String>,
+    pub owner_user_id: Option<String>,
+    pub target_chat_id: Option<i64>,
+    pub deliver_to_chat: bool,
+}
+
+impl WorkflowEventMeta {
+    pub(crate) fn from_record(record: &WorkflowRecord) -> Self {
+        Self {
+            workflow_name: record.name.clone(),
+            owner_bot_id: record.owner_bot_id.clone(),
+            owner_user_id: record.owner_user_id.clone(),
+            target_chat_id: record.target_chat_id,
+            deliver_to_chat: record.deliver_to_chat,
+        }
+    }
+
+    pub(crate) fn anonymous(workflow_name: impl Into<String>) -> Self {
+        Self {
+            workflow_name: workflow_name.into(),
+            owner_bot_id: None,
+            owner_user_id: None,
+            target_chat_id: None,
+            deliver_to_chat: false,
+        }
+    }
+}
+
+/// Extracts a concise, UTF-8-bounded, human-readable summary from a [`WorkflowRunReport`]
+/// for chat delivery, history logs, and Desktop/Server notifications.
+pub fn summarize_workflow_report(report: &WorkflowRunReport) -> String {
+    let raw = match report.status {
+        WorkflowRunStatus::Failed => report
+            .error
+            .clone()
+            .unwrap_or_else(|| "Workflow execution failed".to_string()),
+        WorkflowRunStatus::PausedForApproval => report
+            .pending_approval_reason
+            .clone()
+            .unwrap_or_else(|| "Workflow approval required".to_string()),
+        WorkflowRunStatus::PausedForTakeover => report
+            .pending_takeover
+            .as_ref()
+            .map(|t| t.reason.clone())
+            .unwrap_or_else(|| "Human takeover checkpoint required".to_string()),
+        _ => extract_last_meaningful_output(report).unwrap_or_else(|| {
+            format!(
+                "{} · {} tokens · {}ms",
+                report.runtime, report.llm_tokens_used, report.duration_ms
+            )
+        }),
+    };
+    truncate_utf8_bytes(raw.trim(), MAX_EVENT_SUMMARY_BYTES).to_string()
+}
+
+fn extract_last_meaningful_output(report: &WorkflowRunReport) -> Option<String> {
+    for trace in report.traces.iter().rev() {
+        if trace.node_kind == "trigger" || trace.status == "skipped" {
+            continue;
+        }
+        if let Some(ref out) = trace.output {
+            if let Some(text) = extract_display_text_from_value(out) {
+                return Some(text);
+            }
+        }
+        if let Some(ref stdout) = trace.stdout_preview {
+            if !stdout.trim().is_empty() {
+                return Some(stdout.trim().to_string());
+            }
+        }
+    }
+    for (node_id, val) in report.step_outputs.iter().rev() {
+        if node_id == "trigger" {
+            continue;
+        }
+        if let Some(text) = extract_display_text_from_value(val) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn extract_display_text_from_value(val: &Value) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        Value::Object(map) => {
+            for key in [
+                "response_text",
+                "response",
+                "text",
+                "answer",
+                "summary",
+                "message",
+                "stdout",
+            ] {
+                if let Some(Value::String(s)) = map.get(key) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+            for nested_key in ["script", "browser", "computer", "extracted", "outputs", "result"] {
+                if let Some(nested) = map.get(nested_key) {
+                    if let Some(found) = extract_display_text_from_value(nested) {
+                        return Some(found);
+                    }
+                }
+            }
+            serde_json::to_string(val).ok().filter(|s| s != "{}")
+        }
+        other => serde_json::to_string(other).ok(),
+    }
+}
+
 pub(crate) fn emit_report_event(
     sink: &dyn WorkflowEventSink,
-    workflow_name: &str,
-    owner_bot_id: Option<&str>,
+    meta: &WorkflowEventMeta,
     report: &WorkflowRunReport,
 ) {
-    let owner_bot_id = owner_bot_id.map(ToString::to_string);
+    let output_summary = summarize_workflow_report(report);
     match report.status {
         WorkflowRunStatus::Completed => sink.on_event(WorkflowRuntimeEvent::RunCompleted {
             workflow_id: report.workflow_id.clone(),
-            workflow_name: workflow_name.to_string(),
-            owner_bot_id,
+            workflow_name: meta.workflow_name.clone(),
+            owner_bot_id: meta.owner_bot_id.clone(),
+            owner_user_id: meta.owner_user_id.clone(),
+            target_chat_id: meta.target_chat_id,
+            deliver_to_chat: meta.deliver_to_chat,
+            trigger_source: report.trigger_source.clone(),
+            output_summary,
             report: report.clone(),
         }),
         WorkflowRunStatus::Failed => sink.on_event(WorkflowRuntimeEvent::RunFailed {
             workflow_id: report.workflow_id.clone(),
-            workflow_name: workflow_name.to_string(),
-            owner_bot_id,
+            workflow_name: meta.workflow_name.clone(),
+            owner_bot_id: meta.owner_bot_id.clone(),
+            owner_user_id: meta.owner_user_id.clone(),
+            target_chat_id: meta.target_chat_id,
+            deliver_to_chat: meta.deliver_to_chat,
+            trigger_source: report.trigger_source.clone(),
+            output_summary,
             report: report.clone(),
         }),
         WorkflowRunStatus::PausedForApproval => {
+            let reason = report
+                .pending_approval_reason
+                .clone()
+                .unwrap_or_else(|| "Workflow approval required".to_string());
             sink.on_event(WorkflowRuntimeEvent::CheckpointRequired {
                 workflow_id: report.workflow_id.clone(),
-                workflow_name: workflow_name.to_string(),
-                owner_bot_id,
+                workflow_name: meta.workflow_name.clone(),
+                owner_bot_id: meta.owner_bot_id.clone(),
+                owner_user_id: meta.owner_user_id.clone(),
+                target_chat_id: meta.target_chat_id,
+                deliver_to_chat: meta.deliver_to_chat,
+                trigger_source: report.trigger_source.clone(),
+                output_summary: reason.clone(),
                 run_id: report.run_id.clone(),
                 status: report.status,
-                reason: report
-                    .pending_approval_reason
-                    .clone()
-                    .unwrap_or_else(|| "Workflow approval required".to_string()),
+                reason,
                 page_url: None,
                 screenshot_path: None,
             })
         }
         WorkflowRunStatus::PausedForTakeover => {
             let req = report.pending_takeover.as_ref();
+            let reason = req
+                .map(|r| r.reason.clone())
+                .unwrap_or_else(|| "Human takeover checkpoint required".to_string());
             sink.on_event(WorkflowRuntimeEvent::CheckpointRequired {
                 workflow_id: report.workflow_id.clone(),
-                workflow_name: workflow_name.to_string(),
-                owner_bot_id,
+                workflow_name: meta.workflow_name.clone(),
+                owner_bot_id: meta.owner_bot_id.clone(),
+                owner_user_id: meta.owner_user_id.clone(),
+                target_chat_id: meta.target_chat_id,
+                deliver_to_chat: meta.deliver_to_chat,
+                trigger_source: report.trigger_source.clone(),
+                output_summary: reason.clone(),
                 run_id: report.run_id.clone(),
                 status: report.status,
-                reason: req
-                    .map(|r| r.reason.clone())
-                    .unwrap_or_else(|| "Human browser takeover required".to_string()),
+                reason,
                 page_url: req.and_then(|r| r.page_url.clone()),
                 screenshot_path: req.and_then(|r| r.screenshot_path.clone()),
             })

@@ -2571,6 +2571,13 @@ pub fn apply_workflow_ui_action(
                         "auto_checkpoint_on_protected_page".to_string(),
                         WorkflowFieldValue::Bool(true),
                     );
+                } else if run_mode == "computer_script"
+                    && !node.fields.contains_key("auto_checkpoint_on_blocked")
+                {
+                    node.fields.insert(
+                        "auto_checkpoint_on_blocked".to_string(),
+                        WorkflowFieldValue::Bool(true),
+                    );
                 } else if run_mode == "http_fetch" && !node.fields.contains_key("http_method") {
                     node.fields.insert(
                         "http_method".to_string(),
@@ -7454,6 +7461,13 @@ fn render_interactive_node_card<V: 'static>(
                 let raw = node_field_str(node, "run_mode");
                 if !raw.is_empty() {
                     raw
+                } else if !node_field_str(node, "computer_app_json").is_empty()
+                    || !node_field_str(node, "computer_app").is_empty()
+                    || !node_field_str(node, "computer_steps_json").is_empty()
+                    || !node_field_str(node, "computer_steps").is_empty()
+                    || !node_field_str(node, "computer_target_app").is_empty()
+                {
+                    "computer_script"
                 } else if !node_field_str(node, "browser_url").is_empty()
                     || !node_field_str(node, "browser_steps_json").is_empty()
                 {
@@ -7476,6 +7490,7 @@ fn render_interactive_node_card<V: 'static>(
             };
             let mut mode_row = div().flex().flex_wrap().gap(px(4.0));
             for (mid, zh_lbl, en_lbl) in [
+                ("computer_script", "电脑/软件", "Computer"),
                 ("browser_script", "浏览器脚本", "Browser"),
                 ("shell_script", "纯脚本", "Script"),
                 ("http_fetch", "HTTP", "HTTP"),
@@ -7518,6 +7533,39 @@ fn render_interactive_node_card<V: 'static>(
             card_inner = card_inner.child(mode_row);
 
             match cur_mode {
+                "computer_script" => {
+                    card_inner = card_inner
+                        .child(render_inline_field(
+                            "computer_target_app",
+                            tr_str(
+                                lang,
+                                "目标桌面软件名称 (如 Excel / 微信 / Finder)",
+                                "Target desktop app (e.g. Excel / Finder / Safari)",
+                            ),
+                            28.0,
+                            cx,
+                        ))
+                        .child(render_inline_field(
+                            "computer_steps",
+                            tr_str(
+                                lang,
+                                "电脑自动化步骤 JSON (0 Token，可由对话蒸馏生成)…",
+                                "ComputerStep JSON array (0 Token, distillable from chat)…",
+                            ),
+                            62.0,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(text_mut)
+                                .child(tr_str(
+                                    lang,
+                                    "CUA 2.0 后台优先 · 0 Token · 严格遵循授权与急停开关",
+                                    "CUA 2.0 background-first · 0 Token · honors kill-switch",
+                                )),
+                        );
+                }
                 "browser_script" => {
                     card_inner = card_inner
                         .child(render_inline_field(

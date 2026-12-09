@@ -20,7 +20,7 @@ use crate::workflows::model::{
     DurableWorkflow, ResumeDecision, WorkflowRunOptions, WorkflowRunReport, WorkflowRunStatus,
 };
 use crate::workflows::runtime::DurableWorkflowEngine;
-use crate::workflows::service_types::{WorkflowEventSink, emit_report_event};
+use crate::workflows::service_types::{WorkflowEventMeta, WorkflowEventSink, emit_report_event};
 use crate::workflows::store::WorkflowRegistry;
 
 /// JSON payload stored inside [`ScheduledJob::payload_json`] for standalone zero-token workflow jobs.
@@ -46,7 +46,7 @@ pub struct RegistryWorkflowJobPayload {
 
 /// Implements [`JobExecutor`] so [`crate::scheduler::FabushiScheduler`] can fire
 /// registered [`WorkflowRegistry`] workflows, sleep-resume timers, or inline
-/// [`ScheduledWorkflowPayload`]s directly at 0 LLM tokens.
+/// [`ScheduledWorkflowPayload`]s directly via [`DurableWorkflowEngine`].
 pub struct WorkflowSchedulerAdapter {
     engine: Arc<DurableWorkflowEngine>,
     registry: Option<Arc<WorkflowRegistry>>,
@@ -77,6 +77,12 @@ impl WorkflowSchedulerAdapter {
     pub fn with_event_sink(mut self, sink: Arc<dyn WorkflowEventSink>) -> Self {
         self.event_sink = Some(sink);
         self
+    }
+
+    fn resolve_event_sink(&self) -> Option<Arc<dyn WorkflowEventSink>> {
+        self.event_sink
+            .clone()
+            .or_else(|| self.engine.event_sink())
     }
 
     async fn dispatch(
@@ -132,8 +138,7 @@ impl WorkflowSchedulerAdapter {
                         record.owner_bot_id.as_deref(),
                         trigger_inputs.as_object_mut(),
                     ) {
-                        obj.entry("owner_bot_id".to_string())
-                            .or_insert_with(|| Value::String(bot_id.to_string()));
+                        obj.insert("owner_bot_id".to_string(), Value::String(bot_id.to_string()));
                     }
                     self.engine
                         .run_with_options(
@@ -144,6 +149,9 @@ impl WorkflowSchedulerAdapter {
                                 inputs: trigger_inputs,
                                 surface: ref_payload.surface,
                                 strict_zero_token: record.mode.is_strictly_zero_token(),
+                                owner_bot_id: record.owner_bot_id.clone(),
+                                owner_user_id: record.owner_user_id.clone(),
+                                target_chat_id: record.target_chat_id,
                             },
                         )
                         .await
@@ -157,6 +165,16 @@ impl WorkflowSchedulerAdapter {
                     report.status,
                     now_ms,
                 );
+                // Keep one-shot `OnceAt` workflow records marked disabled once fired by the
+                // scheduler so restarts never re-arm or spuriously re-fire completed timers.
+                if ref_payload.kind == "workflow_ref"
+                    && !ctx.dry_run
+                    && ctx.trigger_source == "schedule"
+                    && matches!(record.schedule, Some(ScheduleSpec::OnceAt { .. }))
+                {
+                    let _ = registry.set_enabled(&record.workflow_id, false);
+                }
+
                 if report.status == WorkflowRunStatus::PausedForSleep {
                     if let (Some(resume_ms), Some(sched)) = (
                         report.resume_after_ms,
@@ -183,13 +201,9 @@ impl WorkflowSchedulerAdapter {
                         }
                     }
                 }
-                if let Some(ref sink) = self.event_sink {
-                    emit_report_event(
-                        sink.as_ref(),
-                        &record.name,
-                        record.owner_bot_id.as_deref(),
-                        &report,
-                    );
+                if let Some(sink) = self.resolve_event_sink() {
+                    let meta = WorkflowEventMeta::from_record(&record);
+                    emit_report_event(sink.as_ref(), &meta, &report);
                 }
                 return finalize_report_value(report);
             }
@@ -210,10 +224,6 @@ impl WorkflowSchedulerAdapter {
         } else {
             std::mem::take(&mut payload.trigger_payload)
         };
-        let inline_owner_bot_id = trigger_payload
-            .get("owner_bot_id")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
 
         let report = self
             .engine
@@ -224,19 +234,15 @@ impl WorkflowSchedulerAdapter {
                     trigger_source: ctx.trigger_source.clone(),
                     inputs: trigger_payload,
                     surface: payload.surface,
-                    strict_zero_token: false,
+                    ..WorkflowRunOptions::default()
                 },
             )
             .await
             .map_err(|e| e.to_string())?;
 
-        if let Some(ref sink) = self.event_sink {
-            emit_report_event(
-                sink.as_ref(),
-                &payload.workflow.name,
-                inline_owner_bot_id.as_deref(),
-                &report,
-            );
+        if let Some(sink) = self.resolve_event_sink() {
+            let meta = WorkflowEventMeta::anonymous(&payload.workflow.name);
+            emit_report_event(sink.as_ref(), &meta, &report);
         }
         finalize_report_value(report)
     }

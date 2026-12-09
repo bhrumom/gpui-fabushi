@@ -17,6 +17,7 @@ use fabushi_harness::mcp::{
     FabushiMcpHub, McpRegisteredTool, McpServerDescriptor, McpServerHealth, McpToolRiskLevel,
 };
 use fabushi_harness::memory::{FabushiMemoryService, L1MemoryLimits};
+use fabushi_harness::security::BotPolicyStore;
 use fabushi_harness::security::approval::ApprovalLedger;
 use fabushi_harness::server_ops::{FabushiServerOps, LOCAL_EXECUTION_HOST_ID};
 use fabushi_harness::storage::FabushiStateDb;
@@ -25,7 +26,7 @@ use fabushi_harness::tools::catalog::{
 };
 use fabushi_harness::workflows::{
     ExecutionSurface, FabushiWorkflowService, SafeWorkflowHttpClient, VaultWorkflowSecretResolver,
-    WorkflowBootRecoveryReport,
+    WorkflowBootRecoveryReport, WorkflowEventSink,
 };
 use gpui_telegram_agent::hermes::toolsets::{ToolsetId, all_builtin_tool_specs};
 use gpui_telegram_core::types::UserId;
@@ -180,6 +181,7 @@ pub struct FabushiHarnessService {
     bootstrap: ResolvedHarnessBootstrap,
     state_db: Arc<FabushiStateDb>,
     memory_service: Arc<FabushiMemoryService>,
+    bot_policies: Arc<BotPolicyStore>,
     workflow_service: Arc<FabushiWorkflowService>,
     workflow_scheduler_started: AtomicBool,
     feed_service: Arc<FabushiFeedService>,
@@ -251,6 +253,7 @@ impl FabushiHarnessService {
             )
             .map_err(|e| format!("Failed to initialize FabushiMemoryService: {e}"))?,
         );
+        let bot_policies = Arc::new(BotPolicyStore::new(Arc::clone(&state_db)));
         let feed_service = Arc::new(FabushiFeedService::new(
             Arc::clone(&state_db),
             Some(Arc::clone(&memory_service)),
@@ -276,7 +279,10 @@ impl FabushiHarnessService {
         }
         let workflow_service = Arc::new(wf_service);
 
-        // Single source of truth: inject the shared FabushiWorkflowService into bot host and DB backend.
+        // Single source of truth: wire per-bot policy store & shared FabushiWorkflowService into
+        // bot host and DB backend. FabushiBotHost::set_workflow_service automatically late-binds
+        // WorkflowAiDriver, WorkflowComputerBackend, and ToolExecutor onto workflow_service.
+        fabushi_bots.set_bot_policies(Arc::clone(&bot_policies));
         fabushi_bots.set_workflow_service(Arc::clone(&workflow_service));
         db.set_workflow_service(Arc::clone(&workflow_service));
 
@@ -288,6 +294,7 @@ impl FabushiHarnessService {
             bootstrap,
             state_db,
             memory_service,
+            bot_policies,
             workflow_service,
             workflow_scheduler_started: AtomicBool::new(false),
             feed_service,
@@ -325,8 +332,15 @@ impl FabushiHarnessService {
     pub fn memory_service(&self) -> &Arc<FabushiMemoryService> {
         &self.memory_service
     }
+    pub fn bot_policies(&self) -> &Arc<BotPolicyStore> {
+        &self.bot_policies
+    }
     pub fn workflow_service(&self) -> &Arc<FabushiWorkflowService> {
         &self.workflow_service
+    }
+    /// Late-binds a [`WorkflowEventSink`] onto the shared server [`FabushiWorkflowService`].
+    pub fn set_workflow_event_sink(&self, sink: Arc<dyn WorkflowEventSink>) {
+        self.workflow_service.set_event_sink(sink);
     }
     pub fn feed_service(&self) -> &Arc<FabushiFeedService> {
         &self.feed_service
@@ -1131,6 +1145,11 @@ mod tests {
             resolve_harness_bootstrap_with_env(&cfg, |k| env_map.get(k).cloned()).expect("boot");
         let svc = FabushiHarnessService::initialize_with_bootstrap(&cfg, &db, bots, boot, tmp)
             .expect("init harness service");
+
+        assert!(svc.fabushi_bots().bot_policies().is_some());
+        assert!(svc.workflow_service().has_ai_driver());
+        assert!(svc.workflow_service().has_computer_backend());
+        assert!(svc.workflow_service().has_tool_executor());
 
         let health = svc.health_dto();
         assert!(health.healthy);

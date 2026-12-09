@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.36.0",
+    "date": "2026-12-09",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.36.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面上线 0 Token 电脑/软件 + 网页 + 脚本一体化工作流与自动凝聚蒸馏：新增原生 `computer_script`（覆盖 20 种确定性桌面与应用操控步骤，含参数化 `{{ param }}` 模板与受阻自动人机接管检查点），并推出 `distill_automation_workflow` 与 `POST /api/v1/fabushi/workflows/distill`，可将已验证的网页、桌面软件与脚本操作轨迹一键凝聚为可复用、可调度的 0 Token 自动化工作流。",
+            "统一生产级 AI / 电脑 / 工具工作流执行内核与主动聊天投递：收口单一权威 `FabushiBotWorkflowAiDriver`、0 Token 电脑执行后端与工具/MCP 执行器并支持桌面端与服务端延迟绑定、审批门控自愈建议与 `BotActivityStore` 活动记录；新增 `delay_secs` / `OnceAt` 一次性定时任务以及 `target_chat_id` + `deliver_to_chat` 主动聊天结果/失败/人工检查点推送，全链路执行严格多租户权限隔离与故障关闭校验。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "统一桌面端、服务端与 CLI 响应式调度与工作流工作台：桌面端「工作流工坊」、Bot 检查器「定时例程」与「全局任务」面板全面接入统一的 `FabushiScheduler` 并无损迁移历史定时任务，实时展示模式徽章（电脑/软件 · 0 Token、浏览器 · 0 Token、纯脚本 · 0 Token、混合工作流、AI 定时）、下一次触发时间、Token 消耗与执行输出预览，支持直接创建自定义定时任务；同步升级 `fabushi workflow` CLI 对 `--delay-secs`、`--computer-steps`/`--computer-app`、`--prompt` 与聊天投递参数的支持。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched first-class 0-Token Computer/Software, Web, and Script automation workflows with one-call distillation: added native `computer_script` workflows (20 deterministic desktop/app automation steps with `{{ param }}` templating and automatic human-takeover checkpoints when blocked) plus `distill_automation_workflow` and `POST /api/v1/fabushi/workflows/distill` to condense verified browser, software, and script traces into reusable, schedulable 0-Token workflows.",
+            "Unified production late-binding `FabushiBotWorkflowAiDriver`, 0-Token `WorkflowComputerBackend`, and `ToolExecutor` across Desktop and Server with approval-gated self-heal proposals and `BotActivityStore` journaling; added restart-safe `delay_secs` / `OnceAt` one-shot timers and `target_chat_id` + `deliver_to_chat` proactive chat delivery for completions, failures, and human checkpoints under strict fail-closed multi-tenant authorization."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Unified Desktop Workflows Studio, Bot Inspector Routines, Global Tasks Workspace, Server `/api/v1/fabushi/{workflows,cron}*`, and `fabushi workflow` CLI on the canonical reactive `FabushiScheduler` with idempotent non-destructive legacy cron migration, accurate mode badges (Computer/Software · 0 Token, Browser · 0 Token, Pure Script · 0 Token, Hybrid, AI Scheduled), interactive custom scheduled-workflow creation, live next-fire & token/output previews, and CLI support for `--delay-secs`, `--computer-steps`/`--computer-app`, `--prompt`, and chat delivery flags."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.35.0",
     "date": "2026-12-09",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.35.0",

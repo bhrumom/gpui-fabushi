@@ -16,19 +16,25 @@ use axum::{
 use bot_browser::script_app::{AutomationScriptApp, ScriptStep};
 use chrono::Utc;
 use fabushi_harness::{
-    CreateWorkflowInput, DurableWorkflow, FABUSHI_INTERNAL_RUNTIME, FabushiWorkflowService,
-    MisfirePolicy, QuickBrowserWorkflowRequest, QuickScriptWorkflowRequest, ResumeDecision,
-    ScheduleSpec, SchedulerError, UpdateWorkflowInput, WorkflowEngineError, WorkflowExecutionMode,
-    WorkflowRecord, WorkflowRunReport, WorkflowRunState, WorkflowServiceError,
-    format_schedule_timestamp,
+    ComputerParameter, ComputerScriptApp, ComputerStep, CreateWorkflowInput,
+    DistillAutomationRequest, DistillSegment, DurableWorkflow, ExecutionSurface,
+    FABUSHI_INTERNAL_RUNTIME, FabushiWorkflowService, FlowNodeKind, MisfirePolicy,
+    QuickBrowserWorkflowRequest, QuickComputerWorkflowRequest, QuickScriptWorkflowRequest,
+    ResumeDecision, ScheduleSpec, SchedulerError, SelfHealPolicy, UpdateWorkflowInput,
+    WorkflowEngineError, WorkflowExecutionMode, WorkflowRecord, WorkflowRunOptions,
+    WorkflowRunReport, WorkflowRunState, WorkflowServiceError, distill_computer_steps_to_app,
+    distill_zero_token_workflow, format_schedule_timestamp, summarize_workflow_report,
 };
-use gpui_telegram_core::types::UserId;
+use gpui_telegram_core::types::{ChatId, UserId};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::routes::hermes::{caller_is_admin, caller_owns_bot_or_admin, parse_bot_id_str_u64};
-use crate::routes::{err_resp, err_resp_with_hint, parse_json_object};
+use crate::routes::hermes::{
+    caller_is_admin, caller_owns_bot_or_admin, is_bot_member_of_chat, is_official_bot,
+    parse_bot_id_str_u64,
+};
+use crate::routes::{check_active_membership, err_resp, err_resp_with_hint, parse_json_object};
 use crate::server::{AppState, AuthBearer};
 
 #[derive(Debug, Default, Deserialize)]
@@ -40,6 +46,16 @@ pub struct WorkflowListQuery {
 #[derive(Debug, Default, Deserialize)]
 pub struct WorkflowRunsQuery {
     pub limit: Option<usize>,
+}
+
+fn parse_delay_secs_value(v: &Value) -> Result<ScheduleSpec, String> {
+    let secs = v
+        .as_i64()
+        .ok_or_else(|| "`delay_secs` must be a positive integer".to_string())?;
+    if secs <= 0 {
+        return Err("`delay_secs` must be > 0".to_string());
+    }
+    Ok(ScheduleSpec::after_secs(secs as u64))
 }
 
 pub(crate) fn parse_schedule_from_value(payload: &Value) -> Result<Option<ScheduleSpec>, String> {
@@ -71,6 +87,12 @@ pub(crate) fn parse_schedule_from_value(payload: &Value) -> Result<Option<Schedu
                     .map_err(|e| format!("Invalid `schedule` object: {e}"))?;
                 return Ok(Some(parsed));
             }
+            if let Some(delay_v) = sched.get("delay_secs").filter(|v| !v.is_null()) {
+                return Ok(Some(parse_delay_secs_value(delay_v)?));
+            }
+            if let Some(run_at_ms) = sched.get("run_at_ms").and_then(Value::as_i64) {
+                return Ok(Some(ScheduleSpec::OnceAt { run_at_ms }));
+            }
             if let Some(expr) = sched
                 .get("expression")
                 .or_else(|| sched.get("cron"))
@@ -92,7 +114,7 @@ pub(crate) fn parse_schedule_from_value(payload: &Value) -> Result<Option<Schedu
                 }));
             }
             return Err(
-                "Invalid `schedule` object: expected `kind` (`cron`|`interval`|`once_at`) or `expression`"
+                "Invalid `schedule` object: expected `kind` (`cron`|`interval`|`once_at`), `expression`, `delay_secs`, or `run_at_ms`"
                     .to_string(),
             );
         }
@@ -136,11 +158,42 @@ pub(crate) fn parse_schedule_from_value(payload: &Value) -> Result<Option<Schedu
         }));
     }
 
-    if let Some(run_at_ms) = payload.get("run_at_ms").and_then(Value::as_i64) {
+    if let Some(delay_v) = payload.get("delay_secs").filter(|v| !v.is_null()) {
+        return Ok(Some(parse_delay_secs_value(delay_v)?));
+    }
+
+    if let Some(run_at_v) = payload.get("run_at_ms").filter(|v| !v.is_null()) {
+        let run_at_ms = run_at_v
+            .as_i64()
+            .ok_or_else(|| "`run_at_ms` must be an integer Unix timestamp in ms".to_string())?;
         return Ok(Some(ScheduleSpec::OnceAt { run_at_ms }));
     }
 
     Ok(None)
+}
+
+pub(crate) fn parse_target_chat_id_patch(payload: &Value) -> Result<Option<Option<i64>>, String> {
+    let raw = payload
+        .get("target_chat_id")
+        .or_else(|| payload.get("chat_id"));
+    match raw {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => v
+            .as_i64()
+            .map(|cid| Ok(Some(Some(cid))))
+            .unwrap_or_else(|| Err("`target_chat_id` must be an integer or null".to_string())),
+    }
+}
+
+pub(crate) fn parse_deliver_to_chat_opt(payload: &Value) -> Result<Option<bool>, String> {
+    match payload.get("deliver_to_chat") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(|b| Ok(Some(b)))
+            .unwrap_or_else(|| Err("`deliver_to_chat` must be a boolean".to_string())),
+    }
 }
 
 pub(crate) fn parse_misfire_from_value(payload: &Value) -> Result<MisfirePolicy, String> {
@@ -235,6 +288,87 @@ fn parse_string_map(val: Option<&Value>) -> Result<BTreeMap<String, String>, Str
     Ok(out)
 }
 
+fn parse_computer_app_from_value(
+    payload: &Value,
+    default_name: &str,
+    default_desc: &str,
+) -> Result<Option<ComputerScriptApp>, String> {
+    if let Some(raw_app) = payload.get("computer_app") {
+        if !raw_app.is_null() {
+            let app: ComputerScriptApp = if let Some(s) = raw_app.as_str() {
+                serde_json::from_str(s)
+                    .map_err(|e| format!("Invalid `computer_app` JSON string: {e}"))?
+            } else {
+                serde_json::from_value(raw_app.clone())
+                    .map_err(|e| format!("Invalid `computer_app` object: {e}"))?
+            };
+            return Ok(Some(app));
+        }
+    }
+
+    if let Some(raw_steps) = payload.get("computer_steps") {
+        if !raw_steps.is_null() {
+            let steps: Vec<ComputerStep> = if let Some(s) = raw_steps.as_str() {
+                serde_json::from_str(s)
+                    .map_err(|e| format!("Invalid `computer_steps` JSON string: {e}"))?
+            } else {
+                serde_json::from_value(raw_steps.clone())
+                    .map_err(|e| format!("Invalid `computer_steps` array: {e}"))?
+            };
+            let name = if default_name.trim().is_empty() {
+                "Computer Workflow".to_string()
+            } else {
+                default_name.trim().to_string()
+            };
+            let target_app = payload
+                .get("target_app")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let computer_node_id = payload
+                .get("computer_node_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let parameters: Vec<ComputerParameter> = payload
+                .get("computer_parameters")
+                .or_else(|| payload.get("app_parameters"))
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    serde_json::from_value(v.clone())
+                        .map_err(|e| format!("Invalid `computer_parameters`: {e}"))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let mut app = distill_computer_steps_to_app(
+                None,
+                name,
+                default_desc,
+                target_app,
+                computer_node_id,
+                steps,
+                parameters,
+            )?;
+            if let Some(bundle_id) = payload
+                .get("target_bundle_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                app.target_bundle_id = Some(bundle_id.to_string());
+            }
+            if let Some(bg) = payload.get("background_preferred").and_then(Value::as_bool) {
+                app.background_preferred = bg;
+            }
+            return Ok(Some(app));
+        }
+    }
+
+    Ok(None)
+}
+
 fn parse_browser_app_from_value(
     payload: &Value,
     default_name: &str,
@@ -314,24 +448,39 @@ fn parse_durable_workflow_from_value(payload: &Value) -> Result<Option<DurableWo
     Ok(None)
 }
 
-fn parse_mode_str(raw: &str) -> Option<(WorkflowExecutionMode, bool)> {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower == "browser_script" || lower == "browser" {
-        return Some((WorkflowExecutionMode::ZeroTokenWorkflow, true));
-    }
-    WorkflowExecutionMode::parse(&lower).map(|m| (m, false))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModeFlavor {
+    Generic,
+    Browser,
+    Computer,
 }
 
-/// Returns `true` when an incoming `/cron` or `cron_op` payload specifies a zero-token script,
-/// browser script, or durable workflow rather than a legacy LLM-prompt-only cron job.
+fn parse_mode_str(raw: &str) -> Option<(WorkflowExecutionMode, ModeFlavor)> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "browser_script" | "browser" | "zero_token_browser" => Some((
+            WorkflowExecutionMode::ZeroTokenWorkflow,
+            ModeFlavor::Browser,
+        )),
+        "computer_script" | "desktop_script" | "zero_token_computer" | "computer" => Some((
+            WorkflowExecutionMode::ZeroTokenWorkflow,
+            ModeFlavor::Computer,
+        )),
+        _ => WorkflowExecutionMode::parse(&lower).map(|m| (m, ModeFlavor::Generic)),
+    }
+}
+
+/// Returns `true` when an incoming `/cron` or `cron_op` payload specifies a workflow-backed
+/// execution mode (script, browser_script, computer_script, durable workflow, segments) or
+/// Layer-1 one-shot/interval schedule (`delay_secs`, `run_at_ms`, `interval_secs`, `interval_ms`).
 pub(crate) fn payload_is_workflow_backed(payload: &Value) -> bool {
     if let Some(raw_mode) = payload
         .get("execution_mode")
         .or_else(|| payload.get("mode"))
         .and_then(Value::as_str)
     {
-        if let Some((mode, is_browser)) = parse_mode_str(raw_mode) {
-            if is_browser || mode != WorkflowExecutionMode::AiPrompt {
+        if let Some((mode, flavor)) = parse_mode_str(raw_mode) {
+            if flavor != ModeFlavor::Generic || mode != WorkflowExecutionMode::AiPrompt {
                 return true;
             }
         }
@@ -342,10 +491,17 @@ pub(crate) fn payload_is_workflow_backed(payload: &Value) -> bool {
         "program",
         "workflow_json",
         "workflow",
+        "computer_app",
+        "computer_steps",
         "browser_app",
         "browser_steps",
+        "segments",
         "app",
         "nodes",
+        "delay_secs",
+        "run_at_ms",
+        "interval_secs",
+        "interval_ms",
     ] {
         if let Some(v) = payload.get(key) {
             match v {
@@ -359,7 +515,8 @@ pub(crate) fn payload_is_workflow_backed(payload: &Value) -> bool {
 }
 
 /// Builds a `(DurableWorkflow, WorkflowExecutionMode, Option<ScheduleSpec>)` tuple from any
-/// supported API payload (full `DurableWorkflow`, quick script, or quick browser script).
+/// supported API payload (full `DurableWorkflow`, `computer_script`, `browser_script`, `script`,
+/// or `ai_prompt`).
 pub(crate) fn build_validation_target_from_json(
     payload: &Value,
 ) -> Result<(DurableWorkflow, WorkflowExecutionMode, Option<ScheduleSpec>), String> {
@@ -390,7 +547,7 @@ pub(crate) fn build_validation_target_from_json(
         .map(|s| {
             parse_mode_str(s).ok_or_else(|| {
                 format!(
-                    "Invalid workflow mode '{s}' (expected script|zero_token_script|browser_script|workflow|zero_token_workflow|hybrid_workflow|ai_prompt)"
+                    "Invalid workflow mode '{s}' (expected script|zero_token_script|browser_script|computer_script|workflow|zero_token_workflow|hybrid_workflow|ai_prompt)"
                 )
             })
         })
@@ -422,6 +579,33 @@ pub(crate) fn build_validation_target_from_json(
     };
     let workflow_id = requested_id.unwrap_or_else(|| format!("wf_{}", Uuid::new_v4().simple()));
     let name = requested_name.unwrap_or_else(|| "Fabushi Workflow".to_string());
+
+    if let Some(app) = parse_computer_app_from_value(payload, &name, &description)? {
+        let params = parse_string_map(payload.get("params"))?;
+        let auto_checkpoint = payload
+            .get("auto_checkpoint_on_blocked")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let mut wf = DurableWorkflow::computer_script(workflow_id, name, trigger_src, app, params);
+        if let Some(node) = wf.nodes.get_mut(1) {
+            if let FlowNodeKind::Run { ops, .. } = &mut node.kind {
+                if let Some(fabushi_harness::RunOp::ComputerScript {
+                    auto_checkpoint_on_blocked,
+                    ..
+                }) = ops.first_mut()
+                {
+                    *auto_checkpoint_on_blocked = auto_checkpoint;
+                }
+            }
+        }
+        if !description.trim().is_empty() {
+            wf.description = description;
+        }
+        let mode = mode_hint
+            .map(|(m, _)| m)
+            .unwrap_or(WorkflowExecutionMode::ZeroTokenWorkflow);
+        return Ok((wf, mode, schedule));
+    }
 
     if let Some(app) = parse_browser_app_from_value(payload, &name, &description)? {
         let params = parse_string_map(payload.get("params"))?;
@@ -514,7 +698,39 @@ pub(crate) fn build_validation_target_from_json(
         return Ok((wf, mode, schedule));
     }
 
-    Err("Missing workflow definition: provide `workflow`/`workflow_json`, `inline_script`/`script_program`, or `browser_app`/`browser_steps`".to_string())
+    let prompt = payload
+        .get("prompt")
+        .or_else(|| payload.get("prompt_template"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if prompt.is_some() || matches!(mode_hint, Some((WorkflowExecutionMode::AiPrompt, _))) {
+        let prompt_str = prompt.ok_or_else(|| {
+            "Missing required non-empty `prompt` for `ai_prompt` workflow".to_string()
+        })?;
+        let model = payload
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let max_tokens = payload
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let mut wf =
+            DurableWorkflow::ai_prompt(workflow_id, name, trigger_src, prompt_str, model, max_tokens);
+        if !description.trim().is_empty() {
+            wf.description = description;
+        }
+        let mode = mode_hint
+            .map(|(m, _)| m)
+            .unwrap_or(WorkflowExecutionMode::AiPrompt);
+        return Ok((wf, mode, schedule));
+    }
+
+    Err("Missing workflow definition: provide `workflow`/`workflow_json`, `computer_app`/`computer_steps`, `browser_app`/`browser_steps`, `inline_script`/`script_program`, or `prompt`".to_string())
 }
 
 /// Creates a persisted workflow via [`FabushiWorkflowService`] from any supported API payload.
@@ -527,6 +743,12 @@ pub(crate) fn create_workflow_from_json(
     let schedule = parse_schedule_from_value(payload).map_err(WorkflowServiceError::Validation)?;
     let misfire_policy =
         parse_misfire_from_value(payload).map_err(WorkflowServiceError::Validation)?;
+    let target_chat_id = parse_target_chat_id_patch(payload)
+        .map_err(WorkflowServiceError::Validation)?
+        .flatten();
+    let deliver_to_chat = parse_deliver_to_chat_opt(payload)
+        .map_err(WorkflowServiceError::Validation)?
+        .unwrap_or(target_chat_id.is_some());
     let enabled = payload
         .get("enabled")
         .and_then(Value::as_bool)
@@ -558,7 +780,7 @@ pub(crate) fn create_workflow_from_json(
         .map(|s| {
             parse_mode_str(s).ok_or_else(|| {
                 WorkflowServiceError::Validation(format!(
-                    "Invalid workflow mode '{s}' (expected script|zero_token_script|browser_script|workflow|zero_token_workflow|hybrid_workflow|ai_prompt)"
+                    "Invalid workflow mode '{s}' (expected script|zero_token_script|browser_script|computer_script|workflow|zero_token_workflow|hybrid_workflow|ai_prompt)"
                 ))
             })
         })
@@ -585,6 +807,8 @@ pub(crate) fn create_workflow_from_json(
         return svc.create_workflow(CreateWorkflowInput {
             owner_bot_id,
             owner_user_id,
+            target_chat_id,
+            deliver_to_chat,
             mode,
             workflow: wf,
             schedule,
@@ -596,6 +820,32 @@ pub(crate) fn create_workflow_from_json(
     let name = requested_name.ok_or_else(|| {
         WorkflowServiceError::Validation("Missing required `name` for workflow".to_string())
     })?;
+
+    if let Some(app) = parse_computer_app_from_value(payload, &name, &description)
+        .map_err(WorkflowServiceError::Validation)?
+    {
+        let params =
+            parse_string_map(payload.get("params")).map_err(WorkflowServiceError::Validation)?;
+        let auto_checkpoint_on_blocked = payload
+            .get("auto_checkpoint_on_blocked")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        return svc.create_computer_script_workflow(QuickComputerWorkflowRequest {
+            workflow_id: requested_id,
+            name,
+            description,
+            owner_bot_id,
+            owner_user_id,
+            target_chat_id,
+            deliver_to_chat,
+            app,
+            params,
+            auto_checkpoint_on_blocked,
+            schedule,
+            misfire_policy,
+            enabled,
+        });
+    }
 
     if let Some(app) = parse_browser_app_from_value(payload, &name, &description)
         .map_err(WorkflowServiceError::Validation)?
@@ -614,6 +864,8 @@ pub(crate) fn create_workflow_from_json(
             description,
             owner_bot_id,
             owner_user_id,
+            target_chat_id,
+            deliver_to_chat,
             app,
             params,
             session_namespace,
@@ -660,6 +912,8 @@ pub(crate) fn create_workflow_from_json(
             description,
             owner_bot_id,
             owner_user_id,
+            target_chat_id,
+            deliver_to_chat,
             interpreter,
             inline_script,
             program,
@@ -673,8 +927,59 @@ pub(crate) fn create_workflow_from_json(
         });
     }
 
+    let prompt = payload
+        .get("prompt")
+        .or_else(|| payload.get("prompt_template"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if prompt.is_some() || matches!(mode_hint, Some((WorkflowExecutionMode::AiPrompt, _))) {
+        let prompt_str = prompt.ok_or_else(|| {
+            WorkflowServiceError::Validation(
+                "Missing required non-empty `prompt` for `ai_prompt` workflow".to_string(),
+            )
+        })?;
+        let workflow_id =
+            requested_id.unwrap_or_else(|| format!("wf_{}", Uuid::new_v4().simple()));
+        let trigger_src = if schedule.is_some() {
+            "schedule"
+        } else {
+            "manual"
+        };
+        let model = payload
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let max_tokens = payload
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let mut wf =
+            DurableWorkflow::ai_prompt(workflow_id, name, trigger_src, prompt_str, model, max_tokens);
+        if !description.trim().is_empty() {
+            wf.description = description;
+        }
+        let mode = mode_hint
+            .map(|(m, _)| m)
+            .unwrap_or(WorkflowExecutionMode::AiPrompt);
+        return svc.create_workflow(CreateWorkflowInput {
+            owner_bot_id,
+            owner_user_id,
+            target_chat_id,
+            deliver_to_chat,
+            mode,
+            workflow: wf,
+            schedule,
+            misfire_policy,
+            enabled,
+        });
+    }
+
     Err(WorkflowServiceError::Validation(
-        "Missing workflow definition: provide `workflow`/`workflow_json`, `inline_script`/`script_program`, or `browser_app`/`browser_steps`"
+        "Missing workflow definition: provide `workflow`/`workflow_json`, `computer_app`/`computer_steps`, `browser_app`/`browser_steps`, `inline_script`/`script_program`, or `prompt`"
             .to_string(),
     ))
 }
@@ -714,6 +1019,7 @@ pub(crate) fn build_update_input_from_json(
         || payload.get("cron").is_some()
         || payload.get("interval_ms").is_some()
         || payload.get("interval_secs").is_some()
+        || payload.get("delay_secs").is_some()
         || payload.get("run_at_ms").is_some();
     if has_schedule_key {
         let parsed =
@@ -726,6 +1032,16 @@ pub(crate) fn build_update_input_from_json(
     }
     if let Some(enabled) = payload.get("enabled").and_then(Value::as_bool) {
         patch.enabled = Some(enabled);
+    }
+    if let Some(chat_patch) =
+        parse_target_chat_id_patch(payload).map_err(WorkflowServiceError::Validation)?
+    {
+        patch.target_chat_id = Some(chat_patch);
+    }
+    if let Some(deliver) =
+        parse_deliver_to_chat_opt(payload).map_err(WorkflowServiceError::Validation)?
+    {
+        patch.deliver_to_chat = Some(deliver);
     }
     Ok(patch)
 }
@@ -814,6 +1130,15 @@ pub(crate) fn compute_next_run_info(
     (next_ms, formatted)
 }
 
+fn extract_ai_prompt_from_workflow(wf: &DurableWorkflow) -> Option<String> {
+    wf.nodes.iter().find_map(|n| match &n.kind {
+        FlowNodeKind::AiStep {
+            prompt_template, ..
+        } if !prompt_template.trim().is_empty() => Some(prompt_template.clone()),
+        _ => None,
+    })
+}
+
 pub(crate) fn workflow_record_to_dto(
     svc: &FabushiWorkflowService,
     rec: &WorkflowRecord,
@@ -833,6 +1158,26 @@ pub(crate) fn workflow_record_to_dto(
         Value::String(rec.mode.as_str().to_string()),
     );
     obj.insert(
+        "zero_token".to_string(),
+        Value::Bool(rec.mode.is_strictly_zero_token()),
+    );
+    obj.insert(
+        "has_computer_script".to_string(),
+        Value::Bool(rec.workflow.has_computer_script()),
+    );
+    obj.insert(
+        "has_browser_script".to_string(),
+        Value::Bool(rec.workflow.has_browser_script()),
+    );
+    obj.insert(
+        "has_shell_script".to_string(),
+        Value::Bool(rec.workflow.has_shell_script()),
+    );
+    obj.insert(
+        "has_ai_step".to_string(),
+        Value::Bool(rec.workflow.has_ai_step()),
+    );
+    obj.insert(
         "next_run_at_ms".to_string(),
         next_run_at_ms.map_or(Value::Null, |ms| json!(ms)),
     );
@@ -850,6 +1195,8 @@ pub(crate) fn workflow_record_to_cron_dto(
     let (schedule_str, timezone) = schedule_expression_and_tz(rec.schedule.as_ref());
     let (next_run_ms, next_run_formatted) = compute_next_run_info(svc, rec);
     let bot_id = rec.owner_bot_id.as_deref().and_then(parse_bot_id_str_u64);
+    let prompt = extract_ai_prompt_from_workflow(&rec.workflow)
+        .unwrap_or_else(|| rec.description.clone());
     json!({
         "job_id": rec.workflow_id,
         "id": rec.workflow_id,
@@ -859,14 +1206,19 @@ pub(crate) fn workflow_record_to_cron_dto(
         "schedule": schedule_str,
         "schedule_spec": rec.schedule,
         "timezone": timezone,
-        "prompt": rec.description,
+        "prompt": prompt,
         "execution_mode": rec.mode.as_str(),
         "mode": rec.mode.as_str(),
         "runtime": FABUSHI_INTERNAL_RUNTIME,
-        "chat_id": Value::Null,
+        "chat_id": rec.target_chat_id,
+        "target_chat_id": rec.target_chat_id,
+        "deliver_to_chat": rec.deliver_to_chat,
         "bot_id": bot_id,
         "enabled": rec.enabled,
         "version": rec.version,
+        "has_computer_script": rec.workflow.has_computer_script(),
+        "has_browser_script": rec.workflow.has_browser_script(),
+        "has_ai_step": rec.workflow.has_ai_step(),
         "last_run_id": rec.last_run_id,
         "last_run_ms": rec.last_run_at_ms,
         "next_run_ms": next_run_ms,
@@ -878,52 +1230,7 @@ pub(crate) fn workflow_record_to_cron_dto(
 }
 
 pub(crate) fn summarize_run_report(report: &WorkflowRunReport) -> String {
-    if let Some(ref err) = report.error {
-        return format!("Failed: {err}");
-    }
-    if let Some(ref takeover) = report.pending_takeover {
-        return format!("Paused for takeover: {}", takeover.reason);
-    }
-    if let Some(ref reason) = report.pending_approval_reason {
-        return format!("Paused for approval: {reason}");
-    }
-    for trace in report.traces.iter().rev() {
-        if let Some(ref stdout) = trace.stdout_preview {
-            let trimmed = stdout.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-        if let Some(ref err) = trace.error {
-            let trimmed = err.trim();
-            if !trimmed.is_empty() {
-                return format!("Error: {trimmed}");
-            }
-        }
-        if let Some(ref out) = trace.output {
-            if let Some(s) = out.as_str() {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
-            }
-        }
-    }
-    if report.dry_run {
-        format!(
-            "Dry-run {} ({} steps, {} LLM tokens)",
-            report.status.as_str(),
-            report.steps_executed,
-            report.llm_tokens_used
-        )
-    } else {
-        format!(
-            "{} ({} steps, {} LLM tokens)",
-            report.status.as_str(),
-            report.steps_executed,
-            report.llm_tokens_used
-        )
-    }
+    summarize_workflow_report(report)
 }
 
 pub(crate) fn summarize_run_state(run: &WorkflowRunState) -> String {
@@ -937,6 +1244,23 @@ pub(crate) fn summarize_run_state(run: &WorkflowRunState) -> String {
         return format!("Paused for approval: {reason}");
     }
     for trace in run.traces.iter().rev() {
+        if let Some(ref out) = trace.output {
+            if let Some(s) = out.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return s.to_string();
+            }
+            if let Some(obj) = out.as_object() {
+                for key in ["response_text", "text", "answer", "summary", "stdout"] {
+                    if let Some(s) = obj
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return s.to_string();
+                    }
+                }
+            }
+        }
         if let Some(ref stdout) = trace.stdout_preview {
             let trimmed = stdout.trim();
             if !trimmed.is_empty() {
@@ -1000,7 +1324,9 @@ pub(crate) fn authorize_workflow_access(
         return Ok(());
     }
     if let Some(ref owner_bot) = rec.owner_bot_id {
-        if owner_bot.starts_with(&format!("user_{}_", user_id.0)) {
+        if owner_bot.starts_with(&format!("user_{}_", user_id.0))
+            || owner_bot == &format!("user_{}", user_id.0)
+        {
             return Ok(());
         }
         if let Some(bid) = parse_bot_id_str_u64(owner_bot) {
@@ -1013,6 +1339,70 @@ pub(crate) fn authorize_workflow_access(
         StatusCode::FORBIDDEN,
         "forbidden",
         "Only the workflow owner or server admin can access this workflow",
+    ))
+}
+
+/// Fail-closed multi-tenant validation of requested `owner_bot_id` and `target_chat_id`
+/// before persisting or dry-running a workflow for `user_id`.
+pub(crate) fn authorize_owner_bot_and_target_chat(
+    state: &AppState,
+    user_id: UserId,
+    owner_bot_id: Option<&str>,
+    target_chat_id: Option<i64>,
+) -> Result<(), Response> {
+    let is_admin = caller_is_admin(state, user_id);
+    if !is_admin {
+        if let Some(cid) = target_chat_id {
+            check_active_membership(state, ChatId(cid), user_id)?;
+        }
+    }
+
+    let Some(bot_str) = owner_bot_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if is_admin {
+        return Ok(());
+    }
+
+    if bot_str.starts_with("user_") {
+        let exact = format!("user_{}", user_id.0);
+        let prefix = format!("user_{}_", user_id.0);
+        if bot_str == exact || bot_str.starts_with(&prefix) {
+            return Ok(());
+        }
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Cannot bind workflow to another user's isolated core scope",
+        ));
+    }
+
+    let resolved_bid = parse_bot_id_str_u64(bot_str).or_else(|| {
+        state
+            .fabushi_bots
+            .get_by_agent_id_or_username(bot_str)
+            .and_then(|inst| u64::try_from(inst.bot_user_id).ok().filter(|id| *id > 0))
+    });
+    let Some(bid) = resolved_bid else {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner or server admin can bind this bot_id to a workflow",
+        ));
+    };
+
+    if caller_owns_bot_or_admin(state, user_id, bid).is_ok() {
+        return Ok(());
+    }
+    if let Some(cid) = target_chat_id {
+        if is_official_bot(state, bid) || is_bot_member_of_chat(state, bid, ChatId(cid)) {
+            return Ok(());
+        }
+    }
+    Err(err_resp(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "Only the bot owner or server admin can bind this bot_id to a workflow",
     ))
 }
 
@@ -1043,7 +1433,7 @@ pub(crate) fn map_workflow_service_err(err: WorkflowServiceError) -> Response {
             StatusCode::BAD_REQUEST,
             "invalid_schedule",
             &msg,
-            "Use 5-field cron (`0 9 1 * *`), macro (`@monthly`, `@daily`), `@every <dur>`, and valid IANA timezone (`Asia/Shanghai`, `UTC`).",
+            "Use 5-field cron (`0 9 1 * *`), macro (`@monthly`, `@daily`), `@every <dur>`, `delay_secs`, `run_at_ms`, and valid IANA timezone (`Asia/Shanghai`, `UTC`).",
         ),
         WorkflowServiceError::Engine(WorkflowEngineError::RunNotFound { run_id }) => err_resp(
             StatusCode::NOT_FOUND,
@@ -1085,6 +1475,19 @@ pub(crate) fn map_workflow_service_err(err: WorkflowServiceError) -> Response {
             &fabushi_harness::engine::p0::bounded_diag_snippet(&other.to_string(), 400),
         ),
     }
+}
+
+fn extract_owner_bot_id_from_payload(payload: &Value) -> Option<String> {
+    payload
+        .get("owner_bot_id")
+        .or_else(|| payload.get("bot_id"))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| v.as_u64().filter(|n| *n > 0).map(|n| n.to_string()))
+        })
 }
 
 // ============================================================================
@@ -1134,22 +1537,18 @@ pub async fn workflows_create(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let owner_bot_id = payload
-        .get("owner_bot_id")
-        .or_else(|| payload.get("bot_id"))
-        .and_then(|v| {
-            v.as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| v.as_u64().filter(|n| *n > 0).map(|n| n.to_string()))
-        });
-    if let Some(ref bot_str) = owner_bot_id {
-        if let Some(bid) = parse_bot_id_str_u64(bot_str) {
-            if let Err(resp) = caller_owns_bot_or_admin(&state, auth.user_id, bid) {
-                return resp;
-            }
-        }
+    let owner_bot_id = extract_owner_bot_id_from_payload(&payload);
+    let target_chat_id = match parse_target_chat_id_patch(&payload) {
+        Ok(opt) => opt.flatten(),
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_target_chat_id", &msg),
+    };
+    if let Err(resp) = authorize_owner_bot_and_target_chat(
+        &state,
+        auth.user_id,
+        owner_bot_id.as_deref(),
+        target_chat_id,
+    ) {
+        return resp;
     }
     let svc = state.harness.workflow_service();
     match create_workflow_from_json(
@@ -1161,6 +1560,340 @@ pub async fn workflows_create(
         Ok(rec) => (StatusCode::CREATED, Json(workflow_record_to_dto(svc, &rec))).into_response(),
         Err(e) => map_workflow_service_err(e),
     }
+}
+
+/// `POST /api/v1/fabushi/workflows/distill`
+///
+/// Compiles declared or recorded Web (`BrowserScript`), Desktop/Software (`ComputerScript`),
+/// Script (`ShellScript`), HTTP, Tool, and Sleep segments into a validated, parameterized,
+/// strictly **0-Token** `DurableWorkflow` using Layer-1 `distill_zero_token_workflow`.
+/// Supports optional `save: true` persistence and `dry_run: true` verification in one call.
+pub async fn workflows_distill(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    let payload = match parse_json_object(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let name = match payload
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(n) => n.to_string(),
+        None => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_distill_payload",
+                "Missing required non-empty `name` for distilled workflow",
+            );
+        }
+    };
+    let description = payload
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let workflow_id = payload
+        .get("workflow_id")
+        .or_else(|| payload.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let schedule = match parse_schedule_from_value(&payload) {
+        Ok(s) => s,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_schedule", &msg),
+    };
+    let misfire_policy = match parse_misfire_from_value(&payload) {
+        Ok(p) => p,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_misfire_policy", &msg),
+    };
+    let target_chat_id = match parse_target_chat_id_patch(&payload) {
+        Ok(opt) => opt.flatten(),
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_target_chat_id", &msg),
+    };
+    let deliver_to_chat = match parse_deliver_to_chat_opt(&payload) {
+        Ok(opt) => opt.unwrap_or(target_chat_id.is_some()),
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_deliver_to_chat", &msg),
+    };
+    let owner_bot_id = extract_owner_bot_id_from_payload(&payload);
+    if let Err(resp) = authorize_owner_bot_and_target_chat(
+        &state,
+        auth.user_id,
+        owner_bot_id.as_deref(),
+        target_chat_id,
+    ) {
+        return resp;
+    }
+
+    let parameters = match parse_string_map(
+        payload
+            .get("parameters")
+            .or_else(|| payload.get("params")),
+    ) {
+        Ok(m) => m,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_parameters", &msg),
+    };
+    let self_heal: SelfHealPolicy = match payload.get("self_heal").filter(|v| !v.is_null()) {
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(p) => p,
+            Err(e) => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_self_heal",
+                    &format!("Invalid `self_heal` policy: {e}"),
+                );
+            }
+        },
+        None => SelfHealPolicy::default(),
+    };
+
+    let mut segments: Vec<DistillSegment> = match payload.get("segments").filter(|v| !v.is_null()) {
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(segs) => segs,
+            Err(e) => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_distill_segments",
+                    &format!("Invalid `segments` array: {e}"),
+                );
+            }
+        },
+        None => Vec::new(),
+    };
+
+    if segments.is_empty() {
+        if let Some(app) = match parse_computer_app_from_value(&payload, &name, &description) {
+            Ok(a) => a,
+            Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_computer_app", &msg),
+        } {
+            let auto_checkpoint = payload
+                .get("auto_checkpoint_on_blocked")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            segments.push(DistillSegment::Computer {
+                id: None,
+                title: format!("Computer: {}", app.name),
+                app,
+                params: parameters.clone(),
+                auto_checkpoint_on_blocked: auto_checkpoint,
+                output_key: None,
+            });
+        }
+        if let Some(app) = match parse_browser_app_from_value(&payload, &name, &description) {
+            Ok(a) => a,
+            Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_browser_app", &msg),
+        } {
+            let session_namespace = payload
+                .get("session_namespace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            segments.push(DistillSegment::Browser {
+                id: None,
+                title: format!("Web: {}", app.name),
+                app,
+                params: parameters.clone(),
+                route: fabushi_harness::BrowserExecutionTarget::Auto,
+                has_http_fallback: false,
+                session_namespace,
+                auto_checkpoint_on_protected_page: true,
+                output_key: None,
+            });
+        }
+        let inline_script = payload
+            .get("inline_script")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let program = payload
+            .get("script_program")
+            .or_else(|| payload.get("program"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let interpreter = payload
+            .get("interpreter")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if inline_script.is_some() || program.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            let args = match parse_string_vec(
+                payload
+                    .get("script_args")
+                    .or_else(|| payload.get("args")),
+            ) {
+                Ok(a) => a,
+                Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_script_args", &msg),
+            };
+            let cwd = payload
+                .get("script_cwd")
+                .or_else(|| payload.get("cwd"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let env = match parse_string_map(payload.get("env")) {
+                Ok(m) => m,
+                Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_env", &msg),
+            };
+            let timeout_secs = payload.get("timeout_secs").and_then(Value::as_u64);
+            let resolved_prog = if inline_script.is_some() {
+                interpreter
+                    .clone()
+                    .or(program)
+                    .unwrap_or_else(|| "sh".to_string())
+            } else {
+                program.or_else(|| interpreter.clone()).unwrap_or_default()
+            };
+            segments.push(DistillSegment::Script {
+                id: None,
+                title: format!("Script: {name}"),
+                program: resolved_prog,
+                args,
+                interpreter,
+                inline_script,
+                cwd,
+                env,
+                timeout_secs,
+                allow_workspace_write: true,
+                output_key: None,
+            });
+        }
+    }
+
+    let trigger_source = payload
+        .get("trigger_source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            if schedule.is_some() {
+                "schedule".to_string()
+            } else {
+                "manual".to_string()
+            }
+        });
+
+    let artifact = match distill_zero_token_workflow(
+        DistillAutomationRequest {
+            workflow_id,
+            name,
+            description,
+            trigger_source,
+            parameters,
+            segments,
+            self_heal,
+        },
+        schedule.as_ref(),
+    ) {
+        Ok(a) => a,
+        Err(msg) => {
+            return err_resp_with_hint(
+                StatusCode::BAD_REQUEST,
+                "workflow_distill_failed",
+                &msg,
+                "Provide non-empty zero-token `segments` (browser/computer/script/http/tool/sleep) or `computer_steps`/`browser_steps`/`inline_script`.",
+            );
+        }
+    };
+
+    let save = payload
+        .get("save")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let dry_run = payload
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let enabled = payload
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let inputs = payload.get("inputs").cloned().unwrap_or(Value::Null);
+
+    let svc = state.harness.workflow_service();
+    let owner_uid_str = Some(auth.user_id.0.to_string());
+    let saved_record = if save {
+        match svc.create_workflow(CreateWorkflowInput {
+            owner_bot_id: owner_bot_id.clone(),
+            owner_user_id: owner_uid_str.clone(),
+            target_chat_id,
+            deliver_to_chat,
+            mode: artifact.mode,
+            workflow: artifact.workflow.clone(),
+            schedule: schedule.clone(),
+            misfire_policy,
+            enabled,
+        }) {
+            Ok(rec) => Some(rec),
+            Err(e) => return map_workflow_service_err(e),
+        }
+    } else {
+        None
+    };
+
+    let dry_run_report = if dry_run {
+        if let Some(ref rec) = saved_record {
+            match svc.run_workflow_now(&rec.workflow_id, true, inputs).await {
+                Ok(report) => Some(report),
+                Err(e) => return map_workflow_service_err(e),
+            }
+        } else {
+            match svc
+                .engine()
+                .run_with_options(
+                    &artifact.workflow,
+                    WorkflowRunOptions {
+                        dry_run: true,
+                        trigger_source: "dry_run".to_string(),
+                        inputs,
+                        surface: ExecutionSurface::ServerHeadless,
+                        strict_zero_token: artifact.mode.is_strictly_zero_token(),
+                        owner_bot_id,
+                        owner_user_id: owner_uid_str,
+                        target_chat_id,
+                    },
+                )
+                .await
+            {
+                Ok(report) => Some(report),
+                Err(e) => return map_workflow_service_err(WorkflowServiceError::Engine(e)),
+            }
+        }
+    } else {
+        None
+    };
+
+    let status = if saved_record.is_some() {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let record_dto = saved_record
+        .as_ref()
+        .map(|rec| workflow_record_to_dto(svc, rec));
+    (
+        status,
+        Json(json!({
+            "distilled": true,
+            "saved": saved_record.is_some(),
+            "runtime": FABUSHI_INTERNAL_RUNTIME,
+            "mode": artifact.mode.as_str(),
+            "zero_token": artifact.mode.is_strictly_zero_token(),
+            "step_count": artifact.step_count,
+            "has_browser": artifact.has_browser,
+            "has_computer": artifact.has_computer,
+            "has_script": artifact.has_script,
+            "has_http": artifact.has_http,
+            "validation": artifact.validation,
+            "workflow": artifact.workflow,
+            "record": record_dto,
+            "dry_run_report": dry_run_report,
+        })),
+    )
+        .into_response()
 }
 
 /// `GET /api/v1/fabushi/workflows/{id}`
@@ -1218,6 +1951,13 @@ pub async fn workflows_update(
         Ok(p) => p,
         Err(e) => return map_workflow_service_err(e),
     };
+    if let Some(Some(cid)) = patch.target_chat_id {
+        if !caller_is_admin(&state, auth.user_id) {
+            if let Err(resp) = check_active_membership(&state, ChatId(cid), auth.user_id) {
+                return resp;
+            }
+        }
+    }
     match svc.update_workflow(&workflow_id, patch) {
         Ok(updated) => (StatusCode::OK, Json(workflow_record_to_dto(svc, &updated))).into_response(),
         Err(e) => map_workflow_service_err(e),
@@ -1374,12 +2114,16 @@ pub async fn workflows_run_get(
         if let Err(resp) = authorize_workflow_access(&state, auth.user_id, &wf) {
             return resp;
         }
-    } else if !caller_is_admin(&state, auth.user_id) {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Only the workflow owner or server admin can inspect this run",
-        );
+    } else {
+        let uid_str = auth.user_id.0.to_string();
+        let owns_deleted_run = run.owner_user_id.as_deref() == Some(uid_str.as_str());
+        if !owns_deleted_run && !caller_is_admin(&state, auth.user_id) {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Only the workflow owner or server admin can inspect this run",
+            );
+        }
     }
     (StatusCode::OK, Json(run)).into_response()
 }
@@ -1445,7 +2189,7 @@ pub async fn workflows_validate(
                 StatusCode::BAD_REQUEST,
                 "invalid_workflow_payload",
                 &msg,
-                "Provide a valid `workflow` JSON, `inline_script`/`script_program`, or `browser_app`/`browser_steps`.",
+                "Provide a valid `workflow` JSON, `computer_app`/`computer_steps`, `browser_app`/`browser_steps`, `inline_script`/`script_program`, or `prompt`.",
             );
         }
     };
@@ -1472,8 +2216,8 @@ pub async fn schedules_preview(
             return err_resp_with_hint(
                 StatusCode::BAD_REQUEST,
                 "missing_schedule",
-                "Missing required `schedule`, `expression`, or `cron` field",
-                "Pass e.g. `{\"expression\": \"0 9 1 * *\", \"timezone\": \"Asia/Shanghai\", \"count\": 5}`.",
+                "Missing required `schedule`, `expression`, `cron`, `delay_secs`, `run_at_ms`, or `interval_secs` field",
+                "Pass e.g. `{\"expression\": \"0 9 1 * *\", \"timezone\": \"Asia/Shanghai\", \"count\": 5}` or `{\"delay_secs\": 60}`.",
             );
         }
         Err(msg) => {
@@ -1934,6 +2678,476 @@ mod tests {
                 .get("deprecation")
                 .and_then(|v| v.to_str().ok()),
             Some("true")
+        );
+    }
+
+    async fn issue_bearer_with_uid(app: &Router, username: &str) -> (String, u64) {
+        let payload = json!({
+            "username": username,
+            "password": "StrongPassword!2026",
+            "first_name": "Workflow",
+            "device_name": "wf-api-test",
+            "auto_welcome": false
+        })
+        .to_string();
+        let resp = send_req(
+            app,
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            Some(&payload),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = read_json(resp).await;
+        let tok = body["token"].as_str().expect("bearer token").to_string();
+        let uid = body["user_id"].as_u64().expect("user_id");
+        (format!("Bearer {tok}"), uid)
+    }
+
+    struct TestRouteComputerBackend;
+
+    #[async_trait::async_trait]
+    impl fabushi_harness::WorkflowComputerBackend for TestRouteComputerBackend {
+        async fn run_computer_script(
+            &self,
+            req: &fabushi_harness::ComputerRunRequest,
+        ) -> Result<fabushi_harness::ComputerRunOutcome, String> {
+            Ok(fabushi_harness::ComputerRunOutcome::completed(
+                json!({
+                    "summary": format!(
+                        "ROUTE_COMPUTER_OK:{}:steps={}:dry={}",
+                        req.app.name,
+                        req.app.steps.len(),
+                        req.dry_run
+                    )
+                }),
+                vec![json!({ "ok": true, "app": req.app.target_app })],
+                None,
+            ))
+        }
+    }
+
+    struct TestRouteAiDriver;
+
+    #[async_trait::async_trait]
+    impl fabushi_harness::WorkflowAiDriver for TestRouteAiDriver {
+        async fn run_ai_step(
+            &self,
+            prompt: &str,
+            _model: Option<&str>,
+            _max_tokens: Option<u32>,
+        ) -> Result<fabushi_harness::AiStepOutcome, String> {
+            Ok(fabushi_harness::AiStepOutcome {
+                output: json!({ "response_text": format!("ROUTE_AI_OK:{prompt}") }),
+                tokens_used: 29,
+            })
+        }
+
+        async fn run_ai_step_with_request(
+            &self,
+            req: &fabushi_harness::AiStepRequest,
+        ) -> Result<fabushi_harness::AiStepOutcome, String> {
+            if req.dry_run {
+                return Ok(fabushi_harness::AiStepOutcome {
+                    output: json!({
+                        "dry_run": true,
+                        "response_text": format!("ROUTE_AI_DRY:{}", req.prompt),
+                    }),
+                    tokens_used: 0,
+                });
+            }
+            Ok(fabushi_harness::AiStepOutcome {
+                output: json!({
+                    "response_text": format!(
+                        "ROUTE_AI_LIVE:{}:uid={:?}:chat={:?}",
+                        req.prompt, req.owner_user_id, req.target_chat_id
+                    )
+                }),
+                tokens_used: 55,
+            })
+        }
+
+        async fn propose_self_heal_patch(
+            &self,
+            _workflow: &DurableWorkflow,
+            _failed_node: &fabushi_harness::FlowNode,
+            _error_summary: &str,
+        ) -> Result<fabushi_harness::SelfHealPatchProposal, String> {
+            Err("not used in test".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn workflows_multi_tenant_isolation_and_proactive_chat_delivery_fail_closed() {
+        let state = Arc::new(AppState::new(ServerConfig::default()));
+        let app = build_router_with_state(Arc::clone(&state));
+        assert!(
+            state.harness.workflow_service().has_event_sink(),
+            "AppState must wire ServerWorkflowEventSink onto FabushiWorkflowService"
+        );
+
+        let (auth_a, uid_a) = issue_bearer_with_uid(&app, "wf_tenant_alpha").await;
+        let (auth_b, uid_b) = issue_bearer_with_uid(&app, "wf_tenant_beta").await;
+        let chat_a = state
+            .db
+            .create_chat_with_creator(
+                UserId(uid_a),
+                "Alpha Private Room",
+                &[UserId(uid_a)],
+                Utc::now().timestamp_millis(),
+            )
+            .expect("create chat_a");
+
+        // 1. User A creates a workflow bound to chat_a with delay_secs -> OnceAt & deliver_to_chat=true.
+        let created = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/workflows",
+            Some(&auth_a),
+            Some(
+                &json!({
+                    "name": "Alpha Delivery Script",
+                    "mode": "script",
+                    "interpreter": "sh",
+                    "inline_script": "echo ALPHA_PROACTIVE_DELIVERY_PAYLOAD",
+                    "delay_secs": 90,
+                    "target_chat_id": chat_a.chat_id.0,
+                    "deliver_to_chat": true
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created_json = read_json(created).await;
+        let wf_id = created_json["workflow_id"]
+            .as_str()
+            .expect("workflow_id")
+            .to_string();
+        assert_eq!(created_json["target_chat_id"], chat_a.chat_id.0);
+        assert_eq!(created_json["deliver_to_chat"], true);
+        assert_eq!(created_json["schedule"]["kind"], "once_at");
+
+        // 2. Tenant B is strictly blocked on every route and cannot target Alpha's chat or spoof Alpha's core scope.
+        let list_b = send_req(&app, Method::GET, "/api/v1/fabushi/workflows", Some(&auth_b), None).await;
+        assert_eq!(list_b.status(), StatusCode::OK);
+        assert_eq!(read_json(list_b).await["total"], 0);
+
+        for (method, uri) in [
+            (Method::GET, format!("/api/v1/fabushi/workflows/{wf_id}")),
+            (Method::PUT, format!("/api/v1/fabushi/workflows/{wf_id}")),
+            (Method::POST, format!("/api/v1/fabushi/workflows/{wf_id}/run")),
+            (Method::POST, format!("/api/v1/fabushi/workflows/{wf_id}/pause")),
+            (Method::POST, format!("/api/v1/fabushi/workflows/{wf_id}/resume")),
+            (Method::DELETE, format!("/api/v1/fabushi/workflows/{wf_id}")),
+        ] {
+            let body = if method == Method::PUT {
+                Some(r#"{"name":"Hijacked"}"#)
+            } else {
+                None
+            };
+            let resp = send_req(&app, method, &uri, Some(&auth_b), body).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "expected 403 for {uri}");
+        }
+
+        let cross_chat = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/workflows",
+            Some(&auth_b),
+            Some(
+                &json!({
+                    "name": "Cross-Tenant Chat Attempt",
+                    "mode": "script",
+                    "interpreter": "sh",
+                    "inline_script": "echo NOPE",
+                    "target_chat_id": chat_a.chat_id.0,
+                    "deliver_to_chat": true
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(cross_chat.status(), StatusCode::FORBIDDEN);
+
+        let spoof_scope = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/workflows",
+            Some(&auth_b),
+            Some(
+                &json!({
+                    "name": "Spoofed User Scope",
+                    "owner_bot_id": format!("user_{uid_a}_core"),
+                    "mode": "script",
+                    "interpreter": "sh",
+                    "inline_script": "echo NOPE"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(spoof_scope.status(), StatusCode::FORBIDDEN);
+
+        // 3. Dry-run MUST NOT emit a proactive message to chat_a.
+        let dry_resp = send_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/fabushi/workflows/{wf_id}/run"),
+            Some(&auth_a),
+            Some(&json!({ "dry_run": true }).to_string()),
+        )
+        .await;
+        assert_eq!(dry_resp.status(), StatusCode::OK);
+        let msgs_after_dry = state
+            .db
+            .list_messages(chat_a.chat_id, None, 20)
+            .expect("list messages");
+        assert_eq!(msgs_after_dry.len(), 0);
+
+        // 4. Live run emits real proactive delivery into chat_a.
+        let live_resp = send_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/fabushi/workflows/{wf_id}/run"),
+            Some(&auth_a),
+            None,
+        )
+        .await;
+        assert_eq!(live_resp.status(), StatusCode::OK);
+        let msgs_after_live = state
+            .db
+            .list_messages(chat_a.chat_id, None, 20)
+            .expect("list messages");
+        assert_eq!(msgs_after_live.len(), 1);
+        assert!(
+            msgs_after_live[0]
+                .content_json
+                .contains("ALPHA_PROACTIVE_DELIVERY_PAYLOAD"),
+            "expected delivered output in chat_a, got: {}",
+            msgs_after_live[0].content_json
+        );
+
+        // 5. Defense-in-depth: even if an unauthorized or unowned workflow exists directly in
+        //    FabushiWorkflowService targeting chat_a, ServerWorkflowEventSink blocks delivery fail-closed.
+        let svc = state.harness.workflow_service();
+        let unauth_rec = svc
+            .create_quick_script_workflow(QuickScriptWorkflowRequest {
+                workflow_id: Some("wf_bypass_tenant_b".to_string()),
+                name: "Unauthorized Tenant B Delivery".to_string(),
+                description: String::new(),
+                owner_bot_id: None,
+                owner_user_id: Some(uid_b.to_string()),
+                target_chat_id: Some(chat_a.chat_id.0),
+                deliver_to_chat: true,
+                interpreter: Some("sh".to_string()),
+                inline_script: Some("echo SHOULD_NEVER_DELIVER_B".to_string()),
+                program: None,
+                args: Vec::new(),
+                cwd: None,
+                env: BTreeMap::new(),
+                timeout_secs: None,
+                schedule: None,
+                misfire_policy: MisfirePolicy::default(),
+                enabled: true,
+            })
+            .expect("direct insert");
+        let _ = svc
+            .run_workflow_now(&unauth_rec.workflow_id, false, Value::Null)
+            .await
+            .expect("run unauth workflow");
+
+        let unowned_rec = svc
+            .create_quick_script_workflow(QuickScriptWorkflowRequest {
+                workflow_id: Some("wf_unowned_delivery".to_string()),
+                name: "Unowned Delivery".to_string(),
+                description: String::new(),
+                owner_bot_id: None,
+                owner_user_id: None,
+                target_chat_id: Some(chat_a.chat_id.0),
+                deliver_to_chat: true,
+                interpreter: Some("sh".to_string()),
+                inline_script: Some("echo SHOULD_NEVER_DELIVER_UNOWNED".to_string()),
+                program: None,
+                args: Vec::new(),
+                cwd: None,
+                env: BTreeMap::new(),
+                timeout_secs: None,
+                schedule: None,
+                misfire_policy: MisfirePolicy::default(),
+                enabled: true,
+            })
+            .expect("direct insert unowned");
+        let _ = svc
+            .run_workflow_now(&unowned_rec.workflow_id, false, Value::Null)
+            .await
+            .expect("run unowned workflow");
+
+        let msgs_after_blocked = state
+            .db
+            .list_messages(chat_a.chat_id, None, 20)
+            .expect("list messages");
+        assert_eq!(
+            msgs_after_blocked.len(),
+            1,
+            "unauthorized/unowned workflow events must be blocked fail-closed from chat_a"
+        );
+    }
+
+    #[tokio::test]
+    async fn workflows_computer_script_distill_and_ai_prompt_end_to_end() {
+        let state = Arc::new(AppState::new(ServerConfig::default()));
+        state
+            .harness
+            .workflow_service()
+            .set_computer_backend(Arc::new(TestRouteComputerBackend));
+        state
+            .harness
+            .workflow_service()
+            .set_ai_driver(Arc::new(TestRouteAiDriver));
+        let app = build_router_with_state(Arc::clone(&state));
+        let (auth, uid) = issue_bearer_with_uid(&app, "wf_v234_poweruser").await;
+        let chat = state
+            .db
+            .create_chat_with_creator(
+                UserId(uid),
+                "Poweruser Automation Chat",
+                &[UserId(uid)],
+                Utc::now().timestamp_millis(),
+            )
+            .expect("create chat");
+
+        // 1. Create & run 0-token `computer_script` workflow with `delay_secs`.
+        let comp_created = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/workflows",
+            Some(&auth),
+            Some(
+                &json!({
+                    "name": "Desktop Invoice Export",
+                    "mode": "computer_script",
+                    "target_app": "Numbers",
+                    "delay_secs": 60,
+                    "computer_steps": [
+                        { "kind": "launch_app", "app_name": "Numbers" },
+                        { "kind": "hotkey", "keys": ["cmd", "e"] }
+                    ]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(comp_created.status(), StatusCode::CREATED);
+        let comp_json = read_json(comp_created).await;
+        let comp_id = comp_json["workflow_id"].as_str().unwrap().to_string();
+        assert_eq!(comp_json["zero_token"], true);
+        assert_eq!(comp_json["has_computer_script"], true);
+        assert_eq!(comp_json["schedule"]["kind"], "once_at");
+
+        let comp_run = send_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/fabushi/workflows/{comp_id}/run"),
+            Some(&auth),
+            None,
+        )
+        .await;
+        assert_eq!(comp_run.status(), StatusCode::OK);
+        let comp_report = read_json(comp_run).await;
+        assert_eq!(comp_report["status"], "completed");
+        assert_eq!(comp_report["llm_tokens_used"], 0);
+
+        // 2. Distill a multi-segment (Computer + Script) 0-token workflow with save=true & dry_run=true.
+        let distilled = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/workflows/distill",
+            Some(&auth),
+            Some(
+                &json!({
+                    "name": "Distilled App + Script Pipeline",
+                    "target_app": "Finder",
+                    "computer_steps": [
+                        { "kind": "focus_app", "app_name": "Finder" }
+                    ],
+                    "interpreter": "sh",
+                    "inline_script": "echo DISTILLED_PIPE_OK",
+                    "delay_secs": 180,
+                    "save": true,
+                    "dry_run": true
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(distilled.status(), StatusCode::CREATED);
+        let dist_json = read_json(distilled).await;
+        assert_eq!(dist_json["distilled"], true);
+        assert_eq!(dist_json["saved"], true);
+        assert_eq!(dist_json["zero_token"], true);
+        assert_eq!(dist_json["has_computer"], true);
+        assert_eq!(dist_json["has_script"], true);
+        assert_eq!(dist_json["dry_run_report"]["status"], "completed");
+        assert_eq!(dist_json["dry_run_report"]["llm_tokens_used"], 0);
+        assert_eq!(dist_json["record"]["schedule"]["kind"], "once_at");
+
+        // 3. Create & run `ai_prompt` workflow via `/api/v1/fabushi/cron` with delay_secs & chat delivery.
+        let ai_created = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/cron",
+            Some(&auth),
+            Some(
+                &json!({
+                    "name": "One-Shot AI Reminder",
+                    "prompt": "Prepare standup highlights",
+                    "delay_secs": 30,
+                    "target_chat_id": chat.chat_id.0,
+                    "deliver_to_chat": true
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(ai_created.status(), StatusCode::CREATED);
+        let ai_json = read_json(ai_created).await;
+        let ai_id = ai_json["job_id"].as_str().unwrap().to_string();
+        assert_eq!(ai_json["execution_mode"], "ai_prompt");
+        assert_eq!(ai_json["has_ai_step"], true);
+        assert_eq!(ai_json["target_chat_id"], chat.chat_id.0);
+        assert_eq!(ai_json["deliver_to_chat"], true);
+        assert_eq!(ai_json["schedule_spec"]["kind"], "once_at");
+
+        let ai_run = send_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/fabushi/cron/{ai_id}/run"),
+            Some(&auth),
+            None,
+        )
+        .await;
+        assert_eq!(ai_run.status(), StatusCode::OK);
+        let ai_report = read_json(ai_run).await;
+        assert_eq!(ai_report["status"], "completed");
+        assert_eq!(ai_report["llm_tokens_used"], 55);
+        assert!(
+            ai_report["response_text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ROUTE_AI_LIVE:Prepare standup highlights")
+        );
+
+        let delivered = state
+            .db
+            .list_messages(chat.chat_id, None, 20)
+            .expect("list chat messages");
+        assert_eq!(delivered.len(), 1);
+        assert!(
+            delivered[0]
+                .content_json
+                .contains("ROUTE_AI_LIVE:Prepare standup highlights")
         );
     }
 }

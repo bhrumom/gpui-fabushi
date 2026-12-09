@@ -241,6 +241,28 @@ impl SchedulerStore {
         })?;
         Ok(rows)
     }
+
+    /// Returns the most recent `started_at_ms` of a finished (`completed` or `failed`)
+    /// scheduled run for `job_id`, or `None` if no scheduled run has finished yet.
+    pub fn latest_finished_scheduled_run_ms(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<i64>, SchedulerError> {
+        let latest = self.state_db.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT MAX(started_at_ms) FROM job_runs
+                 WHERE job_id = ?1
+                   AND trigger_source = 'schedule'
+                   AND status IN ('completed', 'failed')",
+            )?;
+            let row: Option<i64> = stmt
+                .query_row(params![job_id], |r| r.get::<_, Option<i64>>(0))
+                .optional()?
+                .flatten();
+            Ok(row)
+        })?;
+        Ok(latest)
+    }
 }
 
 type RawScheduledJobRow = (

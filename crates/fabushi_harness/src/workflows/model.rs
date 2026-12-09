@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::workflows::browser_bridge::ExecutionSurface;
+use crate::workflows::computer_bridge::ComputerScriptApp;
 
 /// Canonical runtime identifier emitted on every [`WorkflowRunReport`] produced by Fabushi.
 pub const FABUSHI_INTERNAL_RUNTIME: &str = "fabushi_internal";
@@ -36,7 +37,13 @@ impl WorkflowExecutionMode {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "zero_token_script" | "script" | "pure_script" => Some(Self::ZeroTokenScript),
-            "zero_token_workflow" | "workflow" | "pure_workflow" => Some(Self::ZeroTokenWorkflow),
+            "zero_token_workflow"
+            | "workflow"
+            | "pure_workflow"
+            | "browser_script"
+            | "zero_token_browser"
+            | "computer_script"
+            | "zero_token_computer" => Some(Self::ZeroTokenWorkflow),
             "hybrid_workflow" | "hybrid" => Some(Self::HybridWorkflow),
             "ai_prompt" | "prompt" | "ai" => Some(Self::AiPrompt),
             _ => None,
@@ -242,6 +249,17 @@ pub enum RunOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_key: Option<String>,
     },
+    /// Deterministic zero-token desktop/software automation delegating to `WorkflowComputerBackend`
+    /// (background-first CUA 2.0 window/element/input dispatch with checkpoint on blocked/kill-switch).
+    ComputerScript {
+        app: ComputerScriptApp,
+        #[serde(default)]
+        params: BTreeMap<String, String>,
+        #[serde(default = "default_true")]
+        auto_checkpoint_on_blocked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_key: Option<String>,
+    },
     /// Durable sleep: checkpoints state and yields `Paused` with `resume_after_ms`.
     Sleep {
         duration_ms: u64,
@@ -426,6 +444,12 @@ pub struct WorkflowRunOptions {
     /// When `true`, guarantees `llm_tokens_used == 0` by refusing any `AiStep` or AI self-heal call.
     #[serde(default)]
     pub strict_zero_token: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_id: Option<i64>,
 }
 
 impl Default for WorkflowRunOptions {
@@ -436,6 +460,9 @@ impl Default for WorkflowRunOptions {
             inputs: Value::Null,
             surface: ExecutionSurface::Desktop,
             strict_zero_token: false,
+            owner_bot_id: None,
+            owner_user_id: None,
+            target_chat_id: None,
         }
     }
 }
@@ -463,7 +490,7 @@ pub enum ResumeDecision {
     TakeoverCompleted {
         #[serde(default)]
         payload: Value,
-        /// Optional browser step index to continue from inside the paused node.
+        /// Optional browser/computer step index to continue from inside the paused node.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_step_index: Option<usize>,
     },
@@ -514,6 +541,12 @@ pub struct WorkflowRunState {
     pub trigger_source: String,
     #[serde(default)]
     pub strict_zero_token: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_id: Option<i64>,
     pub next_node_index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_browser_step_index: Option<usize>,
@@ -572,152 +605,4 @@ pub struct WorkflowRunReport {
     pub next_run_at_ms: Option<i64>,
     pub error: Option<String>,
     pub self_heal_proposal: Option<SelfHealPatchProposal>,
-}
-
-impl DurableWorkflow {
-    /// Convenience builder creating a 2-node zero-token workflow (`Trigger -> Run(ShellScript)`)
-    /// for running a local Python/Shell script directly without invoking any LLM.
-    pub fn single_script(
-        workflow_id: impl Into<String>,
-        name: impl Into<String>,
-        source: impl Into<String>,
-        program: impl Into<String>,
-        args: Vec<String>,
-        cwd: Option<String>,
-        env: BTreeMap<String, String>,
-        timeout_secs: Option<u64>,
-    ) -> Self {
-        let name_str = name.into();
-        Self {
-            workflow_id: workflow_id.into(),
-            name: name_str.clone(),
-            version: 1,
-            description: format!("Zero-token script workflow: {name_str}"),
-            nodes: vec![
-                FlowNode::new(
-                    "trigger",
-                    "Trigger",
-                    FlowNodeKind::Trigger {
-                        source: source.into(),
-                    },
-                ),
-                FlowNode::new(
-                    "run_script",
-                    name_str,
-                    FlowNodeKind::Run {
-                        ops: vec![RunOp::ShellScript {
-                            program: program.into(),
-                            args,
-                            interpreter: None,
-                            inline_script: None,
-                            cwd,
-                            env,
-                            timeout_secs,
-                            allow_workspace_write: true,
-                            output_key: Some("script".to_string()),
-                        }],
-                        max_loop_items: 64,
-                    },
-                ),
-            ],
-            self_heal: SelfHealPolicy::default(),
-        }
-    }
-
-    /// Convenience builder creating a 2-node zero-token workflow storing an inline script
-    /// (`sh`, `bash`, `python3`, `node`) materialized inside Fabushi's managed workflow directory.
-    pub fn inline_script(
-        workflow_id: impl Into<String>,
-        name: impl Into<String>,
-        source: impl Into<String>,
-        interpreter: impl Into<String>,
-        inline_script: impl Into<String>,
-        args: Vec<String>,
-        env: BTreeMap<String, String>,
-        timeout_secs: Option<u64>,
-    ) -> Self {
-        let name_str = name.into();
-        let interp = interpreter.into();
-        Self {
-            workflow_id: workflow_id.into(),
-            name: name_str.clone(),
-            version: 1,
-            description: format!("Zero-token managed inline script workflow: {name_str}"),
-            nodes: vec![
-                FlowNode::new(
-                    "trigger",
-                    "Trigger",
-                    FlowNodeKind::Trigger {
-                        source: source.into(),
-                    },
-                ),
-                FlowNode::new(
-                    "run_script",
-                    name_str,
-                    FlowNodeKind::Run {
-                        ops: vec![RunOp::ShellScript {
-                            program: interp.clone(),
-                            args,
-                            interpreter: Some(interp),
-                            inline_script: Some(inline_script.into()),
-                            cwd: None,
-                            env,
-                            timeout_secs,
-                            allow_workspace_write: true,
-                            output_key: Some("script".to_string()),
-                        }],
-                        max_loop_items: 64,
-                    },
-                ),
-            ],
-            self_heal: SelfHealPolicy::default(),
-        }
-    }
-
-    /// Convenience builder creating a 2-node zero-token browser automation workflow
-    /// (`Trigger -> Run(BrowserScript)`) with persistent session cookies and protected-page checkpointing.
-    pub fn browser_script(
-        workflow_id: impl Into<String>,
-        name: impl Into<String>,
-        source: impl Into<String>,
-        app: AutomationScriptApp,
-        params: BTreeMap<String, String>,
-        session_namespace: Option<String>,
-    ) -> Self {
-        let wf_id = workflow_id.into();
-        let name_str = name.into();
-        let ns = session_namespace.or_else(|| Some(format!("wf:{wf_id}")));
-        Self {
-            workflow_id: wf_id,
-            name: name_str.clone(),
-            version: 1,
-            description: format!("Zero-token browser script workflow: {name_str}"),
-            nodes: vec![
-                FlowNode::new(
-                    "trigger",
-                    "Trigger",
-                    FlowNodeKind::Trigger {
-                        source: source.into(),
-                    },
-                ),
-                FlowNode::new(
-                    "run_browser",
-                    name_str,
-                    FlowNodeKind::Run {
-                        ops: vec![RunOp::BrowserScript {
-                            app,
-                            params,
-                            route: BrowserExecutionTarget::Auto,
-                            has_http_fallback: false,
-                            session_namespace: ns,
-                            auto_checkpoint_on_protected_page: true,
-                            output_key: Some("browser".to_string()),
-                        }],
-                        max_loop_items: 64,
-                    },
-                ),
-            ],
-            self_heal: SelfHealPolicy::default(),
-        }
-    }
 }

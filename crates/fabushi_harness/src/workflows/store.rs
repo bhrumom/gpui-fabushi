@@ -1,6 +1,7 @@
 //! SQLite-backed durable Workflow Catalog (`WorkflowRegistry`) persisted in `FabushiStateDb`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Utc;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -20,6 +21,10 @@ pub struct WorkflowRecord {
     pub owner_bot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_id: Option<i64>,
+    #[serde(default)]
+    pub deliver_to_chat: bool,
     pub mode: WorkflowExecutionMode,
     pub workflow: DurableWorkflow,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,15 +47,39 @@ pub struct WorkflowRecord {
 #[derive(Clone)]
 pub struct WorkflowRegistry {
     db: Arc<FabushiStateDb>,
+    schema_ready: Arc<AtomicBool>,
 }
 
 impl WorkflowRegistry {
     pub fn new(db: Arc<FabushiStateDb>) -> Self {
-        Self { db }
+        let ready = match ensure_workflow_delivery_columns(&db) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed eager workflow delivery column check; will retry on first registry op"
+                );
+                false
+            }
+        };
+        Self {
+            db,
+            schema_ready: Arc::new(AtomicBool::new(ready)),
+        }
+    }
+
+    fn ensure_schema(&self) -> Result<(), StorageError> {
+        if self.schema_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        ensure_workflow_delivery_columns(&self.db)?;
+        self.schema_ready.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Inserts a new [`WorkflowRecord`] (or fails with conflict if `workflow_id` already exists).
     pub fn insert(&self, record: &WorkflowRecord) -> Result<(), StorageError> {
+        self.ensure_schema()?;
         let workflow_json = serde_json::to_string(&record.workflow)?;
         let schedule_json = record
             .schedule
@@ -59,6 +88,7 @@ impl WorkflowRegistry {
             .transpose()?;
         let misfire_json = serde_json::to_string(&record.misfire_policy)?;
         let enabled_int: i64 = if record.enabled { 1 } else { 0 };
+        let deliver_int: i64 = if record.deliver_to_chat { 1 } else { 0 };
         let version_i64 = i64::try_from(record.version).unwrap_or(1);
         let last_status = record.last_run_status.map(|s| s.as_str().to_string());
 
@@ -68,8 +98,9 @@ impl WorkflowRegistry {
                     workflow_id, name, description, owner_bot_id, owner_user_id,
                     execution_mode, workflow_json, schedule_json, misfire_policy_json,
                     enabled, version, created_at_ms, updated_at_ms,
-                    last_run_id, last_run_status, last_run_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    last_run_id, last_run_status, last_run_at_ms,
+                    target_chat_id, deliver_to_chat
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     record.workflow_id,
                     record.name,
@@ -87,14 +118,17 @@ impl WorkflowRegistry {
                     record.last_run_id,
                     last_status,
                     record.last_run_at_ms,
+                    record.target_chat_id,
+                    deliver_int,
                 ],
             )?;
             Ok(())
         })
     }
 
-    /// Updates an existing [`WorkflowRecord`] atomically inside an `IMMEDIATE` transaction.
+    /// Updates an existing [`WorkflowRecord`] atomically.
     pub fn update(&self, record: &WorkflowRecord) -> Result<bool, StorageError> {
+        self.ensure_schema()?;
         let workflow_json = serde_json::to_string(&record.workflow)?;
         let schedule_json = record
             .schedule
@@ -103,6 +137,7 @@ impl WorkflowRegistry {
             .transpose()?;
         let misfire_json = serde_json::to_string(&record.misfire_policy)?;
         let enabled_int: i64 = if record.enabled { 1 } else { 0 };
+        let deliver_int: i64 = if record.deliver_to_chat { 1 } else { 0 };
         let version_i64 = i64::try_from(record.version).unwrap_or(1);
         let last_status = record.last_run_status.map(|s| s.as_str().to_string());
 
@@ -122,7 +157,9 @@ impl WorkflowRegistry {
                     updated_at_ms = ?12,
                     last_run_id = ?13,
                     last_run_status = ?14,
-                    last_run_at_ms = ?15
+                    last_run_at_ms = ?15,
+                    target_chat_id = ?16,
+                    deliver_to_chat = ?17
                  WHERE workflow_id = ?1",
                 params![
                     record.workflow_id,
@@ -140,6 +177,8 @@ impl WorkflowRegistry {
                     record.last_run_id,
                     last_status,
                     record.last_run_at_ms,
+                    record.target_chat_id,
+                    deliver_int,
                 ],
             )?;
             Ok(n > 0)
@@ -147,12 +186,14 @@ impl WorkflowRegistry {
     }
 
     pub fn get(&self, workflow_id: &str) -> Result<Option<WorkflowRecord>, StorageError> {
+        self.ensure_schema()?;
         let raw_opt = self.db.with_reader(|conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT workflow_id, name, description, owner_bot_id, owner_user_id,
                         execution_mode, workflow_json, schedule_json, misfire_policy_json,
                         enabled, version, created_at_ms, updated_at_ms,
-                        last_run_id, last_run_status, last_run_at_ms
+                        last_run_id, last_run_status, last_run_at_ms,
+                        target_chat_id, deliver_to_chat
                  FROM workflows WHERE workflow_id = ?1",
             )?;
             let row = stmt
@@ -172,12 +213,14 @@ impl WorkflowRegistry {
         owner_user_id: Option<&str>,
         enabled_only: bool,
     ) -> Result<Vec<WorkflowRecord>, StorageError> {
+        self.ensure_schema()?;
         let raw_rows = self.db.with_reader(|conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT workflow_id, name, description, owner_bot_id, owner_user_id,
                         execution_mode, workflow_json, schedule_json, misfire_policy_json,
                         enabled, version, created_at_ms, updated_at_ms,
-                        last_run_id, last_run_status, last_run_at_ms
+                        last_run_id, last_run_status, last_run_at_ms,
+                        target_chat_id, deliver_to_chat
                  FROM workflows
                  WHERE (?1 IS NULL OR owner_bot_id = ?1)
                    AND (?2 IS NULL OR owner_user_id = ?2)
@@ -246,6 +289,38 @@ impl WorkflowRegistry {
     }
 }
 
+/// Idempotently adds backward-compatible chat-delivery columns (`target_chat_id`, `deliver_to_chat`)
+/// to existing `workflows` tables without altering `PRAGMA user_version` or breaking older DB files.
+fn ensure_workflow_delivery_columns(db: &FabushiStateDb) -> Result<(), StorageError> {
+    db.with_conn_mut(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut has_target_chat_id = false;
+        let mut has_deliver_to_chat = false;
+        {
+            let mut stmt = tx.prepare("PRAGMA table_info(workflows)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for col in rows {
+                match col?.as_str() {
+                    "target_chat_id" => has_target_chat_id = true,
+                    "deliver_to_chat" => has_deliver_to_chat = true,
+                    _ => {}
+                }
+            }
+        }
+        if !has_target_chat_id {
+            tx.execute("ALTER TABLE workflows ADD COLUMN target_chat_id INTEGER", [])?;
+        }
+        if !has_deliver_to_chat {
+            tx.execute(
+                "ALTER TABLE workflows ADD COLUMN deliver_to_chat INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
 type RawWorkflowRow = (
     String,
     String,
@@ -263,6 +338,8 @@ type RawWorkflowRow = (
     Option<String>,
     Option<String>,
     Option<i64>,
+    Option<i64>,
+    i64,
 );
 
 fn extract_raw_workflow_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawWorkflowRow> {
@@ -283,6 +360,8 @@ fn extract_raw_workflow_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawWorkfl
         r.get(13)?,
         r.get(14)?,
         r.get(15)?,
+        r.get(16)?,
+        r.get(17)?,
     ))
 }
 
@@ -304,6 +383,8 @@ fn decode_workflow_row(raw: RawWorkflowRow) -> Result<WorkflowRecord, StorageErr
         last_run_id,
         last_run_status_raw,
         last_run_at_ms,
+        target_chat_id,
+        deliver_to_chat_int,
     ) = raw;
     let mode = WorkflowExecutionMode::parse(&mode_raw).unwrap_or_default();
     let workflow: DurableWorkflow = serde_json::from_str(&workflow_json)?;
@@ -321,6 +402,8 @@ fn decode_workflow_row(raw: RawWorkflowRow) -> Result<WorkflowRecord, StorageErr
         description,
         owner_bot_id,
         owner_user_id,
+        target_chat_id,
+        deliver_to_chat: deliver_to_chat_int != 0,
         mode,
         workflow,
         schedule,

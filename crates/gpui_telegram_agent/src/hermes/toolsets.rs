@@ -1454,6 +1454,9 @@ pub struct HermesToolContext {
     pub reverse_mcp_bridge: Option<Arc<ReverseMcpBridge>>,
     pub provider_router: Option<super::providers::ProviderRouter>,
     pub workflow_service: Option<Arc<fabushi_harness::FabushiWorkflowService>>,
+    /// Per-session ring buffer capturing verified `computer_*` and `browser_*` actions
+    /// for zero-token condensation via `distill_automation_workflow`.
+    pub automation_traces: Arc<super::workflow_backends::SessionAutomationTraceStore>,
     /// Host-bound Mini Apps attached to this turn/session (manifests, cached tools/resources, live state).
     pub bound_miniapps: Vec<BoundMiniAppContext>,
     /// Pre-projected first-class Mini-App tools (`miniapp__<short>__<tool>`) available on this turn.
@@ -1547,6 +1550,9 @@ impl HermesToolContext {
             reverse_mcp_bridge: None,
             provider_router: None,
             workflow_service: None,
+            automation_traces: Arc::new(
+                super::workflow_backends::SessionAutomationTraceStore::new(),
+            ),
             bound_miniapps: Vec::new(),
             projected_miniapp_tools: Vec::new(),
             feed_service: None,
@@ -2432,16 +2438,33 @@ fn build_all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "workflow_manage",
             ToolsetId::Cronjob,
-            "Authoritative Fabushi internal workflow & scheduler tool. Create, update, validate, preview schedules, test-run (`run_now` with `dry_run: true|false`), pause, resume, delete, inspect run traces, and resume human checkpoints (`resume_checkpoint`) for internal pure-script (`mode='script'`, 0 LLM tokens, stored internally in ~/.fabushi/workflows/), built-in browser automation (`mode='browser_script'`, persistent cookies + auto-checkpoint on login/CAPTCHA/payment), durable multi-step workflows (`mode='workflow'`), or hybrid/AI routines. ALWAYS use this instead of external OS timers (`launchctl`/`crontab`/`schtasks`/`systemd`).",
-            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["create", "update", "get", "list", "delete", "validate", "preview_schedule", "run_now", "pause", "resume", "runs", "run_detail", "resume_checkpoint"]}, "workflow_id": {"type": "string"}, "id": {"type": "string"}, "run_id": {"type": "string"}, "name": {"type": "string"}, "description": {"type": "string"}, "mode": {"type": "string", "enum": ["script", "browser_script", "workflow", "hybrid_workflow", "ai_prompt"], "description": "Use 'script' or 'browser_script' or 'workflow' for strictly 0-LLM-token internal execution."}, "interpreter": {"type": "string", "enum": ["python3", "node", "sh", "bash"], "description": "Script interpreter when using inline_script in mode='script'."}, "inline_script": {"type": "string", "description": "Script source code stored & executed atomically inside ~/.fabushi/workflows/ (0600 perms, zero external files)."}, "script_program": {"type": "string"}, "script_args": {"type": "array", "items": {"type": "string"}}, "script_cwd": {"type": "string"}, "env": {"type": "object", "additionalProperties": {"type": "string"}}, "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600}, "browser_app": {"type": "object", "description": "Full bot_browser::AutomationScriptApp JSON for mode='browser_script'."}, "browser_steps": {"type": "array", "items": {"type": "object"}, "description": "Array of deterministic ScriptStep objects for mode='browser_script'."}, "session_namespace": {"type": "string", "description": "Persistent built-in browser cookie namespace (e.g. 'tax_portal')."}, "auto_checkpoint_on_protected_page": {"type": "boolean", "description": "Default true: auto-pause with HumanCheckpoint on login/CAPTCHA/payment walls."}, "params": {"type": "object", "additionalProperties": {"type": "string"}}, "workflow_json": {"type": "object", "description": "Full fabushi_harness::DurableWorkflow JSON for mode='workflow'."}, "schedule_cron": {"type": "string", "description": "5-field cron (e.g. '0 9 1 * *'), macro ('@monthly','@daily','@weekly','@hourly'), or '@every 30m'."}, "timezone": {"type": "string", "description": "IANA timezone (e.g. 'Asia/Shanghai', 'America/New_York', 'UTC')."}, "interval_secs": {"type": "integer", "minimum": 1}, "run_at_ms": {"type": "integer"}, "misfire_policy": {"type": "string", "enum": ["run_once_on_wake", "skip"], "description": "Default 'run_once_on_wake' so sleeping laptops catch up once on wake."}, "misfire_grace_secs": {"type": "integer", "minimum": 60}, "enabled": {"type": "boolean"}, "dry_run": {"type": "boolean", "description": "For run_now: executes dry-run test with FABUSHI_WORKFLOW_DRY_RUN=1 and browser dry_run=true."}, "inputs": {"type": "object"}, "decision": {"type": "string", "enum": ["approve", "reject", "takeover_completed", "event_received", "sleep_elapsed"]}, "resume_step_index": {"type": "integer", "minimum": 0}, "payload": {"type": "object"}, "reason": {"type": "string"}, "count": {"type": "integer", "minimum": 1, "maximum": 20}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "required": ["action"]}),
+            "Authoritative Fabushi internal workflow & scheduler tool. Create, update, validate, preview schedules, test-run (`run_now` with `dry_run: true|false`), pause, resume, delete, inspect run traces, and resume human checkpoints (`resume_checkpoint`) for internal pure-script (`mode='script'`, 0 LLM tokens, stored internally in ~/.fabushi/workflows/), built-in browser automation (`mode='browser_script'`, persistent cookies + auto-checkpoint on login/CAPTCHA/payment), desktop/software automation (`mode='computer_script'`, 0 LLM tokens, background-first CUA 2.0 + auto-checkpoint on kill-switch/lock/permission), durable multi-step workflows (`mode='workflow'`), or hybrid/AI scheduled routines (`mode='hybrid_workflow'|'ai_prompt'` with `delay_secs`/`run_at_ms`/`interval_secs`/`schedule_cron` and `deliver_to_chat`). ALWAYS use this instead of external OS timers (`launchctl`/`crontab`/`schtasks`/`systemd`).",
+            serde_json::from_str(
+                r#"{"type":"object","properties":{"action":{"type":"string","enum":["create","update","get","list","delete","validate","preview_schedule","run_now","pause","resume","runs","run_detail","resume_checkpoint"]},"workflow_id":{"type":"string"},"id":{"type":"string"},"run_id":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"mode":{"type":"string","enum":["script","browser_script","computer_script","workflow","hybrid_workflow","ai_prompt"],"description":"Use 'script', 'browser_script', 'computer_script', or 'workflow' for strictly 0-LLM-token internal execution; use 'hybrid_workflow' or 'ai_prompt' when scheduled AI reasoning/tools are needed."},"execution_mode":{"type":"string","description":"Alias for mode."},"prompt":{"type":"string","description":"Prompt template executed by the owning bot on schedule for mode='ai_prompt'."},"model":{"type":"string","description":"Optional LLM model override for mode='ai_prompt' or 'hybrid_workflow'."},"max_tokens":{"type":"integer","minimum":1,"maximum":128000},"interpreter":{"type":"string","enum":["python3","node","sh","bash"],"description":"Script interpreter when using inline_script in mode='script'."},"inline_script":{"type":"string","description":"Script source code stored & executed atomically inside ~/.fabushi/workflows/ (0600 perms, zero external files)."},"script_program":{"type":"string"},"script_args":{"type":"array","items":{"type":"string"}},"script_cwd":{"type":"string"},"env":{"type":"object","additionalProperties":{"type":"string"}},"timeout_secs":{"type":"integer","minimum":1,"maximum":600},"browser_app":{"type":"object","description":"Full bot_browser::AutomationScriptApp JSON for mode='browser_script'."},"browser_steps":{"type":"array","items":{"type":"object"},"description":"Array of deterministic ScriptStep objects for mode='browser_script'."},"session_namespace":{"type":"string","description":"Persistent built-in browser cookie namespace (e.g. 'tax_portal')."},"auto_checkpoint_on_protected_page":{"type":"boolean","description":"Default true: auto-pause with HumanCheckpoint on login/CAPTCHA/payment walls."},"computer_app":{"type":"object","description":"Full fabushi_harness::ComputerScriptApp JSON for mode='computer_script' (0 LLM tokens)."},"computer_steps":{"type":"array","items":{"type":"object"},"description":"Array of deterministic ComputerStep objects for mode='computer_script' (0 LLM tokens)."},"target_app":{"type":"string","description":"Target desktop/software application name for mode='computer_script' (e.g. 'WeChat', 'Excel', 'Safari')."},"computer_node_id":{"type":"string","description":"Optional bound computer node_id for mode='computer_script'."},"auto_checkpoint_on_blocked":{"type":"boolean","description":"Default true: auto-pause with HumanCheckpoint when kill-switch/screen-lock/permission blocks computer_script."},"parameter_specs":{"type":"array","items":{"type":"object"},"description":"Optional typed ComputerParameter specs for mode='computer_script'."},"params":{"type":"object","additionalProperties":{"type":"string"}},"workflow_json":{"type":"object","description":"Full fabushi_harness::DurableWorkflow JSON for mode='workflow' or 'hybrid_workflow'."},"self_heal":{"description":"Optional SelfHealPolicy object ({enabled, require_approval, max_attempts}) or boolean."},"schedule_cron":{"type":"string","description":"5-field cron (e.g. '0 9 1 * *'), macro ('@monthly','@daily','@weekly','@hourly'), or '@every 30m'."},"schedule":{"type":"string","description":"Alias for schedule_cron."},"timezone":{"type":"string","description":"IANA timezone (e.g. 'Asia/Shanghai', 'America/New_York', 'UTC')."},"interval_secs":{"type":"integer","minimum":1},"delay_secs":{"type":"integer","minimum":1,"description":"One-shot delayed execution in seconds from now (computes ScheduleSpec::OnceAt automatically)."},"run_at_ms":{"type":"integer","description":"One-shot execution timestamp in Unix epoch milliseconds."},"clear_schedule":{"type":"boolean"},"target_chat_id":{"type":"integer","description":"Target chat ID where scheduled outcomes/checkpoints are delivered (defaults to active chat)."},"deliver_to_chat":{"type":"boolean","description":"Deliver scheduled run results/checkpoints back into target_chat_id (defaults true for scheduled workflows in a chat)."},"clear_target_chat":{"type":"boolean"},"misfire_policy":{"type":"string","enum":["run_once_on_wake","skip"],"description":"Default 'run_once_on_wake' so sleeping laptops catch up once on wake."},"misfire_grace_secs":{"type":"integer","minimum":60},"enabled":{"type":"boolean"},"enabled_only":{"type":"boolean"},"owner_bot_id":{"type":"string"},"dry_run":{"type":"boolean","description":"For run_now: runs fail-closed validation/dry-run with FABUSHI_WORKFLOW_DRY_RUN=1, browser dry_run=true, computer preflight, or LLM provider readiness check."},"inputs":{"type":"object"},"decision":{"type":"string","enum":["approve","reject","takeover_completed","event_received","sleep_elapsed"]},"resume_step_index":{"type":"integer","minimum":0},"payload":{"type":"object"},"reason":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":20},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["action"]}"#,
+            )
+            .expect("valid workflow_manage schema"),
+            ToolRiskLevel::Medium,
+            false,
+        ),
+        HermesToolSpec::new(
+            "distill_automation_workflow",
+            ToolsetId::Cronjob,
+            "Condense (凝聚) verified Web (`browser_*`) and Desktop/Software (`computer_*`) actions from the current session trace OR explicit declarative segments (`segments`, `computer_steps`, `browser_steps`, `inline_script`) into a validated, parameterized, strictly 0-Token `DurableWorkflow`. Optionally saves (`save: true`), dry-runs (`dry_run: true`), and schedules (`schedule_cron`/`interval_secs`/`delay_secs`/`run_at_ms` + `deliver_to_chat`) in one call.",
+            serde_json::from_str(
+                r#"{"type":"object","properties":{"name":{"type":"string","description":"Human-readable name for the distilled 0-Token automation workflow."},"workflow_id":{"type":"string"},"description":{"type":"string"},"session_id":{"type":"string","description":"Optional source session ID for trace condensation (defaults to current session)."},"from_session_trace":{"type":"boolean","description":"Read verified session computer_*/browser_* traces (defaults true when no explicit segments/steps are provided)."},"segments":{"type":"array","items":{"type":"object"},"description":"Optional explicit array of DistillSegment objects (kind: 'browser'|'computer'|'script'|'http'|'tool'|'sleep')."},"computer_app":{"type":"object"},"computer_steps":{"type":"array","items":{"type":"object"}},"target_app":{"type":"string"},"computer_node_id":{"type":"string"},"auto_checkpoint_on_blocked":{"type":"boolean"},"browser_app":{"type":"object"},"browser_steps":{"type":"array","items":{"type":"object"}},"target_domains":{"type":"array","items":{"type":"string"}},"session_namespace":{"type":"string"},"auto_checkpoint_on_protected_page":{"type":"boolean"},"interpreter":{"type":"string","enum":["python3","node","sh","bash"]},"inline_script":{"type":"string"},"script_program":{"type":"string"},"script_args":{"type":"array","items":{"type":"string"}},"script_cwd":{"type":"string"},"env":{"type":"object","additionalProperties":{"type":"string"}},"timeout_secs":{"type":"integer","minimum":1,"maximum":600},"parameters":{"type":"object","additionalProperties":{"type":"string"},"description":"Shared default parameters merged into distilled Browser/Computer segments."},"params":{"type":"object","additionalProperties":{"type":"string"}},"parameter_specs":{"type":"array","items":{"type":"object"}},"self_heal":{"description":"Optional SelfHealPolicy object or boolean."},"save":{"type":"boolean","description":"When true, persists the distilled 0-Token workflow into FabushiWorkflowService immediately."},"dry_run":{"type":"boolean","description":"When true, immediately executes a fail-closed dry-run verification at 0 LLM tokens."},"schedule_cron":{"type":"string"},"schedule":{"type":"string"},"timezone":{"type":"string"},"interval_secs":{"type":"integer","minimum":1},"delay_secs":{"type":"integer","minimum":1},"run_at_ms":{"type":"integer"},"misfire_policy":{"type":"string","enum":["run_once_on_wake","skip"]},"misfire_grace_secs":{"type":"integer","minimum":60},"target_chat_id":{"type":"integer"},"deliver_to_chat":{"type":"boolean"},"enabled":{"type":"boolean"}},"required":["name"]}"#,
+            )
+            .expect("valid distill_automation_workflow schema"),
             ToolRiskLevel::Medium,
             false,
         ),
         HermesToolSpec::new(
             "cronjob_manage",
             ToolsetId::Cronjob,
-            "Create, list, pause, resume, delete, preview, inspect history, or run scheduled jobs now. Zero-token script/browser/workflow jobs (`execution_mode='zero_token_script'|'zero_token_workflow'`, or providing `inline_script`/`script_program`/`browser_steps`/`workflow_json`) execute directly via FabushiWorkflowService at 0 LLM tokens. Prefer `workflow_manage` for rich internal workflows, dry-run testing, and checkpoint resume.",
-            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["create", "list", "get", "pause", "resume", "delete", "run_now", "history", "preview"]}, "id": {"type": "string"}, "name": {"type": "string"}, "schedule": {"type": "string"}, "timezone": {"type": "string"}, "prompt": {"type": "string"}, "execution_mode": {"type": "string", "enum": ["ai_prompt", "zero_token_script", "zero_token_workflow"], "description": "Use 'zero_token_script' or 'zero_token_workflow' to run scripts/workflows deterministically with 0 LLM tokens."}, "interpreter": {"type": "string", "enum": ["python3", "node", "sh", "bash"]}, "inline_script": {"type": "string"}, "script_program": {"type": "string", "description": "Executable for zero_token_script mode (e.g. 'python3', 'sh', 'bash')."}, "script_args": {"type": "array", "items": {"type": "string"}, "description": "Arguments passed to script_program."}, "script_cwd": {"type": "string", "description": "Optional working directory for script execution."}, "browser_steps": {"type": "array", "items": {"type": "object"}}, "workflow_json": {"type": "object", "description": "Full fabushi_harness::DurableWorkflow JSON for multi-step zero-token workflows."}, "dry_run": {"type": "boolean"}, "target_chat_id": {"type": "integer"}, "model": {"type": "string"}}, "required": ["action"]}),
+            "Create, list, pause, resume, delete, preview, inspect history, or run scheduled jobs now. Routes zero-token script/browser/computer/workflow jobs, one-shot `delay_secs`/`run_at_ms` reminders, and AI scheduled routines directly into FabushiWorkflowService while preserving backward compatibility for legacy cron IDs. Prefer `workflow_manage` or `distill_automation_workflow` for rich multi-step workflows, dry-run testing, and checkpoint resume.",
+            serde_json::from_str(
+                r#"{"type":"object","properties":{"action":{"type":"string","enum":["create","list","get","pause","resume","delete","run_now","history","preview"]},"id":{"type":"string"},"workflow_id":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"schedule":{"type":"string"},"schedule_cron":{"type":"string"},"timezone":{"type":"string"},"interval_secs":{"type":"integer","minimum":1},"delay_secs":{"type":"integer","minimum":1,"description":"One-shot delayed execution in seconds from now."},"run_at_ms":{"type":"integer"},"prompt":{"type":"string"},"mode":{"type":"string","enum":["ai_prompt","zero_token_script","zero_token_workflow","script","browser_script","computer_script","workflow","hybrid_workflow"]},"execution_mode":{"type":"string","enum":["ai_prompt","zero_token_script","zero_token_workflow","script","browser_script","computer_script","zero_token_computer","workflow","hybrid_workflow"],"description":"Use 'zero_token_script', 'browser_script', 'computer_script', or 'zero_token_workflow' to run deterministically with 0 LLM tokens."},"interpreter":{"type":"string","enum":["python3","node","sh","bash"]},"inline_script":{"type":"string"},"script_program":{"type":"string","description":"Executable for zero_token_script mode (e.g. 'python3', 'sh', 'bash')."},"script_args":{"type":"array","items":{"type":"string"},"description":"Arguments passed to script_program."},"script_cwd":{"type":"string","description":"Optional working directory for script execution."},"env":{"type":"object","additionalProperties":{"type":"string"}},"timeout_secs":{"type":"integer","minimum":1,"maximum":600},"browser_app":{"type":"object"},"browser_steps":{"type":"array","items":{"type":"object"}},"computer_app":{"type":"object"},"computer_steps":{"type":"array","items":{"type":"object"}},"target_app":{"type":"string"},"computer_node_id":{"type":"string"},"params":{"type":"object","additionalProperties":{"type":"string"}},"workflow_json":{"type":"object","description":"Full fabushi_harness::DurableWorkflow JSON for multi-step zero-token workflows."},"self_heal":{},"misfire_policy":{"type":"string","enum":["run_once_on_wake","skip"]},"misfire_grace_secs":{"type":"integer","minimum":60},"dry_run":{"type":"boolean"},"target_chat_id":{"type":"integer"},"deliver_to_chat":{"type":"boolean"},"model":{"type":"string"},"max_tokens":{"type":"integer","minimum":1,"maximum":128000}},"required":["action"]}"#,
+            )
+            .expect("valid cronjob_manage schema"),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -3735,6 +3758,18 @@ impl HermesToolExecutor {
                     "Browser script replay is disabled because Local Scripts (本地脚本) is turned off for this bot."
                         .to_string(),
                 ),
+                "distill_automation_workflow" => {
+                    let saves_or_runs = args.get("save").and_then(|v| v.as_bool()) == Some(true)
+                        || args.get("dry_run").and_then(|v| v.as_bool()) == Some(true);
+                    if saves_or_runs {
+                        Some(
+                            "Saving or running distilled automation workflows is disabled because Local Scripts (本地脚本) is turned off for this bot."
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    }
+                }
                 "workflow_manage" => {
                     let act = args
                         .get("action")
@@ -3829,6 +3864,16 @@ impl HermesToolExecutor {
             }
         }
 
+        let trace_args_opt = (matches!(
+            effective_name,
+            "computer_use"
+                | "computer_exec"
+                | "computer_windows"
+                | "computer_window_state"
+                | "computer_verify_state"
+        ) || effective_name.starts_with("browser_"))
+        .then(|| args.clone());
+
         let res = match spec.toolset {
             ToolsetId::Core => execute_core_toolset_tool(effective_name, args, ctx).await,
             ToolsetId::File | ToolsetId::Workspace | ToolsetId::Todo | ToolsetId::Planning => {
@@ -3869,6 +3914,17 @@ impl HermesToolExecutor {
                 }
             }
         };
+
+        if res.success {
+            if let Some(ref trace_args) = trace_args_opt {
+                ctx.automation_traces.record_verified_tool_call(
+                    &ctx.session_id,
+                    effective_name,
+                    trace_args,
+                    res.structured.as_ref(),
+                );
+            }
+        }
 
         finalize_tool_result(res, feedback_note, ctx, start)
     }
@@ -4033,6 +4089,7 @@ pub const PROGRESSIVE_DIRECT_CORE_TOOLS: &[&str] = &[
     "skill_list",
     "skill_view",
     "workflow_manage",
+    "distill_automation_workflow",
     "clarify",
     "think",
     "web_search",

@@ -29,6 +29,7 @@ pub mod toolsets;
 pub mod trajectory;
 pub mod user_providers;
 pub mod watch_runtime;
+pub mod workflow_backends;
 pub mod workflow_tools;
 
 pub use approval_gate::{
@@ -54,6 +55,10 @@ pub use watch_runtime::{
     BackgroundWatchTask, FileWatchCondition, RegisterBackgroundProcessRequest,
     RegisterWatchRequest, TurnSuspendSpec, WakeupEvent, WakeupReason, WatchRuntime,
     WatchRuntimeEvent, WatchTarget, WatchTaskKind, WatchTaskStatus,
+};
+pub use workflow_backends::{
+    FabushiBotWorkflowAiDriver, FabushiBotWorkflowComputerBackend, FabushiBotWorkflowToolExecutor,
+    RecordedAutomationAction, SessionAutomationTraceStore, WorkflowRuntimeResolver,
 };
 pub use workflow_tools::DynamicBotBrowserWorkflowBackend;
 
@@ -3985,6 +3990,7 @@ pub(crate) struct HermesEngineInner {
     workflow_browser_backend: Arc<DynamicBotBrowserWorkflowBackend>,
     workflow_service: RwLock<Arc<fabushi_harness::FabushiWorkflowService>>,
     workflow_scheduler_started: AtomicBool,
+    automation_traces: Arc<SessionAutomationTraceStore>,
     feed_service: RwLock<Option<Arc<fabushi_harness::feed::FabushiFeedService>>>,
     bot_author_identity: RwLock<Option<fabushi_harness::feed::FeedAuthorIdentity>>,
     bot_moment_identity: RwLock<Option<fabushi_harness::MomentActorIdentity>>,
@@ -4414,8 +4420,9 @@ impl HermesEngine {
             tool_output_spiller,
             reverse_mcp_bridge,
             workflow_browser_backend,
-            workflow_service: RwLock::new(workflow_service),
+            workflow_service: RwLock::new(Arc::clone(&workflow_service)),
             workflow_scheduler_started: AtomicBool::new(false),
+            automation_traces: Arc::new(SessionAutomationTraceStore::new()),
             feed_service: RwLock::new(None),
             bot_author_identity: RwLock::new(None),
             bot_moment_identity: RwLock::new(None),
@@ -4424,6 +4431,19 @@ impl HermesEngine {
             cached_progressive_catalog: RwLock::new(None),
             config,
         });
+        let default_wf_resolver = WorkflowRuntimeResolver::for_engine_weak(
+            Arc::downgrade(&inner),
+            Some(Arc::downgrade(workflow_service.state_db())),
+        );
+        workflow_service.set_ai_driver(Arc::new(FabushiBotWorkflowAiDriver::new(
+            default_wf_resolver.clone(),
+        )));
+        workflow_service.set_computer_backend(Arc::new(FabushiBotWorkflowComputerBackend::new(
+            default_wf_resolver.clone(),
+        )));
+        workflow_service.set_tool_executor(Arc::new(FabushiBotWorkflowToolExecutor::new(
+            default_wf_resolver,
+        )));
         let local_transport = Arc::new(LocalBrowserSubagentTransport::new(
             Arc::downgrade(&inner),
             Arc::clone(&browser_subagent_manager),
@@ -5642,6 +5662,18 @@ impl HermesEngine {
         }
     }
 
+    pub(crate) fn from_inner(inner: Arc<HermesEngineInner>) -> Self {
+        Self { inner }
+    }
+
+    pub(crate) fn downgrade_inner(&self) -> std::sync::Weak<HermesEngineInner> {
+        Arc::downgrade(&self.inner)
+    }
+
+    pub fn automation_traces(&self) -> Arc<SessionAutomationTraceStore> {
+        Arc::clone(&self.inner.automation_traces)
+    }
+
     pub fn workflow_service(&self) -> Arc<fabushi_harness::FabushiWorkflowService> {
         self.inner
             .workflow_service
@@ -5651,6 +5683,32 @@ impl HermesEngine {
     }
 
     pub fn set_workflow_service(&self, service: Arc<fabushi_harness::FabushiWorkflowService>) {
+        if !service.has_ai_driver()
+            || !service.has_computer_backend()
+            || !service.has_tool_executor()
+        {
+            let resolver = WorkflowRuntimeResolver::for_engine_weak(
+                Arc::downgrade(&self.inner),
+                Some(Arc::downgrade(service.state_db())),
+            );
+            if !service.has_ai_driver() {
+                service.set_ai_driver(Arc::new(FabushiBotWorkflowAiDriver::new(resolver.clone())));
+            }
+            if !service.has_computer_backend() {
+                service.set_computer_backend(Arc::new(FabushiBotWorkflowComputerBackend::new(
+                    resolver.clone(),
+                )));
+            }
+            if !service.has_tool_executor() {
+                service.set_tool_executor(Arc::new(FabushiBotWorkflowToolExecutor::new(resolver)));
+            }
+        }
+        if !service.has_browser_backend() {
+            service.set_browser_backend(
+                Arc::clone(&self.inner.workflow_browser_backend)
+                    as Arc<dyn fabushi_harness::WorkflowBrowserBackend>,
+            );
+        }
         if let Ok(mut guard) = self.inner.workflow_service.write() {
             *guard = service;
         }
@@ -6530,6 +6588,7 @@ impl HermesEngine {
         ctx.reverse_mcp_bridge = Some(Arc::clone(&self.inner.reverse_mcp_bridge));
         ctx.provider_router = Some(self.resolve_providers(user_id_for_providers.as_deref()));
         ctx.workflow_service = Some(self.workflow_service());
+        ctx.automation_traces = Arc::clone(&self.inner.automation_traces);
         ctx.miniapp_studio_bridge = self.miniapp_studio_bridge();
         ctx
     }

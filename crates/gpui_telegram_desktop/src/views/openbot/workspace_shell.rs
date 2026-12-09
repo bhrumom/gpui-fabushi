@@ -78,6 +78,8 @@ pub struct OpenBotWorkspaceShell {
     pub window_width_px: u32,
     pub active_input_draft: String,
     workflow_runtime: Option<Arc<FabushiBotFusionRuntime>>,
+    preferred_workflow_service: Option<Arc<FabushiWorkflowService>>,
+    preferred_tokio_handle: Option<tokio::runtime::Handle>,
 }
 
 impl Default for OpenBotWorkspaceShell {
@@ -116,6 +118,8 @@ impl OpenBotWorkspaceShell {
             window_width_px: 1200,
             active_input_draft: String::new(),
             workflow_runtime: None,
+            preferred_workflow_service: None,
+            preferred_tokio_handle: None,
         }
     }
 
@@ -149,7 +153,39 @@ impl OpenBotWorkspaceShell {
     }
 
     pub fn set_workflow_runtime(&mut self, runtime: Arc<FabushiBotFusionRuntime>) {
+        if let Some(svc) = runtime.workflow_service() {
+            self.preferred_workflow_service = Some(Arc::clone(svc));
+        }
         self.workflow_runtime = Some(runtime);
+    }
+
+    /// Binds Desktop's canonical harness [`FabushiWorkflowService`] and Tokio handle so Workflows
+    /// Studio reuses the live AI/Browser/Computer/Scheduler runtime instead of creating a duplicate.
+    pub fn set_workflow_service(
+        &mut self,
+        service: Arc<FabushiWorkflowService>,
+        tokio_handle: tokio::runtime::Handle,
+    ) {
+        self.preferred_workflow_service = Some(Arc::clone(&service));
+        self.preferred_tokio_handle = Some(tokio_handle.clone());
+        if let Some(ref existing_rt) = self.workflow_runtime {
+            let already_bound = existing_rt
+                .workflow_service()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &service));
+            if !already_bound {
+                let upgraded = existing_rt
+                    .with_workflow_service(Arc::clone(&service))
+                    .with_workflow_executor(Arc::new(HarnessWorkflowStepExecutor::new(
+                        Arc::clone(&service),
+                        tokio_handle.clone(),
+                    )))
+                    .with_routine_executor(Arc::new(HarnessRoutineStepExecutor::new(
+                        service,
+                        tokio_handle,
+                    )));
+                self.workflow_runtime = Some(upgraded);
+            }
+        }
     }
 
     fn standalone_workflow_tokio_handle() -> Option<tokio::runtime::Handle> {
@@ -176,34 +212,76 @@ impl OpenBotWorkspaceShell {
 
     pub fn ensure_workflow_runtime(&mut self) -> Option<Arc<FabushiBotFusionRuntime>> {
         if let Some(ref rt) = self.workflow_runtime {
+            if let Some(ref preferred_svc) = self.preferred_workflow_service {
+                let already_bound = rt
+                    .workflow_service()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, preferred_svc));
+                if !already_bound {
+                    if let Some(rt_handle) = self
+                        .preferred_tokio_handle
+                        .clone()
+                        .or_else(Self::standalone_workflow_tokio_handle)
+                    {
+                        let upgraded = rt
+                            .with_workflow_service(Arc::clone(preferred_svc))
+                            .with_workflow_executor(Arc::new(HarnessWorkflowStepExecutor::new(
+                                Arc::clone(preferred_svc),
+                                rt_handle.clone(),
+                            )))
+                            .with_routine_executor(Arc::new(HarnessRoutineStepExecutor::new(
+                                Arc::clone(preferred_svc),
+                                rt_handle,
+                            )));
+                        self.workflow_runtime = Some(Arc::clone(&upgraded));
+                        return Some(upgraded);
+                    }
+                }
+            }
             return Some(Arc::clone(rt));
         }
         if let Ok(rt) = FabushiBotFusionRuntime::open(&self.data_dir) {
-            let db_path = self.data_dir.join(FABUSHI_STATE_DB_FILE);
-            let workflows_root = self.data_dir.join("workflows");
-            let rt = match (
-                FabushiStateDb::open_with_recovery(db_path),
-                Self::standalone_workflow_tokio_handle(),
-            ) {
-                (Ok((state_db, _recovery)), Some(rt_handle)) => {
-                    let mut svc = FabushiWorkflowService::new(Arc::new(state_db), workflows_root)
-                        .with_default_surface(ExecutionSurface::Desktop)
-                        .with_secret_resolver(Arc::new(
-                            VaultWorkflowSecretResolver::open_default_os_keyring(),
-                        ));
-                    if let Ok(http) = SafeWorkflowHttpClient::default_client() {
-                        svc = svc.with_http_client(Arc::new(http));
+            let rt_handle = self
+                .preferred_tokio_handle
+                .clone()
+                .or_else(Self::standalone_workflow_tokio_handle);
+            let rt = match (self.preferred_workflow_service.clone(), rt_handle) {
+                (Some(wf_service), Some(handle)) => rt
+                    .with_workflow_service(Arc::clone(&wf_service))
+                    .with_workflow_executor(Arc::new(HarnessWorkflowStepExecutor::new(
+                        Arc::clone(&wf_service),
+                        handle.clone(),
+                    )))
+                    .with_routine_executor(Arc::new(HarnessRoutineStepExecutor::new(
+                        wf_service,
+                        handle,
+                    ))),
+                (None, Some(handle)) => {
+                    let db_path = self.data_dir.join(FABUSHI_STATE_DB_FILE);
+                    let workflows_root = self.data_dir.join("workflows");
+                    match FabushiStateDb::open_with_recovery(db_path) {
+                        Ok((state_db, _recovery)) => {
+                            let mut svc =
+                                FabushiWorkflowService::new(Arc::new(state_db), workflows_root)
+                                    .with_default_surface(ExecutionSurface::Desktop)
+                                    .with_secret_resolver(Arc::new(
+                                        VaultWorkflowSecretResolver::open_default_os_keyring(),
+                                    ));
+                            if let Ok(http) = SafeWorkflowHttpClient::default_client() {
+                                svc = svc.with_http_client(Arc::new(http));
+                            }
+                            let wf_service = Arc::new(svc);
+                            rt.with_workflow_service(Arc::clone(&wf_service))
+                                .with_workflow_executor(Arc::new(HarnessWorkflowStepExecutor::new(
+                                    Arc::clone(&wf_service),
+                                    handle.clone(),
+                                )))
+                                .with_routine_executor(Arc::new(HarnessRoutineStepExecutor::new(
+                                    wf_service,
+                                    handle,
+                                )))
+                        }
+                        Err(_) => rt,
                     }
-                    let wf_service = Arc::new(svc);
-                    rt.with_workflow_service(Arc::clone(&wf_service))
-                        .with_workflow_executor(Arc::new(HarnessWorkflowStepExecutor::new(
-                            Arc::clone(&wf_service),
-                            rt_handle.clone(),
-                        )))
-                        .with_routine_executor(Arc::new(HarnessRoutineStepExecutor::new(
-                            wf_service,
-                            rt_handle,
-                        )))
                 }
                 _ => rt,
             };
@@ -945,5 +1023,52 @@ mod pre_auth_workflow_tests {
             })
             .expect("pre-auth routine must run without routine_executor_unavailable");
         assert_eq!(routine_out.status, "completed");
+    }
+
+    #[tokio::test]
+    async fn set_workflow_service_reuses_canonical_harness_service_without_duplicate() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let harness = crate::views::app_shell::fabushi_local_harness::FabushiLocalHarness::open_ephemeral(
+            tmp.path(),
+            tmp.path(),
+            None,
+        )
+        .expect("open ephemeral harness");
+        let canonical_svc = harness.workflow_service();
+        let handle = tokio::runtime::Handle::current();
+
+        // 1. Even if fallback runtime was opened first (pre-auth), binding canonical service upgrades it.
+        let mut ws = OpenBotWorkspaceShell::with_data_dir(tmp.path().join("ws_upgrade"));
+        let initial_rt = ws.ensure_workflow_runtime().expect("fallback runtime");
+        assert!(
+            !Arc::ptr_eq(
+                initial_rt.workflow_service().expect("fallback svc"),
+                &canonical_svc
+            ),
+            "before binding, fallback service is distinct"
+        );
+        ws.set_workflow_service(Arc::clone(&canonical_svc), handle.clone());
+        let upgraded_rt = ws.ensure_workflow_runtime().expect("upgraded runtime");
+        assert!(
+            Arc::ptr_eq(
+                upgraded_rt.workflow_service().expect("upgraded svc"),
+                &canonical_svc
+            ),
+            "set_workflow_service must replace fallback duplicate with canonical harness service"
+        );
+
+        // 2. When canonical service is bound before ensure_workflow_runtime, no fallback DB is opened.
+        let fresh_dir = tmp.path().join("ws_fresh");
+        let mut ws_fresh = OpenBotWorkspaceShell::with_data_dir(&fresh_dir);
+        ws_fresh.set_workflow_service(Arc::clone(&canonical_svc), handle);
+        let rt = ws_fresh.ensure_workflow_runtime().expect("canonical runtime");
+        assert!(Arc::ptr_eq(
+            rt.workflow_service().expect("canonical svc"),
+            &canonical_svc
+        ));
+        assert!(
+            !fresh_dir.join(FABUSHI_STATE_DB_FILE).exists(),
+            "must not open a duplicate fabushi_state.db when canonical service is supplied"
+        );
     }
 }

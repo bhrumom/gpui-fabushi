@@ -269,7 +269,7 @@ fn extract_workflow_run_summary(report: &fabushi_harness::workflows::WorkflowRun
             .output
             .as_ref()
             .and_then(|v| v.as_object())
-            .and_then(|obj| obj.get("response"))
+            .and_then(|obj| obj.get("response").or_else(|| obj.get("response_text")))
             .and_then(|v| v.as_str())
         {
             let compact = collapse_and_truncate_single_line(resp, 160);
@@ -2551,7 +2551,9 @@ impl AppShell {
                 gpui_telegram_agent::hermes::LiveToolApprovalGate::new(),
             )));
         }
-        host.set_workflow_service(harness.workflow_service());
+        host.set_bot_policies(harness.bot_policies());
+        host.set_activity_store(harness.activity_store());
+        host.set_default_workflow_user_id(user_id_opt);
         host.set_browser_registry(Arc::clone(&self.bot_browser.browser_registry));
         host.set_mcp_registry(Arc::clone(&self.bot_browser.shared_mcp_registry));
         harness.spawn_cua_sidecar_probe_on(self.client.runtime().handle());
@@ -2563,6 +2565,11 @@ impl AppShell {
             .with_computer_use_coordinator(harness.computer_use_coordinator()),
         );
         host.set_computer_provider(computer_provider);
+        // Auto-attaches live FabushiBotWorkflowAiDriver (backed by BotPolicyStore,
+        // BotActivityStore, and Desktop's active user_id), FabushiBotWorkflowComputerBackend,
+        // and FabushiBotWorkflowToolExecutor onto the canonical Desktop FabushiWorkflowService.
+        host.set_workflow_service(harness.workflow_service());
+        let _migrated_legacy_cron = host.migrate_legacy_cron_jobs_to_workflows();
         let im_bridge = Arc::new(
             super::desktop_platform_im_bridge::DesktopPlatformImBridge::new(
                 Arc::clone(&self.client),
@@ -2628,15 +2635,8 @@ impl AppShell {
         host.attach_feed_service(Arc::clone(&feed_service));
         let moment_cb = self.build_bot_moment_published_callback(Arc::clone(&feed_service));
         host.set_moment_published_callback(Some(moment_cb));
-        self.bot_browser.local_fabushi = Some(Arc::clone(&host));
+        self.bot_browser.local_fabushi = Some(host);
         self.sync_local_fabushi_provider_preferences();
-        let ai_driver = super::workflow_ai_driver::FabushiHostWorkflowAiDriver::new(
-            host,
-            harness.bot_policies(),
-            harness.activity_store(),
-        )
-        .with_user_id(user_id_opt);
-        harness.set_workflow_ai_driver(Arc::new(ai_driver));
     }
 
     /// Resolves the effective persisted [`fabushi_harness::security::BotRuntimePolicy`] for `bot_user_id`.
@@ -3362,6 +3362,145 @@ impl AppShell {
         }
     }
 
+    /// Delivers a scheduled or chat-bound workflow completion, failure, or human-checkpoint notice
+    /// directly into the target chat's message timeline, updates sidebar preview & unread count,
+    /// and persists the message record to SQLite.
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_workflow_event_to_chat(
+        &mut self,
+        owner_bot_id: Option<&str>,
+        owner_user_id: Option<&str>,
+        target_chat_id: Option<i64>,
+        deliver_to_chat: bool,
+        trigger_source: &str,
+        message_text: String,
+        bot_exec_state: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        if trigger_source.eq_ignore_ascii_case("dry_run") {
+            return None;
+        }
+        let should_deliver =
+            deliver_to_chat || (target_chat_id.is_some() && trigger_source == "schedule");
+        if !should_deliver {
+            return None;
+        }
+        // Fail-closed multi-account guard: never deliver another account's workflow into active chat.
+        if let (Some(expected_uid), Some(active_uid)) = (
+            owner_user_id.map(str::trim).filter(|s| !s.is_empty()),
+            self.session_sync.user_id,
+        ) {
+            if expected_uid != active_uid.to_string() {
+                return None;
+            }
+        }
+
+        let matched_bot = owner_bot_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|bid| {
+                let parsed_id = bid.parse::<i64>().ok();
+                self.miniapps.fabushi_bots.iter().find(|fb| {
+                    parsed_id == Some(fb.bot_user_id) || fb.agent_id.eq_ignore_ascii_case(bid)
+                })
+            })
+            .cloned();
+
+        let chat_id = target_chat_id
+            .and_then(|cid| u64::try_from(cid).ok())
+            .filter(|&cid| cid > 0)
+            .or_else(|| {
+                matched_bot
+                    .as_ref()
+                    .and_then(|fb| fb.companion_chat_id)
+                    .and_then(|cid| u64::try_from(cid).ok())
+                    .filter(|&cid| cid > 0)
+            })
+            .or_else(|| {
+                resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                )
+            })?;
+
+        let (bot_user_id, sender_name) = if let Some(ref fb) = matched_bot {
+            let name = if fb.display_name.trim().is_empty() {
+                "Fabushi".to_string()
+            } else {
+                fb.display_name.trim().to_string()
+            };
+            (fb.bot_user_id, name)
+        } else {
+            let parsed_bot_id = owner_bot_id
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|&id| id > 0)
+                .unwrap_or(OFFICIAL_DEFAULT_BOT_USER_ID);
+            let name = self
+                .sidebar
+                .read(cx)
+                .dialogs
+                .iter()
+                .find(|d| d.id == chat_id)
+                .map(|d| d.peer_name.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Fabushi".to_string());
+            (parsed_bot_id, name)
+        };
+
+        let initials = {
+            let i = derive_initials(&sender_name);
+            if i.is_empty() { "FB".to_string() } else { i }
+        };
+        let color = peer_avatar_color(bot_user_id.max(1) as u64);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ts = format_authoritative_timestamp(Some(now_ms));
+        let local_id = self.bot_browser.next_ephemeral_local_msg_id();
+        let is_viewing_chat = self.stage.read(cx).active_chat_id == Some(chat_id);
+
+        self.sidebar.update(cx, |sb, sb_cx| {
+            sb.set_bot_execution_state(chat_id, bot_exec_state);
+            if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                d.last_message = super::shell_pts_updates::format_sidebar_preview(&message_text);
+                d.timestamp = ts.clone();
+                d.delivery_status = DialogDeliveryStatus::Read;
+                if !is_viewing_chat {
+                    d.unread_count = d.unread_count.saturating_add(1);
+                }
+            }
+            sb_cx.notify();
+        });
+
+        let model = MessageItemModel {
+            id: local_id,
+            sender_id: bot_user_id.max(0) as u64,
+            sender_name,
+            avatar_initials: initials,
+            avatar_color: color,
+            direction: MessageDirection::Incoming,
+            timestamp: ts,
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::Text {
+                text: message_text,
+                is_edited: false,
+            },
+            bot_keyboard: None,
+            is_pinned: false,
+        };
+        let fallback_anchor = self.fallback_cached_remote_anchor(chat_id);
+        let (anchor, created_ms) = self.stage.update(cx, |st, st_cx| {
+            let anchor_pair =
+                st.record_local_message_anchor_if_absent(chat_id, local_id, fallback_anchor, now_ms);
+            st.message_meta.entry(local_id).or_default().timestamp_unix = now_ms / 1000;
+            st.insert_local_main_chat_message(chat_id, model.clone());
+            st_cx.notify();
+            anchor_pair
+        });
+        self.persist_local_chat_message_record(chat_id, &model, anchor, created_ms);
+        Some(chat_id)
+    }
+
     /// Binds a live Desktop [`fabushi_harness::workflows::WorkflowEventSink`] onto
     /// `FabushiLocalHarness` and starts the background reactive `FabushiScheduler` idempotently.
     pub fn ensure_workflow_event_sink_and_scheduler(&mut self, cx: &mut Context<Self>) {
@@ -3383,23 +3522,99 @@ impl AppShell {
                 while let Some(event) = rx.recv().await {
                     let keep_going = weak
                         .update(app, |shell, cx| {
+                            let is_zh = shell.active_lang_id().starts_with("zh");
                             match event {
                                 fabushi_harness::WorkflowRuntimeEvent::RunCompleted {
                                     workflow_id,
                                     workflow_name,
                                     owner_bot_id,
+                                    owner_user_id,
+                                    target_chat_id,
+                                    deliver_to_chat,
+                                    trigger_source,
+                                    output_summary,
                                     report,
                                 } => {
-                                    let summary = extract_workflow_run_summary(&report);
                                     let ran_at_ms =
                                         report.finished_at_ms.unwrap_or(report.started_at_ms);
+                                    let activity_summary = extract_workflow_run_summary(&report);
+                                    let token_tag = if report.llm_tokens_used == 0 {
+                                        "0 Token".to_string()
+                                    } else {
+                                        format!("{} Token", report.llm_tokens_used)
+                                    };
+                                    let meta = format!(
+                                        "{} · {} · {}ms",
+                                        report.runtime, token_tag, report.duration_ms
+                                    );
+                                    let clean_output = output_summary.trim();
+                                    let rich_summary = if clean_output.is_empty()
+                                        || clean_output.starts_with(&report.runtime)
+                                    {
+                                        meta.clone()
+                                    } else {
+                                        format!("{meta} · {clean_output}")
+                                    };
+
+                                    let chat_body = if is_zh {
+                                        let header = if trigger_source == "schedule" {
+                                            format!(
+                                                "⏰ 定时工作流「{workflow_name}」已完成（{token_tag} · {}ms）",
+                                                report.duration_ms
+                                            )
+                                        } else {
+                                            format!(
+                                                "✅ 工作流「{workflow_name}」已完成（{token_tag} · {}ms）",
+                                                report.duration_ms
+                                            )
+                                        };
+                                        if clean_output.is_empty()
+                                            || clean_output.starts_with(&report.runtime)
+                                        {
+                                            header
+                                        } else {
+                                            format!("{header}\n\n{clean_output}")
+                                        }
+                                    } else {
+                                        let header = if trigger_source == "schedule" {
+                                            format!(
+                                                "⏰ Scheduled workflow \"{workflow_name}\" completed ({token_tag} · {}ms)",
+                                                report.duration_ms
+                                            )
+                                        } else {
+                                            format!(
+                                                "✅ Workflow \"{workflow_name}\" completed ({token_tag} · {}ms)",
+                                                report.duration_ms
+                                            )
+                                        };
+                                        if clean_output.is_empty()
+                                            || clean_output.starts_with(&report.runtime)
+                                        {
+                                            header
+                                        } else {
+                                            format!("{header}\n\n{clean_output}")
+                                        }
+                                    };
+                                    if !report.dry_run {
+                                        shell.deliver_workflow_event_to_chat(
+                                            owner_bot_id.as_deref(),
+                                            owner_user_id.as_deref(),
+                                            target_chat_id,
+                                            deliver_to_chat,
+                                            &trigger_source,
+                                            chat_body,
+                                            "idle",
+                                            cx,
+                                        );
+                                    }
+
                                     shell.tasks_workspace.update(cx, |w, w_cx| {
                                         w.record_cron_history(
                                             crate::views::global_tasks_workspace::CronHistoryEntry {
                                                 job_id: workflow_id.clone(),
                                                 job_name: workflow_name.clone(),
                                                 status: "completed".to_string(),
-                                                summary: summary.clone(),
+                                                summary: rich_summary.clone(),
                                                 ran_at_ms,
                                             },
                                         );
@@ -3420,7 +3635,7 @@ impl AppShell {
                                                 bot_id: bid.clone(),
                                                 kind: BotActivityKind::Workflow,
                                                 title: workflow_name.clone(),
-                                                detail: summary.clone(),
+                                                detail: activity_summary,
                                                 status: BotActivityStatus::Completed,
                                                 source_ref: Some(workflow_id.clone()),
                                                 created_at_ms: Some(ran_at_ms),
@@ -3434,10 +3649,12 @@ impl AppShell {
                                     }) {
                                         shell.refresh_active_bot_fusion_snapshot(cx);
                                     }
-                                    let toast = if shell.active_lang_id().starts_with("zh") {
-                                        format!("定时工作流已完成：{workflow_name}")
+                                    let toast = if is_zh {
+                                        format!("定时工作流已完成：{workflow_name} ({token_tag})")
                                     } else {
-                                        format!("Scheduled workflow completed: {workflow_name}")
+                                        format!(
+                                            "Scheduled workflow completed: {workflow_name} ({token_tag})"
+                                        )
                                     };
                                     shell.show_non_chat_toast(toast, 2600, cx);
                                 }
@@ -3445,14 +3662,45 @@ impl AppShell {
                                     workflow_id,
                                     workflow_name,
                                     owner_bot_id,
+                                    owner_user_id,
+                                    target_chat_id,
+                                    deliver_to_chat,
+                                    trigger_source,
+                                    output_summary,
                                     report,
                                 } => {
-                                    let err_txt = report
-                                        .error
-                                        .clone()
-                                        .unwrap_or_else(|| "Execution failed".to_string());
                                     let ran_at_ms =
                                         report.finished_at_ms.unwrap_or(report.started_at_ms);
+                                    let err_txt = if !output_summary.trim().is_empty() {
+                                        output_summary.trim().to_string()
+                                    } else {
+                                        report
+                                            .error
+                                            .clone()
+                                            .unwrap_or_else(|| "Execution failed".to_string())
+                                    };
+                                    let chat_body = if is_zh {
+                                        format!(
+                                            "⚠️ 定时工作流「{workflow_name}」执行失败\n\n{err_txt}"
+                                        )
+                                    } else {
+                                        format!(
+                                            "⚠️ Scheduled workflow \"{workflow_name}\" failed\n\n{err_txt}"
+                                        )
+                                    };
+                                    if !report.dry_run {
+                                        shell.deliver_workflow_event_to_chat(
+                                            owner_bot_id.as_deref(),
+                                            owner_user_id.as_deref(),
+                                            target_chat_id,
+                                            deliver_to_chat,
+                                            &trigger_source,
+                                            chat_body,
+                                            "failed",
+                                            cx,
+                                        );
+                                    }
+
                                     shell.tasks_workspace.update(cx, |w, w_cx| {
                                         w.record_cron_history(
                                             crate::views::global_tasks_workspace::CronHistoryEntry {
@@ -3494,7 +3742,7 @@ impl AppShell {
                                     }) {
                                         shell.refresh_active_bot_fusion_snapshot(cx);
                                     }
-                                    let toast = if shell.active_lang_id().starts_with("zh") {
+                                    let toast = if is_zh {
                                         format!("工作流执行失败 ({workflow_name})：{err_txt}")
                                     } else {
                                         format!("Workflow failed ({workflow_name}): {err_txt}")
@@ -3505,11 +3753,16 @@ impl AppShell {
                                     workflow_id,
                                     workflow_name,
                                     owner_bot_id,
+                                    owner_user_id,
+                                    target_chat_id,
+                                    deliver_to_chat,
+                                    trigger_source,
+                                    output_summary: _,
                                     run_id,
                                     status,
                                     reason,
                                     page_url,
-                                    screenshot_path: _,
+                                    screenshot_path,
                                 } => {
                                     let detail = match page_url {
                                         Some(ref url) if !url.trim().is_empty() => {
@@ -3518,6 +3771,44 @@ impl AppShell {
                                         _ => format!("{reason} [run={run_id}]"),
                                     };
                                     let now_ms = chrono::Utc::now().timestamp_millis();
+                                    let mut chat_lines = vec![if is_zh {
+                                        format!("⏸️ 工作流「{workflow_name}」需要人工接管 / 审批")
+                                    } else {
+                                        format!(
+                                            "⏸️ Workflow \"{workflow_name}\" requires human takeover / approval"
+                                        )
+                                    }];
+                                    chat_lines.push(reason.clone());
+                                    if let Some(ref url) = page_url {
+                                        if !url.trim().is_empty() {
+                                            chat_lines.push(format!("URL: {url}"));
+                                        }
+                                    }
+                                    if let Some(ref shot) = screenshot_path {
+                                        if !shot.trim().is_empty() {
+                                            chat_lines.push(format!("Screenshot: {shot}"));
+                                        }
+                                    }
+                                    chat_lines.push(if is_zh {
+                                        format!(
+                                            "请在「任务 → 定时与心跳」中点击「继续执行」恢复运行（run={run_id}）。"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Open Tasks -> Cron & Heartbeat and click Resume to continue (run={run_id})."
+                                        )
+                                    });
+                                    shell.deliver_workflow_event_to_chat(
+                                        owner_bot_id.as_deref(),
+                                        owner_user_id.as_deref(),
+                                        target_chat_id,
+                                        deliver_to_chat,
+                                        &trigger_source,
+                                        chat_lines.join("\n"),
+                                        "waiting",
+                                        cx,
+                                    );
+
                                     shell.tasks_workspace.update(cx, |w, w_cx| {
                                         w.record_cron_history(
                                             crate::views::global_tasks_workspace::CronHistoryEntry {
@@ -3559,7 +3850,7 @@ impl AppShell {
                                     }) {
                                         shell.refresh_active_bot_fusion_snapshot(cx);
                                     }
-                                    let toast = if shell.active_lang_id().starts_with("zh") {
+                                    let toast = if is_zh {
                                         format!("工作流需要人工接管 ({workflow_name})：{reason}")
                                     } else {
                                         format!(

@@ -3049,6 +3049,10 @@ pub fn canonical_router() -> Router<Arc<AppState>> {
             post(fabushi_workflows::workflows_validate),
         )
         .route(
+            "/api/v1/fabushi/workflows/distill",
+            post(fabushi_workflows::workflows_distill),
+        )
+        .route(
             "/api/v1/fabushi/workflows/runs/{run_id}",
             get(fabushi_workflows::workflows_run_get),
         )

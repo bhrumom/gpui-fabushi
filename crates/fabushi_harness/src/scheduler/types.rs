@@ -73,6 +73,21 @@ pub enum ScheduleSpec {
 }
 
 impl ScheduleSpec {
+    /// Builds a one-shot [`ScheduleSpec::OnceAt`] firing `secs` seconds from the current UTC time.
+    pub fn after_secs(secs: u64) -> Self {
+        Self::after_secs_from(chrono::Utc::now().timestamp_millis(), secs)
+    }
+
+    /// Builds a one-shot [`ScheduleSpec::OnceAt`] firing `secs` seconds after `base_ms`.
+    pub fn after_secs_from(base_ms: i64, secs: u64) -> Self {
+        let delta_ms = i64::try_from(secs)
+            .unwrap_or(i64::MAX / 1_000)
+            .saturating_mul(1_000);
+        Self::OnceAt {
+            run_at_ms: base_ms.saturating_add(delta_ms),
+        }
+    }
+
     /// Validates this schedule and computes the first fire timestamp relative to `now_ms`.
     pub fn initial_next_run_ms_from(&self, now_ms: i64) -> Result<i64, SchedulerError> {
         validate_schedule_spec(self)?;
